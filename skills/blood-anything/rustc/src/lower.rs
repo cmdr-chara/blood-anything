@@ -1,3 +1,4 @@
+mod byte_cursor;
 mod calls;
 mod constants;
 mod cursors;
@@ -32,6 +33,7 @@ pub(crate) use constants::ConstantExpr;
 pub(crate) use num_cast::num_cast_impl;
 pub use traits::Operation;
 pub(crate) use traits::{callback_bounds, copied_callback};
+use byte_cursor::ByteCursor;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum FmtCtor {
@@ -259,6 +261,8 @@ pub struct Lower<'a, 'tcx> {
     aliases: HashMap<hir::HirId, hir::HirId>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     byte_buffer_casts: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
+    byte_cursors: HashMap<hir::HirId, ByteCursor>,
+    byte_const_sources: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     char_cursors: HashMap<hir::HirId, text::CharCursor>,
     text_splits: HashSet<hir::HirId>,
@@ -568,6 +572,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
             }
         }
+        let mut byte_cursors = HashMap::new();
+        if let Some(index) = program.functions[&key].byte_cursor_input
+            && let Some(param) = tcx.hir_body_owned_by(id.expect_local()).params.get(index)
+            && let PatKind::Binding(_, binding, _, None) = param.pat.kind
+        {
+            let buffer = program.functions[&key].params[index].0.clone();
+            let cursor_input = program.functions[&key].params[index + 1].0.clone();
+            let cursor = local_names.name(program, binding);
+            prologues.push(format!("let {cursor}: i64 = {cursor_input}"));
+            byte_cursors.insert(binding, ByteCursor { buffer, cursor });
+            bindings.remove(&binding);
+        }
         Self {
             program,
             tcx,
@@ -586,6 +602,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             aliases: HashMap::new(),
             local_closures: HashMap::new(),
             byte_buffer_casts: HashMap::new(),
+            byte_cursors,
+            byte_const_sources: HashMap::new(),
             lazy_iterators: HashMap::new(),
             char_cursors: HashMap::new(),
             text_splits: HashSet::new(),
@@ -6884,6 +6902,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     lines.push(format!("let {pat}: {ty} = {name}"));
                 }
                 if let PatKind::Binding(hir::BindingMode::MUT, key, _, _) = param.pat.kind
+                    && self.program.functions[&self.key].byte_cursor_input != Some(index)
                     && !self.check.pat_ty(param.pat).is_ref()
                     && !matches!(
                         self.check.pat_ty(param.pat).kind(),
@@ -6910,6 +6929,15 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         continue;
                     }
                     let ty = self.check.pat_ty(local.pat);
+                    if local.els.is_none()
+                        && let Some(init) = local.init
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = local.pat.kind
+                        && matches!(self.check.expr_ty(init).kind(), ty::RawPtr(pointee, hir::Mutability::Not)
+                            if matches!(pointee.kind(), ty::Uint(ty::UintTy::U8)))
+                    {
+                        self.byte_const_sources.insert(key, init);
+                        continue;
+                    }
                     if let Some(init) = local.init
                         && local.els.is_none()
                         && let PatKind::Binding(mode, key, _, None) = local.pat.kind
@@ -8214,6 +8242,12 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             Res::Local(id) if self.mutable_slice_chunks.contains_key(&id) => {
                 Err("mutable slice chunk value".into())
             }
+            Res::Local(id) if self.byte_const_sources.contains_key(&id) => {
+                Err("immutable byte pointer value".into())
+            }
+            Res::Local(id) if self.byte_cursors.contains_key(&id) => {
+                Err("raw byte cursor value".into())
+            }
             Res::Local(id) => {
                 let name = self
                     .bindings
@@ -9203,6 +9237,12 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             }
             return Ok(format!("({source})[{index}]"));
         }
+        if let Some(code) = self.byte_memory_call(e)? {
+            return Ok(code);
+        }
+        if let Some(code) = self.byte_read(e)? {
+            return Ok(code);
+        }
         match e.kind {
             E::Block(b, None) => self.statements(b),
             E::Lit(ref lit) if ty.is_floating_point() => {
@@ -9597,6 +9637,12 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
             }
             E::Assign(x, y, _) => {
+                if let Some(code) = self.byte_cursor_assignment(x, y)? {
+                    return Ok(code);
+                }
+                if let Some(code) = self.byte_write_assignment(x, y)? {
+                    return Ok(code);
+                }
                 if let Some(code) = self.mutable_array_whole_assignment(x, y)? {
                     return Ok(code);
                 }

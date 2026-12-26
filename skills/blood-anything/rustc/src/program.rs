@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod virtual_input;
 mod direct_result;
+pub(crate) mod unsafe_bytes;
 pub(crate) mod unsafe_outparams;
 pub(crate) mod unsafe_utf8;
 
@@ -98,6 +99,10 @@ pub struct Function<'tcx> {
     pub cell_setter: Option<crate::types::views::CellSetter<'tcx>>,
     pub any_type_id: Option<u128>,
     pub static_object: Option<String>,
+    // Rust input index of the sole trailing *mut u8 writer parameter.
+    // Its Blood ABI is a mutable Option byte view followed by a by-value
+    // signed cursor input.
+    pub byte_cursor_input: Option<usize>,
     pub params: Vec<(String, String)>,
     pub owned: BTreeSet<usize>,
     pub copied_callback: Option<DefId>,
@@ -2275,9 +2280,16 @@ impl<'tcx> Function<'tcx> {
         } else {
             BTreeSet::new()
         };
+        let byte_cursor_input = if sig.safety().is_unsafe() {
+            unsafe_bytes::writer_input(sig)
+        } else {
+            None
+        };
+        self.byte_cursor_input = byte_cursor_input;
         if sig.c_variadic()
             || (sig.safety().is_unsafe()
                 && unsafe_outparams.is_empty()
+                && byte_cursor_input.is_none()
                 && !unsafe_utf8::proven(tcx, id))
         {
             return Err("unsafe or variadic function".into());
@@ -2683,6 +2695,22 @@ impl<'tcx> Function<'tcx> {
                     "str".into()
                 };
                 self.params.push((name, mapped));
+                continue;
+            }
+            if byte_cursor_input == Some(index) {
+                let ty::RawPtr(pointee, hir::Mutability::Mut) = *ty.kind() else {
+                    return Err("byte writer pointer type".into());
+                };
+                if !matches!(pointee.kind(), ty::Uint(ty::UintTy::U8)) {
+                    return Err("byte writer pointee".into());
+                }
+                self.effects.mutable.insert(index);
+                self.params.push((name, "[Option<u8>]".into()));
+                let mut cursor = format!("baCursor{index}");
+                while self.params.iter().any(|(used, _)| *used == cursor) {
+                    cursor.push('_');
+                }
+                self.params.push((cursor, "i64".into()));
                 continue;
             }
             if unsafe_outparams.contains(&index) {

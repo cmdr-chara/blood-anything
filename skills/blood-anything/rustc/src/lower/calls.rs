@@ -2478,6 +2478,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut uninit_writebacks = Vec::new();
         let mut read_name = None;
         for (index, &arg) in args.iter().enumerate() {
+            if function.byte_cursor_input == Some(index) {
+                let Some((buffer, cursor)) = self.byte_cursor_code(arg)? else {
+                    return Err("unproven byte writer argument".into());
+                };
+                values.push(format!("mut {buffer}"));
+                values.push(cursor);
+                continue;
+            }
             if key.args.is_none()
                 && self
                     .program
