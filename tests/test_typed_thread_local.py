@@ -1,0 +1,824 @@
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+SKILL = Path(__file__).resolve().parents[1] / "skills/blood-anything"
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
+
+
+SOURCE = r'''
+use std::cell::Cell;
+const SALT: u32 = 3;
+thread_local! {
+    static MASK: u32 = const { 0x805a + SALT };
+    static WORD: Cell<u32> = const { Cell::new(u32::MAX - SALT) };
+    static ENABLED: Cell<bool> = const { Cell::new(false) };
+    static DELTA: Cell<i32> = const { Cell::new(-321) };
+    static NEG: i32 = const { -41 };
+    static FLAG: bool = const { true };
+    static DELIMITER: char = const { '界' };
+}
+pub fn read_word() -> u32 { WORD.get() }
+pub fn read_again(x: u32) -> u32 { WORD.get().wrapping_add(x) }
+pub fn enabled() -> bool { ENABLED.get() }
+pub fn delta() -> i32 { DELTA.get() }
+pub fn inner() -> u32 {
+    thread_local! { static LOCAL: Cell<u32> = const { Cell::new(777) }; }
+    LOCAL.get()
+}
+pub fn mask(x: u32) -> u32 { MASK.with(move |m| x ^ *m) }
+pub fn signed(x:i32) -> i32 { NEG.with(|&n| n.wrapping_add(x)) }
+pub fn choose(x:bool) -> bool {FLAG.with(|b| if *b { !x } else { x })}
+pub fn delim(c:char) -> bool { DELIMITER.with(|sep| *sep == c) }
+pub fn next(x:u32) -> u32 { MASK.with(|m| m.wrapping_add(x)) }
+pub fn inside() -> u32 { thread_local!{static LOCAL: u32 = const { 123 };} LOCAL.with(|x| *x) }
+'''
+
+ORACLE = r'''
+fn main() {
+    println!("namespace baport");
+    for (i, x) in [0u32, 1, 32768, 0x80000000, u32::MAX].into_iter().enumerate() {
+        let (m, n) = std::thread::spawn(move || (mask(x), next(x))).join().unwrap();
+        assert_eq!((m, n), (mask(x), next(x)));
+        println!("test \"scalar key {i}\" {{");
+        println!("    assert mask({x}u32) == {m}u32");
+        println!("    assert next({x}u32) == {n}u32");
+        println!("    assert signed({i}) == ({})", signed(i as i32));
+        println!("    assert choose({}) == {}", i == 1, choose(i == 1));
+        let word = std::thread::spawn(read_word).join().unwrap();
+        assert_eq!(word, read_word());
+        println!("    assert read_word() == {word}u32");
+        println!("    assert read_again({x}u32) == {}u32", read_again(x));
+        println!("    assert enabled() == {}", enabled());
+        println!("    assert delta() == ({})", delta());
+        println!("    assert inner() == {}", inner());
+        println!("    assert inside() == {}", inside());
+        for c in ['界', 'x'] {
+            println!("    assert delim({}) == {}", c as u32, delim(c));
+        }
+        println!("}}");
+    }
+}
+'''
+
+
+@unittest.skipUnless(shutil.which("blood") and shutil.which("rustup") and TOOLCHAIN in
+                     subprocess.check_output(["rustup", "toolchain", "list"], text=True),
+                     "requires Blood and the pinned rustc-dev nightly")
+class ThreadLocal(unittest.TestCase):
+    def translate(self, code):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.port = self.root / "port"
+        source = self.root / "sample.rs"
+        source.write_text(code)
+        subprocess.run([*CLI, source, self.port], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["blood", "check"], cwd=self.port, check=True)
+        return json.loads((self.port / "translation.json").read_text())
+
+    def test_rust_oracle(self):
+        report = self.translate(SOURCE)
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        source = self.root / "oracle.rs"
+        source.write_text(SOURCE + ORACLE)
+        exe = self.root / "oracle"
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", source,
+                        "-o", exe], check=True)
+        (self.port / "oracle_test.blood").write_bytes(subprocess.check_output([exe]))
+        result = subprocess.check_output(["blood", "test"], cwd=self.port, text=True)
+        self.assertIn("passed=5 failed=0 skipped=0 refused=0", result)
+
+    def test_refcell_field_isolation(self):
+        report = self.translate(r'''
+use std::cell::RefCell;
+#[derive(Default)]
+pub struct State { x: i32, y: i32, name: String }
+thread_local! {
+    static A: RefCell<State> = RefCell::default();
+    static B: RefCell<State> = RefCell::default();
+}
+pub fn read() -> i32 { A.with(|c| c.borrow().x) }
+pub fn other() -> i32 { B.with(|c| c.borrow().x) }
+pub fn sibling() -> i32 { A.with(|c| c.borrow().y) }
+pub fn write(v: i32) { A.with(|c| c.borrow_mut().x = v) }
+pub fn exclusive() -> i32 { A.with(|c| c.borrow_mut().x) }
+pub fn effect(i: &mut i32) { A.with(|c| c.borrow_mut().x = { *i += 1; *i }) }
+pub fn captured(d: &RefCell<State>) -> i32 { A.with(|_| d.borrow().x) }
+pub fn owned(v: String) { A.with(|c| c.borrow_mut().name = v) }
+''')
+        blocked = {item["name"] for item in report["functions"] if item["todo"]}
+        self.assertEqual(
+            {name for name in blocked if not name.startswith("__rust_std_internal_init_fn")},
+            {"exclusive", "effect", "captured", "owned"},
+        )
+        code = (self.port / "port.blood").read_text()
+        services = dict(re.findall(r"fn (\w+)\(.*?needs \{ (BaThreadField\d+At\d+) \}", code))
+        self.assertEqual(services["read"], services["write"])
+        self.assertEqual(len({services[k] for k in ("read", "other", "sibling")}), 3)
+
+    def test_refcell_record_snapshot(self):
+        report = self.translate(r'''
+use std::cell::RefCell;
+#[derive(Clone, Default)]
+pub struct State { x: i32, button: Option<usize> }
+#[derive(Default)]
+pub struct Manual { x: i32 }
+impl Clone for Manual {
+    fn clone(&self) -> Self { Self { x: self.x + 1 } }
+}
+thread_local! {
+    static STATE: RefCell<State> = RefCell::default();
+    static MANUAL: RefCell<Manual> = RefCell::default();
+}
+pub fn read() -> State { STATE.with(|c| c.borrow().clone()) }
+pub fn write(x: State) { STATE.with(|c| *c.borrow_mut() = x) }
+pub fn button() -> Option<usize> { STATE.with(|c| c.borrow().button) }
+pub fn manual() -> Manual { MANUAL.with(|c| c.borrow().clone()) }
+pub fn exclusive() -> State { STATE.with(|c| c.borrow_mut().clone()) }
+pub fn effect(n: &mut i32) {
+    STATE.with(|c| *c.borrow_mut() = { *n += 1; State::default() })
+}
+''')
+        blocked = {item["name"] for item in report["functions"] if item["todo"]}
+        self.assertTrue({"manual", "exclusive", "effect"} <= blocked)
+        self.assertTrue({"read", "write", "button"}.isdisjoint(blocked))
+        code = (self.port / "port.blood").read_text()
+        services = dict(re.findall(r"fn (\w+)\(.*?needs \{ (BaThreadRecord\d+) \}", code))
+        self.assertEqual(services["read"], services["write"])
+
+    def test_cell_record_service(self):
+        source = r'''
+use std::cell::{Cell, RefCell};
+struct Record { counter: Cell<i64> }
+struct Other { counter: RefCell<i64> }
+thread_local! {
+    static VALUE: Record = Record { counter: Cell::new(7) };
+    static OTHER: Other = Other { counter: RefCell::new(4) };
+}
+impl Record {
+    fn add(&self, n: i64) -> i64 {
+        let old = self.counter.get();
+        self.counter.set(old.wrapping_add(n));
+        old
+    }
+    fn reenter(&self) -> i64 { bump(4) }
+    fn view(&self) -> &Cell<i64> { &self.counter }
+}
+impl Other {
+    fn add(&self, n: i64) -> i64 { self.counter.replace(n) }
+}
+pub fn bump(n: i64) -> i64 { VALUE.with(|r| r.add(n)) }
+pub fn nested() -> i64 { VALUE.with(|r| r.reenter()) }
+pub fn effect(x: &mut i64) -> i64 { VALUE.with(|r| r.add({ *x += 1; *x })) }
+pub fn unsupported() -> i64 { OTHER.with(|r| r.add(2)) }
+pub fn borrow() -> i64 { VALUE.with(|r| r.view().get()) }
+'''
+        report = self.translate(source)
+        functions = {item["name"]: item["todo"] for item in report["functions"]}
+        self.assertIsNone(functions["bump"])
+        for name in ["nested", "effect", "unsupported", "borrow"]:
+            self.assertIsNotNone(functions[name], name)
+        code = (self.port / "port.blood").read_text()
+        service = re.search(r"fn bump\(.*?needs \{ (BaThreadState\d+) \}", code)[1]
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source + r'''
+fn main() {
+    for value in [5, -13, i64::MAX, 28, 0] {
+        println!("        assert bump({value}) == ({})", bump(value));
+    }
+}
+''')
+        exe = self.root / "oracle"
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
+                        "-o", exe], check=True)
+        checks = subprocess.check_output([exe], text=True)
+        (self.port / "record_test.blood").write_text(r'''
+namespace baport
+layer LocalRecord: StateService {
+    let state: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(7)
+    fn access(f: (mut Record) -> ()) {
+        let value = Record { counter: state.load(.Acquire) }
+        f(mut value)
+        state.store(value.counter, .Release)
+    }
+}
+test "consecutive draws access the same state" {
+    provide { LocalRecord } {
+CHECKS
+    }
+}
+'''.replace("StateService", service).replace("CHECKS", checks))
+        subprocess.run(["blood", "check", "--all-errors", "--json", "--db", self.root / "check.db"],
+                       cwd=self.port, check=True, stdout=subprocess.DEVNULL)
+        result = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=self.port, text=True,
+        )
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
+
+    def test_cell_service(self):
+        source = r'''
+use std::cell::Cell;
+thread_local! {
+    static CURRENT: Cell<i64> = const { Cell::new(-5) };
+    static OTHER: Cell<i64> = Cell::new(1);
+}
+pub fn read() -> i64 { CURRENT.with(|c| c.get()) }
+pub fn fetch() -> i64 { CURRENT.with(Cell::get) }
+pub fn other() -> i64 { OTHER.with(Cell::get) }
+pub fn write(x: i64) { CURRENT.with(|c| c.set(x)) }
+pub fn update(x: i64) -> i64 { let old = read(); write(x); old }
+pub fn effect(hits: &mut i64) { CURRENT.with(|c| c.set({ *hits += 1; *hits })) }
+pub fn replace() -> i64 { CURRENT.with(|c| c.replace(4)) }
+pub fn replace_effect(hits: &mut i64) -> i64 {
+    CURRENT.with(|c| c.replace({ *hits += 1; *hits }))
+}
+'''
+        report = self.translate(source)
+        blocked = {item["name"] for item in report["functions"] if item["todo"]}
+        self.assertEqual(blocked, {"effect", "replace_effect"})
+        port = (self.port / "port.blood").read_text()
+        service = re.search(r"fn read\(.*?needs \{ (BaThreadCell\d+) \}", port)[1]
+        self.assertEqual(len(set(re.findall(r"pub service (BaThreadCell\d+)", port))), 2)
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source + r'''
+fn main() {
+    for x in [5, -56, 0, i64::MAX] {
+        println!("        assert update({x}) == ({})", update(x));
+        println!("        assert fetch() == ({})", fetch());
+        println!("        assert replace() == ({})", replace());
+        println!("        assert read() == ({})", read());
+    }
+}
+''')
+        exe = self.root / "oracle"
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
+                        "-o", exe], check=True)
+        checks = subprocess.check_output([exe], text=True)
+        (self.port / "cell_test.blood").write_text(r'''
+namespace baport
+
+layer Slot: CellService {
+    let state: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(-5)
+    fn get() -> i64 { state.load(std.sync.Ordering.Acquire) }
+    fn set(value: i64) { state.store(value, std.sync.Ordering.Release) }
+}
+test "shared access" {
+    provide { Slot } {
+CHECKS
+    }
+}
+'''.replace("CellService", service).replace("CHECKS", checks))
+        result = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=self.port, text=True,
+        )
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
+
+    def test_array_copy_and_writeback(self):
+        source = r'''
+use std::cell::Cell;
+thread_local! { static KEY: Cell<[bool; 3]> = const { Cell::new([false; 3]) }; }
+pub fn read(i: usize) -> bool { KEY.with(|c| c.get()[i]) }
+pub fn edit(i: usize, j: usize, v: bool) {
+    KEY.with(|c| {
+        let mut a = c.get();
+        a[i] = true;
+        a[j] = v;
+        c.set(a);
+    })
+}
+pub fn indirect(i: usize) -> bool {
+    KEY.with(|c| c.get()[{ c.set([true; 3]); i }])
+}
+pub fn early(i: usize) {
+    KEY.with(|c| {
+        let mut a = c.get();
+        a[if i == 0 { return } else { i }] = true;
+        c.set(a);
+    })
+}
+pub fn effect(i: usize) {
+    KEY.with(|c| {
+        let mut a = c.get();
+        a[{ c.set([true; 3]); i }] = false;
+        c.set(a);
+    })
+}
+'''
+        report = self.translate(source)
+        self.assertEqual({f["name"] for f in report["functions"] if f["todo"]},
+                         {"indirect", "early", "effect"})
+        code = (self.port / "port.blood").read_text()
+        service, = re.findall(r"pub service (BaThreadCell\d+)", code)
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source + r'''
+fn main() {
+    assert!(std::panic::catch_unwind(|| edit(0, 3, true)).is_err());
+    assert_eq!(KEY.get(), [false; 3]);
+    for (i, j, value) in [(0, 2, true), (1, 1, false), (2, 0, false), (0, 2, false)] {
+        edit(i, j, value);
+        println!("        edit({i}, {j}, {value})");
+        for k in 0..3 {
+            println!("        assert read({k}) == {}", read(k));
+        }
+    }
+}
+''')
+        exe = self.root / "oracle"
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
+                        "-o", exe], check=True)
+        oracle_run = subprocess.run([exe], text=True, capture_output=True, check=True)
+        self.assertIn("index out of bounds", oracle_run.stderr)
+        checks = oracle_run.stdout
+        (self.port / "array_test.blood").write_text(r'''
+namespace baport
+layer Slot: CellService {
+    let bits: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(0)
+    fn get() -> [bool; 3] {
+        let n = bits.load(std.sync.Ordering.Acquire)
+        [(n & 1) != 0, (n & 2) != 0, (n & 4) != 0]
+    }
+    fn set(value: [bool; 3]) {
+        let n: i64 = 0
+        if value[0] { n += 1 }
+        if value[1] { n += 2 }
+        if value[2] { n += 4 }
+        bits.store(n, std.sync.Ordering.Release)
+    }
+}
+test "array copy and writeback" {
+    provide { Slot } {
+'''.replace("CellService", service) + checks + "    }\n}\n")
+        subprocess.run(["blood", "check", "--json", "--all-errors", "--db",
+                        self.root / "check.db"], cwd=self.port, check=True)
+        result = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=self.port, text=True,
+        )
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
+
+        # A premature set would trap in the service before the second index.
+        (self.port / "bounds_test.blood").write_text(r'''
+namespace baport
+layer ReadOnly: CellService {
+    fn get() -> [bool; 3] { [false, false, false] }
+    fn set(value: [bool; 3]) { assert false }
+}
+test "failed second index" {
+    provide { ReadOnly } { edit(0, 3, true) }
+}
+'''.replace("CellService", service))
+        trap = subprocess.run(
+            ["blood", "test", "failed second index", "--engine", "native", "--db",
+             self.root / "bounds.db"], cwd=self.port, text=True, capture_output=True,
+        )
+        self.assertNotEqual(trap.returncode, 0)
+        self.assertIn("blood trap: bounds_check in baport:baport.edit", trap.stdout + trap.stderr)
+
+    def test_optional_cell_presence_and_exchange(self):
+        source = r'''
+use std::cell::Cell;
+thread_local! { static SLOT: Cell<Option<i32>> = const { Cell::new(None) }; }
+pub fn present() -> bool { SLOT.with(|c| c.get().is_some()) }
+pub fn absent() -> bool { SLOT.with(|c| c.get().is_none()) }
+pub fn exchange(x: Option<i32>) -> Option<i32> { SLOT.with(|c| c.replace(x)) }
+pub fn consume() -> Option<i32> { SLOT.with(Cell::take) }
+pub fn effectful() -> bool { SLOT.with(|c| c.take().is_some()) }
+pub fn observed(x: &mut i32) -> bool {
+    SLOT.with(|c| c.replace({ *x += 1; None }).is_some())
+}
+'''
+        report = self.translate(source)
+        blocked = {item["name"] for item in report["functions"] if item["todo"]}
+        self.assertEqual(blocked, {"observed", "effectful"})
+        port = (self.port / "port.blood").read_text()
+        service, = re.findall(r"pub service (BaThreadCell\d+)", port)
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source + r'''
+fn main() {
+    for x in [None, Some(i32::MIN), Some(0), Some(i32::MAX), None] {
+        let old = exchange(x);
+        let expected = match old {
+            Some(n) => format!(".Some(v) => v == {n}i32, .None => false"),
+            None => ".Some(_) => false, .None => true".to_owned(),
+        };
+        println!("        assert match exchange(Option<i32>.{x:?}) {{ {expected} }}");
+        println!("        assert present() == {}", present());
+        println!("        assert absent() == {}", absent());
+        if x == Some(0) {
+            assert_eq!(consume(), x);
+            assert_eq!(consume(), None);
+            println!("        assert match consume() {{ .Some(v) => v == 0, .None => false }}");
+            println!("        assert match consume() {{ .Some(_) => false, .None => true }}");
+        }
+    }
+}
+''')
+        exe = self.root / "oracle"
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
+                        "-o", exe], check=True)
+        checks = subprocess.check_output([exe], text=True)
+        (self.port / "presence_test.blood").write_text(r'''
+namespace baport
+layer Slot: CellService {
+    let state: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(2147483648i64)
+    fn get() -> Option<i32> {
+        let value = state.load(std.sync.Ordering.Acquire)
+        if value == 2147483648i64 { .None } else { .Some(value.to_i32()) }
+    }
+    fn set(value: Option<i32>) {
+        let bits = match value { .Some(v) => v.to_i64(), .None => 2147483648i64 }
+        state.store(bits, std.sync.Ordering.Release)
+    }
+}
+test "presence and previous contents" {
+    provide { Slot } {
+'''.replace("CellService", service) + checks + "    }\n}\n")
+        subprocess.run(["blood", "check", "--json", "--all-errors", "--db",
+                        self.root / "check.db"], cwd=self.port, check=True)
+        result = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=self.port, text=True,
+        )
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
+
+    def test_optional_callback_and_borrow_scope(self):
+        report = self.translate(r'''
+use std::cell::RefCell;
+type Hook = Option<Box<dyn Fn(&str)>>;
+thread_local! {
+    static HOOK: RefCell<Hook> = const { RefCell::new(None) };
+    static OTHER: RefCell<Hook> = RefCell::new(None);
+}
+#[allow(non_snake_case)]
+pub fn emit(baInstalled: &str) {
+    HOOK.with(|h| {
+        if let Some(f) = h.borrow().as_ref() { f(baInstalled); }
+    });
+}
+pub fn wrapper(n: i32) -> i32 { if n < 0 { emit("negative"); return 0; } n }
+pub fn other(msg: &str) {
+    OTHER.with(|h| if let Some(f) = h.borrow().as_ref() { f(msg) });
+}
+pub fn extra(msg: &str) {
+    HOOK.with(|h| if let Some(f) = h.borrow().as_ref() { f(msg); f(msg); });
+}
+pub fn different(msg: &str) {
+    HOOK.with(|h| if let Some(f) = h.borrow().as_ref() { f({ emit(msg); msg }) });
+}
+pub fn writer(msg: &str) {
+    HOOK.with(|h| if let Some(f) = h.borrow_mut().as_ref() { f(msg) });
+}
+pub fn fallback(msg: &str) {
+    HOOK.with(|h| if let Some(f) = h.borrow().as_ref() { f(msg) } else { emit(msg) });
+}
+''')
+        translated = {x["name"] for x in report["functions"] if not x["todo"]}
+        self.assertEqual(translated, {"emit", "wrapper", "other"})
+        port = (self.port / "port.blood").read_text()
+        service = re.search(r"fn emit\(.*?needs \{ (BaThreadCallback\d+) \}", port)[1]
+        self.assertEqual(len(set(re.findall(r"pub service (BaThreadCallback\d+)", port))), 2)
+        (self.port / "callback_test.blood").write_text(r'''
+namespace baport
+service Inspect { fn verify(); }
+layer Trace: CallbackService, Inspect {
+    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn borrow() -> bool {
+        let n = seen.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        assert n == 0 || n == 2
+        n == 2
+    }
+    fn invoke(message: str) {
+        assert seen.fetch_add(1u64, std.sync.Ordering.AcqRel) == 3
+        assert message == "negative"
+    }
+    fn release() {
+        let n = seen.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        assert n == 1 || n == 4
+    }
+    fn verify() { assert seen.load(std.sync.Ordering.Acquire) == 5 }
+}
+test "optional hook" {
+    provide { Trace } {
+        assert wrapper(3) == 3
+        emit("ignored")
+        assert wrapper(-1) == 0
+        Inspect.verify()
+    }
+}
+'''.replace("CallbackService", service))
+        result = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=self.port, text=True,
+        )
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
+
+    def test_copy_cell_aggregates(self):
+        source = r'''
+use std::cell::Cell;
+#[derive(Clone, Copy)]
+pub struct Options { pub enabled: bool, pub limit: u32 }
+#[derive(Clone, Copy)]
+pub struct Borrowed { pub value: &'static u32 }
+thread_local! {
+    static STATE: Cell<Options> = const { Cell::new(Options { enabled: true, limit: 5 }) };
+    static BORROW: Cell<Borrowed> = const { Cell::new(Borrowed { value: &4 }) };
+    static PAIR: Cell<(u32, bool)> = const { Cell::new((0, false)) };
+}
+pub fn state() -> Options { STATE.with(Cell::get) }
+pub fn set_state(x: Options) { STATE.with(|slot| slot.set(x)) }
+pub fn set_pair(x: u32) { PAIR.with(|slot| slot.set((x, true))) }
+pub fn pair() -> (u32, bool) { PAIR.with(|slot| slot.get()) }
+pub fn borrowed() -> u32 { *BORROW.with(Cell::get).value }
+pub fn effect(xs: &[u32]) { PAIR.with(|slot| slot.set((xs[0], false))) }
+'''
+        report = self.translate(source)
+        blocked = {f["name"] for f in report["functions"] if f["todo"]}
+        self.assertEqual(blocked, {"borrowed", "effect"})
+        code = (self.port / "port.blood").read_text()
+        state = re.search(r"fn state\(.*?needs \{ (BaThreadCell\d+) \}", code)[1]
+        pair = re.search(r"fn pair\(.*?needs \{ (BaThreadCell\d+) \}", code)[1]
+        self.assertNotEqual(state, pair)
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source + r'''
+fn main() {
+    for x in [5, 0, u32::MAX, 1] {
+        let enabled = x % 2 == 0;
+        set_state(Options { enabled, limit: x });
+        set_pair(!x);
+        println!("        set_state(Options {{ enabled: {enabled}, limit: {x}u32 }})");
+        println!("        set_pair({}u32)", !x);
+        println!("        assert state().enabled == {}", state().enabled);
+        println!("        assert state().limit == {}u32", state().limit);
+        println!("        assert pair().0 == {}u32", pair().0);
+        println!("        assert pair().1 == {}", pair().1);
+    }
+}
+''')
+        exe = self.root / "oracle"
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
+                        "-o", exe], check=True)
+        checks = subprocess.check_output([exe], text=True)
+        (self.port / "copy_test.blood").write_text(r'''
+namespace baport
+layer Settings: StateKey {
+    let enabled: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(true)
+    let limit: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(5)
+    fn get() -> Options {
+        Options { enabled: enabled.load(.Acquire), limit: limit.load(.Acquire) }
+    }
+    fn set(x: Options) {
+        enabled.store(x.enabled, .Release)
+        limit.store(x.limit, .Release)
+    }
+}
+layer Pair: PairKey {
+    let number: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0)
+    let flag: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn get() -> (u32, bool) { (number.load(.Acquire), flag.load(.Acquire)) }
+    fn set(x: (u32, bool)) {
+        number.store(x.0, .Release)
+        flag.store(x.1, .Release)
+    }
+}
+test "separate Copy cells" {
+    provide { Settings, Pair } {
+'''.replace("StateKey", state).replace("PairKey", pair) + checks + "    }\n}\n")
+        subprocess.run(["blood", "check", "--json", "--all-errors", "--db", self.root / "check"],
+                       cwd=self.port, check=True)
+        result = subprocess.check_output(["blood", "test", "--engine", "native", "--db",
+                                          self.root / "native"], cwd=self.port, text=True)
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
+
+    def test_thread_local_vector_transfer(self):
+        source = r"""
+use std::cell::RefCell;
+thread_local! {
+    static Q: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+    static OTHER: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+}
+pub fn clear() { Q.with(|q| q.borrow_mut().clear()) }
+pub fn enqueue(v: i32) { Q.with(|q| q.borrow_mut().push(v)) }
+pub fn drain() -> Vec<i32> { Q.with(|q| std::mem::take(&mut *q.borrow_mut())) }
+pub fn count() -> usize { Q.with(|q| q.borrow().len()) }
+pub fn second() -> Vec<i32> { OTHER.with(|q| std::mem::take(&mut *q.borrow_mut())) }
+pub fn side_effect() { Q.with(|q| q.borrow_mut().push({ clear(); 1 })) }
+pub fn effectful_fn() -> Vec<i32> {
+    Q.with(|q| ({ clear(); std::mem::take })(&mut *q.borrow_mut()))
+}
+pub fn captured(other: &RefCell<Vec<i32>>) -> Vec<i32> {
+    Q.with(|_| std::mem::take(&mut *other.borrow_mut()))
+}
+fn take(q: &mut Vec<i32>) -> Vec<i32> { q.push(99); std::mem::take(q) }
+pub fn custom() -> Vec<i32> { Q.with(|q| take(&mut *q.borrow_mut())) }
+pub fn indirect() -> Vec<i32> {
+    let op = std::mem::take::<Vec<i32>>;
+    Q.with(|q| op(&mut *q.borrow_mut()))
+}
+"""
+        report = self.translate(source)
+        blocked = {f["name"] for f in report["functions"] if f["todo"]}
+        self.assertEqual(blocked - {"take"}, {"side_effect", "effectful_fn", "captured",
+                                              "custom", "indirect"})
+        port = (self.port / "port.blood").read_text()
+
+        def service(name):
+            return re.search(rf"fn {name}\(.*?needs \{{ (BaThreadCollection\d+) \}}", port)[1]
+
+        key = service("drain")
+        self.assertEqual({service(name) for name in ["clear", "enqueue", "count"]}, {key})
+        self.assertNotEqual(key, service("second"))
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source + r"""
+fn main() {
+    for batch in [vec![], vec![i32::MIN, 0, i32::MAX], vec![], vec![4], vec![2, 2]] {
+        for v in batch {
+            enqueue(v);
+            println!("        enqueue({v}i32)");
+            println!("        assert count() == {}u64", count());
+        }
+        if count() == 1 {
+            clear();
+            println!("        clear()");
+        }
+        let expected = drain();
+        println!("        assert drain() == {expected:?}");
+        println!("        assert count() == {}u64", count());
+    }
+}
+""")
+        exe = self.root / "oracle"
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
+                        "-o", exe], check=True)
+        checks = subprocess.check_output([exe], text=True)
+        (self.port / "queue_test.blood").write_text(r"""
+namespace baport
+layer Queue: QueueService {
+    let state: std.sync.Mutex<Vec<i32>> = std.sync.Mutex.new<Vec<i32>>([])
+    fn len() -> u64 { state.with(|mut items| items.len()) }
+    fn clear() { state.with(|mut items| items.clear()) }
+    fn push(value: i32) { state.with(|mut items| items.push(value)) }
+    fn take() -> Vec<i32> { state.with(|mut items| std.mem.replace(mut items, [])) }
+}
+test "drain and reuse" {
+    provide { Queue } {
+""".replace("QueueService", key) + checks + "    }\n}\n")
+        subprocess.run(["blood", "check", "--json", "--all-errors", "--db",
+                        self.root / "check.db"], cwd=self.port, check=True)
+        result = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=self.port, text=True,
+        )
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
+
+    def test_collection_guards(self):
+        source = r'''
+use std::cell::RefCell;
+use std::collections::HashMap;
+struct Wrapped(Vec<i32>);
+impl Wrapped {
+    fn clear(&mut self) { self.0.push(1); }
+}
+thread_local! {
+    static SLOT: RefCell<Option<Box<i32>>> = RefCell::new(Some(Box::new(5)));
+    static MAP: RefCell<HashMap<i32, i32>> = RefCell::new(HashMap::from([(4, 1), (5, 2)]));
+    static LIST: RefCell<Vec<i32>> = RefCell::new(vec![8]);
+    static CUSTOM: RefCell<Wrapped> = RefCell::new(Wrapped(vec![]));
+}
+pub fn entries() -> usize { MAP.with(|m| m.borrow().len()) }
+pub fn empty() -> bool { LIST.with(|v| v.borrow().is_empty()) }
+pub fn reset_map() { MAP.with(|m| m.borrow_mut().clear()); }
+pub fn reset_list() { LIST.with(|v| v.borrow_mut().clear()); }
+pub fn custom() { CUSTOM.with(|v| v.borrow_mut().clear()); }
+pub fn exclusive() -> usize { MAP.with(|v| v.borrow_mut().len()) }
+pub fn occupied() -> bool { SLOT.with(|s| s.borrow().is_some()) }
+pub fn vacant() -> bool { SLOT.with(|s| s.borrow().is_none()) }
+pub fn reset_slot() { SLOT.with(|s| *s.borrow_mut() = None); }
+pub fn replace_slot() { SLOT.with(|s| *s.borrow_mut() = Some(Box::new(2))); }
+pub fn exclusive_slot() -> bool { SLOT.with(|s| s.borrow_mut().is_some()) }
+pub fn side_effect() { SLOT.with(|s| *s.borrow_mut() = { reset_map(); None }); }
+'''
+        report = self.translate(source)
+        blocked = {f["name"] for f in report["functions"] if f["todo"]}
+        self.assertTrue({"custom", "exclusive"} <= blocked)
+        self.assertTrue({"replace_slot", "exclusive_slot", "side_effect"} <= blocked)
+        code = (self.port / "port.blood").read_text()
+        def key(name):
+            return re.search(rf"fn {name}\(.*?needs \{{ (BaThread(?:Collection|Option)\d+) \}}", code)[1]
+        self.assertEqual(key("occupied"), key("vacant"))
+        self.assertEqual(key("occupied"), key("reset_slot"))
+        self.assertEqual(key("entries"), key("reset_map"))
+        self.assertEqual(key("empty"), key("reset_list"))
+        self.assertNotEqual(key("entries"), key("empty"))
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source + r'''
+fn main() {
+    for op in ["", "reset_map()", "reset_slot()", "reset_map()", "reset_list()", "reset_slot()"] {
+        match op {
+            "reset_map()" => reset_map(),
+            "reset_list()" => reset_list(),
+            "reset_slot()" => reset_slot(),
+            _ => {}
+        }
+        println!("        {op}");
+        println!("        assert entries() == {}u64", entries());
+        println!("        assert empty() == {}", empty());
+        println!("        assert occupied() == {}", occupied());
+        println!("        assert vacant() == {}", vacant());
+    }
+}
+''')
+        exe = self.root / "oracle"
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
+                        "-o", exe], check=True)
+        checks = subprocess.check_output([exe], text=True)
+        layers = "namespace baport\n"
+        for name, getter, size in [("Table", "entries", 2), ("List", "empty", 1)]:
+            layers += f'''
+layer {name}: {key(getter)} {{
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>({size})
+    fn len() -> u64 {{ count.load(.Acquire) }}
+    fn clear() {{ count.store(0, .Release) }}
+}}
+'''
+        layers += f'''
+layer Slot: {key("occupied")} {{
+    let filled: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+    fn present() -> bool {{ filled.load(.Acquire) != 0 }}
+    fn reset() {{ filled.store(0, .Release) }}
+}}
+'''
+        (self.port / "guard_test.blood").write_text(layers + '''
+test "clear the selected thread-local collection" {
+    provide { Table, List, Slot } {
+''' + checks + "    }\n}\n")
+        subprocess.run(["blood", "check", "--json", "--all-errors", "--db", self.root / "check"],
+                       cwd=self.port, check=True)
+        result = subprocess.check_output(["blood", "test", "--engine", "native", "--db",
+                                          self.root / "native"], cwd=self.port, text=True)
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
+
+    def test_reject_mutation_observation_and_indirection(self):
+        report = self.translate(r'''
+use std::cell::Cell;
+thread_local! {
+    static MASK: u32 = const { 42 };
+    static STATE: Cell<usize> = const { Cell::new(9) };
+    static LAZY: u32 = std::process::id();
+}
+pub fn address() -> usize { MASK.with(|m| m as *const u32 as usize) }
+pub fn writes() -> usize { STATE.with(|s| s.replace(0)) }
+pub fn lazy() -> u32 { LAZY.with(|n| *n) }
+pub fn capture(mut x: u32) -> u32 { MASK.with(|m| { x += *m; x }) }
+pub fn escape() -> *const u32 { MASK.with(|m| m as *const u32) }
+pub fn indirect() -> u32 { let key = &MASK; key.with(|x| *x) }
+pub fn observable() -> u32 { MASK.with(|_| std::process::id()) }
+pub fn writer() { STATE.set(123) }
+''')
+        blocked = {f["name"] for f in report["functions"] if f["todo"]}
+        self.assertNotIn("writes", blocked)
+        self.assertTrue({"address", "lazy", "capture", "escape", "indirect",
+                         "observable", "writer"} <= blocked, blocked)
+
+    def test_reject_cells_with_other_uses(self):
+        report = self.translate(r'''
+use std::cell::Cell;
+use std::thread::LocalKey;
+thread_local! {
+    static WRITTEN: Cell<i32> = const { Cell::new(1) };
+    static ESCAPES: Cell<i32> = const { Cell::new(2) };
+    static ALIASED: Cell<i32> = const { Cell::new(3) };
+    static NESTED: Cell<i32> = const { Cell::new(4) };
+    static LAZY: Cell<i32> = Cell::new(5);
+    pub static EXPORTED: Cell<i32> = const { Cell::new(6) };
+    static CALLBACK: Cell<i32> = const { Cell::new(7) };
+}
+pub fn written() -> i32 { WRITTEN.get() }
+mod other {
+    pub fn set() { super::WRITTEN.set(9); }
+}
+pub fn escaped() -> i32 { ESCAPES.get() }
+pub fn expose() -> &'static LocalKey<Cell<i32>> { &ESCAPES }
+pub fn aliased() -> i32 { ALIASED.get() }
+const ALIAS: &LocalKey<Cell<i32>> = &ALIASED;
+pub fn nested() -> i32 { NESTED.get() }
+pub fn writer() { let f = || NESTED.replace(9); f(); }
+pub fn lazy() -> i32 { LAZY.get() }
+pub fn external() -> i32 { EXPORTED.get() }
+pub fn callback() -> i32 { CALLBACK.get() }
+pub fn update() { CALLBACK.with(|v| v.set(8)) }
+''')
+        blocked = {f["name"] for f in report["functions"] if f["todo"]}
+        self.assertTrue({"written", "escaped", "aliased", "nested", "lazy",
+                         "external", "callback"} <= blocked, blocked)

@@ -101,7 +101,7 @@
 #                       trees verbatim over scaffold root() with safe indexing
 #                       (get_unchecked in-bounds is exact indexing, assert guards the rest)
 #   hash_negative.rs    hand-shaped negative probes: custom hasher, map iteration,
-#                       entry API, struct keys, interior-mutability values must stay TODO
+#                       entry API, custom key equality, interior-mutability values must stay TODO
 #   imagebuffer_probe.rs  image/src/images/buffer.rs      impl Clone verbatim over scaffold
 #                       Pixel/CicpRgb/ImageBuffer with identical field names and shapes
 #   box_probe.rs        Rust compression/data-structures/general/machine-learning/sorting

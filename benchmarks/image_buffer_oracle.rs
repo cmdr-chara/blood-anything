@@ -125,6 +125,30 @@ fn main() {
     assert_eq!(frame.buffer().dimensions(), (2, 1));
     assert!(frame.buffer().as_raw().iter().all(|v| *v == 0));
 
+    let channels = (1u8..=24).collect::<Vec<_>>();
+    let pixels = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(3, 2, channels).unwrap();
+    assert_eq!(pixels.get_pixel(0, 0).0, [1, 2, 3, 4]);
+    assert_eq!(pixels.get_pixel(1, 0).0, [5, 6, 7, 8]);
+    assert_eq!(pixels.get_pixel(2, 1).0, [21, 22, 23, 24]);
+    assert_eq!(pixels.subpixels().len(), 24);
+    assert_eq!(pixels.subpixels()[20], 21);
+
+    let padded = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(
+        2,
+        1,
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 99],
+    )
+    .unwrap();
+    assert_eq!(padded.as_raw().len(), 9);
+    assert_eq!(padded.subpixels().len(), 8);
+    assert_eq!(padded.subpixels()[7], 8);
+
+    assert!(std::panic::catch_unwind(|| {
+        let image = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(1, 1, vec![1, 2, 3, 4]).unwrap();
+        let _ = image.get_pixel(1, 0);
+    })
+    .is_err());
+
     assert!(std::panic::catch_unwind(|| {
         let _ = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(u32::MAX, u32::MAX);
     })

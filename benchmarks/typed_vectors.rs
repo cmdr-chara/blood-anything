@@ -92,6 +92,12 @@ fn patterns() {
 }
 
 fn skipped_values() {
+    println!("test \"Generic three-way minimum\" {{");
+    for (a, b, c) in [(1, 4, 3), (7, -2, 3), (7, 0, -9), (2, 2, 2)] {
+        let expected = _min3(a, b, c);
+        println!("    assert _min3<i32>({a}, {b}, {c}) == {expected}");
+    }
+    println!("}}");
     for (i, values) in [
         vec![],
         vec![42],
@@ -110,6 +116,11 @@ fn skipped_values() {
         max_min(&values, &mut low, &mut high);
         println!("    max_min(values, mut low, mut high)");
         println!("    assert low == {low} && high == {high}");
+        let mut sorted = values.clone();
+        the_algorithms_rust::sorting::bingo_sort(&mut sorted);
+        println!("    let sorted: Vec<i32> = {values:?}");
+        println!("    bingo_sort(mut sorted)");
+        vector("sorted", &sorted);
         let best = the_algorithms_rust::general::max_sub_array(values);
         println!("    assert max_sub_array(move values) == {best}");
         println!("}}");

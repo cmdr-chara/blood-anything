@@ -44,6 +44,44 @@ class WideStructs(unittest.TestCase):
         report = json.loads((output / "translation.json").read_text())
         return report, {f["name"]: f for f in report["functions"]}
 
+    def test_unchecked_wide_counts_and_custom_neg(self):
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text('''[package]
+name = "wide_counts"
+version = "0.1.0"
+edition = "2024"
+[profile.dev]
+overflow-checks = false
+''')
+        (self.root / "src").mkdir()
+        (self.root / "src/lib.rs").write_text("""
+pub fn narrow(a: i8, b: i128) -> i8 { a >> b }
+pub fn left(a: u32, b: u128) -> u32 { a << b }
+struct Custom(u32);
+impl std::ops::Neg for Custom {
+    type Output = i128;
+    fn neg(self) -> i128 { self.0 as i128 + 900 }
+}
+pub fn custom(x: u32) -> i128 { -Custom(x) }
+pub fn explicit(x: u32) -> i128 { std::ops::Neg::neg(Custom(x)) }
+""")
+        port = self.root / "port"
+        _, functions = self.translate(manifest, port)
+        self.assertIsNone(functions["custom"]["todo"])
+        self.assertIsNone(functions["explicit"]["todo"])
+        (port / "counts_test.blood").write_text("""namespace baport
+test "wide result uses the local Neg implementation" {
+    assert custom(33u32) == (933u64, 0u64)
+    assert explicit(11u32) == (911u64, 0u64)
+}
+test "unchecked shifts mask wide counts before narrowing" {
+    assert narrow(-8i8, (18446744073709551615u64, 18446744073709551615u64)) == -1i8
+    assert left(3u32, (4294967297u64, 1u64)) == 6u32
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "native"],
+                       cwd=port, check=True)
+
     def test_wide_fields_constructors_and_two_word_operations(self):
         source = self.root / "wide_structs.rs"
         source.write_text("""
@@ -128,10 +166,9 @@ pub fn signed_diff(x: i128, y: i128) -> u128 {
         for name in [
             "construct", "zero_or_input", "bitops", "add", "shr", "unsigned_wide_mul",
             "unsigned_checked_add", "unsigned_checked_sub", "unsigned_checked_mul",
-            "signed_abs", "unsigned_diff", "signed_diff",
+            "signed_wide_mul", "signed_abs", "unsigned_diff", "signed_diff",
         ]:
             self.assertIsNone(items[name]["todo"], name)
-        self.assertEqual(items["signed_wide_mul"]["todo"], "unsupported 128-bit method overflowing_mul")
         code = (port / "port.blood").read_text()
         self.assertIn("pub struct Wide2 { lo: (u64, u64), hi: (u64, u64) }", code)
 
@@ -216,6 +253,19 @@ pub fn signed_diff(x: i128, y: i128) -> u128 {
         def wide_input(value):
             low, high = words(signed_bits(value))
             return f"({low}u64, {high}u64)"
+        signed_mul_cases = [
+            (0, 0), (1, (1 << 127) - 1), (-1, (1 << 127) - 1),
+            (1 << 64, 1 << 64), (-(1 << 64), 1 << 64),
+            (-(1 << 127), -1), (-(1 << 127), 1),
+            ((1 << 100) + 3, -((1 << 27) + 5)),
+        ]
+        for index, (mx, my) in enumerate(signed_mul_cases):
+            raw = mx * my
+            expected = signed_bits(raw)
+            ex0, ex1 = words(expected)
+            overflow = raw < -(1 << 127) or raw > (1 << 127) - 1
+            lines.append(f"    let sm{index} = signed_wide_mul({wide_input(mx)}, {wide_input(my)})")
+            lines.append(f"    assert sm{index}.0.0 == {ex0}u64 && sm{index}.0.1 == {ex1}u64 && sm{index}.1 == {str(overflow).lower()}")
         for index, value in enumerate([0, 1, -1, (1 << 127) - 1, -(1 << 127) + 1]):
             expected = abs(value)
             ex0, ex1 = words(expected)
@@ -240,7 +290,7 @@ pub fn signed_diff(x: i128, y: i128) -> u128 {
         lines.append("}")
         (port / "wide_test.blood").write_text("namespace baport\n\n" + "\n".join(lines) + "\n")
         subprocess.run(["blood", "test"], cwd=port, check=True)
-        self.assertEqual(report["blocked"], 1)
+        self.assertEqual(report["blocked"], 0)
 
 
     def test_integer_debug_assert_eq_and_negative_cases(self):

@@ -134,6 +134,68 @@ impl<'de> Deserializer<'de> for Seq {
     }
 }
 
+struct SeqConsumeSeed;
+impl<'de> de::DeserializeSeed<'de> for SeqConsumeSeed {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, _d: D) -> Result<(), D::Error> {
+        Ok(())
+    }
+}
+struct SeqFailSeed;
+impl<'de> de::DeserializeSeed<'de> for SeqFailSeed {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, _d: D) -> Result<(), D::Error> {
+        Err(de::Error::custom("seed failed"))
+    }
+}
+#[derive(Clone, Copy)]
+struct SeqProbe {
+    mode: u8,
+}
+impl<'de> Visitor<'de> for SeqProbe {
+    type Value = u64;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a sequence probe")
+    }
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<u64, A::Error> {
+        let before = seq.size_hint().unwrap_or(99) as u64;
+        match self.mode {
+            0 => {
+                let mut count = 0u64;
+                while seq.next_element_seed(SeqConsumeSeed)?.is_some() {
+                    count += 1;
+                }
+                let after = seq.size_hint().unwrap_or(99) as u64;
+                Ok(100000 + before * 1000 + count * 100 + after)
+            }
+            1 => {
+                let first = seq.next_element_seed(SeqConsumeSeed)?;
+                let middle = seq.size_hint().unwrap_or(99) as u64;
+                Ok(200000 + before * 1000 + if first.is_some() { 100 } else { 0 } + middle)
+            }
+            5 => {
+                let first = seq.next_element_seed(SeqFailSeed);
+                if matches!(first, Ok(None)) {
+                    return Ok(500000 + before);
+                }
+                let mut rest = 0u64;
+                while seq.next_element_seed(SeqConsumeSeed)?.is_some() {
+                    rest += 1;
+                }
+                Ok(500000 + before * 1000 + 100 + rest)
+            }
+            6 => {
+                if seq.next_element_seed(SeqConsumeSeed)?.is_some() {
+                    Err(de::Error::custom("visitor stopped"))
+                } else {
+                    Ok(600000 + before)
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
 const JSON: &str = r#"
 fn probe_code(v: Value) -> u64 {
     match v { .Null => 0, .Bool { field0: _ } => 1, .Number { field0: _ } => 2, .String { field0: s } => 3 + s.len(), .Array { field0: a } => 50 + a.len(), .Object { field0: _ } => 90 }
@@ -144,21 +206,210 @@ fn probe_some(n: u64, refused: bool) -> std.Result<u64, Error> {
     std.Result<u64, Error>.Ok(2000 + n)
 }
 fn probe_refused(v: Value) -> bool { match v { .String { field0: s } => s == "refuse", _ => false } }
+fn witness_length(text: str) -> std.Result<u64, Error> {
+    if text == "refuse" { return std.Result<u64, Error>.Err(probe_refusal()) }
+    std.Result<u64, Error>.Ok(text.len())
+}
+fn witness_value_length(v: Value) -> std.Result<u64, Error> {
+    match v { .String { field0: s } => witness_length(s), _ => std.Result<u64, Error>.Err(probe_refusal()) }
+}
 @derive(Copy)
 pub struct WitnessLength { }
 impl BaTrait_serde_de_DeserializeSeed<u64> for WitnessLength {
     fn deserialize_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<u64, Error> {
-        let text = baCowStrRead(arg1.value)
-        if text == "refuse" { return std.Result<u64, Error>.Err(probe_refusal()) }
-        std.Result<u64, Error>.Ok(text.len())
+        witness_length(baCowStrRead(arg1.value))
     }
+    fn deserialize_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<u64, Error> {
+        witness_length(baCowStrRead(arg1.key))
+    }
+    fn deserialize_serde__de__value__StrDeserializer_____error__Error_(move arg0: Self, move arg1: Ext_serde__de__value__StrDeserializer<Error>) -> std.Result<u64, Error> {
+        witness_length(arg1.value)
+    }
+    fn deserialize_serde__de__value__StringDeserializer_error__Error_(move arg0: Self, move arg1: Ext_serde__de__value__StringDeserializer<Error>) -> std.Result<u64, Error> {
+        witness_length(arg1.value)
+    }
+    fn deserialize__value__Value(move arg0: Self, arg1: Value) -> std.Result<u64, Error> {
+        witness_value_length(arg1)
+    }
+    fn deserialize_value__Value(move arg0: Self, move arg1: Value) -> std.Result<u64, Error> {
+        witness_value_length(arg1)
+    }
+}
+fn seq_probe_error(move text: str) -> Error { error__Error_syntax(ErrorCode.Message { field0: text }, 0, 0) }
+@derive(Copy)
+pub struct SeqConsumeSeed { }
+impl BaTrait_serde_de_DeserializeSeed<()> for SeqConsumeSeed {
+    fn deserialize__value__Value(move arg0: Self, arg1: Value) -> std.Result<(), Error> { .Ok(()) }
+    fn deserialize_value__Value(move arg0: Self, move arg1: Value) -> std.Result<(), Error> { .Ok(()) }
+    fn deserialize_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<(), Error> { .Ok(()) }
+    fn deserialize_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<(), Error> { .Ok(()) }
+    fn deserialize_serde__de__value__StrDeserializer_____error__Error_(move arg0: Self, move arg1: Ext_serde__de__value__StrDeserializer<Error>) -> std.Result<(), Error> { .Ok(()) }
+    fn deserialize_serde__de__value__StringDeserializer_error__Error_(move arg0: Self, move arg1: Ext_serde__de__value__StringDeserializer<Error>) -> std.Result<(), Error> { .Ok(()) }
+}
+@derive(Copy)
+pub struct SeqFailSeed { }
+impl BaTrait_serde_de_DeserializeSeed<()> for SeqFailSeed {
+    fn deserialize__value__Value(move arg0: Self, arg1: Value) -> std.Result<(), Error> { .Err(seq_probe_error("seed failed")) }
+    fn deserialize_value__Value(move arg0: Self, move arg1: Value) -> std.Result<(), Error> { .Err(seq_probe_error("seed failed")) }
+    fn deserialize_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<(), Error> { .Err(seq_probe_error("seed failed")) }
+    fn deserialize_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<(), Error> { .Err(seq_probe_error("seed failed")) }
+    fn deserialize_serde__de__value__StrDeserializer_____error__Error_(move arg0: Self, move arg1: Ext_serde__de__value__StrDeserializer<Error>) -> std.Result<(), Error> { .Err(seq_probe_error("seed failed")) }
+    fn deserialize_serde__de__value__StringDeserializer_error__Error_(move arg0: Self, move arg1: Ext_serde__de__value__StringDeserializer<Error>) -> std.Result<(), Error> { .Err(seq_probe_error("seed failed")) }
+}
+fn seq_consume_count_owned(mut seq: SeqDeserializer) -> std.Result<u64, Error> {
+    let count = 0u64
+    while true {
+        match (try value__de__SeqDeserializer_next_element_seed<(), SeqConsumeSeed>(mut seq, SeqConsumeSeed { })) {
+            .Ok(step) => match step { .Some(_) => { count += 1 }, .None => break },
+            .Err(e) => return .Err(e.value)
+        }
+    }
+    .Ok(count)
+}
+fn seq_consume_count_ref(mut seq: SeqRefDeserializer) -> std.Result<u64, Error> {
+    let count = 0u64
+    while true {
+        match (try value__de__SeqRefDeserializer__de__next_element_seed<(), SeqConsumeSeed>(mut seq, SeqConsumeSeed { })) {
+            .Ok(step) => match step { .Some(_) => { count += 1 }, .None => break },
+            .Err(e) => return .Err(e.value)
+        }
+    }
+    .Ok(count)
+}
+fn seq_probe_owned(mode: u8, mut seq: SeqDeserializer) -> std.Result<u64, Error> {
+    let before = value__de__SeqDeserializer_size_hint(seq).unwrap_or(99)
+    if mode == 0 {
+        let count = match seq_consume_count_owned(mut seq) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let after = value__de__SeqDeserializer_size_hint(seq).unwrap_or(99)
+        return .Ok(100000 + before * 1000 + count * 100 + after)
+    }
+    if mode == 1 {
+        let first = match (try value__de__SeqDeserializer_next_element_seed<(), SeqConsumeSeed>(mut seq, SeqConsumeSeed { })) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e.value)
+        }
+        let middle = value__de__SeqDeserializer_size_hint(seq).unwrap_or(99)
+        return .Ok(200000 + before * 1000 + (match first { .Some(_) => 100, .None => 0 }) + middle)
+    }
+    if mode == 5 {
+        let first = (try value__de__SeqDeserializer_next_element_seed<(), SeqFailSeed>(mut seq, SeqFailSeed { }))
+        match first {
+            .Ok(step) => match step { .Some(_) => (), .None => return .Ok(500000 + before) },
+            .Err(_) => ()
+        }
+        let rest = match seq_consume_count_owned(mut seq) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(500000 + before * 1000 + 100 + rest)
+    }
+    if mode == 6 {
+        let first = match (try value__de__SeqDeserializer_next_element_seed<(), SeqConsumeSeed>(mut seq, SeqConsumeSeed { })) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e.value)
+        }
+        match first {
+            .Some(_) => return .Err(seq_probe_error("visitor stopped")),
+            .None => return .Ok(600000 + before)
+        }
+    }
+    .Err(seq_probe_error("bad probe mode"))
+}
+fn seq_probe_ref(mode: u8, mut seq: SeqRefDeserializer) -> std.Result<u64, Error> {
+    let before = value__de__SeqRefDeserializer__de__size_hint(seq).unwrap_or(99)
+    if mode == 0 {
+        let count = match seq_consume_count_ref(mut seq) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let after = value__de__SeqRefDeserializer__de__size_hint(seq).unwrap_or(99)
+        return .Ok(100000 + before * 1000 + count * 100 + after)
+    }
+    if mode == 1 {
+        let first = match (try value__de__SeqRefDeserializer__de__next_element_seed<(), SeqConsumeSeed>(mut seq, SeqConsumeSeed { })) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e.value)
+        }
+        let middle = value__de__SeqRefDeserializer__de__size_hint(seq).unwrap_or(99)
+        return .Ok(200000 + before * 1000 + (match first { .Some(_) => 100, .None => 0 }) + middle)
+    }
+    if mode == 5 {
+        let first = (try value__de__SeqRefDeserializer__de__next_element_seed<(), SeqFailSeed>(mut seq, SeqFailSeed { }))
+        match first {
+            .Ok(step) => match step { .Some(_) => (), .None => return .Ok(500000 + before) },
+            .Err(_) => ()
+        }
+        let rest = match seq_consume_count_ref(mut seq) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(500000 + before * 1000 + 100 + rest)
+    }
+    if mode == 6 {
+        let first = match (try value__de__SeqRefDeserializer__de__next_element_seed<(), SeqConsumeSeed>(mut seq, SeqConsumeSeed { })) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e.value)
+        }
+        match first {
+            .Some(_) => return .Err(seq_probe_error("visitor stopped")),
+            .None => return .Ok(600000 + before)
+        }
+    }
+    .Err(seq_probe_error("bad probe mode"))
+}
+@derive(Copy)
+pub struct SeqProbe { mode: u8 }
+impl BaTrait_serde_de_Visitor<u64> for SeqProbe {
+    fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<u64, Error> { if arg1 { .Err(seq_probe_error("invalid type: boolean `true`, expected a sequence probe")) } else { .Err(seq_probe_error("invalid type: boolean `false`, expected a sequence probe")) } }
+    fn visit_seq_value__de__SeqDeserializer(move arg0: Self, mut arg1: SeqDeserializer) -> std.Result<u64, Error> { seq_probe_owned(arg0.mode, mut arg1) }
+    fn visit_seq_value__de__SeqRefDeserializer____(move arg0: Self, mut arg1: SeqRefDeserializer) -> std.Result<u64, Error> { seq_probe_ref(arg0.mode, mut arg1) }
+    fn visit_map_value__de__MapDeserializer(move arg0: Self, mut arg1: MapDeserializer) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected map")) }
+    fn visit_map_value__de__MapRefDeserializer____(move arg0: Self, mut arg1: MapRefDeserializer) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected map")) }
+    fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected str")) }
+    fn visit_str_error__Error(move arg0: Self, arg1: str) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected str")) }
+    fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected f64")) }
+    fn visit_i64_error__Error(move arg0: Self, move arg1: i64) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected i64")) }
+    fn visit_i128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected i128")) }
+    fn visit_u128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected u128")) }
+    fn visit_string_error__Error(move arg0: Self, move arg1: str) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected string")) }
+    fn visit_u64_error__Error(move arg0: Self, move arg1: u64) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected u64")) }
+    fn visit_unit_error__Error(move arg0: Self) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected unit")) }
+    fn visit_none_error__Error(move arg0: Self) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected none")) }
+    fn visit_some__value__Value(move arg0: Self, arg1: Value) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected some")) }
+    fn visit_some_value__Value(move arg0: Self, move arg1: Value) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected some")) }
+    fn visit_some_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected some")) }
+    fn visit_newtype_struct__value__Value(move arg0: Self, arg1: Value) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected newtype")) }
+    fn visit_newtype_struct_value__Value(move arg0: Self, move arg1: Value) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected newtype")) }
+    fn visit_newtype_struct_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected newtype")) }
+    fn visit_enum_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected enum")) }
 }
 @derive(Copy)
 pub struct WitnessProbe { }
 impl BaTrait_serde_de_Visitor<u64> for WitnessProbe {
+    fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<u64, Error> { if arg1 { .Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: boolean `true`, expected a probe" }, 0, 0)) } else { .Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: boolean `false`, expected a probe" }, 0, 0)) } }
+    fn visit_seq_value__de__SeqDeserializer(move arg0: Self, mut arg1: SeqDeserializer) -> std.Result<u64, Error> { .Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: sequence, expected a probe" }, 0, 0)) }
+    fn visit_seq_value__de__SeqRefDeserializer____(move arg0: Self, mut arg1: SeqRefDeserializer) -> std.Result<u64, Error> { .Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: sequence, expected a probe" }, 0, 0)) }
+    fn visit_map_value__de__MapDeserializer(move arg0: Self, mut d: MapDeserializer) -> std.Result<u64, Error> {
+        match (try value__de__MapDeserializer_next_key_seed<u64, WitnessLength>(mut d, WitnessLength { })) {
+            .Ok(key) => match key {
+                .Some(k) => match (try value__de__MapDeserializer_next_value_seed<u64, WitnessLength>(mut d, WitnessLength { })) {
+                    .Ok(v) => std.Result<u64, Error>.Ok(k + v),
+                    .Err(e) => std.Result<u64, Error>.Err(e.value)
+                },
+                .None => std.Result<u64, Error>.Ok(0)
+            },
+            .Err(e) => std.Result<u64, Error>.Err(e.value)
+        }
+    }
+    fn visit_map_value__de__MapRefDeserializer____(move arg0: Self, mut d: MapRefDeserializer) -> std.Result<u64, Error> {
+        match (try value__de__MapRefDeserializer__de__next_key_seed<u64, WitnessLength>(mut d, WitnessLength { })) {
+            .Ok(key) => match key {
+                .Some(k) => match (try value__de__MapRefDeserializer__de__next_value_seed<u64, WitnessLength>(mut d, WitnessLength { })) {
+                    .Ok(v) => std.Result<u64, Error>.Ok(k + v),
+                    .Err(e) => std.Result<u64, Error>.Err(e.value)
+                },
+                .None => std.Result<u64, Error>.Ok(0)
+            },
+            .Err(e) => std.Result<u64, Error>.Err(e.value)
+        }
+    }
     fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
+    fn visit_str_error__Error(move arg0: Self, arg1: str) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_i64_error__Error(move arg0: Self, move arg1: i64) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
+    fn visit_i128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
+    fn visit_u128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_string_error__Error(move arg0: Self, move arg1: str) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_u64_error__Error(move arg0: Self, move arg1: u64) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_unit_error__Error(move arg0: Self) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
@@ -207,8 +458,219 @@ fn expect(call: String, want: Result<u64, String>) {
     }
 }
 
+fn borrowed_serialization() {
+    for (text, bad) in [("héy", false), ("x", true)] {
+        let item = Item { text, bad };
+        let value = serde_json::to_value(&item);
+        println!("test \"JSON shared serialization bad={bad}\" {{");
+        println!("    let item = WitnessItem {{ text: {text:?}, bad: {bad} }}");
+        let map = "map__Map_alloc__string__String__value__Value__new()";
+        let get = "map__Map_alloc__string__String__value__Value__get";
+        let newtype = "value__ser__Serializer_serialize_newtype_variant<WitnessItem>(Serializer_2 {}, \"E\", 0, \"V\", item)";
+        match &value {
+            Ok(v) => println!(
+                "    assert match (try {newtype}) {{ .Ok(.Object {{ field0: m }}) => match {get}(m, \"V\") {{ .Some(.String {{ field0: s }}) => s == {:?}, _ => false }}, _ => false }}",
+                v.as_str().unwrap()
+            ),
+            Err(e) => println!(
+                "    assert match (try {newtype}) {{ .Err(e) => witness_message(e) == {:?}, _ => false }}",
+                e.to_string()
+            ),
+        }
+        let vec = "SerializeVec { vec: [] }";
+        let tuple = "SerializeTupleVariant { name: \"V\", vec: [] }";
+        let record = format!("SerializeStructVariant {{ name: \"V\", map: {map} }}");
+        for (i, (method, init, is_map)) in [
+            ("SerializeVec_serialize_element", vec, false),
+            ("SerializeVec_serialize_element_2", vec, false),
+            ("SerializeVec_serialize_field", vec, false),
+            ("SerializeTupleVariant_serialize_field", tuple, false),
+            (
+                "SerializeStructVariant_serialize_field",
+                record.as_str(),
+                true,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (key, elements) = if is_map {
+                ("\"k\", ", "map.map")
+            } else {
+                ("", "vec")
+            };
+            println!("    let out{i} = {init}");
+            let call = format!("value__ser__{method}<WitnessItem>(mut out{i}, {key}item)");
+            match &value {
+                Ok(v) => {
+                    println!("    assert match (try {call}) {{ .Ok(_) => true, _ => false }}");
+                    println!("    assert out{i}.{elements}.len() == 1");
+                    let read = if !is_map {
+                        format!("out{i}.vec[0]")
+                    } else {
+                        format!("({get}(out{i}.map, \"k\") ?? Value.Null)")
+                    };
+                    println!(
+                        "    assert match {read} {{ .String {{ field0: s }} => s == {:?}, _ => false }}",
+                        v.as_str().unwrap()
+                    );
+                }
+                Err(e) => {
+                    println!(
+                        "    assert match (try {call}) {{ .Err(e) => witness_message(e) == {:?}, _ => false }}",
+                        e.to_string()
+                    );
+                    println!("    assert out{i}.{elements}.len() == 0");
+                }
+            }
+        }
+        println!("    assert item.text == {text:?}\n}}");
+    }
+}
+
+fn map_visitors() {
+    struct First;
+    impl<'de> Visitor<'de> for First {
+        type Value = u64;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a string map")
+        }
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<u64, A::Error> {
+            match map.next_key_seed(Length)? {
+                Some(key) => Ok(key + map.next_value_seed(Length)?),
+                None => Ok(0),
+            }
+        }
+    }
+
+    let prefix = "map__Map_alloc__string__String__value__Value__";
+    for (case, entries) in [vec![], vec![("α", "é")], vec![("a", "x"), ("b", "y")], vec![("k", "refuse")]].into_iter().enumerate() {
+        let mut map = serde_json::Map::new();
+        let mut setup = format!("    let m = {prefix}new()\n");
+        for (key, value) in entries {
+            map.insert(key.to_owned(), json!(value));
+            setup.push_str(&format!("    let _ = {prefix}insert(mut m, {key:?}, Value.String {{ field0: {value:?} }})\n"));
+        }
+        for (access, arg) in [("", "move m"), ("__de_", "m")] {
+            macro_rules! check {
+                ($method:ident, $blood:expr $(, $arg:expr)*) => {{
+                    let result = if access.is_empty() {
+                        map.clone().$method($($arg,)* First)
+                    } else {
+                        (&map).$method($($arg,)* First)
+                    };
+                    let name = stringify!($method);
+                    let call = format!("(try {access}{prefix}{name}<u64, WitnessProbe>({arg}, {}WitnessProbe {{ }}))", $blood);
+                    println!("    {{\n{setup}");
+                    match result {
+                        Ok(n) => println!("    assert {call}.ok() == Option<u64>.Some({n})"),
+                        Err(e) => println!("    assert match {call} {{ .Ok(_) => false, .Err(e) => witness_message(e) == {:?} }}", e.to_string()),
+                    }
+                    println!("    }}");
+                }};
+            }
+            println!("test \"map visitor {access}{case}\" {{");
+            check!(deserialize_any, "");
+            if map.len() == 1 && map.contains_key("α") {
+                macro_rules! forwards {
+                    ($($method:ident),*) => { $(check!($method, "");)* };
+                }
+                forwards!(deserialize_bool, deserialize_i8, deserialize_i16, deserialize_i32,
+                    deserialize_i64, deserialize_i128, deserialize_u8, deserialize_u16,
+                    deserialize_u32, deserialize_u64, deserialize_u128, deserialize_f32,
+                    deserialize_f64, deserialize_char, deserialize_str, deserialize_string,
+                    deserialize_bytes, deserialize_byte_buf, deserialize_option, deserialize_unit,
+                    deserialize_seq, deserialize_map, deserialize_identifier);
+                check!(deserialize_unit_struct, "\"X\", ", "X");
+                check!(deserialize_newtype_struct, "\"X\", ", "X");
+                check!(deserialize_tuple, "1, ", 1);
+                check!(deserialize_tuple_struct, "\"X\", 1, ", "X", 1);
+                check!(deserialize_struct, "\"X\", [\"α\"], ", "X", &["α"]);
+            }
+            println!("}}");
+        }
+    }
+}
+
+fn seeded_maps() {
+    map_visitors();
+    struct Pairs;
+    impl<'de> Visitor<'de> for Pairs {
+        type Value = Vec<(u64, u64)>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a map of strings")
+        }
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut result = Vec::new();
+            while let Some(key) = map.next_key_seed(Length)? {
+                result.push((key, map.next_value_seed(Length)?));
+            }
+            Ok(result)
+        }
+    }
+    let map = "map__Map_alloc__string__String__value__Value__";
+    let source = json!({"z": "hé", "ab": ""});
+    let pairs = (&source).deserialize_map(Pairs).unwrap();
+    assert_eq!(pairs, source.deserialize_map(Pairs).unwrap());
+    for (prefix, arg) in [
+        ("value__de__MapDeserializer", "move m"),
+        ("value__de__MapRefDeserializer__de_", "m"),
+    ] {
+        println!("test \"seeded {prefix}\" {{");
+        println!("    let m = {map}new()");
+        for (key, value) in [("z", "hé"), ("ab", "")] {
+            println!("    let _ = {map}insert(mut m, {key:?}, Value.String {{ field0: {value:?} }})");
+        }
+        println!("    let d = {prefix}_new({arg})");
+        let key = format!("(try {prefix}_next_key_seed<u64, WitnessLength>(mut d, WitnessLength {{ }}))");
+        let value = format!("(try {prefix}_next_value_seed<u64, WitnessLength>(mut d, WitnessLength {{ }}))");
+        for (k, v) in &pairs {
+            println!("    assert {key}.ok() == Option<Option<u64>>.Some(Option<u64>.Some({k}u64))");
+            println!("    assert {value}.ok() == Option<u64>.Some({v}u64)");
+        }
+        println!("    assert {key}.ok() == Option<Option<u64>>.Some(Option<u64>.None)");
+        println!("    assert {value}.ok().is_none()\n}}");
+    }
+    println!("test \"seeded enum name\" {{");
+    for name in ["", "α", "refuse"] {
+        let source = json!({name: null});
+        let call = format!("(try value__de__EnumRefDeserializer__de__variant_seed<u64, WitnessLength>(EnumRefDeserializer {{ variant: {name:?}, value: .Some(Value.Null) }}, WitnessLength {{ }}))");
+        match Enum::deserialize(&source) {
+            Ok(Enum(n)) => println!("    assert match {call} {{ .Ok(pair) => pair.0 == {} && pair.1.value.is_some(), .Err(_) => false }}", n - 4000),
+            Err(_) => println!("    assert {call}.ok().is_none()"),
+        }
+        let owned = format!("(try value__de__EnumDeserializer_variant_seed<u64, WitnessLength>(EnumDeserializer {{ variant: {name:?}, value: .Some(Value.Null) }}, WitnessLength {{ }}))");
+        match Enum::deserialize(source) {
+            Ok(Enum(n)) => println!("    assert match {owned} {{ .Ok(pair) => pair.0 == {} && pair.1.value.is_some(), .Err(_) => false }}", n - 4000),
+            Err(_) => println!("    assert {owned}.ok().is_none()"),
+        }
+    }
+    println!("}}");
+}
+
+fn custom_errors() {
+    println!("test \"custom errors preserve message and location\" {{");
+    for (case, text) in ["é at line 12 column 3", "no location", "x at line 1 column 2 at line 3 column 4",
+        "bad at line 9999999999999999999999 column 1", "bad at line 2 column 3x"].iter().enumerate() {
+        let error = <serde_json::Error as de::Error>::custom(text);
+        let line = error.line();
+        let col = error.column();
+        let message = if line == 0 { *text } else { text.rsplit_once(" at line ").unwrap().0 };
+        for (i, method) in ["error__Error_custom", "error__Error_custom_2"].iter().enumerate() {
+            let e = format!("error{case}_{i}");
+            println!("    let {e} = {method}<str>(move {text:?})");
+            println!("    assert {e}.err.line == {line} && {e}.err.column == {col}");
+            println!("    assert match {e}.err.code {{ .Message {{ field0: s }} => s == {message:?}, _ => false }}");
+        }
+    }
+    println!("}}");
+}
+
 pub fn json() {
+    borrowed_serialization();
     println!("{JSON}");
+    seeded_maps();
+    custom_errors();
     println!("test \"JSON witness value options and newtypes\" {{");
     for (v, b) in [
         (json!(null), "Value.Null"),
@@ -395,6 +857,56 @@ pub fn json() {
         }
     }
     println!("}}");
+
+    println!("test \"JSON value sequence deserializer oracle\" {{");
+    let blood_array = |len: usize| match len {
+        0 => "Value.Array { field0: [] }".to_owned(),
+        3 => "Value.Array { field0: [Value.Null, Value.Bool { field0: true }, Value.Null] }".to_owned(),
+        _ => unreachable!(),
+    };
+    for len in [0usize, 3] {
+        for mode in [0u8, 1, 5, 6] {
+            let input = Value::Array(vec![Value::Null; len]);
+            let owned = input
+                .clone()
+                .deserialize_any(SeqProbe { mode })
+                .map_err(|e| e.to_string());
+            let borrowed = (&input)
+                .deserialize_any(SeqProbe { mode })
+                .map_err(|e| e.to_string());
+            assert_eq!(owned, borrowed);
+            let blood_input = blood_array(len);
+            let elements = match len {
+                0 => "[]",
+                3 => "[Value.Null, Value.Bool { field0: true }, Value.Null]",
+                _ => unreachable!(),
+            };
+            for (name, arg, result) in [
+                (
+                    "value__Value_deserialize_any".to_owned(),
+                    format!("move {blood_input}"),
+                    &owned,
+                ),
+                (
+                    "__de_value__Value_deserialize_any".to_owned(),
+                    blood_input.clone(),
+                    &borrowed,
+                ),
+                (
+                    "visit_array".to_owned(),
+                    format!("move {elements}"),
+                    &owned,
+                ),
+                ("visit_array_ref".to_owned(), elements.to_owned(), &borrowed),
+            ] {
+                expect(
+                    format!("{name}<u64, SeqProbe>({arg}, SeqProbe {{ mode: {mode} }})"),
+                    result.clone(),
+                );
+            }
+        }
+    }
+    println!("}}");
 }
 
 // Copies of private functions from image's tga encoder, ico and pnm decoders.
@@ -546,8 +1058,173 @@ fn outcome<T>(call: String, got: image::ImageResult<T>, same: impl Fn(T) -> Stri
     println!("    assert {state}");
 }
 
+fn hdr_readers() {
+    println!("test \"HDR generic readers\" {{");
+    for (i, (data, fail)) in [
+        (&[1, 128, 255, 129][..], 0),
+        (&[], 0),
+        (&[42], 0),
+        (&[1, 2, 3, 4], 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for reader in ["read_byte", "read_rgbe"] {
+            let (mut input, blood) = tape(data, fail);
+            let expected = if reader == "read_byte" {
+                read_byte(&mut input).map(|b| format!("v == {b}"))
+            } else {
+                read_rgbe(&mut input).map(|p| format!("v.c == {:?} && v.e == {}", p.c, p.e))
+            };
+            let name = format!("t{i}_{reader}");
+            println!("    let {name} = {blood}");
+            let call = format!("{reader}<WitnessTape>(mut {name})");
+            match expected {
+                Ok(test) => {
+                    println!("    assert match (try {call}) {{ .Ok(v) => {test}, _ => false }}")
+                }
+                Err(e) => println!(
+                    "    assert match (try {call}) {{ .Err(e) => e.value.kind == .{:?} && e.value.message == {:?}, _ => false }}",
+                    e.kind(),
+                    e.to_string()
+                ),
+            }
+            println!(
+                "    assert {name}.at == {} && {name}.calls == {}",
+                input.at, input.calls
+            );
+        }
+    }
+    println!("}}");
+}
+
+fn farbfeld_read_image() {
+    use image::ImageDecoder;
+    use image::codecs::farbfeld::FarbfeldDecoder;
+    use std::io::Cursor;
+
+    let pixel = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let mut encoded = b"farbfeld".to_vec();
+    encoded.extend_from_slice(&1u32.to_be_bytes());
+    encoded.extend_from_slice(&1u32.to_be_bytes());
+    encoded.extend_from_slice(&pixel);
+    let mut decoder = FarbfeldDecoder::new(Cursor::new(&encoded)).unwrap();
+    let mut rust_buf = vec![0u8; 8];
+    decoder.read_image(&mut rust_buf).unwrap();
+    let expected = [2u8, 1, 4, 3, 6, 5, 8, 7];
+    assert_eq!(rust_buf, expected);
+
+    let list = |data: &[u8]| {
+        data.iter()
+            .map(|byte| format!("{byte}u8"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    println!("test \"farbfeld read image result equality\" {{");
+    println!(
+        "    let decoder = FarbfeldDecoder<WitnessTape> {{ width: 1, height: 1, reader: WitnessTape {{ data: [{}], at: 0, calls: 0, fail_at: 4294967295 }} }}",
+        list(&pixel)
+    );
+    println!("    let buf: Vec<u8> = [{}]", list(&[0u8; 8]));
+    println!("    assert match (try codecs__farbfeld__FarbfeldDecoder_R__read_image<WitnessTape>(mut decoder, mut buf)) {{ .Ok(_) => true, .Err(_) => false }}");
+    println!("    assert buf == [{}]", list(&expected));
+    println!("    assert decoder.reader.at == 8 && decoder.reader.calls == 1");
+    println!("}}\n");
+}
+
+fn webp_metadata_setters() {
+    use image::codecs::webp::{WebPDecoder, WebPEncoder};
+    use image::{ExtendedColorType, ImageDecoder, ImageEncoder};
+    use std::io::Cursor;
+
+    let icc = vec![1u8, 2, 3];
+    let exif = vec![4u8, 5, 6, 7];
+    let first_xmp = vec![9u8];
+    let xmp = b"<x:xmpmeta/>".to_vec();
+
+    // Prove against the real codec that these setters store replacement
+    // metadata which survives in the encoded container. The Blood assertions
+    // below inspect the same structural encoder state directly.
+    let mut output = Cursor::new(Vec::new());
+    {
+        let mut encoder = WebPEncoder::new_lossless(&mut output);
+        encoder.set_icc_profile(icc.clone()).unwrap();
+        encoder.set_exif_metadata(exif.clone()).unwrap();
+        encoder.set_xmp_metadata(first_xmp.clone()).unwrap();
+        encoder.set_xmp_metadata(xmp.clone()).unwrap();
+        encoder
+            .write_image(&[255, 0, 0, 255], 1, 1, ExtendedColorType::Rgba8)
+            .unwrap();
+    }
+    let data = output.into_inner();
+    let mut decoder = WebPDecoder::new(Cursor::new(&data)).unwrap();
+    assert_eq!(decoder.icc_profile().unwrap(), Some(icc.clone()));
+    assert_eq!(decoder.exif_metadata().unwrap(), Some(exif.clone()));
+    assert_eq!(decoder.xmp_metadata().unwrap(), Some(xmp.clone()));
+
+    println!("test \"webp metadata setters\" {{");
+    println!("    let encoder = WebPEncoder<WitnessTape> {{ inner: Ext_image_webp__WebPEncoder<WitnessTape> {{ writer: WitnessTape {{ data: [], at: 0, calls: 0, fail_at: 4294967295 }}, icc_profile: [], exif_metadata: [], xmp_metadata: [], params: Ext_image_webp__EncoderParams {{ use_predictor_transform: true, use_lossy: false, lossy_quality: 95 }} }} }}");
+    println!("    assert match (try codecs__webp__encoder__WebPEncoder_W__set_icc_profile<WitnessTape>(mut encoder, {icc:?})) {{ .Ok(_) => true, .Err(_) => false }}");
+    println!("    assert match (try codecs__webp__encoder__WebPEncoder_W__set_exif_metadata<WitnessTape>(mut encoder, {exif:?})) {{ .Ok(_) => true, .Err(_) => false }}");
+    println!("    assert match (try codecs__webp__encoder__WebPEncoder_W__set_xmp_metadata<WitnessTape>(mut encoder, {first_xmp:?})) {{ .Ok(_) => true, .Err(_) => false }}");
+    println!("    assert match (try codecs__webp__encoder__WebPEncoder_W__set_xmp_metadata<WitnessTape>(mut encoder, {xmp:?})) {{ .Ok(_) => true, .Err(_) => false }}");
+    println!("    assert encoder.inner.icc_profile == {icc:?}");
+    println!("    assert encoder.inner.exif_metadata == {exif:?}");
+    println!("    assert encoder.inner.xmp_metadata == {xmp:?}");
+    println!("}}\n");
+}
+
+fn png_xmp_metadata() {
+    use image::ImageEncoder;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+
+    println!("test \"png xmp utf8 metadata\" {{");
+    for (case, input) in [
+        b"<x:xmpmeta/>".as_slice(),
+        "héllo🙂".as_bytes(),
+        &[0xff],
+        &[b'a', 0xe1, 0x80],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (writer, blood_writer) = tape(&[], u32::MAX);
+        let mut encoder = PngEncoder::new_with_quality(
+            writer,
+            CompressionType::Fast,
+            FilterType::Adaptive,
+        );
+        let result = encoder.set_xmp_metadata(input.to_vec());
+        println!("    let xmp{case}: Vec<u8> = {input:?}");
+        println!("    let encoder{case} = codecs__png__PngEncoder_W__new_with_quality<WitnessTape>({blood_writer}, CompressionType.Fast, FilterType_2.Adaptive)");
+        match result {
+            Ok(()) => {
+                let text = std::str::from_utf8(input).expect("valid xmp");
+                println!("    assert match (try codecs__png__PngEncoder_W__set_xmp_metadata<WitnessTape>(mut encoder{case}, xmp{case})) {{");
+                println!("        .Ok(_) => match encoder{case}.xmp_metadata {{ .Some(text) => text == {text:?}, .None => false }},");
+                println!("        .Err(_) => false");
+                println!("    }}");
+            }
+            Err(error) => {
+                let image::error::UnsupportedErrorKind::GenericFeature(message) = &error.kind() else {
+                    panic!("unexpected xmp error kind")
+                };
+                println!("    assert match (try codecs__png__PngEncoder_W__set_xmp_metadata<WitnessTape>(mut encoder{case}, xmp{case})) {{");
+                println!("        .Err(e) => match e.value.kind {{ .GenericFeature {{ field0: message }} => message == {message:?}, _ => false }},");
+                println!("        .Ok(_) => false");
+                println!("    }}");
+            }
+        }
+    }
+    println!("}}\n");
+}
+
 pub fn image() {
     println!("{IMAGE}");
+    farbfeld_read_image();
+    webp_metadata_setters();
+    png_xmp_metadata();
+    hdr_readers();
     println!("test \"image chunk swizzles and color conversion\" {{");
     // `reverse_encoding_in_output` is private: the goldens use its two calls.
     let swizzle = |pixels: &mut [u8], width: usize| {

@@ -90,13 +90,33 @@ test "coverage map visitor unit through deserialize" {
 @derive(Copy)
 pub struct CowProbeVisitor { }
 impl BaTrait_serde_de_Visitor<u64> for CowProbeVisitor {
+    fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<u64, Error> {
+        std.Result<u64, Error>.Ok(if arg1 { 71 } else { 70 })
+    }
+    fn visit_seq_value__de__SeqDeserializer(move arg0: Self, mut arg1: SeqDeserializer) -> std.Result<u64, Error> {
+        std.Result<u64, Error>.Ok(6000 + value__de__SeqDeserializer_size_hint(arg1).unwrap_or(0))
+    }
+    fn visit_seq_value__de__SeqRefDeserializer____(move arg0: Self, mut arg1: SeqRefDeserializer) -> std.Result<u64, Error> {
+        std.Result<u64, Error>.Ok(6000 + value__de__SeqRefDeserializer__de__size_hint(arg1).unwrap_or(0))
+    }
+    fn visit_map_value__de__MapDeserializer(move arg0: Self, mut d: MapDeserializer) -> std.Result<u64, Error> {.Ok(value__de__MapDeserializer_size_hint(d).unwrap_or(0))}
+    fn visit_map_value__de__MapRefDeserializer____(move arg0: Self, mut d: MapRefDeserializer) -> std.Result<u64, Error> {.Ok(value__de__MapRefDeserializer__de__size_hint(d).unwrap_or(0))}
     fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<u64, Error> {
         std.Result<u64, Error>.Ok(1000 + arg1.len())
+    }
+    fn visit_str_error__Error(move arg0: Self, arg1: str) -> std.Result<u64, Error> {
+        std.Result<u64, Error>.Ok(1500 + arg1.len())
     }
     fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<u64, Error> {
         std.Result<u64, Error>.Ok(0)
     }
     fn visit_i64_error__Error(move arg0: Self, move arg1: i64) -> std.Result<u64, Error> {
+        std.Result<u64, Error>.Ok(0)
+    }
+    fn visit_i128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<u64, Error> {
+        std.Result<u64, Error>.Ok(0)
+    }
+    fn visit_u128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<u64, Error> {
         std.Result<u64, Error>.Ok(0)
     }
     fn visit_string_error__Error(move arg0: Self, move arg1: str) -> std.Result<u64, Error> {

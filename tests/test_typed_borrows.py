@@ -35,6 +35,92 @@ class TypedBorrowTranslation(unittest.TestCase):
         self.assertEqual(report["parser"], "rustc_driver")
         return report, {f["name"]: f for f in report["functions"]}
 
+    def test_static_text_fields_copy_by_value(self):
+        source = self.root / "static_text.rs"
+        source.write_text(r'''
+#[derive(Clone, Copy)]
+pub struct Key(pub &'static str);
+pub struct Entry<T> { pub key: Key, pub rank: T }
+impl<T> Entry<T> {
+    pub const fn new(name: &'static str, rank: T) -> Self {
+        Entry { key: Key(name), rank }
+    }
+    pub fn key(&self) -> Key { self.key }
+}
+#[derive(Clone, Copy)]
+pub struct Labels { pub names: [&'static str; 2] }
+#[derive(Clone, Copy)]
+pub struct Catalog { pub labels: Labels, pub metadata: (Key, u8) }
+#[derive(Clone, Copy)]
+pub struct Codes { pub values: [u8; 2] }
+
+pub fn maybe(s: &str) -> Option<&str> {
+    if s.is_empty() { None } else { Some(s) }
+}
+
+pub fn make(names: [&'static str; 2]) -> Labels { Labels { names } }
+pub fn pair(k: Key, labels: Labels) -> Catalog { Catalog { labels, metadata: (k, 5) } }
+pub fn rename(labels: &mut Labels, name: &'static str) { labels.names[0] = name; }
+pub fn twice(labels: Labels) -> [Labels; 2] { [labels; 2] }
+pub fn accept(labels: Labels) -> Result<Labels, u8> { Ok(labels) }
+fn pick(n: &mut u8) -> &'static str { *n += 1; if *n == 1 { "é" } else { "" } }
+pub fn probe(rank: u8) -> u64 {
+    let mut n = 0;
+    let item = Entry::new(pick(&mut n), rank);
+    let labels = make([item.key().0, pick(&mut n)]);
+    let table = pair(item.key(), labels);
+    let mut copy = table.labels;
+    rename(&mut copy, "abc");
+    (copy.names[0].len() + labels.names[0].len() + table.labels.names[0].len()
+        + table.labels.names[1].len() + table.metadata.0.0.len()) as u64
+        + item.rank as u64 + n as u64
+}
+''')
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges", "--count", "40")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["probe"])
+        self.assertEqual(report["verified_samples"], 40)
+        module = port / "module.blood"
+        blood = module.read_text()
+        self.assertIn("@derive(Copy)\npub struct Codes", blood)
+        (port / "behavior.blood").write_text('''namespace baport
+
+test "empty text returns a fresh None" {
+    assert maybe("").is_none()
+    assert maybe("ok").is_some()
+}
+
+test "generic constructor and borrowed getter own the text" {
+    let item = Entry_T__new<u8>("雪", 4)
+    assert Entry_T__key<u8>(item).field0 == "雪"
+    assert item.key.field0 == "雪" && item.rank == 4
+}
+
+test "copies have independent array storage" {
+    let table = make(["red", "blue"])
+    let copies = twice(table)
+    rename(mut copies[0], "")
+    assert copies[0].names[0] == "" && copies[1].names[0] == "red"
+    let accepted = match (try accept(table)) {
+        .Ok(got) => got.names[1] == "blue",
+        .Err(_) => false,
+    }
+    assert accepted
+    assert table.names[0] == "red"
+}
+''')
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
+        # Restore the two original errors and require both diagnostics.
+        broken = blood.replace("field0: (name).clone()", "field0: name")
+        module.write_text(broken.replace("pub struct Labels", "@derive(Copy)\npub struct Labels"))
+        for command in ("check", "test"):
+            result = subprocess.run(["blood", command], cwd=port, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            for error in ("moved_read_param", "invalid_copy"):
+                self.assertIn(error, result.stdout + result.stderr)
+
     def test_match_string_and_bytes_views(self):
         source = self.root / "match_views.rs"
         source.write_text(r'''
@@ -254,6 +340,182 @@ pub fn label_len(n: i32) -> i32 {
         self.assertIn("pub struct CopyLabel { text: str }", blood)
         self.assertIn("text: (text).clone()", blood)
 
+    def test_option_deref_and_defaults(self):
+        source = self.root / "options.rs"
+        source.write_text("""
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+fn borrowed<T>(src: &Option<Vec<T>>) -> Option<&[T]> { src.as_deref() }
+fn count<T>(src: &Option<Vec<T>>) -> usize { src.as_deref().unwrap_or_default().len() }
+fn text(src: &Option<String>) -> Option<&str> { Option::as_deref(src) }
+fn text_or_empty(src: &Option<String>) -> &str { src.as_deref().unwrap_or_default() }
+fn values<T>(src: Option<Vec<T>>) -> Vec<T> { src.unwrap_or_default() }
+fn inner<T>(src: Option<Option<T>>) -> Option<T> { src.unwrap_or_default() }
+
+pub fn strings(n: u32) -> u32 {
+    let owner = if n & 1 == 0 { Some(String::from("éñ")) } else { None };
+    let seen = text(&owner);
+    let size = text_or_empty(&owner).len();
+    let tag = if seen.unwrap_or_default() == "éñ" { 1 } else { 2 };
+    let mut moved = owner.unwrap_or_default();
+    moved.push_str("xyz");
+    size as u32 * 100 + moved.len() as u32 * 10 + tag
+}
+
+pub fn slices(n: u32) -> u32 {
+    let owner: Option<Vec<u16>> = if n & 1 == 0 { Some(vec![3, 900]) } else { None };
+    let part = borrowed(&owner);
+    let first = match part { Some(s) => s[0], None => 0 };
+    let data = owner.as_deref().unwrap_or_default();
+    let last = if data.is_empty() { 7 } else { data[1] };
+    let len = count(&owner);
+    let mut moved = owner.unwrap_or_default();
+    moved.push(11);
+    first as u32 * 1000 + last as u32 * 10 + moved.len() as u32 + len as u32
+}
+
+fn names(s: &Option<Vec<String>>) -> Option<&[String]> { s.as_deref() }
+pub fn words(n: u32) -> u32 {
+    let mut owner = if n & 1 == 0 { Some(vec![String::from("abc"), String::from("é")]) } else { None };
+    let size = match names(&owner) { Some(x) => x[1].len(), None => 9 };
+    let length = owner.as_deref().unwrap_or_default().len();
+    let moved = owner.take().unwrap_or_default();
+    size as u32 + length as u32 * 10 + moved.len() as u32 * 100
+}
+
+fn next(calls: &mut usize) -> usize { *calls += 1; 0 }
+fn choose(calls: &mut usize, n: u32) -> Option<u16> {
+    *calls += 1;
+    if n & 1 == 0 { Some(301) } else { None }
+}
+pub fn effects(n: u32) -> u32 {
+    let mut calls = 0;
+    let fields = [Some(String::from("é"))];
+    let size = fields[next(&mut calls)].as_deref().unwrap_or_default().len();
+    let got = choose(&mut calls, n).unwrap_or_default();
+    let literal = Some(vec![1, 2, 3]).as_deref().unwrap_or_default().len();
+    calls as u32 * 1000 + size as u32 * 10 + got as u32 + literal as u32
+}
+pub fn ordered(n: u32) -> u32 {
+    let mut order = 0;
+    let source = Some(vec![11, 900]);
+    let items = ({ order += 1; Option::as_deref })({ order *= 3; &source });
+    let fallback = ({ order += 1; Option::unwrap_or_default })({ order *= 2; Some(70000) });
+    order + fallback + items.unwrap_or_default()[1] + (n & 3)
+}
+
+#[derive(Default)]
+struct Params { scale: u16, flag: bool }
+pub fn defaults(n: u32) -> u32 {
+    let item = if n & 1 == 0 { Some(Params { scale: 19, flag: true }) } else { None };
+    let got = item.unwrap_or_default();
+    let pair = Option::<(u16, bool)>::None.unwrap_or_default();
+    let array = Option::<[u32; 2]>::None.unwrap_or_default();
+    let nested = Option::unwrap_or_default(Some(Some(37)));
+    got.scale as u32 + got.flag as u32 + pair.0 as u32 + pair.1 as u32
+        + array[0] + nested.unwrap_or_default()
+}
+
+pub fn containers(n: u32) -> u32 {
+    let mut map = HashMap::new();
+    map.insert(9u32, n);
+    let mut set = HashSet::new();
+    set.insert(9u32);
+    let got = (if n & 1 == 0 { Some(map) } else { None }).unwrap_or_default();
+    let seen = (if n & 2 == 0 { Some(set) } else { None }).unwrap_or_default();
+    let keys = Option::<BTreeMap<u32, u32>>::None.unwrap_or_default();
+    (got.len() + seen.len() * 2 + keys.len() * 4) as u32
+}
+
+fn boxed(s: &Option<Box<[u32]>>) -> Option<&[u32]> { s.as_deref() }
+fn number(s: &Option<Box<u32>>) -> Option<&u32> { s.as_deref() }
+fn reference(s: Option<&str>) -> usize { s.as_deref().unwrap_or_default().len() }
+pub fn extras(n: u32) -> u32 {
+    let vector = if n & 1 == 0 { Some(vec![7, 9].into_boxed_slice()) } else { None };
+    let size = boxed(&vector).unwrap_or_default().len();
+    let v = Some(Box::new(3));
+    let first = match number(&v) { Some(x) => *x, None => 9 };
+    size as u32 + first + reference(Some("é")) as u32
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        symbols = [
+            "strings", "slices", "words", "effects", "ordered", "defaults", "containers", "extras",
+        ]
+        self.assertCountEqual(report["verified_symbols"], symbols)
+        self.assertEqual(report["verified_samples"], len(symbols) * 32)
+        for path in port.glob("?*.blood"):
+            self.assertNotIn("assert false", path.read_text())
+        # Exercise the generic declarations even when the Rust caller uses a specialization.
+        with (port / "module.blood").open("a") as module:
+            module.write("""
+test "generic option methods" {
+    let xs: Option<Vec<u16>> = .Some([3, 900])
+    let missing: Option<Vec<u16>> = .None
+    let empty: Option<Vec<u16>> = .Some([])
+    assert match borrowed(xs) { .Some(items) => items[1] == 900, .None => false }
+    assert borrowed(missing).is_none()
+    assert borrowed(empty).is_some()
+    assert count(xs) == 2
+    assert count(missing) == 0
+    assert values(move xs).len() == 2
+    assert values(move missing).len() == 0
+    let texts: Option<Vec<str>> = .Some(["a", "b"])
+    let words = values(move texts)
+    assert words[1] == "b"
+    let nested: Option<Option<str>> = .Some(.Some("hello"))
+    let absent: Option<Option<str>> = .None
+    assert inner(move nested).unwrap_or("no") == "hello"
+    assert inner(move absent).is_none()
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_option_deref_and_default_reject_unproven_behavior(self):
+        source = self.root / "unsafe_options.rs"
+        source.write_text("""
+#![feature(default_field_values)]
+use std::cell::Cell;
+struct Custom(String);
+impl std::ops::Deref for Custom {
+    type Target = str;
+    fn deref(&self) -> &str { "other" }
+}
+impl Default for Custom { fn default() -> Self { Custom(String::from("handwritten")) } }
+#[derive(Default)]
+struct Nested { item: Custom }
+#[derive(Default)]
+struct Explicit { data: u32 = 19 }
+struct Fake { data: u32 }
+#[automatically_derived]
+impl Default for Fake { fn default() -> Self { Fake { data: 77 } } }
+
+fn manual(x: Option<Custom>) -> Custom { x.unwrap_or_default() }
+fn nested(x: Option<Nested>) -> Nested { x.unwrap_or_default() }
+fn fake(x: Option<Fake>) -> u32 { x.unwrap_or_default().data }
+fn explicit(x: Option<Explicit>) -> u32 { x.unwrap_or_default().data }
+fn generic_default<T: Default>(x: Option<T>) -> T { x.unwrap_or_default() }
+fn manual_deref(x: &Option<Custom>) -> usize { x.as_deref().unwrap_or_default().len() }
+fn manual_static(x: &Option<Custom>) -> usize { Option::as_deref(x).unwrap_or_default().len() }
+fn interior(x: &Option<Vec<Cell<u32>>>) -> bool { x.as_deref().is_some() }
+fn mutable(x: Option<&mut [u32]>) -> usize { x.unwrap_or_default().len() }
+fn escaping(x: Option<&[u32]>) -> &[u32] { x.unwrap_or_default() }
+fn store<'a>(slot: &mut Option<&'a [u32]>, x: Option<&'a [u32]>) {
+    *slot = Some(x.unwrap_or_default());
+}
+pub fn baseline(n: u32) -> u32 { n }
+""")
+        report, items = self.translate(source, self.root / "port")
+        self.assertEqual(report["blocked"], 11)
+        for name in [
+            "manual", "nested", "fake", "explicit", "generic_default", "mutable", "escaping", "store",
+        ]:
+            self.assertIn("Option::unwrap_or_default", items[name]["todo"], name)
+        for name in ["manual_deref", "manual_static", "interior"]:
+            self.assertIn("Option::as_deref", items[name]["todo"], name)
+
     def test_option_snapshots_and_slice_accessors(self):
         source = self.root / "option_snapshots.rs"
         source.write_text(r'''
@@ -392,8 +654,10 @@ pub fn probe(x: u32) -> u32 {
     let pair = match map.get_key_value("z") { Some(pair) => pair.0.len() as u32 + *pair.1, None => 0 };
     let missing = map.contains_key("missing") as u32;
     let removed = map.remove("a").unwrap_or(0);
+    let entry = match map.remove_entry("z") { Some((key, value)) => key.len() as u32 + value, None => 0 };
+    let absent_entry = map.remove_entry("missing").is_none() as u32;
     let absent = map.remove("missing").is_none() as u32;
-    found + pair * 10 + missing * 100 + removed * 1000 + absent * 10000 + map.len() as u32
+    found + pair * 10 + missing * 100 + removed * 1000 + absent * 10000 + entry * 100000 + absent_entry * 1000000 + map.len() as u32
 }
 ''')
         report, items = self.translate(
@@ -403,6 +667,59 @@ pub fn probe(x: u32) -> u32 {
         self.assertEqual(report["verified_symbols"], ["probe"])
         self.assertEqual(report["verified_samples"], 32)
         self.assertIsNone(items["probe"]["todo"])
+
+    def test_static_slice_returns_with_elided_receiver_lifetime(self):
+        source = self.root / "static_slices.rs"
+        source.write_text(r'''
+pub struct Item;
+pub trait Catalog {
+    fn labels(&self) -> &[&'static str] { &[] }
+    fn titles(&self, x: u32) -> &[&'static str] {
+        if x == 0 { return &[]; }
+        match x % 2 { 0 => &["red"], _ => &["blue", "green"] }
+    }
+}
+impl Catalog for Item {}
+static TABLE: [u8; 2] = [5, 9];
+pub fn lookup(_item: &Item) -> &[u8] { &TABLE }
+pub fn bytes(flag: bool) -> &'static [u8] { if flag { b"ab" } else { &[7; 3] } }
+pub fn fixed() -> &'static [&'static str] { &["fixed"] }
+pub fn borrowed<'a>(xs: &'a [&'static str]) -> &'a [&'static str] { xs }
+pub fn cells() -> &'static [std::cell::Cell<u8>] { &[] }
+pub fn mutable_elements() -> &'static [&'static mut u32] { &[] }
+pub fn measure(x: u32) -> u32 {
+    let item = Item;
+    let titles = item.titles(x);
+    let len = if titles.is_empty() { 0 } else { titles[0].len() };
+    (item.labels().len() + titles.len() * 10 + len + fixed()[0].len()) as u32
+        + bytes(x % 2 == 0)[1] as u32 + lookup(&item)[(x % 2) as usize] as u32
+}
+''')
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges", "--count", "40")
+        self.assertEqual(report["verified_symbols"], ["measure"])
+        self.assertEqual(report["verified_samples"], 40)
+        self.assertEqual(report["blocked"], 2)
+        for name in ["cells", "mutable_elements"]:
+            self.assertEqual(items[name]["todo"], "escaping borrow")
+        self.assertIn("fn borrowed(xs: [str]) -> [str]", (port / "module.blood").read_text())
+        (port / "static_test.blood").write_text('''namespace baport
+test "static slice storage" {
+    let item = Item {}
+    let empty: Vec<str> = labels<Item>(item)
+    assert empty.len() == 0
+    assert titles<Item>(item, 0).len() == 0
+    assert titles<Item>(item, 2)[0] == "red"
+    let many: Vec<str> = titles<Item>(item, 1)
+    assert many.len() == 2 && many[0] == "blue" && many[1] == "green"
+    assert fixed()[0] == "fixed"
+    assert bytes(true)[1] == 98 && bytes(false)[2] == 7
+    assert lookup(item)[0] == 5
+    let input: [str; 2] = ["caller", "input"]
+    assert borrowed(input)[1] == "input"
+}
+''')
+        subprocess.run(["blood", "test"], cwd=port, check=True)
 
     def test_forwarded_input_slices_and_temporary_negative(self):
         source = self.root / "forwarded_slices.rs"
@@ -521,7 +838,7 @@ impl MutableData {
             "pub fn ImageData_flat_u8(this: ImageData) -> Option<Flat<Vec<u8>>>",
             blood,
         )
-        self.assertIn("samples: ((pixels_ba11)[..]).to_vec()", blood)
+        self.assertIn("samples: ((pixels)[..]).to_vec()", blood)
 
     def test_composite_snapshots_copy_received_references(self):
         source = self.root / "received_references.rs"
@@ -681,6 +998,12 @@ fn mutq<'a>(w: &'a mut W) -> QM<'a> { QM { w } }
 fn cellq<'a>(w: &'a Cell<u32>) -> QC<'a> { QC { w } }
 fn copyq<'a>(w: &'a W) -> CopyQ<'a> { CopyQ { w } }
 pub fn run_q(n: i32) -> i32 { let w = W { x: vec![n, 2] }; useq(idq(makeq(&w))) ^ useqr(&makeq(&w)) ^ localq(&w) }
+pub fn read_copy(n: i32) -> i32 {
+    let w = W { x: vec![n, 2] };
+    let q = copyq(&w);
+    let other = q;
+    if other.w.x[1] == 2 { q.w.x[0] } else { 0 }
+}
 ''')
         report, items = self.translate(
             source,
@@ -690,14 +1013,14 @@ pub fn run_q(n: i32) -> i32 { let w = W { x: vec![n, 2] }; useq(idq(makeq(&w))) 
             "--count",
             "4",
         )
-        self.assertEqual(report["verified_samples"], 4)
-        self.assertEqual(report["verified_symbols"], ["run_q"])
-        for name in ["makeq", "idq", "useq", "useqr", "localq"]:
+        self.assertEqual(report["verified_samples"], 8)
+        self.assertEqual(report["verified_symbols"], ["run_q", "read_copy"])
+        for name in ["makeq", "idq", "useq", "useqr", "localq", "copyq", "read_copy"]:
             self.assertIsNone(items[name]["todo"])
         self.assertEqual(items["mutq"]["todo"], "loan wrapper return")
         self.assertEqual(items["cellq"]["todo"], "unsupported item QC")
-        self.assertEqual(items["copyq"]["todo"], "unsupported item CopyQ")
         blood = (self.root / "port/port.blood").read_text()
         blood += (self.root / "port/module.blood").read_text()
         self.assertIn("pub struct Q { w: W }", blood)
+        self.assertIn("pub struct CopyQView { w: W }", blood)
         self.assertIn("w: (w).clone()", blood)

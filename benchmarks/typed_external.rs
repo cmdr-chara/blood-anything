@@ -80,6 +80,30 @@ pub fn imageproc() {
 }
 
 pub fn rust() {
+    let field = Rc::new(CustomFiniteField::new(17, 3));
+    let rhs = CustomComplexNumber::new(2, 4, field.clone());
+    let mut lhs = CustomComplexNumber::new(5, 6, field.clone());
+    let constructor = "math__quadratic_residue__CustomComplexNumber";
+    println!("test \"shared field after mutation and move\" {{");
+    println!("    let field = math__quadratic_residue__CustomFiniteField_new(17, 3)");
+    println!("    let lhs = {constructor}_new(5, 6, field.clone())");
+    println!("    let rhs = {constructor}_new(2, 4, field.clone())");
+    lhs.mult_other(&rhs);
+    println!("    {constructor}_mult_other(mut lhs, rhs)");
+    println!("    assert lhs.real == {}u64 && lhs.imag == {}u64", lhs.real, lhs.imag);
+    lhs.mult_self();
+    println!("    {constructor}_mult_self(mut lhs)");
+    println!("    assert lhs.real == {}u64 && lhs.imag == {}u64", lhs.real, lhs.imag);
+    for exponent in [0, 1, 6, 11] {
+        let expected = CustomComplexNumber::fast_power(rhs.clone(), exponent);
+        assert!(Rc::ptr_eq(&field, &expected.f));
+        println!("    let result{exponent} = {constructor}_fast_power(rhs.clone(), {exponent})");
+        println!("    assert result{exponent}.real == {}u64", expected.real);
+        println!("    assert result{exponent}.imag == {}u64", expected.imag);
+        println!("    assert result{exponent}.f.modulus == {}u64", expected.f.modulus);
+    }
+    println!("    assert rhs.real == {}u64 && rhs.imag == {}u64", rhs.real, rhs.imag);
+    println!("}}");
     println!("test \"external Wrapping division\" {{");
     for n in [0u64, 1, u32::MAX as u64, u32::MAX as u64 + 1, u64::MAX] {
         let (low, high) = divide_u64(n);
@@ -432,10 +456,11 @@ fn reader_options() {
         },
         spec_compliance: MirrorSpec::Lenient,
     };
+    assert!(matches!(mirror.require_format(), Err(image::ImageError::Unsupported(_))));
     mirror.set_format(image::ImageFormat::Png);
     assert!(matches!(
-        mirror.format,
-        Some(MirrorFormat::BuiltIn(image::ImageFormat::Png))
+        mirror.require_format(),
+        Ok(MirrorFormat::BuiltIn(image::ImageFormat::Png))
     ));
     mirror.clear_format();
     assert!(mirror.format.is_none());
@@ -457,9 +482,12 @@ fn reader_options() {
     );
     println!("        spec_compliance: SpecCompliance.Lenient");
     println!("    }}");
+    let require = "try io__image_reader_type__ImageReaderOptions_R__require_format<CopyReader>(mut o)";
+    println!("    assert match ({require}) {{ .Err(e) => e.value is .Unsupported, _ => false }}");
     println!(
         "    io__image_reader_type__ImageReaderOptions_R__set_format<CopyReader>(mut o, ImageFormat.Png)"
     );
+    println!("    assert match ({require}) {{ .Ok(f) => match f {{ .BuiltIn {{ field0: kind }} => kind is .Png, _ => false }}, _ => false }}");
     println!(
         "    assert match o.format {{ .Some(f) => match f {{ .BuiltIn {{ field0: format }} => format is .Png, _ => false }}, .None => false }}"
     );

@@ -50,6 +50,9 @@ fn ratio(n: u32) -> Ratio {
 fn denominator(n: u32) -> u32 {
     ratio(n).denom.get()
 }
+fn quotient_and_remainder(r: Ratio) -> u32 {
+    (r.numer / r.denom) ^ (r.numer % r.denom)
+}
 fn identity(value: NonZeroU32) -> NonZeroU32 {
     value
 }
@@ -65,7 +68,8 @@ fn once(n: u32) -> u32 {
     x + value.get()
 }
 pub fn run(n: u32) -> u32 {
-    (denominator(n) ^ identity(NonZeroU32::MIN).get()).wrapping_add(once(n)).wrapping_add(constants())
+    (denominator(n) ^ identity(NonZeroU32::MIN).get() ^ quotient_and_remainder(ratio(n)))
+        .wrapping_add(once(n)).wrapping_add(constants())
 }
 """)
         report, items = self.translate(source, self.root / "port", "--verify", "--edges")

@@ -4,12 +4,12 @@ The [reproduction script](external.py) extracts the original function bodies fro
 
 | Project | Export | Rust direct, ns/call | Blood via Rust FFI, ns/call |
 | --- | --- | ---: | ---: |
-| [TheAlgorithms/Rust](https://github.com/TheAlgorithms/Rust/tree/976f1cdcdab3fab85301c38b28c28e6c5c503e9a/src/math) | square_pyramidal_number | 1.75 | 18.87 |
-| TheAlgorithms/Rust | dynamic_lucas_number | 2.97 | 20.80 |
-| TheAlgorithms/Rust | signum | 1.64 | 20.15 |
-| [imageproc](https://github.com/image-rs/imageproc/blob/f28465ed1dcf35c55f9a7ebf2b22033bed168354/src/haar.rs) | number_of_haar_features | 9.43 | 21.46 |
+| [TheAlgorithms/Rust](https://github.com/TheAlgorithms/Rust/tree/976f1cdcdab3fab85301c38b28c28e6c5c503e9a/src/math) | square_pyramidal_number | 1.74 | 17.99 |
+| TheAlgorithms/Rust | dynamic_lucas_number | 3.35 | 19.84 |
+| TheAlgorithms/Rust | signum | 1.47 | 21.75 |
+| [imageproc](https://github.com/image-rs/imageproc/blob/f28465ed1dcf35c55f9a7ebf2b22033bed168354/src/haar.rs) | number_of_haar_features | 7.82 | 22.10 |
 
-All 512 sampled comparisons passed on Linux x86-64. The 128 input vectors per function use seed 42, small integer values and repetitions. The signum case uses integer-valued floats. These runs do not cover the full numeric domain.
+All 512 sampled comparisons passed on Linux x86-64 with Blood 0.0.23. The 128 input vectors per function use seed 42, small integer values and repetitions. The signum case uses integer-valued floats. These runs do not cover the full numeric domain.
 
 [Raw results](linux-x86_64.json) include versions and 11 paired samples of 20,000 calls after two warmup rounds. The harness alternates order and uses Rust black_box around inputs and results. The table shows medians. Rust uses -O and checked overflow and can inline calls. Blood uses a release static library with thread entry, trap checks and thread exit on every call. These very small functions favor direct calls. Do not extrapolate to native Blood performance, large batches or an application. No CPU affinity or frequency controls were applied.
 
@@ -29,13 +29,13 @@ python3 benchmarks/external.py ../algorithms-rust ../imageproc results.json
 
 | Export | Rust scalar | Blood FFI scalar | Rust batch | Blood FFI batch |
 | --- | ---: | ---: | ---: | ---: |
-| square_pyramidal_number | 1.848 | 18.349 | 1.792 | 1.847 |
-| dynamic_lucas_number | 2.209 | 24.715 | 2.212 | 3.506 |
-| signum | 1.023 | 18.494 | 0.814 | 0.389 |
-| number_of_haar_features | 11.046 | 31.960 | n/a | n/a |
-| div5 | 1.143 | 20.558 | 0.545 | 0.615 |
-| div10 | 0.804 | 19.236 | 0.545 | 0.613 |
-| div100 | 0.665 | 17.038 | 0.502 | 0.496 |
+| square_pyramidal_number | 1.219 | 18.289 | 0.958 | 1.075 |
+| dynamic_lucas_number | 2.818 | 20.309 | 2.725 | 4.124 |
+| signum | 1.305 | 21.331 | 0.862 | 0.634 |
+| number_of_haar_features | 8.526 | 23.920 | n/a | n/a |
+| div5 | 0.804 | 29.533 | 0.397 | 0.401 |
+| div10 | 0.741 | 18.444 | 0.397 | 0.401 |
+| div100 | 0.694 | 19.065 | 0.400 | 0.385 |
 
 All figures are median ns per element. Compare within each pair of columns. Both batch paths read the same 20,000 precomputed inputs and write a preallocated output array. Allocation is outside timing. The batch bridge enters Blood once. Scalar timing includes individual calls and input selection. The harness uses 11 measured rounds after two warmups and alternates ordering within pairs. Small gaps may be noise. The Haar export has multiple arguments and no batch wrapper.
 

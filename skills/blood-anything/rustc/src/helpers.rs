@@ -1,12 +1,129 @@
 // Blood functions emitted only when a translated body calls them. They follow
 // the standard library where the closest Blood builtin behaves differently.
 
+const OPTION_SLICE: &str =
+    "fn baOptionSlice<T>(source: Option<Vec<T>>) -> Option<[T]> from { source } {
+    match source { .Some(items) => .Some(items[..]), .None => .None }
+}";
+
+// Remaining elements of a finite ordered cursor. Consumption uses Vec::remove
+// so ownership moves out instead of copying a generic element out of a view.
+const SEQ_CURSOR: &str = "pub struct BaSeqCursor<T> { items: Vec<T> }";
+
+const WIDE_MUL_U128: &str = r#"fn baWideMulU128(x: (u64, u64), y: (u64, u64)) -> ((u64, u64), bool) {
+    let a: u64 = x.0 & 4294967295u64
+    let b: u64 = x.0 >> 32
+    let c: u64 = y.0 & 4294967295u64
+    let d: u64 = y.0 >> 32
+    let mid: u64 = b * c + ((a * c) >> 32)
+    let upper: u64 = a * d + (mid & 4294967295u64)
+    let carry: u64 = b * d + (mid >> 32) + (upper >> 32)
+    let low: u64 = x.0.wrapping_mul(y.0)
+    let cross_low_a: u64 = x.1.wrapping_mul(y.0)
+    let cross_low_b: u64 = x.0.wrapping_mul(y.1)
+    let high_partial: u64 = carry.wrapping_add(cross_low_a)
+    let high: u64 = high_partial.wrapping_add(cross_low_b)
+
+    let caa: u64 = x.1 & 4294967295u64
+    let cba: u64 = x.1 >> 32
+    let cca: u64 = y.0 & 4294967295u64
+    let cda: u64 = y.0 >> 32
+    let cmida: u64 = cba * cca + ((caa * cca) >> 32)
+    let cuppera: u64 = caa * cda + (cmida & 4294967295u64)
+    let chigha: u64 = cba * cda + (cmida >> 32) + (cuppera >> 32)
+
+    let cab: u64 = x.0 & 4294967295u64
+    let cbb: u64 = x.0 >> 32
+    let ccb: u64 = y.1 & 4294967295u64
+    let cdb: u64 = y.1 >> 32
+    let cmidb: u64 = cbb * ccb + ((cab * ccb) >> 32)
+    let cupperb: u64 = cab * cdb + (cmidb & 4294967295u64)
+    let chighb: u64 = cbb * cdb + (cmidb >> 32) + (cupperb >> 32)
+
+    let overflow = (x.1 != 0 && y.1 != 0) || chigha != 0 || chighb != 0
+        || high_partial < carry || high < high_partial
+    ((low, high), overflow)
+}"#;
+
+const WIDE_NEG128: &str = r#"fn baWideNeg128(x: (u64, u64)) -> (u64, u64) {
+    let low: u64 = 0u64.wrapping_sub(x.0)
+    let high: u64 = 0u64.wrapping_sub(x.1)
+    (low, if low == 0 { high } else { high.wrapping_sub(1) })
+}"#;
+
+const WIDE_ABS_I128: &str = r#"fn baWideAbsI128(x: (u64, u64)) -> (u64, u64) {
+    if (x.1 >> 63) == 1 { baWideNeg128(x) } else { x }
+}"#;
+
+const WIDE_MUL_I128: &str = r#"fn baWideMulI128(x: (u64, u64), y: (u64, u64)) -> ((u64, u64), bool) {
+    let negative = ((x.1 >> 63) == 1) != ((y.1 >> 63) == 1)
+    let ax: (u64, u64) = baWideAbsI128(x)
+    let ay: (u64, u64) = baWideAbsI128(y)
+    let product = baWideMulU128(ax, ay)
+    let magnitude: (u64, u64) = product.0
+    let exact_min = magnitude.0 == 0 && magnitude.1 == 9223372036854775808u64
+    let overflow = product.1 || (((magnitude.1 >> 63) != 0) && (!negative || !exact_min))
+    let out: (u64, u64) = if negative { baWideNeg128(magnitude) } else { magnitude }
+    (out, overflow)
+}"#;
+
+// Mirror core::num::checked_pow: multiply into the accumulator for each set
+// bit, square between bits, and skip the unnecessary final square.
+const WIDE_POW128: &str = r#"fn baWidePow128(x: (u64, u64), exponent: u32, signed: bool, checked: bool) -> (u64, u64) {
+    let base: (u64, u64) = x
+    let acc: (u64, u64) = (1u64, 0u64)
+    let remaining: u32 = exponent
+    while remaining > 0 {
+        if (remaining & 1) == 1 {
+            let product = if signed { baWideMulI128(acc, base) } else { baWideMulU128(acc, base) }
+            if checked { assert !product.1 }
+            acc = product.0
+        }
+        remaining = remaining >> 1
+        if remaining > 0 {
+            let square = if signed { baWideMulI128(base, base) } else { baWideMulU128(base, base) }
+            if checked { assert !square.1 }
+            base = square.0
+        }
+    }
+    acc
+}"#;
+
 // Blood's own trim stops at ASCII. Rust removes the Unicode White_Space set.
 const WHITESPACE: &str = "fn baWhitespace(c: u32) -> bool {
     (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760
         || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239
         || c == 8287 || c == 12288
 }";
+
+const UNIX_PATH_JOIN: &str = "fn baUnixPathJoin(base: Vec<u8>, suffix: [u8]) -> Vec<u8> {
+    if suffix.len() > 0 && suffix[0] == 47u8 {
+        return suffix.to_vec()
+    }
+    let path = base.clone()
+    if path.len() > 0 && path[path.len() - 1] != 47u8 {
+        path.push(47u8)
+    }
+    let i = 0u64
+    while i < suffix.len() {
+        path.push(suffix[i])
+        i += 1
+    }
+    path
+}";
+
+fn join_text(name: &str, item: &str, read: &str) -> String {
+    format!(r#"fn {name}(parts: [{item}], separator: str) -> str {{
+    let text: str = ""
+    let i: u64 = 0
+    while i < parts.len() {{
+        if i != 0 {{ text.push(separator) }}
+        text.push({read})
+        i += 1
+    }}
+    text
+}}"#)
+}
 
 const TRIM_START: &str = "fn baTrimStart(s: str) -> u64 {
     let at: u64 = 0
@@ -40,12 +157,172 @@ const TRIM: &str = "fn baTrim(s: str) -> str {
     (s[start..end]).clone()
 }";
 
+// Only total, side-effect-free predicates can be scanned from left to right
+// for a suffix. Both offsets are byte positions at scalar boundaries.
+const TRIM_BY: &str = "fn baTrimBy(s: str, left: bool, right: bool, by: u32 -> bool) -> str {
+    let at: u64 = 0
+    let start: u64 = 0
+    let end: u64 = if right { 0 } else { s.len() }
+    for c in s.chars() {
+        let next: u64 = at + baCharWidth(c)
+        if by(c) {
+            if left && start == at { start = next }
+        } else {
+            if !right { break }
+            end = next
+        }
+        at = next
+    }
+    if start >= end { return \"\" }
+    (s[start..end]).clone()
+}";
+
+const CHAR_IN: &str = "fn baCharIn(set: [u32], c: u32) -> bool {
+    for x in set {
+        if x == c { return true }
+    }
+    false
+}";
+
+const TRIM_TEXT: &str = "fn baTrimText(s: str, by: str, left: bool) -> str {
+    if by.len() == 0 { return s.clone() }
+    let start: u64 = 0
+    let end: u64 = s.len()
+    if left {
+        while s[start..].starts_with(by) { start += by.len() }
+    } else {
+        while s[0..end].ends_with(by) { end -= by.len() }
+    }
+    (s[start..end]).clone()
+}";
+
+const SPLIT_ONCE_BY: &str = "fn baSplitOnceBy(s: str, last: bool, by: u32 -> bool) -> Option<(str, str)> {
+    let at: u64 = 0
+    let start: u64 = 0
+    let end: u64 = 0
+    for c in s.chars() {
+        let next: u64 = at + baCharWidth(c)
+        if by(c) {
+            start = at
+            end = next
+            if !last { break }
+        }
+        at = next
+    }
+    if end == 0 { return .None }
+    .Some(((s[0..start]).clone(), (s[end..]).clone()))
+}";
+
+// For rsplitn leave all but the last limit - 1 matches in the prefix.
+const SPLIT_BY: &str = "fn baSplitBy(s: str, limit: u64, reverse: bool, inclusive: bool, terminator: bool, words: bool, by: u32 -> bool) -> Vec<str> {
+    let parts: Vec<str> = []
+    if limit == 0 { return parts }
+    let skip: u64 = 0
+    if reverse && limit <= s.len() {
+        for c in s.chars() {
+            if by(c) { skip += 1 }
+        }
+        skip = if skip >= limit { skip - (limit - 1) } else { 0 }
+    }
+    let at: u64 = 0
+    let start: u64 = 0
+    for c in s.chars() {
+        if parts.len() == limit - 1 { break }
+        let next: u64 = at + baCharWidth(c)
+        if by(c) {
+            if skip > 0 {
+                skip -= 1
+            } else {
+                let end: u64 = if inclusive { next } else { at }
+                if !words || start < end { parts.push((s[start..end]).clone()) }
+                start = next
+            }
+        }
+        at = next
+    }
+    if !terminator || start < s.len() { parts.push((s[start..]).clone()) }
+    if reverse { parts.reverse() }
+    parts
+}";
+
 const SPLIT_ONCE: &str = "fn baSplitOnce(s: str, by: str) -> Option<(str, str)> {
     let at: u64 = match (try s.find(by)) { .Ok(i) => i, .Err(_) => return .None }
     .Some(((s[0..at]).clone(), (s[at + by.len()..]).clone()))
 }";
 
 // Accumulate below zero so the minimum value needs no special case.
+// Blood's Ryu chooses the even shortest decimal at a tie. Rust chooses
+// the one farther from zero. For x = odd * 2^e, x / 10^scale is exactly
+// a half-integer iff e = scale - 1 and any denominator 5^scale divides
+// odd. Powers of five are 1 mod 4, so odd mod 4 tells which side is even.
+const FMT_EXP: &str = r#"fn baFmtExp(mut out: str, x: f64, upper: bool) {
+    if x.is_nan() { out.push("NaN"); return }
+    let bits = x.to_bits()
+    if (bits >> 63) != 0 { out.push("-") }
+    if x.is_infinite() { out.push("inf"); return }
+    let marker: str = if upper { "E" } else { "e" }
+    if x == 0.0 { out.push("0"); out.push(marker); out.push("0"); return }
+
+    let shortest: str = ""
+    std.text.push_f64_shortest_compact(mut shortest, x.abs())
+    let digits: u64 = 0
+    let scale: i64 = 0
+    let fraction = false
+    let at: u64 = 0
+    while at < shortest.len() {
+        let c = std.text.scalar_at(shortest, at)
+        at += 1
+        if c == 101 {
+            let exponent: Option<i64> = try std.num.parse_i64(shortest[at..])
+            scale += match exponent { .Some(n) => n, .None => { assert false } }
+            break
+        }
+        if c == 46 {
+            fraction = true
+        } else {
+            digits = digits * 10 + (c - 48).to_u64()
+            if fraction { scale -= 1 }
+        }
+    }
+    while digits % 10 == 0 { digits /= 10; scale += 1 }
+    let exp = ((bits >> 52) & 2047).to_i64()
+    let significand = bits & 0x000fffffffffffffu64
+    if exp != 0 { significand |= 1u64 << 52 }
+    let zeros = significand.trailing_zeros()
+    let odd = significand >> zeros
+    let binary = (if exp == 0 { 1i64 } else { exp }) - 1075 + zeros.to_i64()
+    // At a power of two the narrower lower interval can force Ryu to
+    // choose the odd upper candidate already.
+    if binary == scale - 1 && odd % 4 == 1 && digits % 2 == 0 {
+        let fives = scale
+        while fives > 0 && odd % 5 == 0 { odd /= 5; fives -= 1 }
+        if fives <= 0 { digits += 1 }
+    }
+    let mantissa: str = ""
+    std.text.push_u64(mut mantissa, digits)
+    out.push(mantissa[0..1])
+    if mantissa.len() > 1 { out.push("."); out.push(mantissa[1..]) }
+    out.push(marker)
+    std.text.push_i64(mut out, scale + mantissa.len().to_i64() - 1)
+}"#;
+
+// Blood 0.0.19 canonicalizes -NaN to positive NaN. Rust preserves the sign.
+const PARSE_F32: &str = "fn baParseF32(s: str) -> Option<f32> {
+    let x = (try std.num.parse_f32(s)).ok()?
+    if x.is_nan() && s.starts_with(\"-\") {
+        return .Some(f32.from_bits(x.to_bits() | 0x80000000u32))
+    }
+    .Some(x)
+}";
+
+const PARSE_F64: &str = "fn baParseF64(s: str) -> Option<f64> {
+    let x = (try std.num.parse_f64(s)).ok()?
+    if x.is_nan() && s.starts_with(\"-\") {
+        return .Some(f64.from_bits(x.to_bits() | 0x8000000000000000u64))
+    }
+    .Some(x)
+}";
+
 const PARSE_SIGNED: &str = "fn baParseSigned(s: str, max: i64) -> Option<i64> {
     let bytes: [u8] = s
     let at: u64 = 0
@@ -95,6 +372,63 @@ const PARSE_UNSIGNED: &str = "fn baParseUnsigned(s: str, max: u64) -> Option<u64
         at += 1
     }
     .Some(value)
+}";
+
+// Base 2^32 limbs keep each decimal multiply and carry within u64.
+const PARSE_WIDE: &str = "fn baParseWide(s: str, signed: bool) -> Option<(u64, u64)> {
+    let bytes: [u8] = s
+    let at: u64 = 0
+    let negative: bool = false
+    if bytes.len() > 0 && (bytes[0] == 43 || (signed && bytes[0] == 45)) {
+        negative = bytes[0] == 45
+        at = 1
+    }
+    if at == bytes.len() {
+        return .None
+    }
+    let l0: u64 = 0
+    let l1: u64 = 0
+    let l2: u64 = 0
+    let l3: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] < 48 || bytes[at] > 57 {
+            return .None
+        }
+        let carry: u64 = (bytes[at] - 48).to_u64()
+        let cur0: u64 = l0 * 10 + carry
+        l0 = cur0 & 4294967295u64
+        carry = cur0 >> 32
+        let cur1: u64 = l1 * 10 + carry
+        l1 = cur1 & 4294967295u64
+        carry = cur1 >> 32
+        let cur2: u64 = l2 * 10 + carry
+        l2 = cur2 & 4294967295u64
+        carry = cur2 >> 32
+        let cur3: u64 = l3 * 10 + carry
+        l3 = cur3 & 4294967295u64
+        carry = cur3 >> 32
+        if carry != 0 {
+            return .None
+        }
+        at += 1
+    }
+    let low: u64 = l0 | (l1 << 32)
+    let high: u64 = l2 | (l3 << 32)
+    if negative {
+        if high > 9223372036854775808u64 || (high == 9223372036854775808u64 && low != 0) {
+            return .None
+        }
+        let out_low: u64 = 0u64.wrapping_sub(low)
+        let out_high: u64 = 0u64.wrapping_sub(high)
+        if low != 0 {
+            out_high = out_high.wrapping_sub(1)
+        }
+        return .Some((out_low, out_high))
+    }
+    if signed && high > 9223372036854775807u64 {
+        return .None
+    }
+    .Some((low, high))
 }";
 
 const PARSE_RADIX_SIGNED: &str =
@@ -205,6 +539,53 @@ const SPLIT_AFTER_WHITESPACE: &str = "fn baSplitAfterWhitespace(s: str) -> Vec<s
     parts
 }";
 
+const CHAR_FROM_U32: &str = "fn baCharFromU32(c: u32) -> Option<u32> {
+    if c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff) { return .None }
+    .Some(c)
+}";
+
+// A char has no word context. Use the scalar mappings directly, including
+// lowercase sigma, without applying str's contextual final-sigma rule.
+const CASE_MAPPING: &str = "fn baCaseMapping(c: u32, upper: bool) -> [u32; 3] {
+    if upper {
+        let i = baFindKey(BA_UP_KEYS, c)
+        if i >= 0 {
+            let at = i.to_u64()
+            return [BA_UP_V0[at], BA_UP_V1[at], BA_UP_V2[at]]
+        }
+    } else {
+        let i = baFindKey(BA_LO_KEYS, c)
+        if i >= 0 {
+            let at = i.to_u64()
+            return [BA_LO_V0[at], BA_LO_V1[at], BA_LO_V2[at]]
+        }
+    }
+    [c, 0, 0]
+}";
+
+// Only the second and third table slots use zero as a sentinel. U+0000
+// maps to itself and must be returned on the first read.
+const CASE_CURSOR: &str = "fn baReadCase(scalars: [u32; 3], mut at: u64) -> Option<u32> {
+    if at == 3 { return .None }
+    let c = scalars[at]
+    if at != 0 && c == 0 { return .None }
+    at += 1
+    .Some(c)
+}";
+
+// The offset starts at zero and only advances by a complete scalar width.
+// Peeking (including at EOF) leaves the same scalar available to next().
+const CHAR_CURSOR: &str =
+    "fn baReadChar(s: str, mut at: u64, advance: bool) -> Option<(u64, u32)> {
+    let start: u64 = at
+    for c in s[start..].chars() {
+        let scalar: u32 = c
+        if advance { at += baCharWidth(scalar) }
+        return .Some((start, scalar))
+    }
+    .None
+}";
+
 const MATCH_CHARS: &str = "fn baMatchChars(s: str, set: [u32]) -> Vec<(u64, str)> {
     let found: Vec<(u64, str)> = []
     let at: u64 = 0
@@ -221,22 +602,41 @@ const MATCH_CHARS: &str = "fn baMatchChars(s: str, set: [u32]) -> Vec<(u64, str)
     found
 }";
 
-const REPLACE: &str = "fn baReplace(s: str, from: str, to: str) -> str {
+const REPLACE_CHARS: &str = "fn baReplaceChars(s: str, set: [u32], to: str, limit: u64) -> str {
     let out: str = \"\"
-    let at: u64 = 0
-    if from.len() == 0 {
-        for c in s.chars() {
+    let remaining = limit
+    for c in s.chars() {
+        if remaining > 0 && baCharIn(set, c) {
             std.text.push(mut out, to)
+            remaining -= 1
+        } else {
             std.text.push_scalar(mut out, c)
         }
-        std.text.push(mut out, to)
+    }
+    out
+}";
+
+const REPLACE: &str = "fn baReplace(s: str, from: str, to: str, limit: u64) -> str {
+    let out: str = \"\"
+    let at: u64 = 0
+    let remaining = limit
+    if from.len() == 0 {
+        for c in s.chars() {
+            if remaining > 0 {
+                std.text.push(mut out, to)
+                remaining -= 1
+            }
+            std.text.push_scalar(mut out, c)
+        }
+        if remaining > 0 { std.text.push(mut out, to) }
         return out
     }
-    while at <= s.len() {
+    while remaining > 0 && at <= s.len() {
         let next: u64 = match (try s.find_from(from, at)) { .Ok(i) => i, .Err(_) => break }
         std.text.push(mut out, s[at..next])
         std.text.push(mut out, to)
         at = next + from.len()
+        remaining -= 1
     }
     std.text.push(mut out, s[at..])
     out
@@ -246,8 +646,67 @@ const STRIP_PREFIX: &str = "fn baStripPrefix(s: str, by: str) -> Option<str> {
     if s.starts_with(by) { .Some((s[by.len()..]).clone()) } else { .None }
 }";
 
+const EDGE_BY: &str = "fn baEdgeBy(s: str, last: bool, by: u32 -> bool) -> bool {
+    if s.len() == 0 { return false }
+    let at: u64 = if last { std.text.floor_char_boundary(s, s.len() - 1) } else { 0 }
+    by(std.text.scalar_at(s, at))
+}";
+
+const STRIP_PREFIX_CHARS: &str = "fn baStripPrefixChars(s: str, set: [u32]) -> Option<str> {
+    if s.len() == 0 { return .None }
+    let c = std.text.scalar_at(s, 0)
+    if baCharIn(set, c) { .Some((s[baCharWidth(c)..]).clone()) } else { .None }
+}";
+
 const STRIP_SUFFIX: &str = "fn baStripSuffix(s: str, by: str) -> Option<str> {
     if s.ends_with(by) { .Some((s[0..s.len() - by.len()]).clone()) } else { .None }
+}";
+
+const STRIP_SUFFIX_CHARS: &str = "fn baStripSuffixChars(s: str, set: [u32]) -> Option<str> {
+    if s.len() == 0 { return .None }
+    let at = std.text.floor_char_boundary(s, s.len() - 1)
+    if baCharIn(set, std.text.scalar_at(s, at)) { .Some((s[0..at]).clone()) } else { .None }
+}";
+
+// Rust matches the empty string at every UTF-8 boundary, including the end.
+// Blood's text.count returns zero for that pattern.
+const COUNT_MATCHES: &str = "fn baCountMatches(s: str, by: str) -> u64 {
+    if by.len() == 0 { std.text.char_count(s) + 1 } else { std.text.count(s, by) }
+}";
+
+const COUNT_MATCHES_CHARS: &str = "fn baCountMatchesChars(s: str, set: [u32]) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        if baCharIn(set, c) { n += 1 }
+    }
+    n
+}";
+
+const FIND_BY: &str = "fn baFindBy(s: str, by: u32 -> bool) -> Option<u64> {
+    let at: u64 = 0
+    for c in s.chars() {
+        if by(c) { return .Some(at) }
+        at += baCharWidth(c)
+    }
+    .None
+}";
+
+const RFIND_CHARS: &str = "fn baRfindChars(s: str, set: [u32]) -> Option<u64> {
+    let at = s.len()
+    while at > 0 {
+        at = std.text.floor_char_boundary(s, at - 1)
+        if baCharIn(set, std.text.scalar_at(s, at)) { return .Some(at) }
+    }
+    .None
+}";
+
+const SPLIT_OWNED: &str = "fn baSplitOwned(s: str, by: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let parts = baSplit(s, by)
+    for part in parts {
+        fields.push(move part[0..].clone())
+    }
+    fields
 }";
 
 const SPLIT: &str = "fn baSplit(s: str, by: str) -> Vec<view str> {
@@ -274,6 +733,108 @@ const SPLIT: &str = "fn baSplit(s: str, by: str) -> Vec<view str> {
     parts
 }";
 
+// Blood accepts UTF-8 text as a read-only byte slice. Its high bit is set
+// exactly on the bytes belonging to non-ASCII scalars.
+const LOSSY_TEXT: &str = "fn baLossyText(bytes: [u8]) -> BaCowStr {
+    match (try std.text.from_utf8_slice(bytes)) {
+        .Ok(text) => BaCowStr.Borrowed { field0: text.clone() },
+        .Err(_) => BaCowStr.Owned { field0: std.text.from_utf8_lossy(bytes) },
+    }
+}";
+
+const IS_ASCII: &str = "fn baIsAscii(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b > 127 { return false }
+    }
+    true
+}";
+
+// UTF-8 error positions follow the byte-oriented validation in core::str:
+// an invalid leading byte or invalid first continuation has length 1, a bad
+// second continuation length 2 and a bad third length 3. Ending inside an
+// otherwise possible sequence is reported with the 255 sentinel for None.
+const UTF8_ERROR_INFO: &str = r#"fn baUtf8ErrorInfo(bytes: [u8]) -> [u64; 3] {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let start: u64 = at
+        let first: u8 = bytes[at]
+        if first < 128 {
+            at += 1
+            continue
+        }
+        if first < 194 || first > 244 {
+            return [1, start, 1]
+        }
+        let width: u64 = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+        if at + 1 >= bytes.len() {
+            return [1, start, 255]
+        }
+        let second: u8 = bytes[at + 1]
+        let continuation: bool = second >= 128 && second < 192
+        let second_valid: bool = if width == 2 {
+            continuation
+        } else if width == 3 {
+            if first == 224 {
+                second >= 160 && second < 192
+            } else if first == 237 {
+                second >= 128 && second < 160
+            } else {
+                continuation
+            }
+        } else {
+            if first == 240 {
+                second >= 144 && second < 192
+            } else if first == 244 {
+                second >= 128 && second < 144
+            } else {
+                continuation
+            }
+        }
+        if !second_valid {
+            return [1, start, 1]
+        }
+        if width == 2 {
+            at += 2
+            continue
+        }
+        if at + 2 >= bytes.len() {
+            return [1, start, 255]
+        }
+        let third: u8 = bytes[at + 2]
+        if third < 128 || third >= 192 {
+            return [1, start, 2]
+        }
+        if width == 3 {
+            at += 3
+            continue
+        }
+        if at + 3 >= bytes.len() {
+            return [1, start, 255]
+        }
+        let fourth: u8 = bytes[at + 3]
+        if fourth < 128 || fourth >= 192 {
+            return [1, start, 3]
+        }
+        at += 4
+    }
+    [0, 0, 255]
+}"#;
+
+// Byte slices may contain invalid UTF-8. Fold only uppercase ASCII letters.
+const EQ_ASCII_BYTES: &str = "fn baEqAsciiBytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let x: u8 = a[i]
+        let y: u8 = b[i]
+        let left: u8 = if x >= 65 && x <= 90 { x + 32 } else { x }
+        let right: u8 = if y >= 65 && y <= 90 { y + 32 } else { y }
+        if left != right { return false }
+        i += 1
+    }
+    true
+}";
+
 const ASCII_CASE: &str = "fn baAsciiCase(s: str, upper: bool) -> str {
     let out: str = \"\"
     for c in s.chars() {
@@ -296,6 +857,37 @@ const UTF16: &str = "fn baUtf16(s: str) -> Vec<u16> {
     units
 }";
 
+// A high surrogate consumes the next code unit only if it forms a pair.
+// An unpaired unit yields exactly one replacement character.
+const LOSSY_UTF16: &str = r#"fn baLossyUtf16(units: [u16]) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < units.len() {
+        let first = units[at].to_u32()
+        at += 1
+        let scalar = first
+        if first >= 0xd800 && first <= 0xdfff {
+            scalar = 0xfffd
+            if first < 0xdc00 && at < units.len() {
+                let second = units[at].to_u32()
+                if second >= 0xdc00 && second <= 0xdfff {
+                    scalar = 0x10000 + (first - 0xd800) * 1024 + (second - 0xdc00)
+                    at += 1
+                }
+            }
+        }
+        std.text.push_char(mut out, std.text.Char(scalar))
+    }
+    out
+}"#;
+
+const UTF16_CURSOR: &str = "fn baReadUtf16(units: [u16], mut at: u64) -> Option<u16> {
+    if at == units.len() { return .None }
+    let unit: u16 = units[at]
+    at += 1
+    .Some(unit)
+}";
+
 // A bridge passes the bytes it read, or None after an I/O error.
 const READ_TEXT: &str =
     "fn baReadText(source: Option<Vec<u8>>, limit: u64, mut text: str) -> Option<u64> {
@@ -311,6 +903,21 @@ const READ_TEXT: &str =
             }
         }
         .None => .None
+    }
+}";
+
+// order[dst] is the original source index. Follow each cycle, marking
+// visited slots as fixed points. The last slot already holds the start value.
+const APPLY_ORDER: &str = "fn baApplyOrder<T>(mut values: [T], mut order: [u64]) {
+    for start in 0..order.len() {
+        let at = start
+        while order[at] != start {
+            let next = order[at]
+            order[at] = at
+            values.swap(at, next)
+            at = next
+        }
+        order[at] = at
     }
 }";
 
@@ -356,6 +963,58 @@ const STABLE_ORDER: &str =
     order
 }";
 
+// Rust Debug text uses the Unicode printable table of the pinned toolchain.
+// Quotes and the reverse solidus are printable scalar values even though the
+// debug escaper always writes them in escaped form.
+fn debug_printable(c: char) -> bool {
+    matches!(c, '\'' | '"' | '\\') || c.escape_debug().eq(std::iter::once(c))
+}
+
+const DEBUG_HEX: &str = "fn baFmtDebugHex(mut buf: str, v: u64) {
+    if v >= 16 {
+        baFmtDebugHex(mut buf, v / 16)
+    }
+    let d = v % 16
+    if d < 10 {
+        std.text.push_char(mut buf, std.text.Char((48 + d).to_u32()))
+    } else {
+        std.text.push_char(mut buf, std.text.Char((87 + d).to_u32()))
+    }
+}";
+
+// `string` selects the outer quote: Rust str Debug uses double quotes and
+// leaves single quotes unescaped, while char Debug does the opposite. All
+// non-printable scalar values use lowercase shortest-form hex inside \u{}.
+const DEBUG_TEXT: &str = r#"fn baFmtDebugText(s: str, string: bool) -> str {
+    let quote: str = if string { "\"" } else { "'" }
+    let out: str = quote.clone()
+    for c in s.chars() {
+        if c == 0 {
+            out.push("\\0")
+        } else if c == 9 {
+            out.push("\\t")
+        } else if c == 10 {
+            out.push("\\n")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c == 92 {
+            out.push("\\\\")
+        } else if string && c == 34 {
+            out.push("\\\"")
+        } else if !string && c == 39 {
+            out.push("\\'")
+        } else if baCharDebugPrintable(c) {
+            std.text.push_char(mut out, std.text.Char(c))
+        } else {
+            out.push("\\u{")
+            baFmtDebugHex(mut out, c.to_u64())
+            out.push("}")
+        }
+    }
+    out.push(quote)
+    out
+}"#;
+
 // Unicode properties come from the pinned toolchain's own tables.
 pub fn char_predicate(name: &str) -> Option<(&'static str, fn(char) -> bool)> {
     Some(match name {
@@ -399,6 +1058,19 @@ fn char_table(name: &str, predicate: fn(char) -> bool) -> String {
 }
 
 pub fn sources(name: &str) -> Vec<String> {
+    match name {
+        "baUnixPathJoin" => return vec![UNIX_PATH_JOIN.to_string()],
+        "baJoinText" => return vec![join_text(name, "str", "parts[i]")],
+        "baJoinCowText" => return vec![join_text(name, "BaCowStr", "baCowStrRead(parts[i])")],
+        _ => {}
+    }
+    if name == "baFmtDebugText" {
+        return vec![
+            char_table("baCharDebugPrintable", debug_printable),
+            DEBUG_HEX.to_string(),
+            DEBUG_TEXT.to_string(),
+        ];
+    }
     for predicate in [
         "is_alphabetic",
         "is_alphanumeric",
@@ -422,21 +1094,63 @@ pub fn sources(name: &str) -> Vec<String> {
 
 fn fixed(name: &str) -> &'static [&'static str] {
     match name {
+        "baWidePow128" => &[WIDE_MUL_U128, WIDE_NEG128, WIDE_ABS_I128, WIDE_MUL_I128, WIDE_POW128],
+        "baOptionSlice" => &[OPTION_SLICE],
+        "baSeqCursor" => &[SEQ_CURSOR],
         "baReplace" => &[REPLACE],
+        "baReplaceChars" => &[CHAR_IN, REPLACE_CHARS],
         "baStripPrefix" => &[STRIP_PREFIX],
+        "baStripPrefixChars" => &[CHAR_IN, CHAR_WIDTH, STRIP_PREFIX_CHARS],
+        "baEdgeBy" => &[EDGE_BY],
         "baStripSuffix" => &[STRIP_SUFFIX],
+        "baStripSuffixChars" => &[CHAR_IN, STRIP_SUFFIX_CHARS],
+        "baFindBy" => &[CHAR_WIDTH, FIND_BY],
+        "baCountMatches" => &[COUNT_MATCHES],
+        "baCountMatchesChars" => &[CHAR_IN, COUNT_MATCHES_CHARS],
+        "baRfindChars" => &[CHAR_IN, RFIND_CHARS],
+        "baCharWidth" => &[CHAR_WIDTH],
+        "baCharFromU32" => &[CHAR_FROM_U32],
+        "baCaseMapping" => &[CASE_MAPPING],
+        "baReadCase" => &[CASE_CURSOR],
+        "baReadChar" => &[CHAR_WIDTH, CHAR_CURSOR],
+        "baChunkMut" => &["fn baChunkMut<T>(mut source: [T], start: u64, end: u64) -> [T] from { source } {
+    source[start..end]
+}"],
+        "baTryArrayMut" => &["fn baTryArrayMut<T>(start: u64, end: u64, count: u64, mut source: [T]) -> [T] from { source } {
+    assert start <= end
+    assert end <= source.len()
+    assert end - start == count
+    source[start..end]
+}"],
         "baSplit" => &[SPLIT],
+        "baSplitOwned" => &[SPLIT, SPLIT_OWNED],
         "baAsciiCase" => &[ASCII_CASE],
+        "baIsAscii" => &[IS_ASCII],
+        "baLossyText" => &[LOSSY_TEXT],
+        "baUtf8ErrorInfo" => &[UTF8_ERROR_INFO],
+        "baEqAsciiBytes" => &[EQ_ASCII_BYTES],
         "baUtf16" => &[UTF16],
+        "baLossyUtf16" => &[LOSSY_UTF16],
+        "baReadUtf16" => &[UTF16_CURSOR],
         "baReadText" => &[READ_TEXT],
         "baStableOrder" => &[STABLE_ORDER],
+        "baApplyOrder" => &[APPLY_ORDER],
         "baTrim" => &[WHITESPACE, CHAR_WIDTH, TRIM_START, TRIM_END, TRIM],
+        "baTrimBy" => &[CHAR_WIDTH, TRIM_BY],
+        "baTrimText" => &[TRIM_TEXT],
+        "baCharIn" => &[CHAR_IN],
         "baSplitWhitespace" => &[WHITESPACE, CHAR_WIDTH, SPLIT_WHITESPACE],
         "baSplitAfterWhitespace" => &[WHITESPACE, CHAR_WIDTH, SPLIT_AFTER_WHITESPACE],
         "baMatchChars" => &[CHAR_WIDTH, MATCH_CHARS],
         "baSplitOnce" => &[SPLIT_ONCE],
+        "baSplitOnceBy" => &[CHAR_WIDTH, SPLIT_ONCE_BY],
+        "baSplitBy" => &[CHAR_WIDTH, SPLIT_BY],
         "baParseSigned" => &[PARSE_SIGNED],
+        "baParseF64" => &[PARSE_F64],
+        "baFmtExp" => &[FMT_EXP],
+        "baParseF32" => &[PARSE_F32],
         "baParseUnsigned" => &[PARSE_UNSIGNED],
+        "baParseWide" => &[PARSE_WIDE],
         "baParseRadixSigned" => &[RADIX_DIGIT, PARSE_RADIX_SIGNED],
         "baParseRadixUnsigned" => &[RADIX_DIGIT, PARSE_RADIX_UNSIGNED],
         _ => unreachable!("unknown helper {name}"),

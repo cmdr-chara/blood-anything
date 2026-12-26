@@ -25,6 +25,19 @@ cp benchmarks/typed_external.rs "$probe/src/"
   echo 'impl MemTable {'
   sed -n '31,33p;49,51p' "$src/Rust/src/math/bell_numbers.rs"
   echo '}'
+  echo 'use std::rc::Rc;'
+  echo '#[derive(Debug)]'
+  sed -n '/^struct CustomFiniteField {/,/^fn is_residue(/{ /^fn is_residue(/!p; }' "$src/Rust/src/math/quadratic_residue.rs"
+  echo 'pub mod original_merge {'
+  sed -n '/^fn merge</,/^}/p' "$src/Rust/src/sorting/merge_sort.rs" | sed 's/^fn /pub fn /'
+  echo '}'
+  echo 'pub mod original_tim {'
+  sed -n '/^fn merge</,/^}/p' "$src/Rust/src/sorting/tim_sort.rs" | sed 's/^fn /pub fn /'
+  echo '}'
+  echo 'pub mod original_naive {'
+  echo 'use std::fmt::Debug;'
+  sed -n '/^fn permute_recurse</,/^}/p' "$src/Rust/src/general/permutations/naive.rs" | sed 's/^fn /pub fn /'
+  echo '}'
 } > "$probe/src/external_rust.rs"
 {
   echo 'pub mod resize_original {'
@@ -65,7 +78,8 @@ cp benchmarks/typed_external.rs "$probe/src/"
   echo '}'
   echo '}'
   echo 'pub mod reader_original {'
-  echo 'use image::{ImageFormat, Limits};'
+  echo 'use image::{ImageFormat, Limits, ImageError, ImageResult};'
+  echo 'use image::error::{ImageFormatHint, UnsupportedError, UnsupportedErrorKind};'
   echo 'use std::ffi::OsString;'
   sed -n '19,28p' "$src/image/src/io/image_reader_type.rs"
   sed -n '30,34p' "$src/image/src/io/image_reader_type.rs" | sed 's/^enum Format/pub enum Format/'
@@ -77,6 +91,16 @@ cp benchmarks/typed_external.rs "$probe/src/"
   echo '}'
   echo 'impl<R> ImageReaderOptions<R> {'
   sed -n '138,169p' "$src/image/src/io/image_reader_type.rs"
+  sed -n '344,351p' "$src/image/src/io/image_reader_type.rs" | sed 's/    fn require_format/    pub fn require_format/'
+  echo '}'
+  echo '}'
+  echo 'pub mod dimensions_original {'
+  echo 'use image::{ImageFormat, ImageError, ImageResult};'
+  echo 'use image::error::{ParameterError, ParameterErrorKind, UnsupportedError, UnsupportedErrorKind};'
+  sed -n '742,766p' "$src/image/src/codecs/bmp/decoder.rs" | sed 's/^fn check_for_overflow/pub fn check_for_overflow/'
+  echo 'pub struct Encoder;'
+  echo 'impl Encoder {'
+  sed -n '592,605p' "$src/image/src/codecs/gif.rs" | sed 's/    fn gif_dimensions/    pub fn gif_dimensions/'
   echo '}'
   echo '}'
 } > "$probe/src/external_image.rs"
@@ -189,8 +213,22 @@ cp benchmarks/typed_external.rs "$probe/src/"
   echo 'pub mod stable_matching_original {'
   sed '/^#\[cfg(test)\]/,$d; s/^fn /pub fn /' "$src/Rust/src/greedy/stable_matching.rs"
   echo '}'
+  echo 'pub mod dfs_original {'
+  sed '/^#\[cfg(test)\]/,$d' "$src/Rust/src/graph/depth_first_search.rs"
+  echo '}'
+  echo 'pub mod lipogram_original {'
+  sed '/^#\[cfg(test)\]/,$d; s/^fn compute_missing/pub fn compute_missing/' "$src/Rust/src/string/lipogram.rs"
+  echo '}'
   echo 'pub mod hash_table_original {'
-  sed '/^#\[cfg(test)\]/,$d; s/^    elements:/    pub elements:/; s/^    count:/    pub count:/' "$src/Rust/src/data_structures/hash_table.rs"
+  sed '/^#\[cfg(test)\]/,$d; s/^    elements:/    pub elements:/; s/^    count:/    pub count:/; s/^    fn resize(/    pub fn resize(/' "$src/Rust/src/data_structures/hash_table.rs"
+  echo '}'
+  echo 'pub mod linked_list_original {'
+  sed '/^#\[cfg(test)\]/,$d' "$src/Rust/src/data_structures/linked_list.rs"
+  echo 'pub fn node_value(value: u32) -> u32 {
+      let node = Node::new(value);
+      assert!(node.prev.is_none() && node.next.is_none());
+      node.val
+  }'
   echo '}'
   echo 'pub mod dinic_original {'
   sed '/^#\[cfg(test)\]/,$d; s/^    fn bfs/    pub fn bfs/; s/^    level:/    pub level:/' "$src/Rust/src/graph/dinic_maxflow.rs"
@@ -203,6 +241,10 @@ cp benchmarks/typed_values.rs "$probe/src/"
 cp benchmarks/typed_traits.rs "$probe/src/"
 cp benchmarks/typed_missing.rs "$probe/src/"
 cp benchmarks/typed_merged.rs benchmarks/typed_witness.rs "$probe/src/"
+{
+  echo 'use std::io;'
+  sed -n '/^pub(crate) struct Rgbe8Pixel {/,/^}/p; /^fn read_byte</,/^}/p; /^fn read_rgbe</,/^}/p' "$src/image/src/codecs/hdr/decoder.rs"
+} >> "$probe/src/typed_witness.rs"
 cp benchmarks/typed_floats.rs benchmarks/typed_kernels.rs "$probe/src/"
 {
   echo 'pub mod pnm_header_original {'
@@ -335,7 +377,7 @@ sed -n '129,148p;165,197p' "$src/itertools/src/duplicates_impl.rs" >> "$probe/sr
   sed -n '15p;101,149p;171,211p' "$src/itertools/src/merge_join.rs"
   echo 'enum Either<L, R> { Left(L), Right(R) }'
 } >> "$probe/src/main.rs"
-sed -n '5,9p;22,52p' "$src/itertools/src/groupbylazy.rs" >> "$probe/src/main.rs"
+sed -n '5,52p' "$src/itertools/src/groupbylazy.rs" >> "$probe/src/main.rs"
 {
   echo 'mod cons_extract {'
   sed -n '10,14p' "$src/itertools/src/adaptors/map.rs"
@@ -358,7 +400,7 @@ alg="$src/Rust/src"
   echo '#[derive(Copy, Clone, PartialEq, Eq, Debug)]'
   sed -n '/^pub enum Players {/,/^}/p; /^fn win_check(/,/^}/p' "$alg/graph/depth_first_search_tic_tac_toe.rs"
 } >> "$probe/src/main.rs"
-sed -n '/^const B:/p; /^const W:/p; /^macro_rules! iterate {/,/^}/p; /^type State =/p; /^fn state_new(/,/^}/p; /^fn state_copy(/,/^}/p; /^fn state_dump(/,/^}/p; /^fn pi(/,/^}/p; /^fn chi(/,/^}/p; /^fn pad101(/,/^}/p' "$alg/hashing/sha3.rs" >> "$probe/src/main.rs"
+sed -n '/^const [BWL]:/p; /^macro_rules! iterate {/,/^}/p; /^type State =/p; /^fn state_new(/,/^}/p; /^fn state_fill(/,/^}/p; /^fn state_copy(/,/^}/p; /^fn state_dump(/,/^}/p; /^fn theta(/,/^}/p; /^fn rho(/,/^}/p; /^fn pi(/,/^}/p; /^fn chi(/,/^}/p; /^fn rc(/,/^}/p; /^fn iota(/,/^}/p; /^fn rnd(/,/^}/p; /^fn keccak_f(/,/^}/p; /^fn pad101(/,/^}/p' "$alg/hashing/sha3.rs" >> "$probe/src/main.rs"
 {
   sed -n '6,14p;162,194p' "$alg/general/huffman_encoding.rs"
   echo '}'
@@ -379,7 +421,7 @@ sed 's/^    fn make_decrypt_key/    pub fn make_decrypt_key/; s/^    fn process_
   sed -n '/^pub struct Item {/,/^}/p; /^pub struct KnapsackSolution {/,/^}/p; /^pub fn knapsack(/,/^}/p; /^fn generate_knapsack_matrix(/,/^}/p' "$alg/dynamic_programming/knapsack.rs"
   sed -n '/^pub struct YinResult {/,/^}/p; /^impl YinResult {/,/^}/p; /^fn parabolic_interpolation(/,/^}/p' "$alg/signal_analysis/yin.rs"
 } >> "$probe/src/main.rs"
-sed -n '/^fn _recursive_fibonacci(/,/^}/p; /^fn _logarithmic_fibonacci(/,/^}/p' "$alg/dynamic_programming/fibonacci.rs" >> "$probe/src/main.rs"
+sed -n '/^fn _recursive_fibonacci(/,/^}/p; /^fn _logarithmic_fibonacci(/,/^}/p; /^fn get_pisano_sequence_and_period(/,/^}/p' "$alg/dynamic_programming/fibonacci.rs" >> "$probe/src/main.rs"
 sed -n '/^pub fn compute_suffix(/,/^}/p; /^pub fn compute_prefix_match(/,/^}/p' "$alg/string/shortest_palindrome.rs" >> "$probe/src/typed_vectors.rs"
 cat "$src/Rust/src/backtracking/n_queens.rs" | sed 's|^//!|//|' | sed 's/^    fn /    pub fn /; s/^struct NQueensSolver/pub struct NQueensSolver/; s/^    board:/    pub board:/; s/^    solutions:/    pub solutions:/; s/^    size:/    pub size:/' > "$probe/src/batch86_nq.rs"
 { cat "$src/Rust/src/string/jaro_winkler_distance.rs" | sed 's|^//!|//|; s/^fn /pub fn /'
@@ -471,6 +513,14 @@ json="$src/json/src"
   sed -n '/^pub struct Rect {/,/^}/p' "$img/math/rect.rs"
   echo 'impl Rect {'
   sed -n '/^    fn is_in_bounds(/,/^    }/p' "$img/math/rect.rs"
+  sed -n '/^    pub(crate) fn test_in_bounds_of(/,/^    }/p' "$img/math/rect.rs"
+  echo '}'
+  echo 'use image::{error, GenericImageView};'
+  echo 'use image::error::{ImageError, ImageResult, ParameterError, ParameterErrorKind};'
+  echo 'use std::borrow::Cow;'
+  sed -n '/^pub struct IcoFrame</,/^}/p' "$img/codecs/ico/encoder.rs"
+  echo "impl<'a> IcoFrame<'a> {"
+  sed -n '/^    pub fn with_encoded(/,/^    }/p' "$img/codecs/ico/encoder.rs"
   echo '}'
 } > "$probe/src/image_helpers.rs"
 {
@@ -496,6 +546,7 @@ json="$src/json/src"
   sed -n '/^fn build_partial_match_table(/,/^}/p; /^fn find_pattern(/,/^}/p' "$alg/string/knuth_morris_pratt.rs"
   sed '/^#\[cfg(test)\]/,$d; /^\/\/!/d' "$alg/backtracking/hamiltonian_cycle.rs"
   sed -n '/^fn max_min(/,/^}/p' "$alg/sorting/bingo_sort.rs"
+  sed -n '/^fn _min3</,/^}/p' "$alg/string/levenshtein_distance.rs"
   sed -n '/^fn deflate_matrix(/,/^}/p' "$alg/machine_learning/principal_component_analysis.rs"
   sed -n '/^pub struct Node {/,/^}/p; /^impl Node {/,/^}/p' "$alg/string/suffix_tree.rs"
   sed -n '/^pub struct LZ77Compressor {/,/^}/p; /^impl Default for LZ77Compressor {/,/^}/p' "$alg/compression/lz77.rs"
@@ -627,11 +678,8 @@ cp benchmarks/typed_patterns.rs "$probe/src/"
   echo '#[derive(Clone, Copy, Debug)]'
   sed -n '/^enum AesMode {/,/^}/p; /^fn sub_bytes(/,/^}/p' "$aes" | sed 's/^enum/pub enum/; s/^fn/pub fn/'
   bfs="$src/Rust/src/graph/breadth_first_search.rs"
-  sed -n '/^pub struct Node(/p; /^pub struct Edge(/p; /^pub struct Graph {/,/^}/p; /^impl From<u32> for Node {/,/^}/p' "$bfs" |
+  sed '/^#\[cfg(test)\]/,$d' "$bfs" |
     sed 's/Node(u32)/Node(pub u32)/; s/Edge(u32, u32)/Edge(pub u32, pub u32)/; s/^    nodes:/    pub nodes:/; s/^    edges:/    pub edges:/'
-  echo 'impl Node {'
-  sed -n '/^    pub fn neighbors(/,/^    }/p' "$bfs"
-  echo '}'
 } > "$probe/src/pattern_helpers.rs"
 
 # Private matrix, window and clustering originals.
@@ -668,6 +716,11 @@ cp benchmarks/typed_fmt.rs benchmarks/typed_libm.rs "$probe/src/"
   for f in ceil floor trunc; do
     cat "$probe/src/libm_generic_$f.rs"
   done
+  echo 'pub mod fma_original {'
+  echo 'use libm::support::*;'
+  awk '/^pub fn fma_round</ { emit=1 } /^#\[cfg\(test\)\]/ { exit } emit' "$math/fma.rs" |
+    sed 's/super::generic::scalbn/libm::generic::scalbn/'
+  echo '}'
   echo 'pub mod cbrt_original {'
   echo 'use libm::support::{cold_path, Float, FpResult, Round};'
   echo 'macro_rules! hf64 { ($s:literal) => {{ const X: f64 = libm::support::hf64($s); X }} }'
@@ -861,7 +914,7 @@ rx="$src/regex"
   echo '}'
 } > "$probe/src/fmt_sources.rs"
 {
-  sed -n '786,809p' "$src/log/src/lib.rs" | sed 's/^enum/pub enum/; s/^    fn get/    pub fn get/'
+  sed -n '786,827p' "$src/log/src/lib.rs" | sed 's/^enum/pub enum/; s/^    fn get/    pub fn get/'
 } > "$probe/src/log_sources.rs"
 {
   sed -n '144,157p' "$src/json/src/value/index.rs" | sed "s/^struct Type/pub struct Type/; s/(&'a Value)/(pub \&'a Value)/"

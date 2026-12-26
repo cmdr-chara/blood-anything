@@ -1169,6 +1169,17 @@ mod pixels {
             for (i, value) in image.as_raw().iter().enumerate() {
                 println!("    assert shared_raw[{i}] == {value}");
             }
+            // Deref exposes the whole container, including trailing samples.
+            let mut samples = data.to_vec();
+            samples.extend([77, 99]);
+            let owned = ImageBuffer::<Rgb<u8>, _>::from_vec(width, height, samples.clone()).unwrap();
+            let view: &[u8] = std::ops::Deref::deref(&owned);
+            println!("    let owned = ImageBuffer<Rgb<u8>, Vec<u8>> {{ width: {width}, height: {height}, color: srgb, data: {samples:?}, _phantom: () }}");
+            println!("    let view = {prefix}deref<u8, Rgb<u8>, Vec<u8>>(owned)");
+            println!("    assert view.len() == {}u64", view.len());
+            for (i, value) in view.iter().enumerate() {
+                println!("    assert view[{i}] == {value}u8");
+            }
             println!("    let raw = {prefix}into_raw(move img)");
             for (i, value) in image.into_raw().iter().enumerate() {
                 println!("    assert raw[{i}] == {value}");
@@ -1364,7 +1375,51 @@ mod pixels {
     }
     include!("image_helpers.rs");
 
+    fn checked_frames() {
+        println!("struct EncodedFrame {{ data: Vec<u8> }}");
+        println!("impl BaTrait_std_convert_Into<BaCowBytes> for EncodedFrame {{");
+        println!("    fn into_T(move arg0: EncodedFrame) -> BaCowBytes {{ .Owned {{ field0: arg0.data }} }}");
+        println!("}}");
+        for (w, h) in [(1, 1), (256, 255), (32, 256), (0, 0), (257, 3), (2, 257)] {
+            let result = IcoFrame::with_encoded(vec![0, 42, 255], w, h, ExtendedColorType::Rgb8);
+            println!("test \"icon frame {w} by {h}\" {{");
+            println!("    let frame = EncodedFrame {{ data: [0u8, 42u8, 255u8] }}");
+            println!("    let result = try codecs__ico__encoder__IcoFrame__a__with_encoded<EncodedFrame>(move frame, {w}, {h}, .Rgb8)");
+            match result {
+                Ok(frame) => {
+                    println!("    assert match result {{ .Ok(f) => f.width == {} && f.height == {}, _ => false }}", frame.width, frame.height);
+                    println!("    assert match result {{ .Ok(IcoFrame {{ encoded_image: .Owned {{ field0: data }}, .. }}) => data.len() == 3u64 && data[1] == 42, _ => false }}");
+                }
+                Err(ImageError::Parameter(err)) => {
+                    let ParameterErrorKind::Generic(message) = err.kind() else { unreachable!() };
+                    println!("    assert match result {{ .Err(e) => match e.value {{ .Parameter {{ field0: p }} => match p.kind {{ .Generic {{ field0: msg }} => msg == {message:?}, _ => false }}, _ => false }}, _ => false }}");
+                }
+                Err(err) => panic!("{err}"),
+            }
+            println!("}}");
+        }
+    }
+
+    fn checked_color_spaces() {
+        use image::metadata::{Cicp, CicpMatrixCoefficients};
+        let mut image = image::GrayImage::new(1, 1);
+        let mut invalid = Cicp::SRGB;
+        invalid.matrix = CicpMatrixCoefficients::Bt709;
+        println!("test \"color profile updates preserve the previous profile on failure\" {{");
+        println!("    let rgb = CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}");
+        println!("    let buf = ImageBuffer<Luma<u8>, Vec<u8>> {{ width: 1, height: 1, color: rgb, data: [9u8], _phantom: () }}");
+        for (i, space) in [Cicp::DISPLAY_P3, invalid, Cicp::SRGB].into_iter().enumerate() {
+            let ok = image.set_color_space(space).is_ok();
+            println!("    let space{i} = Cicp {{ primaries: .{:?}, transfer: .SRgb, matrix: .{:?}, full_range: .FullRange }}", space.primaries, space.matrix);
+            println!("    assert match (try images__buffer__ImageBuffer_P__Container__set_color_space<Luma<u8>, Vec<u8>>(mut buf, space{i})) {{ .Ok(_) => {ok}, .Err(_) => {} }}", !ok);
+            println!("    assert match buf.color.primaries {{ .{:?} => true, _ => false }}", image.color_space().primaries);
+        }
+        println!("}}");
+    }
+
     pub fn compare() {
+        checked_frames();
+        checked_color_spaces();
         layouts();
         println!("test \"Storage conversions and geometry\" {{");
         for n in [
@@ -1486,6 +1541,8 @@ mod pixels {
                 "    assert math__rect__Rect_is_in_bounds(Rect {{ x: {x}, y: {y}, width: {width}, height: {height} }}, (8, 8)) == {}",
                 rect.is_in_bounds((8, 8))
             );
+            let ok = rect.test_in_bounds_of(&image::GrayImage::new(8, 8)).is_ok();
+            println!("    assert match (try math__rect__Rect_test_in_bounds_of<Rgba<u8>, TestView>(Rect {{ x: {x}, y: {y}, width: {width}, height: {height} }}, TestView {{ w: 8, h: 8 }})) {{ .Ok(_) => {ok}, .Err(_) => {} }}", !ok);
         }
         println!("}}");
         for (i, (width, height, original)) in [
@@ -2142,21 +2199,100 @@ fn check_row(name: &str, args: &str, expected: &[i32], pivot: Option<usize>) {
     println!("    }}");
 }
 
+
+fn trial_division_wide() {
+    let cases = [
+        0i128,
+        1,
+        9,
+        -9,
+        10,
+        11,
+        33,
+        2003,
+        100001,
+        (1i128 << 100) * 81 * 35,
+        -((1i128 << 100) * 81 * 35),
+        (1i128 << 96) * 17,
+    ];
+    println!("test \"trial division wide inputs\" {{");
+    for (case_index, case) in cases.iter().enumerate() {
+        let factors = the_algorithms_rust::math::trial_division(*case);
+        println!(
+            "    let r{case_index} = trial_division({})",
+            words(*case as u128)
+        );
+        println!("    assert r{case_index}.len() == {}", factors.len());
+        for (index, factor) in factors.iter().enumerate() {
+            let bits = *factor as u128;
+            println!(
+                "    assert r{case_index}[{index}].0 == {}u64 && r{case_index}[{index}].1 == {}u64",
+                bits as u64,
+                bits >> 64
+            );
+        }
+    }
+    println!("}}");
+}
+
+fn signed_wide_recovered() {
+    println!("test \"recovered signed wide bodies\" {{");
+    // 1 is the smallest accepted input and 8 is the largest Sylvester
+    // number still representable in i128; 9 overflows in Rust.
+    for number in 1..=8 {
+        check_words(
+            &format!("sylvester({number})"),
+            the_algorithms_rust::math::sylvester(number) as u128,
+        );
+    }
+    // m = 1 is the non-panicking boundary of the helper. The public
+    // Fibonacci wrapper needs m >= 2 because it reduces n by the period.
+    for m in [1i64, 2, 3, 10] {
+        let (length, sequence) = get_pisano_sequence_and_period(m);
+        println!("    let pisano{m} = get_pisano_sequence_and_period({m})");
+        check_words(&format!("pisano{m}.0"), length as u128);
+        println!("    assert pisano{m}.1.len() == {}", sequence.len());
+        for (index, value) in sequence.iter().enumerate() {
+            println!("    let entry = pisano{m}.1[{index}]");
+            check_words("entry", *value as u128);
+        }
+    }
+    for m in [2i64, 3, 10] {
+        for n in [0i64, 1, 2, 10, 100, i64::MAX] {
+            check_words(
+                &format!("nth_fibonacci_number_modulo_m({n}, {m})"),
+                the_algorithms_rust::dynamic_programming::nth_fibonacci_number_modulo_m(n, m)
+                    as u128,
+            );
+        }
+    }
+    println!("}}");
+}
+
 fn wide_fibonacci() {
     use the_algorithms_rust::dynamic_programming::{
-        classical_fibonacci, fibonacci, logarithmic_fibonacci, recursive_fibonacci,
+        classical_fibonacci, fibonacci, logarithmic_fibonacci, matrix_fibonacci,
+        memoized_fibonacci, recursive_fibonacci,
     };
+    println!("test \"integer partitions with wide indexed updates\" {{");
+    for n in [1, 2, 5, 7, 100, 500] {
+        let expected = the_algorithms_rust::dynamic_programming::partition(n);
+        check_words(&format!("partition({n})"), expected);
+    }
+    println!("}}");
     for n in 0..=186 {
         if n % 10 == 0 {
             println!("test \"Fibonacci from {n}\" {{");
         }
         check_words(&format!("classical_fibonacci({n})"), classical_fibonacci(n));
+        check_words(&format!("memoized_fibonacci({n})"), memoized_fibonacci(n));
         check_words(
             &format!("logarithmic_fibonacci({n})"),
             logarithmic_fibonacci(n),
         );
-        // These four functions also compute F(n + 1), which overflows at n = 186.
+        // These functions also compute F(n + 1), which overflows at n = 186.
         if n < 186 {
+            check_words(&format!("matrix_fibonacci({n})"), matrix_fibonacci(n));
             check_words(&format!("fibonacci({n})"), fibonacci(n));
             check_words(&format!("recursive_fibonacci({n})"), recursive_fibonacci(n));
             check_words(
@@ -2312,7 +2448,199 @@ fn mutable_owned_accumulator_results() {
     }
 }
 
+fn generic_slice_clones() {
+    use the_algorithms_rust::{
+        general::{heap_permute, permute, steinhaus_johnson_trotter_permute},
+        sorting::gnome_sort,
+    };
+
+    #[derive(Debug)]
+    struct Stamp(i32);
+    impl Clone for Stamp {
+        fn clone(&self) -> Self {
+            Self(self.0 + 1)
+        }
+    }
+    println!("struct CloneStamp {{ n: i32 }}");
+    println!("impl BaTrait_std_clone_Clone for CloneStamp {{");
+    println!("    fn clone_op(arg0: CloneStamp) -> CloneStamp {{ CloneStamp {{ n: arg0.n + 1 }} }}");
+    println!("}}");
+    for (case, input) in [vec![], vec![4], vec![3, -2, 3], vec![2, 1, 4, 3]].iter().enumerate() {
+        let n = input.len();
+        let sorted = gnome_sort(input);
+        let stamps: Vec<_> = input.iter().copied().map(Stamp).collect();
+        let values = input.iter().map(|x| format!("CloneStamp {{ n: {x} }}")).collect::<Vec<_>>();
+        println!("test \"generic slice clones {case}\" {{");
+        println!("    let numbers: Vec<i32> = {input:?}");
+        println!("    let sorted = gnome_sort<i32>(numbers)");
+        println!("    assert sorted.len() == {n}u64");
+        println!("    let source: Vec<CloneStamp> = [{}]", values.join(", "));
+        let mut direct = Vec::new();
+        if n != 0 {
+            let mut items: Vec<_> = input.iter().copied().map(Stamp).collect();
+            typed_external::original_naive::permute_recurse(&mut items, n, &mut direct);
+            println!("    let items = source.clone()");
+            println!("    let direct: Vec<Vec<CloneStamp>> = []");
+            println!("    permute_recurse<CloneStamp>(mut items, {n}, mut direct)");
+            for (i, item) in items.iter().enumerate() {
+                println!("    assert items[{i}].n == {}", item.0);
+            }
+        }
+        for (label, function, rows) in [
+            ("heap", "heap_permute", heap_permute(&stamps)),
+            ("naive", "permute_2", permute(&stamps)),
+            ("sjt", "steinhaus_johnson_trotter_permute", steinhaus_johnson_trotter_permute(&stamps)),
+            ("direct", "", direct),
+        ] {
+            if !function.is_empty() {
+                println!("    let {label} = {function}<CloneStamp>(source)");
+            } else if n == 0 {
+                continue;
+            }
+            println!("    assert {label}.len() == {}u64", rows.len());
+            for (i, row) in rows.iter().enumerate() {
+                println!("    assert {label}[{i}].len() == {n}u64");
+                for (j, item) in row.iter().enumerate() {
+                    println!("    assert {label}[{i}][{j}].n == {}", item.0);
+                }
+            }
+        }
+        for (i, item) in sorted.iter().enumerate() {
+            println!("    assert sorted[{i}] == {item}");
+            println!("    assert source[{i}].n == {}", input[i]);
+        }
+        println!("}}");
+    }
+}
+
+fn generic_merge_sorts() {
+    use the_algorithms_rust::sorting::{bottom_up_merge_sort, tim_sort, top_down_merge_sort};
+    let long = (0..73).map(|i| (i * 17) % 29 - 8).collect();
+    for (case, input) in [vec![], vec![4], vec![2, 2, 5, -3, 1, 2], long].iter().enumerate() {
+        println!("test \"owned copies of mutable subranges {case}\" {{");
+        for (label, sort) in [
+            ("tim_sort", tim_sort::<i32> as fn(&mut [i32])),
+            ("top_down_merge_sort", top_down_merge_sort::<i32>),
+            ("bottom_up_merge_sort", bottom_up_merge_sort::<i32>),
+        ] {
+            let mut expected = input.clone();
+            sort(&mut expected);
+            println!("    let {label}_data: Vec<i32> = {input:?}");
+            println!("    {label}<i32>(mut {label}_data)");
+            for (i, value) in expected.iter().enumerate() {
+                println!("    assert {label}_data[{i}] == {value}");
+            }
+        }
+        println!("}}");
+    }
+    let values = [0, 2, 4, -2, 2, 7];
+    let mut merged = values;
+    let mut window = values;
+    typed_external::original_merge::merge(&mut merged, 3);
+    typed_external::original_tim::merge(&mut window, 1, 2, 4);
+    println!("test \"merge helpers preserve outside values\" {{");
+    println!("    let merged: Vec<i32> = {values:?}");
+    println!("    let window: Vec<i32> = {values:?}");
+    println!("    merge_2<i32>(mut merged, 3)");
+    println!("    merge_3<i32>(mut window, 1, 2, 4)");
+    for (i, value) in merged.iter().enumerate() {
+        println!("    assert merged[{i}] == {value}");
+        println!("    assert window[{i}] == {}", window[i]);
+    }
+    println!("}}");
+}
+
+fn integer_formats_and_powers() {
+    use the_algorithms_rust::bit_manipulation::binary_coded_decimal;
+    use the_algorithms_rust::ciphers::base16_encode;
+    use the_algorithms_rust::math::{
+        generate_perfect_numbers, get_mersenne_primes, is_mersenne_prime,
+    };
+
+    println!("test \"integers written into String accumulators\" {{");
+    for n in [-1, 0, 7, 10, 809, i32::MAX] {
+        println!("    assert binary_coded_decimal({n}) == {:?}", binary_coded_decimal(n));
+    }
+    for bytes in [vec![], vec![0], vec![1, 15, 16, 255], (0..=255u8).collect()] {
+        println!("    assert base16_encode({bytes:?}) == {:?}", base16_encode(&bytes));
+    }
+    println!("}}");
+    println!("test \"checked integer powers and perfect numbers\" {{");
+    for n in 2..=13 {
+        println!("    assert is_mersenne_prime({n}) == {}", is_mersenne_prime(n));
+    }
+    // Every positive limit starts at n = 1 and underflows n - 2 in debug Rust.
+    println!("    assert get_mersenne_primes(0).len() == {}", get_mersenne_primes(0).len());
+    println!("    provide {{ BaFfi }} {{");
+    for n in [0, 5, 6, 28, 495, 496, 8128] {
+        let values = generate_perfect_numbers(n);
+        println!("        let numbers{n} = generate_perfect_numbers({n})");
+        println!("        assert numbers{n}.len() == {}", values.len());
+        for (index, value) in values.iter().enumerate() {
+            println!("        assert numbers{n}[{index}] == {value}");
+        }
+    }
+    println!("    }}");
+    println!("}}");
+}
+
+fn algorithm_constructors_and_slices() {
+    use the_algorithms_rust::data_structures::{Heap, VebTree};
+    for (kind, mut heap) in [("min", Heap::<i32>::new_min()), ("max", Heap::<i32>::new_max())] {
+        println!("test \"{kind} heap comparator\" {{");
+        println!("    let h = data_structures__heap__Heap_T__new_{kind}<i32>()");
+        println!("    assert data_structures__heap__Heap_T__is_empty<i32>(h) == {}", heap.is_empty());
+        println!("    let compare = h.comparator");
+        for (a, b) in [(1, 2), (3, -5), (4, 4)] {
+            heap.add(a);
+            heap.add(b);
+            let first = heap.pop().unwrap();
+            heap.pop().unwrap();
+            println!("    assert compare({a}, {b}) == {}", first == a && a != b);
+        }
+        println!("}}");
+    }
+    for n in [0, 1, 2, 3, 8, 9, 17] {
+        let tree = VebTree::new(n);
+        println!("test \"VebTree size {n}\" {{");
+        let prefix = "data_structures__veb_tree__VebTree_";
+        println!("    let tree = {prefix}new({n}u32)");
+        println!("    assert {prefix}min(tree) == {}u32", tree.min());
+        println!("    assert {prefix}max(tree) == {}u32", tree.max());
+        println!("    assert {prefix}empty(tree) == {}", tree.empty());
+        println!("    assert tree.size == {}u32", n.next_power_of_two());
+        println!("}}");
+    }
+    for (i, mut data) in [vec![], vec![0], vec![9, 0, 9, 7, 16], vec![1024, 5, 256, 1]].into_iter().enumerate() {
+        println!("test \"radix sort {i}\" {{");
+        println!("    let values: Vec<u64> = {data:?}");
+        the_algorithms_rust::sorting::radix_sort(&mut data);
+        println!("    radix_sort(mut values)");
+        println!("    assert values == {data:?}");
+        println!("}}");
+    }
+    println!("test \"palindrome inclusive boundaries\" {{");
+    for input in ["", "a", "abc", "abba", "aaaaa", "abacaba", "12344321x"] {
+        let expected = the_algorithms_rust::string::manacher(input.to_owned());
+        println!("    assert manacher({input:?}) == {expected:?}");
+    }
+    println!("}}");
+    println!("test \"postfix numeric parsing and errors\" {{");
+    for input in ["", "1", "+17 -5 +", "4 7 -", "6 2 / 5 *", "1\t2\n+", "1 0 /", "1 ?", "2 3 ?", "1 2", "9223372036854775808"] {
+        let call = format!("try evaluate_postfix({input:?})");
+        match the_algorithms_rust::math::evaluate_postfix(input) {
+            Ok(n) => println!("    assert match ({call}) {{ .Ok(n) => n == {n}, _ => false }}"),
+            Err(e) => println!("    assert match ({call}) {{ .Err(e) => e.value is .{e:?}, _ => false }}"),
+        }
+    }
+    println!("}}");
+}
+
 fn algorithms() {
+    algorithm_constructors_and_slices();
+    integer_formats_and_powers();
+    generic_slice_clones();
+    generic_merge_sorts();
     println!("test \"local tuple step\" {{");
     for x in (-16..=16).filter(|&x| x != 0) {
         println!(
@@ -2323,6 +2651,8 @@ fn algorithms() {
     println!("}}");
     sudoku::compare();
     wide_fibonacci();
+    signed_wide_recovered();
+    trial_division_wide();
     let words = [
         "", "a", "aa", "kitten", "sitting", "café", "東京", "e\u{301}",
     ];
@@ -3730,6 +4060,316 @@ fn integers() {
     floats();
 }
 
+fn json_unit_constant_oracles() {
+    println!("test \"json shared default unit constant\" {{");
+    let default = <&serde_json::Value as Default>::default();
+    println!(
+        "    assert match _value__Value_default() {{ .Null => {}, _ => false }}",
+        default.is_null()
+    );
+    println!("}}");
+
+    println!("test \"json value from unit\" {{");
+    let converted = serde_json::Value::from(());
+    println!(
+        "    assert match value__Value_from_22(()) {{ .Null => {}, _ => false }}",
+        converted.is_null()
+    );
+    println!("}}");
+
+    println!("test \"json indexing missing unit static\" {{");
+    let array = serde_json::Value::Array(vec![serde_json::Value::Bool(true)]);
+    println!("    let index_arr = Value.Array {{ field0: [Value.Bool {{ field0: true }}] }}");
+    println!(
+        "    assert match value__Value_index<u64>(index_arr, 0) {{ .Bool {{ field0: b }} => b == {}, _ => false }}",
+        array[0].as_bool().unwrap()
+    );
+    println!(
+        "    assert match value__Value_index<u64>(index_arr, 4) {{ .Null => {}, _ => false }}",
+        array[4].is_null()
+    );
+    println!("}}");
+}
+
+fn json_string_writes() {
+    use serde_core::ser::Serializer;
+    use serde_json::ser::{Formatter, PrettyFormatter};
+    use std::io::{self, Write};
+
+    #[derive(Default)]
+    struct StringSink {
+        bytes: Vec<u8>,
+        calls: usize,
+        fail_at: usize,
+    }
+
+    impl Write for StringSink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls == self.fail_at {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stop"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    println!("{}", r#"
+struct StringSink { bytes: Vec<u8>, calls: u64, fail_at: u64 }
+impl BaTrait_core_io_Write for StringSink {
+    fn write_all(mut s: Self, bytes: [u8]) -> std.Result<(), BaIoError> {
+        s.calls += 1
+        if s.calls == s.fail_at {
+            return .Err(BaIoError { kind: .BrokenPipe, message: "stop" })
+        }
+        for b in bytes { s.bytes.push(b) }
+        .Ok(())
+    }
+}
+"#);
+    // Interrupt the same nested sequence at every write, including each
+    // indentation step. Keep the state immediately after the failed call.
+    let mut last_write = 0;
+    for fail_at in 0.. {
+        let mut fmt = PrettyFormatter::new();
+        let mut sink = StringSink { fail_at, ..StringSink::default() };
+        println!("test \"pretty formatter failure index {fail_at}\" {{");
+        println!("    let fmt = ser__PrettyFormatter__a__new()");
+        println!("    let w = StringSink {{ bytes: [], calls: 0, fail_at: {fail_at} }}");
+        macro_rules! step {
+            ($method:ident, $depth:literal, $has_value:literal $(, $first:literal)?) => {{
+                let result = fmt.$method(&mut sink $(, $first)?);
+                let args = concat!("mut fmt, mut w" $(, ", ", stringify!($first))?);
+                println!("    assert (try ser__PrettyFormatter__a__{}<StringSink>({args})).ok().is_some() == {}", stringify!($method), result.is_ok());
+                assert_eq!(format!("{fmt:?}"), format!("PrettyFormatter {{ current_indent: {}, has_value: {}, indent: [32, 32] }}", $depth, $has_value));
+                println!("    assert fmt.current_indent == {} && fmt.has_value == {}", $depth, $has_value);
+                println!("    assert w.calls == {} && w.bytes == {}", sink.calls, byte_vec(&sink.bytes));
+                result?;
+            }};
+        }
+        let result = (|| -> io::Result<()> {
+            step!(begin_array, 1, false);
+            step!(begin_array_value, 1, false, true);
+            step!(begin_object, 2, false);
+            step!(begin_object_key, 2, false, true);
+            step!(begin_object_value, 2, false);
+            step!(end_object_value, 2, true);
+            step!(end_object, 1, true);
+            step!(end_array_value, 1, true);
+            step!(begin_array_value, 1, true, false);
+            step!(end_array_value, 1, true);
+            step!(end_array, 0, true);
+            Ok(())
+        })();
+        println!("}}");
+        if fail_at == 0 {
+            result.unwrap();
+            last_write = sink.calls;
+        } else {
+            assert!(result.is_err());
+        }
+        if fail_at == last_write {
+            break;
+        }
+    }
+    fn check_writer(
+        case: &str,
+        method: &str,
+        argument: &str,
+        fail_each_write: bool,
+        serialize: impl Fn(&mut serde_json::Serializer<StringSink>) -> serde_json::Result<()>,
+    ) {
+        let mut serializer = serde_json::Serializer::new(StringSink::default());
+        serialize(&mut serializer).unwrap();
+        let last_failure = if fail_each_write { serializer.into_inner().calls } else { 0 };
+        for fail_at in 0..=last_failure {
+            let mut serializer = serde_json::Serializer::new(StringSink {
+                fail_at,
+                ..StringSink::default()
+            });
+            let result = serialize(&mut serializer);
+            let sink = serializer.into_inner();
+            println!("test \"JSON {case} failure index {fail_at}\" {{");
+            println!("    let s = Serializer<StringSink, CompactFormatter> {{ writer: StringSink {{ bytes: [], calls: 0, fail_at: {fail_at} }}, formatter: CompactFormatter {{}} }}");
+            let call = format!("{method}<StringSink, CompactFormatter>(mut s, {argument})");
+            match result {
+                Ok(()) => println!("    assert (try {call}).ok().is_some()"),
+                Err(error) => {
+                    println!("    match (try {call}) {{");
+                    println!("        .Ok(_) => assert false");
+                    println!("        .Err(e) => assert match e.value.err.code {{ .Io {{ field0: io }} => io.message == {:?}, _ => false }}", error.to_string());
+                    println!("    }}");
+                }
+            }
+            println!("    assert s.writer.calls == {}u64", sink.calls);
+            println!("    assert s.writer.bytes == {}", byte_vec(&sink.bytes));
+            println!("}}");
+        }
+    }
+    for (case, input) in ["", "plain", "a\"b\\c\n\t\u{8}\u{c}\r\u{1f}α😀/", "ab\ncd"].iter().copied().enumerate() {
+        check_writer(
+            &format!("string {case}"),
+            "__a_mut_ser__Serializer_W__F__serialize_str",
+            &format!("{input:?}"),
+            input == "ab\ncd",
+            |s| s.serialize_str(input),
+        );
+    }
+    for c in ['a', '\n', 'α', '€', '😀'] {
+        check_writer(
+            &format!("char {}", c as u32),
+            "__a_mut_ser__Serializer_W__F__serialize_char",
+            &format!("{}u32", c as u32),
+            true,
+            |s| s.serialize_char(c),
+        );
+    }
+    let variant = "x\ny";
+    let mut serializer = serde_json::Serializer::new(Vec::new());
+    serializer.serialize_unit_variant("E", 0, variant).unwrap();
+    let expected = byte_vec(&serializer.into_inner());
+    for prefix in ["__a_mut_ser__Serializer_W__F", "ser__MapKeySerializer__a__W__F"] {
+        println!("test \"JSON string and unit variant via {prefix}\" {{");
+        println!("    let s = Serializer<StringSink, CompactFormatter> {{ writer: StringSink {{ bytes: [], calls: 0, fail_at: 0 }}, formatter: CompactFormatter {{}} }}");
+        println!("    assert (try {prefix}__serialize_unit_variant<StringSink, CompactFormatter>(mut s, \"E\", 0u32, {variant:?})).ok().is_some()");
+        println!("    assert s.writer.bytes == {expected}");
+        println!("    s.writer.bytes.clear()");
+        println!("    assert (try {prefix}__serialize_str<StringSink, CompactFormatter>(mut s, {variant:?})).ok().is_some()");
+        println!("    assert s.writer.bytes == {expected}");
+        println!("    s.writer.bytes.clear()");
+        println!("    assert (try {prefix}__serialize_char<StringSink, CompactFormatter>(mut s, 10u32)).ok().is_some()");
+        println!("    assert s.writer.bytes == {}", byte_vec(&serde_json::to_vec(&'\n').unwrap()));
+        println!("}}");
+    }
+}
+
+fn json_error_text() {
+    use std::io::{Error, ErrorKind};
+    let custom = serde_json::Error::io(Error::new(ErrorKind::InvalidData, "bad payload"));
+    let kind = serde_json::Error::io(Error::from(ErrorKind::NotFound));
+    println!("test \"JSON I/O error text\" {{");
+    println!("    let custom = BaIoError {{ kind: .InvalidData, message: \"bad payload\" }}");
+    println!("    let error = error__Error_io(move custom)");
+    println!("    assert error__Error_fmt(error) == {:?}", custom.to_string());
+    println!("    assert error__Error_fmt_debug(error) == {:?}", format!("{custom:?}"));
+    println!("    let kind = BaIoError {{ kind: .NotFound, message: baIoErrorKindMessage(BaIoErrorKind.NotFound) }}");
+    println!("    assert error__Error_fmt(error__Error_io(move kind)) == {:?}", kind.to_string());
+    println!("}}");
+    for (input, code) in [("[", "EofWhileParsingList"), ("\"\\q\"", "InvalidEscape"), ("{", "EofWhileParsingObject")] {
+        let error = serde_json::from_str::<serde_json::Value>(input).unwrap_err();
+        println!("test \"JSON syntax error {code}\" {{");
+        println!("    let e = ErrorImpl {{ code: .{code}, line: {}, column: {} }}", error.line(), error.column());
+        println!("    assert error__ErrorImpl_fmt(e) == {:?}", error.to_string());
+        println!("}}");
+    }
+}
+
+fn json_cursors() {
+    use serde_json::{Map, Value};
+    const MAP: &str = "map__Map_alloc__string__String__value__Value__";
+
+    fn check<T>(
+        mut iter: impl DoubleEndedIterator<Item = T> + ExactSizeIterator,
+        prefix: &str,
+        constructor: &str,
+        expected: impl Fn(T) -> String,
+    ) {
+        println!("    let it = {constructor}");
+        for step in 0..iter.len() + 2 {
+            let (lo, hi) = iter.size_hint();
+            println!("    assert {prefix}len(it) == {}u64", iter.len());
+            println!("    let hint{step} = {prefix}size_hint(it)");
+            println!("    assert hint{step}.0 == {lo}u64 && hint{step}.1.unwrap_or(99) == {}u64", hi.unwrap());
+            let (method, next) = if step % 2 == 0 {
+                ("next", iter.next())
+            } else {
+                ("next_back", iter.next_back())
+            };
+            let call = format!("{prefix}{method}(mut it)");
+            match next {
+                Some(item) => println!("    assert match {call} {{ .Some(v) => {}, .None => false }}", expected(item)),
+                None => println!("    assert {call}.is_none()"),
+            }
+        }
+        println!("}}");
+    }
+
+    let mut map = Map::new();
+    let mut setup = format!("    let m = {MAP}new()\n");
+    for (k, v) in [("z", "last"), ("a", "old"), ("é", "accent"), ("a", "new"), ("", "empty")] {
+        map.insert(k.into(), Value::String(v.into()));
+        setup.push_str(&format!("    let _ = {MAP}insert(mut m, {k:?}, Value.String {{ field0: {v:?} }})\n"));
+    }
+    let string = |place: &str, value: &Value| {
+        format!("(match {place} {{ .String {{ field0: s }} => s == {:?}, _ => false }})", value.as_str().unwrap())
+    };
+    let pair = |(k, v): (&String, &Value)| format!("v.0 == {k:?} && {}", string("v.1", v));
+    let start = |name: &str| println!("test \"JSON cursor {name}\" {{\n{setup}");
+    start("pairs");
+    check(map.iter(), "map__Iter__a__", &format!("{MAP}iter(m)"), pair);
+    start("borrowed");
+    check((&map).into_iter(), "map__Iter__a__", &format!("__a_{MAP}into_iter(m)"), pair);
+    start("keys");
+    check(map.keys(), "map__Keys__a__", &format!("{MAP}keys(m)"), |k| format!("v == {k:?}"));
+    start("values");
+    check(map.values(), "map__Values__a__", &format!("{MAP}values(m)"), |v| string("v", v));
+    start("owned values");
+    check(map.clone().into_values(), "map__IntoValues_", &format!("{MAP}into_values(move m)"), |v| string("v", &v));
+    start("append and index");
+    let mut merged = map.clone();
+    let mut other = Map::new();
+    println!("    let other = {MAP}new()");
+    for (k, v) in [("a", "replacement"), ("中", "last"), ("b", "middle"), ("", "first")] {
+        other.insert(k.into(), Value::String(v.into()));
+        println!("    let _ = {MAP}insert(mut other, {k:?}, Value.String {{ field0: {v:?} }})");
+    }
+    merged.append(&mut other);
+    println!("    {MAP}append(mut m, mut other)");
+    println!("    assert {MAP}len(other) == {}u64", other.len());
+    println!("    assert {MAP}len(m) == {}u64", merged.len());
+    for (i, k) in merged.keys().enumerate() {
+        println!("    assert m.map[{i}].0 == {k:?}");
+        println!("    assert {}", string(&format!("{MAP}index(m, {k:?})"), &merged[k]));
+    }
+    println!("}}");
+    start("clone_from and reuse");
+    let mut copy = Map::new();
+    copy.insert("stale".into(), Value::Null);
+    copy.clone_from(&map);
+    println!("    let copy = {MAP}new()");
+    println!("    let _ = {MAP}insert(mut copy, \"stale\", Value.Null)");
+    println!("    {MAP}clone_from(mut copy, m)");
+    copy.remove("é");
+    println!("    let _ = {MAP}remove(mut copy, \"é\")");
+    for (label, values) in [("m", &map), ("copy", &copy)] {
+        println!("    assert {MAP}len({label}) == {}u64", values.len());
+        for (k, v) in values {
+            println!("    assert {}", string(&format!("{MAP}index({label}, {k:?})"), v));
+        }
+    }
+    println!("}}");
+    start("remove entry");
+    let mut remaining = map.clone();
+    for key in ["é", "é", "a", "missing", "", "z"] {
+        let call = format!("{MAP}remove_entry(mut m, {key:?})");
+        match remaining.remove_entry(key) {
+            Some((k, value)) => println!(
+                "    assert match {call} {{ .Some(v) => {}, .None => false }}",
+                pair((&k, &value))
+            ),
+            None => println!("    assert {call}.is_none()"),
+        }
+        println!("    assert {MAP}len(m) == {}u64", remaining.len());
+    }
+    println!("}}");
+    start("owned pairs");
+    check(map.into_iter(), "map__IntoIter_", &format!("{MAP}into_iter(move m)"), |(k, v)| pair((&k, &v)));
+}
+
 fn json_numbers() {
     digits("decode_hex_val_slow", decode_hex_val_slow);
     use serde_json::Number;
@@ -3843,6 +4483,115 @@ mod typed_texts;
 mod typed_traits;
 mod typed_values;
 mod typed_vectors;
+
+fn json_identity_constructor_oracles() {
+    fn float_or_null(value: &serde_json::Value) -> u64 {
+        match value {
+            serde_json::Value::Number(number) => number.as_f64().unwrap().to_bits(),
+            serde_json::Value::Null => 9000,
+            _ => 8000,
+        }
+    }
+    println!("priv fn jsonFloatOrNull(v: Value) -> u64 {{");
+    println!("    match v {{");
+    println!("        .Number {{ field0: n }} => match n.n {{ .Float {{ field0: f }} => f.to_bits(), _ => 0u64 }},");
+    println!("        .Null => 9000u64,");
+    println!("        _ => 8000u64,");
+    println!("    }}");
+    println!("}}");
+
+    println!("test \"json bool equality impls\" {{");
+    for (case, (value, other)) in [
+        (serde_json::Value::Bool(true), true),
+        (serde_json::Value::Bool(true), false),
+        (serde_json::Value::Bool(false), false),
+        (serde_json::Value::Null, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = if matches!(value, serde_json::Value::Null) {
+            "Value.Null".to_owned()
+        } else {
+            format!("Value.Bool {{ field0: {} }}", value.as_bool().unwrap())
+        };
+        let direct = value == other;
+        let reverse = other == value;
+        let shared = (&value) == other;
+        let mut mutable = value.clone();
+        let mutable_ref = (&mut mutable) == other;
+        println!("    let eq{case} = {input}");
+        println!("    assert value__Value_eq_16(eq{case}, {other}) == {direct}");
+        println!("    assert bool_eq({other}, eq{case}) == {reverse}");
+        println!("    assert __a_value__Value_eq_13(eq{case}, {other}) == {shared}");
+        println!("    assert __a_mut_value__Value_eq_13(eq{case}, {other}) == {mutable_ref}");
+    }
+    println!("}}");
+
+    for (name, function, values) in [
+        ("from f32", "value__Value_from_11", vec![1.5f64, -0.0, f64::INFINITY, f64::NAN]),
+        ("from f64", "value__Value_from_12", vec![1.5, -0.0, f64::INFINITY, f64::NAN]),
+    ] {
+        println!("test \"json value {name} constructor callback\" {{");
+        for (case, value) in values.into_iter().enumerate() {
+            let (input, expected) = if name == "from f32" {
+                let value = value as f32;
+                (
+                    format!("f32.from_bits({})", value.to_bits()),
+                    float_or_null(&serde_json::Value::from(value)),
+                )
+            } else {
+                (
+                    format!("f64.from_bits({})", value.to_bits()),
+                    float_or_null(&serde_json::Value::from(value)),
+                )
+            };
+            println!("    assert jsonFloatOrNull({function}({input})) == {expected}");
+            let _ = case;
+        }
+        println!("}}");
+    }
+
+    println!("test \"json visitor visit_f64 constructor callback\" {{");
+    for value in [1.5f64, -0.0, f64::INFINITY, f64::NAN] {
+        use serde_core::de::value::{Error as ValueError, F64Deserializer};
+        type Vd<E> = Result<serde_json::Value, E>;
+        let deserialized: Vd<_> = serde_core::de::Deserialize::deserialize(F64Deserializer::<ValueError>::new(value));
+        let expected = float_or_null(&deserialized.unwrap());
+        println!(
+            "    assert match value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_f64<Error>(ValueVisitor {{ }}, f64.from_bits({})) {{ .Ok(v) => jsonFloatOrNull(v) == {}, .Err(_) => false }}",
+            value.to_bits(),
+            expected
+        );
+    }
+    println!("}}");
+
+    for (name, function, values) in [
+        ("f32", "value__ser__Serializer_serialize_f32", vec![1.5f64, f64::NEG_INFINITY]),
+        ("f64", "value__ser__Serializer_serialize_f64", vec![2.5, f64::NAN]),
+    ] {
+        println!("test \"json value serializer {name} constructor callback\" {{");
+        for value in values {
+            let (input, expected) = if name == "f32" {
+                let value = value as f32;
+                (
+                    format!("f32.from_bits({})", value.to_bits()),
+                    float_or_null(&serde_json::to_value(value).unwrap()),
+                )
+            } else {
+                (
+                    format!("f64.from_bits({})", value.to_bits()),
+                    float_or_null(&serde_json::to_value(value).unwrap()),
+                )
+            };
+            println!(
+                "    assert match (try {function}(move Serializer_2 {{}}, {input})) {{ .Ok(v) => jsonFloatOrNull(v) == {}, .Err(_) => false }}",
+                expected
+            );
+        }
+        println!("}}");
+    }
+}
 
 fn json_reader_snapshots() {
     println!("test \"json slice reader immutable offsets\" {{");
@@ -3966,6 +4715,17 @@ fn log_kvs_forwarding() {
 }
 
 fn levels() {
+    println!("test \"level iterator initial ranges\" {{");
+    for (constructor, range) in [
+        ("Level_iter", log::Level::iter().map(|level| level as usize).collect::<Vec<_>>()),
+        ("LevelFilter_iter", log::LevelFilter::iter().map(|level| level as usize).collect()),
+    ] {
+        let start = range[0];
+        let end = start + range.len();
+        assert!(range.into_iter().eq(start..end));
+        println!("    assert {constructor}().iter == ({start}u64, {end}u64)");
+    }
+    println!("}}");
     for (i, (constructor, builder)) in [
         ("Metadata__a__builder", log::Metadata::builder()),
         ("MetadataBuilder__a__new", log::MetadataBuilder::new()),
@@ -4205,6 +4965,17 @@ fn itertools_projection_snapshots() {
         );
     }
     println!("}}");
+    let mut state = 0u32;
+    let mut key = |value: u32| { state += value; state };
+    println!("test \"mutable key callback retains its accumulator\" {{");
+    println!("    let state: u32 = 0");
+    let key_callback = r#"{ (move value: u32) -> u32 => { state += value; state } }"#;
+    for value in [3, 0, 5, 1] {
+        let expected = KeyFunction::call_mut(&mut key, value);
+        println!("    assert F_call_mut<u32, u32>({key_callback}, {value}u32) == {expected}u32");
+    }
+    println!("    assert state == {state}u32");
+    println!("}}");
     for (case, size) in [1usize, 2, 4].into_iter().enumerate() {
         let mut index = ChunkIndex::new(size);
         println!("test \"chunk index projection {case}\" {{");
@@ -4275,6 +5046,15 @@ fn subimage_projection_snapshots() {
 }
 
 fn imageproc_borrow_snapshots() {
+    println!("test \"column lengths use height on non-square images\" {{");
+    println!("    let color = Ext_image__metadata__cicp__CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}");
+    for (case, (width, height)) in [(3, 0), (1, 7), (4, 2)].into_iter().enumerate() {
+        let image = image::GrayImage::new(width, height);
+        println!("    let image{case} = Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> {{ width: {width}, height: {height}, color: color.clone(), data: {:?}, _phantom: () }}", image.as_raw());
+        println!("    let column{case} = Column {{ image: image{case}, column: {} }}", width - 1);
+        println!("    assert distance_transform__Column_____len(column{case}) == {}", image.height());
+    }
+    println!("}}");
     println!("test \"imageproc kernel slice snapshot\" {{");
     for (case, (data, width, height)) in [
         (vec![1i32, 0, -1, 2, 0, -2], 3u32, 2u32),
@@ -4318,6 +5098,40 @@ fn imageproc_borrow_snapshots() {
         println!("    assert out{case}.len() == {}", energies.len());
         for (i, energy) in energies.iter().enumerate() {
             println!("    assert out{case}[{i}] == {energy}");
+        }
+    }
+    println!("}}");
+}
+
+fn image_dimensions() {
+    use typed_external::dimensions_original::{Encoder, check_for_overflow};
+
+    println!("test \"bitmap dimension errors\" {{");
+    for (w, h, channels) in [(2, 3, 4), (0, 1, 4), (-1, 2, 1), (2, 2, usize::MAX)] {
+        let call = format!("try check_for_overflow({w}i32, {h}i32, {channels}u64)");
+        match check_for_overflow(w, h, channels) {
+            Ok(()) => println!("    assert match ({call}) {{ .Ok(_) => true, _ => false }}"),
+            Err(image::ImageError::Unsupported(err)) => {
+                let image::error::UnsupportedErrorKind::GenericFeature(reason) = err.kind() else {
+                    panic!("unexpected bitmap error")
+                };
+                println!("    assert match ({call}) {{ .Err(e) => match e.value {{ .Unsupported {{ field0: u }} => match u.kind {{ .GenericFeature {{ field0: s }} => s == {reason:?}, _ => false }}, _ => false }}, _ => false }}");
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    println!("}}");
+    println!("test \"gif dimension errors\" {{");
+    println!("    let g = GifEncoderView<u8> {{ w: .None, speed: 1, repeat: .None }}");
+    for (w, h) in [(0, 0), (65535, 65534), (65536, 8), (1, u32::MAX)] {
+        let call = format!("try codecs__gif__GifEncoder_W__gif_dimensions<u8>(g, {w}, {h})");
+        match Encoder.gif_dimensions(w, h) {
+            Ok((x, y)) => println!("    assert match ({call}) {{ .Ok(p) => p.0 == {x} && p.1 == {y}, _ => false }}"),
+            Err(image::ImageError::Parameter(err)) => {
+                assert!(matches!(err.kind(), image::error::ParameterErrorKind::DimensionMismatch));
+                println!("    assert match ({call}) {{ .Err(e) => match e.value {{ .Parameter {{ field0: p }} => p.kind is .DimensionMismatch, _ => false }}, _ => false }}");
+            }
+            Err(e) => panic!("{e}"),
         }
     }
     println!("}}");
@@ -4877,10 +5691,86 @@ fn animation_nonzero_snapshots() {
     println!("}}");
 }
 
+#[derive(Default)]
+struct HashWrites {
+    bytes: Vec<u8>,
+    unsigned: u64,
+    signed: i64,
+    calls: usize,
+}
+
+impl std::hash::Hasher for HashWrites {
+    fn finish(&self) -> u64 {
+        unreachable!()
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.calls += 1;
+        self.unsigned = n;
+    }
+
+    fn write_i64(&mut self, n: i64) {
+        self.calls += 1;
+        self.signed = n;
+    }
+}
+
+fn number_hash_writes() {
+    use std::hash::Hash;
+    println!("{}", r#"
+struct NumberWrites { calls: u64, unsigned: u64, signed: i64 }
+impl BaTrait_core_hash_Hasher for NumberWrites {
+    fn write_u64(mut h: Self, n: u64) { h.calls += 1u64
+        h.unsigned = n }
+    fn write_i64(mut h: Self, n: i64) { h.calls += 1u64
+        h.signed = n }
+}
+test "generic number hash preserves signed writes and normalizes zero" {
+    let h = NumberWrites { calls: 0u64, unsigned: 0u64, signed: 0i64 }"#);
+    let mut writes = HashWrites::default();
+    for input in ["18446744073709551615", "-18", "0.0", "-0.0", "3.25", "-1.5"] {
+        let number: serde_json::Number = input.parse().unwrap();
+        let arg = if let Some(n) = number.as_u64() {
+            format!("PosInt {{ field0: {n}u64 }}")
+        } else if let Some(n) = number.as_i64() {
+            format!("NegInt {{ field0: {n}i64 }}")
+        } else {
+            format!("Float {{ field0: {input}f64 }}")
+        };
+        number.hash(&mut writes);
+        assert!(writes.bytes.is_empty());
+        println!("    number__N_hash<NumberWrites>(N.{arg}, mut h)");
+        println!("    assert h.calls == {}u64 && h.unsigned == {}u64 && h.signed == {}i64",
+            writes.calls, writes.unsigned, writes.signed);
+    }
+    println!("}}");
+}
+
 fn maybe_static_str_snapshots() {
     use maybe_static_original::MaybeStaticStr;
+    use std::hash::Hash;
     let owned = String::from("borrowed text");
     let cases = [
+        (
+            MaybeStaticStr::Static(""),
+            "MaybeStaticStr.Static { field0: \"\" }",
+        ),
+        (
+            MaybeStaticStr::Borrowed("é"),
+            "MaybeStaticStr.Borrowed { field0: \"é\" }",
+        ),
+        (
+            MaybeStaticStr::Static("é"),
+            "MaybeStaticStr.Static { field0: \"é\" }",
+        ),
+        (
+            MaybeStaticStr::Static("é水"),
+            "MaybeStaticStr.Static { field0: \"é水\" }",
+        ),
         (
             MaybeStaticStr::Static("static text"),
             "MaybeStaticStr.Static { field0: \"static text\" }",
@@ -4890,8 +5780,25 @@ fn maybe_static_str_snapshots() {
             "MaybeStaticStr.Borrowed { field0: \"borrowed text\" }",
         ),
     ];
-    println!("test \"MaybeStaticStr reference snapshots\" {{");
+    println!("{}", r#"
+struct TextWrites { bytes: Vec<u8> }
+impl BaTrait_core_hash_Hasher for TextWrites {
+    fn write_str(mut h: Self, s: str) {
+        let bytes: [u8] = s
+        for b in bytes { h.bytes.push(b) }
+        h.bytes.push(255u8)
+    }
+}
+test "MaybeStaticStr reference snapshots" {
+    let h = TextWrites { bytes: Vec<u8>.new() }"#);
+    let mut writes = HashWrites::default();
     for (left, left_input) in &cases {
+        left.hash(&mut writes);
+        println!("    MaybeStaticStr_____hash<TextWrites>({left_input}, mut h)");
+        println!("    assert h.bytes.len() == {}u64", writes.bytes.len());
+        for (i, byte) in writes.bytes.iter().enumerate() {
+            println!("    assert h.bytes[{i}] == {byte}u8");
+        }
         println!(
             "    assert MaybeStaticStr__a__get({left_input}) == {:?}",
             left.get()
@@ -4901,9 +5808,137 @@ fn maybe_static_str_snapshots() {
                 "    assert MaybeStaticStr_____eq({left_input}, {right_input}) == {}",
                 left == right
             );
+            let order = left.cmp(right);
+            println!(
+                "    assert match MaybeStaticStr_____cmp({left_input}, {right_input}) {{ .{order:?} => true, _ => false }}"
+            );
+            let partial = left.partial_cmp(right).unwrap();
+            println!(
+                "    assert match MaybeStaticStr_____partial_cmp({left_input}, {right_input}) {{ .Some(.{partial:?}) => true, _ => false }}"
+            );
         }
     }
     println!("}}");
+}
+
+fn record_snapshots() {
+    let mut builder = log::Record::builder();
+    let default = builder.build();
+    assert_eq!(default.args().to_string(), "");
+    println!("test \"record setters return the updated view\" {{");
+    println!("    let b = Record__a__builder()");
+    println!("    let initial = RecordBuilder__a__build(b)");
+    for ctor in ["RecordBuilder__a__new", "RecordBuilder_____default"] {
+        println!("    let fresh = RecordBuilder__a__build({ctor}())");
+        println!("    assert Record__a__target(fresh) == {:?}", default.target());
+        println!("    assert match Record__a__level(fresh) {{ .{:?} => true, _ => false }}", default.level());
+        println!("    assert Record__a__line(fresh) == Option<u32>.{:?}", default.line());
+    }
+    macro_rules! update {
+        ($field:ident, $value:expr, $input:expr) => {{
+            let snapshot = builder.$field($value).build();
+            let field = stringify!($field);
+            println!(
+                "    let updated_{field} = RecordBuilder__a__{field}(mut b, {})",
+                $input
+            );
+            println!("    assert updated_{field}.len() == 1");
+            println!("    let built_{field} = RecordBuilder__a__build(b)");
+            for source in ["b.record".to_string(), format!("updated_{field}[0].record"), format!("built_{field}")] {
+                println!(
+                    "    assert match Record__a__level({source}) {{ .{:?} => true, _ => false }}",
+                    snapshot.level()
+                );
+                println!(
+                    "    assert Record__a__target({source}) == {:?}",
+                    snapshot.target()
+                );
+                println!(
+                    "    assert Record__a__line({source}) == Option<u32>.{:?}",
+                    snapshot.line()
+                );
+                for (name, expected) in [
+                    ("module_path", snapshot.module_path()),
+                    ("module_path_static", snapshot.module_path_static()),
+                    ("file", snapshot.file()),
+                    ("file_static", snapshot.file_static()),
+                ] {
+                    println!("    assert Record__a__{name}({source}) == Option<str>.{expected:?}");
+                }
+            }
+        }};
+    }
+    let meta = log::Metadata::builder()
+        .level(log::Level::Error)
+        .target("α")
+        .build();
+    update!(metadata, meta.clone(), r#"Metadata { level: .Error, target: "α" }"#);
+    update!(level, log::Level::Trace, ".Trace");
+    update!(target, "é", r#""é""#);
+    update!(module_path_static, Some("core"), r#".Some("core")"#);
+    update!(module_path, Some("水"), r#".Some("水")"#);
+    update!(file, Some("test.rs"), r#".Some("test.rs")"#);
+    update!(file_static, None, ".None");
+    update!(line, Some(37), ".Some(37)");
+    println!("    assert Record__a__target(initial) == {:?}", default.target());
+    println!("    assert Record__a__line(initial) == Option<u32>.{:?}", default.line());
+    println!("    assert Record__a__target(built_metadata) == {:?}", meta.target());
+    println!("}}");
+    for (i, line) in [None, Some(0), Some(u32::MAX)].into_iter().enumerate() {
+        let mut builder = log::Record::builder();
+        builder.level(log::Level::Warn).target("é").line(line);
+        let (module, file) = match i {
+            0 => (".None", ".None"),
+            1 => {
+                builder.module_path_static(Some("core")).file(Some("水"));
+                (
+                    ".Some(.Static { field0: \"core\" })",
+                    ".Some(.Borrowed { field0: \"水\" })",
+                )
+            }
+            _ => {
+                builder
+                    .module_path(Some(""))
+                    .file_static(Some("src/lib.rs"));
+                (
+                    ".Some(.Borrowed { field0: \"\" })",
+                    ".Some(.Static { field0: \"src/lib.rs\" })",
+                )
+            }
+        };
+        let record = builder.build();
+        log::logger().log(&record);
+        println!("test \"borrowed record {i}\" {{");
+        println!("    let meta = Metadata {{ level: .Warn, target: \"é\" }}");
+        println!(
+            "    let r = Record {{ metadata: meta, args: BaFmtArguments {{ text: \"\", literal: Option<str>.Some(\"\") }}, module_path: {module}, file: {file}, line: .{line:?} }}"
+        );
+        println!("    NopLogger_log(NopLogger {{}}, r)");
+        println!(
+            "    assert Record__a__metadata(r).target == {:?}",
+            record.metadata().target()
+        );
+        println!(
+            "    assert match Record__a__level(r) {{ .{:?} => true, _ => false }}",
+            record.level()
+        );
+        println!("    assert Record__a__target(r) == {:?}", record.target());
+        println!("    assert (Record__a__args(r).literal) == Option<str>.Some(\"\")");
+        println!("    assert (Record__a__args(r).text) == \"\"");
+        println!(
+            "    assert Record__a__line(r) == Option<u32>.{:?}",
+            record.line()
+        );
+        for (field, expected) in [
+            ("module_path", record.module_path()),
+            ("module_path_static", record.module_path_static()),
+            ("file", record.file()),
+            ("file_static", record.file_static()),
+        ] {
+            println!("    assert Record__a__{field}(r) == Option<str>.{expected:?}");
+        }
+        println!("}}");
+    }
 }
 
 fn view_flat_snapshots() {
@@ -5190,6 +6225,1014 @@ fn cipher_expect_snapshots() {
     println!("}}");
 }
 
+fn regex_builders() {
+    // The pinned crate exposes the syntax options through derived Debug.
+    // Compare the entire configuration after each setter to catch resets.
+    fn config(builder: &impl std::fmt::Debug) -> String {
+        let debug = format!("{builder:?}");
+        let (_, fields) = debug.split_once("syntaxc: Config { ").unwrap();
+        fields.split_once(" }").unwrap().0.to_owned()
+    }
+    macro_rules! exercise {
+        ($builder:expr, $prefix:literal, $view:literal) => {{
+            let mut builder = $builder;
+            let initial = config(&builder);
+            println!("test \"{} syntax configuration\" {{", $prefix);
+            println!("    let cfg = Ext_regex_automata__util__syntax__Config {{ {initial} }}");
+            println!(
+                "    let b = {} {{ builder: BuilderView {{ pats: [\"a+\"], metac: {}, syntaxc: cfg }} }}",
+                $view,
+                regex_test_meta_config_expr()
+            );
+            macro_rules! set {
+                ($field:ident, $value:expr) => {{
+                    let field = stringify!($field);
+                    let expected = config(builder.$field($value));
+                    let result = format!("returned_{field}_{}", $value);
+                    println!(
+                        "    let {result} = builders__{}_{field}(mut b, {})",
+                        $prefix, $value
+                    );
+                    println!("    assert {result}.len() == 1");
+                    for subject in ["b".into(), format!("{result}[0]")] {
+                        println!("    assert {subject}.builder.pats[0] == \"a+\"");
+                        for option in expected.split(", ") {
+                            let (name, value) = option.split_once(": ").unwrap();
+                            println!("    assert {subject}.builder.syntaxc.{name} == {value}");
+                        }
+                    }
+                }};
+            }
+            for flag in [true, false] {
+                set!(case_insensitive, flag);
+                set!(multi_line, flag);
+                set!(dot_matches_new_line, flag);
+                set!(crlf, flag);
+                set!(swap_greed, flag);
+                set!(ignore_whitespace, flag);
+                set!(unicode, flag);
+                set!(octal, flag);
+            }
+            set!(nest_limit, 0);
+            set!(nest_limit, u32::MAX);
+            println!("}}");
+        }};
+    }
+    exercise!(
+        regex::RegexBuilder::new("a+"),
+        "string__RegexBuilder",
+        "RegexBuilderView"
+    );
+    exercise!(
+        regex::RegexSetBuilder::new(["a+"]),
+        "string__RegexSetBuilder",
+        "RegexSetBuilderView"
+    );
+    exercise!(
+        regex::bytes::RegexBuilder::new("a+"),
+        "bytes__RegexBuilder",
+        "RegexBuilder_2View"
+    );
+    exercise!(
+        regex::bytes::RegexSetBuilder::new(["a+"]),
+        "bytes__RegexSetBuilder",
+        "RegexSetBuilder_2View"
+    );
+}
+
+
+fn regex_debug_text() {
+    println!("test \"escape metacharacters and preserve unicode\" {{");
+    for text in ["", "hello", "a+b? é", "\\.*+?()|[]{}^$#&-~", "行\n次", "λ\\λ"] {
+        let escaped = regex::escape(text);
+        let blood = |s: &str| format!("{s:?}").replace('$', "\\u{24}");
+        println!("    assert escape({}) == {}", blood(text), blood(&escaped));
+    }
+    println!("}}");
+    // Regex/Match construction is oracle-backed by the real engine. The
+    // private Key/Value renderers cannot be constructed directly in Rust, so
+    // their expected fragments are parsed out of the real Captures Debug map.
+    let pattern = "a+'\"\n\t\r\u{7}é\u{200b}🦀\\\\";
+    let string_re = regex::Regex::new(pattern).unwrap();
+    let bytes_re = regex::bytes::Regex::new(pattern).unwrap();
+    println!("test \"regex debug text unicode oracle\" {{");
+    let meta = regex_test_meta_expr(1);
+    println!(
+        "    assert regex__string__Regex_fmt_debug(Regex_2View {{ meta: {}, pattern: {pattern:?} }}) == {:?}",
+        meta,
+        format!("{:?}", string_re)
+    );
+    println!(
+        "    assert regex__bytes__Regex_fmt_debug(RegexView {{ meta: {}, pattern: {pattern:?} }}) == {:?}",
+        meta,
+        format!("{:?}", bytes_re)
+    );
+
+    let haystack = "xxa'\"\n\t\r\u{7}é\u{200b}🦀yy";
+    let dot = regex::Regex::new("(?s).+").unwrap();
+    let mat = dot.find(haystack).unwrap();
+    println!(
+        "    let mat = Match_2 {{ haystack: {haystack:?}, start: {}u64, end: {}u64 }}",
+        mat.start(),
+        mat.end()
+    );
+    println!(
+        "    assert regex__string__Match__h__fmt_debug(mat) == {:?}",
+        format!("{:?}", mat)
+    );
+
+    let named = regex::Regex::new("(?<year>a+)").unwrap();
+    let caps = named.captures("aa").unwrap();
+    let debug = format!("{:?}", caps);
+    let entries = debug
+        .strip_prefix("Captures({")
+        .and_then(|text| text.strip_suffix("})"))
+        .expect("captures debug map shape");
+    let mut parts = entries.split(", ");
+    let whole = parts.next().expect("whole capture entry");
+    let named_entry = parts.next().expect("named capture entry");
+    let (whole_key, whole_value) = whole.split_once(": ").expect("whole key/value");
+    let (named_key, _) = named_entry.split_once(": ").expect("named key/value");
+    println!(
+        "    assert _regex__string__Captures__h__as_core__fmt__Debug___fmt__Key__a__fmt_debug(Key_2 {{ field0: 0u64, field1: Option<str>.None }}) == {whole_key:?}"
+    );
+    println!(
+        "    assert _regex__string__Captures__h__as_core__fmt__Debug___fmt__Key__a__fmt_debug(Key_2 {{ field0: 1u64, field1: Option<str>.Some(\"year\") }}) == {named_key:?}"
+    );
+    println!(
+        "    assert _regex__string__Captures__h__as_core__fmt__Debug___fmt__Value__a__fmt_debug(Value_2 {{ field0: Match_2 {{ haystack: \"aa\", start: 0u64, end: 2u64 }} }}) == {whole_value:?}"
+    );
+
+    let named_bytes = regex::bytes::Regex::new("(?<year>a+)").unwrap();
+    let byte_caps = named_bytes.captures(b"aa").unwrap();
+    let byte_debug = format!("{:?}", byte_caps);
+    let byte_entries = byte_debug
+        .strip_prefix("Captures({")
+        .and_then(|text| text.strip_suffix("})"))
+        .expect("byte captures debug map shape");
+    let mut byte_parts = byte_entries.split(", ");
+    let byte_whole = byte_parts.next().expect("whole byte capture entry");
+    let byte_named = byte_parts.next().expect("named byte capture entry");
+    let (byte_whole_key, _) = byte_whole.split_once(": ").expect("byte whole key/value");
+    let (byte_named_key, _) = byte_named.split_once(": ").expect("byte named key/value");
+    println!(
+        "    assert _regex__bytes__Captures__h__as_core__fmt__Debug___fmt__Key__a__fmt_debug(Key {{ field0: 0u64, field1: Option<str>.None }}) == {byte_whole_key:?}"
+    );
+    println!(
+        "    assert _regex__bytes__Captures__h__as_core__fmt__Debug___fmt__Key__a__fmt_debug(Key {{ field0: 1u64, field1: Option<str>.Some(\"year\") }}) == {byte_named_key:?}"
+    );
+    println!("}}");
+}
+
+fn set_matches_debug() {
+    fn emit<Mask: Fn(usize) -> bool>(label: &str, len: usize, capacity: usize, matched: Mask, expected: String) {
+        let which = (0..capacity)
+            .map(|index| if matched(index) { "true" } else { "false" })
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("test \"{label}\" {{");
+        println!(
+            "    assert regexset__bytes__SetMatches_fmt_debug(SetMatches {{ field0: Ext_regex_automata__PatternSet {{ len: {len}u64, which: [{which}] }} }}) == {expected:?}"
+        );
+        println!(
+            "    assert regexset__string__SetMatches_fmt_debug(SetMatches_2 {{ field0: Ext_regex_automata__PatternSet {{ len: {len}u64, which: [{which}] }} }}) == {expected:?}"
+        );
+        println!("}}\n");
+    }
+
+    let set = regex::RegexSet::new(["a", "b", "x+"]).unwrap();
+    for (name, haystack) in [("none", "ccc"), ("one", "a"), ("two", "ab"), ("repeat", "xxa")] {
+        let matches = set.matches(haystack);
+        let len = matches.iter().count();
+        let expected = format!("{matches:?}");
+        emit(
+            &format!("regexset derived debug {name}"),
+            len,
+            3,
+            |index| matches.matched(index),
+            expected,
+        );
+    }
+}
+
+fn regex_set_matches() {
+    macro_rules! check_set {
+        ($matches:expr, $kind:literal, $ty:literal, $case:expr) => {{
+            let matches = $matches;
+            let which: Vec<_> = (0..matches.len()).map(|i| matches.matched(i)).collect();
+            let count = which.iter().filter(|&&value| value).count();
+            let prefix = concat!("regexset__", $kind, "__SetMatches");
+            println!("test \"regex set {} {}\" {{", $kind, $case);
+            println!(
+                "    let set = {} {{ field0: Ext_regex_automata__PatternSet {{ len: {count}u64, which: {which:?} }} }}",
+                $ty
+            );
+            println!("    assert {prefix}_matched_any(set) == {}", matches.matched_any());
+            println!("    assert {prefix}_matched_all(set) == {}", matches.matched_all());
+            println!("    assert {prefix}_len(set) == {}u64", matches.len());
+            for i in 0..=matches.len() {
+                println!("    assert {prefix}_matched(set, {i}u64) == {}", matches.matched(i));
+            }
+            let capacity = matches.len();
+            let mut iter = matches.into_iter();
+            println!("    let iter = {prefix}_into_iter(move set)");
+            println!("    assert iter.it == (0u64, {capacity}u64)");
+            println!("    assert iter.patset.len == {count}u64 && iter.patset.which == {which:?}");
+            for step in 0..count + 2 {
+                let (lo, hi) = iter.size_hint();
+                let hi = hi.map_or("Option<u64>.None".to_string(), |n| format!("Option<u64>.Some({n}u64)"));
+                println!("    assert {prefix}IntoIter_size_hint(iter) == ({lo}u64, {hi})");
+                let (method, value) = if step % 2 == 0 {
+                    ("next", iter.next())
+                } else {
+                    ("next_back", iter.next_back())
+                };
+                let expected = value.map_or("Option<u64>.None".to_string(), |n| format!("Option<u64>.Some({n}u64)"));
+                println!("    assert {prefix}IntoIter_{method}(mut iter) == {expected}");
+            }
+            println!("}}");
+        }};
+    }
+    let patterns = ["a", "^a", "α$"];
+    let strings = regex::RegexSet::new(patterns).unwrap();
+    let bytes = regex::bytes::RegexSet::new(patterns).unwrap();
+    for (case, text) in ["", "a", "zaα", "aα"].iter().enumerate() {
+        check_set!(strings.matches(text), "string", "SetMatches_2", case);
+        check_set!(bytes.matches(text.as_bytes()), "bytes", "SetMatches", case);
+    }
+    check_set!(regex::RegexSet::empty().matches(""), "string", "SetMatches_2", 4);
+    check_set!(regex::bytes::RegexSet::empty().matches(b""), "bytes", "SetMatches", 4);
+}
+
+fn regex_capture_names() {
+    fn render_item(value: Option<&str>) -> String {
+        value.map_or("Option<str>.None".to_string(), |name| {
+            format!("Option<str>.Some({name:?})")
+        })
+    }
+    fn render_next(value: Option<Option<&str>>) -> String {
+        value.map_or("Option<Option<str>>.None".to_string(), |item| {
+            format!("Option<Option<str>>.Some({})", render_item(item))
+        })
+    }
+    fn emit<'n, I: Iterator<Item = Option<&'n str>>>(
+        make: impl Fn() -> I,
+        kind: &str,
+        ty: &str,
+        case: usize,
+    ) {
+        let mut oracle = make();
+        let mut values = Vec::new();
+        while let Some(value) = oracle.next() {
+            values.push(value);
+        }
+        let len = values.len();
+        assert!(len > 0);
+        let rendered = values
+            .iter()
+            .map(|value| render_item(*value))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("test \"regex capture names {kind} {case}\" {{");
+        println!(
+            "    let names = {ty} {{ field0: Ext_regex_automata__util__captures__GroupInfoPatternNames {{ it: ([{rendered}], (0u64, {len}u64)) }} }}"
+        );
+        let prefix = format!("regex__{kind}__CaptureNames__r");
+        let mut oracle = make();
+        assert_eq!(oracle.size_hint(), (len, Some(len)));
+        println!(
+            "    assert {prefix}__size_hint(names) == ({len}u64, Option<u64>.Some({len}u64))"
+        );
+        for index in 0..len {
+            let expected = oracle.next();
+            assert_eq!(expected, Some(values[index]));
+            println!(
+                "    assert {prefix}__next(mut names) == {}",
+                render_next(expected)
+            );
+            let remaining = len - index - 1;
+            assert_eq!(oracle.size_hint(), (remaining, Some(remaining)));
+            println!(
+                "    assert {prefix}__size_hint(names) == ({remaining}u64, Option<u64>.Some({remaining}u64))"
+            );
+        }
+        assert_eq!(oracle.next(), None);
+        println!(
+            "    assert {prefix}__next(mut names) == Option<Option<str>>.None"
+        );
+        let mut counting = make();
+        assert_eq!(counting.next(), Some(values[0]));
+        let remaining = counting.count();
+        assert_eq!(remaining, len - 1);
+        println!(
+            "    let rest = {ty} {{ field0: Ext_regex_automata__util__captures__GroupInfoPatternNames {{ it: ([{rendered}], (1u64, {len}u64)) }} }}"
+        );
+        println!("    assert {prefix}__count(move rest) == {remaining}u64");
+        println!("}}");
+    }
+
+    let string_re = regex::Regex::new(r"(?<year>[0-9]+)-(?<month>[0-9]+)(x)?").unwrap();
+    emit(
+        || string_re.capture_names(),
+        "string",
+        "CaptureNames_2",
+        0,
+    );
+    let bytes_re = regex::bytes::Regex::new(r"(?<year>[0-9]+)-(?<month>[0-9]+)(x)?").unwrap();
+    emit(
+        || bytes_re.capture_names(),
+        "bytes",
+        "CaptureNames",
+        1,
+    );
+}
+
+
+fn regex_test_meta_config_expr() -> &'static str {
+    "Ext_regex_automata__meta__ConfigView { match_kind: .None, utf8_empty: .None, autopre: .None, which_captures: .None, nfa_size_limit: .None, onepass_size_limit: .None, hybrid_cache_capacity: .None, hybrid: .None, dfa: .None, dfa_size_limit: .None, dfa_state_limit: .None, onepass: .None, backtrack: .None, byte_classes: .None, line_terminator: .None, pool_capacity: .None }"
+}
+
+fn regex_test_meta_expr(pattern_len: usize) -> String {
+    regex_test_meta_expr_detail(pattern_len, 0, None)
+}
+
+fn regex_test_meta_expr_detail(
+    pattern_len: usize,
+    explicit_len: usize,
+    static_len: Option<usize>,
+) -> String {
+    let props = if pattern_len == 0 {
+        "[]".to_owned()
+    } else {
+        let items = (0..pattern_len)
+            .map(|_| "prop.clone()")
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("[{items}]")
+    };
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{{\n        let config = {}\n",
+        regex_test_meta_config_expr()
+    ));
+    out.push_str("        let look = Ext_regex_syntax__hir__LookSet { bits: 0 }\n");
+    let static_text = static_len.map_or("Option<u64>.None".to_owned(), |len| {
+        format!("Option<u64>.Some({len}u64)")
+    });
+    out.push_str(&format!(
+        "        let prop = Ext_regex_syntax__hir__Properties {{ field0: std.Box.new(Ext_regex_syntax__hir__PropertiesI {{ minimum_len: .None, maximum_len: .None, look_set: look, look_set_prefix: look, look_set_suffix: look, look_set_prefix_any: look, look_set_suffix_any: look, utf8: true, explicit_captures_len: {explicit_len}u64, static_explicit_captures_len: {static_text}, literal: false, alternation_literal: false }}) }}\n"
+    ));
+    out.push_str(&format!("        let info = Ext_regex_automata__meta__regex__RegexInfoView {{ field0: Ext_regex_automata__meta__regex__RegexInfoIView {{ config: config, props: {props}, props_union: prop }} }}\n"));
+    out.push_str("        Ext_regex_automata__meta__RegexView { imp: Ext_regex_automata__meta__regex__RegexIView { info: info } }\n    }");
+    out
+}
+
+fn regex_test_splitn_expr(limit: usize) -> String {
+    let meta = regex_test_meta_expr(1);
+    let input = "Ext_regex_automata__InputView { span: Ext_regex_automata__Span { start: 0, end: 0 }, anchored: Ext_regex_automata__Anchored.No, earliest: false }";
+    let searcher = format!("Ext_regex_automata__util__iter__SearcherView {{ input: {input}, last_match_end: .None }}");
+    let finder = format!("Ext_regex_automata__meta__FindMatchesView {{ re: {meta}, it: {searcher} }}");
+    let splits = format!("Ext_regex_automata__meta__SplitView {{ finder: {finder}, last: 0 }}");
+    format!("Ext_regex_automata__meta__SplitNView {{ splits: {splits}, limit: {limit}u64 }}")
+}
+
+fn regexset_patterns() {
+    macro_rules! emit_patterns {
+        ($set:expr, $expected:expr, $kind:literal, $view:literal, $case:expr) => {{
+            let set = $set;
+            let expected: &[&str] = $expected;
+            let actual: Vec<&str> = set.patterns().iter().map(String::as_str).collect();
+            assert_eq!(actual, expected);
+            assert_eq!(set.len(), expected.len());
+            assert_eq!(set.is_empty(), expected.is_empty());
+            let rendered = actual
+                .iter()
+                .map(|pattern| format!("{pattern:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let prefix = concat!("regexset__", $kind, "__RegexSet_patterns");
+            println!("test \"regexset patterns {} {}\" {{", $kind, $case);
+            let meta = regex_test_meta_expr(actual.len());
+            println!("    let set = {} {{ meta: {}, patterns: [{}] }}", $view, meta, rendered);
+            let len_prefix = concat!("regexset__", $kind, "__RegexSet_len");
+            let empty_prefix = concat!("regexset__", $kind, "__RegexSet_is_empty");
+            println!(
+                "    assert {len_prefix}(set) == {}u64",
+                actual.len()
+            );
+            println!(
+                "    assert {empty_prefix}({{ let effect = set.clone(); effect }}) == {}",
+                actual.is_empty()
+            );
+            println!(
+                "    assert {prefix}(set).len() == {}u64",
+                actual.len()
+            );
+            for (index, pattern) in actual.iter().enumerate() {
+                println!("    assert {prefix}(set)[{index}] == {pattern:?}");
+            }
+            let debug_prefix = concat!("regexset__", $kind, "__RegexSet_fmt_debug");
+            println!(
+                "    assert {debug_prefix}(set) == {:?}",
+                format!("{:?}", set)
+            );
+            println!("}}");
+        }};
+    }
+    let patterns = ["a+", "^b", "α$"];
+    emit_patterns!(
+        regex::RegexSet::new(patterns).unwrap(),
+        &patterns,
+        "string",
+        "RegexSet_2View",
+        0
+    );
+    emit_patterns!(
+        regex::bytes::RegexSet::new(patterns).unwrap(),
+        &patterns,
+        "bytes",
+        "RegexSetView",
+        1
+    );
+    let empty: [&str; 0] = [];
+    emit_patterns!(
+        regex::RegexSet::empty(),
+        &empty,
+        "string",
+        "RegexSet_2View",
+        2
+    );
+    emit_patterns!(
+        regex::bytes::RegexSet::empty(),
+        &empty,
+        "bytes",
+        "RegexSetView",
+        3
+    );
+}
+
+
+fn regex_static_captures_len() {
+    fn render(value: Option<usize>) -> String {
+        value.map_or("Option<u64>.None".to_owned(), |len| {
+            format!("Option<u64>.Some({len}u64)")
+        })
+    }
+    for (case, (pattern, explicit, internal)) in [
+        ("a", 0usize, Some(0usize)),
+        ("(a)", 1, Some(1)),
+        ("(a)(b)?", 2, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let string_re = regex::Regex::new(pattern).unwrap();
+        let bytes_re = regex::bytes::Regex::new(pattern).unwrap();
+        let expected = string_re.static_captures_len();
+        assert_eq!(bytes_re.static_captures_len(), expected);
+        let internal_total = internal.map(|len| len + 1);
+        assert_eq!(expected, internal_total);
+        let meta = regex_test_meta_expr_detail(1, explicit, internal);
+        let expected_text = render(expected);
+        println!("test \"regex static captures string {case}\" {{");
+        println!(
+            "    let re = Regex_2View {{ meta: {}, pattern: {:?} }}",
+            meta, pattern
+        );
+        println!("    assert regex__string__Regex_static_captures_len(re) == {expected_text}");
+        println!(
+            "    assert regex__string__Regex_static_captures_len({{ let effect = re.clone(); effect }}) == {expected_text}"
+        );
+        println!("}}");
+        println!("test \"regex static captures bytes {case}\" {{");
+        println!(
+            "    let re = RegexView {{ meta: {}, pattern: {:?} }}",
+            meta, pattern
+        );
+        println!("    assert regex__bytes__Regex_static_captures_len(re) == {expected_text}");
+        println!(
+            "    assert regex__bytes__Regex_static_captures_len({{ let effect = re.clone(); effect }}) == {expected_text}"
+        );
+        println!("}}");
+    }
+}
+
+fn regex_splitn_size_hint() {
+    macro_rules! emit {
+        ($re:expr, $haystack:expr, $kind:literal, $view:literal, $case:expr) => {{
+            let re = $re;
+            for (index, limit) in [0usize, 1, 3].iter().enumerate() {
+                let oracle = re.splitn($haystack, *limit);
+                assert_eq!(oracle.size_hint(), (0, Some(*limit)));
+                let inner = regex_test_splitn_expr(*limit);
+                let prefix = concat!("regex__", $kind, "__SplitN__r___h__size_hint");
+                println!("test \"regex splitn size hint {} {} {}\" {{", $kind, $case, index);
+                println!("    let it = {} {{ it: {} }}", $view, inner);
+                println!(
+                    "    assert {prefix}(it) == (0u64, Option<u64>.Some({}u64))",
+                    limit
+                );
+                println!(
+                    "    assert {prefix}({{ let effect = it.clone(); effect }}) == (0u64, Option<u64>.Some({}u64))",
+                    limit
+                );
+                println!("}}");
+            }
+        }};
+    }
+    emit!(
+        regex::Regex::new("a+").unwrap(),
+        "aa",
+        "string",
+        "SplitN_2View",
+        0
+    );
+    emit!(
+        regex::bytes::Regex::new("a+").unwrap(),
+        b"aa",
+        "bytes",
+        "SplitNView",
+        1
+    );
+}
+
+fn regex_capture_accessors() {
+    fn nonmax(value: usize) -> String {
+        format!(
+            "Option<Ext_regex_automata__util__primitives__NonMaxUsize>.Some(Ext_regex_automata__util__primitives__NonMaxUsize {{ field0: {}u64 }})",
+            value + 1
+        )
+    }
+    fn render_slots(len: usize, spans: &[Option<(usize, usize)>]) -> String {
+        let mut items = Vec::new();
+        for index in 0..len {
+            match spans[index] {
+                Some((start, end)) => {
+                    items.push(nonmax(start));
+                    items.push(nonmax(end));
+                }
+                None => {
+                    items.push("Option<Ext_regex_automata__util__primitives__NonMaxUsize>.None".to_string());
+                    items.push("Option<Ext_regex_automata__util__primitives__NonMaxUsize>.None".to_string());
+                }
+            }
+        }
+        format!("([{}]).to_vec()", items.join(", "))
+    }
+    fn group_info(len: usize) -> String {
+        format!(
+            "Ext_regex_automata__util__captures__GroupInfo {{ field0: Ext_regex_automata__util__captures__GroupInfoInner {{ slot_ranges: ([(Ext_regex_automata__util__primitives__SmallIndex {{ field0: 2u32 }}, Ext_regex_automata__util__primitives__SmallIndex {{ field0: {}u32 }})]).to_vec(), name_to_index: ([baRegexCaptureNameMap()]).to_vec(), index_to_name: ([([Option<str>.None, Option<str>.Some(\"year\"), Option<str>.Some(\"month\"), Option<str>.None]).to_vec()]).to_vec(), memory_extra: 0u64 }} }}",
+            len * 2
+        )
+    }
+    fn capture_state(len: usize, spans: &[Option<(usize, usize)>]) -> String {
+        format!(
+            "Ext_regex_automata__util__captures__Captures {{ group_info: {}, pid: Option<Ext_regex_automata__PatternID>.Some(Ext_regex_automata__PatternID {{ field0: Ext_regex_automata__util__primitives__SmallIndex {{ field0: 0u32 }} }}), slots: {} }}",
+            group_info(len),
+            render_slots(len, spans)
+        )
+    }
+    fn render_match_assert(call: &str, expected: Option<(usize, usize)>, start_fn: &str, end_fn: &str) -> String {
+        match expected {
+            Some((start, end)) => format!(
+                "assert match {call} {{ .Some(m) => {start_fn}(m) == {start}u64 && {end_fn}(m) == {end}u64, .None => false }}"
+            ),
+            None => format!("assert match {call} {{ .Some(_) => false, .None => true }}"),
+        }
+    }
+    fn render_pair(expected: Option<(usize, usize)>) -> String {
+        expected.map_or("Option<(u64, u64)>.None".to_string(), |(start, end)| {
+            format!("Option<(u64, u64)>.Some(({start}u64, {end}u64))")
+        })
+    }
+    println!("pub fn baRegexCaptureNameMap() -> Map<str, Ext_regex_automata__util__primitives__SmallIndex> {{");
+    println!("    let m: Map<str, Ext_regex_automata__util__primitives__SmallIndex> = Map.new()");
+    println!("    m.insert(\"year\", Ext_regex_automata__util__primitives__SmallIndex {{ field0: 1u32 }})");
+    println!("    m.insert(\"month\", Ext_regex_automata__util__primitives__SmallIndex {{ field0: 2u32 }})");
+    println!("    m");
+    println!("}}");
+    macro_rules! emit_accessors {
+        ($caps:expr, $haystack:expr, $kind:literal, $captures:literal, $locations:literal, $case:expr, $bytes:literal, $validate_index:expr) => {{
+            let caps = $caps;
+            let len = caps.len();
+            assert_eq!(len, 4);
+            let spans = (0..len)
+                .map(|index| caps.get(index).map(|m| (m.start(), m.end())))
+                .collect::<Vec<_>>();
+            assert_eq!(caps.get(0).map(|m| (m.start(), m.end())), spans[0]);
+            assert_eq!(caps.get(len), None);
+            assert_eq!(caps.get(usize::MAX), None);
+            assert_eq!(caps.name("year").map(|m| (m.start(), m.end())), spans[1]);
+            assert_eq!(caps.name("month").map(|m| (m.start(), m.end())), spans[2]);
+            assert_eq!(caps.name("missing"), None);
+            let validate_index: fn(&_, &str) = $validate_index;
+            validate_index(&caps, &$haystack[spans[1].unwrap().0..spans[1].unwrap().1]);
+            let state = capture_state(len, &spans);
+            let prefix = concat!("regex__", $kind, "__Captures__h__");
+            println!("test \"regex capture accessors {} {}\" {{", $kind, $case);
+            if $bytes {
+                println!("    let input = {{ let x: [u8] = {:?}; x }}", $haystack);
+                println!("    let raw = {state}");
+                println!("    let state = {} {{ haystack: input, caps: raw.clone(), static_captures_len: Option<u64>.None }}", $captures);
+            } else {
+                println!("    let raw = {state}");
+                println!("    let state = {} {{ haystack: {:?}, caps: raw.clone(), static_captures_len: Option<u64>.None }}", $captures, $haystack);
+            }
+            println!("    assert {}len(state) == {}u64", prefix, len);
+            for (index, expected) in spans.iter().copied().enumerate() {
+                println!(
+                    "    {}",
+                    render_match_assert(
+                        &format!("{}get(state, {}u64)", prefix, index),
+                        expected,
+                        &format!("{}Match__h__start", concat!("regex__", $kind, "__")),
+                        &format!("{}Match__h__end", concat!("regex__", $kind, "__")),
+                    )
+                );
+            }
+            println!(
+                "    {}",
+                render_match_assert(
+                    &format!("{}get(state, {}u64)", prefix, len),
+                    None,
+                    &format!("{}Match__h__start", concat!("regex__", $kind, "__")),
+                    &format!("{}Match__h__end", concat!("regex__", $kind, "__")),
+                )
+            );
+            println!("    let whole = {}get_match(state)", prefix);
+            println!(
+                "    assert {}Match__h__start(whole) == {}u64 && {}Match__h__end(whole) == {}u64",
+                concat!("regex__", $kind, "__"),
+                spans[0].expect("whole match").0,
+                concat!("regex__", $kind, "__"),
+                spans[0].expect("whole match").1,
+            );
+            for (name, index) in [("year", 1usize), ("month", 2usize)] {
+                println!(
+                    "    {}",
+                    render_match_assert(
+                        &format!("{}name(state, {name:?})", prefix),
+                        spans[index],
+                        &format!("{}Match__h__start", concat!("regex__", $kind, "__")),
+                        &format!("{}Match__h__end", concat!("regex__", $kind, "__")),
+                    )
+                );
+            }
+            println!(
+                "    assert match {}name(state, \"missing\") {{ .Some(_) => false, .None => true }}",
+                prefix
+            );
+            let year = spans[1].expect("year capture");
+            let year_text = &$haystack[year.0..year.1];
+            if $bytes {
+                println!("    let indexed_year = {{ let x: [u8] = {year_text:?}; x }}");
+            } else {
+                println!("    let indexed_year = {year_text:?}");
+            }
+            println!(
+                "    assert {}index_2(state, \"year\") == indexed_year",
+                prefix
+            );
+            println!("    let locs = {} {{ field0: raw }}", $locations);
+            println!("    assert regex__{}__CaptureLocations_len(locs) == {}u64", $kind, len);
+            for (index, expected) in spans.iter().copied().enumerate() {
+                println!(
+                    "    assert regex__{}__CaptureLocations_get(locs, {}u64) == {}",
+                    $kind,
+                    index,
+                    render_pair(expected)
+                );
+                println!(
+                    "    assert regex__{}__CaptureLocations_pos(locs, {}u64) == {}",
+                    $kind,
+                    index,
+                    render_pair(expected)
+                );
+            }
+            println!(
+                "    assert regex__{}__CaptureLocations_get(locs, {}u64) == Option<(u64, u64)>.None",
+                $kind,
+                len
+            );
+            if !$bytes {
+                println!(
+                    "    assert regex__{}__Captures__h__fmt_debug(state) == {:?}",
+                    $kind,
+                    format!("{:?}", caps)
+                );
+            }
+            println!("}}");
+        }};
+    }
+
+    let pattern = r"(?<year>[0-9]+)-(?<month>[0-9]+)(x)?";
+    let text = "2024-03x";
+    let string_re = regex::Regex::new(pattern).unwrap();
+    emit_accessors!(
+        string_re.captures(text).unwrap(),
+        text,
+        "string",
+        "Captures_2",
+        "CaptureLocations_2",
+        0,
+        false,
+        |caps: &regex::Captures<'_>, expected: &str| assert_eq!(&caps["year"], expected)
+    );
+    let bytes_re = regex::bytes::Regex::new(pattern).unwrap();
+    emit_accessors!(
+        bytes_re.captures(text.as_bytes()).unwrap(),
+        text,
+        "bytes",
+        "Captures",
+        "CaptureLocations",
+        1,
+        true,
+        |caps: &regex::bytes::Captures<'_>, expected: &str| assert_eq!(&caps["year"], expected.as_bytes())
+    );
+
+    let absent = "2024-03";
+    let string_absent = string_re.captures(absent).unwrap();
+    assert_eq!(string_absent.get(3), None);
+    emit_accessors!(
+        string_absent,
+        absent,
+        "string",
+        "Captures_2",
+        "CaptureLocations_2",
+        2,
+        false,
+        |caps: &regex::Captures<'_>, expected: &str| assert_eq!(&caps["year"], expected)
+    );
+    let bytes_absent = bytes_re.captures(absent.as_bytes()).unwrap();
+    assert_eq!(bytes_absent.get(3), None);
+    emit_accessors!(
+        bytes_absent,
+        absent,
+        "bytes",
+        "Captures",
+        "CaptureLocations",
+        3,
+        true,
+        |caps: &regex::bytes::Captures<'_>, expected: &str| assert_eq!(&caps["year"], expected.as_bytes())
+    );
+}
+
+
+
+fn regex_subcapture_iterator_state() {
+    fn nonmax(value: usize) -> String {
+        format!(
+            "Option<Ext_regex_automata__util__primitives__NonMaxUsize>.Some(Ext_regex_automata__util__primitives__NonMaxUsize {{ field0: {}u64 }})",
+            value + 1
+        )
+    }
+    fn render_slots(len: usize, spans: &[Option<(usize, usize)>]) -> String {
+        let mut items = Vec::new();
+        for index in 0..len {
+            match spans[index] {
+                Some((start, end)) => {
+                    items.push(nonmax(start));
+                    items.push(nonmax(end));
+                }
+                None => {
+                    items.push("Option<Ext_regex_automata__util__primitives__NonMaxUsize>.None".to_string());
+                    items.push("Option<Ext_regex_automata__util__primitives__NonMaxUsize>.None".to_string());
+                }
+            }
+        }
+        format!("([{}]).to_vec()", items.join(", "))
+    }
+    fn names(len: usize) -> String {
+        let mut values = vec!["Option<str>.None".to_string()];
+        values.push("Option<str>.Some(\"year\")".to_string());
+        values.push("Option<str>.Some(\"month\")".to_string());
+        while values.len() < len {
+            values.push("Option<str>.None".to_string());
+        }
+        format!("([{}]).to_vec()", values.join(", "))
+    }
+    fn group_info(len: usize) -> String {
+        format!(
+            "Ext_regex_automata__util__captures__GroupInfo {{ field0: Ext_regex_automata__util__captures__GroupInfoInner {{ slot_ranges: ([(Ext_regex_automata__util__primitives__SmallIndex {{ field0: 2u32 }}, Ext_regex_automata__util__primitives__SmallIndex {{ field0: {}u32 }})]).to_vec(), name_to_index: [], index_to_name: ([{}]).to_vec(), memory_extra: 0u64 }} }}",
+            len * 2,
+            names(len)
+        )
+    }
+    fn capture_state(len: usize, spans: &[Option<(usize, usize)>]) -> String {
+        format!(
+            "Ext_regex_automata__util__captures__Captures {{ group_info: {}, pid: Option<Ext_regex_automata__PatternID>.Some(Ext_regex_automata__PatternID {{ field0: Ext_regex_automata__util__primitives__SmallIndex {{ field0: 0u32 }} }}), slots: {} }}",
+            group_info(len),
+            render_slots(len, spans)
+        )
+    }
+    fn iterator_state(len: usize) -> String {
+        format!(
+            "Ext_regex_automata__util__captures__CapturesPatternIter {{ caps: raw.clone(), names: Ext_core__iter__Enumerate<Ext_regex_automata__util__captures__GroupInfoPatternNames> {{ iter: Ext_regex_automata__util__captures__GroupInfoPatternNames {{ it: ({}, (0u64, {len}u64)) }}, count: 0u64 }} }}",
+            names(len)
+        )
+    }
+    macro_rules! emit_iter {
+        ($caps:expr, $haystack:expr, $kind:literal, $captures:literal, $subcaptures:literal, $case:expr, $bytes:literal) => {{
+            let caps = $caps;
+            let len = caps.len();
+            let spans = (0..len)
+                .map(|index| caps.get(index).map(|m| (m.start(), m.end())))
+                .collect::<Vec<_>>();
+            let mut oracle = caps.iter();
+            assert_eq!(oracle.size_hint(), (len, Some(len)));
+            assert_eq!(oracle.count(), len);
+            let mut oracle_next = caps.iter();
+            let mut observed = Vec::new();
+            while let Some(group) = oracle_next.next() {
+                observed.push(group.map(|m| (m.start(), m.end())));
+            }
+            assert_eq!(observed.len(), len);
+            assert_eq!(oracle_next.next(), None);
+            let raw = capture_state(len, &spans);
+            let iter = iterator_state(len);
+            let sub_prefix = concat!("regex__", $kind, "__SubCaptureMatches__c___h__");
+            let cap_prefix = concat!("regex__", $kind, "__Captures__h__iter");
+            println!("test \"regex subcapture iterator state {} {}\" {{", $kind, $case);
+            if $bytes {
+                println!("    let input = {{ let x: [u8] = {:?}; x }}", $haystack);
+                println!("    let raw = {raw}");
+                println!("    let state = {} {{ haystack: input, caps: raw.clone(), static_captures_len: Option<u64>.None }}", $captures);
+                println!("    let manual = {} {{ haystack: input, it: {iter} }}", $subcaptures);
+            } else {
+                println!("    let raw = {raw}");
+                println!("    let state = {} {{ haystack: {:?}, caps: raw.clone(), static_captures_len: Option<u64>.None }}", $captures, $haystack);
+                println!("    let manual = {} {{ haystack: {:?}, it: {iter} }}", $subcaptures, $haystack);
+            }
+            println!(
+                "    assert {}size_hint(manual) == ({}u64, Option<u64>.Some({}u64))",
+                sub_prefix, len, len
+            );
+            println!("    assert {}count(move manual) == {}u64", sub_prefix, len);
+            println!("    let made = {}(state)", cap_prefix);
+            println!(
+                "    assert {}size_hint(made) == ({}u64, Option<u64>.Some({}u64))",
+                sub_prefix, len, len
+            );
+            println!("    assert {}count(move made) == {}u64", sub_prefix, len);
+            println!("    let advancing = {} {{ haystack: {}, it: {} }}", $subcaptures, if $bytes { "input".to_owned() } else { format!("{:?}", $haystack) }, iter);
+            let match_type = if $bytes { "Match" } else { "Match_2" };
+            let method_prefix = concat!("regex__", $kind, "__Match__h__");
+            for item in observed.iter() {
+                let inner = match item {
+                    Some((start, end)) => format!(
+                        "match inner {{ .Some(m) => {method_prefix}start(m) == {start}u64 && {method_prefix}end(m) == {end}u64, .None => false }}"
+                    ),
+                    None => "match inner { .Some(_) => false, .None => true }".to_owned(),
+                };
+                println!(
+                    "    assert match {}next(mut advancing) {{ .Some(inner) => {inner}, .None => false }}",
+                    sub_prefix
+                );
+            }
+            println!(
+                "    assert match {}next(mut advancing) {{ .Some(_) => false, .None => true }}",
+                sub_prefix
+            );
+            println!("}}");
+        }};
+    }
+
+    let pattern = r"(?<year>[0-9]+)-(?<month>[0-9]+)(x)?";
+    let text = "2024-03x";
+    let string_re = regex::Regex::new(pattern).unwrap();
+    emit_iter!(
+        string_re.captures(text).unwrap(),
+        text,
+        "string",
+        "Captures_2",
+        "SubCaptureMatches_2",
+        0,
+        false
+    );
+    let bytes_re = regex::bytes::Regex::new(pattern).unwrap();
+    emit_iter!(
+        bytes_re.captures(text.as_bytes()).unwrap(),
+        text,
+        "bytes",
+        "Captures",
+        "SubCaptureMatches",
+        1,
+        true
+    );
+}
+
+fn regex_replacer_ref_forwarding() {
+    struct AppendProbe {
+        hits: usize,
+    }
+    impl regex::Replacer for AppendProbe {
+        fn replace_append(&mut self, _: &regex::Captures<'_>, dst: &mut String) {
+            self.hits += 1;
+            dst.push_str("xy");
+        }
+    }
+    impl regex::bytes::Replacer for AppendProbe {
+        fn replace_append(&mut self, _: &regex::bytes::Captures<'_>, dst: &mut Vec<u8>) {
+            self.hits += 1;
+            dst.extend_from_slice(b"xy");
+        }
+    }
+
+    let string_re = regex::Regex::new("a").unwrap();
+    let string_caps = string_re.captures("a").unwrap();
+    let mut string_probe = AppendProbe { hits: 0 };
+    {
+        let mut forwarded = regex::Replacer::by_ref(&mut string_probe);
+        let mut dst = String::from("a");
+        regex::Replacer::replace_append(&mut forwarded, &string_caps, &mut dst);
+        assert_eq!(dst, "axy");
+    }
+    assert_eq!(string_probe.hits, 1);
+
+    let bytes_re = regex::bytes::Regex::new("a").unwrap();
+    let bytes_caps = bytes_re.captures(b"a").unwrap();
+    let mut bytes_probe = AppendProbe { hits: 0 };
+    {
+        let mut forwarded = regex::bytes::Replacer::by_ref(&mut bytes_probe);
+        let mut dst = b"a".to_vec();
+        regex::bytes::Replacer::replace_append(&mut forwarded, &bytes_caps, &mut dst);
+        assert_eq!(dst, b"axy");
+    }
+    assert_eq!(bytes_probe.hits, 1);
+
+    println!("pub struct ReplacerProbe {{ hits: u64 }}");
+    println!("impl BaTrait_regex_string_Replacer for ReplacerProbe {{");
+    println!("    fn no_expansion(mut this: ReplacerProbe) -> Option<BaCowStr> {{ Option<BaCowStr>.None }}");
+    println!("    fn replace_append(mut this: ReplacerProbe, unused1: Captures_2, mut dst: str) -> () {{");
+    println!("        this.hits += 1u64");
+    println!("        std.text.push(mut dst, \"xy\")");
+    println!("    }}");
+    println!("}}");
+    println!("impl BaTrait_regex_bytes_Replacer for ReplacerProbe {{");
+    println!("    fn no_expansion(mut this: ReplacerProbe) -> Option<BaCowBytes> {{ Option<BaCowBytes>.None }}");
+    println!("    fn replace_append(mut this: ReplacerProbe, unused1: Captures, mut dst: Vec<u8>) -> () {{");
+    println!("        this.hits += 1u64");
+    println!("        dst.push(120u8)");
+    println!("        dst.push(121u8)");
+    println!("    }}");
+    println!("}}");
+    println!("priv fn baReplacerCaps() -> Ext_regex_automata__util__captures__Captures {{");
+    println!("    let inner = Ext_regex_automata__util__captures__GroupInfoInner {{ slot_ranges: [], name_to_index: [], index_to_name: [], memory_extra: 0u64 }}");
+    println!("    let info = Ext_regex_automata__util__captures__GroupInfo {{ field0: inner }}");
+    println!("    Ext_regex_automata__util__captures__Captures {{ group_info: info, pid: Option<Ext_regex_automata__PatternID>.Some(Ext_regex_automata__PatternID {{ field0: Ext_regex_automata__util__primitives__SmallIndex {{ field0: 0u32 }} }}), slots: [] }}");
+    println!("}}");
+    println!("test \"generic replacer ref forwards string replace append\" {{");
+    println!("    let caps = Captures_2 {{ haystack: \"a\", caps: baReplacerCaps(), static_captures_len: Option<u64>.Some(1u64) }}");
+    println!("    let rep = {{ let probe = ReplacerProbe {{ hits: 0u64 }}; probe.hits += 1u64; probe }}");
+    println!("    let dst = \"a\"");
+    println!("    regex__string__ReplacerRef__a__R__replace_append<ReplacerProbe>(mut rep, caps, mut dst)");
+    println!("    assert dst == \"axy\"");
+    println!("    assert rep.hits == 2u64");
+    println!("}}");
+    println!("test \"generic replacer ref forwards bytes replace append\" {{");
+    println!("    let input = {{ let x: [u8] = \"a\"; x }}");
+    println!("    let caps = Captures {{ haystack: input, caps: baReplacerCaps(), static_captures_len: Option<u64>.Some(1u64) }}");
+    println!("    let rep = ReplacerProbe {{ hits: 0u64 }}");
+    println!("    let dst: Vec<u8> = [97u8][..].to_vec()");
+    println!("    regex__bytes__ReplacerRef__a__R__replace_append<ReplacerProbe>(mut rep, caps, mut dst)");
+    println!("    assert dst.len() == 3u64 && dst[0] == 97u8 && dst[1] == 120u8 && dst[2] == 121u8");
+    println!("    assert rep.hits == 1u64");
+    println!("}}");
+
+    let mut bytes = vec![97u8];
+    let mut text = String::from("a");
+    let mut byte_calls = 0u8;
+    let mut text_calls = 0u8;
+    let mut replace_bytes = |_: &regex::bytes::Captures<'_>| {
+        byte_calls += 1;
+        vec![0, byte_calls, 255]
+    };
+    let mut replace_text = |_: &regex::Captures<'_>| {
+        text_calls += 1;
+        if text_calls == 2 { "" } else { "é" }
+    };
+    println!("test \"mutable replacers append temporary bytes and text exactly once\" {{");
+    println!("    let input = {{ let x: [u8] = \"a\"; x }}");
+    println!("    let b = Captures {{ haystack: input, caps: baReplacerCaps(), static_captures_len: .Some(1u64) }}");
+    println!("    let s = Captures_2 {{ haystack: \"a\", caps: baReplacerCaps(), static_captures_len: .Some(1u64) }}");
+    println!("    let bytes: Vec<u8> = [97u8]");
+    println!("    let text = \"a\"");
+    println!("    let nb: u8 = 0");
+    println!("    let ns: u8 = 0");
+    let rb_callback = r#"{ (c: Captures) -> ReplacementProbe => { nb += 1; ReplacementProbe { bytes: [0u8, nb, 255u8], text: "" } } }"#;
+    let rs_callback = r#"{ (c: Captures_2) -> ReplacementProbe => { ns += 1; ReplacementProbe { bytes: [], text: if ns == 2 { "" } else { "é" } } } }"#;
+    for step in 1..=3 {
+        regex::bytes::Replacer::replace_append(&mut replace_bytes, &bytes_caps, &mut bytes);
+        regex::Replacer::replace_append(&mut replace_text, &string_caps, &mut text);
+        println!("    F_replace_append<ReplacementProbe>({rb_callback}, b, mut bytes)");
+        println!("    F_replace_append_2<ReplacementProbe>({rs_callback}, s, mut text)");
+        println!("    let expected{step}: Vec<u8> = {bytes:?}");
+        println!("    assert bytes == expected{step} && text == {text:?}");
+    }
+    println!("    assert nb == {byte_calls} && ns == {text_calls}");
+    println!("}}");
+}
+
 fn regex_matches() {
     let string_re = regex::Regex::new("α+").unwrap();
     let bytes_re = regex::bytes::Regex::new("α+").unwrap();
@@ -5357,12 +7400,20 @@ fn byte_search() {
             "    assert error__Error_description(Error.Syntax {{ field0: {text:?} }}) == {:?}",
             err.description()
         );
+        println!(
+            "    assert error__Error_fmt_debug(Error.Syntax {{ field0: {text:?} }}) == {:?}",
+            format!("{:?}", err)
+        );
     }
     for limit in [0, 1024, usize::MAX] {
         let err = regex::Error::CompiledTooBig(limit);
         println!(
             "    assert error__Error_description(Error.CompiledTooBig {{ field0: {limit} }}) == {:?}",
             err.description()
+        );
+        println!(
+            "    assert error__Error_fmt_debug(Error.CompiledTooBig {{ field0: {limit} }}) == {:?}",
+            format!("{:?}", err)
         );
     }
     println!("}}");
@@ -5438,11 +7489,21 @@ fn array_results() {
         state[x][y][z] = true;
         println!("    state[{x}][{y}][{z}] = true");
     }
-    for (name, op) in [("pi", pi as fn(&mut State)), ("chi", chi)] {
+    for (name, op) in [("pi", pi as fn(&mut State)), ("chi", chi), ("theta", theta)] {
         op(&mut state);
         println!("    {name}(mut state)");
         check_state(name, &state);
     }
+    iota(&mut state, 7);
+    println!("    iota(mut state, 7u8)");
+    check_state("iota", &state);
+    rnd(&mut state, 23);
+    println!("    rnd(mut state, 23u8)");
+    check_state("rnd", &state);
+    let expected = keccak_f(&state_dump(&state));
+    println!("    let permuted = keccak_f(actual_rnd[..])");
+    println!("    let expected: [bool; 1600] = {expected:?}");
+    println!("    for i in 0u64..1600 {{ assert permuted[i] == expected[i] }}");
     println!("}}");
 }
 
@@ -5481,6 +7542,138 @@ fn mutable_slice_snapshots() {
             println!("    assert enc.data[{index}] == {expected}");
         }
         println!("}}");
+    }
+}
+
+fn integer_digits() {
+    fn check_bytes(len: usize, start: usize, text: &str) {
+        for i in 0..len {
+            let expected = text.as_bytes().get(i.wrapping_sub(start)).copied().unwrap_or(255);
+            println!("    assert buf[{i}].unwrap_or(0) == {expected}");
+        }
+    }
+
+    // Exercise the generic dispatch separately from the concrete writers.
+    // Reusing storage makes stale digits and writes past the window visible.
+    macro_rules! format_values {
+        ($ty:ident, $kind:literal, $extreme:expr) => {{
+            let mut original = itoa::Buffer::new();
+            let capacity = std::mem::size_of_val(&original);
+            let mut expected = vec![None; capacity];
+            let width = original.format($extreme).len();
+            let target = format!("{}{}", $kind, $ty::BITS);
+            println!("test \"generic format {}\" {{", stringify!($ty));
+            println!("    let storage = Buffer_new()");
+            for value in [$extreme, 7, 0, $ty::MAX, 10] {
+                let text = original.format(value);
+                println!("    assert Buffer_format<[Option<u8>; {width}], {target}>(mut storage, {value}{target}) == \"{text}\"");
+                for (slot, byte) in expected[width - text.len()..width].iter_mut().zip(text.bytes()) {
+                    *slot = Some(byte);
+                }
+                for (index, byte) in expected.iter().enumerate() {
+                    match byte {
+                        Some(byte) => println!("    assert storage.bytes[{index}] == Option<u8>.Some({byte}u8)"),
+                        None => println!("    assert storage.bytes[{index}].is_none()"),
+                    }
+                }
+            }
+            println!("}}");
+        }};
+    }
+    format_values!(u8, "u", u8::MAX);
+    format_values!(i8, "i", i8::MIN);
+    format_values!(u16, "u", u16::MAX);
+    format_values!(i16, "i", i16::MIN);
+    format_values!(u32, "u", u32::MAX);
+    format_values!(i32, "i", i32::MIN);
+    format_values!(u64, "u", u64::MAX);
+    format_values!(i64, "i", i64::MIN);
+    format_values!(usize, "u", usize::MAX);
+    format_values!(isize, "i", isize::MIN);
+
+    let mut buffer = itoa::Buffer::new();
+    macro_rules! unsigned {
+        ($ty:ident) => {{
+            let len = buffer.format($ty::MAX).len();
+            let mut inputs = vec![0, 1, 9, 10, 99, 100, $ty::MAX - 1, $ty::MAX];
+            for boundary in [1000u128, 10000, 10u128.pow(16), 10u128.pow(32)] {
+                if boundary < $ty::MAX as u128 {
+                    let x = boundary as $ty;
+                    inputs.extend([x - 1, x, x + 1]);
+                }
+            }
+            for x in inputs {
+                let ty = stringify!($ty);
+                let text = buffer.format(x);
+                let arg = if $ty::BITS == 128 {
+                    format!("({}u64, {}u64)", x as u64, (x as u128) >> 64)
+                } else {
+                    format!("{x}u{}", $ty::BITS)
+                };
+                if ty != "usize" {
+                    println!("test \"{ty} decimal {x}\" {{");
+                    println!("    let buf = [Option<u8>.Some(255); {len}]");
+                    println!("    assert {ty}_fmt({arg}, mut buf) == {}", len - text.len());
+                    check_bytes(len, len - text.len(), text);
+                    println!("}}");
+                }
+                println!("test \"{ty} write {x}\" {{");
+                println!("    let buf = [Option<u8>.Some(255); {len}]");
+                println!("    assert {ty}_write({arg}, mut buf) == \"{text}\"");
+                check_bytes(len, len - text.len(), text);
+                println!("}}");
+            }
+        }};
+    }
+    unsigned!(u8);
+    unsigned!(u16);
+    unsigned!(u32);
+    unsigned!(u64);
+    unsigned!(u128);
+    unsigned!(usize);
+
+    macro_rules! signed {
+        ($ty:ident) => {{
+            let len = buffer.format($ty::MIN).len();
+            let mut inputs = vec![$ty::MIN, $ty::MIN + 1, 0, $ty::MAX - 1, $ty::MAX];
+            for value in [1i128, 9, 10, 99, 100, 1000, 10000, 10i128.pow(16), 10i128.pow(32)] {
+                if value <= $ty::MAX as i128 {
+                    inputs.extend([value as $ty, -value as $ty]);
+                }
+            }
+            for x in inputs {
+                let ty = stringify!($ty);
+                let text = buffer.format(x);
+                let arg = if $ty::BITS == 128 {
+                    format!("({}u64, {}u64)", x as u64, (x as u128) >> 64)
+                } else {
+                    format!("{x}i{}", $ty::BITS)
+                };
+                println!("test \"{ty} write {x}\" {{");
+                println!("    let buf = [Option<u8>.Some(255); {len}]");
+                println!("    assert {ty}_write({arg}, mut buf) == \"{text}\"");
+                check_bytes(len, len - text.len(), text);
+                println!("}}");
+            }
+        }};
+    }
+    signed!(i8);
+    signed!(i16);
+    signed!(i32);
+    signed!(i64);
+    signed!(i128);
+    signed!(isize);
+
+    println!("struct Seven {{}}");
+    println!("impl BaConst_usize for Seven {{ fn value() -> u64 {{ 7 }} }}");
+    for (function, start) in [("enc_16lsd<Seven>", 7), ("enc_16lsd__7", 7), ("enc_16lsd__23", 23)] {
+        for n in [0u64, 1, 1234567890123456, 9999999999999999] {
+            println!("test \"{function} padded digits {n}\" {{");
+            println!("    let buf = [Option<u8>.Some(255); 40]");
+            println!("    {function}(mut buf, {n}u64)");
+            check_bytes(40, start, &format!("{n:016}"));
+            println!("}}");
+        }
     }
 }
 
@@ -5718,6 +7911,95 @@ fn comparison_results() {
     }
 }
 
+fn text_encoding_oracles() {
+    use the_algorithms_rust::ciphers::{base32_decode, base32_encode, base85_decode, decode_ascii};
+    use the_algorithms_rust::hashing::md5_hex;
+
+    println!("test \"base encodings and hex digest\" {{");
+    for (case, input) in [
+        b"".as_slice(),
+        b"Hello World!",
+        b"123456",
+        b"some long complex string",
+        &[0, 1, 2, 250, 255],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let encoded = base32_encode(input);
+        println!("    let input{case}: Vec<u8> = {input:?}");
+        println!("    assert base32_encode(input{case}) == {encoded:?}");
+        let decoded = base32_decode(&encoded).expect("roundtrip");
+        println!("    let encoded{case}: Vec<u8> = {encoded:?}");
+        println!("    assert match (try base32_decode(encoded{case})) {{ .Ok(v) => v == {decoded:?}, .Err(_) => false }}");
+        println!("    assert md5_hex(input{case}) == {:?}", md5_hex(input));
+    }
+    for (case, input) in [b"".as_slice(), b"0etOA2#", b"@UX=h+?24"].iter().enumerate() {
+        println!("    let b85input{case}: Vec<u8> = {input:?}");
+        println!("    assert base85_decode(b85input{case}) == {:?}", base85_decode(input));
+    }
+    for (case, input) in [b"!".as_slice(), &[0xff, b'A']].iter().enumerate() {
+        let expected = base32_decode(input).expect_err("invalid input");
+        println!("    let bad{case}: Vec<u8> = {input:?}");
+        println!("    assert match (try base32_decode(bad{case})) {{ .Err(e) => e.value == {expected:?}, .Ok(_) => false }}");
+    }
+    for (case, input) in [
+        "",
+        "44 23 24 43 24 43 11 44 15 43 44 ",
+        "94 63 64 83 64 48 77 00 05 47 48 ",
+        "11 22 33 4",
+    ]
+    .iter()
+    .enumerate()
+    {
+        println!("    assert decode_ascii({input:?}) == {:?}", decode_ascii(input));
+    }
+    println!("}}\n");
+}
+
+fn json_utf8_as_str_oracle() {
+    println!("pub struct WitnessJsonRead {{ line: u64, column: u64, failed: bool }}");
+    println!("fn witness_json_error() -> Error {{ Error {{ err: ErrorImpl {{ code: ErrorCode.EofWhileParsingString, line: 0, column: 0 }} }} }}");
+    println!("impl BaTrait_read_Read for WitnessJsonRead {{");
+    println!("    fn byte_offset(arg0: Self) -> u64 {{ 0 }}");
+    println!("    fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, Error> {{ .Err(witness_json_error()) }}");
+    println!("    fn discard(mut arg0: Self) -> () {{ () }}");
+    println!("    fn ignore_str(mut arg0: Self) -> std.Result<(), Error> {{ .Ok(()) }}");
+    println!("    fn parse_str(mut arg0: Self, mut arg1: Vec<u8>) -> std.Result<Reference<str>, Error> {{ .Err(witness_json_error()) }}");
+    println!("    fn next(mut arg0: Self) -> std.Result<Option<u8>, Error> {{ .Ok(Option<u8>.None) }}");
+    println!("    fn peek(mut arg0: Self) -> std.Result<Option<u8>, Error> {{ .Ok(Option<u8>.None) }}");
+    println!("    fn peek_position(arg0: Self) -> Position {{ Position {{ line: arg0.line, column: arg0.column }} }}");
+    println!("    fn position(arg0: Self) -> Position {{ Position {{ line: arg0.line, column: arg0.column }} }}");
+    println!("    fn set_failed(mut arg0: Self, mut arg1: bool) -> () {{ arg0.failed = arg1 }}");
+    println!("}}");
+    println!("test \"json as_str utf8 positions\" {{");
+    for (case, (bytes, line, column)) in [
+        (b"text".as_slice(), 3u64, 10u64),
+        (&[0xff], 4, 10),
+        (&[b'a', 0xff], 5, 12),
+        (&[b'a', 0xe1, 0x80], 6, 20),
+    ]
+    .iter()
+    .enumerate()
+    {
+        println!("    let bytes{case}: Vec<u8> = {bytes:?}");
+        println!("    let reader{case} = WitnessJsonRead {{ line: {line}, column: {column}, failed: false }}");
+        match std::str::from_utf8(bytes) {
+            Ok(text) => println!(
+                "    assert match (try as_str<WitnessJsonRead>(reader{case}, bytes{case})) {{ .Ok(s) => s == {text:?}, .Err(_) => false }}"
+            ),
+            Err(error) => {
+                let expected_column = column.saturating_sub(bytes.len() as u64 - error.valid_up_to() as u64);
+                println!("    assert match (try as_str<WitnessJsonRead>(reader{case}, bytes{case})) {{");
+                println!("        .Err(e) => e.value.err.line == {line} && e.value.err.column == {expected_column} && match e.value.err.code {{ .InvalidUnicodeCodePoint => true, _ => false }},");
+                println!("        .Ok(_) => false");
+                println!("    }}");
+            }
+        }
+    }
+    println!("}}\n");
+}
+
 fn digests() {
     use the_algorithms_rust::hashing::{md5, sha224, sha256};
     println!("test \"complete digests\" {{");
@@ -5904,7 +8186,7 @@ fn clone_aggregate_image_runtime() {
             panic!()
         };
         println!(
-            "    let decoding{format:?} = DecodingError {{ format: ImageFormatHint.Exact {{ field0: .{format:?} }}, underlying: .None }}"
+            "    let decoding{format:?} = error__DecodingError_from_format_hint(move ImageFormatHint.Exact {{ field0: .{format:?} }})"
         );
         println!(
             "    assert match error__DecodingError_format_hint(decoding{format:?}) {{ .Exact {{ field0: .{decoded:?} }} => true, _ => false }}"
@@ -5915,7 +8197,7 @@ fn clone_aggregate_image_runtime() {
             panic!()
         };
         println!(
-            "    let encoding{format:?} = EncodingError {{ format: ImageFormatHint.Exact {{ field0: .{format:?} }}, underlying: .None }}"
+            "    let encoding{format:?} = error__EncodingError_from_format_hint(move ImageFormatHint.Exact {{ field0: .{format:?} }})"
         );
         println!(
             "    assert match error__EncodingError_format_hint(encoding{format:?}) {{ .Exact {{ field0: .{encoded:?} }} => true, _ => false }}"
@@ -5946,7 +8228,7 @@ fn clone_aggregate_image_runtime() {
         let error = ParameterError::from_kind(rust);
         let kind = error.kind();
         println!(
-            "    let parameter_{name} = ParameterError {{ kind: ParameterErrorKind.{blood}, underlying: .None }}"
+            "    let parameter_{name} = error__ParameterError_from_kind(move ParameterErrorKind.{blood})"
         );
         println!(
             "    assert match error__ParameterError_kind(parameter_{name}) {{ .{blood} => true, _ => false }}",
@@ -6112,8 +8394,64 @@ fn byte_vec(bytes: &[u8]) -> String {
 }
 
 fn regex_cow_snapshots() {
+    use std::borrow::Cow;
     use regex::bytes::Replacer as BytesReplacer;
     use regex::Replacer as StringReplacer;
+
+    println!("{}", r#"
+struct Replacement { bytes: [u8; 3], text: str }
+impl BaTrait_core_convert_AsRef for Replacement {
+    fn as_ref__u8_(arg0: Self) -> [u8] { arg0.bytes[..] }
+    fn as_ref_str(arg0: Self) -> str { (arg0.text).clone() }
+}
+"#);
+    for (i, text) in ["é!", "a$1"].into_iter().enumerate() {
+        let bytes = text.as_bytes();
+        let vector = bytes.to_vec();
+        let string = text.to_owned();
+        let data = byte_vec(bytes);
+        println!("test \"regex transparent replacements {i}\" {{");
+        println!("    let input = Replacement {{ bytes: {data}, text: {text:?} }}");
+        fn compare<T: ?Sized + ToOwned + PartialEq>(
+            call: &str, result: Option<Cow<'_, T>>, expected: &T, literal: &str,
+        ) {
+            match result {
+                None => println!("    assert match {call} {{ .None => true, .Some(_) => false }}"),
+                Some(Cow::Borrowed(value)) => {
+                    assert!(value == expected);
+                    println!("    assert match {call} {{ .Some(c) => match c {{ .Borrowed {{ field0: x }} => x == {literal}, .Owned {{ field0: _ }} => false }}, .None => false }}");
+                }
+                Some(Cow::Owned(_)) => panic!("unexpected owned replacement"),
+            }
+        }
+        let literal = format!("{text:?}");
+        let mut byte_cow = Cow::Owned(vector.clone());
+        let borrowed_bytes = Cow::Borrowed(bytes);
+        let mut text_cow = Cow::Owned(string.clone());
+        let borrowed_text = Cow::Borrowed(text);
+        compare("no_expansion_2<Replacement>(input)", BytesReplacer::no_expansion(&mut &vector), bytes, &data);
+        compare("no_expansion_4<Replacement>(input)", StringReplacer::no_expansion(&mut &string), text, &literal);
+        for (name, value, method, result) in [
+            ("slice", data.clone(), "__a__u8__no_expansion", BytesReplacer::no_expansion(&mut &bytes[..])),
+            ("vec", format!("{data}[..].to_vec()"), "__a_alloc__vec__Vec_u8__no_expansion", BytesReplacer::no_expansion(&mut &vector)),
+            ("bc", format!("BaCowBytes.Owned {{ field0: {data} }}"), "alloc__borrow__Cow__a___u8___no_expansion", BytesReplacer::no_expansion(&mut byte_cow)),
+            ("br", format!("BaCowBytes.Borrowed {{ field0: {data} }}"), "__a_alloc__borrow__Cow__a___u8___no_expansion", BytesReplacer::no_expansion(&mut &borrowed_bytes)),
+        ] {
+            println!("    let {name} = {value}");
+            compare(&format!("{method}(mut {name})"), result, bytes, &data);
+        }
+        for (name, value, method, result) in [
+            ("s", literal.clone(), "__a_str_no_expansion", StringReplacer::no_expansion(&mut &string[..])),
+            ("shared", literal.clone(), "__a_alloc__string__String_no_expansion", StringReplacer::no_expansion(&mut &string)),
+            ("owned", literal.clone(), "alloc__string__String_no_expansion", StringReplacer::no_expansion(&mut string.clone())),
+            ("tc", format!("BaCowStr.Owned {{ field0: {literal} }}"), "alloc__borrow__Cow__a__str__no_expansion", StringReplacer::no_expansion(&mut text_cow)),
+            ("tr", format!("BaCowStr.Borrowed {{ field0: {literal} }}"), "__a_alloc__borrow__Cow__a__str__no_expansion", StringReplacer::no_expansion(&mut &borrowed_text)),
+        ] {
+            println!("    let {name} = {value}");
+            compare(&format!("{method}(mut {name})"), result, text, &literal);
+        }
+        println!("}}");
+    }
 
     struct ByteDefault;
     impl BytesReplacer for ByteDefault {
@@ -6126,9 +8464,11 @@ fn regex_cow_snapshots() {
 
     println!("impl BaTrait_regex_bytes_Replacer for u8 {{");
     println!("    fn no_expansion(mut arg0: u8) -> Option<BaCowBytes> {{ Option<BaCowBytes>.None }}");
+    println!("    fn replace_append(mut arg0: u8, arg1: Captures, mut arg2: Vec<u8>) -> () {{ () }}");
     println!("}}");
     println!("impl BaTrait_regex_string_Replacer for u8 {{");
     println!("    fn no_expansion(mut arg0: u8) -> Option<BaCowStr> {{ Option<BaCowStr>.None }}");
+    println!("    fn replace_append(mut arg0: u8, arg1: Captures_2, mut arg2: str) -> () {{ () }}");
     println!("}}");
     let mut byte_default = ByteDefault;
     assert!(BytesReplacer::no_expansion(&mut byte_default).is_none());
@@ -6291,6 +8631,67 @@ fn image_cow_snapshots() {
     println!("}}");
 }
 
+
+fn operator_mir_algorithms() {
+    use the_algorithms_rust::ciphers::{tea_decrypt, tea_encrypt};
+    use the_algorithms_rust::conversions::int_to_roman;
+    use the_algorithms_rust::math::nthprime;
+
+    let bytes = |data: &[u8]| {
+        format!(
+            "[{}]",
+            data.iter()
+                .map(|byte| format!("{byte}u8"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    println!("test \"external operator mir algorithms\" {{");
+    let key = [
+        0x00u8, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
+        0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01,
+    ];
+    for (case, plain) in [
+        vec![0u8; 8],
+        (0u8..16).collect::<Vec<_>>(),
+        vec![255u8; 16],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let cipher = tea_encrypt(plain, &key);
+        assert_eq!(tea_decrypt(&cipher, &key), *plain);
+        println!(
+            "    assert tea_encrypt({}, {}) == {}",
+            bytes(plain),
+            bytes(&key),
+            bytes(&cipher)
+        );
+        println!(
+            "    assert tea_decrypt({}, {}) == {}",
+            bytes(&cipher),
+            bytes(&key),
+            bytes(plain)
+        );
+        let _ = case;
+    }
+    for number in [1u32, 4, 900, 1990, 3999] {
+        let roman = int_to_roman(number).unwrap();
+        println!(
+            "    assert match (try int_to_roman({number}u32)) {{ .Ok(text) => text == {roman:?}, .Err(_) => false }}"
+        );
+    }
+    for number in [0u32, 4000] {
+        println!(
+            "    assert match (try int_to_roman({number}u32)) {{ .Ok(_) => false, .Err(_) => true }}"
+        );
+    }
+    for nth in [1u64, 2, 20, 100] {
+        println!("    assert nthprime({nth}) == {}u64", nthprime(nth));
+    }
+    println!("}}\n");
+}
+
 fn byte_arrays(cases: &[&[&[u8]]]) -> Vec<String> {
     cases
         .iter()
@@ -6326,7 +8727,10 @@ fn main() {
             typed_external::itertools();
             typed_missing::itertools();
         }
-        Some("itoa") => buffer_sizes("", itoa::Buffer::new()),
+        Some("itoa") => {
+            buffer_sizes("", itoa::Buffer::new());
+            integer_digits();
+        }
         Some("ryu") => buffer_sizes("buffer__", ryu::Buffer::new()),
         Some("imageproc-panics") => rect_tryfrom_panic_tests(),
         Some("imageproc") => {
@@ -6406,6 +8810,7 @@ fn main() {
             typed_fmt::debug_image();
             colors();
             pixel_borrows();
+            image_dimensions();
             image_private_borrow_snapshots();
             pnm_optional_snapshots();
             pnm_reference_snapshots();
@@ -6435,14 +8840,27 @@ fn main() {
         }
         Some("regex") => {
             typed_fmt::forward_regex();
+            regex_builders();
             byte_search();
             regex_matches();
+            regex_debug_text();
+            regex_set_matches();
+            set_matches_debug();
+            regex_capture_names();
+            regexset_patterns();
+            regex_capture_accessors();
+            regex_subcapture_iterator_state();
+            regex_static_captures_len();
+            regex_splitn_size_hint();
+            regex_replacer_ref_forwarding();
             regex_cow_snapshots();
             typed_witness::regex();
         }
         Some("Rust") => {
             typed_merged::rust();
             digests();
+            operator_mir_algorithms();
+            text_encoding_oracles();
             typed_external::rust();
             typed_missing::rust();
             typed_traits::rust_generic_counting_sort();
@@ -6561,14 +8979,22 @@ fn main() {
             log_kvs_forwarding();
             typed_missing::log();
             maybe_static_str_snapshots();
+            record_snapshots();
         }
         Some("json") => {
             typed_merged::json();
             typed_witness::json();
             typed_witness::json_maps();
+            json_cursors();
+            json_string_writes();
+            json_error_text();
+            json_utf8_as_str_oracle();
+            json_unit_constant_oracles();
+            json_identity_constructor_oracles();
             typed_fmt::json();
             typed_fmt::debug_json();
             json_numbers();
+            number_hash_writes();
             typed_errors::json_errors::compare();
             typed_values::compare();
             typed_traits::json();

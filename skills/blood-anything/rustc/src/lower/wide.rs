@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(PartialEq)]
-enum Overflow {
+pub(super) enum Overflow {
     Trap,
     Wrap,
     Flag,
@@ -9,10 +9,13 @@ enum Overflow {
 
 impl<'tcx> Lower<'_, 'tcx> {
     pub(super) fn direct_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        if let Some(place) = self.temporary_loan_roots.get(&expr.hir_id) {
+            return Ok(place.clone());
+        }
         if wide_int(self.check.expr_ty(expr)) {
             self.wide_value(expr)
         } else {
-            self.expr(expr)
+            self.text_copy_value(expr)
         }
     }
 
@@ -46,9 +49,13 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Store the low word first and the high word second, both unsigned.
     // Only operations with an explicit pair implementation can consume it.
     pub(super) fn wide_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        if let Some(code) = self.expr_substitutions.get(&expr.hir_id) {
+            return Ok(code.clone());
+        }
         let dest = self.check.expr_ty(expr);
         match expr.kind {
             E::Block(..) | E::If(..) | E::Match(..) => self.expr(expr),
+            E::Index(..) => self.expr(expr),
             E::Unary(UnOp::Deref, arg) if self.check.expr_ty(arg).is_ref() => self.expr(arg),
             E::DropTemps(inner) | E::AddrOf(_, _, inner) | E::Use(inner, _) => {
                 self.wide_value(inner)
@@ -62,14 +69,96 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if let Res::Def(hir::def::DefKind::Const | hir::def::DefKind::AssocConst, id) =
                     self.check.qpath_res(path, expr.hir_id) =>
             {
-                self.associated_scalar(id, expr)
+                self.associated_constant(id, expr)
             }
             E::Lit(lit) if let LitKind::Int(n, _) = lit.node => {
                 let n = n.get();
                 Ok(format!("({}u64, {}u64)", n as u64, n >> 64))
             }
+            E::MethodCall(segment, receiver, [], _)
+                if matches!(segment.ident.name.as_str(), "clone" | "to_owned")
+                    && wide_int(dest)
+                    && self.check.expr_ty(receiver) == dest
+                    && self.check.type_dependent_def_id(expr.hir_id).is_some_and(|id| {
+                        let resolved = self.resolve(id, expr.hir_id);
+                        let method_trait = |method| {
+                            self.tcx.trait_of_assoc(method).or_else(|| {
+                                self.tcx.trait_impl_of_assoc(method).map(|imp| {
+                                    self.tcx
+                                        .impl_trait_ref(imp)
+                                        .instantiate_identity()
+                                        .skip_normalization()
+                                        .def_id
+                                })
+                            })
+                        };
+                        let tr = method_trait(resolved).or_else(|| method_trait(id));
+                        if segment.ident.name.as_str() == "clone" {
+                            tr.is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Clone))
+                        } else {
+                            tr.is_some_and(|tr| self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("ToOwned"), tr))
+                        }
+                    }) =>
+            {
+                // Wide integer primitives are Copy. Their standard Clone and
+                // blanket ToOwned implementations are bit-preserving copies;
+                // custom implementations cannot exist for these primitive types.
+                self.wide_value(receiver)
+            }
             E::Cast(arg, _) => self.wide_cast(arg, dest),
-            E::Field(base, field) => Ok(format!("({}).{field}", self.expr(base)?)),
+            E::Field(base, field) => {
+                let name = match self.check.expr_ty_adjusted(base).peel_refs().kind() {
+                    ty::Adt(..) => ident(field),
+                    ty::Tuple(fields) if fields.len() == 1 => ident(field),
+                    _ => field.to_string(),
+                };
+                Ok(format!("({}).{name}", self.expr(base)?))
+            }
+            // A local Neg implementation may return a wide integer even
+            // when the operand has a completely different representation.
+            E::Unary(UnOp::Neg, arg)
+                if wide_int(dest)
+                    && let Some(id) = self.check.type_dependent_def_id(expr.hir_id) =>
+            {
+                let (target, args) = self.resolved(id, self.check.node_args(expr.hir_id));
+                if !target.is_local() {
+                    return Err("overloaded unary operation".into());
+                }
+                self.invoke(self.call_key(target, args)?, &[arg], None)
+            }
+            E::Unary(UnOp::Neg, arg)
+                if wide_int(dest)
+                    && dest.is_signed()
+                    && matches!(arg.kind, E::Lit(lit)
+                        if matches!(lit.node, LitKind::Int(n, _) if n.get() == 1u128 << 127)) =>
+            {
+                // A negative decimal literal with exactly this magnitude is
+                // Rust's spelling of i128::MIN, not a runtime negation that
+                // overflows. Modulo two's complement gives the same pair.
+                self.wide_value(arg)
+            }
+            E::Unary(UnOp::Neg, arg) if wide_int(dest) && self.check.expr_ty(arg) == dest => {
+                let value = self.wide_value(arg)?;
+                let x = self.unique_local(format!("baWideNeg{}", arg.hir_id.local_id.as_u32()));
+                let low = self.unique_local(format!("baWideNegLow{}", arg.hir_id.local_id.as_u32()));
+                let high0 = self.unique_local(format!("baWideNegHigh0{}", arg.hir_id.local_id.as_u32()));
+                let high = self.unique_local(format!("baWideNegHigh{}", arg.hir_id.local_id.as_u32()));
+                let mut lines = vec![
+                    format!("let {x}: (u64, u64) = {value}"),
+                ];
+                if dest.is_signed() && self.tcx.sess.overflow_checks() {
+                    lines.push(format!(
+                        "assert !({x}.0 == 0 && {x}.1 == 9223372036854775808u64)"
+                    ));
+                }
+                lines.extend([
+                    format!("let {low}: u64 = 0u64.wrapping_sub({x}.0)"),
+                    format!("let {high0}: u64 = 0u64.wrapping_sub({x}.1)"),
+                    format!("let {high}: u64 = if {x}.0 != 0 {{ {high0}.wrapping_sub(1) }} else {{ {high0} }}"),
+                    format!("({low}, {high})"),
+                ]);
+                Ok(block(&lines))
+            }
             E::Unary(UnOp::Not, arg) if dest.is_integral() => {
                 let value = self.wide_value(arg)?;
                 let x = self.unique_local(format!("baWide{}", arg.hir_id.local_id.as_u32()));
@@ -95,9 +184,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                     format!("({x}.0 {op} {y}.0, {x}.1 {op} {y}.1)"),
                 ]))
             }
+            // Two signed operands widened from at most 64 bits have a
+            // product in [-2^126, 2^126]. Its low 128 bits are the exact
+            // two's-complement result even with overflow checks enabled.
+            E::Binary(op, lhs, rhs)
+                if op.node.as_str() == "*"
+                    && dest == self.tcx.types.i128
+                    && self.check.type_dependent_def_id(expr.hir_id).is_none()
+                    && [lhs, rhs].iter().all(|operand| {
+                        matches!(operand.kind, E::Cast(source, _)
+                            if self.check.expr_ty(operand) == dest
+                                && self.check.expr_ty(source).is_signed()
+                                && !wide_int(self.check.expr_ty(source)))
+                    }) =>
+            {
+                self.wide_arithmetic(lhs, rhs, "*", Overflow::Wrap, false)
+            }
             E::Binary(op, lhs, rhs)
                 if matches!(op.node.as_str(), "+" | "-" | "*")
-                    && matches!(dest.kind(), ty::Uint(ty::UintTy::U128))
+                    && wide_int(dest)
                     && self.check.expr_ty(lhs) == dest
                     && self.check.expr_ty(rhs) == dest
                     && self.check.type_dependent_def_id(expr.hir_id).is_none() =>
@@ -107,7 +212,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                 } else {
                     Overflow::Wrap
                 };
-                self.wide_arithmetic(lhs, rhs, op.node.as_str(), overflow)
+                self.wide_arithmetic(lhs, rhs, op.node.as_str(), overflow, false)
+            }
+            E::Binary(op, lhs, rhs)
+                if matches!(op.node.as_str(), "/" | "%")
+                    && wide_int(dest)
+                    && self.check.expr_ty(lhs) == dest
+                    && self.check.expr_ty(rhs) == dest
+                    && self.check.type_dependent_def_id(expr.hir_id).is_none() =>
+            {
+                if dest.is_signed() {
+                    self.wide_signed_divrem(lhs, rhs, op.node.as_str(), false)
+                } else {
+                    self.wide_unsigned_divrem(lhs, rhs, op.node.as_str(), false)
+                }
             }
             E::Binary(op, lhs, rhs)
                 if matches!(op.node.as_str(), "<<" | ">>")
@@ -120,8 +238,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.wide_shift(lhs, value, count, op.node.as_str())
             }
             E::Call(fun, args)
-                if let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+                if let ty::FnDef(id, types) = *self.check.expr_ty(fun).kind()
                     && (id.is_local()
+                        || self.tcx.trait_of_assoc(id).is_some_and(|owner| {
+                            self.tcx.is_lang_item(owner, crate::LangItem::Neg)
+                                && self.resolved(id, types.skip_binder()).0.is_local()
+                        })
                         || self.integer_impl(id).is_some_and(wide_int)
                         || matches!(args, [arg] if self.primitive_conversion(id, arg, dest))) =>
             {
@@ -131,7 +253,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if let Some(id) = self.check.type_dependent_def_id(expr.hir_id)
                     && (self.resolve(id, expr.hir_id).is_local()
                         || self.integer_impl(id).is_some_and(wide_int)
-                        || self.primitive_conversion(id, arg, dest)) =>
+                        || self.primitive_conversion(id, arg, dest)
+                        || (matches!(self.tcx.item_name(id).as_str(), "unwrap" | "expect")
+                            && self.tcx.trait_of_assoc(id).is_none()
+                            && matches!(
+                                self.check.expr_ty(arg).kind(),
+                                ty::Adt(def, option_args)
+                                    if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                                        && option_args.type_at(0) == dest
+                            ))) =>
             {
                 self.method(expr, arg, args)
             }
@@ -139,22 +269,143 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    fn wide_arithmetic(
+    // Built-in compound assignment evaluates the RHS before reading the
+    // destination. Binary operators and method calls evaluate left to right.
+    pub(super) fn wide_operands(x: &str, left: String, y: &str, right: String, compound: bool) -> Vec<String> {
+        let lhs = format!("let {x}: (u64, u64) = {left}");
+        let rhs = format!("let {y}: (u64, u64) = {right}");
+        if compound { vec![rhs, lhs] } else { vec![lhs, rhs] }
+    }
+
+    pub(super) fn wide_arithmetic(
         &mut self,
         lhs: &'tcx Expr<'tcx>,
         rhs: &'tcx Expr<'tcx>,
         op: &str,
         overflow: Overflow,
+        compound: bool,
     ) -> Code {
         let left = self.wide_value(lhs)?;
         let right = self.wide_value(rhs)?;
         let x = self.unique_local(format!("baLhs{}", lhs.hir_id.local_id.as_u32()));
         let y = self.unique_local(format!("baRhs{}", rhs.hir_id.local_id.as_u32()));
-        let mut lines = vec![
-            format!("let {x}: (u64, u64) = {left}"),
-            format!("let {y}: (u64, u64) = {right}"),
-        ];
+        let mut lines = Self::wide_operands(&x, left, &y, right, compound);
         let checked = overflow == Overflow::Trap;
+        if op == "*" && self.check.expr_ty(lhs).is_signed() {
+            let n = lhs.hir_id.local_id.as_u32();
+            let v = |name: &str| self.unique_local(format!("baSMul{name}{n}"));
+            let xneg = v("XNeg");
+            let yneg = v("YNeg");
+            let negative = v("Negative");
+            let axl = v("AXL");
+            let axh0 = v("AXH0");
+            let axh = v("AXH");
+            let ayl = v("AYL");
+            let ayh0 = v("AYH0");
+            let ayh = v("AYH");
+            let ax = v("AX");
+            let ay = v("AY");
+            let a = v("A");
+            let b = v("B");
+            let c = v("C");
+            let d = v("D");
+            let mid = v("Mid");
+            let upper = v("Upper");
+            let carry = v("Carry");
+            let low = v("Low");
+            let cross_low_a = v("CrossLowA");
+            let cross_low_b = v("CrossLowB");
+            let high_partial = v("HighPartial");
+            let high = v("High");
+            let mut cross_names = Vec::new();
+            lines.extend([
+                format!("let {xneg} = ({x}.1 >> 63) == 1"),
+                format!("let {yneg} = ({y}.1 >> 63) == 1"),
+                format!("let {negative} = {xneg} != {yneg}"),
+                format!("let {axl}: u64 = if {xneg} {{ 0u64.wrapping_sub({x}.0) }} else {{ {x}.0 }}"),
+                format!("let {axh0}: u64 = if {xneg} {{ 0u64.wrapping_sub({x}.1) }} else {{ {x}.1 }}"),
+                format!("let {axh}: u64 = if {xneg} && {x}.0 != 0 {{ {axh0}.wrapping_sub(1) }} else {{ {axh0} }}"),
+                format!("let {ayl}: u64 = if {yneg} {{ 0u64.wrapping_sub({y}.0) }} else {{ {y}.0 }}"),
+                format!("let {ayh0}: u64 = if {yneg} {{ 0u64.wrapping_sub({y}.1) }} else {{ {y}.1 }}"),
+                format!("let {ayh}: u64 = if {yneg} && {y}.0 != 0 {{ {ayh0}.wrapping_sub(1) }} else {{ {ayh0} }}"),
+                format!("let {ax}: (u64, u64) = ({axl}, {axh})"),
+                format!("let {ay}: (u64, u64) = ({ayl}, {ayh})"),
+                format!("let {a}: u64 = {ax}.0 & 4294967295u64"),
+                format!("let {b}: u64 = {ax}.0 >> 32"),
+                format!("let {c}: u64 = {ay}.0 & 4294967295u64"),
+                format!("let {d}: u64 = {ay}.0 >> 32"),
+                format!("let {mid}: u64 = {b} * {c} + (({a} * {c}) >> 32)"),
+                format!("let {upper}: u64 = {a} * {d} + ({mid} & 4294967295u64)"),
+                format!("let {carry}: u64 = {b} * {d} + ({mid} >> 32) + ({upper} >> 32)"),
+                format!("let {low}: u64 = {ax}.0.wrapping_mul({ay}.0)"),
+                format!("let {cross_low_a}: u64 = {ax}.1.wrapping_mul({ay}.0)"),
+                format!("let {cross_low_b}: u64 = {ax}.0.wrapping_mul({ay}.1)"),
+                format!("let {high_partial}: u64 = {carry}.wrapping_add({cross_low_a})"),
+                format!("let {high}: u64 = {high_partial}.wrapping_add({cross_low_b})"),
+            ]);
+            for (prefix, left, right) in [
+                ("a", format!("{ax}.1"), format!("{ay}.0")),
+                ("b", format!("{ax}.0"), format!("{ay}.1")),
+            ] {
+                let ca = v(&format!("C{prefix}A"));
+                let cb = v(&format!("C{prefix}B"));
+                let cc = v(&format!("C{prefix}C"));
+                let cd = v(&format!("C{prefix}D"));
+                let cmid = v(&format!("C{prefix}Mid"));
+                let cupper = v(&format!("C{prefix}Upper"));
+                let chigh = v(&format!("C{prefix}High"));
+                lines.extend([
+                    format!("let {ca}: u64 = {left} & 4294967295u64"),
+                    format!("let {cb}: u64 = {left} >> 32"),
+                    format!("let {cc}: u64 = {right} & 4294967295u64"),
+                    format!("let {cd}: u64 = {right} >> 32"),
+                    format!("let {cmid}: u64 = {cb} * {cc} + (({ca} * {cc}) >> 32)"),
+                    format!("let {cupper}: u64 = {ca} * {cd} + ({cmid} & 4294967295u64)"),
+                    format!("let {chigh}: u64 = {cb} * {cd} + ({cmid} >> 32) + ({cupper} >> 32)"),
+                ]);
+                cross_names.push(chigh);
+            }
+            let beyond = v("Beyond");
+            let exact_min = v("ExactMin");
+            let overflowed = v("Overflowed");
+            let out_low = v("OutLow");
+            let out_high0 = v("OutHigh0");
+            let out_high = v("OutHigh");
+            lines.extend([
+                format!(
+                    "let {beyond} = ({ax}.1 != 0 && {ay}.1 != 0) || {} != 0 || {} != 0 || {high_partial} < {carry} || {high} < {high_partial}",
+                    cross_names[0], cross_names[1]
+                ),
+                format!("let {exact_min} = {low} == 0 && {high} == 9223372036854775808u64"),
+                format!(
+                    "let {overflowed} = {beyond} || (({high} >> 63) != 0 && (!{negative} || !{exact_min}))"
+                ),
+            ]);
+            if overflow == Overflow::Trap {
+                lines.push(format!("assert !{overflowed}"));
+                lines.extend([
+                    format!("let {out_low}: u64 = if {negative} {{ 0u64.wrapping_sub({low}) }} else {{ {low} }}"),
+                    format!("let {out_high0}: u64 = if {negative} {{ 0u64.wrapping_sub({high}) }} else {{ {high} }}"),
+                    format!("let {out_high}: u64 = if {negative} && {low} != 0 {{ {out_high0}.wrapping_sub(1) }} else {{ {out_high0} }}"),
+                    format!("({out_low}, {out_high})"),
+                ]);
+            } else if overflow == Overflow::Wrap {
+                lines.extend([
+                    format!("let {out_low}: u64 = if {negative} {{ 0u64.wrapping_sub({low}) }} else {{ {low} }}"),
+                    format!("let {out_high0}: u64 = if {negative} {{ 0u64.wrapping_sub({high}) }} else {{ {high} }}"),
+                    format!("let {out_high}: u64 = if {negative} && {low} != 0 {{ {out_high0}.wrapping_sub(1) }} else {{ {out_high0} }}"),
+                    format!("({out_low}, {out_high})"),
+                ]);
+            } else {
+                lines.extend([
+                    format!("let {out_low}: u64 = if {negative} {{ 0u64.wrapping_sub({low}) }} else {{ {low} }}"),
+                    format!("let {out_high0}: u64 = if {negative} {{ 0u64.wrapping_sub({high}) }} else {{ {high} }}"),
+                    format!("let {out_high}: u64 = if {negative} && {low} != 0 {{ {out_high0}.wrapping_sub(1) }} else {{ {out_high0} }}"),
+                    format!("(({out_low}, {out_high}), {overflowed})"),
+                ]);
+            }
+            return Ok(block(&lines));
+        }
         if op == "*" {
             // Split the low words into 32-bit halves. The two middle
             // products each have room for one previous half-word carry.
@@ -221,18 +472,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push(format!(
                 "let carry = if low {comparison} {x}.0 {{ 1u64 }} else {{ 0u64 }}"
             ));
-            if checked {
+            if checked && !self.check.expr_ty(lhs).is_signed() {
                 lines.push(format!("(low, {x}.1 {op} {y}.1 {op} carry)"));
             } else {
                 lines.push(format!("let high = {x}.1.{method}({y}.1).{method}(carry)"));
+                let signed_flag = || {
+                    // Addition overflows for equal signs, subtraction for
+                    // opposite signs, when the result changes sign.
+                    let relation = if op == "+" { "==" } else { "!=" };
+                    format!(
+                        "(({x}.1 >> 63) {relation} ({y}.1 >> 63)) && ((high >> 63) != ({x}.1 >> 63))"
+                    )
+                };
                 if overflow == Overflow::Flag {
                     let flag = if self.check.expr_ty(lhs).is_signed() {
-                        // Addition overflows for equal signs, subtraction for
-                        // opposite signs, when the result changes sign.
-                        let relation = if op == "+" { "==" } else { "!=" };
-                        format!(
-                            "(({x}.1 >> 63) {relation} ({y}.1 >> 63)) && ((high >> 63) != ({x}.1 >> 63))"
-                        )
+                        signed_flag()
                     } else {
                         format!(
                             "high {comparison} {x}.1 || (high == {x}.1 && low {comparison} {x}.0)"
@@ -240,6 +494,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     };
                     lines.push(format!("((low, high), {flag})"));
                 } else {
+                    if checked {
+                        lines.push(format!("assert !({})", signed_flag()));
+                    }
                     lines.push("(low, high)".into());
                 }
             }
@@ -253,6 +510,144 @@ impl<'tcx> Lower<'_, 'tcx> {
             E::Field(base, _) => self.simple_wide_place(base),
             _ => false,
         }
+    }
+
+    pub(super) fn wide_compound_value(
+        &mut self,
+        x: &'tcx Expr<'tcx>,
+        y: &'tcx Expr<'tcx>,
+        op: &str,
+    ) -> Code {
+        let place = self.check.expr_ty(x);
+        let shift = matches!(op, "<<=" | ">>=");
+        let value = if shift {
+            let current = self.wide_value(x)?;
+            let count = self.shift_count(place, y)?;
+            self.wide_shift_ordered(x, current, count, &op[..2], true)?
+        } else if matches!(op, "&=" | "|=" | "^=") {
+            self.wide_bitwise_assign(x, y, &op[..1])?
+        } else if matches!(op, "+=" | "-=" | "*=") {
+            let overflow = if self.tcx.sess.overflow_checks() {
+                Overflow::Trap
+            } else {
+                Overflow::Wrap
+            };
+            self.wide_arithmetic(x, y, &op[..1], overflow, true)?
+        } else if matches!(op, "/=" | "%=") {
+            if place.is_signed() {
+                self.wide_signed_divrem(x, y, &op[..1], true)?
+            } else {
+                self.wide_unsigned_divrem(x, y, &op[..1], true)?
+            }
+        } else {
+            return Err("compound 128-bit assignment".into());
+        };
+        Ok(value)
+    }
+
+    // Materialize each index after the RHS and before the next bounds check.
+    // Boolean operations also support an exclusive input with a fixed binding.
+    pub(super) fn stable_compound_place(
+        &mut self,
+        place: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+        allow_mut_input: bool,
+    ) -> Code {
+        match place.kind {
+            E::DropTemps(inner) | E::Use(inner, _) => {
+                self.stable_compound_place(inner, lines, allow_mut_input)
+            }
+            E::Path(ref path) if let Res::Local(id) = self.check.qpath_res(path, place.hir_id) => {
+                let ty = self.check.expr_ty(place);
+                if ty.is_ref()
+                    && !(allow_mut_input
+                        && self.origins.contains_key(&id)
+                        && self.fixed_local(place)
+                        && matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if !inner.is_ref()))
+                {
+                    return Err("128-bit compound place".into());
+                }
+                self.path(place, path)
+            }
+            E::Field(base, field)
+                if self.local_field_place(place) && !self.box_write_place(place) =>
+            {
+                let base_ty = self.check.expr_ty_adjusted(base);
+                let base = self.stable_compound_place(base, lines, allow_mut_input)?;
+                let name = match base_ty.peel_refs().kind() {
+                    ty::Adt(..) => ident(field),
+                    ty::Tuple(fields) if fields.len() == 1 => ident(field),
+                    _ => field.to_string(),
+                };
+                Ok(format!("{base}.{name}"))
+            }
+            E::Index(base, index, _) if self.builtin_index(base, index)
+                && !self.check.expr_ty(base).peel_refs().is_box() => {
+                let base = self.stable_compound_place(base, lines, allow_mut_input)?;
+                let at = self.unique_local(format!("baWideAt{}", index.hir_id.local_id.as_u32()));
+                let bound = self.slice_bound(index)?;
+                lines.push(format!("let {at}: u64 = {bound}"));
+                // Rust bounds-checks each indexed place before evaluating the
+                // next index expression. The final write checks again; this
+                // first assert preserves trap order without adding a user
+                // effect. Owned vectors, slices and arrays all expose len().
+                lines.push(format!("assert {at} < {base}.len()"));
+                Ok(format!("{base}[{at}]"))
+            }
+            _ => Err("128-bit compound place".into()),
+        }
+    }
+
+    pub(super) fn wide_assign_indexed(
+        &mut self,
+        place: &'tcx Expr<'tcx>,
+        value: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let suffix = place.hir_id.local_id.as_u32();
+        let first = self.unique_local(format!("baWideAssigned{suffix}"));
+        let mut lines = vec![format!(
+            "let {first}: (u64, u64) = {}",
+            self.wide_value(value)?
+        )];
+        let stable = self.stable_compound_place(place, &mut lines, false)?;
+        lines.push(format!("{stable} = {first}"));
+        Ok(block(&lines))
+    }
+
+    pub(super) fn wide_compound_indexed(
+        &mut self,
+        place: &'tcx Expr<'tcx>,
+        operand: &'tcx Expr<'tcx>,
+        op: &str,
+    ) -> Code {
+        let shift = matches!(op, "<<=" | ">>=");
+        let operand_ty = self.check.expr_ty(operand);
+        if shift && operand_ty.is_ref() {
+            return Err("128-bit compound shift operand".into());
+        }
+        let suffix = place.hir_id.local_id.as_u32();
+        let rhs = self.unique_local(format!("baWideOperand{suffix}"));
+        let rhs_ty = if shift {
+            self.ty(operand_ty)?
+        } else {
+            "(u64, u64)".into()
+        };
+        let rhs_value = if shift {
+            self.direct_value(operand)?
+        } else {
+            self.wide_value(operand)?
+        };
+        let mut lines = vec![format!("let {rhs}: {rhs_ty} = {rhs_value}")];
+        let stable = self.stable_compound_place(place, &mut lines, false)?;
+        // Reuse the ordinary operator lowering with both operands already evaluated.
+        let saved = std::mem::replace(
+            &mut self.expr_substitutions,
+            HashMap::from([(place.hir_id, stable.clone()), (operand.hir_id, rhs)]),
+        );
+        let value = self.wide_compound_value(place, operand, op);
+        self.expr_substitutions = saved;
+        lines.push(format!("{stable} = {}", value?));
+        Ok(block(&lines))
     }
 
     pub(super) fn wide_place(&mut self, place: &'tcx Expr<'tcx>) -> Code {
@@ -292,10 +687,52 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         name: &str,
         args: &'tcx [Expr<'tcx>],
+        id: DefId,
     ) -> Code {
         let ty = self.check.expr_ty(receiver);
         if !wide_int(ty) {
             return Err("borrowed 128-bit receiver".into());
+        }
+        if matches!(name, "to_be_bytes" | "to_le_bytes" | "to_ne_bytes") && args.is_empty() {
+            let value = self.wide_value(receiver)?;
+            let x = self.unique_local(format!("baWideBytes{}", receiver.hir_id.local_id.as_u32()));
+            let big = self.big_endian_bytes(name);
+            let mut bytes = Vec::new();
+            for index in 0..16 {
+                let high = if big { index < 8 } else { index >= 8 };
+                let byte = if big {
+                    if high { index } else { index - 8 }
+                } else if high {
+                    15 - index
+                } else {
+                    7 - index
+                };
+                let shift = (7 - byte) * 8;
+                let word = if high { format!("{x}.1") } else { format!("{x}.0") };
+                bytes.push(format!("(({word} >> {shift}u64) & 255u64).to_u8()"));
+            }
+            return Ok(block(&[
+                format!("let {x}: (u64, u64) = {value}"),
+                format!("[{}]", bytes.join(", ")),
+            ]));
+        }
+        if name == "pow"
+            && let [exponent] = args
+            && self.check.expr_ty(exponent) == self.tcx.types.u32
+            && self.integer_impl(id) == Some(ty)
+        {
+            let value = self.wide_value(receiver)?;
+            let x = self.unique_local(format!("baWidePow{}", receiver.hir_id.local_id.as_u32()));
+            let exponent = self.expr(exponent)?;
+            self.helper("baWidePow128");
+            return Ok(block(&[
+                format!("let {x}: (u64, u64) = {value}"),
+                format!(
+                    "baWidePow128({x}, {exponent}, {}, {})",
+                    ty.is_signed(),
+                    self.tcx.sess.overflow_checks()
+                ),
+            ]));
         }
         if let [rhs] = args
             && self.check.expr_ty(rhs) == ty
@@ -306,22 +743,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "wrapping_mul" => Some(("*", Overflow::Wrap)),
                 "overflowing_add" => Some(("+", Overflow::Flag)),
                 "overflowing_sub" => Some(("-", Overflow::Flag)),
-                "overflowing_mul" if !ty.is_signed() => Some(("*", Overflow::Flag)),
+                "overflowing_mul" => Some(("*", Overflow::Flag)),
                 _ => None,
             };
             if let Some((op, overflow)) = operation {
-                return self.wide_arithmetic(receiver, rhs, op, overflow);
+                return self.wide_arithmetic(receiver, rhs, op, overflow, false);
             }
             let checked = match name {
                 "checked_add" => Some("+"),
                 "checked_sub" => Some("-"),
-                "checked_mul" if !ty.is_signed() => Some("*"),
+                "checked_mul" => Some("*"),
                 _ => None,
             };
             if let Some(op) = checked {
                 let pair =
                     self.unique_local(format!("baChecked{}", receiver.hir_id.local_id.as_u32()));
-                let arithmetic = self.wide_arithmetic(receiver, rhs, op, Overflow::Flag)?;
+                let arithmetic = self.wide_arithmetic(receiver, rhs, op, Overflow::Flag, false)?;
                 let option = format!("Option<{}>", self.ty(ty)?);
                 return Ok(block(&[
                     format!("let {pair} = {arithmetic}"),
@@ -377,10 +814,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             ("is_negative", []) if ty.is_signed() => {
                 lines.push(format!("{x}.1 >> 63 == 1"));
             }
-            ("abs", []) if ty.is_signed() => {
-                lines.push(format!(
-                    "assert !({x}.0 == 0 && {x}.1 == 9223372036854775808u64)"
-                ));
+            ("abs" | "unsigned_abs", []) if ty.is_signed() && self.integer_impl(id) == Some(ty) => {
+                // The magnitude of i128::MIN fits in u128.
+                if name == "abs" {
+                    lines.push(format!(
+                        "assert !({x}.0 == 0 && {x}.1 == 9223372036854775808u64)"
+                    ));
+                }
                 lines.push(format!("let low = 0u64.wrapping_sub({x}.0)"));
                 lines.push(format!("let high = 0u64.wrapping_sub({x}.1)"));
                 lines.push(format!(
@@ -731,7 +1171,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
-    pub(super) fn wide_fits(&mut self, value: &'tcx Expr<'tcx>, dest: Ty<'tcx>) -> Code {
+    pub(super) fn wide_conversion_parts(
+        &mut self,
+        value: &'tcx Expr<'tcx>,
+        dest: Ty<'tcx>,
+    ) -> Result<(Vec<String>, String, String), String> {
         let source = self.check.expr_ty(value);
         let temp = self.unique_local(format!("baInput{}", value.hir_id.local_id.as_u32()));
         let ty = self.program.types.signature_type(source)?;
@@ -764,6 +1208,44 @@ impl<'tcx> Lower<'_, 'tcx> {
                 positive
             }
         };
-        Ok(block(&[format!("let {temp}: {ty} = {input}"), check]))
+        let converted = if wide_int(dest) {
+            if wide_int(source) {
+                temp.clone()
+            } else {
+                let low = if ty == "u64" {
+                    temp.clone()
+                } else {
+                    format!("{temp}.to_u64()")
+                };
+                let high = if source.is_signed() {
+                    format!("if {temp} < 0 {{ {}u64 }} else {{ 0u64 }}", u64::MAX)
+                } else {
+                    "0u64".into()
+                };
+                format!("({low}, {high})")
+            }
+        } else if wide_int(source) {
+            let narrow = self.ty(dest)?;
+            let low = format!("{temp}.0");
+            if narrow == "u64" {
+                low
+            } else {
+                format!("{low}.to_{narrow}()")
+            }
+        } else {
+            let narrow = self.ty(dest)?;
+            if narrow == ty {
+                temp.clone()
+            } else {
+                format!("{temp}.to_{narrow}()")
+            }
+        };
+        Ok((vec![format!("let {temp}: {ty} = {input}")], check, converted))
+    }
+
+    pub(super) fn wide_fits(&mut self, value: &'tcx Expr<'tcx>, dest: Ty<'tcx>) -> Code {
+        let (mut lines, check, _) = self.wide_conversion_parts(value, dest)?;
+        lines.push(check);
+        Ok(block(&lines))
     }
 }

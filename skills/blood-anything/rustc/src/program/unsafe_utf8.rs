@@ -1,0 +1,167 @@
+use crate::LangItem;
+use hir::{
+    Expr, ExprKind as E,
+    Mutability::Not,
+    UnOp,
+    def::DefKind,
+    def::Res,
+    def_id::DefId,
+    intravisit::{self, Visitor},
+};
+use rustc_middle::ty::{self, TyCtxt, TypeckResults};
+use rustc_span::sym;
+
+// The shared slice reference carries both the data and the length. Both
+// raw casts must preserve that length, with the only element change being
+// MaybeUninit<u8> -> u8. Never materialize a raw pointer in Blood.
+pub(crate) fn byte_source<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    bytes: &'tcx Expr<'tcx>,
+) -> Option<&'tcx Expr<'tcx>> {
+    let E::AddrOf(hir::BorrowKind::Ref, Not, deref) = bytes.kind else {
+        return None;
+    };
+    let E::Unary(UnOp::Deref, raw) = deref.kind else {
+        return None;
+    };
+    let E::Cast(uninit, _) = raw.kind else {
+        return None;
+    };
+    let E::Cast(source, _) = uninit.kind else {
+        return None;
+    };
+    let ty::RawPtr(output, Not) = *check.expr_ty(raw).kind() else {
+        return None;
+    };
+    let ty::RawPtr(input, Not) = *check.expr_ty(uninit).kind() else {
+        return None;
+    };
+    let ty::Ref(_, original, Not) = *check.expr_ty(source).kind() else {
+        return None;
+    };
+    let ty::Slice(element) = *original.kind() else {
+        return None;
+    };
+    let ty::Adt(def, args) = *element.kind() else {
+        return None;
+    };
+    (original == input
+        && tcx.is_lang_item(def.did(), LangItem::MaybeUninit)
+        && args.type_at(0) == tcx.types.u8
+        && matches!(*output.kind(), ty::Slice(byte) if byte == tcx.types.u8))
+    .then_some(source)
+}
+
+pub(crate) fn unchecked_range<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    expr: &'tcx Expr<'tcx>,
+) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)> {
+    let E::MethodCall(_, table, [range], _) = expr.kind else {
+        return None;
+    };
+    let method = check.type_dependent_def_id(expr.hir_id)?;
+    if !matches!(table.kind, E::Path(_))
+        || !matches!(
+            check.expr_ty(table).peel_refs().kind(),
+            ty::Slice(_) | ty::Array(..)
+        )
+        || tcx.trait_of_assoc(method).is_some()
+        || tcx.item_name(method).as_str() != "get_unchecked"
+        || !tcx
+            .type_of(tcx.impl_of_assoc(method)?)
+            .skip_binder()
+            .is_slice()
+        || !matches!(check.expr_ty(expr).kind(), ty::Ref(_, inner, Not) if inner.is_slice())
+    {
+        return None;
+    }
+    let range_def = check.expr_ty(range).ty_adt_def()?.did();
+    (tcx.is_lang_item(range_def, LangItem::RangeFrom)
+        || tcx.is_lang_item(range_def, LangItem::RangeFull))
+    .then_some((table, range))
+}
+
+// An unsafe function can use the checked conversion and checked slice
+// ranges. Inspect the source of each conversion recursively, skipping only
+// the casts and dereference that byte_source has already proved.
+pub(super) fn proven(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    let Some(local) = id.as_local() else {
+        return false;
+    };
+    struct Scan<'tcx> {
+        tcx: TyCtxt<'tcx>,
+        check: &'tcx TypeckResults<'tcx>,
+        valid: bool,
+        converted: bool,
+    }
+    impl<'tcx> Visitor<'tcx> for Scan<'tcx> {
+        fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+            if !self.valid {
+                return;
+            }
+            let tcx = self.tcx;
+            match expr.kind {
+                E::Call(fun, args) => {
+                    let ty::FnDef(callee, _) = *self.check.expr_ty(fun).kind() else {
+                        self.valid = false;
+                        return;
+                    };
+                    if tcx.fn_sig(callee).skip_binder().safety().is_unsafe() {
+                        if tcx.is_diagnostic_item(sym::str_from_utf8_unchecked, callee)
+                            && matches!(fun.kind, E::Path(_))
+                            && let [bytes] = args
+                            && let Some(source) = byte_source(tcx, self.check, bytes)
+                        {
+                            self.converted = true;
+                            self.visit_expr(source);
+                        } else {
+                            self.valid = false;
+                        }
+                        return;
+                    }
+                }
+                E::MethodCall(..)
+                    if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
+                        && tcx.fn_sig(method).skip_binder().safety().is_unsafe()
+                        && unchecked_range(tcx, self.check, expr).is_none() =>
+                {
+                    self.valid = false;
+                }
+                E::Closure(_) | E::Cast(..) | E::InlineAsm(_) => self.valid = false,
+                E::Unary(UnOp::Deref, ptr) if self.check.expr_ty(ptr).is_raw_ptr() => {
+                    self.valid = false
+                }
+                E::Field(base, _)
+                    if self
+                        .check
+                        .expr_ty(base)
+                        .peel_refs()
+                        .ty_adt_def()
+                        .is_some_and(|d| d.is_union()) =>
+                {
+                    self.valid = false
+                }
+                E::Path(path)
+                    if matches!(
+                        self.check.qpath_res(&path, expr.hir_id),
+                        Res::Def(DefKind::Static { .. }, _)
+                    ) =>
+                {
+                    self.valid = false
+                }
+                _ => {}
+            }
+            intravisit::walk_expr(self, expr);
+        }
+    }
+    let mut scan = Scan {
+        tcx,
+        check: tcx.typeck(local),
+        valid: true,
+        converted: false,
+    };
+    scan.visit_expr(tcx.hir_body_owned_by(local).value);
+    scan.valid && scan.converted
+}

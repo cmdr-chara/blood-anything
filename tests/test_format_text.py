@@ -142,6 +142,12 @@ pub fn debug_enum(n: i32) -> u32 {
 }
 pub fn float_fmt(n: i32) -> u32 { hash(&format!("{}", n as f64)) }
 pub fn signed_zero(n: i32) -> u32 { hash(&format!("{:05}", n)) }
+pub fn signed_plus(n: i64, width: u32) -> u32 {
+    hash(&format!("{n:*>+0w$}/{n:0w$}/{n:+021}", w = (width % 24) as usize))
+}
+pub fn unsigned_plus(n: u64, width: u32) -> u32 {
+    hash(&format!("{n:+0w$}", w = (width % 24) as usize))
+}
 pub fn prec_str(n: i32) -> u32 { hash(&format!("{:.2}", "abcde")) }
 pub fn debug_str(n: i32) -> u32 { hash(&format!("{:?}", "ab")) }
 """)
@@ -159,10 +165,11 @@ pub fn debug_str(n: i32) -> u32 { hash(&format!("{:?}", "ab")) }
                     "width_right", "width_left", "width_center", "width_str",
                     "zero_pad", "sign_width", "zero_sign", "reuse", "reorder",
                     "dyn_width", "long_lit", "nested", "debug_int", "debug_bool",
-                    "debug_struct", "debug_tuple", "debug_enum",
+                    "debug_struct", "debug_tuple", "debug_enum", "signed_zero",
+                    "signed_plus", "unsigned_plus", "debug_str",
                 ],
             )
-            for name in ("float_fmt", "signed_zero", "prec_str", "debug_str"):
+            for name in ("float_fmt", "prec_str"):
                 self.assertIsNotNone(todos[name], name)
 
     def test_formatted_panic_evaluates_arguments(self):
@@ -345,8 +352,9 @@ pub fn fwd_spec(n: i32) -> u32 { hash(&format!("{:>8}", Code(n % 100))) }
                     "dbg_plain",
                     "pad_sign",
                     "manual_array",
+                    "dbg_text",
+                    "dbg_char",
                 ],
             )
-            for name in ("dbg_text", "dbg_char", "fwd_sign"):
-                self.assertIsNotNone(todos[name], name)
+            self.assertIsNotNone(todos["fwd_sign"])
             self.assertIsNotNone(todos["fwd_spec"], "forwarded spec uses stay TODO")

@@ -208,6 +208,7 @@ CASES = {
             "copied_probe",
             "cloned_probe",
             "equality_probe",
+            "struct_key",
         ],
         "hash indexing with trap, Option<&T>::copied/cloned identity, Map equality/clone",
     ),
@@ -421,6 +422,7 @@ class StdCmp(unittest.TestCase):
                     '    let reference: Reference<u64> = Reference<u64>.Borrowed { field0: 4 }\n'
                     '    assert jsonsnap__Reference__b___c__T__deref<u64>(reference) == 4\n'
                     '    let value: Value = Value.Array { field0: [Value.Null] }\n'
+                    '    assert jsonsnap__Value_get<u64>(value, 0u64).is_some()\n'
                     '    assert _T_index_into<u64>(0, value).is_some()\n'
                     '}\n',
                     ROOT / "benchmarks/body_coverage/borrow_snapshots_expected.tsv",
@@ -574,7 +576,6 @@ test "veb insert out of range" {
         self.assertEqual(todos["custom_key"], "hash container key")
         self.assertTrue(todos["iterate_map"])
         self.assertTrue(todos["entry_api"])
-        self.assertTrue(todos["struct_key"])
         self.assertTrue(todos["copied_cell_like"])
         self.assertTrue(todos["index_noncloneable"])
         self.assertTrue(todos["map_equality_custom"])
@@ -703,7 +704,7 @@ test "trait parameter result error" {
         self.assertTrue(todos["reverse_wide"])
         # find_char translates now: a char pattern is exactly its UTF-8 substring search.
         self.assertFalse(todos["find_char"])
-        self.assertTrue(todos["split_at_slice"])
+        self.assertFalse(todos["split_at_slice"])
 
     def test_missing_map_index_traps(self):
         tmp = tempfile.TemporaryDirectory()

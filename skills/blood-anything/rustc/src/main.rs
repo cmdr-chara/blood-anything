@@ -1,6 +1,7 @@
 #![feature(rustc_private)]
 
 extern crate rustc_abi;
+extern crate rustc_apfloat;
 extern crate rustc_ast;
 extern crate rustc_attr_ir;
 extern crate rustc_driver;
@@ -16,6 +17,7 @@ mod helpers;
 mod lower;
 mod program;
 mod types;
+mod workspace;
 
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_driver::{Callbacks, Compilation};
@@ -29,9 +31,13 @@ struct Translator {
 
 impl Callbacks for Translator {
     fn after_analysis<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
-        let report = program::translate(tcx);
-        fs::write(env::var_os("BA_REPORT").unwrap(), report.to_string())
-            .expect("writing translation report");
+        let workspace = workspace::Workspace::load(tcx);
+        let report = program::translate(tcx, workspace.as_ref());
+        let path = workspace.map_or_else(
+            || env::var_os("BA_REPORT").unwrap().into(),
+            |workspace| workspace.report(),
+        );
+        fs::write(path, report.to_string()).expect("writing translation report");
         if self.cargo {
             Compilation::Continue
         } else {
@@ -48,7 +54,17 @@ fn main() -> process::ExitCode {
         // build scripts and workspace dependencies to the original compiler.
         args.remove(0);
         let marker = env::var("BA_CARGO").unwrap();
-        if !args.contains(&marker) {
+        let selected = if env::var_os("BA_WORKSPACE").is_some() {
+            // Cargo invokes the wrapper for build scripts and probes too.
+            args.windows(2).any(|pair| {
+                pair[0] == "--crate-type"
+                    && (matches!(pair[1].as_str(), "lib" | "rlib" | "dylib" | "cdylib" | "staticlib")
+                        || (pair[1] == "bin" && env::var_os("CARGO_BIN_NAME").is_some()))
+            }) && env::var_os("CARGO_MANIFEST_DIR").is_some()
+        } else {
+            args.contains(&marker)
+        };
+        if !selected {
             let status = process::Command::new(&args[0])
                 .args(&args[1..])
                 .status()

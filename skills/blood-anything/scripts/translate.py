@@ -252,6 +252,10 @@ def main():
         "--rustc", action="store_true", help="translate a trusted crate using typed, expanded HIR"
     )
     p.add_argument(
+        "--workspace", action="store_true",
+        help="with --rustc, link Cargo workspace libraries and binaries into one Blood package",
+    )
+    p.add_argument(
         "--edition", choices=("2018", "2021", "2024"), default="2024",
         help="edition for standalone --rustc input",
     )
@@ -260,6 +264,7 @@ def main():
     a.verify = a.verify or a.bench or a.edges
     try:
         require(not a.target.exists() and not a.target.is_symlink(), "target exists")
+        require(not a.workspace or a.rustc, "--workspace requires --rustc")
         if a.rustc:
             import typed
 

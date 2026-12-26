@@ -329,7 +329,7 @@ pub fn json() {
     println!("}}");
 
     println!(
-        "pub struct MergedError {{ }}\npub struct MergedPart {{ }}\npub struct MergedSer {{ }}"
+        "pub struct MergedError {{ }}\npub struct MergedPart {{ remaining: u64, text: str }}\npub struct MergedSer {{ }}"
     );
     println!("impl BaTrait_serde_ser_Error for MergedError {{ }}");
     for part in [
@@ -351,13 +351,65 @@ pub fn json() {
             "    fn serialize_{kind}(move arg0: Self, move arg1: {kind}) -> std.Result<i64, MergedError> {{ .Ok({tag}) }}"
         );
     }
-    println!(
-        "}}\nfn merged_tag(move r: std.Result<i64, MergedError>) -> i64 {{ match r {{ .Ok(v) => v, .Err(_) => -1 }} }}"
-    );
+    let mut object = Map::new();
+    object.insert("z".into(), Value::Bool(false));
+    object.insert("a".into(), Value::Bool(true));
+    let encoded = serde_json::to_string(&object).unwrap();
+    println!("{}", r#"
+    fn serialize_map(move arg0: Self, move arg1: Option<u64>) -> std.Result<MergedPart, MergedError> {
+        match arg1 {
+            .Some(n) => .Ok(MergedPart { remaining: n, text: "{".clone() }),
+            .None => .Err(MergedError {})
+        }
+    }
+    fn serialize_map_serialize_entry_alloc__string__String_value__Value(mut arg0: MergedPart, arg1: str, arg2: Value) -> std.Result<(), MergedError> {
+        if arg0.remaining == 0 { return .Err(MergedError {}) }
+        arg0.remaining -= 1
+        if arg0.text.len() > 1 { arg0.text.push(",") }
+        arg0.text.push("\"")
+        arg0.text.push(arg1)
+        arg0.text.push("\":")
+        match arg2 {
+            .Bool { field0: v } => arg0.text.push(if v { "true" } else { "false" }),
+            _ => return .Err(MergedError {})
+        }
+        .Ok(())
+    }
+    fn serialize_map_end(move arg0: MergedPart) -> std.Result<i64, MergedError> {
+        if arg0.remaining != 0 { return .Err(MergedError {}) }
+        let text = arg0.text.clone()
+        text.push("}")
+        if text == "{}" { return .Ok(0) }"#);
+    println!("        if text == {encoded:?} {{ return .Ok(2) }}");
+    println!("{}", r#"        .Err(MergedError {})
+    }
+}
+fn merged_tag(move r: std.Result<i64, MergedError>) -> i64 { match r { .Ok(v) => v, .Err(_) => -1 } }"#);
+    let map = "map__Map_alloc__string__String__value__Value__";
+    let call = format!("{map}serialize<i64, MergedError, MergedPart, MergedPart, MergedPart, MergedPart, MergedPart, MergedPart, MergedPart, MergedSer>(m, move MergedSer {{ }})");
+    println!("test \"serialize a JSON map through its borrowed iterator\" {{");
+    println!("    let m = {map}new()");
+    println!("    assert merged_tag({call}) == 0");
+    println!("    let _ = {map}insert(mut m, \"z\", Value.Bool {{ field0: false }})");
+    println!("    let _ = {map}insert(mut m, \"a\", Value.Bool {{ field0: true }})");
+    println!("    assert merged_tag({call}) == {}", object.len());
+    println!("    let shared = value__de__MapRefDeserializer__de__new(m)");
+    println!("    assert value__de__MapRefDeserializer__de__size_hint(shared).unwrap_or(99) == {}", object.iter().len());
+    println!("    let _ = {map}insert(mut m, \"b\", Value.Null)");
+    println!("    assert merged_tag({call}) == -1");
+    object.insert("b".into(), Value::Null);
+    println!("    let owned = value__de__MapDeserializer_new(move m)");
+    println!("    assert value__de__MapDeserializer_size_hint(owned).unwrap_or(99) == {}", object.into_iter().len());
+    println!("}}");
 
     println!(
         "pub struct MergedVisitor {{ refuse: bool }}\nimpl BaTrait_serde_de_Visitor<i64> for MergedVisitor {{"
     );
+    println!("{}", r#"    fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<i64, Error> { .Ok(if arg1 { 7 } else { 8 }) }
+    fn visit_seq_value__de__SeqDeserializer(move arg0: Self, mut arg1: SeqDeserializer) -> std.Result<i64, Error> { .Ok(value__de__SeqDeserializer_size_hint(arg1).unwrap_or(0).to_i64()) }
+    fn visit_seq_value__de__SeqRefDeserializer____(move arg0: Self, mut arg1: SeqRefDeserializer) -> std.Result<i64, Error> { .Ok(value__de__SeqRefDeserializer__de__size_hint(arg1).unwrap_or(0).to_i64()) }"#);
+    println!("{}", r#"    fn visit_map_value__de__MapDeserializer(move arg0: Self, mut d: MapDeserializer) -> std.Result<i64, Error> {if arg0.refuse { .Err(make_error(move "visitor refused")) } else { .Ok(4) }}
+    fn visit_map_value__de__MapRefDeserializer____(move arg0: Self, mut d: MapRefDeserializer) -> std.Result<i64, Error> {if arg0.refuse { .Err(make_error(move "visitor refused")) } else { .Ok(4) }}"#);
     println!(
         "    fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<i64, Error> {{ .Ok(1) }}"
     );
@@ -368,7 +420,16 @@ pub fn json() {
         "    fn visit_u64_error__Error(move arg0: Self, move arg1: u64) -> std.Result<i64, Error> {{ .Ok(3) }}"
     );
     println!(
+        "    fn visit_i128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<i64, Error> {{ .Ok(9) }}"
+    );
+    println!(
+        "    fn visit_u128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<i64, Error> {{ .Ok(10) }}"
+    );
+    println!(
         "    fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<i64, Error> {{ .Ok(5) }}"
+    );
+    println!(
+        "    fn visit_str_error__Error(move arg0: Self, arg1: str) -> std.Result<i64, Error> {{ .Ok(11) }}"
     );
     println!(
         "    fn visit_string_error__Error(move arg0: Self, move arg1: str) -> std.Result<i64, Error> {{ .Ok(6) }}"

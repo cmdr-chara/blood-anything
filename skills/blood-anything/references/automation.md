@@ -10,7 +10,7 @@ python3 examples/translate/live.py
 
 ## Typed Rust translation
 
-`translate --rustc` is experimental. On ten Rust libraries it emitted 3,629 of 6,696 active function bodies (54.20%) and left 3,067 TODOs (45.80%). All ten partial packages passed `blood check`. `regex` has the lowest share, with 33 of 311 bodies. All ten still require manual work. Runtime checks covered 91,886 results from 1,873 functions in all ten partial packages.
+`translate --rustc` is experimental. On ten Rust libraries on Linux x86-64 it emitted 3,708 of 6,692 active function bodies (55.41%) and left 2,984 TODOs (44.59%). All ten partial packages passed `blood check` and the main fixtures passed 1,967 native tests. `regex` has the lowest share, with 41 of 311 bodies. All ten still require manual work.
 
 When reporting a port, give the generated and blocked counts out of `translated + blocked`. Report type-check results separately. Name the exports compared at runtime and the sample count, or state that no comparisons ran. Use the current input's report for these numbers.
 
@@ -22,7 +22,12 @@ BA=skills/blood-anything/scripts/ba.py
 python3 "$BA" translate examples/translate/typed.rs typed-port --rustc --verify
 python3 "$BA" translate ../my-library/Cargo.toml library-port --rustc
 (cd library-port && blood check)
+python3 "$BA" translate ../my-workspace/Cargo.toml linked-port --rustc --workspace
 ~~~
+
+Use `--workspace` with a trusted Cargo manifest to analyze default-feature library and binary targets in dependency order. Each target gets a namespace and each Rust module gets a file under the target directory. Declarations and helpers live in the target's root module. The report lists qualified names, calls, files, counts by target, skipped packages and feature-disabled targets. Build scripts and procedural macros run as Cargo inputs. Duplicate target namespaces or multiple build configurations of one library stop translation.
+
+Workspace translation requires Blood 0.0.23. The driver links supported sibling calls and types by compiler identity, including renamed dependencies. Calls needing crate-local witnesses, services or loan projections still use the existing fallback. The translator runs `blood check` on the linked package, records rejected declarations and bodies, blocks their callers and checks again before publishing. Use `blood test` with a separate Rust oracle to compare behavior.
 
 Pass a Rust crate root (`--edition 2018`, `2021` or the default `2024`) or a package manifest with a library target. Cargo selects the package's edition and default features. The driver analyzes one target after expansion and type checking. It follows module imports and resolves local trait implementations. Generated names flatten Rust modules and distinguish collisions. The input must compile with the pinned nightly.
 
@@ -91,6 +96,16 @@ Array repeats evaluate the element once, including for zero-length arrays. Eager
 The driver evaluates scalar numeric and boolean constants with rustc. Floating-point constants use exact bit patterns. It also lowers deferred scalar initialization, boolean-to-integer casts, checked and wrapping integer arithmetic, overflow flags, bit counts, lowest-set-bit isolation, integer minima and maxima, rotations and masked shifts. Standard Rust `to_string()` on `str` and `String` copies the text.
 
 The driver blocks local types with custom `Drop` implementations and types that contain them. Rust can run these destructors on scope exit or early return. Iterator callbacks that produce `Result` also get a TODO because an `Err` can be a regular item in the stream. For `vec![value; length]`, the driver evaluates the value once before the length, including for zero-length vectors. It supports primitive values and vectors or options of primitives. Custom clone behavior requires manual work. The driver snapshots owned arrays and scalar `move` captures when constructing an iterator. It evaluates a `fold` seed after the source and adapters, before the final callback. By-value captures of fields and non-scalars, computed borrows that could change before iteration, and reassignable references get TODOs.
+
+For a shared `&Rc<RefCell<T>>` or a shared reference to a single-field wrapper, follow the generated parameter type.
+
+- For `BaOpaqueRcIdentity`, assign one `u64` token per live allocation. Pass the same token for all clones, even during a mutable borrow. Distinct allocations with equal contents require different tokens. Local calls can forward a token to another verified identity parameter. This covers `Rc::ptr_eq` and unused inputs.
+- For a single `Copy` field read through `borrow()`, call `try_borrow()` in Rust at the call site. Pass `Some(snapshot)` with the requested fields on success and `None` on conflict. Blood traps on `None`. The getter can use the field in a built-in scalar expression with literal operands. Rust retains ownership of the handle and the guard.
+- For a collection getter taking `Option<u64>`, pass `Some(collection.len() as u64)` under a successful Rust read guard. Pass `None` on conflict. A getter using `borrow()` traps on conflict. A verified `try_borrow().map_err(...)` accessor reports the original unit error variant through the generated failure wrapper. The driver requires exactly one recognized collection field so the host can identify which length to supply.
+
+For a partial view with named collection fields, pass the length of an owned collection as `u64`. For a field behind `RefCell` or `Rc<RefCell<_>>`, use a separate `try_borrow()` for each field at the call boundary. Supply `Some(length)`, `Some(is_some)` or `Some(StateView)` according to the field type. A conflict is `None` for that field only. For example, a readable empty option is `Some(false)`. The view exposes these fields only to checked getters. Refresh it after any change to the underlying Rust state.
+
+Inside a nongeneric function with scalar inputs and a scalar or unit result, the driver can instead manage a local group of cells with one payload type. It supports integers through 64 bits, booleans and local `Copy` records of these fields. MIR moves and drops determine when to release guards, decrement counts and reuse slots. A failed `try_borrow_mut` can be matched and retried after dropping readers. An incompatible `borrow_mut` traps. Escaping handles, custom wrapper clones and arbitrary destructors remain TODOs.
 
 A `Display::fmt` implementation becomes a function that returns the text it writes. `write!`, `format!` and `to_string` accept `{}` holes for text, integers, `bool`, `char` and local `Display` types, in any argument order. Width, fill, alignment and an explicit sign work on text and numbers. On a local `Display` type they are ignored when its `fmt` only writes text, as in Rust, and apply when it only calls `f.pad`. Forwarding to another `Display` works without options and stays a TODO with them. Derived `Debug` on structs and enums, including `Option` and tuple fields, is generated for callers and listed under `derived`, outside the function counts. Operands run once, in source order. Precision, floats, hexadecimal, `{:#?}`, `Debug` text and implementations that return `Err` stay TODOs.
 

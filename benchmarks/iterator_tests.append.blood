@@ -2731,3 +2731,51 @@ test "indirect callback capture state matches rust ordering" {
     assert set_key_calls == 4u32
     assert compare_calls == 3u32
 }
+
+pub struct ReductionOverrideProbe { at: u32, forced: bool }
+impl baport.BaTrait_std_iter_Iterator<i32> for ReductionOverrideProbe {
+    fn count(move arg0: Self) -> u64 { if arg0.at == 0 { 1u64 } else { 0u64 } }
+    fn item_clone(arg0: i32) -> i32 { arg0 }
+    fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
+        if arg0 < arg1 { baport.Ext_std__cmp__Ordering.Less } else if arg0 == arg1 { baport.Ext_std__cmp__Ordering.Equal } else { baport.Ext_std__cmp__Ordering.Greater }
+    }
+    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<i32> { [] }
+    fn item_lt(arg0: i32, arg1: i32) -> bool { arg0 < arg1 }
+    fn last(move arg0: Self) -> Option<i32> { if arg0.at == 0 { .Some(1) } else { .None } }
+    fn next(mut arg0: Self) -> Option<i32> {
+        if arg0.at == 0 { arg0.at = 1; .Some(1) } else { .None }
+    }
+    fn nth(mut arg0: Self, move arg1: u64) -> Option<i32> {
+        if arg0.at == 0 && arg1 == 0u64 { arg0.at = 1; .Some(1) } else { arg0.at = 1; .None }
+    }
+    fn size_hint(arg0: Self) -> (u64, Option<u64>) { if arg0.at == 0 { (1u64, .Some(1u64)) } else { (0u64, .Some(0u64)) } }
+    fn all_G(mut arg0: Self, arg1: (move i32) -> bool) -> bool {
+        arg0.at = 1
+        arg0.forced
+    }
+}
+fn reduction_positive_i32(move x: i32) -> bool { x > 0 }
+fn reduction_negative_i32(move x: i32) -> bool { x < 0 }
+test "putback all consumes top before dispatching inner override" {
+    let pb = baport.PutBack<ReductionOverrideProbe, i32> { top: .None, iter: ReductionOverrideProbe { at: 0, forced: false } }
+    assert !baport.adaptors__PutBack_I__all<i32, ReductionOverrideProbe>(mut pb, reduction_positive_i32)
+    let yes = baport.PutBack<ReductionOverrideProbe, i32> { top: .None, iter: ReductionOverrideProbe { at: 0, forced: true } }
+    assert baport.adaptors__PutBack_I__all<i32, ReductionOverrideProbe>(mut yes, reduction_positive_i32)
+    let top = baport.PutBack<ReductionOverrideProbe, i32> { top: .Some(-1), iter: ReductionOverrideProbe { at: 0, forced: true } }
+    assert !baport.adaptors__PutBack_I__all<i32, ReductionOverrideProbe>(mut top, reduction_positive_i32)
+}
+test "fuse all ignores inner all override" {
+    let fused = baport.Ext_std__iter__Fuse<ReductionOverrideProbe> { iter: .Some(ReductionOverrideProbe { at: 0, forced: false }) }
+    assert baport.BaTrait_std_iter_Iterator.all_G(mut fused, reduction_positive_i32)
+}
+test "fuse reductions keep the remainder after short circuit" {
+    let fused_all = baport.Ext_std__iter__Fuse<ScalarProbe> { iter: .Some(scalar_probe(1)) }
+    let all_out = baport.BaTrait_std_iter_Iterator.all_G(mut fused_all, { (move x: i32) -> bool => x < 2 })
+    assert !all_out
+    assert baport.BaTrait_std_iter_Iterator.next(mut fused_all) == .Some(3)
+}
+test "fuse all is exhausted after complete iteration" {
+    let fused = baport.Ext_std__iter__Fuse<ScalarProbe> { iter: .Some(scalar_probe(1)) }
+    assert baport.BaTrait_std_iter_Iterator.all_G(mut fused, reduction_positive_i32)
+    assert baport.BaTrait_std_iter_Iterator.next(mut fused) == .None
+}

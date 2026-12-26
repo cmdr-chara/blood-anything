@@ -141,16 +141,22 @@ pub fn narrowing(x: u32) -> i32 { i32::try_from(x).unwrap() }
 pub fn signed_narrowing(x: i32) -> u32 { u32::try_from(x).unwrap() }
 pub fn narrowing_into(x: u32) -> i32 { x.try_into().unwrap() }
 pub fn signed_narrowing_into(x: i32) -> u32 { x.try_into().unwrap() }
+pub fn expect_conversion(x: u32) -> i32 { i32::try_from(x).expect("small") }
 """)
             report = self.translate(source, port)
             self.assertEqual(report["blocked"], 0)
             (port / "panic.blood").write_text("""namespace baport
 
 test "conversion success" {
+    assert expect_conversion(2147483647) == 2147483647
     assert narrowing(5) == 5
     assert signed_narrowing(7) == 7
     assert narrowing_into(5) == 5
     assert signed_narrowing_into(7) == 7
+}
+
+test "expect overflow" {
+    assert expect_conversion(2147483648) >= 0
 }
 
 test "conversion overflow" {
@@ -176,7 +182,7 @@ test "negative try_into overflow" {
                 text=True,
             )
             self.assertEqual(success.returncode, 0, success.stdout + success.stderr)
-            for test in ["conversion overflow", "negative conversion overflow", "try_into overflow", "negative try_into overflow"]:
+            for test in ["expect overflow", "conversion overflow", "negative conversion overflow", "try_into overflow", "negative try_into overflow"]:
                 blood = subprocess.run(
                     ["blood", "test", test, "--engine", "native"],
                     cwd=port,
@@ -204,13 +210,15 @@ test "negative try_into overflow" {
             rust = subprocess.run([binary], capture_output=True, text=True)
             self.assertEqual(rust.returncode, 0, rust.stdout + rust.stderr)
 
-    def test_expect_and_wide_integer_conversion_stay_todo(self):
+    def test_effectful_expect_and_wide_integer_conversion_stay_todo(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "negative.rs"
             port = root / "port"
             source.write_text(r"""
-pub fn expect_conversion(x: u32) -> i32 { i32::try_from(x).expect("small") }
+pub fn expect_conversion(x: u32, y: &mut u32) -> i32 {
+    i32::try_from(x).expect({ *y += 1; "small" })
+}
 pub fn wide(x: u128) -> u64 { u64::try_from(x).unwrap() }
 pub fn wide_into(x: u128) -> u64 { x.try_into().unwrap() }
 """)

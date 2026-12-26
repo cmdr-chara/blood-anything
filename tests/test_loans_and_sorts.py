@@ -73,6 +73,9 @@ pub fn m1(o: &mut O) -> i32 { touch(&mut o.v); touch(&mut o.v); o.v.len() as i32
 
 BLOOD = r'''namespace baport
 test "loans and sorts" {
+    assert match h2("a", "a\u{0}") { .Some(.Less) => true, _ => false }
+    assert match h2("é", "é") { .Some(.Equal) => true, _ => false }
+    assert match h2("水", "é") { .Some(.Greater) => true, _ => false }
     let o = O { v: [1i32], n: 3, e: En.A { field0: [2i32] } }
     assert b9(mut o) == 5
     assert c2(mut o) == 3

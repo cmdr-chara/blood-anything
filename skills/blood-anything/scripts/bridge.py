@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ba import package_manifest
 from hosts import extra
 
 NUM = {
@@ -250,12 +251,7 @@ def generate(source, target, *, interface=None, batch=False):
     namespace = "baport" if rust else namespaces[0]
     bulk = batches(functions) if batch else {}
     symbols = json.dumps(["ba_" + k for k in functions] + ["ba_" + k + "_batch" for k in bulk])
-    manifest = f'''Package {{
-    name: "{namespace}"
-    version: "0.1.0"
-    ffi: .Some {{ value: Ffi {{ symbols: {symbols} }} }}
-}}
-'''
+    manifest = package_manifest(namespace, f"    ffi: .Some {{ value: Ffi {{ symbols: {symbols} }} }}\n")
     exports = f"namespace {namespace}\n\n" + "\n".join(
         declaration(k, v, True) for k, v in functions.items()
     )
@@ -350,6 +346,8 @@ def build(target):
                     "blood",
                     "build",
                     namespace,
+                    "--db",
+                    stage / "db",
                     "--release",
                     "--emit",
                     kind,
@@ -363,8 +361,8 @@ def build(target):
                 check=True,
             )
             check_header((stage / "bridge.h").read_text(), info["functions"], info.get("batch"))
-        for file in stage.iterdir():
-            file.replace(target / file.name)
+        for filename in ("bridge.h", "libba_bridge.a", shared):
+            (stage / filename).replace(target / filename)
     return {
         "header": "bridge.h",
         "libraries": ["libba_bridge.a", shared],

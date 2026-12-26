@@ -14,6 +14,10 @@ test "regex set matched any mirrors rust" {
 struct CountingReplacer { calls: u64, last: bool }
 
 impl BaTrait_regex_bytes_Replacer for CountingReplacer {
+    fn replace_append(mut arg0: CountingReplacer, unused1: Captures, mut unused2: Vec<u8>) {
+        arg0.calls += 1
+    }
+
     fn no_expansion(mut arg0: CountingReplacer) -> Option<BaCowBytes> {
         arg0.calls += 1
         if arg0.last { return .None }
@@ -22,6 +26,10 @@ impl BaTrait_regex_bytes_Replacer for CountingReplacer {
 }
 
 impl BaTrait_regex_string_Replacer for CountingReplacer {
+    fn replace_append(mut arg0: CountingReplacer, unused1: Captures_2, mut unused2: str) {
+        arg0.calls += 1
+    }
+
     fn no_expansion(mut arg0: CountingReplacer) -> Option<BaCowStr> {
         arg0.calls += 1
         if arg0.last { return .None }

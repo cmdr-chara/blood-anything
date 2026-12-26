@@ -866,8 +866,14 @@ mod powerset_private_probe {
 RS
 
 either_rlib=$(find "$probe/target/debug" -name 'libeither-*.rlib' | head -n 1)
+# Nightly can leave only a metadata stub in the rlib.
+set -- --extern either="$either_rlib"
+either_metadata="${either_rlib%.rlib}.rmeta"
+if [ -f "$either_metadata" ]; then
+    set -- "$@" --extern either="$either_metadata"
+fi
 rustc --edition 2021 --test "$probe/itertools-private-src/lib.rs" \
-    --extern either="$either_rlib" \
+    "$@" \
     --cfg 'feature="use_std"' --cfg 'feature="use_alloc"' \
     -o "$probe/itertools-private-test"
 "$probe/itertools-private-test" tuple_count_overflow_panics --quiet
@@ -877,7 +883,7 @@ mkdir -p "$probe/package"
 cp "$package/port.blood" "$probe/package/port.blood"
 cp "$package/package.blood" "$probe/package/package.blood"
 cat benchmarks/iterator_tests.append.blood >> "$probe/package/port.blood"
-(cd "$probe/package" && blood test port.blood)
+(cd "$probe/package" && BLOOD_NO_VERDICT_CACHE=1 blood test port.blood --engine native --db "$probe/iterator.db")
 
 mkdir -p "$probe/panicpackage"
 cp "$package/port.blood" "$probe/panicpackage/port.blood"
@@ -886,7 +892,8 @@ cat benchmarks/iterator_panic_tests.append.blood >> "$probe/panicpackage/port.bl
 for panic_test in 'tuple count overflow' 'inclusive range index start zero end max panics'; do
     panic_log="$probe/panic-$(printf '%s' "$panic_test" | tr ' ' '-').out"
     set +e
-    (cd "$probe/panicpackage" && blood test "$panic_test" --engine native) > "$panic_log" 2>&1
+    rm -rf "$probe/panic.db"
+    (cd "$probe/panicpackage" && BLOOD_NO_VERDICT_CACHE=1 blood test "$panic_test" --engine native --db "$probe/panic.db") > "$panic_log" 2>&1
     panic_status=$?
     set -e
     if [ "$panic_status" -eq 0 ]; then

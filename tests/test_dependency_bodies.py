@@ -51,12 +51,11 @@ pub fn flagged(x: bool) -> u32 { flag(x) }
 pub fn returned(x: u32) -> Result<u32, bool> { checked(x) }
 pub fn question(x: u32) -> Result<u32, bool> { let y = checked(x)?; Ok(y - 1) }
 pub fn split(p: &mut (i32, (i32, i32))) { let (a, (b, c)) = p; *a = *b; *c += 1; }
-// These must stay TODO.
+pub fn copied<T: Clone>(x: &[T]) -> Vec<T> { x.to_vec() }
 pub fn overflowing(x: u32, y: u32) -> u32 { add(x, y) }
 pub fn wide_of(x: u128, y: u128) -> bool { wide(x, y) }
 pub fn stored_tuple(x: &mut i32, y: &mut i32) { let t = (x, y); *t.0 += 1; *t.1 += 1; }
 pub fn stored_vec(x: &mut Vec<i32>) { let mut v = Vec::new(); v.push(x); v[0].push(1); }
-pub fn copied<T: Clone>(x: &[T]) -> Vec<T> { x.to_vec() }
 '''
 
 MAIN = r'''
@@ -68,8 +67,19 @@ fn result(call: &str, value: Result<u32, bool>) {
         Err(e) => println!("    assert (match (try {call}) {{ .Ok(_) => false, .Err(e) => e.value == {e} }})"),
     }
 }
+struct Stamp(i32);
+impl Clone for Stamp {
+    fn clone(&self) -> Self { Self(self.0 + 1) }
+}
 fn main() {
     println!("namespace baport\ntest \"dependency bodies equal rust\" {{");
+    let input = [Stamp(9), Stamp(-1), Stamp(4)];
+    println!("    let source: [Stamp; 3] = [Stamp {{ n: 9 }}, Stamp {{ n: -1 }}, Stamp {{ n: 4 }}]");
+    println!("    let result = copied<Stamp>(source)");
+    for (i, item) in copied(&input).iter().enumerate() {
+        println!("    assert result[{i}].n == {}", item.0);
+        println!("    assert source[{i}].n == {}", input[i].0);
+    }
     for x in [Level::Low, Level::Mid, Level::High] {
         println!("    assert by_ref(Ext_dep__Level.{x:?}) == {}", by_ref(x));
         println!("    assert by_value(Ext_dep__Level.{x:?}) == {}", by_value(x));
@@ -132,13 +142,18 @@ class DependencyBodies(unittest.TestCase):
             todos = [line.split()[2] for line in blood.splitlines() if line.startswith("// TODO")]
             self.assertEqual(
                 sorted(todos),
-                ["copied", "stored_tuple", "stored_vec", "wide_of"],
+                ["stored_tuple", "stored_vec", "wide_of"],
             )
             oracle = subprocess.run(
                 ["cargo", "run", "--quiet"],
                 cwd=root / "app", check=True, capture_output=True, text=True, timeout=300,
             ).stdout
-            (port / "generic_test.blood").write_text(oracle)
+            (port / "generic_test.blood").write_text(oracle + """
+struct Stamp { n: i32 }
+impl BaTrait_std_clone_Clone for Stamp {
+    fn clone_op(arg0: Stamp) -> Stamp { Stamp { n: arg0.n + 1 } }
+}
+""")
             result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
             output = result.stdout + result.stderr
             self.assertIn("passed=1 failed=0 skipped=0 refused=0", output, output[-2000:])

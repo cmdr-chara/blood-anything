@@ -1,0 +1,852 @@
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills/blood-anything"
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+
+def installed():
+    if not shutil.which("rustup") or not shutil.which("blood"):
+        return False
+    return TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True)
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class TypedOptionPayload(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def translate(self, source, output, *flags):
+        subprocess.run([*CLI, source, output, *flags], check=True)
+        subprocess.run(["blood", "check"], cwd=output, check=True)
+        report = json.loads((output / "translation.json").read_text())
+        return report, {item["name"]: item for item in report["functions"]}
+
+    def test_copy_borrowed_vector_in_option(self):
+        source = self.root / "borrowed.rs"
+        source.write_text("""
+pub fn pick(rows: &[Option<Vec<u32>>], i: usize) -> u32 {
+    rows[i].as_ref().unwrap()[0]
+}
+pub fn read(v: Option<&Vec<u32>>) -> u32 {
+    v.unwrap()[0] + v.unwrap()[1]
+}
+pub fn probe(x: u8) -> u32 {
+    let rows = [None, Some(vec![x as u32, 7])];
+    read(rows[1].as_ref()) + pick(&rows, 1)
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges", "--count", "32")
+        self.assertIsNone(items["read"]["todo"])
+        self.assertIsNone(items["pick"]["todo"])
+        self.assertIn("probe", report["verified_symbols"])
+
+    def test_lazy_default_and_named_mapper(self):
+        source = self.root / "lazy.rs"
+        source.write_text("""
+pub fn mapped(n: u32) -> u32 {
+    let mut calls = 0u32;
+    let input = if n == 0 { None } else { Some(n) };
+    let value = input.map_or_else(
+        || { calls += 1; 42 },
+        |x| 100 / x,
+    );
+    1000 * calls + value
+}
+pub fn count(n: u32) -> u32 {
+    let mut calls = 0u32;
+    let input = if n == 0 { None } else { Some(vec![n, n, n]) };
+    let result = input.as_ref().map_or({ calls += 1; 5 }, Vec::len);
+    calls * 10 + result as u32
+}
+pub fn reject(x: Option<u32>) -> u32 {
+    x.map_or_else({ panic!("eager"); || 1 }, |v| v)
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges", "--count", "64")
+        self.assertEqual(set(report["verified_symbols"]), {"mapped", "count"})
+        self.assertTrue(items["reject"]["todo"])
+
+    def test_result_default_moves_and_evaluates_once(self):
+        source = self.root / "defaults.rs"
+        source.write_text(r"""
+#[derive(Default)]
+pub struct Pair { x: u32, y: bool }
+pub struct Hard(u32);
+impl Default for Hard { fn default() -> Self { Self(77) } }
+pub struct Resource;
+impl Drop for Resource { fn drop(&mut self) { panic!() } }
+pub fn reject(x: Result<Hard, u8>) -> u32 { x.unwrap_or_default().0 }
+pub fn drop_error(x: Result<u32, Resource>) -> u32 { x.unwrap_or_default() }
+pub fn take(x: Result<Pair, u8>) -> u32 { x.unwrap_or_default().x }
+pub fn strings(x: Result<String, u8>) -> String { x.unwrap_or_default() }
+pub fn items<T>(x: Result<Vec<T>, u8>) -> Vec<T> { x.unwrap_or_default() }
+fn make(n: &mut u32) -> Result<u32, u8> {
+    *n += 1;
+    if *n % 2 == 1 { Ok(71) } else { Err(2) }
+}
+pub fn probe(n: u32) -> u32 {
+    let mut x = n % 100;
+    let value = make(&mut x).unwrap_or_default();
+    x * 100 + value
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges", "--count", "64")
+        self.assertEqual(report["verified_symbols"], ["probe"])
+        self.assertEqual(report["verified_samples"], 64)
+        for name in ("take", "strings", "items"):
+            self.assertIsNone(items[name]["todo"])
+        for name in ("reject", "drop_error"):
+            self.assertTrue(items[name]["todo"])
+        (port / "defaults_test.blood").write_text(r"""namespace baport
+test "result default" {
+    assert take(.Err(2)) == 0
+    assert take(.Ok(Pair { x: 123, y: true })) == 123
+    assert strings(.Err(2)) == ""
+    assert strings(.Ok("abc")) == "abc"
+    assert items<str>(.Err(2)).len() == 0
+    assert items<str>(.Ok(["abc"]))[0] == "abc"
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "test.db"],
+                       cwd=port, check=True)
+
+    def test_shared_unwrap(self):
+        source = self.root / "unwrap.rs"
+        source.write_text("""
+struct Event { code: u32, label: String }
+
+fn selected<T: Copy>(item: Option<&T>) -> T {
+    *item.unwrap()
+}
+
+pub fn lookup(n: u32) -> u32 {
+    let row = Event { code: n & 31, label: String::from("café") };
+    let option = Some(&row);
+    let a = option.unwrap();
+    let b = option.expect("present");
+    let c = Option::unwrap(option);
+    a.code + b.code + c.label.len() as u32 + row.label.len() as u32
+}
+
+pub fn mixed(n: u32) -> u32 {
+    let row = Event { code: n & 31, label: String::from("abc") };
+    let item = Some((70000, &row));
+    let first = item.unwrap();
+    first.0 + first.1.code + item.unwrap().1.label.len() as u32 + row.code
+}
+
+pub fn nested(n: u32) -> u32 {
+    let row = Event { code: n & 31, label: String::from("abc") };
+    let item = Some(Some(&row));
+    item.unwrap().unwrap().code + item.unwrap().is_some() as u32 + row.code
+}
+
+pub fn text(n: u32) -> u32 {
+    let s = if n & 1 == 0 { "café" } else { "abc" };
+    let option = Some(s);
+    let x = option.unwrap();
+    let y = Option::unwrap(option);
+    (x.len() + y.len() + s.len()) as u32
+}
+
+pub fn effect(n: u32) -> u32 {
+    let mut count = 0;
+    let row = Event { code: n & 31, label: String::from("abc") };
+    let x = ({ count += 1; Some(&row) }).unwrap();
+    count * 100000 + x.code + selected(Some(&row.code))
+}
+
+pub fn owned(n: u32) -> u32 {
+    let row = Event { code: n & 31, label: String::from("xyz") };
+    let item = Some((String::from("ok"), &row));
+    let pair = item.unwrap();
+    pair.0.len() as u32 + pair.1.code + row.label.len() as u32
+}
+
+pub fn projected(n: u32) -> u32 {
+    let x = Some(Event { code: n & 63, label: String::from("café") });
+    let y = x.as_ref().unwrap();
+    let z = x.as_ref().expect("present");
+    y.code + z.label.len() as u32 + x.unwrap().code
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual({name: f["todo"] for name, f in items.items() if f["todo"]}, {})
+        symbols = ["lookup", "mixed", "nested", "text", "effect", "owned", "projected"]
+        self.assertCountEqual(report["verified_symbols"], symbols)
+        self.assertEqual(report["verified_samples"], 32 * len(symbols))
+        with (port / "module.blood").open("a") as module:
+            module.write("""
+test "generic shared unwrap" {
+    let item: Option<u16> = .Some(900u16)
+    assert selected(item) == 900
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_reject_unsafe_unwrap(self):
+        source = self.root / "invalid.rs"
+        source.write_text("""
+use std::cell::{Cell, RefCell};
+
+fn cell(o: Option<&Cell<u32>>) -> u32 { o.unwrap().get() }
+fn mutable(o: Option<&mut u32>) { *o.expect("present") = 1; }
+fn nested(o: Option<Option<&mut u32>>) -> bool { o.unwrap().is_some() }
+fn interior(o: Option<(u32, &RefCell<u32>)>) -> u32 { o.unwrap().0 }
+fn slice(o: Option<(u32, &[u8])>) -> u32 { Option::unwrap(o).0 }
+fn identity(o: Option<&u32>, p: &u32) -> bool { std::ptr::eq(o.unwrap(), p) }
+pub fn baseline(n: u32) -> u32 { n }
+""")
+        report, items = self.translate(source, self.root / "port")
+        self.assertEqual(report["blocked"], 6)
+        for name in ["cell", "mutable", "nested", "interior", "slice"]:
+            self.assertEqual(items[name]["todo"], "non-Copy or borrowed Option payload", name)
+        self.assertIsNotNone(items["identity"]["todo"])
+
+    def test_absent_opaque_error_field(self):
+        source = self.root / "opaque.rs"
+        source.write_text("""
+use std::error::Error;
+pub struct Failure { code: i32, cause: Option<Box<dyn Error + Send + Sync>> }
+pub fn simple(code: i32) -> Failure { Failure { code, cause: None } }
+pub fn nested(code: i32) -> Failure {
+    Failure { code, cause: Some(std::io::Error::other("inner").into()) }
+}
+pub fn wrap(cause: Box<dyn Error + Send + Sync>) -> Failure {
+    Failure { code: 7, cause: Some(cause) }
+}
+""")
+        output = self.root / "port"
+        _, items = self.translate(source, output)
+        self.assertIsNone(items["simple"]["todo"])
+        self.assertIsNotNone(items["nested"]["todo"])
+        self.assertIsNotNone(items["wrap"]["todo"])
+        (output / "opaque_test.blood").write_text("""namespace baport
+test "absent opaque cause" {
+    let failure = simple(42)
+    assert failure.code == 42
+    assert match failure.cause { .None => true, _ => false }
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "native"],
+                       cwd=output, check=True)
+
+    def test_io_errors(self):
+        source = self.root / "io.rs"
+        source.write_text("""
+use std::io;
+enum Failure { Io(io::Error), Missing(String), Invalid(&'static str) }
+fn eof() -> io::Error { io::Error::new(io::ErrorKind::UnexpectedEof, "end") }
+fn checked(n: u32) -> Result<u32, Failure> {
+    let source = if n & 1 == 0 { Some(n & 31) } else { None };
+    source.ok_or_else(|| Failure::Missing(String::from("missing")))
+}
+fn data(n: u32) -> io::Result<u32> {
+    let bytes = [11u8, 23u8];
+    let value = *bytes.get((n & 3) as usize).ok_or_else(eof)?;
+    Ok(value as u32)
+}
+pub fn eager(n: u32) -> u32 {
+    let mut log = 1u32;
+    let option = if n & 1 == 0 { Some(n & 31) } else { None };
+    let result = ({ log += 1; option }).ok_or({ log *= 3; Failure::Invalid("bad") });
+    let value = match result { Ok(v) => v, Err(e) => match e { Failure::Invalid(m) => m.len() as u32, _ => 99 } };
+    log * 100 + value
+}
+pub fn lazy(n: u32) -> u32 {
+    let mut log = 1u32;
+    let option = if n & 1 == 0 { Some(17) } else { None };
+    let result = ({ log += 1; option }).ok_or_else(|| {
+        log *= 3;
+        Failure::Missing(String::from("four"))
+    });
+    let value = match result { Ok(v) => v, Err(e) => match e { Failure::Missing(m) => m.len() as u32, _ => 99 } };
+    log * 100 + value
+}
+pub fn wrapped(n: u32) -> u32 {
+    match checked(n) { Ok(v) => v, Err(e) => match e { Failure::Missing(s) => s.len() as u32, _ => 99 } }
+}
+pub fn bytes(n: u32) -> u32 {
+    match data(n) { Ok(v) => v, Err(e) => if e.kind() == io::ErrorKind::UnexpectedEof { 70 } else { 80 } }
+}
+pub fn kind(n: u32) -> u32 {
+    let o = if n & 1 == 0 { Some(2) } else { None };
+    let r = o.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad"));
+    match r { Ok(v) => v, Err(e) => if e.kind() == io::ErrorKind::InvalidData { 70 } else { 80 } }
+}
+pub fn eager_kind(n: u32) -> u32 {
+    let o = if n & 1 == 0 { Some(72) } else { None };
+    match o.ok_or(io::Error::other("bad")) { Ok(v) => v, Err(e) => if e.kind() == io::ErrorKind::Other { 70 } else { 80 } }
+}
+fn required<T: Copy>(item: Option<T>) -> io::Result<T> {
+    item.ok_or_else(eof)
+}
+pub fn generic(n: u32) -> u32 {
+    let option = if n & 1 == 0 { Some(n & 15) } else { None };
+    match required(option) { Ok(v) => v, Err(_) => 70000 }
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual({name: f["todo"] for name, f in items.items() if f["todo"]}, {})
+        symbols = ["eager", "lazy", "wrapped", "bytes", "kind", "eager_kind", "generic"]
+        self.assertCountEqual(report["verified_symbols"], symbols)
+        self.assertEqual(report["verified_samples"], 32 * len(symbols))
+        for path in port.glob("*.blood"):
+            if path.is_file():
+                self.assertNotIn("assert false", path.read_text())
+        with (port / "module.blood").open("a") as module:
+            module.write("""
+test "generic ok_or_else" {
+    let good: Option<u16> = .Some(900u16)
+    let bad: Option<u16> = .None
+    assert required(good)? == 900
+    let missing = match (try required(bad)) {
+        .Ok(_) => false,
+        .Err(e) => e.value.kind == BaIoErrorKind.UnexpectedEof
+    }
+    assert missing
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_move_only_ok_or_else_payloads(self):
+        source = self.root / "move_only.rs"
+        source.write_text("""
+pub struct Value(pub Vec<u8>);
+pub struct Error(pub Vec<u8>);
+pub struct DropError(pub Vec<u8>);
+impl Drop for DropError {
+    fn drop(&mut self) { std::io::Write::write_all(&mut std::io::stderr(), b"drop").ok(); }
+}
+
+fn convert<T>(item: Option<T>, code: u8) -> Result<T, Error> {
+    item.ok_or_else(|| Error(vec![code]))
+}
+
+pub fn direct(n: u32) -> u32 {
+    let item = if n & 1 == 0 { Some(Value(vec![n as u8, 2])) } else { None };
+    match convert(item, 9) {
+        Ok(v) => v.0.len() as u32,
+        Err(e) => e.0.len() as u32 + 100,
+    }
+}
+pub fn eager_allowed(item: Option<u32>, error: Error) -> Result<u32, Error> {
+    item.ok_or(error)
+}
+pub fn eager_drop_blocked(item: Option<u32>, error: DropError) -> Result<u32, DropError> {
+    item.ok_or(error)
+}
+pub fn lazy_effect(n: u32) -> u32 {
+    let mut log = 1u32;
+    let item = if n & 1 == 0 { Some(Value(vec![7])) } else { None };
+    let result = ({ log += 1; item }).ok_or_else(|| {
+        log *= 3;
+        Error(vec![9, log as u8])
+    });
+    let value = match result {
+        Ok(v) => v.0[0] as u32,
+        Err(e) => e.0.len() as u32,
+    };
+    log * 100 + value
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertIsNone(items["direct"]["todo"])
+        self.assertIsNone(items["lazy_effect"]["todo"])
+        self.assertIsNone(items["eager_allowed"]["todo"])
+        self.assertIsNotNone(items["eager_drop_blocked"]["todo"])
+        self.assertCountEqual(report["verified_symbols"], ["direct", "lazy_effect"])
+        with (port / "module.blood").open("a") as module:
+            module.write("""
+test "generic move-only ok_or_else" {
+    let good: Option<u16> = .Some(900u16)
+    let bad: Option<u16> = .None
+    assert convert(good, 3u8)? == 900
+    let correct = match (try convert(bad, 4u8)) {
+        .Ok(_) => false,
+        .Err(e) => e.value.field0.len() == 1 && e.value.field0[0] == 4u8
+    }
+    assert correct
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+        native = subprocess.run(
+            ["blood", "test", "generic move-only ok_or_else", "--engine", "native", "--db", self.root / "move-only.db", "--json"],
+            cwd=port, env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+        native_data = json.loads(native.stdout)
+        self.assertEqual(native_data["executed"], 1)
+        self.assertEqual(native_data["passed"], 1)
+
+    def test_reject_opaque_errors_and_mutable_payloads(self):
+        source = self.root / "invalid_io.rs"
+        source.write_text("""
+use std::io;
+enum Failure { Io(io::Error), Invalid(&'static str) }
+fn eager_input(o: Option<u32>, e: io::Error) -> io::Result<u32> { o.ok_or(e) }
+fn eager_enum(o: Option<u32>, e: io::Error) -> Result<u32, Failure> { o.ok_or(Failure::Io(e)) }
+fn eager_unknown(o: Option<u32>, e: Failure) -> Result<u32, Failure> { o.ok_or(e) }
+fn moved(o: Option<u32>, e: io::Error) -> io::Result<u32> { o.ok_or_else(move || e) }
+fn borrowed(o: Option<&mut u32>) -> io::Result<&mut u32> { o.ok_or_else(|| io::Error::other("bad")) }
+fn custom(o: Option<u32>, e: io::Error) -> io::Result<u32> { o.ok_or(io::Error::other(e)) }
+pub fn baseline(n: u32) -> u32 { n }
+""")
+        report, items = self.translate(source, self.root / "port")
+        self.assertEqual(report["blocked"], 6)
+        for name in ["eager_input", "eager_enum", "eager_unknown", "moved", "borrowed"]:
+            self.assertEqual(items[name]["todo"], "non-cloneable or borrowed ok_or", name)
+        self.assertEqual(items["custom"]["todo"], "non-text io error payload")
+
+    def test_take_slot(self):
+        source = self.root / "slot.rs"
+        source.write_text("""
+struct Arena { slots: Vec<Option<Event>>, free: Vec<usize> }
+struct Event { number: u32, name: String }
+impl Arena {
+    fn remove(&mut self, id: usize) -> Option<Event> {
+        let c = self.slots.get_mut(id).and_then(|s| s.take());
+        if c.is_some() { self.free.push(id); }
+        c
+    }
+}
+pub fn remove(n: u32) -> u32 {
+    let mut a = Arena { slots: Vec::new(), free: Vec::new() };
+    a.slots.push(Some(Event { number: n & 31, name: String::from("café") }));
+    a.slots.push(None);
+    let i = (n & 3) as usize;
+    let v = match a.remove(i) { Some(x) => x.number + x.name.len() as u32, None => 99 };
+    let twice = a.remove(i).is_some();
+    v + 100 * a.free.len() as u32 + 1000 * a.slots[0].is_some() as u32 + 10000 * twice as u32
+}
+pub fn indexed(n: u32) -> u32 {
+    let mut a = [Some(75000u32), None, Some(n & 31)];
+    let mut count = 0u32;
+    let hit = a.get_mut({ count += 1; (n & 3) as usize }).and_then(Option::take);
+    count * 100000 + hit.unwrap_or(99) + 100 * a[0].is_some() as u32 + 1000 * a[2].is_some() as u32
+}
+fn pop<T: Copy>(a: &mut [Option<T>], i: usize) -> Option<T> {
+    a.get_mut(i).and_then(|slot| slot.take())
+}
+pub fn borrowed(n: u32) -> u32 {
+    let mut a = [Some(41), None];
+    let i = (n & 3) as usize;
+    pop(&mut a, i).unwrap_or(15) + 100 * a[0].is_some() as u32
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual({name: f["todo"] for name, f in items.items() if f["todo"]}, {})
+        symbols = ["remove", "indexed", "borrowed"]
+        self.assertCountEqual(report["verified_symbols"], symbols)
+        self.assertEqual(report["verified_samples"], 32 * len(symbols))
+        module = port / "module.blood"
+        self.assertNotIn("assert false", module.read_text())
+        with module.open("a") as out:
+            out.write("""
+test "take mutates only the selected slot" {
+    let slots: [Option<u16>; 2] = [Option<u16>.Some(900u16), Option<u16>.Some(27u16)]
+    assert !pop(mut slots, 2).is_some()
+    assert pop(mut slots, 1) == Option<u16>.Some(27u16)
+    assert !pop(mut slots, 1).is_some()
+    assert slots[0] == Option<u16>.Some(900u16)
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_reject_other_mutable_callbacks(self):
+        source = self.root / "invalid_slot.rs"
+        source.write_text("""
+struct Slot(Option<u32>);
+impl Slot {
+    fn take(&mut self) -> Option<u32> { self.0 }
+}
+fn custom(a: &mut [Slot]) -> Option<u32> { a.get_mut(0).and_then(|s| s.take()) }
+fn other(a: &mut [Option<u32>], b: &mut Option<u32>) -> Option<u32> {
+    a.get_mut(0).and_then(|_| b.take())
+}
+fn effect(a: &mut [Option<u32>], log: &mut u32) -> Option<u32> {
+    a.get_mut(0).and_then(|s| { *log += 1; s.take() })
+}
+fn escaped<'a>(a: &mut [Option<&'a mut u32>]) -> Option<&'a mut u32> {
+    a.get_mut(0).and_then(Option::take)
+}
+fn nested(a: &mut [Option<u32>]) -> Option<u32> {
+    a.get_mut(0..1).and_then(|s| s[0].take())
+}
+pub fn baseline(n: u32) -> u32 { n }
+""")
+        report, items = self.translate(source, self.root / "port")
+        self.assertEqual(report["blocked"], 5)
+        for name in ["custom", "other", "effect", "nested"]:
+            self.assertEqual(items[name]["todo"], "borrowed Option callback", name)
+        self.assertIsNotNone(items["escaped"]["todo"])
+
+    def test_empty_slice_fallback(self):
+        source = self.root / "fallback.rs"
+        source.write_text("""
+fn tail<T: Copy>(a: &[T], start: usize) -> usize {
+    a.get(start..).unwrap_or(&[]).len()
+}
+pub fn rest(n: u32) -> u32 {
+    let a = [1u8, 3, 5];
+    tail(&a, (n & 7) as usize) as u32
+}
+pub fn ordered(n: u32) -> u32 {
+    let a = [42u32, 41, 43];
+    let mut count = 0;
+    let s = a.get({count += 1; (n & 7) as usize}..).unwrap_or(&[]);
+    count * 100 + if s.is_empty() { 5 } else { s[0] }
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["rest", "ordered"])
+        self.assertEqual(report["verified_samples"], 64)
+        with (port / "module.blood").open("a") as out:
+            out.write("""
+test "generic empty slice fallback" {
+    let a: [u16; 3] = [1u16, 2u16, 3u16]
+    assert tail(a, 1) == 2
+    assert tail(a, 3) == 0
+    assert tail(a, 4) == 0
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_empty_slice_cannot_escape(self):
+        source = self.root / "escape.rs"
+        source.write_text("""
+fn escape(a: &[u32]) -> &[u32] { a.get(3..).unwrap_or(&[]) }
+fn store<'a>(a: &'a [u32], out: &mut &'a [u32]) { *out = a.get(3..).unwrap_or(&[]); }
+pub fn baseline(n: u32) -> u32 { n }
+""")
+        report, items = self.translate(source, self.root / "port")
+        self.assertEqual(report["blocked"], 2)
+        for name in ["escape", "store"]:
+            self.assertIsNotNone(items[name]["todo"], name)
+
+    def test_recursive_phantom_id(self):
+        source = self.root / "marker.rs"
+        source.write_text("""
+use std::marker::PhantomData;
+struct Id<T> { raw: u32, marker: PhantomData<fn() -> T> }
+impl<T> Copy for Id<T> {}
+impl<T> Clone for Id<T> { fn clone(&self) -> Self { *self } }
+struct Node { next: Option<Id<Node>> }
+fn last(nodes: &[Id<Node>]) -> u32 {
+    let id = *nodes.last().unwrap();
+    id.raw
+}
+pub fn run(n: u32) -> u32 {
+    let item: Id<Node> = Id { raw: n & 31, marker: PhantomData };
+    let o = Some(&item);
+    let x = o.expect("exists");
+    x.raw + o.unwrap().raw + last(&[item]) + item.raw
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["run"])
+        self.assertEqual(report["verified_samples"], 32)
+        with (port / "module.blood").open("a") as out:
+            out.write("""
+test "recursive marker reused after extraction" {
+    let id: Id<BaMarker_Node> = Id<BaMarker_Node> { raw: 81234, marker: () }
+    assert last([id]) == 81234
+    assert Id_T__clone(id).raw == id.raw
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_phantom_marker_does_not_hide_fields_or_drop(self):
+        source = self.root / "marker_reject.rs"
+        source.write_text("""
+use std::{cell::Cell, marker::PhantomData, rc::Rc, sync::Arc};
+struct Node { next: Option<Box<Node>> }
+struct State<T> { raw: Cell<u32>, marker: PhantomData<T> }
+struct Guard<T> { raw: u32, marker: PhantomData<T> }
+impl<T> Drop for Guard<T> { fn drop(&mut self) { println!("dropped"); } }
+fn cell(o: Option<&State<Node>>) -> u32 { o.unwrap().raw.get() }
+fn guard(o: Option<&Guard<Node>>) -> u32 { o.unwrap().raw }
+fn shared(o: Option<Rc<u32>>) -> Rc<u32> { o.unwrap() }
+fn atomic(o: Option<Arc<u32>>) -> Arc<u32> { o.unwrap() }
+pub fn baseline(n: u32) -> u32 { n }
+""")
+        report, items = self.translate(source, self.root / "port")
+        for name in ["cell", "guard", "shared", "atomic"]:
+            self.assertIsNotNone(items[name]["todo"], name)
+
+    def test_split_first_shared_slice(self):
+        source = self.root / "parts.rs"
+        source.write_text("""
+use std::io;
+fn read(data: &[u8], failures: &mut u32) -> io::Result<u32> {
+    let (&b, rest) = data.split_first().ok_or_else(|| {
+        *failures += 1;
+        io::Error::other("short")
+    })?;
+    Ok(b as u32 + rest.len() as u32 * 100)
+}
+fn first<T: Copy>(data: &[T], default: T) -> T {
+    match data.split_first() { Some((v, _)) => *v, None => default }
+}
+pub fn parse(n: u32) -> u32 {
+    let bytes = [11u8, 21, 31];
+    let mut failures = 0u32;
+    let result = read(&bytes[(n & 3) as usize..], &mut failures);
+    let output = match result { Ok(v) => v, Err(_) => 900 };
+    output + failures * 1000
+}
+pub fn ordered(n: u32) -> u32 {
+    let a = [4u32, 5, 70000];
+    let mut calls = 0u32;
+    let pair = ({ calls += 1; &a[(n & 3) as usize..] }).split_first();
+    let v = match pair {
+        Some((head, rest)) => *head + first(rest, 92),
+        None => 700,
+    };
+    calls * 100000 + v + a[0]
+}
+pub fn single(n: u32) -> u32 {
+    let a = [n, 2, 3];
+    let count = a.split_first().is_some() as u32;
+    count + a[1]
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["parse", "ordered", "single"])
+        self.assertEqual(report["verified_samples"], 96)
+        for file in ["port.blood", "module.blood"]:
+            self.assertNotIn("assert false", (port / file).read_text())
+        with (port / "module.blood").open("a") as out:
+            out.write("""
+test "first and empty tail" {
+    let a: [u16; 2] = [722u16, 1u16]
+    assert first(a, 42u16) == 722
+    assert first(a[1..], 42u16) == 1
+    assert first(a[2..], 42u16) == 42
+    assert parse(2) == 31
+    assert parse(3) == 1900
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_split_first_rejects_escaping_and_observable_borrows(self):
+        self.check_rejected_split("split_first")
+
+    def test_split_last_rejects_escaping_and_observable_borrows(self):
+        self.check_rejected_split("split_last")
+
+    def check_rejected_split(self, method):
+        source = self.root / "parts_reject.rs"
+        source.write_text("""
+use std::cell::Cell;
+struct Guard(u32);
+impl Drop for Guard { fn drop(&mut self) { println!("dropped"); } }
+fn cells(a: &[Cell<u32>]) -> bool { a.split_first().is_some() }
+fn drops(a: &[Guard]) -> bool { a.split_first().is_some() }
+fn escape(a: &[u8]) -> Option<(&u8, &[u8])> { a.split_first() }
+fn cursor(data: &mut &[u8]) -> Option<u8> {
+    let (&b, rest) = data.split_first()?;
+    *data = rest;
+    Some(b)
+}
+fn mutate(a: &mut [u8]) -> bool { a.split_first_mut().is_some() }
+fn identity(a: &[u8]) -> bool {
+    match a.split_first() { Some((v, _)) => std::ptr::eq(v, &a[0]), None => false }
+}
+pub fn baseline(n: u32) -> u32 { n }
+""".replace("split_first", method))
+        _, items = self.translate(source, self.root / "port")
+        for name in ["escape", "cursor"]:
+            self.assertEqual(items[name]["todo"], f"escaping {method} view")
+        for name in ["cells", "drops", "mutate", "identity"]:
+            self.assertIsNotNone(items[name]["todo"], name)
+
+    def test_split_last_order_bounds_and_error(self):
+        source = self.root / "last.rs"
+        source.write_text("""
+fn end<T: Copy>(a: &[T], default: T) -> T {
+    match a.split_last() { Some((v, _)) => *v, None => default }
+}
+fn read(a: &[u32], effects: &mut u32) -> Result<u32, u32> {
+    let (&last, prefix) = ({ *effects += 1; a }).split_last().ok_or_else(|| {
+        *effects = *effects * 10 + 2;
+        901u32
+    })?;
+    Ok(last + 100 * prefix.len() as u32 + end(prefix, 83))
+}
+pub fn checked(n: u32) -> u32 {
+    let a = [1u32, 4, 70001];
+    let mut trace = 0u32;
+    let val = match read(&a[..(n & 3) as usize], &mut trace) { Ok(v) => v, Err(e) => e };
+    trace * 100000 + val + a[1]
+}
+pub fn back(n: u32) -> u32 {
+    let a = [1u32, 4, 70001];
+    let mut effects = 0u32;
+    let s = &a[(n & 3) as usize..];
+    let result = ({effects += 1; s}).split_last().ok_or({ effects *= 3; 99u32 });
+    let value = match result {
+        Ok((v, prefix)) => *v + end(prefix, 75),
+        Err(error) => error,
+    };
+    effects * 100000 + value
+}
+pub fn reuse(n: u32) -> u32 {
+    let mut v = Vec::new();
+    v.push(501u32);
+    v.push(n & 31);
+    let score = match v.split_last() { Some((x, rest)) => *x + rest[0], None => 0 };
+    v[0] += 1;
+    score + v[0]
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["checked", "back", "reuse"])
+        self.assertEqual(report["verified_samples"], 96)
+        for file in ["port.blood", "module.blood"]:
+            self.assertNotIn("assert false", (port / file).read_text())
+        with (port / "module.blood").open("a") as out:
+            out.write("""
+test "last and empty prefix" {
+    let a: [u16; 2] = [713u16, 911u16]
+    assert end(a, 51u16) == 911
+    assert end(a[0..1], 51u16) == 713
+    assert end(a[0..0], 51u16) == 51
+    assert checked(0) == 1200905
+    assert checked(1) == 100088
+    assert checked(3) == 170209
+    assert back(3) == 300099
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_split_at_checked_bounds_and_evaluation(self):
+        source = self.root / "mid.rs"
+        source.write_text("""
+fn lengths<T: Copy>(a: &[T], i: usize) -> usize {
+    match a.split_at_checked(i) { Some((l, r)) => l.len() * 100 + r.len(), None => 777 }
+}
+fn region(code_units: &[u8], region_len: usize) -> Result<u32, u32> {
+    let Some((head, tail)) = code_units.split_at_checked(region_len) else {
+        return Err(711);
+    };
+    let first = if head.is_empty() { 0 } else { head[0] as u32 };
+    let second = if tail.is_empty() { 0 } else { tail[0] as u32 };
+    Ok(first * 1000 + second)
+}
+pub fn parse(n: u32) -> u32 {
+    let a = [11u8, 21, 31];
+    let i = if n & 4 != 0 { usize::MAX } else { (n & 3) as usize };
+    let value = match region(&a, i) { Ok(score) => score, Err(e) => e };
+    value + lengths(&a, i) as u32
+}
+fn checked(a: &[u32], n: u32, trace: &mut u32) -> Result<u32, u32> {
+    let (left, right) = ({ *trace += 1; a }).split_at_checked({
+        *trace = *trace * 10 + 2;
+        if n & 8 != 0 { return Err(900); }
+        (n & 7) as usize
+    }).ok_or_else(|| { *trace = *trace * 10 + 3; 901u32 })?;
+    Ok(left.len() as u32 * 100 + right.len() as u32)
+}
+pub fn ordered(n: u32) -> u32 {
+    let mut trace = 0u32;
+    let a = [14u32, 34, 44];
+    let result = match checked(&a, n, &mut trace) { Ok(v) => v, Err(e) => e };
+    trace * 1000 + result
+}
+pub fn rebind(n: u32) -> u32 {
+    let a = [71000u32, 11000, 93];
+    let b = [17u32, 35, 41];
+    let mut data = &a[..];
+    let pair = data.split_at_checked({ data = &b[..]; (n & 3) as usize });
+    let value = match pair {
+        Some((left, right)) => if left.len() > 0 { left[0] } else { right[0] },
+        None => 90,
+    };
+    value + data[0]
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["parse", "ordered", "rebind"])
+        self.assertEqual(report["verified_samples"], 96)
+        for file in ["port.blood", "module.blood"]:
+            self.assertNotIn("assert false", (port / file).read_text())
+        with (port / "module.blood").open("a") as out:
+            out.write("""
+test "immutable split boundaries" {
+    let a: [u16; 3] = [12u16, 15u16, 18u16]
+    assert lengths(a, 0) == 3
+    assert lengths(a, 1) == 102
+    assert lengths(a, 3) == 300
+    assert lengths(a, 4) == 777
+    assert lengths(a, 18446744073709551615u64) == 777
+    assert lengths(a[0..0], 0) == 0
+    assert lengths(a[0..0], 1) == 777
+    assert parse(1) == 11123
+    assert ordered(3) == 12300
+    assert ordered(4) == 123901
+    assert ordered(8) == 12900
+    assert rebind(0) == 71017
+    assert rebind(3) == 71017
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_split_at_checked_rejects_mutable_or_escaping_views(self):
+        source = self.root / "mid_reject.rs"
+        source.write_text("""
+use std::cell::Cell;
+struct Guard(u32);
+impl Drop for Guard { fn drop(&mut self) { println!("dropped"); } }
+fn cells(a: &[Cell<u32>]) -> bool { a.split_at_checked(1).is_some() }
+fn drops(a: &[Guard]) -> bool { a.split_at_checked(1).is_some() }
+fn escape(a: &[u8]) -> Option<(&[u8], &[u8])> { a.split_at_checked(1) }
+fn store<'a>(a: &'a [u8], out: &mut &'a [u8]) {
+    if let Some((_, tail)) = a.split_at_checked(1) { *out = tail; }
+}
+fn mutable(a: &mut [u8]) -> bool { a.split_at_checked(1).is_some() }
+fn mutate(a: &mut [u8]) -> bool { a.split_at_mut_checked(1).is_some() }
+fn nested(a: &[&u8]) -> bool { a.split_at_checked(1).is_some() }
+fn text(a: &str) -> bool { a.split_at_checked(1).is_some() }
+fn identity(a: &[u8]) -> bool {
+    match a.split_at_checked(1) { Some((v, _)) => std::ptr::eq(v, &a[..1]), None => false }
+}
+pub fn baseline(n: u32) -> u32 { n }
+""")
+        _, items = self.translate(source, self.root / "port")
+        for name in ["escape", "store"]:
+            self.assertEqual(items[name]["todo"], "escaping split_at_checked view")
+        self.assertEqual(items["mutable"]["todo"], "mutable split_at_checked receiver")
+        for name in ["cells", "drops", "mutate", "nested", "text", "identity"]:
+            self.assertIsNotNone(items[name]["todo"], name)

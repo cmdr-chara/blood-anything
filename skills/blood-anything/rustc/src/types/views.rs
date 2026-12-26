@@ -1,0 +1,1570 @@
+//! A partial struct is only a representation of a borrow. Keep it out of
+//! Types::names, so owned types, constructors, returns and snapshots still
+//! require the complete Rust representation.
+
+mod cell_getter;
+mod enums;
+mod payload;
+mod optional_rc;
+mod rc_cell;
+pub(crate) use rc_cell::snapshot_literal;
+mod rc_collection;
+mod summaries;
+use summaries::Projection;
+
+use super::{Code, Types, ident, type_param_name};
+use crate::LangItem;
+use hir::def_id::DefId;
+use hir::{
+    ExprKind as E, PatKind,
+    def::{DefKind, Res},
+    intravisit::Visitor,
+};
+use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
+use rustc_middle::ty::{self, Ty, TypeVisitableExt};
+use rustc_span::Symbol;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, BTreeMap, HashMap, HashSet};
+
+pub const RC_IDENTITY: &str = "BaOpaqueRcIdentity";
+
+pub struct CellSetter<'tcx> {
+    pub cell: String,
+    pub field: String,
+    pub rhs: &'tcx hir::Expr<'tcx>,
+}
+
+pub struct View {
+    pub(super) name: String,
+    pub(super) declaration: String,
+    params: Vec<usize>,
+    // A nested view is still partial. Only a complete field ends the check.
+    pub(crate) fields: HashMap<Symbol, Option<DefId>>,
+    // Available only to checked field reads and writes. Never expose the RefCell
+    // itself as a projected place or pass a guard across a call boundary.
+    cells: HashMap<Symbol, DefId>,
+    summaries: HashSet<Symbol>,
+}
+
+// Crate numbers are local to a rustc invocation. Resolve nested field types
+// again in the consumer so re-exports use the right definition identities.
+#[derive(Serialize, Deserialize)]
+pub struct ExportedView {
+    name: String,
+    params: Vec<usize>,
+    fields: BTreeMap<String, bool>,
+    #[serde(default)]
+    summaries: BTreeSet<String>,
+}
+
+impl View {
+    pub fn export(&self, namespace: &str, emitted: &HashSet<&str>) -> Option<ExportedView> {
+        emitted
+            .contains(self.declaration.as_str())
+            .then(|| ExportedView {
+                name: format!("{namespace}.{}", self.name),
+                params: self.params.clone(),
+                summaries: self.summaries.iter().map(|field| field.to_string()).collect(),
+                fields: self
+                    .fields
+                    .iter()
+                    .map(|(name, child)| (name.to_string(), child.is_some()))
+                    .collect(),
+            })
+    }
+
+    pub fn import(tcx: ty::TyCtxt<'_>, id: DefId, view: ExportedView) -> Self {
+        let mut fields = HashMap::new();
+        for field in tcx.adt_def(id).all_fields() {
+            let Some(&nested) = view.fields.get(field.name.as_str()) else {
+                continue;
+            };
+            let child = if nested {
+                let ty = tcx
+                    .type_of(field.did)
+                    .instantiate_identity()
+                    .skip_normalization();
+                // Resolve the same pointee used by the defining crate.
+                let projected = match *ty.kind() {
+                    ty::Ref(_, inner, hir::Mutability::Not) => inner,
+                    ty::Adt(def, args)
+                        if def.is_box()
+                            || tcx.is_diagnostic_item(rustc_span::sym::Rc, def.did()) =>
+                    {
+                        args.type_at(0)
+                    }
+                    ty::Adt(def, args) if tcx.is_lang_item(def.did(), LangItem::Option) => {
+                        args.type_at(0)
+                    }
+                    _ => ty,
+                };
+                let Some(def) = projected.ty_adt_def() else {
+                    continue;
+                };
+                Some(def.did())
+            } else {
+                None
+            };
+            fields.insert(field.name, child);
+        }
+        Self {
+            name: view.name,
+            params: view.params,
+            declaration: String::new(),
+            fields,
+            cells: HashMap::new(),
+            summaries: view.summaries.iter().map(|name| Symbol::intern(name)).collect(),
+        }
+    }
+}
+
+fn applied(name: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name}<{}>", args.join(", "))
+    }
+}
+
+impl<'tcx> Types<'tcx> {
+    pub fn prepare_views(
+        &mut self,
+        pruned: Vec<(DefId, String)>,
+        functions: &[DefId],
+        mut unique: impl FnMut(String) -> String,
+    ) {
+        let mut pending = HashMap::new();
+        for (id, name) in &pruned {
+            let def = self.tcx.adt_def(*id);
+            if def.has_dtor(self.tcx)
+                || self
+                    .tcx
+                    .generics_of(*id)
+                    .own_params
+                    .iter()
+                    .any(|p| matches!(p.kind, ty::GenericParamDefKind::Const { .. }))
+            {
+                continue;
+            }
+            pending.insert(
+                *id,
+                unique(format!("{}View", name.trim_start_matches("r#"))),
+            );
+            // A complete type may contain an opaque RefCell. A projection
+            // through Option or a shared loan can use just its inert fields.
+            for field in def.all_fields() {
+                let ty = self
+                    .tcx
+                    .type_of(field.did)
+                    .instantiate_identity()
+                    .skip_normalization();
+                let candidate = match *ty.kind() {
+                    ty::Ref(_, inner, hir::Mutability::Not) => Some(inner),
+                    _ => self.option_payload(ty),
+                };
+                if let Some(payload) = candidate
+                    && let ty::Adt(inner, args) = *payload.kind()
+                    && inner.did().is_local()
+                    && inner.is_struct()
+                    && args.is_empty()
+                    && !inner.has_dtor(self.tcx)
+                    && let Some(name) = self.names.get(&inner.did())
+                    && !self.cloneable_data(payload)
+                {
+                    pending.entry(inner.did()).or_insert_with(|| {
+                        unique(format!("{}View", name.trim_start_matches("r#")))
+                    });
+                }
+            }
+        }
+        let summaries: HashMap<_, _> = functions
+            .iter()
+            .filter_map(|id| {
+                let body = self.tcx.hir_maybe_body_owned_by(id.as_local()?)?;
+                let read = self.summary_getter(body)?;
+                Some((read.field, read.projection))
+            })
+            .collect();
+        let mut payloads = HashMap::<DefId, BTreeMap<String, String>>::new();
+        for id in functions {
+            if let Some(local) = id.as_local()
+                && let Some(body) = self.tcx.hir_maybe_body_owned_by(local)
+            {
+                self.collect_rc_members(body, &mut payloads);
+                if let Some(read) = self.payload_getter(body) {
+                    payloads.entry(read.field)
+                        .or_default()
+                        .insert(read.name.to_string(), read.ty);
+                }
+            }
+        }
+        // A complete record can contain an opaque RefCell. Its value
+        // representation cannot express an active borrow or its failure.
+        // Also create a checked shared view for such getters and callers.
+        let mut roots = Vec::new();
+        for (&field, projection) in &summaries {
+            if matches!(projection, Projection::Length | Projection::Tag) {
+                continue;
+            }
+            let owner = self.tcx.parent(field);
+            if self.tcx.generics_of(owner).count() != 0 || self.tcx.adt_def(owner).has_dtor(self.tcx) {
+                continue;
+            }
+            roots.push(owner);
+            if let Projection::Member(child, _) = *projection {
+                roots.push(child);
+            }
+        }
+        roots.sort_by_key(|id| id.index.as_u32());
+        roots.dedup();
+        for &id in &roots {
+            if let Some(name) = self.names.get(&id) {
+                pending.entry(id).or_insert_with(|| unique(format!("{}View", name.trim_start_matches("r#"))));
+            }
+        }
+        // Removing a pending view breaks local cycles. External fields can
+        // discover new candidates, so remember incomplete and rejected
+        // definitions too. Each external struct is visited at most once.
+        let mut discovered = HashSet::new();
+        for id in pruned.into_iter().map(|(id, _)| id).chain(roots) {
+            self.prepare_view(id, &mut pending, &summaries, &payloads, &mut discovered);
+        }
+    }
+
+    fn prepare_view(
+        &mut self,
+        id: DefId,
+        pending: &mut HashMap<DefId, String>,
+        requested: &HashMap<DefId, Projection>,
+        payloads: &HashMap<DefId, BTreeMap<String, String>>,
+        discovered: &mut HashSet<DefId>,
+    ) {
+        let Some(name) = pending.remove(&id) else {
+            return;
+        };
+        let tcx = self.tcx;
+        let env = ty::TypingEnv::post_analysis(tcx, id);
+        let mut fields = HashMap::new();
+        let mut used_params = HashSet::new();
+        let mut rendered = Vec::new();
+        let mut partial = false;
+        let mut has_direct_field = false;
+        for field in tcx.adt_def(id).all_fields() {
+            let ty = tcx
+                .type_of(field.did)
+                .instantiate_identity()
+                .skip_normalization();
+            // An array length may still name a const at this point. Use
+            // the same rustc evaluation as the full declaration.
+            if ty.has_aliases()
+                && !matches!(*ty.kind(), ty::Array(element, len)
+                    if !element.has_aliases() && super::array_len(tcx, len).is_some())
+            {
+                continue;
+            }
+            let optional = self.option_payload(ty);
+            // Only expose the discriminant. Neither the pointee nor the
+            // handle (including type parameters used solely by it) crosses.
+            if optional.and_then(|inner| self.rc_target(inner)).is_some() {
+                partial = true;
+                rendered.push(format!("{}: Option<()>", ident(field.name)));
+                fields.insert(field.name, None);
+                continue;
+            }
+            let projected = self.partial_view_projection(ty);
+            let nested = projected.ty_adt_def().map(|d| d.did());
+            if let Some(child) = nested {
+                if !child.is_local()
+                    // A linked crate already selected its own fields. Rebuilding
+                    // that view locally could change the ABI at a call site.
+                    && !self.imported_crates.contains(&child.krate)
+                    && discovered.insert(child)
+                    && tcx.adt_def(child).is_struct()
+                    && !tcx.adt_def(child).has_dtor(tcx)
+                    && !self.tcx.generics_of(child).own_params.iter().any(|param| {
+                        matches!(
+                            param.kind,
+                            ty::GenericParamDefKind::Type { .. }
+                                | ty::GenericParamDefKind::Const { .. }
+                        )
+                    })
+                    && !matches!(self.tcx.crate_name(child.krate).as_str(), "alloc" | "core" | "std")
+                    && !pending.contains_key(&child)
+                    && !self.views.contains_key(&child)
+                    && !self.names.contains_key(&child)
+                {
+                    pending.insert(child, format!("{}View", self.external_name(child)));
+                }
+                self.prepare_view(child, pending, requested, payloads, discovered);
+            }
+            let nested = nested.filter(|child| {
+                if optional.is_some() || ty.is_ref() {
+                    self.views.get(child).is_some_and(|v| !v.fields.is_empty())
+                } else {
+                    self.views.contains_key(child) && !self.names.contains_key(child)
+                }
+            });
+            let mapped = if let Some(child) = nested {
+                partial = true;
+                self.view_type(child, projected).ok().map(|name| {
+                    if optional.is_some() {
+                        format!("Option<{name}>")
+                    } else {
+                        name
+                    }
+                })
+            } else if self.shared_record_field(ty, env) {
+                partial = true;
+                self.blood(projected).ok()
+            } else if self.view_field(ty, env) {
+                self.blood(ty).ok()
+            } else {
+                None
+            };
+            if let Some(mapped) = mapped {
+                // Optional projections and resolved array aliases must not
+                // displace an existing cell-only getter snapshot.
+                has_direct_field |= !ty.has_aliases() && (optional.is_none() || nested.is_none());
+                rendered.push(format!("{}: {mapped}", ident(field.name)));
+                fields.insert(field.name, nested);
+                let mut record_params = |field: Ty<'tcx>| {
+                    for part in field.walk().filter_map(|a| a.as_type()) {
+                        if let ty::Param(param) = part.kind() {
+                            used_params.insert(param.index);
+                        }
+                    }
+                };
+                if let (Some(child), ty::Adt(_, args)) = (nested, projected.kind()) {
+                    for &index in &self.views[&child].params {
+                        record_params(args.type_at(index));
+                    }
+                } else {
+                    record_params(ty);
+                }
+            } else {
+                // Even a Copy field can be opaque (e.g. fmt::Arguments).
+                // Keep it in Rust. Uses rejects access to omitted fields
+                // and whole-value operations through this borrow.
+                partial = true;
+            }
+        }
+        let mut cells = HashMap::new();
+        if !has_direct_field {
+            // A host taking this snapshot passes None when try_borrow fails.
+            for field in tcx.adt_def(id).all_fields() {
+                let ty = tcx
+                    .type_of(field.did)
+                    .instantiate_identity()
+                    .skip_normalization();
+                if let ty::Adt(cell, args) = *ty.kind()
+                    && tcx.is_diagnostic_item(rustc_span::sym::RefCell, cell.did())
+                    && let ty::Adt(inner, params) = *args.type_at(0).kind()
+                    && params.is_empty()
+                    && inner.did().is_local()
+                    && (!self.names.contains_key(&inner.did())
+                        || matches!(requested.get(&field.did), Some(Projection::Member(..))))
+                {
+                    self.prepare_view(inner.did(), pending, requested, payloads, discovered);
+                    if let Some(state) = self.views.get(&inner.did())
+                        && !state.fields.is_empty()
+                    {
+                        if cells.is_empty() {
+                            fields.clear();
+                            rendered.clear();
+                            used_params.clear();
+                        }
+                        rendered.push(format!("{}: Option<{}>", ident(field.name), state.name));
+                        cells.insert(field.name, inner.did());
+                    }
+                }
+            }
+        }
+        // A summary is usable only by its checked getter. Exposing it as an
+        // ordinary field would allow reading a length as the collection.
+        let mut summaries = HashSet::new();
+        if cells.is_empty() {
+            for field in tcx.adt_def(id).all_fields() {
+                if !self.names.contains_key(&id)
+                    && let Some(slots) = payloads.get(&field.did)
+                {
+                    for (name, ty) in slots {
+                        rendered.push(format!("{name}: {ty}"));
+                        summaries.insert(Symbol::intern(name));
+                    }
+                }
+                if fields.contains_key(&field.name) {
+                    continue;
+                }
+                let ty = match requested.get(&field.did) {
+                    Some(Projection::Length | Projection::Tag) if !self.names.contains_key(&id) => "u64".to_owned(),
+                    Some(Projection::BorrowedLength) => "Option<u64>".to_owned(),
+                    Some(Projection::Presence) => "Option<bool>".to_owned(),
+                    Some(Projection::Member(child, _)) if has_direct_field => {
+                        self.prepare_view(*child, pending, requested, payloads, discovered);
+                        let Some(state) = self.views.get(child) else {
+                            continue;
+                        };
+                        if state.fields.is_empty() {
+                            continue;
+                        }
+                        format!("Option<{}>", state.name)
+                    }
+                    _ => continue,
+                };
+                rendered.push(format!("{}: {ty}", ident(field.name)));
+                summaries.insert(field.name);
+            }
+        }
+        if ((!partial && !requested.values().any(|p| matches!(p, Projection::Member(child, _) if *child == id))) || fields.is_empty()) && cells.is_empty() && summaries.is_empty() {
+            return;
+        }
+        // A type argument used only behind an omitted field can itself be
+        // unrepresentable, e.g. Cache<Arc<...>>.
+        let (params, names): (Vec<_>, Vec<_>) = tcx
+            .generics_of(id)
+            .own_params
+            .iter()
+            .filter(|p| used_params.contains(&p.index))
+            .map(|p| (p.index as usize, type_param_name(p.name, p.index)))
+            .unzip();
+        let declaration = format!(
+            "pub struct {} {{ {} }}",
+            applied(&name, &names),
+            rendered.join(", ")
+        );
+        self.views.insert(
+            id,
+            View {
+                name,
+                params,
+                declaration,
+                fields,
+                cells,
+                summaries,
+            },
+        );
+    }
+
+    fn option_payload(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = *ty.kind() else {
+            return None;
+        };
+        self.tcx
+            .is_lang_item(def.did(), LangItem::Option)
+            .then(|| args.type_at(0))
+    }
+
+    pub fn is_option_method(&self, id: DefId) -> bool {
+        let tcx = self.tcx;
+        tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.impl_of_assoc(id).is_some_and(|imp| {
+                self.option_payload(tcx.type_of(imp).instantiate_identity().skip_normalization())
+                    .is_some()
+            })
+    }
+
+    // Only the inherent Option::as_ref followed immediately by unwrap can
+    // bind a payload view. Keep the same proof in the HIR scan and lowering.
+    pub fn optional_projection(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        expr: &'tcx hir::Expr<'tcx>,
+    ) -> Option<&'tcx hir::Expr<'tcx>> {
+        let method = |call: &'tcx hir::Expr<'tcx>, name: &str| {
+            let E::MethodCall(_, receiver, [], _) = call.kind else {
+                return None;
+            };
+            let id = check.type_dependent_def_id(call.hir_id)?;
+            (self.tcx.item_name(id).as_str() == name && self.is_option_method(id))
+                .then_some(receiver)
+        };
+        let field = method(method(expr, "unwrap")?, "as_ref")?;
+        let E::Field(base, key) = field.kind else {
+            return None;
+        };
+        let owner = check.expr_ty_adjusted(base).peel_refs().ty_adt_def()?.did();
+        if self.names.contains_key(&owner) {
+            return None;
+        }
+        let child = self
+            .views
+            .get(&owner)?
+            .fields
+            .get(&key.name)
+            .copied()
+            .flatten()?;
+        let payload = self.option_payload(check.expr_ty(field))?;
+        (payload.ty_adt_def()?.did() == child).then_some(field)
+    }
+
+    // If the entire referent becomes representable, an outer partial
+    // view can still project its fields. The host keeps the shared loan
+    // while Blood reads a frozen record, without exposing the pointer.
+    fn shared_record_field(&self, ty: Ty<'tcx>, env: ty::TypingEnv<'tcx>) -> bool {
+        let ty::Ref(_, record, hir::Mutability::Not) = *ty.kind() else {
+            return false;
+        };
+        record.ty_adt_def().is_some_and(|def| def.is_struct() && self.names.contains_key(&def.did()))
+            && !record.has_non_region_param()
+            && self.view_field(record, env)
+            && self.snapshot_cloneable_data(record)
+    }
+
+    fn view_field(&self, ty: Ty<'tcx>, env: ty::TypingEnv<'tcx>) -> bool {
+        // Freeze alone does not look through allocations, e.g. Vec<Cell<_>>.
+        // Check the contents as well before exposing a field to shared aliases.
+        !self.borrowed(ty)
+            && self.cloneable_data(ty)
+            && (ty.has_non_region_param() || ty.is_freeze(self.tcx, env))
+    }
+
+    fn view_type(&self, id: DefId, ty: Ty<'tcx>) -> Code {
+        let ty::Adt(_, args) = ty.kind() else {
+            return Err(format!("expected struct view for {ty}"));
+        };
+        let mut params = Vec::new();
+        for &index in &self.views[&id].params {
+            let arg = args.type_at(index);
+            if self.borrowed(arg)
+                || (!matches!(arg.kind(), ty::Param(_)) && !self.cloneable_data(arg))
+            {
+                return Err(format!("unsupported view argument {arg}"));
+            }
+            params.push(self.blood(arg)?);
+        }
+        Ok(applied(&self.views[&id].name, &params))
+    }
+
+    // At a host entry point the caller passes Some(state) iff try_borrow_mut
+    // succeeds and writes back the projected fields before releasing the guard.
+    // Require a pure scalar argument, so acquiring the guard cannot reorder
+    // effects with either argument evaluation or destruction of the old value.
+    pub fn cell_setter(&self, body: &'tcx hir::Body<'tcx>) -> Option<(String, CellSetter<'tcx>)> {
+        let [owner, inputs @ ..] = body.params else {
+            return None;
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = owner.pat.kind else {
+            return None;
+        };
+        let E::Block(block, _) = body.value.kind else {
+            return None;
+        };
+        let assignment = match (block.stmts, block.expr) {
+            ([], Some(expr)) => expr,
+            ([stmt], None) => match stmt.kind {
+                hir::StmtKind::Semi(expr) => expr,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let E::Assign(place, rhs, _) = assignment.kind else {
+            return None;
+        };
+        let E::Field(guard, field) = place.kind else {
+            return None;
+        };
+        let check = self.tcx.typeck_body(body.id());
+        if check.expr_ty(place) != check.expr_ty(rhs) {
+            return None;
+        }
+        let mut source = rhs;
+        loop {
+            let ty = check.expr_ty(source);
+            if !(ty.is_numeric() || ty.is_bool() || ty.is_char())
+                || !check.expr_adjustments(source).is_empty()
+            {
+                return None;
+            }
+            match source.kind {
+                E::Cast(inner, _) => source = inner,
+                E::Unary(hir::UnOp::Neg, literal) if matches!(literal.kind, E::Lit(_)) => {
+                    source = literal;
+                }
+                E::Lit(lit)
+                    if inputs.is_empty() && snapshot_literal(self.tcx, ty, lit.node) =>
+                {
+                    break;
+                }
+                E::Path(_)
+                    if matches!(inputs, [param]
+                    if matches!(param.pat.kind, PatKind::Binding(hir::BindingMode::NONE, id, _, None)
+                        if local_path(source, id))) =>
+                {
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        let (receiver, cell) = self.cell_guard(body, binding, guard, field.name, "borrow_mut")?;
+        let target = check.expr_ty(receiver).peel_refs();
+        let mapped = self.view_type(target.ty_adt_def()?.did(), target).ok()?;
+        let setter = CellSetter {
+            cell: ident(cell),
+            field: ident(field),
+            rhs,
+        };
+        Some((mapped, setter))
+    }
+
+    fn cell_guard(
+        &self,
+        body: &'tcx hir::Body<'tcx>,
+        binding: hir::HirId,
+        guard: &'tcx hir::Expr<'tcx>,
+        field: Symbol,
+        operation: &str,
+    ) -> Option<(&'tcx hir::Expr<'tcx>, Symbol)> {
+        let check = self.tcx.typeck_body(body.id());
+        let E::MethodCall(_, receiver, [], _) = guard.kind else {
+            return None;
+        };
+        // Accept an inline borrow or inspect the body of a local accessor.
+        let (receiver, this, borrow, types) = if let E::Field(owner, _) = receiver.kind {
+            (owner, binding, guard, check)
+        } else {
+            let id = check.type_dependent_def_id(guard.hir_id)?;
+            if self.tcx.trait_of_assoc(id).is_some() {
+                return None;
+            }
+            let accessor = self.tcx.hir_maybe_body_owned_by(id.as_local()?)?;
+            let (this, borrow) = getter_tail(accessor)?;
+            (receiver, this, borrow, self.tcx.typeck_body(accessor.id()))
+        };
+        let ty::Ref(_, target, hir::Mutability::Not) = *check.expr_ty(receiver).kind() else {
+            return None;
+        };
+        let owner = target.ty_adt_def()?;
+        let view = self.views.get(&owner.did())?;
+        if view.cells.is_empty() || !local_path(receiver, binding) {
+            return None;
+        }
+        let E::MethodCall(method, place, [], _) = borrow.kind else {
+            return None;
+        };
+        let E::Field(base, cell) = place.kind else {
+            return None;
+        };
+        let inner = *view.cells.get(&cell.name)?;
+        let borrow_id = types.type_dependent_def_id(borrow.hir_id)?;
+        if method.ident.name.as_str() != operation
+            || !local_path(base, this)
+            || self.tcx.trait_of_assoc(borrow_id).is_some()
+            || !self.tcx.is_diagnostic_item(
+                rustc_span::sym::RefCell,
+                types.expr_ty(place).ty_adt_def()?.did(),
+            )
+            || types.expr_ty(base).peel_refs().ty_adt_def()?.did() != owner.did()
+            || check
+                .expr_ty_adjusted(guard)
+                .peel_refs()
+                .ty_adt_def()?
+                .did()
+                != inner
+            || self.views.get(&inner)?.fields.get(&field) != Some(&None)
+        {
+            return None;
+        }
+        Some((receiver, cell.name))
+    }
+
+    fn rc_target(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = *ty.kind() else {
+            return None;
+        };
+        (self.tcx.is_diagnostic_item(rustc_span::sym::Rc, def.did()) && self.global_allocator(args))
+            .then(|| args.type_at(0))
+    }
+
+    fn rc_cell(&self, ty: Ty<'tcx>) -> bool {
+        self.rc_target(ty)
+            .and_then(|target| target.ty_adt_def())
+            .is_some_and(|cell| {
+                self.tcx
+                    .is_diagnostic_item(rustc_span::sym::RefCell, cell.did())
+            })
+    }
+
+    pub fn rc_identity_input(&self, ty: Ty<'tcx>) -> bool {
+        let ty::Ref(_, inner, hir::Mutability::Not) = *ty.kind() else {
+            return false;
+        };
+        if self.rc_cell(inner) {
+            return true;
+        }
+        let ty::Adt(def, args) = *inner.kind() else {
+            return false;
+        };
+        if !def.is_struct() {
+            return false;
+        }
+        let [field] = def.non_enum_variant().fields.raw.as_slice() else {
+            return false;
+        };
+        self.rc_cell(field.ty(self.tcx, args).skip_normalization())
+    }
+
+    // The input boundary assigns the same opaque token to aliases and distinct
+    // tokens to distinct live allocations. Neither an address nor the contents
+    // of the cell are available, even when the latter are mutably borrowed.
+    fn rc_identity_binding(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        arg: &'tcx hir::Expr<'tcx>,
+    ) -> Option<hir::HirId> {
+        let ty = check.expr_ty(arg);
+        if !self.rc_identity_input(ty)
+            || self.tcx.erase_and_anonymize_regions(ty)
+                != self
+                    .tcx
+                    .erase_and_anonymize_regions(check.expr_ty_adjusted(arg))
+            || check.expr_adjustments(arg).iter().any(|a| {
+                !matches!(
+                    a.kind,
+                    Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+                )
+            })
+        {
+            return None;
+        }
+        let mut root = arg;
+        if let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = arg.kind {
+            root = place;
+            if let E::Field(base, _) = place.kind {
+                root = base;
+            }
+            // Field lookup may call a custom Deref, even when both wrappers
+            // erase to the same token. Only peel built-in reference loads.
+            if check
+                .expr_adjustments(root)
+                .iter()
+                .any(|a| !matches!(a.kind, Adjust::Deref(DerefAdjustKind::Builtin)))
+            {
+                return None;
+            }
+            if let E::Unary(hir::UnOp::Deref, inner) = root.kind {
+                if !check.expr_ty(inner).is_ref() || !check.expr_adjustments(inner).is_empty() {
+                    return None;
+                }
+                root = inner;
+            }
+        }
+        let E::Path(hir::QPath::Resolved(_, path)) = root.kind else {
+            return None;
+        };
+        let Res::Local(binding) = path.res else {
+            return None;
+        };
+        (self.rc_identity_input(check.expr_ty(root))
+            && matches!(self.tcx.parent_hir_node(binding), hir::Node::Param(_))
+            && self.tcx.hir_enclosing_body_owner(binding) == binding.owner.def_id)
+            .then_some(binding)
+    }
+
+    // During signature collection the callee's Blood parameters may not be
+    // available yet. Admit a single argument at a time, and check the emitted
+    // parameter again at invocation. Never skip the other arguments' uses.
+    fn local_call_input(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        arg: &'tcx hir::Expr<'tcx>,
+    ) -> Option<(DefId, usize, Ty<'tcx>)> {
+        if !matches!(arg.kind, E::Path(_) | E::AddrOf(..)) {
+            return None;
+        }
+        let tcx = self.tcx;
+        let hir::Node::Expr(call) = tcx.parent_hir_node(arg.hir_id) else {
+            return None;
+        };
+        let (id, index) = match call.kind {
+            E::Call(fun, args) => {
+                let E::Path(ref path) = fun.kind else {
+                    return None;
+                };
+                let Res::Def(DefKind::Fn | DefKind::AssocFn, id) =
+                    check.qpath_res(path, fun.hir_id)
+                else {
+                    return None;
+                };
+                (id, args.iter().position(|a| a.hir_id == arg.hir_id)?)
+            }
+            E::MethodCall(_, receiver, args, _) => (
+                check.type_dependent_def_id(call.hir_id)?,
+                std::iter::once(receiver)
+                    .chain(args)
+                    .position(|a| a.hir_id == arg.hir_id)?,
+            ),
+            _ => return None,
+        };
+        if !id.is_local() || tcx.trait_of_assoc(id).is_some() {
+            return None;
+        }
+        let input = *tcx
+            .fn_sig(id)
+            .instantiate_identity()
+            .skip_binder()
+            .inputs()
+            .get(index)?;
+        Some((id, index, input))
+    }
+
+    pub fn rc_identity_forward(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        arg: &'tcx hir::Expr<'tcx>,
+    ) -> Option<(DefId, usize, hir::HirId)> {
+        let (id, index, input) = self.local_call_input(check, arg)?;
+        let tcx = self.tcx;
+        let local = id.as_local()?;
+        if !self.rc_identity_input(input) {
+            return None;
+        }
+        let binding = self.rc_identity_binding(check, arg)?;
+        let body = tcx.hir_maybe_body_owned_by(local)?;
+        if tcx.hir_enclosing_body_owner(arg.hir_id) != binding.owner.def_id
+            || self.rc_cell_read(body).is_some()
+            || self.rc_collection(body).is_some()
+        {
+            return None;
+        }
+        Some((id, index, binding))
+    }
+
+    pub fn rc_ptr_eq(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        expr: &'tcx hir::Expr<'tcx>,
+    ) -> Option<[hir::HirId; 2]> {
+        let E::Call(fun, [left, right]) = expr.kind else {
+            return None;
+        };
+        let E::Path(ref path) = fun.kind else {
+            return None;
+        };
+        let Res::Def(DefKind::AssocFn, id) = check.qpath_res(path, fun.hir_id) else {
+            return None;
+        };
+        let tcx = self.tcx;
+        if id.is_local()
+            || tcx.item_name(id).as_str() != "ptr_eq"
+            || tcx.trait_of_assoc(id).is_some()
+        {
+            return None;
+        }
+        let owner = tcx
+            .type_of(tcx.impl_of_assoc(id)?)
+            .instantiate_identity()
+            .skip_normalization();
+        if !tcx.is_diagnostic_item(rustc_span::sym::Rc, owner.ty_adt_def()?.did()) {
+            return None;
+        }
+        Some([
+            self.rc_identity_binding(check, left)?,
+            self.rc_identity_binding(check, right)?,
+        ])
+    }
+
+    // Both the use checker and lowering must agree on which projections
+    // are transparent. In particular a user-defined as_ref may run code.
+    pub fn rc_projection(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        expr: &'tcx hir::Expr<'tcx>,
+    ) -> Option<&'tcx hir::Expr<'tcx>> {
+        let (receiver, method) = match expr.kind {
+            E::Unary(hir::UnOp::Deref, inner) => (inner, None),
+            E::MethodCall(_, receiver, [], _) => {
+                let id = check.type_dependent_def_id(expr.hir_id)?;
+                (receiver, Some((id, check.node_args(expr.hir_id))))
+            }
+            E::Call(fun, [receiver]) => {
+                let ty::FnDef(id, args) = *check.expr_ty(fun).kind() else {
+                    return None;
+                };
+                // A block evaluating to the same FnDef may have effects.
+                let E::Path(ref path) = fun.kind else {
+                    return None;
+                };
+                if check.qpath_res(path, fun.hir_id) != Res::Def(DefKind::AssocFn, id) {
+                    return None;
+                }
+                (receiver, Some((id, args.skip_binder())))
+            }
+            _ => return None,
+        };
+        let handle = check.expr_ty(receiver);
+        let target = self.rc_target(handle.peel_refs())?;
+        let output = check.expr_ty(expr);
+        if let Some((id, args)) = method {
+            let tr = self.tcx.trait_of_assoc(id)?;
+            if !(self.tcx.is_diagnostic_item(rustc_span::sym::AsRef, tr)
+                || self.tcx.lang_items().deref_trait() == Some(tr))
+                || args.type_at(0) != handle.peel_refs()
+                || !matches!(*output.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner == target)
+            {
+                return None;
+            }
+        } else if output != target && output != handle.peel_refs() {
+            return None;
+        }
+        // Only a fixed shared binding, or its built-in dereference, can
+        // carry the erased input. Never bypass an owned Rc expression.
+        let binding = match receiver.kind {
+            E::Unary(hir::UnOp::Deref, inner) => inner,
+            _ => receiver,
+        };
+        if let E::Path(hir::QPath::Resolved(_, path)) = binding.kind
+            && matches!(path.res, Res::Local(_))
+            && let ty::Ref(_, rc, hir::Mutability::Not) = *check.expr_ty(binding).kind()
+            && rc == handle.peel_refs()
+        {
+            return Some(binding);
+        }
+        None
+    }
+
+    pub fn rc_leaf_adjustment(&self, source: Ty<'tcx>, adjusted: Ty<'tcx>) -> bool {
+        matches!((*source.kind(), *adjusted.kind()),
+            (ty::Ref(_, rc, hir::Mutability::Not), ty::Ref(_, target, hir::Mutability::Not))
+                if rc_leaf(target) && self.rc_target(rc) == Some(target))
+    }
+
+    fn borrowed_root(&self, ty: Ty<'tcx>) -> Option<DefId> {
+        let ty::Ref(_, inner, mutability) = *ty.kind() else {
+            return None;
+        };
+        let target = match self.rc_target(inner) {
+            Some(_) if mutability.is_mut() => return None,
+            // Scalars and text have no fields. Track the handle itself
+            // until a checked projection reaches the immutable value.
+            Some(target) if rc_leaf(target) => inner,
+            Some(target) => target,
+            None => inner,
+        };
+        Some(target.ty_adt_def()?.did())
+    }
+
+    pub fn is_partial_view(&self, ty: Ty<'tcx>) -> bool {
+        ty.ty_adt_def().is_some_and(|def| {
+            self.views.contains_key(&def.did()) && !self.names.contains_key(&def.did())
+        })
+    }
+
+    // Only a direct, represented subobject can be projected by a getter.
+    // Reject implicit conversions, custom derefs and pointer-backed fields.
+    pub fn nested_view_getter(
+        &self,
+        body: &'tcx hir::Body<'tcx>,
+        output: Ty<'tcx>,
+    ) -> Option<(String, hir::HirId)> {
+        let ty::Ref(_, payload, mutability) = *output.kind() else {
+            return None;
+        };
+        if !self.is_partial_view(payload) {
+            return None;
+        }
+        let (binding, tail) = getter_tail(body)?;
+        let E::AddrOf(hir::BorrowKind::Ref, borrow, place) = tail.kind else {
+            return None;
+        };
+        let E::Field(base, field) = place.kind else {
+            return None;
+        };
+        let check = self.tcx.typeck_body(body.id());
+        let ty::Ref(_, owner, _) = *check.expr_ty(base).kind() else {
+            return None;
+        };
+        if borrow != mutability
+            || !local_path(base, binding)
+            || !self.is_partial_view(owner)
+            || check.expr_ty_adjusted(base) != owner
+            || check.expr_adjustments(tail).iter().any(|adj| {
+                !matches!(
+                    adj.kind,
+                    Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+                )
+            })
+            || !check.expr_adjustments(place).is_empty()
+            || self.tcx.erase_and_anonymize_regions(check.expr_ty(place))
+                != self
+                    .tcx
+                    .erase_and_anonymize_regions(check.expr_ty_adjusted(tail).peel_refs())
+        {
+            return None;
+        }
+        let view = self.views.get(&owner.ty_adt_def()?.did())?;
+        let nested = view.fields.get(&field.name)?;
+        (*nested == Some(payload.ty_adt_def()?.did())).then(|| (ident(field), tail.hir_id))
+    }
+
+    pub fn partial_view_type(&self, payload: Ty<'tcx>) -> Code {
+        let def = payload.ty_adt_def().ok_or("expected a partial struct")?;
+        self.view_type(def.did(), payload)
+    }
+
+    // A trait operation receives the partial input as a value snapshot. That
+    // is exact for an immutable Rust borrow only when every represented field
+    // is inert data: interior mutability or host-cell projections could make
+    // the live referent diverge from the snapshot during the call.
+    pub fn partial_view_snapshot_stable(
+        &self,
+        payload: Ty<'tcx>,
+        env: ty::TypingEnv<'tcx>,
+    ) -> bool {
+        self.partial_view_snapshot_stable_at(payload, env, 0)
+    }
+
+    // The projection shape must mirror prepare_view: a nested view may be
+    // reached through an immutable borrow, a unique Box, a shared handle, or
+    // an Option payload. Treating the outer type as the child would either
+    // reject valid inert projections or skip the child check entirely.
+    fn partial_view_projection(&self, ty: Ty<'tcx>) -> Ty<'tcx> {
+        let optional = self.option_payload(ty);
+        match *ty.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) => inner,
+            ty::Adt(def, args)
+                if def.is_box()
+                    && self.global_allocator(args)
+                    && self.boxed_value(ty).is_none() =>
+            {
+                args.type_at(0)
+            }
+            _ => self
+                .rc_target(ty)
+                .or_else(|| self.shared_handle_target(ty))
+                .or(optional)
+                .unwrap_or(ty),
+        }
+    }
+
+    fn partial_view_snapshot_stable_at(
+        &self,
+        payload: Ty<'tcx>,
+        env: ty::TypingEnv<'tcx>,
+        depth: u32,
+    ) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        let Some(def) = payload.ty_adt_def() else {
+            return false;
+        };
+        let Some(view) = self.views.get(&def.did()) else {
+            return false;
+        };
+        if !view.cells.is_empty() || !view.summaries.is_empty() || !def.is_struct() {
+            return false;
+        }
+        let ty::Adt(_, args) = payload.kind() else {
+            return false;
+        };
+        def.non_enum_variant().fields.iter().all(|field| {
+            let Some(nested) = view.fields.get(&field.name) else {
+                return true;
+            };
+            let field_ty = self
+                .tcx
+                .type_of(field.did)
+                .instantiate(self.tcx, args)
+                .skip_normalization();
+            if let Some(child) = nested {
+                let projected = self.partial_view_projection(field_ty);
+                projected
+                    .ty_adt_def()
+                    .is_some_and(|def| def.did() == *child)
+                    && self.partial_view_snapshot_stable_at(projected, env, depth + 1)
+            } else {
+                self.snapshot_cloneable_data(field_ty) && field_ty.is_freeze(self.tcx, env)
+            }
+        })
+    }
+
+    pub fn input_type(
+        &self,
+        body: &'tcx hir::Body<'tcx>,
+        index: usize,
+        ty: Ty<'tcx>,
+        view_tail: Option<hir::HirId>,
+    ) -> Code {
+        let ty::Ref(_, inner, mutability) = *ty.kind() else {
+            if self.rc_target(ty).is_some()
+                && !(self.shared_handle_data(ty) && moves_into_record(body, index))
+            {
+                // Only a direct move into the result preserves the caller's
+                // strong reference without requiring a decrement here.
+                return Err("owned Rc input".into());
+            }
+            return self.signature_type(ty);
+        };
+        if mutability == hir::Mutability::Mut && self.shared_handle_target(inner).is_some() {
+            return Err("mutable shared handle".into());
+        }
+        if let ty::Ref(_, _, hir::Mutability::Not) = *ty.kind()
+            && let Some(def) = inner.ty_adt_def()
+            && let Some(name) = self.enum_views.get(&def.did())
+        {
+            return self.enum_input(body, index, def, name);
+        }
+        if self.rc_collection(body).is_some() {
+            return Ok("Option<u64>".into());
+        }
+        if let Some(read) = self.rc_cell_read(body) {
+            let original = self.tcx.typeck_body(body.id()).expr_ty(read.receiver);
+            if self.tcx.erase_and_anonymize_regions(original)
+                != self.tcx.erase_and_anonymize_regions(ty)
+            {
+                return Err("specialized Rc cell snapshot".into());
+            }
+            return Ok(read.input);
+        }
+        if self.rc_identity_input(ty) {
+            let generics = self.tcx.generics_of(body.value.hir_id.owner.def_id);
+            if (0..generics.count())
+                .any(|i| generics.param_at(i, self.tcx).name.as_str() == RC_IDENTITY)
+            {
+                return Err("shadowed Rc identity type".into());
+            }
+            let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) =
+                body.params[index].pat.kind
+            else {
+                return Err("expected shared Rc identity binding".into());
+            };
+            let mut uses = IdentityUses {
+                types: self,
+                check: self.tcx.typeck_body(body.id()),
+                binding,
+                invalid: false,
+            };
+            uses.visit_expr(body.value);
+            if uses.invalid {
+                return Err("unsupported use of shared Rc<RefCell<_>> input".into());
+            }
+            self.witness_declarations
+                .borrow_mut()
+                .entry(RC_IDENTITY.into())
+                .or_insert_with(|| {
+                    format!("@derive(Copy)\npub struct {RC_IDENTITY} {{ token: u64 }}")
+                });
+            return Ok(RC_IDENTITY.into());
+        }
+        // Erase only a shared Rc input. The handle stays in Rust, and every
+        // use must project the pointee without observing the allocation.
+        let rc = self.rc_target(inner);
+        let inner = rc.unwrap_or(inner);
+        let Some(root) = self.borrowed_root(ty) else {
+            return self.signature_type(ty);
+        };
+        let view = self
+            .views
+            .get(&root)
+            .filter(|view| !self.names.contains_key(&root)
+                || (mutability == hir::Mutability::Not && (!view.cells.is_empty() || !view.summaries.is_empty())));
+        let env = ty::TypingEnv::post_analysis(self.tcx, body.value.hir_id.owner.def_id);
+        if rc.is_some() {
+            if !self.tcx.adt_def(root).is_struct()
+                || view.is_some_and(|v| v.fields.is_empty())
+                || (view.is_none() && !self.view_field(inner, env))
+            {
+                return Err(format!("unsupported Rc borrow {ty}"));
+            }
+        } else if view.is_none() {
+            return self.signature_type(ty);
+        }
+        let pat = body.params[index].pat;
+        if self.field_summary(body).is_some() {
+            return self.view_type(root, inner);
+        }
+        if view.is_some_and(|v| !v.cells.is_empty()) && self.cell_read(body).is_some() {
+            return self.view_type(root, inner);
+        }
+        match pat.kind {
+            PatKind::Binding(hir::BindingMode::NONE, binding, _, None) => {
+                let mut scan = Uses {
+                    types: self,
+                    check: self.tcx.typeck_body(body.id()),
+                    env,
+                    places: HashMap::from([(binding, root)]),
+                    view_tail,
+                    complete: view.is_none().then_some(root),
+                    shared_projection: rc.is_some(),
+                    optional_projection: false,
+                    error: None,
+                };
+                scan.visit_expr(body.value);
+                if let Some(reason) = scan.error {
+                    return Err(reason);
+                }
+                if scan.shared_projection || scan.optional_projection {
+                    // A reference into the projected value cannot inherit the
+                    // lifetime of the original referent. Without a proof of
+                    // provenance, reject loans escaping via either the return
+                    // value or writeback to another parameter.
+                    let sig = self
+                        .tcx
+                        .fn_sig(binding.owner.def_id)
+                        .instantiate_identity()
+                        .skip_binder();
+                    let carries_loan =
+                        |ty: Ty<'tcx>| ty.walk().any(|arg| arg.as_region().is_some());
+                    if carries_loan(sig.output()) {
+                        return Err("borrowed result from shared projection".into());
+                    }
+                    let independent = (rc.is_some() || !scan.shared_projection)
+                        && independent_loan(sig.inputs(), index);
+                    for (i, input) in sig.inputs().iter().enumerate() {
+                        if i != index
+                            && !independent
+                            && let ty::Ref(_, inner, hir::Mutability::Mut) = *input.kind()
+                            && carries_loan(inner)
+                        {
+                            return Err("borrowed writeback from shared projection".into());
+                        }
+                    }
+                }
+            }
+            PatKind::Wild => (),
+            _ => return Err("destructuring partial struct".into()),
+        }
+        if view.is_some() {
+            self.view_type(root, inner)
+        } else {
+            self.signature_type(inner)
+        }
+    }
+}
+
+fn rc_leaf(ty: Ty<'_>) -> bool {
+    ty.is_str() || (ty.is_primitive() && !super::wide_int(ty))
+}
+
+// A fresh late-bound loan of a concrete value can be as short as this call.
+// It cannot be stored in an independently borrowed receiver, even if that
+// receiver has lifetimes. Inspect the original signature before erasure.
+fn independent_loan(inputs: &[Ty<'_>], index: usize) -> bool {
+    let ty::Ref(region, handle, _) = *inputs[index].kind() else {
+        return false;
+    };
+    matches!(region.kind(), ty::ReBound(..))
+        && !handle.has_non_region_param()
+        && !handle.walk().any(|arg| arg.as_region().is_some())
+        && inputs.iter().enumerate().all(|(i, input)| {
+            i == index || !input.walk().any(|arg| arg.as_region() == Some(region))
+        })
+}
+
+fn moves_into_record(body: &hir::Body<'_>, index: usize) -> bool {
+    let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = body.params[index].pat.kind else {
+        return false;
+    };
+    let E::Block(block, _) = body.value.kind else { return false };
+    let Some(expr) = block.expr else { return false };
+    let E::Struct(_, fields, hir::StructTailExpr::None) = expr.kind else { return false };
+    block.stmts.is_empty() && fields.iter().any(|field| local_path(field.expr, binding))
+}
+
+fn getter_tail<'tcx>(body: &'tcx hir::Body<'tcx>) -> Option<(hir::HirId, &'tcx hir::Expr<'tcx>)> {
+    let [param] = body.params else { return None };
+    let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = param.pat.kind else {
+        return None;
+    };
+    let E::Block(block, _) = body.value.kind else {
+        return None;
+    };
+    if !block.stmts.is_empty() {
+        return None;
+    }
+    Some((binding, block.expr?))
+}
+
+fn local_path(expr: &hir::Expr<'_>, binding: hir::HirId) -> bool {
+    matches!(expr.kind, E::Path(hir::QPath::Resolved(_, path)) if path.res == Res::Local(binding))
+}
+
+struct IdentityUses<'a, 'tcx> {
+    types: &'a Types<'tcx>,
+    check: &'a ty::TypeckResults<'tcx>,
+    binding: hir::HirId,
+    invalid: bool,
+}
+
+impl<'tcx> Visitor<'tcx> for IdentityUses<'_, 'tcx> {
+    fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        if self.invalid || self.types.rc_ptr_eq(self.check, expr).is_some() {
+            return;
+        }
+        if self
+            .types
+            .rc_identity_forward(self.check, expr)
+            .is_some_and(|(_, _, binding)| binding == self.binding)
+        {
+            return;
+        }
+        if local_path(expr, self.binding) {
+            self.invalid = true;
+        } else if let E::Closure(closure) = expr.kind {
+            self.visit_expr(self.types.tcx.hir_body(closure.body).value);
+        } else {
+            hir::intravisit::walk_expr(self, expr);
+        }
+    }
+}
+
+// Check the source HIR, including operands that a lowering shortcut might
+// elide. Only fixed reference aliases and reborrows for another checked
+// local function can use a partial place without projecting a field.
+struct Uses<'a, 'tcx> {
+    types: &'a Types<'tcx>,
+    check: &'a ty::TypeckResults<'tcx>,
+    env: ty::TypingEnv<'tcx>,
+    places: HashMap<hir::HirId, DefId>,
+    view_tail: Option<hir::HirId>,
+    complete: Option<DefId>,
+    shared_projection: bool,
+    optional_projection: bool,
+    error: Option<String>,
+}
+
+impl<'tcx> Visitor<'tcx> for Uses<'_, 'tcx> {
+    fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        if self.error.is_some() || self.view_tail == Some(expr.hir_id) {
+            return;
+        }
+        if let E::Path(hir::QPath::Resolved(_, path)) = expr.kind
+            && let Res::Local(id) = path.res
+            && let Some(&root) = self.places.get(&id)
+        {
+            self.error = self.check_place(expr, root).err();
+        } else if let E::Closure(closure) = expr.kind {
+            self.visit_expr(self.types.tcx.hir_body(closure.body).value);
+        } else {
+            hir::intravisit::walk_expr(self, expr);
+        }
+    }
+}
+
+impl<'tcx> Uses<'_, 'tcx> {
+    // A view may erase the only type argument distinguishing two instances
+    // of the same struct. Even if the resulting DefIds and Blood types match,
+    // an implicit Deref between them can run user code or select another value.
+    fn check_adjustments(&self, expr: &'tcx hir::Expr<'tcx>) -> Result<(), String> {
+        let mut source = self.check.expr_ty(expr);
+        for adjustment in self.check.expr_adjustments(expr) {
+            if matches!(
+                adjustment.kind,
+                Adjust::Deref(DerefAdjustKind::Overloaded(_))
+            ) && self.types.rc_target(source).is_none()
+                && !source.is_box()
+            {
+                return Err(format!("custom deref of borrowed projection {source}"));
+            }
+            source = adjustment.target;
+        }
+        Ok(())
+    }
+
+    fn check_place(
+        &mut self,
+        expr: &'tcx hir::Expr<'tcx>,
+        mut current: DefId,
+    ) -> Result<(), String> {
+        let tcx = self.types.tcx;
+        let check = self.check;
+        self.check_adjustments(expr)?;
+        if self
+            .types
+            .rc_leaf_adjustment(check.expr_ty(expr), check.expr_ty_adjusted(expr))
+        {
+            return Ok(());
+        }
+        let mut child = expr.hir_id;
+        let mut parents = tcx.hir_parent_iter(child);
+        while let Some((_, parent)) = parents.next() {
+            if let hir::Node::LetStmt(local) = parent
+                && local.init.is_some_and(|init| init.hir_id == child)
+                && local.els.is_none()
+                && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = local.pat.kind
+                && self.types.borrowed_root(check.pat_ty(local.pat)) == Some(current)
+            {
+                self.places.insert(key, current);
+                return Ok(());
+            }
+            let hir::Node::Expr(parent) = parent else {
+                break;
+            };
+            match parent.kind {
+                E::Field(base, field) => {
+                    if check
+                        .expr_ty_adjusted(base)
+                        .peel_refs()
+                        .ty_adt_def()
+                        .map(|d| d.did())
+                        != Some(current)
+                    {
+                        break;
+                    }
+                    if self.complete == Some(current) {
+                        return Ok(());
+                    }
+                    let Some(&nested) = self
+                        .types
+                        .views
+                        .get(&current)
+                        .and_then(|v| v.fields.get(&field.name))
+                    else {
+                        return Err(format!(
+                            "unavailable field {}.{field}",
+                            tcx.def_path_str(current)
+                        ));
+                    };
+                    let ty = check.expr_ty(parent);
+                    if let Some(payload) = self.types.option_payload(ty)
+                        && (nested.is_some() || self.types.rc_target(payload).is_some())
+                    {
+                        let Some((_, hir::Node::Expr(method))) = parents.next() else {
+                            break;
+                        };
+                        if let E::MethodCall(_, _, [], _) = method.kind
+                            && let Some(id) = check.type_dependent_def_id(method.hir_id)
+                            && self.types.is_option_method(id)
+                            && matches!(tcx.item_name(id).as_str(), "is_some" | "is_none")
+                        {
+                            return Ok(());
+                        }
+                        let Some((_, hir::Node::Expr(read))) = parents.next() else {
+                            break;
+                        };
+                        if self.types.optional_rc_member(check, read).is_some() {
+                            return Ok(());
+                        }
+                        let Some(nested) = nested else {
+                            return Err(format!("only presence is available for {field}"));
+                        };
+                        if self
+                            .types
+                            .optional_projection(check, read)
+                            .map(|f| f.hir_id)
+                            != Some(parent.hir_id)
+                        {
+                            break;
+                        }
+                        self.check_adjustments(read)?;
+                        self.optional_projection = true;
+                        current = nested;
+                        child = read.hir_id;
+                        continue;
+                    }
+                    let Some(nested) = nested else {
+                        if self.types.shared_record_field(ty, self.env) {
+                            let Some((_, hir::Node::Expr(next))) = parents.next() else {
+                                break;
+                            };
+                            let direct = matches!(next.kind, E::Field(base, _) if base.hir_id == parent.hir_id)
+                                && check.expr_ty_adjusted(parent) == ty.peel_refs();
+                            let forwarded = matches!(check.expr_ty_adjusted(parent).kind(),
+                                ty::Ref(_, inner, hir::Mutability::Not) if *inner == ty.peel_refs())
+                                && self.borrowed_input(next, parent.hir_id) == ty.peel_refs().ty_adt_def().map(|d| d.did());
+                            if !direct && !forwarded {
+                                return Err(format!("whole use of shared record {field}"));
+                            }
+                            self.check_adjustments(parent)?;
+                            self.shared_projection = true;
+                            return Ok(());
+                        }
+                        // A generic field can hide a destructor or interior
+                        // mutability at its point of use.
+                        if !self.types.view_field(ty, self.env) {
+                            return Err(format!("unsupported view field {field}: {ty}"));
+                        }
+                        return Ok(());
+                    };
+                    if let Some(target) = self.types.rc_target(ty) {
+                        // The view stores the pointee's projected fields, never
+                        // the handle. Require direct field access via Rc's
+                        // built-in Deref. In particular, &mut owner must not
+                        // permit replacing or swapping its Rc fields.
+                        if check.expr_ty_adjusted(parent) != target
+                            || !matches!(tcx.parent_hir_node(parent.hir_id),
+                                hir::Node::Expr(hir::Expr { kind: E::Field(base, _), .. })
+                                if base.hir_id == parent.hir_id)
+                        {
+                            return Err(format!("whole use of shared field {field}"));
+                        }
+                        self.shared_projection = true;
+                    }
+                    self.shared_projection |= ty.is_ref();
+                    current = nested;
+                }
+                E::Unary(hir::UnOp::Deref, inner) if check.expr_ty(inner).is_ref() => {}
+                _ if self.types.rc_projection(check, parent).is_some() => {
+                    if rc_leaf(check.expr_ty(parent).peel_refs()) {
+                        return Ok(());
+                    }
+                }
+                E::AddrOf(hir::BorrowKind::Ref, ..) | E::DropTemps(_) => {}
+                _ if (self.complete == Some(current)
+                    || self.types.views.get(&current).is_some_and(|view| !view.summaries.is_empty())
+                    || !self.types.names.contains_key(&current))
+                    && self.borrowed_input(parent, child) == Some(current) =>
+                {
+                    return Ok(());
+                }
+                _ => break,
+            }
+            self.check_adjustments(parent)?;
+            child = parent.hir_id;
+        }
+        Err(format!(
+            "whole use of partial struct {}",
+            tcx.def_path_str(current)
+        ))
+    }
+
+    // Imported workspace callees have already passed the same input_type check.
+    // The normal call graph propagates a rejected body back to this caller.
+    fn borrowed_input(&self, call: &hir::Expr<'tcx>, child: hir::HirId) -> Option<DefId> {
+        let tcx = self.types.tcx;
+        let check = self.check;
+        let (mut id, generics, index) = match call.kind {
+            E::Call(fun, args) => {
+                let ty::FnDef(id, generics) = *check.expr_ty(fun).kind() else {
+                    return None;
+                };
+                let index = args.iter().position(|arg| arg.hir_id == child)?;
+                (id, generics.skip_binder(), index)
+            }
+            E::MethodCall(_, receiver, args, _) => {
+                let index = std::iter::once(receiver)
+                    .chain(args)
+                    .position(|arg| arg.hir_id == child)?;
+                (
+                    check.type_dependent_def_id(call.hir_id)?,
+                    check.node_args(call.hir_id),
+                    index,
+                )
+            }
+            _ => return None,
+        };
+        if !matches!(tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn) {
+            return None;
+        }
+        if tcx.trait_of_assoc(id).is_some()
+            && let Ok(Some(instance)) = ty::Instance::try_resolve(tcx, self.env, id, generics)
+        {
+            id = instance.def_id();
+        }
+        let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
+        let input = *sig.inputs().get(index)?;
+        let root = self.types.borrowed_root(input)?;
+        if !id.is_local() && !self.types.imported_functions.contains(&id) {
+            // MIR can inspect an external partial view. It cannot observe or
+            // return the original shared handle after the host erased it.
+            if !tcx.is_mir_available(id)
+                || self.types.shared_handle_target(input.peel_refs()).is_some()
+                || !self.types.views.contains_key(&root)
+            {
+                return None;
+            }
+        }
+        Some(root)
+    }
+}

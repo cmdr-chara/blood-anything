@@ -1,0 +1,127 @@
+use super::*;
+
+impl<'tcx> Lower<'_, 'tcx> {
+    // An automatically derived Debug implementation has semantics fixed by
+    // the derive expansion: for a struct it is debug_struct/debug_tuple over
+    // every field in declaration order. External impls cannot be lowered as
+    // HIR here, but their structural representation can still be formatted
+    // exactly when every field is immutable structural data with structural
+    // Clone semantics.
+    pub(super) fn fmt_debug_derived_struct_shape(
+        &self,
+        ty: ty::Ty<'tcx>,
+    ) -> Option<(String, bool, Vec<(String, ty::Ty<'tcx>)>)> {
+        let ty::Adt(def, args) = *ty.kind() else {
+            return None;
+        };
+        if !def.is_struct() {
+            return None;
+        }
+        let tcx = self.tcx;
+        let tr = tcx.get_diagnostic_item(sym::Debug)?;
+        let fmt = tcx
+            .associated_items(tr)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "fmt")?;
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let instance = ty::Instance::try_resolve(tcx, env, fmt.def_id, tcx.mk_args(&[ty.into()]))
+            .ok()
+            .flatten()?;
+        if instance.def_id().is_local() {
+            return None;
+        }
+        let implementation = tcx.impl_of_assoc(instance.def_id())?;
+        if !tcx.is_automatically_derived(implementation) {
+            return None;
+        }
+        let expansion = tcx.def_span(implementation).ctxt().outer_expn_data();
+        // #[automatically_derived] can also annotate handwritten code. Require
+        // the Debug derive from the same crate as the resolved standard trait.
+        if !matches!(
+            expansion.kind,
+            rustc_span::hygiene::ExpnKind::Macro(
+                rustc_span::hygiene::MacroKind::Derive,
+                sym::Debug
+            )
+        ) || expansion.macro_def_id?.krate != tr.krate
+        {
+            return None;
+        }
+        if !ty.is_freeze(tcx, env)
+            || !self.program.types.cloneable_data(ty)
+            || self.program.types.handwritten_clone_data(ty)
+        {
+            return None;
+        }
+        let variant = def.non_enum_variant();
+        let tuple = variant.fields.iter().any(|field| {
+            field
+                .name
+                .as_str()
+                .starts_with(|c: char| c.is_ascii_digit())
+        });
+        let mut fields = Vec::new();
+        for field in &variant.fields {
+            let field_ty = tcx
+                .type_of(field.did)
+                .instantiate(tcx, args)
+                .skip_normalization();
+            if !field_ty.is_freeze(tcx, env)
+                || !self.program.types.cloneable_data(field_ty)
+                || self.program.types.handwritten_clone_data(field_ty)
+            {
+                return None;
+            }
+            fields.push((ident(field.name), field_ty));
+        }
+        Some((tcx.item_name(def.did()).as_str().to_string(), tuple, fields))
+    }
+
+    pub(super) fn fmt_debug_push_derived_struct(
+        &mut self,
+        buf: &str,
+        ty: ty::Ty<'tcx>,
+        value: String,
+        lines: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let Some((type_name, tuple, fields)) = self.fmt_debug_derived_struct_shape(ty) else {
+            return Ok(false);
+        };
+        let bind = self.unique_local(format!("baFmtDer{}", lines.len()));
+        lines.push(format!("let {bind} = {value}.clone()"));
+        if fields.is_empty() {
+            lines.push(format!("{buf}.push(\"{}\")", Self::fmt_escape(&type_name)));
+            return Ok(true);
+        }
+        let open = if tuple {
+            format!("{type_name}(")
+        } else {
+            format!("{type_name} {{ ")
+        };
+        lines.push(format!("{buf}.push(\"{}\")", Self::fmt_escape(&open)));
+        for (index, (field_name, field_ty)) in fields.iter().enumerate() {
+            if index > 0 {
+                lines.push(format!("{buf}.push(\", \")"));
+            }
+            if !tuple {
+                lines.push(format!(
+                    "{buf}.push(\"{}\")",
+                    Self::fmt_escape(&format!("{}: ", field_name.trim_start_matches("r#")))
+                ));
+            }
+            // Clone only immutable structural data. The derived implementation
+            // observes the field through a shared reference, so this copy is
+            // not observable; handwritten or interior-mutable clones are
+            // rejected in the shape check above.
+            self.fmt_debug_push_typed(
+                buf,
+                *field_ty,
+                format!("{bind}.{field_name}.clone()"),
+                lines,
+            )?;
+        }
+        let close = if tuple { ")" } else { " }" };
+        lines.push(format!("{buf}.push(\"{close}\")"));
+        Ok(true)
+    }
+}

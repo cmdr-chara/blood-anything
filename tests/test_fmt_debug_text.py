@@ -1,0 +1,279 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = [sys.executable, ROOT / "skills/blood-anything/scripts/ba.py", "translate", "--rustc"]
+
+SOURCE = r'''
+#[derive(Debug)]
+pub struct Pair {
+    pub text: String,
+    pub ch: char,
+    pub num: u32,
+}
+
+pub fn debug_values(s: &str, c: char, x: u32) -> String {
+    format!("{:?}|{:?}|{:?}", s, c, x)
+}
+
+pub fn debug_record(s: &str, c: char, x: u32) -> String {
+    format!("{:?}", Pair { text: s.to_string(), ch: c, num: x })
+}
+
+pub fn debug_option(s: Option<&str>, c: Option<char>) -> String {
+    format!("{:?}|{:?}", s, c)
+}
+
+pub fn debug_result(value: Result<&str, u32>, other: Result<char, u32>) -> String {
+    format!("{:?}|{:?}", value, other)
+}
+
+pub fn debug_result_nested(value: Result<(Option<&str>, ()), u32>) -> String {
+    format!("{:?}", value)
+}
+
+pub fn debug_result_effect(x: u32) -> (usize, String) {
+    let mut calls = 0usize;
+    let text = format!("{:?}", { calls += 1; if x == 0 { Ok((Some("x"), ())) } else { Err(x) } });
+    (calls, text)
+}
+
+pub fn debug_literals() -> String {
+    format!("{:?}|{:?}|{:?}", "a\n'", 'é', 7)
+}
+
+pub fn debug_effect(s: &str, c: char) -> (usize, String) {
+    let mut calls = 0usize;
+    let text = format!("{:?}|{:?}", { calls += 1; s }, { calls += 1; c });
+    (calls, text)
+}
+
+pub fn debug_sequences(words: Vec<String>, bytes: &[u8], pair: (Vec<u8>, [u8; 2])) -> String {
+    format!("{:?}|{:?}|{:?}", words, bytes, pair)
+}
+
+pub fn debug_sequence_effect(words: Vec<String>) -> (usize, String) {
+    let mut calls = 0usize;
+    let text = format!("{:?}", { calls += 1; words });
+    (calls, text)
+}
+
+pub fn debug_sequence_reuse(words: Vec<String>) -> (usize, String) {
+    let text = format!("{:?}", words);
+    (words.len(), text)
+}
+
+#[derive(Debug)]
+pub struct SeqRecord {
+    items: Vec<String>,
+    bytes: [u8; 2],
+}
+pub fn debug_seq_record(s: String) -> String {
+    format!("{:?}", SeqRecord { items: vec!["x".to_string(), s], bytes: [4, 250] })
+}
+
+#[derive(Debug)]
+pub struct CloneEffect(pub u8);
+impl Clone for CloneEffect {
+    fn clone(&self) -> CloneEffect {
+        CloneEffect(self.0 + 1)
+    }
+}
+pub fn debug_bad_clone(values: Vec<CloneEffect>) -> String {
+    format!("{values:?}")
+}
+
+pub fn debug_bad_interior(values: Vec<std::cell::Cell<u8>>) -> String {
+    format!("{values:?}")
+}
+
+pub struct MapPair(pub u32, pub u32);
+impl core::fmt::Debug for MapPair {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut map = f.debug_map();
+        map.entry(&1u32, &self.0);
+        map.entry(&2u32, &self.1);
+        map.finish()
+    }
+}
+pub fn debug_map_values(a: u32, b: u32) -> String {
+    format!("{:?}", MapPair(a, b))
+}
+
+pub struct EmptyMap;
+impl core::fmt::Debug for EmptyMap {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut map = f.debug_map();
+        map.finish()
+    }
+}
+pub fn debug_map_empty() -> String {
+    format!("{:?}", EmptyMap)
+}
+
+pub struct ReassignedMap;
+impl core::fmt::Debug for ReassignedMap {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut map = f.debug_map();
+        map = f.debug_map();
+        map.entry(&1u32, &2u32);
+        map.finish()
+    }
+}
+pub fn debug_map_reassigned() -> String {
+    format!("{:?}", ReassignedMap)
+}
+
+pub fn debug_float(x: f64) -> String {
+    format!("{x:?}")
+}
+'''
+
+RUNNER = r'''
+extern crate sample;
+fn main() {
+    let s = "a'\"\\\n\t\r\u{0}\u{7}é\u{301}\u{200d}\u{200b}🦀";
+    let c = '\0';
+    println!("{}", sample::debug_values(s, c, 42));
+    println!("{}", sample::debug_record(s, c, 42));
+    println!("{}", sample::debug_option(Some(s), Some(c)));
+    println!("{}", sample::debug_option(None, None));
+    println!("{}", sample::debug_literals());
+    println!("{}", sample::debug_result(Ok(s), Err(9)));
+    println!("{}", sample::debug_result(Err(7), Ok('x')));
+    println!("{}", sample::debug_result_nested(Ok((Some(s), ()))));
+    println!("{}", sample::debug_result_nested(Err(11)));
+    let result_effect = sample::debug_result_effect(1);
+    println!("{}|{}", result_effect.0, result_effect.1);
+    let effect = sample::debug_effect(s, c);
+    println!("{}|{}", effect.0, effect.1);
+    println!("{}", sample::debug_sequences(vec![s.to_string(), "é".to_string()], &[0, 10, 97], (vec![1, 255], [2, 3])));
+    let sequence_effect = sample::debug_sequence_effect(vec!["x".to_string(), s.to_string()]);
+    println!("{}|{}", sequence_effect.0, sequence_effect.1);
+    let sequence_reuse = sample::debug_sequence_reuse(vec!["one".to_string(), s.to_string()]);
+    println!("{}|{}", sequence_reuse.0, sequence_reuse.1);
+    println!("{}", sample::debug_seq_record(s.to_string()));
+    println!("{}", sample::debug_map_values(5, 7));
+    println!("{}", sample::debug_map_empty());
+}
+'''
+
+
+def blood_string(text: str) -> str:
+    out = []
+    for c in text:
+        code = ord(c)
+        if c == "\\":
+            out.append("\\\\")
+        elif c == '"':
+            out.append('\\"')
+        elif c == "\n":
+            out.append("\\n")
+        elif c == "\t":
+            out.append("\\t")
+        elif c == "\r":
+            out.append("\\r")
+        elif code < 32 or code in (0x7F, 0x85, 0x200B, 0x2028, 0x2029):
+            out.append(f"\\u{{{code:x}}}")
+        else:
+            out.append(c)
+    return '"' + "".join(out) + '"'
+
+
+def installed():
+    return shutil.which("rustc") and shutil.which("blood")
+
+
+@unittest.skipUnless(installed(), "requires rustc and Blood")
+class FormatDebugText(unittest.TestCase):
+    def test_unicode_debug_text_matches_rust(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "lib.rs"
+            port = root / "port"
+            source.write_text(SOURCE)
+            subprocess.run([*CLI, source, port], check=True)
+            report = json.loads((port / "translation.json").read_text())
+            blocked = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
+            self.assertEqual(blocked.get("debug_float"), "fmt debug text")
+            self.assertIsNotNone(blocked.get("debug_bad_clone"))
+            self.assertIsNotNone(blocked.get("debug_bad_interior"))
+            self.assertEqual(blocked.get("ReassignedMap_fmt_debug"), "fmt debug method")
+            for name in ["debug_values", "debug_record", "debug_option", "debug_result", "debug_result_nested", "debug_result_effect", "debug_literals", "debug_effect", "debug_sequences", "debug_sequence_effect", "debug_sequence_reuse", "debug_seq_record", "debug_map_values", "debug_map_empty"]:
+                self.assertIn(name, report["symbols"])
+
+            subprocess.run(
+                ["rustc", "--crate-type", "rlib", "--crate-name", "sample", source, "-o", root / "libsample.rlib"],
+                check=True,
+            )
+            runner = root / "runner.rs"
+            runner.write_text(RUNNER)
+            subprocess.run(
+                ["rustc", runner, "--extern", f"sample={root / 'libsample.rlib'}", "-o", root / "runner"],
+                check=True,
+            )
+            oracle = subprocess.check_output([root / "runner"], text=True).splitlines()
+            self.assertEqual(len(oracle), 17)
+
+            s = "a'\"" + "\\" + "\n\t\r\x00\x07é\u0301\u200d\u200b🦀"
+            bs = blood_string(s)
+            lines = [
+                "namespace baport",
+                "",
+                'test "debug text unicode oracle" {',
+                f"    let s = {bs}",
+                f"    assert debug_values(s.clone(), 0u32, 42u32) == {blood_string(oracle[0])}",
+                f"    assert debug_record(s.clone(), 0u32, 42u32) == {blood_string(oracle[1])}",
+                f"    assert debug_option(.Some(s.clone()), .Some(0u32)) == {blood_string(oracle[2])}",
+                f"    assert debug_option(.None, .None) == {blood_string(oracle[3])}",
+                f"    assert debug_literals() == {blood_string(oracle[4])}",
+                f"    assert debug_result(.Ok(s.clone()), .Err(9u32)) == {blood_string(oracle[5])}",
+                f"    assert debug_result(.Err(7u32), .Ok(120u32)) == {blood_string(oracle[6])}",
+                f"    assert debug_result_nested(.Ok((.Some(s.clone()), ()))) == {blood_string(oracle[7])}",
+                f"    assert debug_result_nested(.Err(11u32)) == {blood_string(oracle[8])}",
+                "}",
+                "",
+            ]
+            effect_count, effect_text = oracle[10].split("|", 1)
+            self.assertEqual(effect_count, "2")
+            lines.insert(-2, f"    assert debug_effect(s.clone(), 0u32) == (2u64, {blood_string(effect_text)})")
+            result_count, result_text = oracle[9].split("|", 1)
+            self.assertEqual(result_count, "1")
+            lines.insert(-2, f"    assert debug_result_effect(1u32) == (1u64, {blood_string(result_text)})")
+            lines.insert(-2, f'    assert debug_sequences([s.clone(), "\u00e9"], [0u8, 10u8, 97u8], ([1u8, 255u8], [2u8, 3u8])) == {blood_string(oracle[11])}')
+            sequence_count, sequence_text = oracle[12].split("|", 1)
+            self.assertEqual(sequence_count, "1")
+            lines.insert(-2, f'    assert debug_sequence_effect(["x", s.clone()]) == (1u64, {blood_string(sequence_text)})')
+            reuse_count, reuse_text = oracle[13].split("|", 1)
+            self.assertEqual(reuse_count, "2")
+            lines.insert(-2, f'    assert debug_sequence_reuse(["one", s.clone()]) == (2u64, {blood_string(reuse_text)})')
+            lines.insert(-2, f'    assert debug_seq_record(s.clone()) == {blood_string(oracle[14])}')
+            lines.insert(-2, f'    assert debug_map_values(5u32, 7u32) == {blood_string(oracle[15])}')
+            lines.insert(-2, f'    assert debug_map_empty() == {blood_string(oracle[16])}')
+            (port / "behavior.blood").write_text("\n".join(lines))
+            subprocess.run(["blood", "check"], cwd=port, check=True)
+
+            env = dict(os.environ)
+            env["BLOOD_NO_VERDICT_CACHE"] = "1"
+            env["BLOOD_DB"] = str(root / "blood-db")
+            if os.environ.get("BLOOD_CC"):
+                env["BLOOD_CC"] = os.environ["BLOOD_CC"]
+            tested = subprocess.run(
+                ["blood", "test", "--engine", "native"],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
+            self.assertIn("executed=1 passed=1", tested.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

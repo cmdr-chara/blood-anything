@@ -4,13 +4,14 @@ import argparse
 import base64
 import html
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-from ba import require, write, digest
+from ba import BLOOD_VERSION, package_manifest, require, write, digest
 from syntax_tree import parser, field, text
 
 
@@ -265,6 +266,38 @@ WebAssembly.instantiate(bytes,{}).then(({instance})=>{
     )
 
 
+def build_linux_ui(native, run):
+    # In 0.0.23 the Linux UI emits inline assembly for its optional libraries,
+    # which Clang rejects in external packages (anomalyco/blood#6534).
+    # Build the example in the official release workspace with its local UI.
+    release = "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+    root = native.parent.parent / "blood-src"
+    subprocess.run(
+        ["git", "clone", "--quiet", "--depth=1", "--branch", f"v{BLOOD_VERSION}",
+         "--no-checkout", "https://github.com/anomalyco/blood.git", root],
+        check=True, timeout=180,
+    )
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True)
+    require(head.strip() == release, "unexpected Blood release commit")
+    subprocess.run(["git", "checkout", "--quiet", "--detach", release],
+                   cwd=root, check=True, timeout=120)
+    example = root / "apps" / "counter"
+    example.mkdir()
+    shutil.copyfile(native / "app.blood", example / "app.blood")
+    # Toolchain selection belongs to the workspace. Callback grants apply
+    # only to external packages.
+    (example / "package.blood").write_text("""Package {
+    name: "counter"
+    entry: "counter.main"
+    deps: [
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.app", allow_ffi: true }
+    ]
+}
+""")
+    run(root, "build", "counter.main", "--release", "-o", native / "app")
+
+
 def generate(source, target, build_desktop, build_web, mobile=False):
     require(source.is_file() and source.stat().st_size <= 262144, "expected JSX up to 256 KiB")
     require(not target.exists() and not target.is_symlink(), "target exists")
@@ -276,27 +309,26 @@ def generate(source, target, build_desktop, build_web, mobile=False):
         native.mkdir(parents=True)
         web = stage / "web"
         web.mkdir()
-        (native / "package.blood").write_text("""Package {
- name:"counter"
- version:"0.1.0"
- entry:"counter.main"
- deps:[
- Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
- Dep { name: "ui.app", source: .Blood, allow_ffi: true }
- ]
-}
-""")
+        desktop_fields = """    entry: "counter.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+"""
+        (native / "package.blood").write_text(package_manifest("counter", desktop_fields))
         (native / "app.blood").write_text(desktop(model), encoding="utf-8")
         symbols = json.dumps(["step" + str(i) for i in range(len(model["actions"]))])
         (web / "package.blood").write_text(
-            'Package { name: "counter", version: "0.1.0", ffi: .Some { value: Ffi { symbols: '
-            + symbols
-            + " } } }\n"
+            package_manifest("counter", f"    ffi: .Some {{ value: Ffi {{ symbols: {symbols} }} }}\n")
         )
         (web / "logic.blood").write_text(transitions(model, True))
 
         def run(folder, *cmd):
-            result = subprocess.run(["blood", *cmd], cwd=folder, capture_output=True, timeout=420)
+            # Blood 0.0.23 otherwise keeps a global store per temporary package.
+            result = subprocess.run(
+                ["blood", *cmd], cwd=folder, capture_output=True, timeout=420,
+                env={**os.environ, "BLOOD_DB": str(stage.parent / (folder.name + ".db"))},
+            )
             require(
                 result.returncode == 0,
                 (result.stdout + result.stderr).decode(errors="replace")[-2400:],
@@ -329,7 +361,13 @@ def generate(source, target, build_desktop, build_web, mobile=False):
         if build_desktop:
             run(native, "pkg", "lock")
             run(native, "check")
-            run(native, "build", "--release", "-o", "app")
+            try:
+                run(native, "build", "--release", "-o", "app")
+            except ValueError as error:
+                if (sys.platform != "linux" or "UI_LINUX_DEP_LIB" not in str(error)
+                        or "GNU-style inline assembly is disabled" not in str(error)):
+                    raise
+                build_linux_ui(native, run)
         for d in (native, web):
             if (d / ".blood").is_dir():
                 shutil.rmtree(d / ".blood")
