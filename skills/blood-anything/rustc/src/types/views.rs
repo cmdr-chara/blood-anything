@@ -168,6 +168,14 @@ impl<'tcx> Types<'tcx> {
                 continue;
             }
             let optional = self.option_payload(ty);
+            // Only expose the discriminant. Neither the pointee nor the
+            // handle (including type parameters used solely by it) crosses.
+            if optional.and_then(|inner| self.rc_target(inner)).is_some() {
+                partial = true;
+                rendered.push(format!("{}: Option<()>", ident(field.name)));
+                fields.insert(field.name, None);
+                continue;
+            }
             let projected = match *ty.kind() {
                 // Only project a shared loan through a nested view, whose
                 // fields are checked at each use. A mutable loan would also
@@ -734,60 +742,61 @@ impl<'tcx> Uses<'_, 'tcx> {
                     if self.complete == Some(current) {
                         return Ok(());
                     }
-                    match self
+                    let Some(&nested) = self
                         .types
                         .views
                         .get(&current)
                         .and_then(|v| v.fields.get(&field.name))
+                    else {
+                        return Err(format!(
+                            "unavailable field {}.{field}",
+                            tcx.def_path_str(current)
+                        ));
+                    };
+                    let ty = check.expr_ty(parent);
+                    if let Some(payload) = self.types.option_payload(ty)
+                        && (nested.is_some() || self.types.rc_target(payload).is_some())
                     {
-                        None => {
-                            return Err(format!(
-                                "unavailable field {}.{field}",
-                                tcx.def_path_str(current)
-                            ));
-                        }
-                        Some(None) => {
-                            // A generic field can hide a destructor or interior
-                            // mutability at its point of use.
-                            let ty = check.expr_ty(parent);
-                            if !self.types.view_field(ty, self.env) {
-                                return Err(format!("unsupported view field {field}: {ty}"));
-                            }
+                        let Some((_, hir::Node::Expr(method))) = parents.next() else {
+                            break;
+                        };
+                        if let E::MethodCall(_, _, [], _) = method.kind
+                            && let Some(id) = check.type_dependent_def_id(method.hir_id)
+                            && self.types.is_option_method(id)
+                            && matches!(tcx.item_name(id).as_str(), "is_some" | "is_none")
+                        {
                             return Ok(());
                         }
-                        Some(Some(nested)) => {
-                            if self.types.option_payload(check.expr_ty(parent)).is_some() {
-                                let Some((_, hir::Node::Expr(method))) = parents.next() else {
-                                    break;
-                                };
-                                if let E::MethodCall(_, _, [], _) = method.kind
-                                    && let Some(id) = check.type_dependent_def_id(method.hir_id)
-                                    && self.types.is_option_method(id)
-                                    && matches!(tcx.item_name(id).as_str(), "is_some" | "is_none")
-                                {
-                                    return Ok(());
-                                }
-                                let Some((_, hir::Node::Expr(read))) = parents.next() else {
-                                    break;
-                                };
-                                if self
-                                    .types
-                                    .optional_projection(check, read)
-                                    .map(|f| f.hir_id)
-                                    != Some(parent.hir_id)
-                                {
-                                    break;
-                                }
-                                self.check_adjustments(read)?;
-                                self.optional_projection = true;
-                                current = *nested;
-                                child = read.hir_id;
-                                continue;
-                            }
-                            self.shared_projection |= check.expr_ty(parent).is_ref();
-                            current = *nested;
+                        let Some(nested) = nested else {
+                            return Err(format!("only presence is available for {field}"));
+                        };
+                        let Some((_, hir::Node::Expr(read))) = parents.next() else {
+                            break;
+                        };
+                        if self
+                            .types
+                            .optional_projection(check, read)
+                            .map(|f| f.hir_id)
+                            != Some(parent.hir_id)
+                        {
+                            break;
                         }
+                        self.check_adjustments(read)?;
+                        self.optional_projection = true;
+                        current = nested;
+                        child = read.hir_id;
+                        continue;
                     }
+                    let Some(nested) = nested else {
+                        // A generic field can hide a destructor or interior
+                        // mutability at its point of use.
+                        if !self.types.view_field(ty, self.env) {
+                            return Err(format!("unsupported view field {field}: {ty}"));
+                        }
+                        return Ok(());
+                    };
+                    self.shared_projection |= ty.is_ref();
+                    current = nested;
                 }
                 E::Unary(hir::UnOp::Deref, inner) if check.expr_ty(inner).is_ref() => {}
                 _ if self.types.rc_projection(check, parent).is_some() => {
