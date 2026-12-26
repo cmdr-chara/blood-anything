@@ -11739,6 +11739,51 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("({text}[0..{at}].clone(), {text}[{at}..].clone())"),
             ]));
         }
+        // starts_with compares a finite prefix in order. Scalar equality uses the same IEEE/bitwise
+        // rules in both languages; keeping the inputs in locals preserves
+        // receiver-then-argument evaluation and repeats no input effect.
+        if name == "starts_with"
+            && let [prefix] = args
+            && self.inherent_slice_method(id, &["starts_with"])
+        {
+            let element_of = |ty: Ty<'tcx>| match ty.kind() {
+                ty::Slice(elem) | ty::Array(elem, _) => Some(*elem),
+                ty::Adt(def, params) if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
+                    Some(params.type_at(0))
+                }
+                _ => None,
+            };
+            let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+            let prefix_ty = self.check.expr_ty(prefix).peel_refs();
+            let Some(elem) = element_of(receiver_ty) else {
+                return Err("starts_with receiver".into());
+            };
+            let Some(prefix_elem) = element_of(prefix_ty) else {
+                return Err("starts_with prefix".into());
+            };
+            let scalar = |elem: Ty<'tcx>| {
+                elem.is_numeric() && !wide_int(elem) || elem.is_bool() || elem.is_char()
+            };
+            if elem != prefix_elem || !scalar(elem) {
+                return Err("starts_with element".into());
+            }
+            let suffix = e.hir_id.local_id.as_u32();
+            let source = self.unique_local(format!("baStartsSource{suffix}"));
+            let needle = self.unique_local(format!("baStartsNeedle{suffix}"));
+            let at = self.unique_local(format!("baStartsAt{suffix}"));
+            let result = self.unique_local(format!("baStartsResult{suffix}"));
+            let mut lines = vec![
+                format!("let {source} = {}", self.expr(receiver)?),
+                format!("let {needle} = {}", self.expr(prefix)?),
+                format!("let {result} = {needle}.len() <= {source}.len()"),
+                format!("let {at}: u64 = 0"),
+                format!(
+                    "while {result} && {at} < {needle}.len() {{ if {source}[{at}] != {needle}[{at}] {{ {result} = false }}; {at} = {at} + 1 }}"
+                ),
+            ];
+            lines.push(result);
+            return Ok(block(&lines));
+        }
         // copy_within is a memmove inside one slice. Materializing the source
         // span before any write is exactly memmove semantics for overlapping
         // spans and is unchanged for disjoint spans. rustc's Copy proof makes
