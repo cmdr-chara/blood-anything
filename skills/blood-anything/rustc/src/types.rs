@@ -1172,6 +1172,12 @@ impl<'tcx> Types<'tcx> {
             ty::Adt(def, args) => {
                 let tcx = self.tcx;
                 let id = def.did();
+                if let Some(element) = self.slice_iter_element(ty) {
+                    return self.cloneable_data_at(element, depth + 1, visiting, shared_cycle);
+                }
+                if let Some(inner) = self.enumerate_inner(ty) {
+                    return self.cloneable_data_at(inner, depth + 1, visiting, shared_cycle);
+                }
                 if def.is_phantom_data() {
                     return true;
                 }
@@ -1908,6 +1914,13 @@ impl<'tcx> Types<'tcx> {
                 if tcx.is_diagnostic_item(sym::Cell, id) && args.type_at(0).is_primitive() {
                     return self.blood(args.type_at(0));
                 }
+                if let Some(element) = self.slice_iter_element(ty) {
+                    if wide_int(element) || !self.cloneable_data(element) {
+                        return Err(format!("slice iterator element {element}"));
+                    }
+                    let element = self.blood(element)?;
+                    return Ok(format!("(Vec<{element}>, (u64, u64))"));
+                }
                 if self.vec_into_iter(ty) {
                     return Ok(format!("Vec<{}>", self.blood(args.type_at(0))?));
                 }
@@ -1985,6 +1998,10 @@ impl<'tcx> Types<'tcx> {
                         }
                         let Some(arg) = arg.as_type() else { continue };
                         if arg.walk().any(|a| a.as_type().is_some_and(|t| t.is_ref())) {
+                            if self.slice_iter_element(arg).is_some() {
+                                params.push(self.blood(arg)?);
+                                continue;
+                            }
                             if matches!(arg.kind(), ty::Ref(..))
                                 && self.snapshot_borrowed_data(arg)
                                 && (self.owns_params(id) || self.tree_wrapper(id))
@@ -1993,6 +2010,10 @@ impl<'tcx> Types<'tcx> {
                                 continue;
                             }
                             return Err(format!("borrowed generic argument {arg}"));
+                        }
+                        if self.slice_iter_element(arg).is_some() {
+                            params.push(self.blood(arg)?);
+                            continue;
                         }
                         let regionful = arg.walk().any(|part| {
                             part.as_region()
@@ -2149,6 +2170,45 @@ impl<'tcx> Types<'tcx> {
             if self.tcx.is_diagnostic_item(sym::Arc, def.did())
                 && args.type_at(0).is_str()
                 && self.global_allocator(args))
+    }
+
+    // A shared slice iterator is represented as a snapshot of the immutable
+    // slice plus its half-open cursor. The exact std type is recognized by
+    // crate and canonical path; user types with the same path in another
+    // crate do not match. Interior mutability or non-cloneable elements are
+    // rejected by the representation gate at use sites.
+    pub fn slice_iter_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        let path = self.tcx.def_path_str(def.did());
+        if self.tcx.crate_name(def.did().krate).as_str() == "core"
+            && matches!(path.as_str(), "std::slice::Iter" | "core::slice::Iter")
+        {
+            args.types().next()
+        } else {
+            None
+        }
+    }
+
+    // The standard Enumerate adapter exposes the inner iterator as its first
+    // type argument. Pairing it with the slice snapshot above is a concrete
+    // state representation, not a structurally guessed user type.
+    pub fn enumerate_inner(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if self.tcx.crate_name(def.did().krate).as_str() != "core"
+            || !matches!(self.tcx.def_path_str(def.did()).as_str(), "std::iter::Enumerate" | "core::iter::Enumerate")
+        {
+            return None;
+        }
+        args.types().next()
+    }
+
+    pub fn enumerate_slice_iter_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        self.enumerate_inner(ty)
+            .and_then(|inner| self.slice_iter_element(inner))
     }
 
     pub fn integer_range(&self, ty: Ty<'tcx>) -> bool {

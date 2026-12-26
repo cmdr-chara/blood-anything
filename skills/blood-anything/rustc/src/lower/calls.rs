@@ -7832,6 +7832,27 @@ impl<'tcx> Lower<'_, 'tcx> {
         if args.is_empty() && self.text_conversion(id, receiver, self.check.expr_ty(e)) {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
         }
+        if args.is_empty()
+            && name == "iter"
+            && let Some(code) = self.slice_iter_snapshot(e, receiver)?
+        {
+            return Ok(code);
+        }
+        if args.is_empty()
+            && name == "enumerate"
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Iterator))
+            && self
+                .program
+                .types
+                .enumerate_slice_iter_element(self.check.expr_ty(e))
+                .is_some()
+        {
+            let output = self.ty(self.check.expr_ty(e))?;
+            let iter = self.expr(receiver)?;
+            return Ok(format!("{output} {{ iter: {iter}, count: 0u64 }}"));
+        }
         if let Some(tr) = dynamic(ty) {
             return self.dispatch(tr, id, &all, false);
         }
@@ -7919,12 +7940,24 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && tcx.crate_name(tr.krate).as_str() == "core"
                     && tcx.item_name(tr).as_str() == "DoubleEndedIterator")
         }) {
-            let local_impl = self
-                .resolved(id, self.check.node_args(e.hir_id))
-                .0
-                .is_local();
-            if !local_impl {
-                return self.reduce(e, receiver, name, args);
+            let (iterator_target, iterator_types) =
+                self.resolved(id, self.check.node_args(e.hir_id));
+            if !iterator_target.is_local() {
+                let reduced = self.reduce(e, receiver, name, args);
+                if reduced.is_ok() {
+                    return reduced;
+                }
+                if let Ok(Some(code)) =
+                    self.external_mir_call(iterator_target, iterator_types, e, &all)
+                {
+                    return Ok(code);
+                }
+                if let Ok(Some(code)) =
+                    self.external_mir_mut_call(iterator_target, iterator_types, e, &all)
+                {
+                    return Ok(code);
+                }
+                return reduced;
             }
         }
         if name == "into"
@@ -9929,10 +9962,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                     );
                 }
             }
-            if !target.is_local()
-                && let Some(code) = self.external_mir_call(target, types, e, &all)?
-            {
-                return Ok(code);
+            if !target.is_local() {
+                if let Some(code) = self.external_mir_call(target, types, e, &all)? {
+                    return Ok(code);
+                }
+                if let Some(code) = self.external_mir_mut_call(target, types, e, &all)? {
+                    return Ok(code);
+                }
             }
             return Err(format!("method {}", tcx.def_path_str(id)));
         }

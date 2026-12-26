@@ -2659,6 +2659,148 @@ impl<'tcx> Lower<'_, 'tcx> {
         true
     }
 
+    // Construct the owned snapshot state of a shared slice iterator. While
+    // that iterator exists Rust forbids mutation of the slice owner, so the
+    // snapshot observes exactly the same elements as the original borrow.
+    pub(super) fn slice_iter_snapshot(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let Some(element) = self
+            .program
+            .types
+            .slice_iter_element(self.check.expr_ty(e))
+        else {
+            return Ok(None);
+        };
+        if wide_int(element) || !self.program.types.cloneable_data(element) {
+            return Ok(None);
+        }
+        let element_ty = self.ty(element)?;
+        let source_ty = self.check.expr_ty(receiver).peel_refs();
+        let source = self.expr(receiver)?;
+        let snapshot = match *source_ty.kind() {
+            ty::Adt(def, _) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                format!("({source}).clone()")
+            }
+            ty::Slice(_) | ty::Array(..) => format!("((({source}).clone())[..]).to_vec()"),
+            _ => return Ok(None),
+        };
+        let n = e.hir_id.local_id.as_u32();
+        let data = self.unique_local(format!("baSliceData{n}"));
+        let len = self.unique_local(format!("baSliceLen{n}"));
+        Ok(Some(block(&[
+            format!("let {data}: Vec<{element_ty}> = {snapshot}"),
+            format!("let {len}: u64 = {data}.len()"),
+            format!("({data}, (0u64, {len}))"),
+        ])))
+    }
+
+    // State machine operations of the standard Enumerate adapter when its
+    // inner iterator is an immutable slice snapshot. `count` is the number of
+    // front advances and the inner cursor is half-open, which is exactly the
+    // observable state of the std adapter for a finite shared slice.
+    fn enumerate_slice_terminal(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
+        if !matches!(name, "next" | "next_back" | "size_hint") {
+            return Ok(None);
+        }
+        let recv_ty = self.check.expr_ty(recv).peel_refs();
+        let Some(element) = self.program.types.enumerate_slice_iter_element(recv_ty) else {
+            return Ok(None);
+        };
+        if wide_int(element) || !self.program.types.cloneable_data(element) {
+            return Ok(None);
+        }
+        let n = recv.hir_id.local_id.as_u32();
+        if name == "size_hint" {
+            if !args.is_empty() {
+                return Ok(None);
+            }
+            let base = self.expr(recv)?;
+            let start = self.unique_local(format!("baEnumStart{n}"));
+            let end = self.unique_local(format!("baEnumEnd{n}"));
+            let remaining = self.unique_local(format!("baEnumRemaining{n}"));
+            return Ok(Some(block(&[
+                format!("let {start}: u64 = {base}.iter.1.0"),
+                format!("let {end}: u64 = {base}.iter.1.1"),
+                format!(
+                    "let {remaining}: u64 = if {start} >= {end} {{ 0u64 }} else {{ {end} - {start} }}"
+                ),
+                format!("({remaining}, Option<u64>.Some({remaining}))"),
+            ])));
+        }
+        if !args.is_empty()
+            || !matches!(
+                self.check.expr_ty_adjusted(recv).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            )
+        {
+            return Ok(None);
+        }
+        let mut lines = Vec::new();
+        let place = if let Some(place) = self.exclusive_place(recv, &mut lines)? {
+            place
+        } else {
+            if self.check.expr_ty(recv).is_ref() {
+                return Ok(None);
+            }
+            let temporary = self.unique_local(format!("baEnumTemporary{n}"));
+            lines.push(format!(
+                "let {temporary}: {} = {}",
+                self.ty(recv_ty)?,
+                self.expr(recv)?
+            ));
+            temporary
+        };
+        let start = format!("{place}.iter.1.0");
+        let end = format!("{place}.iter.1.1");
+        let data = format!("{place}.iter.0");
+        let read = |index: String| {
+            let read = format!("({data})[{index}]");
+            if self.program.types.is_copy(element) {
+                read
+            } else {
+                format!("({read}).clone()")
+            }
+        };
+        let result = match name {
+            "next" => {
+                let value = self.unique_local(format!("baEnumValue{n}"));
+                let index = self.unique_local(format!("baEnumIndex{n}"));
+                let item = self.ty(element)?;
+                format!(
+                    "if {start} >= {end} {{ Option<(u64, {item})>.None }} else {{ let {value}: {item} = {}
+    {start} += 1
+    let {index}: u64 = {place}.count
+    {place}.count += 1
+    Option<(u64, {item})>.Some(({index}, {value})) }}",
+                    read(start.clone())
+                )
+            }
+            "next_back" => {
+                let value = self.unique_local(format!("baEnumValue{n}"));
+                let index = self.unique_local(format!("baEnumIndex{n}"));
+                let item = self.ty(element)?;
+                format!(
+                    "if {start} >= {end} {{ Option<(u64, {item})>.None }} else {{ {end} -= 1
+    let {value}: {item} = {}
+    let {index}: u64 = {place}.count + ({end} - {start})
+    Option<(u64, {item})>.Some(({index}, {value})) }}",
+                    read(end.clone())
+                )
+            }
+            _ => return Ok(None),
+        };
+        lines.push(result);
+        Ok(Some(block(&lines)))
+    }
+
     // State machine operations of the primitive unsigned integer range
     // iterator. The range itself is already represented as its `(start, end)`
     // payload, so advancing it is exact when the receiver is an exclusive
@@ -2829,6 +2971,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         if let ("rfind", [predicate]) = (name, args) {
             return self.reverse_find(e, recv, predicate);
+        }
+        if let Some(value) = self.enumerate_slice_terminal(recv, name, args)? {
+            return Ok(value);
         }
         if let Some(value) = self.integer_range_terminal(recv, name, args)? {
             return Ok(value);
