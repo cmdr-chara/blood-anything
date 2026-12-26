@@ -1057,6 +1057,19 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     {
                         self.iterator_cursors.insert(param.index);
                     }
+                    // Extend's contract requires the input to be an
+                    // IntoIterator. The consuming implementation needs that
+                    // witness state even though the trait method receiver is
+                    // already concrete.
+                    if self.tcx.item_name(method).as_str() == "extend"
+                        && self.tcx.item_name(tr).as_str() == "Extend"
+                        && self.tcx.crate_name(tr.krate).as_str() == "core"
+                        && let [input] = args
+                        && let ty::Param(param) = self.check.expr_ty(input).kind()
+                        && let Some(into_iter) = self.tcx.get_diagnostic_item(rustc_span::sym::IntoIterator)
+                    {
+                        self.uses.insert((into_iter, param.index));
+                    }
                     let native_comparison = self.native_comparison(tr, ty);
                     if native_comparison.is_some() {
                         if let ty::Param(param) = ty.peel_refs().kind() {

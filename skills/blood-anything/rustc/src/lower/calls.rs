@@ -3320,6 +3320,87 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{callback}({})", operands.join(", ")))
     }
 
+    // Extending an ordered map is exactly ordered insertion of every item
+    // in iteration order. As with FromIterator, the generic input is consumed
+    // through its own IntoIterator state so custom iteration effects and
+    // duplicate replacement stay observable.
+    fn ordered_map_extend(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        input: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let map = self.check.expr_ty(receiver).peel_refs();
+        let Some((key, value)) = self.program.types.tree_map_parts(map) else {
+            return Err("ordered map extend target".into());
+        };
+        let source_ty = self.check.expr_ty(input);
+        let into_trait = self
+            .tcx
+            .get_diagnostic_item(sym::IntoIterator)
+            .ok_or("IntoIterator")?;
+        let item_assoc = self
+            .tcx
+            .associated_items(into_trait)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "Item")
+            .map(|item| item.def_id)
+            .ok_or("IntoIterator::Item")?;
+        let projection = Ty::new_projection(
+            self.tcx,
+            ty::IsRigid::No,
+            item_assoc,
+            self.tcx.mk_args(&[source_ty.into()]),
+        );
+        let element = self
+            .tcx
+            .try_normalize_erasing_regions(
+                ty::TypingEnv::post_analysis(self.tcx, self.id),
+                ty::Unnormalized::new_wip(projection),
+            )
+            .map_err(|_| "unresolved ordered map extend item")?;
+        let ty::Tuple(fields) = element.kind() else {
+            return Err("ordered map extend item".into());
+        };
+        if fields.len() != 2 || fields[0] != key || fields[1] != value {
+            return Err("ordered map extend item".into());
+        }
+        let ordered_key = key.is_integral()
+            || key.is_bool()
+            || key.is_char()
+            || key.is_str()
+            || key
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::String));
+        let borrowed = [key, value].iter().any(|part| {
+            part.walk()
+                .any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))
+        });
+        if !ordered_key || wide_int(key) || borrowed {
+            return Err("ordered map extend item".into());
+        }
+        let mut setup = Vec::new();
+        let Some(place) = self.exclusive_place(receiver, &mut setup)? else {
+            return Err("ordered map extend receiver".into());
+        };
+        let Some((_state, next_call)) =
+            self.opaque_iterator_source(input, source_ty, &mut setup)?
+        else {
+            return Err("ordered map extend source".into());
+        };
+        let n = e.hir_id.local_id.as_u32();
+        let item = self.unique_local(format!("baExtendItem{n}"));
+        let step = self.ordered_map_insert_step(key, value, &place, &item, n)?;
+        setup.push(format!(
+            "while true {}",
+            block(&[format!(
+                "match {next_call} {{ .Some({item}) => {step}, .None => break }}"
+            )])
+        ));
+        setup.push("()".into());
+        Ok(block(&setup))
+    }
+
     // The standard ordered-map FromIterator implementation inserts every
     // item in iteration order. For a generic IntoIterator input, consume the
     // exact witness state and reuse the ordered insertion step; custom map
@@ -9375,6 +9456,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         // and immutable strings, and cloneable data is cloned per element,
         // which matches extend exactly for data elements. The receiver must
         // be an exclusive place so the pushes land on the original vector.
+        if extend
+            && let [source_arg] = args
+            && self.program.types.tree_map(ty)
+        {
+            return self.ordered_map_extend(e, receiver, source_arg);
+        }
         if extend && let [source_arg] = args {
             let recv_ty = ty.peel_refs();
             let element = match recv_ty.kind() {

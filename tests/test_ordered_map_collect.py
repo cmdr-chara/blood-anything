@@ -77,6 +77,25 @@ impl Ord for CustomKey {
 pub fn custom_keyed<T: IntoIterator<Item = (CustomKey, u32)>>(iter: T) -> BTreeMap<CustomKey, u32> {
     FromIterator::from_iter(iter)
 }
+
+pub fn extend_plain<T: IntoIterator<Item = (String, u32)>>(map: &mut BTreeMap<String, u32>, iter: T) {
+    map.extend(iter)
+}
+pub fn extend_table<T: IntoIterator<Item = (String, u32)>>(table: &mut Table, iter: T) {
+    table.map.extend(iter)
+}
+pub fn extend_custom_key<T: IntoIterator<Item = (CustomKey, u32)>>(map: &mut BTreeMap<CustomKey, u32>, iter: T) {
+    map.extend(iter)
+}
+
+impl<'a> IntoIterator for &'a TextSource {
+    type Item = (String, u32);
+    type IntoIter = TextStream;
+    fn into_iter(self) -> TextStream { TextStream { index: self.start + 10 } }
+}
+pub fn extend_borrowed(map: &mut BTreeMap<String, u32>, iter: &TextSource) {
+    map.extend(iter)
+}
 """
 
 
@@ -108,10 +127,14 @@ class OrderedMapCollect(unittest.TestCase):
                 "collect_shifted",
                 "direct_map",
                 "Table_from_iter",
+                "extend_plain",
+                "extend_table",
             ):
                 self.assertIsNone(items[name]["todo"], name)
             self.assertEqual(items["collect_custom"]["todo"], "collect target")
             self.assertEqual(items["custom_keyed"]["todo"], "ordered map from_iter item")
+            self.assertEqual(items["extend_custom_key"]["todo"], "ordered map extend item")
+            self.assertEqual(items["extend_borrowed"]["todo"], "ordered map extend source")
             generated = (port / "port.blood").read_text()
             self.assertIn("impl BaTrait_std_iter_IntoIterator<(str, u32), TextStream> for TextSource", generated)
             self.assertIn("let baAcc", generated)
@@ -133,6 +156,14 @@ test "ordered collect direct generic" {
     assert direct_map<TextStream, TextSource>(TextSource { start: 4u32 }) == []
     let direct_table = Table_from_iter<TextStream, TextSource>(TextSource { start: 0u32 })
     assert direct_table.map == [("a", 3u32), ("b", 4u32)]
+    let extended: std.Vec<(str, u32)> = [("a", 1u32), ("b", 1u32)]
+    extend_plain<TextStream, TextSource>(mut extended, TextSource { start: 0u32 })
+    assert extended == [("a", 3u32), ("b", 4u32)]
+    let table_extend = Table { map: [("a", 1u32), ("b", 1u32)] }
+    extend_table<TextStream, TextSource>(mut table_extend, TextSource { start: 0u32 })
+    assert table_extend.map == [("a", 3u32), ("b", 4u32)]
+    extend_table<TextStream, TextSource>(mut table_extend, TextSource { start: 4u32 })
+    assert table_extend.map == [("a", 3u32), ("b", 4u32)]
 }
 """)
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
@@ -168,11 +199,20 @@ fn main() {
     let direct_empty = direct_map(TextSource { start: 4 });
     let direct_table = <Table as FromIterator<_>>::from_iter(TextSource { start: 0 });
     println!("{} {} {} {} {}", direct["a"], direct["b"], direct_empty.len(), direct_table.map["a"], direct_table.map["b"]);
+    let mut extended = BTreeMap::from([
+        ("a".to_string(), 1u32),
+        ("b".to_string(), 1u32),
+    ]);
+    extend_plain(&mut extended, TextSource { start: 0 });
+    println!("{} {}", extended["a"], extended["b"]);
+    let mut table_extend = Table { map: extended.clone() };
+    extend_table(&mut table_extend, TextSource { start: 4 });
+    println!("{} {} {}", table_extend.map.len(), table_extend.map["a"], table_extend.map["b"]);
 }
 """)
             binary = root / "oracle-bin"
             subprocess.run(["rustc", "--edition", "2024", oracle, "-o", binary], check=True, capture_output=True)
-            self.assertEqual(subprocess.check_output([binary], text=True), "2 3\n2 3\n23 24 2 0\n3 4 0 3 4\n")
+            self.assertEqual(subprocess.check_output([binary], text=True), "2 3\n2 3\n23 24 2 0\n3 4 0 3 4\n3 4\n2 3 4\n")
 
             check = subprocess.run(
                 ["blood", "--db", str(root / "check-db"), "check", "--json", "--all-errors", "port.blood"],
@@ -283,6 +323,25 @@ test "serde direct map from_iter sorted duplicate keys" {
     let empty = map__Map_alloc__string__String__value__Value__from_iter<RawPairStream, RawPairSource>(RawPairSource { start: 3u64 })
     assert empty.map.len() == 0
 }
+
+test "serde direct map extend sorted duplicate keys" {
+    let initial: std.Vec<(str, Value)> = [
+        ("a", Value.Bool { field0: true }),
+        ("z", Value.Bool { field0: true }),
+    ]
+    let target = Map { map: initial }
+    map__Map_alloc__string__String__value__Value__extend<RawPairStream, RawPairSource>(mut target, RawPairSource { start: 0u64 })
+    assert target.map.len() == 3
+    assert target.map[0].0 == "a"
+    assert target.map[1].0 == "b"
+    assert target.map[2].0 == "z"
+    assert match target.map[0].1 { .Bool { field0: value } => !value, _ => false }
+    assert match target.map[1].1 { .Bool { field0: value } => !value, _ => false }
+    assert match target.map[2].1 { .Bool { field0: value } => value, _ => false }
+    map__Map_alloc__string__String__value__Value__extend<RawPairStream, RawPairSource>(mut target, RawPairSource { start: 3u64 })
+    assert target.map.len() == 3
+    assert target.map[0].0 == "a"
+}
 """)
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             runtime = subprocess.run(
@@ -293,7 +352,7 @@ test "serde direct map from_iter sorted duplicate keys" {
                 env=env,
             )
             self.assertEqual(runtime.returncode, 0, runtime.stdout + runtime.stderr)
-            self.assertIn("passed=2", runtime.stdout + runtime.stderr)
+            self.assertIn("passed=3", runtime.stdout + runtime.stderr)
 
             oracle_dir = root / "oracle"
             (oracle_dir / "src").mkdir(parents=True)
@@ -361,6 +420,17 @@ fn main() {
     let direct_second = direct_entries[1].0 == "b" && matches!(direct_entries[1].1, serde_json::Value::Bool(false));
     let direct_empty = <serde_json::Map<String, serde_json::Value> as FromIterator<(String, serde_json::Value)>>::from_iter(RawPairSource { start: 3 });
     println!("{} {} {} {}", direct.len(), direct_first, direct_second, direct_empty.len());
+    let mut target = serde_json::Map::new();
+    target.insert("a".to_string(), serde_json::Value::Bool(true));
+    target.insert("z".to_string(), serde_json::Value::Bool(true));
+    target.extend(RawPairSource { start: 0 });
+    let target_entries: Vec<_> = target.iter().collect();
+    let before_len = target_entries.len();
+    let target_first = target_entries[0].0 == "a" && matches!(target_entries[0].1, serde_json::Value::Bool(false));
+    let target_second = target_entries[1].0 == "b" && matches!(target_entries[1].1, serde_json::Value::Bool(false));
+    let target_third = target_entries[2].0 == "z" && matches!(target_entries[2].1, serde_json::Value::Bool(true));
+    target.extend(RawPairSource { start: 3 });
+    println!("{} {} {} {} {}", target.len(), target_first, target_second, target_third, before_len);
 }
 """)
             oracle_run = subprocess.run(
@@ -369,7 +439,7 @@ fn main() {
                 text=True,
             )
             self.assertEqual(oracle_run.returncode, 0, oracle_run.stdout + oracle_run.stderr)
-            self.assertEqual(oracle_run.stdout, "2 true true 0\n2 true true 0\n")
+            self.assertEqual(oracle_run.stdout, "2 true true 0\n2 true true 0\n3 true true true 3\n")
 
 
 if __name__ == "__main__":
