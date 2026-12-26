@@ -407,10 +407,10 @@ const STRIP_PREFIX: &str = "fn baStripPrefix(s: str, by: str) -> Option<str> {
     if s.starts_with(by) { .Some((s[by.len()..]).clone()) } else { .None }
 }";
 
-const EDGE_CHAR: &str = "fn baEdgeChar(s: str, set: [u32], last: bool) -> bool {
+const EDGE_BY: &str = "fn baEdgeBy(s: str, last: bool, by: u32 -> bool) -> bool {
     if s.len() == 0 { return false }
     let at: u64 = if last { std.text.floor_char_boundary(s, s.len() - 1) } else { 0 }
-    baCharIn(set, std.text.scalar_at(s, at))
+    by(std.text.scalar_at(s, at))
 }";
 
 const STRIP_PREFIX_CHARS: &str = "fn baStripPrefixChars(s: str, set: [u32]) -> Option<str> {
@@ -443,10 +443,10 @@ const COUNT_MATCHES_CHARS: &str = "fn baCountMatchesChars(s: str, set: [u32]) ->
     n
 }";
 
-const FIND_CHARS: &str = "fn baFindChars(s: str, set: [u32]) -> Option<u64> {
+const FIND_BY: &str = "fn baFindBy(s: str, by: u32 -> bool) -> Option<u64> {
     let at: u64 = 0
     for c in s.chars() {
-        if baCharIn(set, c) { return .Some(at) }
+        if by(c) { return .Some(at) }
         at += baCharWidth(c)
     }
     .None
@@ -669,10 +669,10 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baReplaceChars" => &[CHAR_IN, REPLACE_CHARS],
         "baStripPrefix" => &[STRIP_PREFIX],
         "baStripPrefixChars" => &[CHAR_IN, CHAR_WIDTH, STRIP_PREFIX_CHARS],
-        "baEdgeChar" => &[CHAR_IN, EDGE_CHAR],
+        "baEdgeBy" => &[EDGE_BY],
         "baStripSuffix" => &[STRIP_SUFFIX],
         "baStripSuffixChars" => &[CHAR_IN, STRIP_SUFFIX_CHARS],
-        "baFindChars" => &[CHAR_IN, CHAR_WIDTH, FIND_CHARS],
+        "baFindBy" => &[CHAR_WIDTH, FIND_BY],
         "baCountMatches" => &[COUNT_MATCHES],
         "baCountMatchesChars" => &[CHAR_IN, COUNT_MATCHES_CHARS],
         "baRfindChars" => &[CHAR_IN, RFIND_CHARS],

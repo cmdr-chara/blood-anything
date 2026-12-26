@@ -40,7 +40,7 @@ pub fn probe(x: u32) -> u64 {
     let hit = str::contains(s, &[c, '𐀀']);
     (i + 16 * j + 2048 * signed(s) as usize + 4096 * hit as usize) as u64
 }
-pub fn predicate(s: &str) -> Option<usize> { s.find(|c| c == 'X') }
+pub fn predicate(s: &str, x: char) -> Option<usize> { s.find(|c| c == x) }
 pub fn other(s: &str) -> bool { s.contains(char::is_numeric) }
 """, """
 test "first UTF-8 byte position and empty character sets" {
@@ -204,7 +204,7 @@ pub fn probe(x: u32) -> u64 {
     (edges(s, &[c, '𐀀', c]) + 4 * a as usize + 8 * b as usize + 16 * rebound(s) as usize) as u64
 }
 pub fn left(s: &str) -> bool { s.starts_with(char::is_numeric) }
-pub fn right(s: &str) -> bool { s.ends_with(|c| c == 'x') }
+pub fn right(s: &str, x: char) -> bool { s.ends_with(move |c| c == x) }
 """, """
 test "check one scalar at either edge" {
     assert edges("", [0]) == 0 && edges("a", []) == 0
@@ -212,6 +212,33 @@ test "check one scalar at either edge" {
     assert edges("𐀀a", [65536]) == 1 && edges("a𐀀", [65536]) == 2
 }
 """, ["left", "right"])
+
+    def test_pure_search_predicates(self):
+        self.translate(r"""
+pub fn index(s: &str) -> usize {
+    s.find(|c: char| c.is_whitespace() || c == '>' || c == '/' || c == '=').unwrap_or(s.len())
+}
+pub fn probe(x: u32) -> u64 {
+    let s = match x % 8 {
+        0 => "", 1 => "a>", 2 => "𐀀\u{2003}e", 3 => "7.2E", 4 => ".雪", 5 => "e/X",
+        6 => "é=4", _ => "9.\0"
+    };
+    let a = s.starts_with(|c: char| c.is_ascii_digit() || c == '.');
+    let b = s.contains(|c: char| c.is_ascii_alphabetic() && !matches!(c, 'e' | 'E'));
+    let c = s.ends_with(|c| c == '雪' || c == '\0');
+    (index(s) + 16 * a as usize + 32 * b as usize + 64 * c as usize) as u64
+}
+pub fn effect(s: &str) -> bool {
+    let mut n = 0;
+    s.contains(|_| { n += 1; n > 1 })
+}
+pub fn partial(s: &str) -> bool { s.starts_with(|_| panic!()) }
+""", """
+test "predicate search returns UTF-8 byte indices" {
+    assert index("é/") == 2 && index("𐀀　x") == 4
+    assert index("") == 0 && index("abc") == 3
+}
+""", ["effect", "partial"])
 
     def test_replace_sets(self):
         self.translate(r"""
