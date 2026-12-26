@@ -6843,6 +6843,160 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(code?))
     }
 
+    // Only inline a local, statically dispatched projection whose entire
+    // body is `self`. A method named as_any can have effects or expose a
+    // different object. Keep the evaluation of the receiver itself.
+    fn any_projection(&self, expr: &'tcx Expr<'tcx>) -> Option<(&'tcx Expr<'tcx>, Ty<'tcx>)> {
+        let tcx = self.tcx;
+        match expr.kind {
+            E::Cast(source, _) => {
+                let ty::Ref(_, actual, hir::Mutability::Not) = *self.check.expr_ty(source).kind()
+                else {
+                    return None;
+                };
+                Some((source, actual))
+            }
+            E::MethodCall(_, source, [], _) => {
+                let id = self.check.type_dependent_def_id(expr.hir_id)?;
+                let target = self.resolve(id, expr.hir_id);
+                if !target.is_local()
+                    || tcx.item_name(target).as_str() != "as_any"
+                    || tcx.generics_of(target).count() != 0
+                {
+                    return None;
+                }
+                let sig = normalized_signature(tcx, Key::original(target)).ok()?;
+                let ty::Ref(_, actual, hir::Mutability::Not) = *sig.inputs().first()?.kind() else {
+                    return None;
+                };
+                let body = tcx.hir_maybe_body_owned_by(target.expect_local())?;
+                if let [param] = body.params
+                    && let PatKind::Binding(_, key, _, None) = param.pat.kind
+                    && let E::Block(block, None) = body.value.kind
+                    && block.stmts.is_empty()
+                    && let E::Path(hir::QPath::Resolved(_, path)) = block.expr?.kind
+                    && path.res == Res::Local(key)
+                    && self.check.expr_ty(source).peel_refs() == actual
+                {
+                    return Some((source, actual));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    // A field may have been selected through an implicit user Deref,
+    // including inside a block evaluating the operand of an explicit cast.
+    fn any_source_has_custom_deref(&self, source: &'tcx Expr<'tcx>) -> bool {
+        struct Scan<'tcx> {
+            check: &'tcx TypeckResults<'tcx>,
+            found: bool,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for Scan<'tcx> {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                if self
+                    .check
+                    .expr_adjustments(e)
+                    .iter()
+                    .any(|adj| matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_))))
+                    || matches!(e.kind, E::Unary(UnOp::Deref, x) if !self.check.expr_ty(x).is_ref())
+                {
+                    self.found = true;
+                } else {
+                    intravisit::walk_expr(self, e);
+                }
+            }
+        }
+        let mut scan = Scan {
+            check: self.check.raw,
+            found: false,
+        };
+        intravisit::Visitor::visit_expr(&mut scan, source);
+        scan.found
+    }
+
+    // Fuse downcast_ref only with consumers that never expose the address.
+    // The source and target are Rust types, before e.g. usize becomes u64.
+    fn static_any(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        id: DefId,
+        name: &str,
+    ) -> Result<Option<String>, String> {
+        let tcx = self.tcx;
+        let (query, erased, method) = if name == "is" {
+            (e, receiver, id)
+        } else if let E::MethodCall(_, erased, [], _) = receiver.kind
+            && let Some(method) = self.check.type_dependent_def_id(receiver.hir_id)
+            && tcx.item_name(method).as_str() == "downcast_ref"
+            && self.is_option_method(id)
+        {
+            (receiver, erased, method)
+        } else {
+            return Ok(None);
+        };
+        if tcx.crate_name(method.krate).as_str() != "core"
+            || tcx.trait_of_assoc(method).is_some()
+            || !dynamic(self.check.expr_ty(erased))
+                .is_some_and(|tr| tcx.is_diagnostic_item(rustc_span::Symbol::intern("Any"), tr))
+        {
+            return Ok(None);
+        }
+        if !matches!(
+            self.check.expr_ty(erased).kind(),
+            ty::Ref(_, inner, hir::Mutability::Not) if inner.is_trait()
+        ) {
+            return Err("unproven Any reference".into());
+        }
+        let (source, actual) = self
+            .any_projection(erased)
+            .ok_or("unproven Any projection")?;
+        let target = self
+            .check
+            .node_args(query.hir_id)
+            .types()
+            .last()
+            .ok_or("Any target")?;
+        for ty in [actual, target] {
+            if ty.has_non_region_param()
+                || ty.has_aliases()
+                || ty.has_escaping_bound_vars()
+                || self.program.types.borrowed(ty)
+                || !self.plain_copy_data(ty)
+            {
+                return Err("unproven Any type".into());
+            }
+        }
+        if self.any_source_has_custom_deref(source) {
+            return Err("Any projection through custom dereference".into());
+        }
+        let hit = tcx.type_id_hash(actual) == tcx.type_id_hash(target);
+        let code = self.expr(source)?;
+        if name == "copied" && hit {
+            return Ok(Some(format!(
+                "{}.Some({code})",
+                self.ty(self.check.expr_ty(e))?
+            )));
+        }
+        let answer = match name {
+            "copied" => format!("{}.None", self.ty(self.check.expr_ty(e))?),
+            "is_none" => (!hit).to_string(),
+            _ => hit.to_string(),
+        };
+        // Even a miss must evaluate the receiver once. Match a non-Copy
+        // place by reference so the original owner stays available.
+        if !self.program.types.is_copy(actual) {
+            return Ok(Some(format!("(match ({code}) {{ _ => {answer} }})")));
+        }
+        let value = self.unique_local(format!("baAny{}", e.hir_id.local_id.as_u32()));
+        Ok(Some(block(&[
+            format!("let {value}: {} = {code}", self.ty(actual)?),
+            answer,
+        ])))
+    }
+
     fn method_inner(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -6856,6 +7010,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if args.is_empty()
+            && matches!(name, "is" | "is_some" | "is_none" | "copied")
+            && let Some(code) = self.static_any(e, receiver, id, name)?
+        {
+            return Ok(code);
+        }
         if matches!(name, "with" | "get")
             && let Some(code) = self.thread_local_call(id, receiver, args)?
         {
