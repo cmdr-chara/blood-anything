@@ -948,10 +948,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
-    // Local slice.get_mut(i)? borrows the element in place. Propagate
-    // None before subsequent writes, and capture the index even if i
-    // changes. Restrict this to direct storage and the function's own
-    // Option return boundary.
+    // A local binding of slice.get_mut(i)? borrows the element in place.
+    // Propagate failure before subsequent writes, and capture the selected
+    // index even if i changes.
     fn try_slice_alias(
         &mut self,
         init: &'tcx Expr<'tcx>,
@@ -961,8 +960,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let E::Match(head, _, MatchSource::TryDesugar(_)) = init.kind else {
             return Ok(false);
         };
-        let E::Call(_, [access]) = head.kind else {
+        let E::Call(_, [operand]) = head.kind else {
             return Ok(false);
+        };
+        let (access, on_missing) = match operand.kind {
+            E::MethodCall(_, receiver, [arg], _)
+                if let E::Closure(closure) = arg.kind
+                    && self
+                        .check
+                        .type_dependent_def_id(operand.hir_id)
+                        .is_some_and(|id| {
+                            self.is_option_method(id)
+                                && self.tcx.item_name(id).as_str() == "ok_or_else"
+                        }) =>
+            {
+                (receiver, Some((arg, closure.def_id)))
+            }
+            _ => (operand, None),
         };
         let E::MethodCall(_, base, [index], _) = access.kind else {
             return Ok(false);
@@ -981,11 +995,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Ok(false);
         }
         let output = normalized_signature(self.tcx, self.key)?.output();
-        if self.program.types.borrowed(output)
-            || !output
-                .ty_adt_def()
-                .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::Option))
-        {
+        if self.program.types.borrowed(output) {
             return Ok(false);
         }
         let Some(root) = self.place_root(base) else {
@@ -996,7 +1006,45 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         };
         let at = self.unique_local(format!("baMutAt{}", access.hir_id.local_id.as_u32()));
         lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
-        lines.push(format!("if {at} >= {owner}.len() {{ return .None }}"));
+        let missing = if let Some((arg, closure)) = on_missing {
+            let (_, error) = result_parts(self.tcx, self.check.expr_ty(operand))
+                .ok_or("mutable alias error type")?;
+            let target = result_parts(self.tcx, output).map(|pair| pair.1);
+            if target != Some(error) || !self.program.types.cloneable_data(error) {
+                return Err("mutable alias error conversion".into());
+            }
+            // A by-value capture could drop even on a successful lookup.
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            if self.tcx.closure_captures(closure).iter().any(|capture| {
+                !capture.is_by_ref()
+                    && !self
+                        .tcx
+                        .type_is_copy_modulo_regions(env, capture.place.base_ty)
+            }) {
+                return Err("mutable alias error capture".into());
+            }
+            // Only the closure captures are evaluated eagerly. The body
+            // belongs inside the missing-element branch.
+            let value = self.closure(arg, &[], lines)?;
+            let function = &self.program.functions[&self.key];
+            if function.error_value {
+                format!("return .Err({value})")
+            } else {
+                let wrapper = function
+                    .error
+                    .as_ref()
+                    .ok_or("mutable alias error channel")?;
+                format!("fail {wrapper} {{ value: {value} }}")
+            }
+        } else if output
+            .ty_adt_def()
+            .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::Option))
+        {
+            "return .None".into()
+        } else {
+            return Err("mutable alias return boundary".into());
+        };
+        lines.push(format!("if {at} >= {owner}.len() {{ {missing} }}"));
         self.aliases.insert(key, root);
         self.bindings.insert(key, format!("{owner}[{at}]"));
         Ok(true)

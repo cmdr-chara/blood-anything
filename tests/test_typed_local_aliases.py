@@ -192,6 +192,64 @@ pub fn custom(s: &mut Custom, i: usize) -> Option<()> {
         self.assertIsNone(todos["enable"])
         self.assertEqual(todos["custom"], "local mutable reference alias")
 
+    def test_lazy_slice_element_error(self):
+        todos = self.verify("""
+fn store(arr: &mut [u32; 2], index: &mut usize, misses: &mut u32) -> Result<(), u32> {
+    let i = *index;
+    *index += 1;
+    let slot = arr.get_mut(i).ok_or_else(|| {
+        *misses += 1;
+        50 + i as u32
+    })?;
+    *slot += 5;
+    Ok(())
+}
+pub fn probe(x: u32) -> u32 {
+    let mut a = [4, 8];
+    let mut at = (x % 4) as usize;
+    let mut count = 0;
+    let error = match store(&mut a, &mut at, &mut count) {
+        Ok(()) => 0,
+        Err(code) => code,
+    };
+    a[0] + a[1] * 10 + count * 1000 + error * 10000 + at as u32 * 1000000
+}
+pub fn converts(a: &mut [u32], i: usize) -> Result<(), u32> {
+    let v = a.get_mut(i).ok_or_else(|| 7u8)?;
+    *v = 1;
+    Ok(())
+}
+pub fn generic<T>(arr: &mut [u32; 2], i: usize, _tag: T) -> Result<(), u32> {
+    let slot = arr.get_mut(i).ok_or_else(|| 5 + i as u32)?;
+    *slot = 6;
+    Ok(())
+}
+pub fn captures(a: &mut [u32], i: usize, text: String) -> Result<(), u32> {
+    let v = a.get_mut(i).ok_or_else(move || text.len() as u32)?;
+    *v += 1;
+    Ok(())
+}
+""")
+        self.assertIsNone(todos["store"])
+        self.assertIsNone(todos["generic"])
+        self.assertEqual(todos["converts"], "mutable alias error conversion")
+        self.assertEqual(todos["captures"], "mutable alias error capture")
+        (self.port / "direct_test.blood").write_text("""namespace baport
+
+test "generic mutable element" {
+    let a = [1u32, 2u32]
+    let ok = try generic<u32>(mut a, 1, 0u32)
+    assert ok.is_ok()
+    assert a[1] == 6u32
+    let bad = try generic<bool>(mut a, 3, true)
+    let code: u32 = match bad { .Ok(_) => 0u32, .Err(e) => e.value }
+    assert code == 8u32
+    assert a[0] == 1u32
+    assert a[1] == 6u32
+}
+""")
+        subprocess.run(["blood", "test"], cwd=self.port, check=True)
+
     def test_overlapping_field_borrows_fail_before_emission(self):
         self.source.write_text("""
 struct Stats { sum: u32 }
