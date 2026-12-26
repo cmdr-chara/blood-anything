@@ -558,6 +558,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let op = name.strip_prefix("overflowing_").unwrap();
                 format!("({x}.wrapping_{op}({y}), (try {x}.checked_{op}({y})).is_err())")
             }
+            ("next_power_of_two", []) if !integer.is_signed() => {
+                let bits = self.unique_local(format!("baPowerBits{suffix}"));
+                let mut inner = vec![format!("let {bits}: {ty} = {x} - 1")];
+                let mut shift = 1;
+                while shift < width {
+                    inner.push(format!("{bits} = {bits} | ({bits} >> {shift})"));
+                    shift *= 2;
+                }
+                inner.push(if self.tcx.sess.overflow_checks() {
+                    format!("{bits} + 1")
+                } else {
+                    format!("{bits}.wrapping_add(1)")
+                });
+                format!("if {x} <= 1 {{ 1 }} else {{\n{}\n}}", block(&inner))
+            }
             ("pow", [_]) => {
                 // Skip the final square, which can overflow when the power fits.
                 let power = self.unique_local(format!("baPower{suffix}"));
