@@ -5853,6 +5853,61 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(block(&lines)))
     }
 
+    // Drop glue that only releases owned memory is already handled by Blood's
+    // owned representation. A local user Drop implementation or an unconstrained
+    // type parameter is different: discarding the staged original would erase
+    // observable destructor effects. Recursive owned types are cut at their
+    // first occurrence, whose fields have already been inspected.
+    fn drain_drop_risk(&self, ty: Ty<'tcx>, copy_narrowed: bool) -> bool {
+        self.drain_drop_risk_at(ty, copy_narrowed, &mut Vec::new(), 0)
+    }
+
+    fn drain_drop_risk_at(
+        &self,
+        ty: Ty<'tcx>,
+        copy_narrowed: bool,
+        visiting: &mut Vec<Ty<'tcx>>,
+        depth: usize,
+    ) -> bool {
+        if depth > 32 {
+            return true;
+        }
+        if visiting.contains(&ty) {
+            return false;
+        }
+        visiting.push(ty);
+        let result = match ty.kind() {
+            ty::Param(_) | ty::Alias(..) => {
+                !copy_narrowed && !self.program.types.is_copy(ty)
+            }
+            ty::Tuple(fields) => fields
+                .iter()
+                .any(|field| self.drain_drop_risk_at(field, copy_narrowed, visiting, depth + 1)),
+            ty::Array(inner, _) | ty::Slice(inner) => {
+                self.drain_drop_risk_at(*inner, copy_narrowed, visiting, depth + 1)
+            }
+            ty::Adt(def, args) => {
+                (def.did().is_local() && def.has_dtor(self.tcx))
+                    || args
+                        .iter()
+                        .filter_map(|arg| arg.as_type())
+                        .any(|inner| self.drain_drop_risk_at(inner, copy_narrowed, visiting, depth + 1))
+                    || (def.did().is_local()
+                        && def.all_fields().any(|field| {
+                            let inner = self
+                                .tcx
+                                .type_of(field.did)
+                                .instantiate(self.tcx, args)
+                                .skip_normalization();
+                            self.drain_drop_risk_at(inner, copy_narrowed, visiting, depth + 1)
+                        }))
+            }
+            _ => false,
+        };
+        visiting.pop();
+        result
+    }
+
     // A full drain leaves its source empty even on early exit. The exclusive
     // borrow prevents a loop body from observing the source. Return the
     // moved values in reverse order for a pop loop or a single reversal.
@@ -5860,6 +5915,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         &mut self,
         source: &'tcx Expr<'tcx>,
         lines: &mut Vec<String>,
+        indexed: bool,
     ) -> Result<Option<String>, String> {
         let Some((receiver, range, element)) = self.vec_drain_parts(source) else {
             return Ok(None);
@@ -5869,9 +5925,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // A full drain moves every element out exactly once. Unlike a
         // partial drain/copying edit it does not need a cloneable or Copy
-        // element; it only must not smuggle a non-static reference into
-        // Blood's owned representation.
-        if self.program.types.borrowed(element) {
+        // element in the direct pop loop; it only must not smuggle a
+        // non-static reference into Blood's owned representation. Adapter
+        // pipelines cannot move a dynamically indexed element out of a Blood
+        // list, so they clone the inert representation and discard the
+        // original. That is a move only for data without observable Drop,
+        // interior mutation, or non-representable references.
+        let copy_narrowed = element.has_non_region_param()
+            && self.program.functions[&self.key].legacy_copy;
+        if self.program.types.borrowed(element)
+            || (indexed && !self.program.types.cloneable_data(element))
+            || self.drain_drop_risk(element, copy_narrowed)
+        {
             return Err("Vec::drain requires owned data".into());
         }
         let place = self.vector_edit_place(receiver, lines)?;

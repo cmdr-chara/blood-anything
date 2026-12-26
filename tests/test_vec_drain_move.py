@@ -101,7 +101,7 @@ pub fn generic_probe(n: i32) -> i32 {
             )
             self.assertEqual(full.returncode, 0, full.stdout + full.stderr)
             generated = (full_port / "port.blood").read_text()
-            self.assertIn("pub fn generic_drain<T>(move v: Vec<T>", generated)
+            self.assertIn("pub fn generic_drain<T: Copy>(move v: Vec<T>", generated)
             test = full_port / "direct_test.blood"
             test.write_text(
                 'fn probe(x: u64) -> u64 { x }\n\n'
@@ -143,11 +143,111 @@ pub fn custom_drop(v: &mut Vec<Drops>) -> usize {
     for _x in v.drain(..) { n += 1; }
     n
 }
+pub struct NestedDrops(u64, Drops);
+pub fn nested_drop(v: &mut Vec<NestedDrops>) -> usize {
+    let mut n = 0usize;
+    for _x in v.drain(..) { n += 1; }
+    n
+}
+pub struct NestedCell(u64, std::cell::Cell<u64>);
+pub fn nested_cell(v: &mut Vec<NestedCell>) -> usize {
+    let mut n = 0usize;
+    for _x in v.drain(..).rev() { n += 1; }
+    n
+}
 """, Path(temporary))
             functions = {item["rust"]: item for item in report["functions"]}
             self.assertEqual(functions["borrowed"]["todo"], "Vec::drain requires owned data")
             self.assertEqual(functions["partial"]["todo"], "iterator source std::vec::Drain<'_, u64>")
             self.assertEqual(functions["custom_drop"]["todo"], "unsupported item Drops")
+            self.assertIn(functions["nested_drop"]["todo"], {"unsupported item NestedDrops", "Vec::drain requires owned data"})
+            self.assertEqual(functions["nested_cell"]["todo"], "Vec::drain requires owned data")
+
+    def test_drain_zip_rev_break_return_and_nested_shared_ref(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            report, port = self.translate(r"""
+pub struct Token(pub u64);
+pub struct NestedRef<'a>(pub u64, pub &'a u64);
+pub fn drain_zip(n: i32) -> i32 {
+    let mut a = vec![Token((n as u64) % 5), Token(2), Token(3)];
+    let b = vec![Token(7), Token(8)];
+    let mut total = 0u64;
+    for (x, y) in a.drain(..).zip(b) {
+        total = total * 10 + x.0 + y.0;
+    }
+    (total * 10 + a.len() as u64) as i32
+}
+pub fn drain_zip_long_right(n: i32) -> i32 {
+    let mut a = vec![Token((n as u64) % 5)];
+    let b = vec![Token(7), Token(8), Token(9)];
+    let mut total = 1u64;
+    for (x, y) in a.drain(..).zip(b) {
+        total = total * 10 + x.0 + y.0;
+    }
+    (total * 10 + a.len() as u64) as i32
+}
+pub fn zip_right_drain(n: i32) -> i32 {
+    let a = vec![Token((n as u64) % 5), Token(2), Token(3)];
+    let mut b = vec![Token(7)];
+    let mut total = 0u64;
+    for (x, y) in a.into_iter().zip(b.drain(..)) {
+        total = total * 10 + x.0 + y.0;
+    }
+    (total * 10 + b.len() as u64) as i32
+}
+pub fn drain_rev(n: i32) -> i32 {
+    let mut a = vec![Token((n as u64) % 5), Token(2), Token(3)];
+    let mut total = 0u64;
+    for x in a.drain(..).rev() {
+        total = total * 10 + x.0;
+    }
+    (total * 10 + a.len() as u64) as i32
+}
+pub fn zip_break(n: i32) -> i32 {
+    let mut a = vec![Token((n as u64) % 5), Token(2), Token(3)];
+    let b = vec![Token(7), Token(8)];
+    let mut total = 0u64;
+    for (x, y) in a.drain(..).zip(b) {
+        total = total * 10 + x.0 + y.0;
+        if x.0 == 2 { break; }
+    }
+    (total * 10 + a.len() as u64) as i32
+}
+pub fn zip_return(n: i32) -> i32 {
+    let mut a = vec![Token((n as u64) % 5), Token(2), Token(3)];
+    let b = vec![Token(7), Token(8)];
+    for (x, y) in a.drain(..).zip(b) {
+        if x.0 == 2 { return (x.0 * 100 + y.0 * 10) as i32; }
+    }
+    (a.len() + 100) as i32
+}
+pub fn nested_shared_ref(n: i32) -> i32 {
+    let x = (n as u64) % 5;
+    let mut a = vec![NestedRef(1, &x), NestedRef(2, &x)];
+    let mut total = 0u64;
+    for y in a.drain(..) {
+        total = total * 10 + y.0 + *y.1;
+    }
+    (total * 10 + a.len() as u64) as i32
+}
+""", Path(temporary), verify=True)
+            self.assertEqual(report["blocked"], 0)
+            self.assertCountEqual(
+                report["verified_symbols"],
+                [
+                    "drain_zip",
+                    "drain_zip_long_right",
+                    "zip_right_drain",
+                    "drain_rev",
+                    "zip_break",
+                    "zip_return",
+                    "nested_shared_ref",
+                ],
+            )
+            self.assertEqual(report["verified_samples"], 224)
+            generated = (port / "port.blood").read_text()
+            self.assertIn("baZipLen", generated)
+            self.assertIn(".reverse()", generated)
 
     @unittest.skipUnless(RUST_CRATE.exists(), "requires the pinned TheAlgorithms/Rust clone")
     def test_real_hash_table_resize_matches_rust_oracle(self):
@@ -166,6 +266,7 @@ pub fn custom_drop(v: &mut Vec<Drops>) -> usize {
                 "data_structures::hash_table::HashTable::<K, V>::insert",
                 "data_structures::hash_table::HashTable::<K, V>::resize",
                 "data_structures::hash_table::HashTable::<K, V>::search",
+                "string::isomorphism::is_isomorphic",
             ]:
                 self.assertIsNone(functions[name]["todo"], name)
             test = port / "direct_test.blood"
@@ -197,6 +298,51 @@ test "hash table resize preserves duplicate order" {
             )
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
             self.assertIn("executed=1 passed=1", native.stdout)
+
+            iso_test = port / "isomorphic_test.blood"
+            iso_test.write_text(r"""
+test "isomorphic zip over owned chars" {
+    assert baport.is_isomorphic("egg", "add")
+    assert !baport.is_isomorphic("foo", "bar")
+    assert baport.is_isomorphic("paper", "title")
+    assert !baport.is_isomorphic("ab", "aa")
+    assert baport.is_isomorphic("ββ", "aa")
+    assert !baport.is_isomorphic("éa", "é")
+    assert baport.is_isomorphic("", "")
+}
+""")
+            iso_native = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", Path(temporary) / "iso-db", iso_test],
+                cwd=port,
+                capture_output=True,
+                text=True,
+                env={**ENV, "BLOOD_NO_VERDICT_CACHE": "1"},
+            )
+            self.assertEqual(iso_native.returncode, 0, iso_native.stdout + iso_native.stderr)
+            self.assertIn("executed=1 passed=1", iso_native.stdout)
+
+            iso_source = (RUST_CRATE.parent / "src/string/isomorphism.rs").read_text().splitlines()
+            iso_body = "\n".join(line for line in iso_source if not line.startswith("//!"))
+            iso_oracle = Path(temporary) / "iso_oracle.rs"
+            iso_oracle.write_text(f"""
+mod iso {{
+{iso_body}
+}}
+fn main() {{
+    for (a, b) in [("egg", "add"), ("foo", "bar"), ("paper", "title"), ("ab", "aa"), ("ββ", "aa"), ("éa", "é"), ("", "")] {{
+        println!("{{}}", iso::is_isomorphic(a, b));
+    }}
+}}
+""")
+            iso_binary = Path(temporary) / "iso-oracle"
+            compile_iso = subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", "--edition", "2021", iso_oracle, "-o", iso_binary],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(compile_iso.returncode, 0, compile_iso.stderr)
+            run_iso = subprocess.run([iso_binary], capture_output=True, text=True)
+            self.assertEqual(run_iso.stdout.split(), ["true", "false", "true", "false", "true", "false", "true"])
 
             oracle = Path(temporary) / "oracle.rs"
             oracle.write_text(f"""

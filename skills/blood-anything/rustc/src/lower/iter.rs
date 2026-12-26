@@ -1250,6 +1250,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         item: &mut String,
         prefer_indexed: bool,
     ) -> Result<(String, bool), String> {
+        if let Some(pending) = self.full_vec_drain(x, setup, true)? {
+            // Adapters need forward indexing. Direct for loops consume the
+            // reverse staging vector with pop instead, so this reversal is
+            // confined to adapter pipelines.
+            setup.push(format!("{pending}.reverse()"));
+            return Ok((pending, true));
+        }
         if let E::Path(ref path) = x.kind
             && let Res::Local(key) = self.check.qpath_res(path, x.hir_id)
             && self.lazy_iterators.contains_key(&key)
@@ -3362,7 +3369,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     acc,
                 ]));
             }
-            if let Some(pending) = self.full_vec_drain(recv, &mut setup)? {
+            if let Some(pending) = self.full_vec_drain(recv, &mut setup, false)? {
                 setup.push(format!("{pending}.reverse()"));
                 setup.push(pending);
                 return Ok(block(&setup));
@@ -4055,7 +4062,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         let mut item = binder.clone();
         let mut steps = Vec::new();
         let mut setup = Vec::new();
-        if let Some(pending) = self.full_vec_drain(source, &mut setup)? {
+        if let Some(pending) = self.full_vec_drain(source, &mut setup, false)? {
             if !matches!(
                 field.pat.kind,
                 PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, _, _, None)
