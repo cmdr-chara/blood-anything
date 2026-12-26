@@ -325,6 +325,62 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    fn vec_as_slice_for_join(&self, id: DefId, base: &'tcx Expr<'tcx>) -> bool {
+        let tcx = self.tcx;
+        !id.is_local()
+            && tcx.opt_item_name(id).is_some_and(|n| n.as_str() == "as_slice")
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.impl_of_assoc(id).is_some_and(|imp| {
+                let owner = tcx.type_of(imp).instantiate_identity().skip_normalization();
+                owner.ty_adt_def().is_some_and(|def| {
+                    tcx.is_diagnostic_item(sym::Vec, def.did())
+                        && self.check.expr_ty(base).peel_refs().ty_adt_def() == Some(def)
+                })
+            })
+    }
+
+    fn join_inclusive_range(
+        &mut self,
+        base: &'tcx Expr<'tcx>,
+        index: &'tcx Expr<'tcx>,
+        item: Ty<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let (start, end) = match index.kind {
+            E::Call(fun, [lo, hi])
+                if let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+                    && self.tcx.is_lang_item(id, LangItem::RangeInclusiveNew) =>
+            {
+                (Some((fun, lo)), hi)
+            }
+            E::Struct(_, [end], hir::StructTailExpr::None)
+                if let ty::Adt(def, _) = self.check.expr_ty(index).kind()
+                    && self.tcx.is_lang_item(def.did(), LangItem::RangeToInclusive) =>
+            {
+                (None, end.expr)
+            }
+            _ => return Ok(None),
+        };
+        let source = self.join_parts(base, item)?;
+        let start = match start {
+            Some((fun, lo)) if matches!(fun.kind, E::Path(_)) => self.slice_bound(lo)?,
+            Some((fun, lo)) => self.with_callee(fun, |lower| {
+                // Literals inside a computed callee's block need a typed slot.
+                let bound = lower.unique_local(format!("baBound{}", lo.hir_id.local_id.as_u32()));
+                Ok(block(&[format!("let {bound}: u64 = {}", lower.expr(lo)?), bound]))
+            })?,
+            None => String::new(),
+        };
+        // Rust rejects usize::MAX even if adding one would wrap to zero.
+        let bound = self.unique_local(format!("baJoinEnd{}", end.hir_id.local_id.as_u32()));
+        let max = u64::MAX >> (64 - self.tcx.data_layout.pointer_size().bits());
+        let exclusive = block(&[
+            format!("let {bound}: u64 = {}", self.expr(end)?),
+            format!("assert {bound} < {max}u64"),
+            format!("{bound} + 1u64"),
+        ]);
+        Ok(Some(format!("{source}[{start}..{exclusive}]")))
+    }
+
     // Only a shared view is needed for the call. Keep that property through
     // nested ranges of non-Copy Strings and Vec::as_slice.
     fn join_parts(&mut self, mut receiver: &'tcx Expr<'tcx>, item: Ty<'tcx>) -> Code {
@@ -332,23 +388,27 @@ impl<'tcx> Lower<'_, 'tcx> {
             receiver = inner;
         }
         match receiver.kind {
-            E::Index(base, index, _)
-                if matches!(index.kind, E::Struct(..))
-                    && self.partial_range(index)
-                    && self.join_element(base) == Some(item) =>
-            {
-                let source = self.join_parts(base, item)?;
-                self.slice_range_expr(base, index, source)
+            E::Index(base, index, _) if self.join_element(base) == Some(item) => {
+                if let Some(view) = self.join_inclusive_range(base, index, item)? {
+                    return Ok(view);
+                }
+                if matches!(index.kind, E::Struct(..)) && self.partial_range(index) {
+                    let source = self.join_parts(base, item)?;
+                    return self.slice_range_expr(base, index, source);
+                }
+                self.expr(receiver)
             }
             E::MethodCall(_, base, [], _)
                 if let Some(id) = self.check.type_dependent_def_id(receiver.hir_id)
-                    && !id.is_local()
-                    && self.tcx.item_name(id).as_str() == "as_slice"
-                    && self.tcx.trait_of_assoc(id).is_none()
-                    && self.check.expr_ty(base).peel_refs().ty_adt_def()
-                        .is_some_and(|d| self.tcx.is_diagnostic_item(sym::Vec, d.did())) =>
+                    && self.vec_as_slice_for_join(id, base) =>
             {
                 self.expr(base)
+            }
+            E::Call(fun, [base])
+                if let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+                    && self.vec_as_slice_for_join(id, base) =>
+            {
+                self.with_callee(fun, |lower| lower.expr(base))
             }
             _ => self.expr(receiver),
         }

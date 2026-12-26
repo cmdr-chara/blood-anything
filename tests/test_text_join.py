@@ -185,3 +185,24 @@ pub fn separator(n: u32) -> u32 {
 pub fn bytes(parts: &[Cow<'_, [u8]>]) -> Vec<u8> { parts.concat() }
 """, ["mixed", "separator"])
         self.assertIn("join element", todos["bytes"])
+
+    def test_inclusive_ranges(self):
+        todos = self.verify(r"""
+pub fn bounds(n: u32) -> u32 {
+    let mut i = n % 4;
+    let parts = vec!["".to_string(), n.to_string(), "λ".to_owned(), "🐈".to_owned()];
+    let x = ({ i += 1; Vec::as_slice })(&parts)
+        [{ i *= 2; (i % 5) as usize }..={ i += 3; 3 }].join("☃");
+    let y = parts[..=(i % 4) as usize].concat();
+    hash(&x) ^ hash(&y) ^ i
+}
+pub fn borrowed(n: u32) -> u32 {
+    let s = n.to_string();
+    let parts = vec!["ß", s.as_str(), "猫"];
+    let mut i = n % 3;
+    let x = parts[({ i += 1; std::ops::RangeInclusive::new })(1, i as usize - 1)].concat();
+    hash(&x) ^ hash(&Vec::as_slice(&parts).join("/")) ^ i
+}
+pub fn bytes(v: &[&[u8]]) -> Vec<u8> { v[0..=1].concat() }
+""", ["bounds", "borrowed"])
+        self.assertIn("join element", todos["bytes"])
