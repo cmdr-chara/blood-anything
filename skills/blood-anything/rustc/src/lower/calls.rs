@@ -5772,6 +5772,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if name == "with"
+            && let [callback] = args
+            && let Some(init) = self.thread_local_init(id, receiver)?
+        {
+            return self.thread_local_with(init, callback);
+        }
         if !self.char_cursors.is_empty()
             && args.is_empty()
             && let Some(code) = self.char_cursor_read(receiver, id, name)?
