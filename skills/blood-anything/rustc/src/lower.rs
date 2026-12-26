@@ -8639,8 +8639,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     | E::Match(..)
                     | E::Index(..)
                     | E::Path(..)
+                    | E::Lit(..)
                     | E::Cast(..)
-                    | E::Unary(UnOp::Deref, ..)
+                    | E::Unary(UnOp::Deref | UnOp::Neg, ..)
                     | E::DropTemps(..)
                     | E::AddrOf(..)
                     | E::Use(..)
@@ -8710,6 +8711,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             E::Lit(ref lit) if ty.is_floating_point() => {
                 Ok(format!("{}{}", literal(lit)?, self.ty(ty)?))
             }
+            E::Lit(ref lit) if wide_int(ty) => self.wide_value(e),
             E::Lit(ref lit) => {
                 let code = literal(lit)?;
                 // Byte strings are &'static [u8; N] in Rust. Where typeck
@@ -8782,6 +8784,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 self.expr(x)
             }
             E::Unary(UnOp::Deref, _) => Err("overloaded dereference".into()),
+            E::Unary(UnOp::Neg, _) if wide_int(ty) => self.wide_value(e),
             E::Unary(op, x) => {
                 if let Some(id) = self.check.type_dependent_def_id(e.hir_id) {
                     let receiver = self.check.expr_ty(x);
