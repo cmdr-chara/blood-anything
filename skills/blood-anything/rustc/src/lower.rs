@@ -8605,7 +8605,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 {
                     value = format!("({value}).clone()");
                 }
-                Ok(format!(".{}({value})", if ok { "Ok" } else { "Err" }))
+                let result = self.constructor_ty(self.check.expr_ty(e))?;
+                Ok(format!("{result}.{}({value})", if ok { "Ok" } else { "Err" }))
             }
             E::Call(..) | E::MethodCall(..) => {
                 let start = self.calls.len();
@@ -9045,6 +9046,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             let call = self.invoke(key, &[x, y], None)?;
                             return Ok(if negate { format!("!({call})") } else { call });
                         }
+                        if let Some(code) = self.external_mir_call(target, types, e, &[x, y])? {
+                            return Ok(code);
+                        }
                         return Err("overloaded binary operation".into());
                     }
                     return self.invoke(self.call_key(target, types)?, &[x, y], None);
@@ -9333,6 +9337,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
                     if target.is_local() {
                         return self.invoke(self.call_key(target, types)?, &[x, y], None);
+                    }
+                    if matches!(x.kind, E::Path(_))
+                        && let Some(code) = self.external_mir_mut_call(target, types, e, &[x, y])?
+                    {
+                        return Ok(code);
                     }
                     return Err("overloaded compound assignment".into());
                 }
