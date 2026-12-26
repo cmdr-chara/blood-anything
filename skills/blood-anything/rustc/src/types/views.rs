@@ -181,7 +181,31 @@ impl<'tcx> Types<'tcx> {
                 Some((read.field, read.projection))
             })
             .collect();
-        for (id, _) in pruned {
+        // A complete record can contain an opaque RefCell. Its value
+        // representation cannot express an active borrow or its failure.
+        // Also create a checked shared view for such getters and callers.
+        let mut roots = Vec::new();
+        for (&field, projection) in &summaries {
+            if matches!(projection, Projection::Length | Projection::Tag) {
+                continue;
+            }
+            let owner = self.tcx.parent(field);
+            if self.tcx.generics_of(owner).count() != 0 || self.tcx.adt_def(owner).has_dtor(self.tcx) {
+                continue;
+            }
+            roots.push(owner);
+            if let Projection::Member(child, _) = *projection {
+                roots.push(child);
+            }
+        }
+        roots.sort_by_key(|id| id.index.as_u32());
+        roots.dedup();
+        for &id in &roots {
+            if let Some(name) = self.names.get(&id) {
+                pending.entry(id).or_insert_with(|| unique(format!("{}View", name.trim_start_matches("r#"))));
+            }
+        }
+        for id in pruned.into_iter().map(|(id, _)| id).chain(roots) {
             self.prepare_view(id, &mut pending, &summaries);
         }
     }
@@ -297,7 +321,7 @@ impl<'tcx> Types<'tcx> {
             }
         }
         let mut cells = HashMap::new();
-        if !has_direct_field && !self.names.contains_key(&id) {
+        if !has_direct_field {
             // A host taking this snapshot passes None when try_borrow fails.
             for field in tcx.adt_def(id).all_fields() {
                 let ty = tcx
@@ -309,7 +333,8 @@ impl<'tcx> Types<'tcx> {
                     && let ty::Adt(inner, params) = *args.type_at(0).kind()
                     && params.is_empty()
                     && inner.did().is_local()
-                    && !self.names.contains_key(&inner.did())
+                    && (!self.names.contains_key(&inner.did())
+                        || matches!(requested.get(&field.did), Some(Projection::Member(..))))
                 {
                     self.prepare_view(inner.did(), pending, requested);
                     if let Some(state) = self.views.get(&inner.did())
@@ -329,13 +354,13 @@ impl<'tcx> Types<'tcx> {
         // A summary is usable only by its checked getter. Exposing it as an
         // ordinary field would allow reading a length as the collection.
         let mut summaries = HashSet::new();
-        if cells.is_empty() && !self.names.contains_key(&id) {
+        if cells.is_empty() {
             for field in tcx.adt_def(id).all_fields() {
                 if fields.contains_key(&field.name) {
                     continue;
                 }
                 let ty = match requested.get(&field.did) {
-                    Some(Projection::Length | Projection::Tag) => "u64".to_owned(),
+                    Some(Projection::Length | Projection::Tag) if !self.names.contains_key(&id) => "u64".to_owned(),
                     Some(Projection::BorrowedLength) => "Option<u64>".to_owned(),
                     Some(Projection::Presence) => "Option<bool>".to_owned(),
                     Some(Projection::Member(child, _)) if has_direct_field => {
@@ -354,7 +379,7 @@ impl<'tcx> Types<'tcx> {
                 summaries.insert(field.name);
             }
         }
-        if (!partial || fields.is_empty()) && cells.is_empty() && summaries.is_empty() {
+        if ((!partial && !requested.values().any(|p| matches!(p, Projection::Member(child, _) if *child == id))) || fields.is_empty()) && cells.is_empty() && summaries.is_empty() {
             return;
         }
         // A type argument used only behind an omitted field can itself be
@@ -1059,7 +1084,8 @@ impl<'tcx> Types<'tcx> {
         let view = self
             .views
             .get(&root)
-            .filter(|_| !self.names.contains_key(&root));
+            .filter(|view| !self.names.contains_key(&root)
+                || (mutability == hir::Mutability::Not && (!view.cells.is_empty() || !view.summaries.is_empty())));
         let env = ty::TypingEnv::post_analysis(self.tcx, body.value.hir_id.owner.def_id);
         if rc.is_some() {
             if !self.tcx.adt_def(root).is_struct()
@@ -1400,6 +1426,7 @@ impl<'tcx> Uses<'_, 'tcx> {
                 }
                 E::AddrOf(hir::BorrowKind::Ref, ..) | E::DropTemps(_) => {}
                 _ if (self.complete == Some(current)
+                    || self.types.views.get(&current).is_some_and(|view| !view.summaries.is_empty())
                     || !self.types.names.contains_key(&current))
                     && self.borrowed_input(parent, child) == Some(current) =>
                 {

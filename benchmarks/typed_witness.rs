@@ -134,6 +134,68 @@ impl<'de> Deserializer<'de> for Seq {
     }
 }
 
+struct SeqConsumeSeed;
+impl<'de> de::DeserializeSeed<'de> for SeqConsumeSeed {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, _d: D) -> Result<(), D::Error> {
+        Ok(())
+    }
+}
+struct SeqFailSeed;
+impl<'de> de::DeserializeSeed<'de> for SeqFailSeed {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, _d: D) -> Result<(), D::Error> {
+        Err(de::Error::custom("seed failed"))
+    }
+}
+#[derive(Clone, Copy)]
+struct SeqProbe {
+    mode: u8,
+}
+impl<'de> Visitor<'de> for SeqProbe {
+    type Value = u64;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a sequence probe")
+    }
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<u64, A::Error> {
+        let before = seq.size_hint().unwrap_or(99) as u64;
+        match self.mode {
+            0 => {
+                let mut count = 0u64;
+                while seq.next_element_seed(SeqConsumeSeed)?.is_some() {
+                    count += 1;
+                }
+                let after = seq.size_hint().unwrap_or(99) as u64;
+                Ok(100000 + before * 1000 + count * 100 + after)
+            }
+            1 => {
+                let first = seq.next_element_seed(SeqConsumeSeed)?;
+                let middle = seq.size_hint().unwrap_or(99) as u64;
+                Ok(200000 + before * 1000 + if first.is_some() { 100 } else { 0 } + middle)
+            }
+            5 => {
+                let first = seq.next_element_seed(SeqFailSeed);
+                if matches!(first, Ok(None)) {
+                    return Ok(500000 + before);
+                }
+                let mut rest = 0u64;
+                while seq.next_element_seed(SeqConsumeSeed)?.is_some() {
+                    rest += 1;
+                }
+                Ok(500000 + before * 1000 + 100 + rest)
+            }
+            6 => {
+                if seq.next_element_seed(SeqConsumeSeed)?.is_some() {
+                    Err(de::Error::custom("visitor stopped"))
+                } else {
+                    Ok(600000 + before)
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
 const JSON: &str = r#"
 fn probe_code(v: Value) -> u64 {
     match v { .Null => 0, .Bool { field0: _ } => 1, .Number { field0: _ } => 2, .String { field0: s } => 3 + s.len(), .Array { field0: a } => 50 + a.len(), .Object { field0: _ } => 90 }
@@ -173,9 +235,148 @@ impl BaTrait_serde_de_DeserializeSeed<u64> for WitnessLength {
         witness_value_length(arg1)
     }
 }
+fn seq_probe_error(move text: str) -> Error { error__Error_syntax(ErrorCode.Message { field0: text }, 0, 0) }
+@derive(Copy)
+pub struct SeqConsumeSeed { }
+impl BaTrait_serde_de_DeserializeSeed<()> for SeqConsumeSeed {
+    fn deserialize__value__Value(move arg0: Self, arg1: Value) -> std.Result<(), Error> { .Ok(()) }
+    fn deserialize_value__Value(move arg0: Self, move arg1: Value) -> std.Result<(), Error> { .Ok(()) }
+    fn deserialize_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<(), Error> { .Ok(()) }
+    fn deserialize_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<(), Error> { .Ok(()) }
+    fn deserialize_serde__de__value__StrDeserializer_____error__Error_(move arg0: Self, move arg1: Ext_serde__de__value__StrDeserializer<Error>) -> std.Result<(), Error> { .Ok(()) }
+    fn deserialize_serde__de__value__StringDeserializer_error__Error_(move arg0: Self, move arg1: Ext_serde__de__value__StringDeserializer<Error>) -> std.Result<(), Error> { .Ok(()) }
+}
+@derive(Copy)
+pub struct SeqFailSeed { }
+impl BaTrait_serde_de_DeserializeSeed<()> for SeqFailSeed {
+    fn deserialize__value__Value(move arg0: Self, arg1: Value) -> std.Result<(), Error> { .Err(seq_probe_error("seed failed")) }
+    fn deserialize_value__Value(move arg0: Self, move arg1: Value) -> std.Result<(), Error> { .Err(seq_probe_error("seed failed")) }
+    fn deserialize_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<(), Error> { .Err(seq_probe_error("seed failed")) }
+    fn deserialize_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<(), Error> { .Err(seq_probe_error("seed failed")) }
+    fn deserialize_serde__de__value__StrDeserializer_____error__Error_(move arg0: Self, move arg1: Ext_serde__de__value__StrDeserializer<Error>) -> std.Result<(), Error> { .Err(seq_probe_error("seed failed")) }
+    fn deserialize_serde__de__value__StringDeserializer_error__Error_(move arg0: Self, move arg1: Ext_serde__de__value__StringDeserializer<Error>) -> std.Result<(), Error> { .Err(seq_probe_error("seed failed")) }
+}
+fn seq_consume_count_owned(mut seq: SeqDeserializer) -> std.Result<u64, Error> {
+    let count = 0u64
+    while true {
+        match (try value__de__SeqDeserializer_next_element_seed<(), SeqConsumeSeed>(mut seq, SeqConsumeSeed { })) {
+            .Ok(step) => match step { .Some(_) => { count += 1 }, .None => break },
+            .Err(e) => return .Err(e.value)
+        }
+    }
+    .Ok(count)
+}
+fn seq_consume_count_ref(mut seq: SeqRefDeserializer) -> std.Result<u64, Error> {
+    let count = 0u64
+    while true {
+        match (try value__de__SeqRefDeserializer__de__next_element_seed<(), SeqConsumeSeed>(mut seq, SeqConsumeSeed { })) {
+            .Ok(step) => match step { .Some(_) => { count += 1 }, .None => break },
+            .Err(e) => return .Err(e.value)
+        }
+    }
+    .Ok(count)
+}
+fn seq_probe_owned(mode: u8, mut seq: SeqDeserializer) -> std.Result<u64, Error> {
+    let before = value__de__SeqDeserializer_size_hint(seq).unwrap_or(99)
+    if mode == 0 {
+        let count = match seq_consume_count_owned(mut seq) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let after = value__de__SeqDeserializer_size_hint(seq).unwrap_or(99)
+        return .Ok(100000 + before * 1000 + count * 100 + after)
+    }
+    if mode == 1 {
+        let first = match (try value__de__SeqDeserializer_next_element_seed<(), SeqConsumeSeed>(mut seq, SeqConsumeSeed { })) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e.value)
+        }
+        let middle = value__de__SeqDeserializer_size_hint(seq).unwrap_or(99)
+        return .Ok(200000 + before * 1000 + (match first { .Some(_) => 100, .None => 0 }) + middle)
+    }
+    if mode == 5 {
+        let first = (try value__de__SeqDeserializer_next_element_seed<(), SeqFailSeed>(mut seq, SeqFailSeed { }))
+        match first {
+            .Ok(step) => match step { .Some(_) => (), .None => return .Ok(500000 + before) },
+            .Err(_) => ()
+        }
+        let rest = match seq_consume_count_owned(mut seq) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(500000 + before * 1000 + 100 + rest)
+    }
+    if mode == 6 {
+        let first = match (try value__de__SeqDeserializer_next_element_seed<(), SeqConsumeSeed>(mut seq, SeqConsumeSeed { })) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e.value)
+        }
+        match first {
+            .Some(_) => return .Err(seq_probe_error("visitor stopped")),
+            .None => return .Ok(600000 + before)
+        }
+    }
+    .Err(seq_probe_error("bad probe mode"))
+}
+fn seq_probe_ref(mode: u8, mut seq: SeqRefDeserializer) -> std.Result<u64, Error> {
+    let before = value__de__SeqRefDeserializer__de__size_hint(seq).unwrap_or(99)
+    if mode == 0 {
+        let count = match seq_consume_count_ref(mut seq) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let after = value__de__SeqRefDeserializer__de__size_hint(seq).unwrap_or(99)
+        return .Ok(100000 + before * 1000 + count * 100 + after)
+    }
+    if mode == 1 {
+        let first = match (try value__de__SeqRefDeserializer__de__next_element_seed<(), SeqConsumeSeed>(mut seq, SeqConsumeSeed { })) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e.value)
+        }
+        let middle = value__de__SeqRefDeserializer__de__size_hint(seq).unwrap_or(99)
+        return .Ok(200000 + before * 1000 + (match first { .Some(_) => 100, .None => 0 }) + middle)
+    }
+    if mode == 5 {
+        let first = (try value__de__SeqRefDeserializer__de__next_element_seed<(), SeqFailSeed>(mut seq, SeqFailSeed { }))
+        match first {
+            .Ok(step) => match step { .Some(_) => (), .None => return .Ok(500000 + before) },
+            .Err(_) => ()
+        }
+        let rest = match seq_consume_count_ref(mut seq) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(500000 + before * 1000 + 100 + rest)
+    }
+    if mode == 6 {
+        let first = match (try value__de__SeqRefDeserializer__de__next_element_seed<(), SeqConsumeSeed>(mut seq, SeqConsumeSeed { })) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e.value)
+        }
+        match first {
+            .Some(_) => return .Err(seq_probe_error("visitor stopped")),
+            .None => return .Ok(600000 + before)
+        }
+    }
+    .Err(seq_probe_error("bad probe mode"))
+}
+@derive(Copy)
+pub struct SeqProbe { mode: u8 }
+impl BaTrait_serde_de_Visitor<u64> for SeqProbe {
+    fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<u64, Error> { if arg1 { .Err(seq_probe_error("invalid type: boolean `true`, expected a sequence probe")) } else { .Err(seq_probe_error("invalid type: boolean `false`, expected a sequence probe")) } }
+    fn visit_seq_value__de__SeqDeserializer(move arg0: Self, mut arg1: SeqDeserializer) -> std.Result<u64, Error> { seq_probe_owned(arg0.mode, mut arg1) }
+    fn visit_seq_value__de__SeqRefDeserializer____(move arg0: Self, mut arg1: SeqRefDeserializer) -> std.Result<u64, Error> { seq_probe_ref(arg0.mode, mut arg1) }
+    fn visit_map_value__de__MapDeserializer(move arg0: Self, mut arg1: MapDeserializer) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected map")) }
+    fn visit_map_value__de__MapRefDeserializer____(move arg0: Self, mut arg1: MapRefDeserializer) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected map")) }
+    fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected str")) }
+    fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected f64")) }
+    fn visit_i64_error__Error(move arg0: Self, move arg1: i64) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected i64")) }
+    fn visit_string_error__Error(move arg0: Self, move arg1: str) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected string")) }
+    fn visit_u64_error__Error(move arg0: Self, move arg1: u64) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected u64")) }
+    fn visit_unit_error__Error(move arg0: Self) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected unit")) }
+    fn visit_none_error__Error(move arg0: Self) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected none")) }
+    fn visit_some__value__Value(move arg0: Self, arg1: Value) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected some")) }
+    fn visit_some_value__Value(move arg0: Self, move arg1: Value) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected some")) }
+    fn visit_some_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected some")) }
+    fn visit_newtype_struct__value__Value(move arg0: Self, arg1: Value) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected newtype")) }
+    fn visit_newtype_struct_value__Value(move arg0: Self, move arg1: Value) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected newtype")) }
+    fn visit_newtype_struct_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected newtype")) }
+    fn visit_enum_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected enum")) }
+}
 @derive(Copy)
 pub struct WitnessProbe { }
 impl BaTrait_serde_de_Visitor<u64> for WitnessProbe {
+    fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<u64, Error> { if arg1 { .Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: boolean `true`, expected a probe" }, 0, 0)) } else { .Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: boolean `false`, expected a probe" }, 0, 0)) } }
+    fn visit_seq_value__de__SeqDeserializer(move arg0: Self, mut arg1: SeqDeserializer) -> std.Result<u64, Error> { .Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: sequence, expected a probe" }, 0, 0)) }
+    fn visit_seq_value__de__SeqRefDeserializer____(move arg0: Self, mut arg1: SeqRefDeserializer) -> std.Result<u64, Error> { .Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: sequence, expected a probe" }, 0, 0)) }
     fn visit_map_value__de__MapDeserializer(move arg0: Self, mut d: MapDeserializer) -> std.Result<u64, Error> {
         match (try value__de__MapDeserializer_next_key_seed<u64, WitnessLength>(mut d, WitnessLength { })) {
             .Ok(key) => match key {
@@ -647,6 +848,56 @@ pub fn json() {
             }
             Ok(_) => unreachable!(),
             Err(_) => println!("    assert match {call} {{ .Ok(_) => false, .Err(e) => e == 9 }}"),
+        }
+    }
+    println!("}}");
+
+    println!("test \"JSON value sequence deserializer oracle\" {{");
+    let blood_array = |len: usize| match len {
+        0 => "Value.Array { field0: [] }".to_owned(),
+        3 => "Value.Array { field0: [Value.Null, Value.Bool { field0: true }, Value.Null] }".to_owned(),
+        _ => unreachable!(),
+    };
+    for len in [0usize, 3] {
+        for mode in [0u8, 1, 5, 6] {
+            let input = Value::Array(vec![Value::Null; len]);
+            let owned = input
+                .clone()
+                .deserialize_any(SeqProbe { mode })
+                .map_err(|e| e.to_string());
+            let borrowed = (&input)
+                .deserialize_any(SeqProbe { mode })
+                .map_err(|e| e.to_string());
+            assert_eq!(owned, borrowed);
+            let blood_input = blood_array(len);
+            let elements = match len {
+                0 => "[]",
+                3 => "[Value.Null, Value.Bool { field0: true }, Value.Null]",
+                _ => unreachable!(),
+            };
+            for (name, arg, result) in [
+                (
+                    "value__Value_deserialize_any".to_owned(),
+                    format!("move {blood_input}"),
+                    &owned,
+                ),
+                (
+                    "__de_value__Value_deserialize_any".to_owned(),
+                    blood_input.clone(),
+                    &borrowed,
+                ),
+                (
+                    "visit_array".to_owned(),
+                    format!("move {elements}"),
+                    &owned,
+                ),
+                ("visit_array_ref".to_owned(), elements.to_owned(), &borrowed),
+            ] {
+                expect(
+                    format!("{name}<u64, SeqProbe>({arg}, SeqProbe {{ mode: {mode} }})"),
+                    result.clone(),
+                );
+            }
         }
     }
     println!("}}");

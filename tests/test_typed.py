@@ -352,7 +352,14 @@ impl Table {
     pub fn entry(&mut self) -> &mut Entry {
         self.entry.as_deref_mut().expect("missing")
     }
+    fn direct(&mut self, fail: bool) -> Result<i32, i32> {
+        let mask = self.entry.as_deref().unwrap().value.rotate_left(2);
+        let slot = self.entry.as_deref_mut().expect("missing");
+        slot.value ^= mask;
+        increment(slot, fail)
+    }
     fn update(&mut self, fail: bool) -> Result<i32, i32> {
+        self.entry().value ^= 17;
         let slot = self.entry();
         let before = increment(slot, fail)?;
         return Ok({ slot.value ^= 12; before });
@@ -369,8 +376,9 @@ impl Table {
 pub fn verify(x: i32, flag: i32) -> i32 {
     let fail = flag < 0;
     let mut table = Table { entry: Some(Box::new(Entry { value: x })) };
+    let first = table.direct(fail).unwrap_or(1);
     let result = table.update(fail).unwrap_or(0);
-    table.entry.as_deref().unwrap().value ^ result.rotate_left(7)
+    first ^ table.entry.as_deref().unwrap().value ^ result.rotate_left(7)
 }
 """)
         report, items = self.translate(source, self.root / "port", "--verify", "--edges")

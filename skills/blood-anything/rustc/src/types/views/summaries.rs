@@ -126,7 +126,8 @@ impl<'tcx> Types<'tcx> {
         }
         let (receiver, member, inverted) = match tail.kind {
             E::Field(guard, name)
-                if check.expr_ty(tail).is_primitive()
+                if self.is_copy(check.expr_ty(tail))
+                    && !check.expr_ty(tail).walk().any(|arg| arg.as_region().is_some())
                     && check.expr_adjustments(tail).is_empty() =>
             {
                 (guard, Some(name.name), false)
@@ -212,7 +213,6 @@ impl<'tcx> Types<'tcx> {
                 || !args.is_empty()
                 || !state.did().is_local()
                 || state.has_dtor(tcx)
-                || self.names.contains_key(&state.did())
             {
                 return None;
             }

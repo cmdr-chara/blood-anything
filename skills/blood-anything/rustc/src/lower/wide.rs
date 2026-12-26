@@ -754,7 +754,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
-    pub(super) fn wide_fits(&mut self, value: &'tcx Expr<'tcx>, dest: Ty<'tcx>) -> Code {
+    pub(super) fn wide_conversion_parts(
+        &mut self,
+        value: &'tcx Expr<'tcx>,
+        dest: Ty<'tcx>,
+    ) -> Result<(Vec<String>, String, String), String> {
         let source = self.check.expr_ty(value);
         let temp = self.unique_local(format!("baInput{}", value.hir_id.local_id.as_u32()));
         let ty = self.program.types.signature_type(source)?;
@@ -787,6 +791,44 @@ impl<'tcx> Lower<'_, 'tcx> {
                 positive
             }
         };
-        Ok(block(&[format!("let {temp}: {ty} = {input}"), check]))
+        let converted = if wide_int(dest) {
+            if wide_int(source) {
+                temp.clone()
+            } else {
+                let low = if ty == "u64" {
+                    temp.clone()
+                } else {
+                    format!("{temp}.to_u64()")
+                };
+                let high = if source.is_signed() {
+                    format!("if {temp} < 0 {{ {}u64 }} else {{ 0u64 }}", u64::MAX)
+                } else {
+                    "0u64".into()
+                };
+                format!("({low}, {high})")
+            }
+        } else if wide_int(source) {
+            let narrow = self.ty(dest)?;
+            let low = format!("{temp}.0");
+            if narrow == "u64" {
+                low
+            } else {
+                format!("{low}.to_{narrow}()")
+            }
+        } else {
+            let narrow = self.ty(dest)?;
+            if narrow == ty {
+                temp.clone()
+            } else {
+                format!("{temp}.to_{narrow}()")
+            }
+        };
+        Ok((vec![format!("let {temp}: {ty} = {input}")], check, converted))
+    }
+
+    pub(super) fn wide_fits(&mut self, value: &'tcx Expr<'tcx>, dest: Ty<'tcx>) -> Code {
+        let (mut lines, check, _) = self.wide_conversion_parts(value, dest)?;
+        lines.push(check);
+        Ok(block(&lines))
     }
 }

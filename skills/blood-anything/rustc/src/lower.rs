@@ -3404,11 +3404,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         if debug {
             // Debug text for integers and bool is the Display text, byte for
-            // byte. Strings and chars quote and escape; floats differ.
+            // byte. Strings and chars quote and escape exactly; floats use a
+            // different shortest-roundtrip format and stay out.
             if ty.is_str()
                 || matches!(ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
-                || matches!(ty.kind(), ty::Char | ty::Float(..))
             {
+                self.helper("baFmtDebugText");
+                lines.push(format!("{buf}.push(baFmtDebugText({value}, true))"));
+                return Ok(());
+            }
+            if matches!(ty.kind(), ty::Char) {
+                self.helper("baFmtDebugText");
+                lines.push(format!(
+                    "{buf}.push(baFmtDebugText(std.text.from_scalar({value}), false))"
+                ));
+                return Ok(());
+            }
+            if matches!(ty.kind(), ty::Float(..)) {
                 return Err("fmt debug text".into());
             }
         }
@@ -3751,6 +3763,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             ));
             return Ok(());
         }
+        if ty.is_str()
+            || matches!(ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+        {
+            let text = self.expr(arg)?;
+            self.helper("baFmtDebugText");
+            lines.push(format!("{buf}.push(baFmtDebugText({text}, true))"));
+            return Ok(());
+        }
+        if matches!(ty.kind(), ty::Char) {
+            let text = self.expr(arg)?;
+            self.helper("baFmtDebugText");
+            lines.push(format!(
+                "{buf}.push(baFmtDebugText(std.text.from_scalar({text}), false))"
+            ));
+            return Ok(());
+        }
         match ty.kind() {
             ty::Uint(..) | ty::Int(..)
                 if !matches!(
@@ -3787,14 +3815,27 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         value: String,
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
+        // Debug for every reference type forwards to its referent.
+        let ty = ty.peel_refs();
         if ty.is_bool() {
             lines.push(format!(
                 "if {value} {{ {buf}.push(\"true\") }} else {{ {buf}.push(\"false\") }}"
             ));
             return Ok(());
         }
+        if ty.is_str()
+            || matches!(ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+        {
+            self.helper("baFmtDebugText");
+            lines.push(format!("{buf}.push(baFmtDebugText({value}, true))"));
+            return Ok(());
+        }
         if matches!(ty.kind(), ty::Char) {
-            return Err("fmt debug value".into());
+            self.helper("baFmtDebugText");
+            lines.push(format!(
+                "{buf}.push(baFmtDebugText(std.text.from_scalar({value}), false))"
+            ));
+            return Ok(());
         }
         match ty.kind() {
             ty::Uint(..) | ty::Int(..)
@@ -4387,21 +4428,30 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     // A local copy-out loan must write back before the owner becomes
-    // observable. Only accept a direct parameter whose sole use is the call.
+    // observable. Only accept a direct parameter with no later reads or
+    // writes. In a nested block a loop could return to an earlier use.
     fn optional_field_alias(
         &mut self,
         init: &'tcx Expr<'tcx>,
         key: hir::HirId,
         lines: &mut Vec<String>,
     ) -> Result<bool, String> {
-        let Some((loan, owner)) = self.loan_source(init) else {
+        let (owner, direct) = if let Some((loan, owner)) = self.loan_source(init) {
+            if !matches!(loan.kind, crate::program::LoanProjectionKind::OptionalField(_))
+                || self.check.expr_ty_adjusted(owner).peel_refs() != self.check.expr_ty(owner).peel_refs()
+            {
+                return Ok(false);
+            }
+            (owner, None)
+        } else if let Some(payload) = self.program.types.mutable_loan_payload(self.check.raw.expr_ty(init))
+            && let Some((base, field)) = crate::program::optional_loan_field(
+                &self.program.types, self.check.raw, init, payload,
+            )
+        {
+            (base, Some(field))
+        } else {
             return Ok(false);
         };
-        if !matches!(loan.kind, crate::program::LoanProjectionKind::OptionalField(_))
-            || self.check.expr_ty_adjusted(owner).peel_refs() != self.check.expr_ty(owner).peel_refs()
-        {
-            return Ok(false);
-        }
         let E::Path(ref path) = owner.kind else { return Ok(false) };
         let Res::Local(root) = self.check.qpath_res(path, owner.hir_id) else { return Ok(false) };
         let body = self.tcx.hir_body_owned_by(self.id.expect_local());
@@ -4429,12 +4479,37 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
         }
         let mut scan = OtherUse { check: &self.check, owner: owner.hir_id, root, found: false };
-        intravisit::Visitor::visit_expr(&mut scan, body.value);
+        let E::Block(block, _) = body.value.kind else { return Ok(false) };
+        let position = block.stmts.iter().position(|stmt| {
+            matches!(stmt.kind, hir::StmtKind::Let(local)
+                if local.init.is_some_and(|value| value.hir_id == init.hir_id))
+        });
+        if let Some(position) = position {
+            for stmt in &block.stmts[position + 1..] {
+                intravisit::Visitor::visit_stmt(&mut scan, stmt);
+            }
+            if let Some(tail) = block.expr {
+                intravisit::Visitor::visit_expr(&mut scan, tail);
+            }
+        } else {
+            intravisit::Visitor::visit_expr(&mut scan, body.value);
+        }
         if scan.found {
             return Ok(false);
         }
-        let Some((name, value, writeback, _)) = self.mutable_loan_receiver(init, &[])? else {
-            return Ok(false);
+        let (name, value, writeback) = if let Some(field) = direct {
+            let base = self.expr(owner)?;
+            let name = self.local_name(key);
+            let value = format!(
+                "match {base}.{field} {{ .Some(value) => [(value).clone()], .None => {{ assert false }} }}"
+            );
+            let writeback = format!("{base}.{field} = .Some({name}[0].clone())");
+            (name, value, writeback)
+        } else {
+            let Some((name, value, writeback, _)) = self.mutable_loan_receiver(init, &[])? else {
+                return Ok(false);
+            };
+            (name, value, writeback)
         };
         lines.push(format!("let {name} = {value}"));
         lines.push(format!("defer {writeback}"));
@@ -5936,6 +6011,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
                 Ok(name)
             }
+            PatKind::Tuple([], rest) if rest.as_opt_usize().is_none() => Ok("()".into()),
             PatKind::Tuple([field], rest) if rest.as_opt_usize().is_none() => {
                 Ok(format!("BaTuple1 {{ field0: {} }}", self.pattern(field)?))
             }
@@ -9212,6 +9288,33 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::If(cond, yes, no)
                 if let E::Let(local) = cond.kind
+                    && result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() =>
+            {
+                let subject = if let Some(subject) =
+                    self.integer_try_from_unobserved(local.init, local.pat)?
+                {
+                    subject
+                } else {
+                    self.capture_result(local.init)?
+                };
+                let pattern = self.arm_pattern(local.pat)?;
+                let implicit = self.take_pattern_guards();
+                let pattern = if implicit.is_empty() {
+                    pattern
+                } else {
+                    format!("{pattern} if ({})", implicit.join(" && "))
+                };
+                let yes = self.expr(yes)?;
+                let no = no
+                    .map(|e| self.expr(e))
+                    .transpose()?
+                    .unwrap_or_else(|| "()".into());
+                Ok(format!(
+                    "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
+                ))
+            }
+            E::If(cond, yes, no)
+                if let E::Let(local) = cond.kind
                     && self.is_slice_pattern(local.pat) =>
             {
                 if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
@@ -9323,6 +9426,28 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 // guard or a bare binding, so the loop desugars to the match
                 // form, where arm guards exist. The subject still evaluates
                 // once per iteration, before the pattern test.
+                if let E::Let(local) = cond.kind
+                    && result_parts(self.tcx, self.check.expr_ty(local.init)).is_some()
+                {
+                    let subject = if let Some(subject) =
+                        self.integer_try_from_unobserved(local.init, local.pat)?
+                    {
+                        subject
+                    } else {
+                        self.capture_result(local.init)?
+                    };
+                    let pattern = self.arm_pattern(local.pat)?;
+                    let implicit = self.take_pattern_guards();
+                    let pattern = if implicit.is_empty() {
+                        pattern
+                    } else {
+                        format!("{pattern} if ({})", implicit.join(" && "))
+                    };
+                    let body = self.loop_body(e.hir_id, label.is_some(), body)?;
+                    return Ok(format!(
+                        "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
+                    ));
+                }
                 if let E::Let(local) = cond.kind
                     && (matches!(local.pat.kind, PatKind::Binding(_, _, _, Some(_)))
                         || matches!(local.pat.kind, PatKind::Range(..))

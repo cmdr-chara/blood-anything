@@ -2688,7 +2688,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         else {
             return Ok(None);
         };
-        if wide_int(element) || !self.program.types.inert_snapshot_element(element) {
+        if wide_int(element) || !self.program.types.slice_snapshot_element(element) {
             return Ok(None);
         }
         let element_ty = self.ty(element)?;
@@ -2711,6 +2711,107 @@ impl<'tcx> Lower<'_, 'tcx> {
         ])))
     }
 
+    // State machine operations of the half-open immutable slice iterator.
+    // The vector half is a snapshot taken while the shared Rust borrow made
+    // mutation impossible; advancing only changes the cursor and readout is
+    // a copy/clone of inert data, matching delivery of a shared reference
+    // after reference erasure.
+    fn slice_terminal(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
+        if !matches!(name, "next" | "next_back" | "size_hint" | "len") {
+            return Ok(None);
+        }
+        let recv_ty = self.check.expr_ty(recv).peel_refs();
+        let Some(element) = self.program.types.slice_iter_element(recv_ty) else {
+            return Ok(None);
+        };
+        if wide_int(element) || !self.program.types.slice_snapshot_element(element) {
+            return Ok(None);
+        }
+        let n = recv.hir_id.local_id.as_u32();
+        if matches!(name, "size_hint" | "len") {
+            if !args.is_empty() {
+                return Ok(None);
+            }
+            let base = self.expr(recv)?;
+            let cursor = self.unique_local(format!("baSliceCursor{n}"));
+            let start = self.unique_local(format!("baSliceStart{n}"));
+            let end = self.unique_local(format!("baSliceEnd{n}"));
+            let remaining = self.unique_local(format!("baSliceRemaining{n}"));
+            let result = if name == "len" {
+                remaining.clone()
+            } else {
+                format!("({remaining}, Option<u64>.Some({remaining}))")
+            };
+            return Ok(Some(block(&[
+                format!("let {cursor} = ({base}).1"),
+                format!("let {start}: u64 = {cursor}.0"),
+                format!("let {end}: u64 = {cursor}.1"),
+                format!(
+                    "let {remaining}: u64 = if {start} >= {end} {{ 0u64 }} else {{ {end} - {start} }}"
+                ),
+                result,
+            ])));
+        }
+        if !args.is_empty()
+            || !matches!(
+                self.check.expr_ty_adjusted(recv).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            )
+        {
+            return Ok(None);
+        }
+        let mut lines = Vec::new();
+        let place = if let Some(place) = self.exclusive_place(recv, &mut lines)? {
+            place
+        } else {
+            if self.check.expr_ty(recv).is_ref() {
+                return Ok(None);
+            }
+            let temporary = self.unique_local(format!("baSliceTemporary{n}"));
+            lines.push(format!(
+                "let {temporary}: {} = {}",
+                self.ty(recv_ty)?,
+                self.expr(recv)?
+            ));
+            temporary
+        };
+        let start = format!("{place}.1.0");
+        let end = format!("{place}.1.1");
+        let data = format!("{place}.0");
+        let read = |index: String| {
+            let read = format!("({data})[{index}]");
+            if self.program.types.is_copy(element) {
+                read
+            } else {
+                format!("({read}).clone()")
+            }
+        };
+        let item = self.ty(element)?;
+        let value = self.unique_local(format!("baSliceValue{n}"));
+        let result = if name == "next" {
+            format!(
+                "if {start} >= {end} {{ Option<{item}>.None }} else {{ let {value}: {item} = {}
+    {start} += 1
+    Option<{item}>.Some({value}) }}",
+                read(start.clone())
+            )
+        } else {
+            format!(
+                "if {start} >= {end} {{ Option<{item}>.None }} else {{ {end} -= 1
+    let {value}: {item} = {}
+    Option<{item}>.Some({value}) }}",
+                read(end.clone())
+            )
+        };
+        lines.push(result);
+        Ok(Some(block(&lines)))
+    }
+
     // State machine operations of the standard Enumerate adapter when its
     // inner iterator is an immutable slice snapshot. `count` is the number of
     // front advances and the inner cursor is half-open, which is exactly the
@@ -2728,7 +2829,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(element) = self.program.types.enumerate_slice_iter_element(recv_ty) else {
             return Ok(None);
         };
-        if wide_int(element) || !self.program.types.inert_snapshot_element(element) {
+        if wide_int(element) || !self.program.types.slice_snapshot_element(element) {
             return Ok(None);
         }
         let n = recv.hir_id.local_id.as_u32();
@@ -2955,6 +3056,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         if let ("rfind", [predicate]) = (name, args) {
             return self.reverse_find(e, recv, predicate);
+        }
+        if let Some(value) = self.slice_terminal(recv, name, args)? {
+            return Ok(value);
         }
         if let Some(value) = self.enumerate_slice_terminal(recv, name, args)? {
             return Ok(value);

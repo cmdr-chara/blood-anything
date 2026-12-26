@@ -1675,6 +1675,53 @@ fn indexed_loan_tail(tail: &hir::Expr<'_>) -> bool {
     }
 }
 
+pub(super) fn optional_loan_field<'tcx>(
+    types: &Types<'tcx>,
+    check: &TypeckResults<'tcx>,
+    tail: &'tcx hir::Expr<'tcx>,
+    payload: Ty<'tcx>,
+) -> Option<(&'tcx hir::Expr<'tcx>, String)> {
+    let tcx = types.tcx;
+    // A direct Option field can return its payload by exclusive borrow.
+    // Only erase the standard Box dereference and a literal panic message.
+    if let hir::ExprKind::MethodCall(_, borrowed, args, _) = tail.kind
+        && let hir::ExprKind::MethodCall(_, field, [], _) = borrowed.kind
+        && let hir::ExprKind::Field(base, name) = field.kind
+        && let owner = check.expr_ty(base).peel_refs()
+        && owner.ty_adt_def().is_some_and(|def| def.is_struct() && def.did().is_local())
+        && !types.is_partial_view(owner)
+        && check.expr_adjustments(base).iter().all(|adj| matches!(adj.kind,
+            ty::adjustment::Adjust::Deref(ty::adjustment::DerefAdjustKind::Builtin)))
+        && let ty::Adt(option, params) = *check.expr_ty(field).kind()
+        && tcx.is_lang_item(option.did(), crate::LangItem::Option)
+        && !payload.has_non_region_param()
+        && types.snapshot_cloneable_data(payload)
+    {
+        let method = check.type_dependent_def_id(tail.hir_id)?;
+        let borrow = check.type_dependent_def_id(borrowed.hir_id)?;
+        if method.krate != option.did().krate || borrow.krate != option.did().krate
+            || tcx.trait_of_assoc(method).is_some() || tcx.trait_of_assoc(borrow).is_some()
+        {
+            return None;
+        }
+        match (tcx.item_name(method).as_str(), args) {
+            ("unwrap", []) => {}
+            ("expect", [msg]) if matches!(msg.kind, hir::ExprKind::Lit(_)) => {}
+            _ => return None,
+        }
+        let inner = params.type_at(0);
+        match tcx.item_name(borrow).as_str() {
+            "as_mut" if inner == payload => {}
+            "as_deref_mut" if let ty::Adt(def, args) = *inner.kind()
+                && def.is_box() && types.global_allocator(args)
+                && types.erased_box(args) && args.type_at(0) == payload => {}
+            _ => return None,
+        }
+        return Some((base, ident(name)));
+    }
+    None
+}
+
 fn loan_projection<'tcx>(
     tcx: TyCtxt<'tcx>,
     types: &Types<'tcx>,
@@ -1772,45 +1819,14 @@ fn loan_projection<'tcx>(
     }
     let tail = direct_tail(body.value)?;
     if !optional {
-        // A direct Option field can return its payload by exclusive borrow.
-        // Only erase the standard Box dereference and a literal panic message.
-        if let hir::ExprKind::MethodCall(_, borrowed, args, _) = tail.kind
-            && let hir::ExprKind::MethodCall(_, field, [], _) = borrowed.kind
-            && let hir::ExprKind::Field(base, name) = field.kind
+        if let Some((base, field)) = optional_loan_field(types, check, tail, payload)
             && loan_path_local(check, base) == Some(root)
             && check.expr_ty(base).peel_refs() == owner
-            && owner.ty_adt_def().is_some_and(|def| def.is_struct() && def.did().is_local())
-            && !types.is_partial_view(owner)
-            && check.expr_adjustments(base).iter().all(|adj| matches!(adj.kind,
-                ty::adjustment::Adjust::Deref(ty::adjustment::DerefAdjustKind::Builtin)))
-            && let ty::Adt(option, params) = *check.expr_ty(field).kind()
-            && tcx.is_lang_item(option.did(), crate::LangItem::Option)
-            && types.snapshot_cloneable_data(payload)
         {
-            let method = check.type_dependent_def_id(tail.hir_id)?;
-            let borrow = check.type_dependent_def_id(borrowed.hir_id)?;
-            if method.krate != option.did().krate || borrow.krate != option.did().krate
-                || tcx.trait_of_assoc(method).is_some() || tcx.trait_of_assoc(borrow).is_some()
-            {
-                return None;
-            }
-            match (tcx.item_name(method).as_str(), args) {
-                ("unwrap", []) => {}
-                ("expect", [msg]) if matches!(msg.kind, hir::ExprKind::Lit(_)) => {}
-                _ => return None,
-            }
-            let inner = params.type_at(0);
-            match tcx.item_name(borrow).as_str() {
-                "as_mut" if inner == payload => {}
-                "as_deref_mut" if let ty::Adt(def, args) = *inner.kind()
-                    && def.is_box() && types.global_allocator(args)
-                    && types.erased_box(args) && args.type_at(0) == payload => {}
-                _ => return None,
-            }
             return Some(LoanProjection {
                 input: input_index,
                 payload,
-                kind: LoanProjectionKind::OptionalField(ident(name)),
+                kind: LoanProjectionKind::OptionalField(field),
             });
         }
         let hir::ExprKind::AddrOf(_, hir::Mutability::Mut, place) = tail.kind else {

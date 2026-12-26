@@ -74,10 +74,13 @@ pub fn early(n: u32) -> u32 {
     def test_unsupported_specifiers_still_block(self):
         report = self.translate(r'''
 pub fn debug_str() -> String { format!("${:?}", "$raw") }
+pub fn check_debug(n: u32) -> u32 {
+    debug_str().bytes().fold(n, |h, b| h.wrapping_mul(31).wrapping_add(b as u32))
+}
 pub fn precision(n: f64) -> String { format!("${n:.2}") }
 pub fn valid(n: u32) -> u32 { format!("${n}$").len() as u32 }
 ''')
         todos = {item["name"]: item["todo"] for item in report["functions"]}
-        self.assertIn("fmt debug text", todos["debug_str"])
+        self.assertIsNone(todos["debug_str"])
         self.assertIn("fmt format shape", todos["precision"])
-        self.assertEqual(report["verified_symbols"], ["valid"])
+        self.assertEqual(report["verified_symbols"], ["check_debug", "valid"])

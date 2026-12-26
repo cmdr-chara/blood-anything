@@ -70,6 +70,20 @@ pub fn make_local(calls: &mut u32) -> Rc<Inner> {
 pub fn local_value(handle: &Rc<Inner>) -> u32 {
     handle.x
 }
+pub struct Label { pub text: Rc<str> }
+pub fn label(text: &str) -> Label { Label { text: Rc::from(text) } }
+pub fn label_count(value: &Label) -> usize { Rc::strong_count(&value.text) }
+pub fn label_eq(a: &Label, b: &Label) -> bool { Rc::ptr_eq(&a.text, &b.text) }
+pub struct Labels { pub values: std::cell::RefCell<Vec<Label>>, pub base: usize }
+impl Labels {
+    pub fn count(&self) -> usize { self.values.borrow().len() }
+    pub fn total(&self) -> usize { self.base + self.count() }
+}
+pub struct Position { pub index: Option<usize> }
+pub struct Selected { pub current: std::cell::RefCell<Position> }
+impl Selected {
+    pub fn index(&self) -> Option<usize> { self.current.borrow().index }
+}
 pub fn local_slice(handles: &Rc<[String]>) -> &[String] {
     handles
 }
@@ -190,6 +204,11 @@ fn main() {
     assert_eq!(local_calls, 12);
     assert_eq!(arcviews::local_value(&first), 11);
     assert_eq!(arcviews::local_value(&second), 12);
+    assert_eq!(&*arcviews::label("città").text, "città");
+    let labels = arcviews::Labels { values: vec![arcviews::label("città")].into(), base: 7 };
+    assert_eq!(labels.total(), 8);
+    let selected = arcviews::Selected { current: arcviews::Position { index: Some(4) }.into() };
+    assert_eq!(selected.index(), Some(4));
     let slice = std::rc::Rc::from([String::from("città")]);
     assert_eq!(arcviews::local_slice(&slice), ["città"]);
     let borrowed = arcviews::Borrowed { record: &first, opaque: &0u8 };
@@ -229,12 +248,14 @@ class TypedArcSliceViews(unittest.TestCase):
             self.assertIsNone(items["shared_clone"]["todo"])
             self.assertIsNone(items["read_direct"]["todo"])
             self.assertIsNone(items["clone_inner"]["todo"])
-            for name in ["make_local", "local_value", "local_slice", "field", "forward"]:
+            for name in ["make_local", "local_value", "local_slice", "field", "forward", "label"]:
                 self.assertIsNone(items[name]["todo"], name)
             for name in ["local_count", "local_same", "local_custom", "local_drop", "local_cell",
-                         "escape", "replace"]:
+                         "escape", "replace", "label_count", "label_eq"]:
                 self.assertIsNotNone(items[name]["todo"], name)
             self.assertIsNone(items["NameTable_new"]["todo"])
+            for name in ["Labels_count", "Labels_total", "Selected_index"]:
+                self.assertIsNone(items[name]["todo"], name)
             self.assertIsNone(items["lookup"]["todo"])
             self.assertEqual(items["recursive_value"]["todo"], "unavailable field Rec.next")
             self.assertEqual(items["node_slice"]["todo"], "unsupported item NodeSlice")
@@ -295,6 +316,9 @@ test "local shared data evaluates each initializer once" {
     assert forward(borrowed) == 11u32
     let names: Vec<str> = ["città"]
     assert local_slice(names)[0] == "città"
+    assert label("città").text == "città"
+    assert Labels_total(LabelsView { values: .Some(1), base: 7 }) == 8
+    assert Selected_index(SelectedView { current: .Some(PositionView { index: .Some(4) }) }).unwrap_or(0) == 4
 }
 
 test "transparent immutable arc struct and hash key match rust oracle" {

@@ -405,6 +405,9 @@ fn merged_tag(move r: std.Result<i64, MergedError>) -> i64 { match r { .Ok(v) =>
     println!(
         "pub struct MergedVisitor {{ refuse: bool }}\nimpl BaTrait_serde_de_Visitor<i64> for MergedVisitor {{"
     );
+    println!("{}", r#"    fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<i64, Error> { .Ok(if arg1 { 7 } else { 8 }) }
+    fn visit_seq_value__de__SeqDeserializer(move arg0: Self, mut arg1: SeqDeserializer) -> std.Result<i64, Error> { .Ok(value__de__SeqDeserializer_size_hint(arg1).unwrap_or(0).to_i64()) }
+    fn visit_seq_value__de__SeqRefDeserializer____(move arg0: Self, mut arg1: SeqRefDeserializer) -> std.Result<i64, Error> { .Ok(value__de__SeqRefDeserializer__de__size_hint(arg1).unwrap_or(0).to_i64()) }"#);
     println!("{}", r#"    fn visit_map_value__de__MapDeserializer(move arg0: Self, mut d: MapDeserializer) -> std.Result<i64, Error> {if arg0.refuse { .Err(make_error(move "visitor refused")) } else { .Ok(4) }}
     fn visit_map_value__de__MapRefDeserializer____(move arg0: Self, mut d: MapRefDeserializer) -> std.Result<i64, Error> {if arg0.refuse { .Err(make_error(move "visitor refused")) } else { .Ok(4) }}"#);
     println!(

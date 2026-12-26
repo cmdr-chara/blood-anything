@@ -126,6 +126,36 @@ pub fn owned(v: String) { A.with(|c| c.borrow_mut().name = v) }
         self.assertEqual(services["read"], services["write"])
         self.assertEqual(len({services[k] for k in ("read", "other", "sibling")}), 3)
 
+    def test_refcell_record_snapshot(self):
+        report = self.translate(r'''
+use std::cell::RefCell;
+#[derive(Clone, Default)]
+pub struct State { x: i32, button: Option<usize> }
+#[derive(Default)]
+pub struct Manual { x: i32 }
+impl Clone for Manual {
+    fn clone(&self) -> Self { Self { x: self.x + 1 } }
+}
+thread_local! {
+    static STATE: RefCell<State> = RefCell::default();
+    static MANUAL: RefCell<Manual> = RefCell::default();
+}
+pub fn read() -> State { STATE.with(|c| c.borrow().clone()) }
+pub fn write(x: State) { STATE.with(|c| *c.borrow_mut() = x) }
+pub fn button() -> Option<usize> { STATE.with(|c| c.borrow().button) }
+pub fn manual() -> Manual { MANUAL.with(|c| c.borrow().clone()) }
+pub fn exclusive() -> State { STATE.with(|c| c.borrow_mut().clone()) }
+pub fn effect(n: &mut i32) {
+    STATE.with(|c| *c.borrow_mut() = { *n += 1; State::default() })
+}
+''')
+        blocked = {item["name"] for item in report["functions"] if item["todo"]}
+        self.assertTrue({"manual", "exclusive", "effect"} <= blocked)
+        self.assertTrue({"read", "write", "button"}.isdisjoint(blocked))
+        code = (self.port / "port.blood").read_text()
+        services = dict(re.findall(r"fn (\w+)\(.*?needs \{ (BaThreadRecord\d+) \}", code))
+        self.assertEqual(services["read"], services["write"])
+
     def test_cell_service(self):
         source = r'''
 use std::cell::Cell;

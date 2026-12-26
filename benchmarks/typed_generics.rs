@@ -5644,6 +5644,80 @@ fn regex_builders() {
     );
 }
 
+
+fn regex_debug_text() {
+    // Regex/Match construction is oracle-backed by the real engine. The
+    // private Key/Value renderers cannot be constructed directly in Rust, so
+    // their expected fragments are parsed out of the real Captures Debug map.
+    let pattern = "a+'\"\n\t\r\u{7}é\u{200b}🦀\\\\";
+    let string_re = regex::Regex::new(pattern).unwrap();
+    let bytes_re = regex::bytes::Regex::new(pattern).unwrap();
+    println!("test \"regex debug text unicode oracle\" {{");
+    println!(
+        "    assert regex__string__Regex_fmt_debug(Regex_2View {{ pattern: {pattern:?} }}) == {:?}",
+        format!("{:?}", string_re)
+    );
+    println!(
+        "    assert regex__bytes__Regex_fmt_debug(RegexView {{ pattern: {pattern:?} }}) == {:?}",
+        format!("{:?}", bytes_re)
+    );
+
+    let haystack = "xxa'\"\n\t\r\u{7}é\u{200b}🦀yy";
+    let dot = regex::Regex::new("(?s).+").unwrap();
+    let mat = dot.find(haystack).unwrap();
+    println!(
+        "    let mat = Match_2 {{ haystack: {haystack:?}, start: {}u64, end: {}u64 }}",
+        mat.start(),
+        mat.end()
+    );
+    println!(
+        "    assert regex__string__Match__h__fmt_debug(mat) == {:?}",
+        format!("{:?}", mat)
+    );
+
+    let named = regex::Regex::new("(?<year>a+)").unwrap();
+    let caps = named.captures("aa").unwrap();
+    let debug = format!("{:?}", caps);
+    let entries = debug
+        .strip_prefix("Captures({")
+        .and_then(|text| text.strip_suffix("})"))
+        .expect("captures debug map shape");
+    let mut parts = entries.split(", ");
+    let whole = parts.next().expect("whole capture entry");
+    let named_entry = parts.next().expect("named capture entry");
+    let (whole_key, whole_value) = whole.split_once(": ").expect("whole key/value");
+    let (named_key, _) = named_entry.split_once(": ").expect("named key/value");
+    println!(
+        "    assert _regex__string__Captures__h__as_core__fmt__Debug___fmt__Key__a__fmt_debug(Key_2 {{ field0: 0u64, field1: Option<str>.None }}) == {whole_key:?}"
+    );
+    println!(
+        "    assert _regex__string__Captures__h__as_core__fmt__Debug___fmt__Key__a__fmt_debug(Key_2 {{ field0: 1u64, field1: Option<str>.Some(\"year\") }}) == {named_key:?}"
+    );
+    println!(
+        "    assert _regex__string__Captures__h__as_core__fmt__Debug___fmt__Value__a__fmt_debug(Value_2 {{ field0: Match_2 {{ haystack: \"aa\", start: 0u64, end: 2u64 }} }}) == {whole_value:?}"
+    );
+
+    let named_bytes = regex::bytes::Regex::new("(?<year>a+)").unwrap();
+    let byte_caps = named_bytes.captures(b"aa").unwrap();
+    let byte_debug = format!("{:?}", byte_caps);
+    let byte_entries = byte_debug
+        .strip_prefix("Captures({")
+        .and_then(|text| text.strip_suffix("})"))
+        .expect("byte captures debug map shape");
+    let mut byte_parts = byte_entries.split(", ");
+    let byte_whole = byte_parts.next().expect("whole byte capture entry");
+    let byte_named = byte_parts.next().expect("named byte capture entry");
+    let (byte_whole_key, _) = byte_whole.split_once(": ").expect("byte whole key/value");
+    let (byte_named_key, _) = byte_named.split_once(": ").expect("byte named key/value");
+    println!(
+        "    assert _regex__bytes__Captures__h__as_core__fmt__Debug___fmt__Key__a__fmt_debug(Key {{ field0: 0u64, field1: Option<str>.None }}) == {byte_whole_key:?}"
+    );
+    println!(
+        "    assert _regex__bytes__Captures__h__as_core__fmt__Debug___fmt__Key__a__fmt_debug(Key {{ field0: 1u64, field1: Option<str>.Some(\"year\") }}) == {byte_named_key:?}"
+    );
+    println!("}}");
+}
+
 fn regex_set_matches() {
     macro_rules! check_set {
         ($matches:expr, $kind:literal, $ty:literal, $case:expr) => {{
@@ -7578,6 +7652,7 @@ fn main() {
             regex_builders();
             byte_search();
             regex_matches();
+            regex_debug_text();
             regex_set_matches();
             regex_capture_names();
             regexset_patterns();

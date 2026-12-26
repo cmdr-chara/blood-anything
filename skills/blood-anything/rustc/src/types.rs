@@ -1125,6 +1125,47 @@ impl<'tcx> Types<'tcx> {
         result
     }
 
+    // Only slice iterators can additionally snapshot full records. Keep this
+    // out of shared_handle_slice_element, which cloneable_data itself queries.
+    pub fn slice_snapshot_element(&self, ty: Ty<'tcx>) -> bool {
+        self.inert_snapshot_element(ty)
+            || (matches!(ty.kind(), ty::Adt(def, _) if def.did().is_local())
+                && !ty.has_non_region_param()
+                && self.shared_element_freeze(ty)
+                && self.snapshot_cloneable_data(ty)
+                && !self.handwritten_clone_in_tree(ty, 0, &mut Vec::new()))
+    }
+
+    // A local Clone for a wrapper can be as inert as a derive. Verify a
+    // single record construction, copying or cloning each corresponding
+    // field. The caller checks the entire tree for custom field effects.
+    fn structural_clone_body(&self, method: DefId) -> bool {
+        let Some(local) = method.as_local() else { return false };
+        let body = self.tcx.hir_body_owned_by(local);
+        let [param] = body.params else { return false };
+        let hir::PatKind::Binding(_, binding, _, None) = param.pat.kind else { return false };
+        let hir::ExprKind::Block(block, None) = body.value.kind else { return false };
+        let Some(tail) = block.expr else { return false };
+        let hir::ExprKind::Struct(_, fields, hir::StructTailExpr::None) = tail.kind else {
+            return false;
+        };
+        let check = self.tcx.typeck(local);
+        let Some(record) = check.expr_ty(tail).ty_adt_def() else { return false };
+        block.stmts.is_empty() && record.is_struct() && fields.iter().all(|field| {
+            let value = match field.expr.kind {
+                hir::ExprKind::MethodCall(_, receiver, [], _)
+                    if check.type_dependent_def_id(field.expr.hir_id) == self.tcx.lang_items().clone_fn()
+                        && check.expr_ty(receiver) == check.expr_ty(field.expr) => receiver,
+                hir::ExprKind::Field(..) => field.expr,
+                _ => return false,
+            };
+            matches!(value.kind, hir::ExprKind::Field(base, name)
+                if name.name == field.ident.name
+                    && matches!(base.kind, hir::ExprKind::Path(ref path)
+                        if check.qpath_res(path, base.hir_id) == hir::def::Res::Local(binding)))
+        })
+    }
+
     // Immutable data can leave its original scope as a deep value snapshot
     // when it has no interior mutability, mutable references or destructor
     // ownership that Blood would model differently. Non-Copy aggregates are
@@ -2038,7 +2079,7 @@ impl<'tcx> Types<'tcx> {
                     return self.blood(args.type_at(0));
                 }
                 if let Some(element) = self.slice_iter_element(ty) {
-                    if wide_int(element) || !self.inert_snapshot_element(element) {
+                    if wide_int(element) || !self.slice_snapshot_element(element) {
                         return Err(format!("slice iterator element {element}"));
                     }
                     let element = self.blood(element)?;
@@ -2371,7 +2412,9 @@ impl<'tcx> Types<'tcx> {
                         && !self.tcx.is_automatically_derived(imp)
                     {
                         let krate = self.tcx.crate_name(instance.def_id().krate);
-                        if !matches!(krate.as_str(), "core" | "alloc" | "std") {
+                        if !matches!(krate.as_str(), "core" | "alloc" | "std")
+                            && !self.structural_clone_body(instance.def_id())
+                        {
                             visiting.pop();
                             return true;
                         }
@@ -2443,10 +2486,7 @@ impl<'tcx> Types<'tcx> {
     }
 
     pub fn shared_text(&self, ty: Ty<'tcx>) -> bool {
-        matches!(ty.kind(), ty::Adt(def, args)
-            if self.tcx.is_diagnostic_item(sym::Arc, def.did())
-                && args.type_at(0).is_str()
-                && self.global_allocator(args))
+        self.shared_handle_target(ty).is_some_and(|target| target.is_str())
     }
 
     // A shared slice iterator is represented as a snapshot of the immutable
@@ -2530,16 +2570,26 @@ impl<'tcx> Types<'tcx> {
         self.tree_map_parts(ty).is_some()
     }
 
-    // `std::vec::IntoIter<T>` is represented as its backing Vec. That is
-    // exact for construction and whole-collection ownership; cursor-moving
-    // operations still need a separate index and remain TODO. The exact std
-    // type is recognized by crate and canonical path; user types with the
-    // same path in another crate do not match.
+    // `vec::IntoIter<T>` is represented as its backing Vec. That is exact
+    // for construction and whole-collection ownership; cursor operations
+    // consume the remaining Vec in place. rustc may canonicalize the facade
+    // type through either std or alloc depending on the importing crate.
+    pub fn vec_into_iter_item(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        (matches!(
+            self.tcx.crate_name(def.did().krate).as_str(),
+            "alloc" | "std"
+        ) && matches!(
+            self.tcx.def_path_str(def.did()).as_str(),
+            "alloc::vec::IntoIter" | "std::vec::IntoIter"
+        ) && self.global_allocator(args))
+        .then(|| args.type_at(0))
+    }
+
     pub fn vec_into_iter(&self, ty: Ty<'tcx>) -> bool {
-        matches!(ty.kind(), ty::Adt(def, args)
-            if self.tcx.crate_name(def.did().krate).as_str() == "alloc"
-                && self.tcx.def_path_str(def.did()).as_str() == "std::vec::IntoIter"
-                && self.global_allocator(args))
+        self.vec_into_iter_item(ty).is_some()
     }
 
     // Blood hashes these types with the same equality as Rust. Nominal keys

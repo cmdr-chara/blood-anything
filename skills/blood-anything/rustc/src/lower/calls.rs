@@ -3544,15 +3544,23 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(format!("{{ {buf}.push({write}) }}"));
             }
             // Debug quotes and escapes text, unlike Display.
-            if is_text
+            let debug_text = is_text
                 && !recv_ty.is_bool()
                 && tcx
                     .trait_of_assoc(id)
-                    .is_some_and(|tr| tcx.is_diagnostic_item(sym::Debug, tr))
-            {
-                return Err("fmt debug text forward".into());
-            }
+                    .is_some_and(|tr| tcx.is_diagnostic_item(sym::Debug, tr));
             let value = self.expr(receiver)?;
+            if debug_text {
+                self.helper("baFmtDebugText");
+                let (text, string) = if matches!(recv_ty.kind(), ty::Char) {
+                    (format!("std.text.from_scalar({value})"), false)
+                } else {
+                    (value.clone(), true)
+                };
+                return Ok(format!(
+                    "{{ {buf}.push(baFmtDebugText({text}, {string})) }}"
+                ));
+            }
             if numeric {
                 let conv = self.fmt_int_conv(recv_ty, value)?;
                 let push = if matches!(recv_ty.kind(), ty::Int(..)) {
@@ -7796,6 +7804,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(code) = self.sequence_cursor_method(e, receiver, args, id, name)? {
             return Ok(code);
         }
+        // `<&[T] as IntoIterator>::into_iter` is exactly the shared slice
+        // iterator. Reuse the same immutable half-open snapshot as `.iter()`;
+        // owned arrays/vectors cannot reach this branch because their output
+        // iterator type is not `slice::Iter`.
+        if args.is_empty()
+            && name == "into_iter"
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::IntoIterator, tr))
+            && self
+                .program
+                .types
+                .slice_iter_element(self.check.expr_ty(e))
+                .is_some()
+            && let Some(code) = self.slice_iter_snapshot(e, receiver)?
+        {
+            return Ok(code);
+        }
         if args.is_empty()
             && matches!(name, "is" | "is_some" | "is_none" | "copied")
             && let Some(code) = self.static_any(e, receiver, id, name)?
@@ -8482,6 +8508,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 || (matches!(name, "rfind" | "next_back" | "nth_back")
                     && tcx.crate_name(tr.krate).as_str() == "core"
                     && tcx.item_name(tr).as_str() == "DoubleEndedIterator")
+                || (name == "len"
+                    && (self.program.types.slice_iter_element(ty).is_some()
+                        || self.program.types.enumerate_slice_iter_element(ty).is_some())
+                    && tcx.crate_name(tr.krate).as_str() == "core"
+                    && tcx.item_name(tr).as_str() == "ExactSizeIterator")
         }) {
             let (iterator_target, iterator_types) =
                 self.resolved(id, self.check.node_args(e.hir_id));

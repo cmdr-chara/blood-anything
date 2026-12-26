@@ -365,14 +365,27 @@ impl<'tcx> Lower<'_, 'tcx> {
         let PatKind::Binding(hir::BindingMode::NONE, handle, _, None) = param.pat.kind else {
             return None;
         };
-        let (field, input, expected) = match body.value.kind {
+        let (place, input, expected) = match body.value.kind {
             E::Assign(place, value, _) if self.cell_input(value) => {
                 (place, Some(value), "borrow_mut")
             }
-            E::Field(..) => (body.value, None, "borrow"),
+            E::Field(..) | E::Unary(UnOp::Deref, _) => (body.value, None, "borrow"),
+            E::MethodCall(_, guard, [], _)
+                if self.check.type_dependent_def_id(body.value.hir_id)? == tcx.lang_items().clone_fn()?
+                    && self.check.expr_ty(body.value) == inner =>
+            {
+                (guard, None, "borrow")
+            }
             _ => return None,
         };
-        let E::Field(base, ident) = field.kind else { return None };
+        let (base, field) = match place.kind {
+            E::Field(base, ident) => (base, Some(ident)),
+            E::Unary(UnOp::Deref, base) if input.is_some() || self.program.types.is_copy(inner) => {
+                (base, None)
+            }
+            E::MethodCall(..) => (place, None),
+            _ => return None,
+        };
         let E::MethodCall(_, receiver, [], _) = base.kind else { return None };
         let E::Path(ref path) = receiver.kind else { return None };
         let method = self.check.type_dependent_def_id(base.hir_id)?;
@@ -381,14 +394,33 @@ impl<'tcx> Lower<'_, 'tcx> {
             || tcx.trait_of_assoc(method).is_some()
             || tcx.type_of(owner).skip_binder().ty_adt_def()? != def
             || tcx.item_name(method).as_str() != expected
-            || self.check.expr_ty_adjusted(base) != inner
         {
+            return None;
+        }
+        let Some(ident) = field else {
+            // Only copy complete records made of inert values. The provider
+            // holds the real RefCell guard during the read or replacement.
+            let types = &self.program.types;
+            if !record.did().is_local()
+                || !args.is_empty()
+                || !types.slice_snapshot_element(inner)
+                || !record.all_fields().all(|field| {
+                    let ty = field.ty(tcx, args).skip_normalization();
+                    types.is_copy(ty) && types.inert_snapshot_element(ty)
+                })
+                || input.is_some_and(|value| self.check.expr_ty(value) != inner)
+            {
+                return None;
+            }
+            return Some((format!("BaThreadRecord{}", key.index.as_u32()), inner, input));
+        };
+        if self.check.expr_ty_adjusted(base) != inner {
             return None;
         }
         let (index, member) = record.non_enum_variant().fields.iter().enumerate()
             .find(|(_, member)| member.name == ident.name)?;
         let ty = member.ty(tcx, args).skip_normalization();
-        if !(scalar(ty) || ty.is_floating_point())
+        if !(self.program.types.is_copy(ty) && self.program.types.inert_snapshot_element(ty))
             || input.is_some_and(|value| self.check.expr_ty(value) != ty)
         {
             return None;

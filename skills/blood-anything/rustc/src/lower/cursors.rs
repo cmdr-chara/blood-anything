@@ -156,7 +156,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Ok(None);
         }
         let cursor_ty = self.check.expr_ty(receiver).peel_refs();
-        let Some(item) = self.program.types.sequence_cursor_item(cursor_ty) else {
+        let (item, direct_vec) = if let Some(item) = self.program.types.sequence_cursor_item(cursor_ty) {
+            (item, false)
+        } else if let Some(item) = self.program.types.vec_into_iter_item(cursor_ty) {
+            // The owned vector cursor is already represented by its remaining
+            // Vec, so removal mutates that vector directly rather than going
+            // through BaSeqCursor's `items` field.
+            (item, true)
+        } else {
             return Ok(None);
         };
         let item_ty = self.program.types.blood(item)?;
@@ -169,6 +176,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         } else {
             self.expr(receiver)?
         };
+        let items = if direct_vec {
+            place.clone()
+        } else {
+            format!("{place}.items")
+        };
         let result = match name {
             "next" | "next_back" => {
                 let out = self.unique_local(format!("baSeqOut{}", e.hir_id.local_id.as_u32()));
@@ -176,16 +188,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let index = if name == "next" {
                     "0".into()
                 } else {
-                    format!("{place}.items.len() - 1")
+                    format!("{items}.len() - 1")
                 };
                 lines.push(format!(
                     "let {out}: Option<{item_ty}> = Option<{item_ty}>.None"
                 ));
                 lines.push(format!(
-                    "if {place}.items.len() != 0 {}",
+                    "if {items}.len() != 0 {}",
                     block(&[
                         format!(
-                            "let {value}: {item_ty} = match (try {place}.items.remove({index})) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
+                            "let {value}: {item_ty} = match (try {items}.remove({index})) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
                         ),
                         format!("{out} = Option<{item_ty}>.Some({value})"),
                     ])
@@ -194,10 +206,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             "size_hint" => {
                 let len = self.unique_local(format!("baSeqLen{}", e.hir_id.local_id.as_u32()));
-                lines.push(format!("let {len}: u64 = {place}.items.len()"));
+                lines.push(format!("let {len}: u64 = {items}.len()"));
                 format!("({len}, Option<u64>.Some({len}))")
             }
-            "len" => format!("{place}.items.len()"),
+            "len" => format!("{items}.len()"),
             _ => unreachable!(),
         };
         Ok(Some(with_setup(lines, result)))

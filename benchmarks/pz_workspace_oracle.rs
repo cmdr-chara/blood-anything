@@ -1240,6 +1240,44 @@ test "mutable rigid body payload" {
             }
         }
     }
+    let mut pose = o.world_transform;
+    pose.origin = v;
+    tests.push_str("    let pose = o.world_transform\n    pose.origin = v\n");
+    for (index, mass) in [2.0, 0.0, 8.0].into_iter().enumerate() {
+        o.set_mass_props(mass, &v);
+        o.update_inertia_tensor();
+        o.apply_central_force(&v);
+        o.apply_torque(&v);
+        o.integrate_velocities(0.125);
+        writeln!(tests, "    {OBJECT}_set_mass_props(mut o, {mass:?}, v)").unwrap();
+        writeln!(tests, "    {OBJECT}_update_inertia_tensor(mut o)").unwrap();
+        writeln!(tests, "    {OBJECT}_apply_central_force(mut o, v)").unwrap();
+        writeln!(tests, "    {OBJECT}_apply_torque(mut o, v)").unwrap();
+        writeln!(tests, "    {OBJECT}_integrate_velocities(mut o, 0.125)").unwrap();
+        if index == 0 {
+            o.set_center_of_mass_transform(&pose);
+            writeln!(tests, "    {OBJECT}_set_center_of_mass_transform(mut o, pose)").unwrap();
+        } else {
+            o.proceed_to_transform(&pose);
+            writeln!(tests, "    {OBJECT}_proceed_to_transform(mut o, pose)").unwrap();
+        }
+        let rb = o.rb();
+        writeln!(tests, "    let state{index} = {OBJECT}_rb(o)").unwrap();
+        writeln!(tests, "    assert o.collision_flags == {}", o.collision_flags).unwrap();
+        writeln!(tests, "    assert state{index}.inverse_mass.to_bits() == {}u64", rb.inverse_mass.to_bits()).unwrap();
+        for (name, vector) in [
+            ("linear_velocity", rb.linear_velocity),
+            ("angular_velocity", rb.angular_velocity),
+            ("inv_inertia_local", rb.inv_inertia_local),
+            ("inv_inertia_tensor_world.el[0]", rb.inv_inertia_tensor_world.el[0]),
+            ("inv_inertia_tensor_world.el[1]", rb.inv_inertia_tensor_world.el[1]),
+            ("inv_inertia_tensor_world.el[2]", rb.inv_inertia_tensor_world.el[2]),
+        ] {
+            for (axis, value) in [("x", vector.x), ("y", vector.y), ("z", vector.z)] {
+                writeln!(tests, "    assert state{index}.{name}.{axis}.to_bits() == {}u64", value.to_bits()).unwrap();
+            }
+        }
+    }
     tests.push_str("}\n");
     tests
 }
@@ -1656,6 +1694,54 @@ test "vehicle clock updates" {{
     tests
 }
 
+fn vehicle_options(env: &str) -> String {
+    use pz_vehicles::env::{sandbox, set_sandbox};
+
+    let service = cell_service(env, "pub fn sandbox(");
+    assert_eq!(service, cell_service(env, "pub fn set_sandbox("));
+    let initial = sandbox();
+    let mut tests = format!(
+        r#"namespace ba_pz_vehicles
+layer VehicleOptions: {service} {{
+    let severity: std.sync.Atomic<i32> = std.sync.Atomic.new<i32>({})
+    let hours: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>({})
+    fn get() -> SandboxVehicle {{
+        let options = env__SandboxVehicle_default()
+        options.injury_severity = severity.load(.Acquire)
+        options.siren_shutoff_hours = f64.from_bits(hours.load(.Acquire))
+        options
+    }}
+    fn set(options: SandboxVehicle) {{
+        severity.store(options.injury_severity, .Release)
+        hours.store(options.siren_shutoff_hours.to_bits(), .Release)
+    }}
+}}
+test "vehicle sandbox snapshots" {{
+    provide {{ VehicleOptions }} {{
+        let saved = sandbox()
+"#,
+        initial.injury_severity, initial.siren_shutoff_hours.to_bits()
+    );
+    for (i, (severity, hours)) in [(0, -0.0), (17, 3.25), (-8, f64::NAN)].into_iter().enumerate() {
+        let mut input = sandbox();
+        input.injury_severity = severity;
+        input.siren_shutoff_hours = hours;
+        set_sandbox(input);
+        let result = sandbox();
+        writeln!(tests, "        let value{i} = sandbox()").unwrap();
+        writeln!(tests, "        value{i}.injury_severity = {severity}").unwrap();
+        writeln!(tests, "        value{i}.siren_shutoff_hours = f64.from_bits({}u64)", hours.to_bits()).unwrap();
+        writeln!(tests, "        set_sandbox(value{i})").unwrap();
+        writeln!(tests, "        assert sandbox().injury_severity == {}", result.injury_severity).unwrap();
+        writeln!(tests, "        assert sandbox().siren_shutoff_hours.to_bits() == {}u64", result.siren_shutoff_hours.to_bits()).unwrap();
+    }
+    writeln!(tests, "        assert saved.injury_severity == {}", initial.injury_severity).unwrap();
+    writeln!(tests, "        assert saved.siren_shutoff_hours.to_bits() == {}u64", initial.siren_shutoff_hours.to_bits()).unwrap();
+    set_sandbox(initial);
+    tests.push_str("    }\n}\n");
+    tests
+}
+
 fn vehicle_bounds() -> String {
     use pz_pathfind::VehiclePoly;
 
@@ -1902,11 +1988,43 @@ fn native_math() -> String {
     tests
 }
 
+fn texture_regions() -> String {
+    let mut code = String::from("namespace ba_pz_render\n");
+    for index in 0..2 {
+        let sky = pz_render::skybox_texture(index);
+        let mut texture = pz_render::weather_fx_texture(index, 37, 29);
+        writeln!(code, "test \"shared texture names and regions {index}\" {{").unwrap();
+        writeln!(code, "    let sky = skybox_texture({index})").unwrap();
+        writeln!(code, "    assert sky.name == {:?}", sky.name).unwrap();
+        writeln!(code, "    assert sky.id.unwrap_or(0) == {}u32", sky.id.unwrap()).unwrap();
+        writeln!(code, "    let tex = weather_fx_texture({index}, 37, 29)").unwrap();
+        for (x, y, w, h) in [(1, 4, 11, 15), (-1, 0, 3, 1), (30, 12, 10, 26), (37, 29, 48, 43)] {
+            texture.set_region(x, y, w, h);
+            writeln!(code, "    Texture_set_region(mut tex, {x}, {y}, {w}, {h})").unwrap();
+            writeln!(code, "    assert tex.name == {:?}", texture.name).unwrap();
+            writeln!(code, "    assert Texture_width_orig(tex) == {}", texture.width_orig()).unwrap();
+            writeln!(code, "    assert Texture_height_orig(tex) == {}", texture.height_orig()).unwrap();
+            for (field, value) in [
+                ("x_start", texture.x_start), ("y_start", texture.y_start),
+                ("x_end", texture.x_end), ("y_end", texture.y_end),
+            ] {
+                writeln!(code, "    assert tex.{field}.to_bits() == {}u32", value.to_bits()).unwrap();
+            }
+            for (i, value) in texture.uv.iter().enumerate() {
+                writeln!(code, "    assert tex.uv[{i}].to_bits() == {}u32", value.to_bits()).unwrap();
+            }
+        }
+        code.push_str("}\n");
+    }
+    code
+}
+
 fn main() -> std::io::Result<()> {
     let output = std::env::args_os()
         .nth(1)
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
+    std::fs::write(output.join("texture_test.blood"), texture_regions())?;
     std::fs::write(output.join("any_test.blood"), any_views())?;
     std::fs::write(output.join("attachment_test.blood"), attachment_bones())?;
     std::fs::write(output.join("inventory_strings_test.blood"), inventory_strings())?;
@@ -1930,6 +2048,7 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("vehicle_test.blood"), vehicle_bounds())?;
     let env = std::fs::read_to_string(output.join("pz_vehicles/env/mod.blood"))?;
     std::fs::write(output.join("clock_test.blood"), vehicle_clock(&env))?;
+    std::fs::write(output.join("options_test.blood"), vehicle_options(&env))?;
     let misc = std::fs::read_to_string(output.join("pz_lua_api/bind_misc/mod.blood"))?;
     std::fs::write(output.join("transition_test.blood"), transition_clock(&misc))?;
     let players = std::fs::read_to_string(output.join("pz_lua_api/bind_players/mod.blood"))?;
