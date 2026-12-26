@@ -4129,7 +4129,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("try_fold output".into());
             }
             let acc_ty = output_args.type_at(0);
-            if !self.plain_copy_data(acc_ty) || self.program.types.borrowed(acc_ty) {
+            let borrowed_acc = self.program.types.borrowed(acc_ty);
+            let borrowed_snapshot = match acc_ty.kind() {
+                ty::Ref(_, inner, hir::Mutability::Not) if borrowed_acc => {
+                    self.program.types.snapshot_cloneable_data(*inner)
+                }
+                _ => false,
+            };
+            if (!self.plain_copy_data(acc_ty) || borrowed_acc) && !borrowed_snapshot {
                 return Err("try_fold accumulator".into());
             }
             let mut uses_try = false;
@@ -4197,7 +4204,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             steps.push(format!(
                 "match {step} {{ .Some({value}) => {acc} = {value}, .None => {{\n    {failed} = true\n    break\n}} }}"
             ));
-            setup.push(format!("let {acc}: {acc_blood} = {}", self.expr(init)?));
+            let initial = self.expr(init)?;
+            if borrowed_snapshot {
+                // Shared accumulators are only navigation cursors in Rust. The
+                // erased representation cannot store that loan across the loop,
+                // so keep one deep snapshot of immutable, destructor-free data.
+                // Later reference results are snapshots through the same
+                // representation, and the final value is moved out once.
+                setup.push(format!("let {acc}: {acc_blood} = ({initial}).clone()"));
+            } else {
+                setup.push(format!("let {acc}: {acc_blood} = {initial}"));
+            }
             setup.push(format!("let {failed}: bool = false"));
             setup.extend(captures);
             setup.push(format!("for {binder} in {source} {}", block(&steps)));
