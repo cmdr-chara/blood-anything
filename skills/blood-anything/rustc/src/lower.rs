@@ -14,7 +14,7 @@ mod wide;
 mod wide_division;
 
 use crate::program::{Call, Effects, Key, Program, normalized_signature};
-use crate::types::{Code, dynamic, ident, result_parts, type_param_name, wide_int};
+use crate::types::{Code, dynamic, ident, result_parts, trait_name, type_param_name, wide_int};
 use hir::intravisit;
 use hir::{
     Expr, ExprKind as E, LoopSource, MatchSource, Pat, PatExprKind, PatKind, StmtKind, UnOp,
@@ -59,6 +59,12 @@ struct FmtOperands<'tcx> {
     // from its fields. Several constructors can refer to the same field.
     values: Vec<&'tcx Expr<'tcx>>,
     field_by_ctor: Vec<usize>,
+}
+
+#[derive(Clone)]
+struct FmtDebugBuilder {
+    first: String,
+    tuple: bool,
 }
 
 // Radix formatting uses the unsigned bit pattern of the original width.
@@ -301,6 +307,7 @@ pub struct Lower<'a, 'tcx> {
     fmt_target: Option<(hir::HirId, String)>,
     fmt_lets: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     fmt_debug_maps: HashMap<hir::HirId, String>,
+    fmt_debug_builders: HashMap<hir::HirId, FmtDebugBuilder>,
     terminated_blocks: HashSet<hir::HirId>,
     // Expressions whose Result leaves the function: only these ride the fail
     // channel, every other Result is a std.Result value.
@@ -624,6 +631,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             fmt_target: None,
             fmt_lets: Default::default(),
             fmt_debug_maps: Default::default(),
+            fmt_debug_builders: Default::default(),
             terminated_blocks: HashSet::new(),
             result_exits: result_exits(tcx.hir_body_owned_by(id.expect_local()).value),
             raw_results: HashSet::new(),
@@ -2764,6 +2772,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         self.fmt_lets.clear();
         self.fmt_debug_maps.clear();
+        self.fmt_debug_builders.clear();
         lines.push(buf);
         Ok(block(&lines))
     }
@@ -2823,6 +2832,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             },
             E::DropTemps(inner) | E::Use(inner, _) | E::Unary(UnOp::Deref, inner) | E::AddrOf(_, _, inner) => {
                 self.fmt_debug_map_key(inner)
+            }
+            _ => None,
+        }
+    }
+
+    // A local bound to Formatter::debug_struct/debug_tuple is represented
+    // only by whether it has already emitted a field. The builder value is
+    // an append-only formatting cursor in this model.
+    fn fmt_debug_builder_key(&self, e: &Expr<'tcx>) -> Option<hir::HirId> {
+        match e.kind {
+            E::Path(ref path) => match self.check.qpath_res(path, e.hir_id) {
+                Res::Local(id) if self.fmt_debug_builders.contains_key(&id) => Some(id),
+                _ => None,
+            },
+            E::DropTemps(inner) | E::Use(inner, _) | E::Unary(UnOp::Deref, inner) | E::AddrOf(_, _, inner) => {
+                self.fmt_debug_builder_key(inner)
             }
             _ => None,
         }
@@ -3933,6 +3958,12 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 lines.push(format!("{buf}.push({text})"));
                 return Ok(());
             }
+            ty::Param(..) => {
+                let text = self.expr(arg)?;
+                let text = self.fmt_debug_witness(ty, text)?;
+                lines.push(format!("{buf}.push({text})"));
+                return Ok(());
+            }
             _ => Err("fmt debug value".into()),
         }
     }
@@ -4044,8 +4075,47 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 lines.push(format!("{buf}.push({text})"));
                 return Ok(());
             }
+            ty::Param(..) => {
+                let text = self.fmt_debug_witness(ty, value)?;
+                lines.push(format!("{buf}.push({text})"));
+                return Ok(());
+            }
             _ => Err("fmt debug value".into()),
         }
+    }
+
+    fn fmt_debug_witness(&mut self, ty: ty::Ty<'tcx>, value: String) -> Result<String, String> {
+        let ty::Param(param) = ty.peel_refs().kind() else {
+            return Err("fmt debug generic receiver".into());
+        };
+        let tcx = self.tcx;
+        let owner = tcx.get_diagnostic_item(sym::Debug).ok_or("no Debug")?;
+        if !self.program.functions[&self.key]
+            .traits
+            .contains(&(owner, param.index))
+        {
+            return Err("fmt debug generic bound".into());
+        }
+        let method = tcx
+            .associated_items(owner)
+            .in_definition_order()
+            .find(|item| item.is_method())
+            .ok_or("no Debug fmt")?;
+        self.operations.push(Operation {
+            owner,
+            method: method.def_id,
+            name: "fmt_debug".into(),
+            declaration: "fn fmt_debug(arg0: Self) -> str".into(),
+            result: "str".into(),
+            arg_count: 1,
+            fallible: false,
+            error_value: false,
+            constant: false,
+            projection: None,
+            method_types: Vec::new(),
+            concrete_witness: false,
+        });
+        Ok(format!("{}.fmt_debug({value})", trait_name(tcx, owner)))
     }
 
     // Invoke the local Debug implementation for a type over an already-bound
@@ -4114,6 +4184,106 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         self.invoke(key, &[arg], None)
     }
 
+    fn fmt_debug_builder_chain_key(&self, e: &Expr<'tcx>) -> Option<hir::HirId> {
+        if let E::MethodCall(segment, receiver, _, _) = e.kind
+            && segment.ident.name.as_str() == "field"
+        {
+            return self.fmt_debug_builder_chain_key(receiver);
+        }
+        self.fmt_debug_builder_key(e)
+    }
+
+    fn fmt_debug_builder_method(&self, id: DefId, receiver: &Expr<'tcx>) -> bool {
+        if self.tcx.trait_of_assoc(id).is_some() {
+            return false;
+        }
+        let Some(imp) = self.tcx.impl_of_assoc(id) else {
+            return false;
+        };
+        if self.tcx.impl_opt_trait_ref(imp).is_some() {
+            return false;
+        }
+        let owner = self.tcx.type_of(imp).instantiate_identity().skip_normalization();
+        let actual = self.check.expr_ty_adjusted(receiver).peel_refs();
+        self.tcx.erase_and_anonymize_regions(owner)
+            == self.tcx.erase_and_anonymize_regions(actual)
+    }
+
+    fn fmt_debug_builder_emit_field(
+        &mut self,
+        buf: &str,
+        key: hir::HirId,
+        args: &'tcx [Expr<'tcx>],
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let builder = self
+            .fmt_debug_builders
+            .get(&key)
+            .cloned()
+            .ok_or("fmt debug builder state")?;
+        let (field_name, value) = if builder.tuple {
+            if args.len() != 1 {
+                return Err("fmt debug tuple field argc".into());
+            }
+            (None, &args[0])
+        } else {
+            if args.len() != 2 {
+                return Err("fmt debug struct field argc".into());
+            }
+            (Some(&args[0]), &args[1])
+        };
+        // Rust evaluates both arguments before entering the builder method.
+        // Bind them before emitting the separator or field label.
+        let name_text = if let Some(name) = field_name {
+            let bind = self.unique_local(format!("baFmtFieldName{}", name.hir_id.local_id.as_u32()));
+            let code = self.expr(name)?;
+            lines.push(format!("let {bind} = {code}"));
+            Some(bind)
+        } else {
+            None
+        };
+        let mut inner = value;
+        while let E::AddrOf(_, _, next) = inner.kind {
+            inner = next;
+        }
+        let value_ty = self.check.expr_ty(inner).peel_refs();
+        let value_bind = self.unique_local(format!("baFmtFieldValue{}", value.hir_id.local_id.as_u32()));
+        let value_code = self.expr(inner)?;
+        lines.push(format!("let {value_bind}: {} = {value_code}", self.ty(value_ty)?));
+        let first = builder.first;
+        let open = if builder.tuple { "(" } else { " { " };
+        lines.push(format!(
+            "if {first} {{ {buf}.push(\"{open}\") }} else {{ {buf}.push(\", \") }}"
+        ));
+        lines.push(format!("{first} = false"));
+        if let Some(name) = name_text {
+            lines.push(format!("{buf}.push({name})"));
+            lines.push(format!("{buf}.push(\": \")"));
+        }
+        self.fmt_debug_push_typed(buf, value_ty, value_bind, lines)
+    }
+
+    fn fmt_debug_builder_chain_base(
+        &mut self,
+        buf: &str,
+        e: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<hir::HirId, String> {
+        if let E::MethodCall(_, receiver, args, _) = e.kind
+            && let Some(id) = self.check.type_dependent_def_id(e.hir_id)
+            && self.tcx.item_name(id).as_str() == "field"
+        {
+            if !self.fmt_debug_builder_method(id, receiver) {
+                return Err("fmt debug builder field method".into());
+            }
+            let key = self.fmt_debug_builder_chain_base(buf, receiver, lines)?;
+            self.fmt_debug_builder_emit_field(buf, key, args, lines)?;
+            return Ok(key);
+        }
+        self.fmt_debug_builder_key(e)
+            .ok_or_else(|| "fmt debug builder receiver".into())
+    }
+
     // Lower one derived-Debug write. debug_struct_field*_finish and
     // debug_tuple_field*_finish carry the whole record in one call; longer
     // chains nest field() over debug_struct/debug_tuple and are peeled here.
@@ -4123,6 +4293,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         &mut self,
         buf: &str,
         name: &str,
+        method_id: DefId,
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
         lines: &mut Vec<String>,
@@ -4162,6 +4333,31 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 }
                 return self.fmt_debug_record(buf, &type_name, tuple, &fields, lines);
             }
+        }
+        if name == "field" && self.fmt_debug_builder_chain_key(receiver).is_some() {
+            if !self.fmt_debug_builder_method(method_id, receiver) {
+                return Err("fmt debug builder field method".into());
+            }
+            let key = self.fmt_debug_builder_chain_base(buf, receiver, lines)?;
+            self.fmt_debug_builder_emit_field(buf, key, args, lines)?;
+            return Ok(());
+        }
+        if name == "finish" && self.fmt_debug_builder_chain_key(receiver).is_some() {
+            if !self.fmt_debug_builder_method(method_id, receiver) {
+                return Err("fmt debug builder finish method".into());
+            }
+            let key = self.fmt_debug_builder_chain_base(buf, receiver, lines)?;
+            let builder = self
+                .fmt_debug_builders
+                .get(&key)
+                .cloned()
+                .ok_or("fmt debug builder finish state")?;
+            let close = if builder.tuple { ")" } else { " }" };
+            lines.push(format!(
+                "if ({}) == false {{ {buf}.push(\"{close}\") }}",
+                builder.first
+            ));
+            return Ok(());
         }
         // Longer chains nest field() over debug_struct/debug_tuple and end
         // in finish(). Peel them back to the formatter.
@@ -6785,6 +6981,36 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         let buf = self.fmt_buffer().unwrap();
                         lines.push(format!("let {first}: bool = true"));
                         lines.push(format!("{buf}.push(\"{{\")"));
+                        continue;
+                    }
+                    if self.fmt_target.is_some()
+                        && let Some(init) = local.init
+                        && local.els.is_none()
+                        && let PatKind::Binding(hir::BindingMode::MUT, key, _, None) = local.pat.kind
+                        && !self.local_reassigned(b, key)
+                        && let E::MethodCall(_, receiver, [type_name], _) = init.kind
+                        && let Some(id) = self.check.type_dependent_def_id(init.hir_id)
+                        && !id.is_local()
+                        && self.tcx.trait_of_assoc(id).is_none()
+                        && matches!(self.tcx.item_name(id).as_str(), "debug_struct" | "debug_tuple")
+                        && self.tcx.impl_of_assoc(id).is_some_and(|imp| {
+                            self.tcx.impl_opt_trait_ref(imp).is_none()
+                                && self.tcx.get_diagnostic_item(sym::Formatter).is_some_and(|formatter| {
+                                    matches!(
+                                        self.tcx.type_of(imp).instantiate_identity().skip_normalization().kind(),
+                                        ty::Adt(def, _) if def.did() == formatter
+                                    )
+                                })
+                        })
+                        && self.fmt_param_use(receiver)
+                    {
+                        let tuple = self.tcx.item_name(id).as_str() == "debug_tuple";
+                        let first = self.unique_local(format!("baFmtBuilderFirst{}", key.local_id.as_u32()));
+                        self.fmt_debug_builders.insert(key, FmtDebugBuilder { first: first.clone(), tuple });
+                        let buf = self.fmt_buffer().unwrap();
+                        let type_text = self.expr(type_name)?;
+                        lines.push(format!("let {first}: bool = true"));
+                        lines.push(format!("{buf}.push({type_text})"));
                         continue;
                     }
                     // The long-record derive binds the field names and

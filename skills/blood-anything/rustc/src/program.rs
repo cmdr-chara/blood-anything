@@ -982,7 +982,11 @@ impl<'tcx> TraitUseScan<'_, 'tcx> {
             })
             .collect();
         let mut exact = HashMap::new();
+        let mut actuals = HashMap::new();
         for (type_index, ty) in args.types().enumerate() {
+            if let Some(&callee_param) = type_params.get(type_index) {
+                actuals.insert(callee_param, ty);
+            }
             if let (ty::Param(caller_param), Some(&callee_param)) =
                 (ty.peel_refs().kind(), type_params.get(type_index))
             {
@@ -1003,13 +1007,34 @@ impl<'tcx> TraitUseScan<'_, 'tcx> {
                 let ty::Param(callee_param) = tr.self_ty().kind() else {
                     continue;
                 };
-                let Some(&caller_param) = exact.get(&callee_param.index) else {
-                    continue;
-                };
-                if (self.tcx.is_diagnostic_item(rustc_span::sym::Ord, tr.def_id())
-                    || self.tcx.associated_items(tr.def_id()).in_definition_order()
-                        .any(|item| matches!(item.kind, ty::AssocKind::Type { .. })))
-                    && representable_needed_trait(self.tcx, tr.trait_ref, callee_param.index)
+                let caller_param = exact.get(&callee_param.index).copied();
+                let debug_formatting = self.tcx.is_diagnostic_item(rustc_span::sym::Debug, tr.def_id())
+                    && tr.trait_ref.args.len() == 1;
+                if debug_formatting
+                    && let Some(&actual) = actuals.get(&callee_param.index)
+                    && let Some(fmt) = self
+                        .tcx
+                        .associated_items(tr.def_id())
+                        .in_definition_order()
+                        .find(|item| item.is_method())
+                {
+                    // The callee contract itself requires a Debug impl for
+                    // this type. Resolve that impl with rustc and propagate
+                    // the requirements of the body it selects; an impl of a
+                    // generic container may itself need witnesses for the
+                    // container's type parameters.
+                    self.forward_edges(
+                        fmt.def_id,
+                        self.tcx.mk_args(&[actual.into()]),
+                        false,
+                    );
+                }
+                if let Some(caller_param) = caller_param
+                    && (debug_formatting
+                        || ((self.tcx.is_diagnostic_item(rustc_span::sym::Ord, tr.def_id())
+                            || self.tcx.associated_items(tr.def_id()).in_definition_order()
+                                .any(|item| matches!(item.kind, ty::AssocKind::Type { .. })))
+                            && representable_needed_trait(self.tcx, tr.trait_ref, callee_param.index)))
                 {
                     self.uses.insert((tr.def_id(), caller_param));
                 }
@@ -1058,6 +1083,13 @@ impl<'tcx> TraitUseScan<'_, 'tcx> {
 
 impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        if let ty::Param(param) = self.check.expr_ty(expr).peel_refs().kind()
+            && let ty::Dynamic(predicates, ..) = self.check.expr_ty_adjusted(expr).peel_refs().kind()
+            && let Some(principal) = predicates.principal()
+            && self.tcx.is_diagnostic_item(rustc_span::sym::Debug, principal.def_id())
+        {
+            self.uses.insert((principal.def_id(), param.index));
+        }
         if let hir::ExprKind::Closure(closure) = expr.kind {
             let body = self.tcx.hir_body(closure.body);
             let check = self.tcx.typeck(closure.def_id);
@@ -2202,6 +2234,10 @@ impl<'tcx> Function<'tcx> {
         } else {
             self.error.is_none() && self.effects.fails.is_empty()
         };
+        let operation_params = self
+            .params
+            .len()
+            .saturating_sub(usize::from(self.fmt_param.is_some()));
         self.todo.is_none()
             && !self.erased_borrows
             && self.output_constructor.is_none()
@@ -2209,7 +2245,7 @@ impl<'tcx> Function<'tcx> {
             && self.any_type_id.is_none()
             && self.static_object.is_none()
             && self.effects.needs.is_empty()
-            && self.params.len() == operation.arg_count
+            && operation_params == operation.arg_count
             && error_matches
     }
 
@@ -3282,10 +3318,11 @@ impl<'tcx> Function<'tcx> {
             };
             let owner = tr.def_id();
             // Blood already models sizedness and Copy in the type system.
-            // Debug carries no operation in this encoding; keeping it as an
-            // empty synthetic trait only forces meaningless impl boilerplate.
+            // Debug is likewise only a marker until a formatting body proves
+            // that it dispatches through the trait.
+            let needed = needed_traits.contains(&(owner, param.index));
             if marker_or_auto_trait(tcx, owner)
-                || tcx.is_diagnostic_item(rustc_span::sym::Debug, owner)
+                || (tcx.is_diagnostic_item(rustc_span::sym::Debug, owner) && !needed)
             {
                 continue;
             }
@@ -3296,8 +3333,6 @@ impl<'tcx> Function<'tcx> {
                             && is_param(alias.args.type_at(0)))
                 }) || uses_trait_projection(tcx, ty, owner, param.index)
             });
-            let needed = needed_traits.contains(&(owner, param.index));
-
             if !(used || needed)
                 || !is_param(tr.self_ty())
                 || tr
@@ -5326,7 +5361,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     tcx.is_lang_item(tr.def_id, crate::LangItem::Iterator) || double_ended;
                 let concrete_local_iterator = std_iterator
                     && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty());
-                if (tr.def_id.is_local() || concrete_local_iterator)
+                let concrete_local_debug = tcx.is_diagnostic_item(rustc_span::sym::Debug, tr.def_id)
+                    && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty());
+                if (tr.def_id.is_local() || concrete_local_iterator || concrete_local_debug)
                     && tr.args.types().count() == 1
                     && !tr.self_ty().has_non_region_param()
                 {
@@ -6926,6 +6963,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 let mut forward = Vec::new();
                 let operation_inputs = operation_input_parts(&operation.declaration);
                 for (index, (param, ty)) in function.params.iter().enumerate() {
+                    if function.fmt_param == Some(index) {
+                        continue;
+                    }
                     let operation_input = operation_inputs
                         .as_ref()
                         .and_then(|inputs| inputs.get(index));

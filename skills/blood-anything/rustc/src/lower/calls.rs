@@ -3884,7 +3884,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let [receiver, rest @ ..] = args
         {
             let mut lines = Vec::new();
-            self.fmt_debug_write(&buf, tcx.item_name(id).as_str(), receiver, rest, &mut lines)?;
+            self.fmt_debug_write(&buf, tcx.item_name(id).as_str(), id, receiver, rest, &mut lines)?;
             return Ok(block(&lines));
         }
         // must_use is the identity function.
@@ -8871,10 +8871,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         if let Some(buf) = self.fmt_buffer()
-            && (name == "finish" || name.starts_with("debug_"))
+            && (name == "finish"
+                || name.starts_with("debug_")
+                || (name == "field" && self.fmt_debug_builder_chain_key(receiver).is_some()))
         {
             let mut lines = Vec::new();
-            self.fmt_debug_write(&buf, name, receiver, args, &mut lines)?;
+            self.fmt_debug_write(&buf, name, id, receiver, args, &mut lines)?;
             return Ok(block(&lines));
         }
         if let Some(buf) = self.fmt_buffer()
