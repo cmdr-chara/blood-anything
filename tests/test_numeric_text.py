@@ -184,3 +184,31 @@ test "trim trailing empty strings only" {
     assert fields(",,").len() == 0 && fields(" , ").len() == 2
 }
 """, ["effect"])
+
+    def test_text_edges(self):
+        self.translate(r"""
+pub fn edges(s: &str, set: &[char]) -> usize {
+    str::starts_with(s, set) as usize + 2 * str::ends_with(s, set) as usize
+}
+pub fn rebound(mut s: &str) -> bool {
+    s.ends_with({ s = "a"; ['é', '𐀀'] }) && s == "a"
+}
+pub fn probe(x: u32) -> u64 {
+    let s = match x % 8 {
+        0 => "", 1 => "+", 2 => "-1F", 3 => "a𐀀", 4 => "é𐀀b", 5 => "𐀀é",
+        6 => "d+f", _ => "\0"
+    };
+    let a = s.starts_with(['+', '-']);
+    let b = s.ends_with(['f', 'F', 'd', 'D']);
+    let c = if x % 3 == 0 { '\0' } else { 'é' };
+    (edges(s, &[c, '𐀀', c]) + 4 * a as usize + 8 * b as usize + 16 * rebound(s) as usize) as u64
+}
+pub fn left(s: &str) -> bool { s.starts_with(char::is_numeric) }
+pub fn right(s: &str) -> bool { s.ends_with(|c| c == 'x') }
+""", """
+test "check one scalar at either edge" {
+    assert edges("", [0]) == 0 && edges("a", []) == 0
+    assert edges("雪a雪", [38634]) == 3 && edges("a雪a", [38634]) == 0
+    assert edges("𐀀a", [65536]) == 1 && edges("a𐀀", [65536]) == 2
+}
+""", ["left", "right"])
