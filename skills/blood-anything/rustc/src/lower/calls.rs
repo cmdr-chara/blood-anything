@@ -95,8 +95,54 @@ fn generic_base(declaration: &str) -> &str {
 }
 
 
+fn monomorph_user_drop<'tcx>(types: &crate::types::Types<'tcx>, ty: Ty<'tcx>, depth: u8) -> bool {
+    if depth > 6 {
+        return true;
+    }
+    match ty.kind() {
+        ty::Ref(..) => false,
+        ty::Closure(_, args) => args
+            .as_closure()
+            .upvar_tys()
+            .iter()
+            .any(|capture| monomorph_user_drop(types, capture, depth + 1)),
+        ty::Tuple(fields) => fields
+            .iter()
+            .any(|field| monomorph_user_drop(types, field, depth + 1)),
+        ty::Array(element, _) | ty::Slice(element) => {
+            monomorph_user_drop(types, *element, depth + 1)
+        }
+        ty::Adt(def, args) => {
+            let tcx = types.tcx;
+            let container = tcx.is_diagnostic_item(sym::Vec, def.did())
+                || tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                || tcx.is_diagnostic_item(sym::Result, def.did());
+            if def.did().is_local() && def.has_dtor(tcx) {
+                return true;
+            }
+            if container {
+                return args
+                    .types()
+                    .any(|part| monomorph_user_drop(types, part, depth + 1));
+            }
+            def.did().is_local()
+                && def.all_fields().any(|field| {
+                    monomorph_user_drop(
+                        types,
+                        field.ty(tcx, args).skip_normalization(),
+                        depth + 1,
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
 fn narrow_monomorph_type<'tcx>(types: &crate::types::Types<'tcx>, ty: Ty<'tcx>, depth: u8) -> bool {
     if depth > 6 {
+        return false;
+    }
+    if monomorph_user_drop(types, ty, 0) {
         return false;
     }
     if ty.is_primitive() && !wide_int(ty) && !ty.is_str() || matches!(ty.kind(), ty::Closure(..)) {
@@ -108,7 +154,7 @@ fn narrow_monomorph_type<'tcx>(types: &crate::types::Types<'tcx>, ty: Ty<'tcx>, 
             .all(|field| narrow_monomorph_type(types, field, depth + 1)),
         ty::Array(element, _) => narrow_monomorph_type(types, *element, depth + 1),
         ty::Adt(def, args) => {
-            if def.has_dtor(types.tcx) || types.blood(ty).is_err() {
+            if types.blood(ty).is_err() {
                 return false;
             }
             if types.tcx.is_diagnostic_item(sym::Vec, def.did()) {

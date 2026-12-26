@@ -61,9 +61,20 @@ impl Iterator for DropCounter {
         if self.seen >= self.end { None } else { self.seen += 1; Some(self.seen) }
     }
 }
+pub struct NestedDrop { inner: DropCounter }
+impl NestedDrop { pub fn new(end: i32) -> Self { Self { inner: DropCounter::new(end) } } }
+impl Iterator for NestedDrop {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> { self.inner.next() }
+}
 pub fn usewrap() -> i32 { Wrap { it: Counter::new(3) }.fold(0, |a,x| a+x) }
 pub fn usewrap_override() -> i32 { Wrap { it: Jump::new(3) }.fold(0, |a,x| a+x) }
 pub fn usewrap_drop() -> i32 { Wrap { it: DropCounter::new(3) }.fold(0, |a,x| a+x) }
+pub fn usewrap_nested_drop() -> i32 { Wrap { it: NestedDrop::new(3) }.fold(0, |a,x| a+x) }
+pub fn usewrap_closure_drop() -> i32 {
+    let dropped = DropCounter::new(0);
+    Wrap { it: Counter::new(3) }.fold(0, move |a,x| { let _ = &dropped; a+x })
+}
 pub fn usewrap_effect() -> i32 {
     let mut calls = 0;
     let sum = Wrap { it: Jump::new(3) }.fold(0, |a,x| { calls += 1; a + x });
@@ -94,6 +105,8 @@ pub fn truly_generic<I: Iterator<Item=i32>, B>(it: I, b: B) -> B {
                 self.assertIsNone(todos[name], (name, todos[name]))
             self.assertEqual(todos["Wrap_I__fold"], "generic trait operation")
             self.assertIsNotNone(todos["usewrap_drop"])
+            self.assertIsNotNone(todos["usewrap_nested_drop"])
+            self.assertIsNotNone(todos["usewrap_closure_drop"])
 
             oracle = root / "oracle.rs"
             oracle.write_text(
