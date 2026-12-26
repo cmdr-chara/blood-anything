@@ -9,6 +9,7 @@ use hir::{
     def::{DefKind, Res},
     intravisit::Visitor,
 };
+use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
 use rustc_middle::ty::{self, Ty, TypeVisitableExt};
 use rustc_span::Symbol;
 use serde::{Deserialize, Serialize};
@@ -572,6 +573,25 @@ impl<'tcx> Visitor<'tcx> for Uses<'_, 'tcx> {
 }
 
 impl<'tcx> Uses<'_, 'tcx> {
+    // A view may erase the only type argument distinguishing two instances
+    // of the same struct. Even if the resulting DefIds and Blood types match,
+    // an implicit Deref between them can run user code or select another value.
+    fn check_adjustments(&self, expr: &'tcx hir::Expr<'tcx>) -> Result<(), String> {
+        let mut source = self.check.expr_ty(expr);
+        for adjustment in self.check.expr_adjustments(expr) {
+            if matches!(
+                adjustment.kind,
+                Adjust::Deref(DerefAdjustKind::Overloaded(_))
+            ) && self.types.rc_target(source).is_none()
+                && !source.is_box()
+            {
+                return Err(format!("custom deref of borrowed projection {source}"));
+            }
+            source = adjustment.target;
+        }
+        Ok(())
+    }
+
     fn check_place(
         &mut self,
         expr: &'tcx hir::Expr<'tcx>,
@@ -579,6 +599,7 @@ impl<'tcx> Uses<'_, 'tcx> {
     ) -> Result<(), String> {
         let tcx = self.types.tcx;
         let check = self.check;
+        self.check_adjustments(expr)?;
         if self
             .types
             .rc_leaf_adjustment(check.expr_ty(expr), check.expr_ty_adjusted(expr))
@@ -650,6 +671,7 @@ impl<'tcx> Uses<'_, 'tcx> {
                 _ if self.borrowed_input(parent, child) == Some(current) => return Ok(()),
                 _ => break,
             }
+            self.check_adjustments(parent)?;
             child = parent.hir_id;
         }
         Err(format!(
