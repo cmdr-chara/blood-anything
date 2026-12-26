@@ -12,9 +12,55 @@ pub struct SnapshotRead<'tcx> {
     pub input: String,
 }
 
+// Follow one unconditional read through built-in scalar operations. A literal
+// on either side cannot observe the borrow. Leave the surrounding expression
+// to normal lowering so the snapshot check stays at the field access.
+fn snapshot_field<'tcx>(
+    check: &ty::TypeckResults<'tcx>,
+    mut expr: &'tcx hir::Expr<'tcx>,
+) -> Option<&'tcx hir::Expr<'tcx>> {
+    use hir::{BinOpKind, UnOp};
+
+    while !matches!(expr.kind, E::Field(..)) {
+        if !check.expr_adjustments(expr).is_empty()
+            || check.type_dependent_def_id(expr.hir_id).is_some()
+        {
+            return None;
+        }
+        expr = match expr.kind {
+            E::Unary(UnOp::Not, value) if check.expr_ty(value).is_primitive() => value,
+            E::Unary(UnOp::Neg, value) if check.expr_ty(value).is_floating_point() => value,
+            E::Cast(value, _)
+                if check.expr_ty(value).is_primitive() && check.expr_ty(expr).is_numeric() =>
+            {
+                value
+            }
+            E::Binary(op, left, right) => {
+                let ty = check.expr_ty(left);
+                if !ty.is_primitive() || ty != check.expr_ty(right) {
+                    return None;
+                }
+                let float_op = ty.is_floating_point()
+                    && matches!(op.node, BinOpKind::Add | BinOpKind::Sub | BinOpKind::Mul);
+                if !op.node.is_comparison() && !float_op {
+                    return None;
+                }
+                match (left.kind, right.kind) {
+                    (E::Lit(_), _) => right,
+                    (_, E::Lit(_)) => left,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+    }
+    Some(expr)
+}
+
 impl<'tcx> Types<'tcx> {
     pub(super) fn rc_cell_read(&self, body: &'tcx hir::Body<'tcx>) -> Option<SnapshotRead<'tcx>> {
         let (binding, tail) = getter_tail(body)?;
+        let tail = snapshot_field(self.tcx.typeck_body(body.id()), tail)?;
         let E::Field(guard, field) = tail.kind else {
             return None;
         };
