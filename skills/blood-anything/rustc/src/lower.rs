@@ -5290,6 +5290,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Err("non-scalar tuple binding".into());
         }
         match pat.kind {
+            PatKind::Tuple([], rest) if rest.as_opt_usize().is_none() => Ok("()".into()),
             PatKind::Tuple([field], rest) if rest.as_opt_usize().is_none() => Ok(format!(
                 "BaTuple1 {{ field0: {} }}",
                 self.tuple_binding(field)?
