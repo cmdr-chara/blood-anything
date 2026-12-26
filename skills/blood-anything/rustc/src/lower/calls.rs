@@ -2922,15 +2922,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             let Some(place) = self.exclusive_place(dest, &mut lines)? else {
                 return Err("replace of a non-place".into());
             };
-            for ty in [self.check.expr_ty(dest), self.check.expr_ty(value)] {
-                for arg in ty.walk() {
-                    if let Some(ty) = arg.as_type()
-                        && matches!(ty.kind(), ty::Param(_) | ty::Alias(..))
-                    {
-                        self.storable.insert(self.ty(ty)?);
-                    }
-                }
-            }
+            self.require_storable(self.check.expr_ty(dest))?;
+            self.require_storable(self.check.expr_ty(value))?;
             lines.push(format!(
                 "std.mem.replace(mut {place}, move {})",
                 self.expr(value)?
@@ -5183,6 +5176,45 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    fn require_storable(&mut self, ty: Ty<'tcx>) -> Result<(), String> {
+        for arg in ty.walk() {
+            if let Some(ty) = arg.as_type()
+                && matches!(ty.kind(), ty::Param(_) | ty::Alias(..))
+            {
+                self.storable.insert(self.ty(ty)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn option_take_callback(&self, arg: &'tcx Expr<'tcx>) -> bool {
+        let is_take = |id| self.is_option_method(id) && self.tcx.item_name(id).as_str() == "take";
+        match arg.kind {
+            E::Path(_) => {
+                matches!(self.check.expr_ty(arg).kind(), ty::FnDef(id, _) if is_take(*id))
+            }
+            E::Closure(closure) => {
+                let body = self.tcx.hir_body(closure.body);
+                let [param] = body.params else {
+                    return false;
+                };
+                let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = param.pat.kind else {
+                    return false;
+                };
+                let E::MethodCall(_, slot, [], _) = body.value.kind else {
+                    return false;
+                };
+                matches!(slot.kind, E::Path(ref path)
+                    if matches!(self.check.qpath_res(path, slot.hir_id), Res::Local(id) if id == key))
+                    && self
+                        .check
+                        .type_dependent_def_id(body.value.hir_id)
+                        .is_some_and(is_take)
+            }
+            _ => false,
+        }
+    }
+
     fn option_method(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -5193,6 +5225,40 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         let ty = self.check.expr_ty(receiver).peel_refs();
         let output = self.check.expr_ty(e);
+        // get_mut(i).and_then(Option::take) consumes the loan immediately.
+        // Replace the actual slot once, without materializing a mutable reference.
+        if name == "and_then"
+            && let E::MethodCall(_, target, [index], _) = receiver.kind
+            && let Some(get) = self.check.type_dependent_def_id(receiver.hir_id)
+            && self.inherent_slice_method(get, &["get_mut"])
+            && self.check.expr_ty(index) == self.tcx.types.usize
+            && self.option_take_callback(arg)
+            && !self.program.types.borrowed(output)
+            && self.program.types.cloneable_data(output)
+        {
+            let element = match self.check.expr_ty(target).peel_refs().kind() {
+                ty::Array(t, _) | ty::Slice(t) => *t,
+                ty::Adt(def, args) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                    args.type_at(0)
+                }
+                _ => return Err("take receiver".into()),
+            };
+            let mut lines = Vec::new();
+            let Some(source) = self.exclusive_place(target, &mut lines)? else {
+                return Err("take receiver place".into());
+            };
+            if element != output || !lines.is_empty() {
+                return Err("take slot projection".into());
+            }
+            self.require_storable(output)?;
+            let at = self.unique_local(format!("baAt{}", e.hir_id.local_id.as_u32()));
+            let ty = self.ty(output)?;
+            lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
+            lines.push(format!(
+                "if {at} < {source}.len() {{ std.mem.replace(mut {source}[{at}], {ty}.None) }} else {{ {ty}.None }}"
+            ));
+            return Ok(block(&lines));
+        }
         // Index the element in place, so its type never needs a copy.
         if matches!(name, "map" | "and_then" | "is_some_and" | "is_none_or")
             && let Some((target, index)) = self.slice_get(receiver)

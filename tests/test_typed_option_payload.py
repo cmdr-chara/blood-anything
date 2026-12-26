@@ -225,3 +225,87 @@ pub fn baseline(n: u32) -> u32 { n }
         for name in ["eager_input", "eager_enum", "eager_unknown", "moved", "borrowed"]:
             self.assertEqual(items[name]["todo"], "non-cloneable or borrowed ok_or", name)
         self.assertEqual(items["custom"]["todo"], "non-text io error payload")
+
+    def test_take_slot(self):
+        source = self.root / "slot.rs"
+        source.write_text("""
+struct Arena { slots: Vec<Option<Event>>, free: Vec<usize> }
+struct Event { number: u32, name: String }
+impl Arena {
+    fn remove(&mut self, id: usize) -> Option<Event> {
+        let c = self.slots.get_mut(id).and_then(|s| s.take());
+        if c.is_some() { self.free.push(id); }
+        c
+    }
+}
+pub fn remove(n: u32) -> u32 {
+    let mut a = Arena { slots: Vec::new(), free: Vec::new() };
+    a.slots.push(Some(Event { number: n & 31, name: String::from("café") }));
+    a.slots.push(None);
+    let i = (n & 3) as usize;
+    let v = match a.remove(i) { Some(x) => x.number + x.name.len() as u32, None => 99 };
+    let twice = a.remove(i).is_some();
+    v + 100 * a.free.len() as u32 + 1000 * a.slots[0].is_some() as u32 + 10000 * twice as u32
+}
+pub fn indexed(n: u32) -> u32 {
+    let mut a = [Some(75000u32), None, Some(n & 31)];
+    let mut count = 0u32;
+    let hit = a.get_mut({ count += 1; (n & 3) as usize }).and_then(Option::take);
+    count * 100000 + hit.unwrap_or(99) + 100 * a[0].is_some() as u32 + 1000 * a[2].is_some() as u32
+}
+fn pop<T: Copy>(a: &mut [Option<T>], i: usize) -> Option<T> {
+    a.get_mut(i).and_then(|slot| slot.take())
+}
+pub fn borrowed(n: u32) -> u32 {
+    let mut a = [Some(41), None];
+    let i = (n & 3) as usize;
+    pop(&mut a, i).unwrap_or(15) + 100 * a[0].is_some() as u32
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual({name: f["todo"] for name, f in items.items() if f["todo"]}, {})
+        symbols = ["remove", "indexed", "borrowed"]
+        self.assertCountEqual(report["verified_symbols"], symbols)
+        self.assertEqual(report["verified_samples"], 32 * len(symbols))
+        module = port / "module.blood"
+        self.assertNotIn("assert false", module.read_text())
+        with module.open("a") as out:
+            out.write("""
+test "take mutates only the selected slot" {
+    let slots: [Option<u16>; 2] = [Option<u16>.Some(900u16), Option<u16>.Some(27u16)]
+    assert !pop(mut slots, 2).is_some()
+    assert pop(mut slots, 1) == Option<u16>.Some(27u16)
+    assert !pop(mut slots, 1).is_some()
+    assert slots[0] == Option<u16>.Some(900u16)
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_reject_other_mutable_callbacks(self):
+        source = self.root / "invalid_slot.rs"
+        source.write_text("""
+struct Slot(Option<u32>);
+impl Slot {
+    fn take(&mut self) -> Option<u32> { self.0 }
+}
+fn custom(a: &mut [Slot]) -> Option<u32> { a.get_mut(0).and_then(|s| s.take()) }
+fn other(a: &mut [Option<u32>], b: &mut Option<u32>) -> Option<u32> {
+    a.get_mut(0).and_then(|_| b.take())
+}
+fn effect(a: &mut [Option<u32>], log: &mut u32) -> Option<u32> {
+    a.get_mut(0).and_then(|s| { *log += 1; s.take() })
+}
+fn escaped<'a>(a: &mut [Option<&'a mut u32>]) -> Option<&'a mut u32> {
+    a.get_mut(0).and_then(Option::take)
+}
+fn nested(a: &mut [Option<u32>]) -> Option<u32> {
+    a.get_mut(0..1).and_then(|s| s[0].take())
+}
+pub fn baseline(n: u32) -> u32 { n }
+""")
+        report, items = self.translate(source, self.root / "port")
+        self.assertEqual(report["blocked"], 5)
+        for name in ["custom", "other", "effect", "nested"]:
+            self.assertEqual(items[name]["todo"], "borrowed Option callback", name)
+        self.assertIsNotNone(items["escaped"]["todo"])
