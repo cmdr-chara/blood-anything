@@ -556,7 +556,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 } else {
                     bindings.insert(binding, program.functions[&key].params[i].0.clone());
                 }
-                if ty.is_ref() {
+                if ty.is_ref()
+                    || program
+                        .types
+                        .unsafe_outparams
+                        .get(&id)
+                        .is_some_and(|indexes| key.args.is_none() && indexes.contains(&i))
+                {
                     origins.insert(binding, i);
                 }
             }

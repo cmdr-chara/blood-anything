@@ -3389,6 +3389,29 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
+        // A privately proven raw out-parameter is represented by Blood's
+        // mutable-input writeback. ptr::write never reads the pointee, so an
+        // assignment is exact once crate-wide analysis has proved that the
+        // destination is valid and non-aliasing. This is not general raw
+        // pointer support.
+        if matches!(
+            tcx.def_path_str(id).as_str(),
+            "core::ptr::write" | "std::ptr::write"
+        ) && let [dest, value] = args
+            && let E::Path(path) = dest.kind
+            && let Res::Local(local) = self.check.qpath_res(&path, dest.hir_id)
+            && let Some(&index) = self.origins.get(&local)
+            && self
+                .program
+                .types
+                .unsafe_outparams
+                .get(&self.id)
+                .is_some_and(|indexes| self.key.args.is_none() && indexes.contains(&index))
+            && let Some(place) = self.bindings.get(&local).cloned()
+        {
+            let value = self.expr(value)?;
+            return Ok(block(&[format!("{place} = {value}"), "()".into()]));
+        }
         // ub_checks is a compilation-time intrinsic. Its value must be the
         // value of this rustc session because user code can observe it.
         if tcx.is_intrinsic(id, sym::ub_checks) && args.is_empty() {
