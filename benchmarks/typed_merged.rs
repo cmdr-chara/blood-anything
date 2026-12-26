@@ -429,6 +429,9 @@ fn merged_tag(move r: std.Result<i64, MergedError>) -> i64 { match r { .Ok(v) =>
         "    fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<i64, Error> {{ .Ok(5) }}"
     );
     println!(
+        "    fn visit_str_error__Error(move arg0: Self, arg1: str) -> std.Result<i64, Error> {{ .Ok(11) }}"
+    );
+    println!(
         "    fn visit_string_error__Error(move arg0: Self, move arg1: str) -> std.Result<i64, Error> {{ .Ok(6) }}"
     );
     println!(

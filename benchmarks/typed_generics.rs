@@ -7390,6 +7390,7 @@ fn json_utf8_as_str_oracle() {
     println!("    fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, Error> {{ .Err(witness_json_error()) }}");
     println!("    fn discard(mut arg0: Self) -> () {{ () }}");
     println!("    fn ignore_str(mut arg0: Self) -> std.Result<(), Error> {{ .Ok(()) }}");
+    println!("    fn parse_str(mut arg0: Self, mut arg1: Vec<u8>) -> std.Result<Reference<str>, Error> {{ .Err(witness_json_error()) }}");
     println!("    fn next(mut arg0: Self) -> std.Result<Option<u8>, Error> {{ .Ok(Option<u8>.None) }}");
     println!("    fn peek(mut arg0: Self) -> std.Result<Option<u8>, Error> {{ .Ok(Option<u8>.None) }}");
     println!("    fn peek_position(arg0: Self) -> Position {{ Position {{ line: arg0.line, column: arg0.column }} }}");

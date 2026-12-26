@@ -1341,6 +1341,7 @@ pub fn json() {
         ("u128", ", move arg1: (u64, u64)", 10, "arg1.0"),
         ("unit", "", 4, "0"),
         ("borrowed_str", ", arg1: str", 5, "arg1.len()"),
+        ("str", ", arg1: str", 11, "arg1.len()"),
         ("string", ", move arg1: str", 6, "arg1.len()"),
     ] {
         println!(

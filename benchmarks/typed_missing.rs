@@ -3521,11 +3521,141 @@ fn json_slice_ignore_str(mut arg0: MissingSliceRead) -> std.Result<(), Error> {
     }
     std.Result<(), Error>.Ok(())
 }
+fn json_error_code(position: Position, code: u8) -> Error {
+    if code == 3 {
+        error__Error_syntax(ErrorCode.InvalidUnicodeCodePoint, position.line, position.column)
+    } else if code == 4 {
+        error__Error_syntax(ErrorCode.UnexpectedEndOfHexEscape, position.line, position.column)
+    } else if code == 5 {
+        error__Error_syntax(ErrorCode.LoneLeadingSurrogateInHexEscape, position.line, position.column)
+    } else {
+        json_result_error(position, code)
+    }
+}
+fn json_copy_bytes(data: [u8; 64], start: u64, end: u64, mut scratch: Vec<u8>) {
+    let at = start
+    while at < end {
+        scratch.push(data[at])
+        at = at + 1
+    }
+}
+fn json_utf8(bytes: [u8], position: Position) -> std.Result<str, Error> {
+    match (try std.text.from_utf8_slice(bytes)) {
+        .Ok(text) => std.Result<str, Error>.Ok((text).clone()),
+        .Err(_) => std.Result<str, Error>.Err(json_error_code(position, 3)),
+    }
+}
+fn json_push_utf8(mut scratch: Vec<u8>, cp: u32) {
+    if cp < 128u32 {
+        scratch.push(cp.to_u8())
+    } else if cp < 2048u32 {
+        scratch.push((192u32 + (cp >> 6)).to_u8())
+        scratch.push((128u32 + (cp & 63u32)).to_u8())
+    } else if cp < 65536u32 {
+        scratch.push((224u32 + (cp >> 12)).to_u8())
+        scratch.push((128u32 + ((cp >> 6) & 63u32)).to_u8())
+        scratch.push((128u32 + (cp & 63u32)).to_u8())
+    } else {
+        scratch.push((240u32 + (cp >> 18)).to_u8())
+        scratch.push((128u32 + ((cp >> 12) & 63u32)).to_u8())
+        scratch.push((128u32 + ((cp >> 6) & 63u32)).to_u8())
+        scratch.push((128u32 + (cp & 63u32)).to_u8())
+    }
+}
+fn json_slice_parse_escape(mut arg0: MissingSliceRead, mut scratch: Vec<u8>) -> std.Result<(), Error> {
+    if arg0.index >= arg0.len {
+        return std.Result<(), Error>.Err(json_error_code(json_position(arg0.data, arg0.len, arg0.index), 0))
+    }
+    let ch = arg0.data[arg0.index]
+    arg0.index = arg0.index + 1
+    if ch == 34 || ch == 92 || ch == 47 {
+        scratch.push(ch)
+        return std.Result<(), Error>.Ok(())
+    }
+    if ch == 98 { scratch.push(8); return std.Result<(), Error>.Ok(()) }
+    if ch == 102 { scratch.push(12); return std.Result<(), Error>.Ok(()) }
+    if ch == 110 { scratch.push(10); return std.Result<(), Error>.Ok(()) }
+    if ch == 114 { scratch.push(13); return std.Result<(), Error>.Ok(()) }
+    if ch == 116 { scratch.push(9); return std.Result<(), Error>.Ok(()) }
+    if ch != 117 {
+        return std.Result<(), Error>.Err(json_error_code(json_position(arg0.data, arg0.len, arg0.index), 1))
+    }
+    match json_slice_decode_hex(mut arg0) {
+        .Ok(n) => {
+            if n >= 56320u16 && n <= 57343u16 {
+                return std.Result<(), Error>.Err(json_error_code(json_position(arg0.data, arg0.len, arg0.index), 5))
+            }
+            if n >= 55296u16 && n <= 56319u16 {
+                if arg0.index + 6 > arg0.len || arg0.data[arg0.index] != 92 || arg0.data[arg0.index + 1] != 117 {
+                    return std.Result<(), Error>.Err(json_error_code(json_position(arg0.data, arg0.len, arg0.index), 4))
+                }
+                arg0.index = arg0.index + 2
+                match json_slice_decode_hex(mut arg0) {
+                    .Ok(low) => {
+                        if low < 56320u16 || low > 57343u16 {
+                            return std.Result<(), Error>.Err(json_error_code(json_position(arg0.data, arg0.len, arg0.index), 5))
+                        }
+                        let highbits = (n - 55296u16).to_u32()
+                        let lowbits = (low - 56320u16).to_u32()
+                        json_push_utf8(mut scratch, ((highbits << 10) | lowbits) + 65536u32)
+                        return std.Result<(), Error>.Ok(())
+                    },
+                    .Err(e) => return std.Result<(), Error>.Err(e),
+                }
+            }
+            json_push_utf8(mut scratch, n.to_u32())
+            std.Result<(), Error>.Ok(())
+        },
+        .Err(e) => std.Result<(), Error>.Err(e),
+    }
+}
+fn json_slice_parse_str(mut arg0: MissingSliceRead, mut scratch: Vec<u8>) -> std.Result<Reference<str>, Error> {
+    let start: u64 = arg0.index
+    while true {
+        while arg0.index < arg0.len {
+            let ch = arg0.data[arg0.index]
+            if ch == 34 {
+                if scratch.len() == 0 {
+                    let end = arg0.index
+                    arg0.index = arg0.index + 1
+                    let pos = json_position(arg0.data, arg0.len, arg0.index)
+                    match json_utf8(arg0.data[start..end], pos) {
+                        .Ok(text) => return std.Result<Reference<str>, Error>.Ok(Reference<str>.Borrowed { field0: text }),
+                        .Err(e) => return std.Result<Reference<str>, Error>.Err(e),
+                    }
+                }
+                json_copy_bytes(arg0.data, start, arg0.index, mut scratch)
+                arg0.index = arg0.index + 1
+                let pos = json_position(arg0.data, arg0.len, arg0.index)
+                match json_utf8(scratch[..], pos) {
+                    .Ok(text) => return std.Result<Reference<str>, Error>.Ok(Reference<str>.Copied { field0: text }),
+                    .Err(e) => return std.Result<Reference<str>, Error>.Err(e),
+                }
+            }
+            if ch == 92 {
+                json_copy_bytes(arg0.data, start, arg0.index, mut scratch)
+                arg0.index = arg0.index + 1
+                match json_slice_parse_escape(mut arg0, mut scratch) {
+                    .Ok(_) => (),
+                    .Err(e) => return std.Result<Reference<str>, Error>.Err(e),
+                }
+                start = arg0.index
+            } else if ch < 32 {
+                return std.Result<Reference<str>, Error>.Err(json_error_code(json_position(arg0.data, arg0.len, arg0.index), 2))
+            } else {
+                arg0.index = arg0.index + 1
+            }
+        }
+        return std.Result<Reference<str>, Error>.Err(json_error_code(json_position(arg0.data, arg0.len, arg0.index), 0))
+    }
+    std.Result<Reference<str>, Error>.Err(json_error_code(json_position(arg0.data, arg0.len, arg0.index), 0))
+}
 impl BaTrait_read_Read for MissingSliceRead {
     fn byte_offset(arg0: Self) -> u64 { arg0.index }
     fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, Error> { json_slice_decode_hex(mut arg0) }
     fn discard(mut arg0: Self) -> () { arg0.index = arg0.index + 1 }
     fn ignore_str(mut arg0: Self) -> std.Result<(), Error> { json_slice_ignore_str(mut arg0) }
+    fn parse_str(mut arg0: Self, mut arg1: Vec<u8>) -> std.Result<Reference<str>, Error> { json_slice_parse_str(mut arg0, mut arg1) }
     fn next(mut arg0: Self) -> std.Result<Option<u8>, Error> { if arg0.index < arg0.len {
             let ch = arg0.data[arg0.index]
             arg0.index = arg0.index + 1
@@ -3558,6 +3688,7 @@ impl BaTrait_read_Read for MissingStrRead {
     }
     fn discard(mut arg0: Self) -> () { arg0.delegate.index = arg0.delegate.index + 1 }
     fn ignore_str(mut arg0: Self) -> std.Result<(), Error> { json_slice_ignore_str(mut arg0.delegate) }
+    fn parse_str(mut arg0: Self, mut arg1: Vec<u8>) -> std.Result<Reference<str>, Error> { json_slice_parse_str(mut arg0.delegate, mut arg1) }
     fn next(mut arg0: Self) -> std.Result<Option<u8>, Error> { BaTrait_read_Read.next(mut arg0.delegate) }
     fn peek(mut arg0: Self) -> std.Result<Option<u8>, Error> { BaTrait_read_Read.peek(mut arg0.delegate) }
     fn peek_position(arg0: Self) -> Position {
@@ -4264,6 +4395,7 @@ pub struct WideProbe { }
 impl BaTrait_serde_de_Visitor<(u64, u64)> for WideProbe {
     fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_str_error__Error(move arg0: Self, arg1: str) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_enum_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_i128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<(u64, u64), Error> { .Ok(arg1) }
