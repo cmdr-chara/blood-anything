@@ -5480,7 +5480,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // MIR machine locals use the same partial representation as the caller's
     // access-restricted view. This applies both to a shared reference to a
     // partial struct and to a transparently projected shared Arc payload.
-    fn mir_partial_view_mirror(&self, ty: Ty<'tcx>) -> bool {
+    pub(super) fn mir_partial_view_mirror(&self, ty: Ty<'tcx>) -> bool {
         let payload = if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind() {
             Some(*inner)
         } else {

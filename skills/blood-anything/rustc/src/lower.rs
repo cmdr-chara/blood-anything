@@ -18,7 +18,7 @@ use crate::types::{Code, dynamic, ident, result_parts, type_param_name, wide_int
 use hir::intravisit;
 use hir::{
     Expr, ExprKind as E, LoopSource, MatchSource, Pat, PatExprKind, PatKind, StmtKind, UnOp,
-    def::Res, def_id::DefId,
+    def::Res, def::DefKind, def_id::DefId,
 };
 use rustc_ast::{AsmMacro, InlineAsmOptions, InlineAsmTemplatePiece, LitIntType, LitKind};
 use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
@@ -680,7 +680,75 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if self.program.types.mutable_view_output(ty) {
             return self.program.types.mutable_view_type(ty);
         }
+        if self.program.types.is_partial_view(ty) {
+            return self.program.types.partial_view_type(ty);
+        }
         self.ty(ty)
+    }
+
+    // A constructor for a partial view may omit a field only when the value
+    // placed there is statically empty: no payload exists to drop or observe.
+    // Accepting only chains of constructors keeps the proof effect-free; a
+    // unit variant of a type with its own Drop impl is still not empty.
+    fn representation_empty_expr(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        let mut value = expr;
+        while let E::DropTemps(inner) = value.kind {
+            value = inner;
+        }
+        let ty = self.check.expr_ty(value);
+        if ty.ty_adt_def().is_some_and(|def| def.has_dtor(self.tcx)) {
+            return false;
+        }
+        // format_args!("") is the empty formatting template: it references no
+        // value and its only observable output is empty text. rustc marks the
+        // type with the format_arguments lang item; use that identity rather
+        // than a crate or path name.
+        if let ty::Adt(def, _) = ty.kind()
+            && self
+                .tcx
+                .is_lang_item(def.did(), crate::LangItem::FormatArguments)
+            && let Some((tokens, ctors, _)) = self.fmt_parse_write(value)
+        {
+            return ctors.is_empty()
+                && tokens
+                    .iter()
+                    .all(|token| matches!(token, FmtToken::Lit(text) if text.is_empty()));
+        }
+        let variant_len = |ctor: DefId| {
+            let parent = self.tcx.parent(ctor);
+            (self.tcx.def_kind(parent) == DefKind::Variant).then(|| {
+                self.tcx
+                    .adt_def(self.tcx.parent(parent))
+                    .variant_with_id(parent)
+                    .fields
+                    .len()
+            })
+        };
+        match value.kind {
+            E::Path(ref path) => {
+                let Res::Def(DefKind::Ctor(..), ctor) =
+                    self.check.qpath_res(path, value.hir_id)
+                else {
+                    return false;
+                };
+                variant_len(ctor) == Some(0)
+            }
+            E::Call(fun, args) => {
+                let ty::FnDef(ctor, _) = *self.check.expr_ty(fun).kind() else {
+                    return false;
+                };
+                if !matches!(self.tcx.def_kind(ctor), DefKind::Ctor(..))
+                    || variant_len(ctor) != Some(args.len())
+                {
+                    return false;
+                }
+                args.iter().all(|arg| self.representation_empty_expr(arg))
+            }
+            E::Tup(items) => {
+                items.iter().all(|item| self.representation_empty_expr(item))
+            }
+            _ => false,
+        }
     }
 
     // Rust evaluates the overrides in source order, then the base (even if
@@ -2943,6 +3011,28 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         None
     }
 
+    fn inherent_lang_method(
+        tcx: TyCtxt<'tcx>,
+        id: DefId,
+        owner_lang: crate::LangItem,
+        names: &[&str],
+    ) -> bool {
+        if !names.contains(&tcx.item_name(id).as_str()) {
+            return false;
+        }
+        let Some(imp) = tcx.impl_of_assoc(id) else {
+            return false;
+        };
+        let self_ty = tcx
+            .type_of(imp)
+            .instantiate_identity()
+            .skip_normalization();
+        matches!(
+            self_ty.kind(),
+            ty::Adt(def, _) if tcx.is_lang_item(def.did(), owner_lang)
+        )
+    }
+
     fn fmt_escape(text: &str) -> String {
         let mut out = String::new();
         for c in text.chars() {
@@ -2978,10 +3068,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if let E::Call(fun, [arg]) = e.kind
             && matches!(fun.kind, E::Path(_))
             && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
-            && self.tcx.crate_name(id.krate).as_str() == "core"
-            && matches!(
-                self.tcx.item_name(id).as_str(),
-                "from_str" | "from_str_nonconst"
+            && Self::inherent_lang_method(
+                self.tcx,
+                id,
+                crate::LangItem::FormatArguments,
+                &["from_str", "from_str_nonconst"],
             )
             && let E::Lit(lit) = arg.kind
             && let LitKind::Str(text, _) = lit.node
@@ -3049,8 +3140,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     }
                     E::Call(fun, args) => {
                         if let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() {
-                            let path = self.tcx.def_path_str(id);
-                            if path.contains("fmt::Arguments") && path.ends_with("::new") {
+                            if Lower::inherent_lang_method(
+                                self.tcx,
+                                id,
+                                crate::LangItem::FormatArguments,
+                                &["new"],
+                            ) {
                                 // The template is the direct first argument;
                                 // nested expansions carry their own and are
                                 // never reached here.
@@ -3068,9 +3163,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                 }
                                 return;
                             }
-                            if self.tcx.crate_name(id.krate).as_str() == "core"
-                                && path.contains("fmt::rt::Argument")
-                            {
+                            if Lower::inherent_lang_method(
+                                self.tcx,
+                                id,
+                                crate::LangItem::FormatArgument,
+                                &[
+                                    "new_display",
+                                    "new_debug",
+                                    "from_usize",
+                                    "new_binary",
+                                    "new_octal",
+                                    "new_lower_hex",
+                                    "new_upper_hex",
+                                    "new_lower_exp",
+                                    "new_upper_exp",
+                                ],
+                            ) {
                                 let name = self.tcx.item_name(id);
                                 let ctor = match name.as_str() {
                                     "new_display" => FmtCtor::Display,
@@ -7538,7 +7646,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     let mut line = if let Some(else_block) = local.els {
                         format!("let {pat} = {value} else {}", self.statements(else_block)?)
                     } else {
-                        let local_ty = self.program.types.signature_type(ty)?;
+                        let local_ty = if self.program.types.is_partial_view(ty) {
+                            self.program.types.partial_view_type(ty)?
+                        } else {
+                            self.program.types.signature_type(ty)?
+                        };
                         format!("let {pat}: {local_ty} = {value}")
                     };
                     if pat == "_" {
@@ -10326,8 +10438,21 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 {
                     name.push_str(&format!(".{}", ident(self.tcx.item_name(id))));
                 }
+                let partial_fields = if self.program.types.is_partial_view(ty)
+                    && let ty::Adt(def, _) = ty.kind()
+                {
+                    self.program.types.views.get(&def.did()).map(|view| &view.fields)
+                } else {
+                    None
+                };
                 let mut entries = Vec::new();
                 for field in fields {
+                    if partial_fields.is_some_and(|fields| !fields.contains_key(&field.ident.name)) {
+                        if self.representation_empty_expr(field.expr) {
+                            continue;
+                        }
+                        return Err("construction of omitted partial field".into());
+                    }
                     let field_ty = self.check.expr_ty(field.expr).peel_refs();
                     if crate::types::cow_str(self.tcx, field_ty)
                         || crate::types::cow_byte_slice(self.tcx, field_ty)

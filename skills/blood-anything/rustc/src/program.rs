@@ -2919,14 +2919,18 @@ impl<'tcx> Function<'tcx> {
                     "Option<()>".into()
                 }
                 Err(reason) => {
-                    let Some(tail) = direct_tail(body.value) else {
-                        return Err(reason);
-                    };
-                    let Some(name) = types.output_variant(body, tail, output) else {
-                        return Err(reason);
-                    };
-                    self.output_constructor = Some(tail.hir_id);
-                    name
+                    if types.is_partial_view(output) {
+                        types.partial_view_type(output)?
+                    } else {
+                        let Some(tail) = direct_tail(body.value) else {
+                            return Err(reason);
+                        };
+                        let Some(name) = types.output_variant(body, tail, output) else {
+                            return Err(reason);
+                        };
+                        self.output_constructor = Some(tail.hir_id);
+                        name
+                    }
                 }
             }
         };

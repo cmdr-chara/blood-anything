@@ -9444,6 +9444,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Ok(format!("({}).clone()", self.expr(receiver)?));
             }
+            // A partial view contains exactly the represented fields of the
+            // referent. For an automatically derived Clone impl rustc's
+            // semantics are a fieldwise clone; omitted fields in this view
+            // are restricted to representationally empty values, so cloning
+            // the represented view preserves every observable value.
+            if self.mir_partial_view_mirror(ty)
+                && let Some(instance) = instance
+                && tcx
+                    .impl_of_assoc(instance.def_id())
+                    .is_some_and(|imp| tcx.is_automatically_derived(imp))
+            {
+                return Ok(format!("({}).clone()", self.expr(receiver)?));
+            }
             return Err("clone of a type with a handwritten Clone impl".into());
         }
         let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
