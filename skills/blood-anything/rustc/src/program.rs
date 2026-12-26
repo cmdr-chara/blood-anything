@@ -971,7 +971,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
             return;
         }
         match expr.kind {
-            hir::ExprKind::MethodCall(_, receiver, _, _) => {
+            hir::ExprKind::MethodCall(_, receiver, args, _) => {
                 // An auto-deref through a bounded type parameter needs the
                 // Deref witness even when the resolved method itself is an
                 // inherent slice method with no trait of its own.
@@ -1006,6 +1006,27 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         }
                     } else {
                         self.record(ty, tr);
+                    }
+                    if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
+                        && matches!(
+                            self.tcx.item_name(method).as_str(),
+                            "min_by_key" | "max_by_key"
+                        )
+                        && let [callback] = args
+                    {
+                        let key = match *self.check.expr_ty(callback).kind() {
+                            ty::Closure(_, parts) => {
+                                Some(parts.as_closure().sig().skip_binder().output())
+                            }
+                            _ => None,
+                        };
+                        if let Some(key) = key
+                            && let ty::Param(param) = key.peel_refs().kind()
+                        {
+                            // The terminal compares cached keys even though no
+                            // comparison appears syntactically in the caller.
+                            self.comparisons.insert(param.index);
+                        }
                     }
                     if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
                         && self.tcx.item_name(method).as_str() == "cycle"

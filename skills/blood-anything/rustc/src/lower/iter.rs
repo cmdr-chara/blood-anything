@@ -3474,6 +3474,102 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ),
                 )
             }
+            ("min_by" | "max_by" | "min_by_key" | "max_by_key", [compare]) => {
+                // This is the default std implementation, not an arbitrary
+                // override selected by rustc for a concrete iterator.
+                let id = self
+                    .check
+                    .type_dependent_def_id(e.hir_id)
+                    .ok_or("iterator comparison terminal")?;
+                let (target, _) = self.resolved(id, self.check.node_args(e.hir_id));
+                if target != id
+                    || matches!(
+                        self.check.expr_ty(recv).peel_refs().kind(),
+                        ty::Param(_) | ty::Alias(..)
+                    )
+                {
+                    return Err(format!("iterator terminal {name}"));
+                }
+                if let ty::Adt(_, types) = self.check.expr_ty(e).kind() {
+                    let payload = types.type_at(0).peel_refs();
+                    let nested_vec = payload.walk().filter_map(|arg| arg.as_type()).any(|part| {
+                        part.ty_adt_def().is_some_and(|def| {
+                            self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                        })
+                    });
+                    if !self.plain_copy_data(payload) || nested_vec {
+                        return Err("iterator comparison item".into());
+                    }
+                }
+                let best = self.unique_local(format!("baBest{n}"));
+                let mut pre_update = String::new();
+                let mut none_arm = format!(".Some({item})");
+                let replacement = if name.ends_with("_key") {
+                    let key_ty = match *self.check.expr_ty(compare).kind() {
+                        ty::Closure(_, parts) => parts.as_closure().sig().skip_binder().output(),
+                        ty::FnDef(id, _)
+                            if matches!(compare.kind, E::Path(_))
+                                && (id.is_local()
+                                    || self.program.types.imported_functions.contains(&id)) =>
+                        {
+                            normalized_signature(self.tcx, Key::original(id))?.output()
+                        }
+                        _ => return Err("iterator key callback".into()),
+                    };
+                    let primitive = key_ty.is_integral() && !wide_int(key_ty)
+                        || key_ty.is_bool()
+                        || key_ty.is_char();
+                    let copy_param = matches!(key_ty.kind(), ty::Param(_))
+                        && self.plain_copy_data(key_ty);
+                    if !primitive && !copy_param {
+                        return Err("iterator key".into());
+                    }
+                    let best_key = self.unique_local(format!("baBestKey{n}"));
+                    let item_key = self.unique_local(format!("baItemKey{n}"));
+                    // std evaluates the key exactly once for every iterator
+                    // item and then compares the cached keys. Repeating the
+                    // callback for the current best would duplicate effects.
+                    let item_keyed = self.iterator_callback(compare, &[&item], &mut captures)?;
+                    captures.push(format!(
+                        "let {best_key}: Option<{}> = .None",
+                        self.ty(key_ty)?
+                    ));
+                    let cached_key = self.unique_local(format!("baCachedKey{n}"));
+                    pre_update = format!(
+                        "let {item_key} = {item_keyed}
+let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .None => {item_key} }}"
+                    );
+                    none_arm = format!(
+                        "{{ {best_key} = .Some({item_key})
+    .Some({item}) }}"
+                    );
+                    let cached = cached_key;
+                    if name == "min_by_key" {
+                        format!("if {item_key} < {cached} {{ {best_key} = .Some({item_key})
+    .Some({item}) }} else {{ .Some({best}) }}")
+                    } else {
+                        format!("if {item_key} >= {cached} {{ {best_key} = .Some({item_key})
+    .Some({item}) }} else {{ .Some({best}) }}")
+                    }
+                } else {
+                    let ordering = self.unique_local(format!("baOrdering{n}"));
+                    let compared = self.iterator_callback(compare, &[&best, &item], &mut captures)?;
+                    let choose = if name == "min_by" {
+                        format!("if {ordering} is .Greater {{ .Some({item}) }} else {{ .Some({best}) }}")
+                    } else {
+                        format!("if {ordering} is .Greater {{ .Some({best}) }} else {{ .Some({item}) }}")
+                    };
+                    format!("{{ let {ordering} = {compared}
+    {choose} }}")
+                };
+                (
+                    ".None".into(),
+                    format!(
+                        "{pre_update}
+{acc} = match move {acc} {{ .Some({best}) => {replacement}, .None => {none_arm} }}"
+                    ),
+                )
+            }
             ("min" | "max", [])
                 if let ty::Adt(_, types) = self.check.expr_ty(e).kind()
                     && let element = types.type_at(0).peel_refs()
