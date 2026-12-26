@@ -188,6 +188,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(imp) = tcx.impl_of_assoc(id)
         {
             let owner = tcx.type_of(imp).skip_binder();
+            if name.as_str() == "to_vec" && owner.is_slice() {
+                let element = args.skip_binder().type_at(0);
+                if element.has_non_region_param()
+                    || self.program.types.borrowed(element)
+                    || !self.plain_copy_data(element)
+                    || self.handwritten_clone(element)
+                {
+                    return Err("unsupported slice clone callback".into());
+                }
+                return Ok(format!("({item}).to_vec()"));
+            }
             if matches!(name.as_str(), "len" | "is_empty")
                 && (owner.is_slice()
                     || owner.ty_adt_def().is_some_and(|def| {
