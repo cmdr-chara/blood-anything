@@ -7906,8 +7906,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 // A local RHS permits Rust impls even for primitive receivers,
                 // e.g. Mul<Vector> for f64. Dispatch to the selected impl.
                 let right = self.check.expr_ty(y);
+                // Rust also dispatches division by NonZero<T> through a trait.
+                // Blood stores the divisor as T, so use ordinary scalar arithmetic.
+                let nonzero_divisor = matches!(op.node.as_str(), "/" | "%")
+                    && crate::types::nonzero_primitive(self.tcx, right.peel_refs())
+                        == Some(left.peel_refs());
                 if let Some(id) = self.check.type_dependent_def_id(e.hir_id)
                     && (!left.peel_refs().is_primitive() || right.peel_refs().is_adt())
+                    && !nonzero_divisor
                     && !both_textual
                     && !ordered
                 {
