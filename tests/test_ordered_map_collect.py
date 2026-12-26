@@ -65,6 +65,18 @@ pub fn collect_custom(pairs: Vec<(String, u32)>) -> Custom {
 pub fn collect_shifted<I: IntoIterator<Item = (String, u32)>>(iter: I, shift: u32) -> Table {
     iter.into_iter().map(|(k, v)| (k, v + shift)).collect()
 }
+pub fn direct_map<T: IntoIterator<Item = (String, u32)>>(iter: T) -> BTreeMap<String, u32> {
+    FromIterator::from_iter(iter)
+}
+
+#[derive(PartialEq, Eq, PartialOrd)]
+pub struct CustomKey(pub u32);
+impl Ord for CustomKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering { self.0.cmp(&other.0) }
+}
+pub fn custom_keyed<T: IntoIterator<Item = (CustomKey, u32)>>(iter: T) -> BTreeMap<CustomKey, u32> {
+    FromIterator::from_iter(iter)
+}
 """
 
 
@@ -94,9 +106,12 @@ class OrderedMapCollect(unittest.TestCase):
                 "collect_plain",
                 "collect_table",
                 "collect_shifted",
+                "direct_map",
+                "Table_from_iter",
             ):
                 self.assertIsNone(items[name]["todo"], name)
             self.assertEqual(items["collect_custom"]["todo"], "collect target")
+            self.assertEqual(items["custom_keyed"]["todo"], "ordered map from_iter item")
             generated = (port / "port.blood").read_text()
             self.assertIn("impl BaTrait_std_iter_IntoIterator<(str, u32), TextStream> for TextSource", generated)
             self.assertIn("let baAcc", generated)
@@ -113,6 +128,11 @@ test "ordered collect direct generic" {
     assert shifted.map == [("a", 23u32), ("b", 24u32)]
     let empty = collect_shifted<TextStream, TextSource>(TextSource { start: 4u32 }, 20u32)
     assert empty.map == []
+    let direct = direct_map<TextStream, TextSource>(TextSource { start: 0u32 })
+    assert direct == [("a", 3u32), ("b", 4u32)]
+    assert direct_map<TextStream, TextSource>(TextSource { start: 4u32 }) == []
+    let direct_table = Table_from_iter<TextStream, TextSource>(TextSource { start: 0u32 })
+    assert direct_table.map == [("a", 3u32), ("b", 4u32)]
 }
 """)
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
@@ -144,11 +164,15 @@ fn main() {
     let shifted = collect_shifted(TextSource { start: 0 }, 20);
     let empty = collect_shifted(TextSource { start: 4 }, 20);
     println!("{} {} {} {}", shifted.map["a"], shifted.map["b"], shifted.map.len(), empty.map.len());
+    let direct = direct_map(TextSource { start: 0 });
+    let direct_empty = direct_map(TextSource { start: 4 });
+    let direct_table = <Table as FromIterator<_>>::from_iter(TextSource { start: 0 });
+    println!("{} {} {} {} {}", direct["a"], direct["b"], direct_empty.len(), direct_table.map["a"], direct_table.map["b"]);
 }
 """)
             binary = root / "oracle-bin"
             subprocess.run(["rustc", "--edition", "2024", oracle, "-o", binary], check=True, capture_output=True)
-            self.assertEqual(subprocess.check_output([binary], text=True), "2 3\n2 3\n23 24 2 0\n")
+            self.assertEqual(subprocess.check_output([binary], text=True), "2 3\n2 3\n23 24 2 0\n3 4 0 3 4\n")
 
             check = subprocess.run(
                 ["blood", "--db", str(root / "check-db"), "check", "--json", "--all-errors", "port.blood"],
@@ -171,8 +195,9 @@ fn main() {
                 stdout=subprocess.DEVNULL,
             )
             report = json.loads((port / "translation.json").read_text())
-            item = {item["name"]: item for item in report["functions"]}["value__Value_from_iter_2"]
-            self.assertIsNone(item["todo"])
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertIsNone(items["value__Value_from_iter_2"]["todo"])
+            self.assertIsNone(items["map__Map_alloc__string__String__value__Value__from_iter"]["todo"])
             generated = (port / "port.blood").read_text()
             self.assertIn("while baCollectMapAt", generated)
             self.assertIn("move baCollectMapOld", generated)
@@ -228,6 +253,36 @@ test "serde object from_iter sorted duplicate keys" {
     let empty = value__Value_from_iter_2<CopyKey, bool, PairStream, PairSource>(PairSource { start: 3u64 })
     assert match empty { .Object { field0: map } => map.map.len() == 0, _ => false }
 }
+
+struct RawPairStream { index: u64 }
+struct RawPairSource { start: u64 }
+
+impl BaTrait_core_iter_Iterator<(str, Value)> for RawPairStream {
+    fn next(mut arg0: Self) -> Option<(str, Value)> {
+        arg0.index += 1
+        if arg0.index == 1 { .Some(("b", Value.Bool { field0: true })) }
+        else if arg0.index == 2 { .Some(("a", Value.Bool { field0: false })) }
+        else if arg0.index == 3 { .Some(("b", Value.Bool { field0: false })) }
+        else { .None }
+    }
+}
+impl BaTrait_core_iter_IntoIterator<(str, Value), RawPairStream> for RawPairSource {
+    fn into_iter(move arg0: Self) -> RawPairStream { RawPairStream { index: arg0.start } }
+    fn into_iter_next(mut arg0: RawPairStream) -> Option<(str, Value)> {
+        BaTrait_core_iter_Iterator.next(mut arg0)
+    }
+}
+
+test "serde direct map from_iter sorted duplicate keys" {
+    let out = map__Map_alloc__string__String__value__Value__from_iter<RawPairStream, RawPairSource>(RawPairSource { start: 0u64 })
+    assert out.map.len() == 2
+    assert out.map[0].0 == "a"
+    assert out.map[1].0 == "b"
+    assert match out.map[0].1 { .Bool { field0: value } => !value, _ => false }
+    assert match out.map[1].1 { .Bool { field0: value } => !value, _ => false }
+    let empty = map__Map_alloc__string__String__value__Value__from_iter<RawPairStream, RawPairSource>(RawPairSource { start: 3u64 })
+    assert empty.map.len() == 0
+}
 """)
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             runtime = subprocess.run(
@@ -238,7 +293,7 @@ test "serde object from_iter sorted duplicate keys" {
                 env=env,
             )
             self.assertEqual(runtime.returncode, 0, runtime.stdout + runtime.stderr)
-            self.assertIn("passed=1", runtime.stdout + runtime.stderr)
+            self.assertIn("passed=2", runtime.stdout + runtime.stderr)
 
             oracle_dir = root / "oracle"
             (oracle_dir / "src").mkdir(parents=True)
@@ -272,6 +327,25 @@ impl Iterator for PairStream {
         }
     }
 }
+struct RawPairSource { start: u64 }
+struct RawPairStream { index: u64 }
+impl IntoIterator for RawPairSource {
+    type Item = (String, serde_json::Value);
+    type IntoIter = RawPairStream;
+    fn into_iter(self) -> RawPairStream { RawPairStream { index: self.start } }
+}
+impl Iterator for RawPairStream {
+    type Item = (String, serde_json::Value);
+    fn next(&mut self) -> Option<Self::Item> {
+        self.index += 1;
+        match self.index {
+            1 => Some(("b".to_string(), serde_json::Value::Bool(true))),
+            2 => Some(("a".to_string(), serde_json::Value::Bool(false))),
+            3 => Some(("b".to_string(), serde_json::Value::Bool(false))),
+            _ => None,
+        }
+    }
+}
 fn main() {
     let out = serde_json::Value::from_iter(PairSource { start: 0 });
     let serde_json::Value::Object(map) = out else { panic!("not object") };
@@ -281,6 +355,12 @@ fn main() {
     let empty = serde_json::Value::from_iter(PairSource { start: 3 });
     let serde_json::Value::Object(empty_map) = empty else { panic!("not object") };
     println!("{} {} {} {}", map.len(), first, second, empty_map.len());
+    let direct = <serde_json::Map<String, serde_json::Value> as FromIterator<(String, serde_json::Value)>>::from_iter(RawPairSource { start: 0 });
+    let direct_entries: Vec<_> = direct.iter().collect();
+    let direct_first = direct_entries[0].0 == "a" && matches!(direct_entries[0].1, serde_json::Value::Bool(false));
+    let direct_second = direct_entries[1].0 == "b" && matches!(direct_entries[1].1, serde_json::Value::Bool(false));
+    let direct_empty = <serde_json::Map<String, serde_json::Value> as FromIterator<(String, serde_json::Value)>>::from_iter(RawPairSource { start: 3 });
+    println!("{} {} {} {}", direct.len(), direct_first, direct_second, direct_empty.len());
 }
 """)
             oracle_run = subprocess.run(
@@ -289,7 +369,7 @@ fn main() {
                 text=True,
             )
             self.assertEqual(oracle_run.returncode, 0, oracle_run.stdout + oracle_run.stderr)
-            self.assertEqual(oracle_run.stdout, "2 true true 0\n")
+            self.assertEqual(oracle_run.stdout, "2 true true 0\n2 true true 0\n")
 
 
 if __name__ == "__main__":

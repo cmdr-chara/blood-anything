@@ -3320,6 +3320,82 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{callback}({})", operands.join(", ")))
     }
 
+    // The standard ordered-map FromIterator implementation inserts every
+    // item in iteration order. For a generic IntoIterator input, consume the
+    // exact witness state and reuse the ordered insertion step; custom map
+    // wrappers are handled separately only when their forwarding impl is
+    // proven transparent.
+    fn ordered_map_from_iter(&mut self, e: &'tcx Expr<'tcx>, input: &'tcx Expr<'tcx>) -> Code {
+        let out = self.check.expr_ty(e);
+        let Some((key, value)) = self.program.types.tree_map_parts(out) else {
+            return Err("ordered map from_iter target".into());
+        };
+        let source_ty = self.check.expr_ty(input);
+        let into_trait = self
+            .tcx
+            .get_diagnostic_item(sym::IntoIterator)
+            .ok_or("IntoIterator")?;
+        let item_assoc = self
+            .tcx
+            .associated_items(into_trait)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "Item")
+            .map(|item| item.def_id)
+            .ok_or("IntoIterator::Item")?;
+        let projection = Ty::new_projection(
+            self.tcx,
+            ty::IsRigid::No,
+            item_assoc,
+            self.tcx.mk_args(&[source_ty.into()]),
+        );
+        let element = self
+            .tcx
+            .try_normalize_erasing_regions(
+                ty::TypingEnv::post_analysis(self.tcx, self.id),
+                ty::Unnormalized::new_wip(projection),
+            )
+            .map_err(|_| "unresolved ordered map iterator item")?;
+        let ty::Tuple(fields) = element.kind() else {
+            return Err("ordered map from_iter item".into());
+        };
+        if fields.len() != 2 || fields[0] != key || fields[1] != value {
+            return Err("ordered map from_iter item".into());
+        }
+        let ordered_key = key.is_integral()
+            || key.is_bool()
+            || key.is_char()
+            || key.is_str()
+            || key
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::String));
+        let borrowed = [key, value].iter().any(|part| {
+            part.walk()
+                .any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))
+        });
+        if !ordered_key || wide_int(key) || borrowed {
+            return Err("ordered map from_iter item".into());
+        }
+        let mut setup = Vec::new();
+        let Some((_state, next_call)) =
+            self.opaque_iterator_source(input, source_ty, &mut setup)?
+        else {
+            return Err("ordered map from_iter source".into());
+        };
+        let n = e.hir_id.local_id.as_u32();
+        let acc = self.unique_local(format!("baFromIterMap{n}"));
+        let item = self.unique_local(format!("baFromIterItem{n}"));
+        let step = self.ordered_map_insert_step(key, value, &acc, &item, n)?;
+        setup.push(format!("let {acc}: {} = []", self.ty(out)?));
+        setup.push(format!(
+            "while true {}",
+            block(&[format!(
+                "match {next_call} {{ .Some({item}) => {step}, .None => break }}"
+            )])
+        ));
+        setup.push(acc);
+        Ok(block(&setup))
+    }
+
     pub(super) fn call(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -3396,6 +3472,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if tcx.is_intrinsic(id, sym::discriminant_value) && args.len() == 1 {
             return self.enum_discriminant(&args[0]);
+        }
+        if args.len() == 1
+            && tcx.item_name(id).as_str() == "from_iter"
+            && tcx.trait_of_assoc(id).is_some_and(|tr| {
+                matches!(
+                    tcx.def_path_str(tr).as_str(),
+                    "core::iter::traits::collect::FromIterator" | "core::iter::FromIterator" | "std::iter::FromIterator"
+                )
+            })
+            && self.program.types.tree_map(self.check.expr_ty(e))
+        {
+            return self.ordered_map_from_iter(e, &args[0]);
         }
         // A direct import is identified by its linker symbol, C calling
         // convention and entire signature. A local Rust function with the

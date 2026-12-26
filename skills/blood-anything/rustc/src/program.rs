@@ -1202,8 +1202,25 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     }
                 }
             }
-            hir::ExprKind::Call(fun, _) => {
+            hir::ExprKind::Call(fun, call_args) => {
                 if let ty::FnDef(method, args) = *self.check.expr_ty(fun).kind() {
+                    // The FromIterator contract itself requires the input to be
+                    // an IntoIterator. Even when rustc resolves a concrete
+                    // external implementation, lowering that consumption needs
+                    // the input iterator witness and its associated state.
+                    if self.tcx.item_name(method).as_str() == "from_iter"
+                        && self.tcx.trait_of_assoc(method).is_some_and(|tr| {
+                            matches!(
+                                self.tcx.def_path_str(tr).as_str(),
+                                "core::iter::traits::collect::FromIterator" | "core::iter::FromIterator" | "std::iter::FromIterator"
+                            )
+                        })
+                        && let [input] = call_args
+                        && let ty::Param(param) = self.check.expr_ty(input).kind()
+                        && let Some(into_iter) = self.tcx.get_diagnostic_item(rustc_span::sym::IntoIterator)
+                    {
+                        self.uses.insert((into_iter, param.index));
+                    }
                     if self.tcx.crate_name(method.krate).as_str() == "core"
                         && self
                             .tcx

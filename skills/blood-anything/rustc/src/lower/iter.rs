@@ -2733,6 +2733,115 @@ impl<'tcx> Lower<'_, 'tcx> {
         Err(format!("iterator source {ty}"))
     }
 
+    // Build the mutable state for a generic IntoIterator input when the
+    // consuming algorithm itself knows that iteration starts with into_iter.
+    // Unlike opaque_map_pipeline, the source expression is bare: no explicit
+    // into_iter call exists in HIR because that call belongs to the consuming
+    // implementation being inlined semantically.
+    pub(super) fn opaque_iterator_source(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        source_ty: Ty<'tcx>,
+        setup: &mut Vec<String>,
+    ) -> Result<Option<(String, String)>, String> {
+        if !matches!(source.kind, E::Path(_)) {
+            return Ok(None);
+        }
+        let ty::Param(param) = source_ty.kind() else {
+            return Ok(None);
+        };
+        let owner = self
+            .tcx
+            .get_diagnostic_item(sym::IntoIterator)
+            .ok_or("IntoIterator")?;
+        let into_iter_assoc = self
+            .tcx
+            .associated_items(owner)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "IntoIter")
+            .map(|item| item.def_id)
+            .ok_or("IntoIterator::IntoIter")?;
+        let args = self.tcx.mk_args(&[source_ty.into()]);
+        let iterator_ty = Ty::new_projection(self.tcx, ty::IsRigid::No, into_iter_assoc, args);
+        let iterator_trait = self.tcx.lang_items().iterator_trait().ok_or("Iterator")?;
+        let Some(next) = self
+            .tcx
+            .associated_items(iterator_trait)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "next")
+        else {
+            return Ok(None);
+        };
+        let projection = (into_iter_assoc, args);
+        if !self.operations.iter().any(|operation| {
+            operation.owner == owner
+                && operation.method == next.def_id
+                && operation.projection == Some(projection)
+        }) {
+            self.operations.push(Operation {
+                owner,
+                method: next.def_id,
+                name: "into_iter_next".into(),
+                declaration: "fn into_iter_next(mut arg0: Self_IntoIter) -> Option<Self_Item>"
+                    .into(),
+                result: "Option<Self_Item>".into(),
+                arg_count: 1,
+                fallible: false,
+                error_value: false,
+                constant: false,
+                projection: Some(projection),
+                method_types: Vec::new(),
+                concrete_witness: false,
+            });
+        }
+        let suffix = source.hir_id.local_id.as_u32();
+        let state = self.unique_local(format!("baOpaqueIterator{suffix}"));
+        let state_ty = self.ty(iterator_ty)?;
+        let owner_name = crate::types::trait_name(self.tcx, owner);
+        let implementor = type_param_name(param.name, param.index);
+        let input = self.expr(source)?;
+        setup.push(format!(
+            "let {state}: {state_ty} = {owner_name}.into_iter<{implementor}>(move {input})"
+        ));
+        let next_call = format!("{owner_name}.into_iter_next<{implementor}>(mut {state})");
+        Ok(Some((state, next_call)))
+    }
+
+    pub(super) fn ordered_map_insert_step(
+        &mut self,
+        key: Ty<'tcx>,
+        value: Ty<'tcx>,
+        acc: &str,
+        item: &str,
+        suffix: u32,
+    ) -> Result<String, String> {
+        let key_ty = self.ty(key)?;
+        let value_ty = self.ty(value)?;
+        let pair_ty = format!("({key_ty}, {value_ty})");
+        let [k, v, at, old] = ["Key", "Value", "At", "Old"]
+            .map(|part| self.unique_local(format!("baCollectMap{part}{suffix}")));
+        let insert = format!(
+            "match (try {acc}.insert({at}, ({k}, move {v}))) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}"
+        );
+        let duplicate = block(&[
+            format!(
+                "let {old}: {pair_ty} = match (try {acc}.remove({at})) {{ .Ok(p) => p, .Err(_) => {{ assert false }} }}"
+            ),
+            format!(
+                "match (try {acc}.insert({at}, (move {old}.0, move {v}))) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}"
+            ),
+        ]);
+        Ok(block(&[
+            format!("let {k}: {key_ty} = move {item}.0"),
+            format!("let {v}: {value_ty} = move {item}.1"),
+            format!("let {at}: u64 = 0"),
+            format!("while {at} < {acc}.len() && {acc}[{at}].0 < {k} {{ {at} += 1 }}"),
+            format!(
+                "if {at} < {acc}.len() && {acc}[{at}].0 == {k} {duplicate} else {{ {insert} }}"
+            ),
+        ]))
+    }
+
     // A lazy `map` over a generic IntoIterator projection cannot be
     // represented as a Blood collection. Lower the terminal loop directly:
     // conversion to the iterator state happens once, next mutates that state
@@ -3593,7 +3702,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.tcx.all_local_trait_impls(()).keys().copied().find(|tr| {
                     matches!(
                         self.tcx.def_path_str(*tr).as_str(),
-                        "core::iter::traits::collect::FromIterator" | "std::iter::FromIterator"
+                        "core::iter::traits::collect::FromIterator" | "core::iter::FromIterator" | "std::iter::FromIterator"
                     )
                 })
             })?;
@@ -4343,35 +4452,9 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     if !ordered_key || wide_int(key) || borrowed {
                         return Err("collect map item".into());
                     }
-                    let key_ty = self.ty(key)?;
-                    let value_ty = self.ty(value)?;
-                    let pair_ty = format!("({key_ty}, {value_ty})");
-                    let [k, v, at, old] = ["Key", "Value", "At", "Old"]
-                        .map(|part| self.unique_local(format!("baCollectMap{part}{n}")));
-                    let insert = format!(
-                        "match (try {acc}.insert({at}, ({k}, move {v}))) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}"
-                    );
-                    let duplicate = block(&[
-                        format!(
-                            "let {old}: {pair_ty} = match (try {acc}.remove({at})) {{ .Ok(p) => p, .Err(_) => {{ assert false }} }}"
-                        ),
-                        format!(
-                            "match (try {acc}.insert({at}, (move {old}.0, move {v}))) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}"
-                        ),
-                    ]);
                     (
                         "[]".into(),
-                        block(&[
-                            format!("let {k}: {key_ty} = move {item}.0"),
-                            format!("let {v}: {value_ty} = move {item}.1"),
-                            format!("let {at}: u64 = 0"),
-                            format!(
-                                "while {at} < {acc}.len() && {acc}[{at}].0 < {k} {{ {at} += 1 }}"
-                            ),
-                            format!(
-                                "if {at} < {acc}.len() && {acc}[{at}].0 == {k} {duplicate} else {{ {insert} }}"
-                            ),
-                        ]),
+                        self.ordered_map_insert_step(key, value, &acc, &item, n)?,
                     )
                 } else if self.program.types.hash_set(out) {
                     // A set collect is order-independent. Keys use the exact
