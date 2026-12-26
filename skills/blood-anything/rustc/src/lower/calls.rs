@@ -10231,6 +10231,61 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         if let Some(buf) = self.fmt_buffer()
+            && let Some((builder_key, chain_tuple, chain_fields)) =
+                self.fmt_debug_builder_chain(e, receiver, args)?
+            && let Some((fields, tuple, _empty_name)) =
+                self.fmt_debug_builders.get(&builder_key).cloned()
+        {
+            if chain_tuple != tuple {
+                return Err("fmt debug builder kind".into());
+            }
+            let mut lines = Vec::new();
+            for (field_name, value) in chain_fields {
+                self.fmt_debug_builder_field_push(
+                    &buf,
+                    &fields,
+                    tuple,
+                    field_name.as_deref(),
+                    value,
+                    &mut lines,
+                )?;
+            }
+            return Ok(block(&lines));
+        }
+        if let Some(buf) = self.fmt_buffer()
+            && let Some(builder_key) = self.fmt_debug_builder_key(receiver)
+            && let Some((fields, tuple, empty_name)) =
+                self.fmt_debug_builders.get(&builder_key).cloned()
+            && !id.is_local()
+            && tcx.trait_of_assoc(id).is_none()
+            && matches!(tcx.crate_name(id.krate).as_str(), "core" | "std")
+        {
+            let owner = tcx.def_path_str(id);
+            let expected_owner = if tuple { "fmt::DebugTuple" } else { "fmt::DebugStruct" };
+            if !owner.contains(expected_owner) {
+                return Err("fmt debug builder owner".into());
+            }
+            if name == "finish" && args.is_empty() {
+                let close = if tuple { ")" } else { " }" };
+                if tuple {
+                    let comma = if empty_name {
+                        format!("if {fields} == 1u64 {{ {buf}.push(\",\") }}
+")
+                    } else {
+                        String::new()
+                    };
+                    return Ok(format!(
+                        "if {fields} != 0u64 {{{{
+{comma}{buf}.push(\"{close}\")
+}}}}"
+                    ));
+                }
+                return Ok(format!(
+                    "if {fields} != 0u64 {{ {buf}.push(\"{close}\") }}"
+                ));
+            }
+        }
+        if let Some(buf) = self.fmt_buffer()
             && let Some(builder) = self.fmt_debug_map_key(receiver)
             && !id.is_local()
             && tcx.trait_of_assoc(id).is_none()
