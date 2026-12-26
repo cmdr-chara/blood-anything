@@ -6899,6 +6899,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         if ty.has_param() {
             return self.expr(arg);
         }
+        if self.tcx.type_is_copy_modulo_regions(
+            ty::TypingEnv::post_analysis(self.tcx, self.id),
+            ty,
+        ) {
+            return self.expr(arg);
+        }
         let mut place = arg;
         while let E::DropTemps(inner) | E::Use(inner, _) = place.kind {
             place = inner;
