@@ -183,6 +183,34 @@ pub fn anchor(n: u32) -> u32 {
         self.assertEqual(report["blocked"], 0, report["functions"])
         self.assertEqual(report["verified_samples"], 80)
 
+    def test_find_map_copy_and_shared_text(self):
+        report = self.translate(r"""
+fn nonzero(x: &u32) -> Option<u32> { if *x != 0 { Some(*x) } else { None } }
+fn first_text(rows: &[String]) -> Option<&str> {
+    rows.iter().find_map(|row| {
+        let text = row.trim();
+        if text.is_empty() { None } else { Some(text) }
+    })
+}
+pub fn both(n: u32) -> u32 {
+    let limit = (n % 4) as usize;
+    let numbers = [0u32, 9, 2];
+    let found = numbers.iter().take(limit).find_map(nonzero);
+    let rows = vec![String::from(" "), String::from(" é "), String::from("late")];
+    let mut calls = 0u32;
+    let name = rows.iter().take(limit).find_map(|row| {
+        calls += 1;
+        let text = row.trim();
+        if text.is_empty() { None } else { Some(text) }
+    });
+    let score = match name { Some("é") => 100, Some(_) => 200, None => 300 };
+    found.unwrap_or(7) + 10 * calls + score
+        + if first_text(&rows) == Some("é") { 1000 } else { 0 }
+}
+""", "--verify", "--edges", "--count", "64")
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        self.assertEqual(report["verified_samples"], 64)
+
     def test_reject_find_map(self):
         report = self.translate(r"""
 fn alias(x: &u32) -> Option<&u32> { Some(x) }
@@ -193,10 +221,23 @@ pub fn effect(xs: &[u32]) -> u32 {
     let x = xs.iter().find_map({ calls += 1; value });
     x.unwrap_or(0) + calls
 }
+fn text(_: u32) -> Option<&'static str> { Some("x") }
+pub fn text_effect() -> Option<&'static str> {
+    (0..3).find_map({ assert!(false); text })
+}
+pub fn slices(xs: &[Vec<u8>]) -> Option<&[u8]> {
+    xs.iter().find_map(|row| Some(row.as_slice()))
+}
+pub fn unordered(xs: &std::collections::HashSet<String>) -> Option<&str> {
+    xs.iter().find_map(|s| Some(s.as_str()))
+}
 """)
         items = {f["name"]: f for f in report["functions"]}
         self.assertEqual(items["escape"]["todo"], "find_map item")
         self.assertEqual(items["effect"]["todo"], "iterator callback is not a closure")
+        self.assertEqual(items["text_effect"]["todo"], "iterator callback is not a closure")
+        self.assertEqual(items["slices"]["todo"], "find_map item")
+        self.assertTrue(items["unordered"]["todo"])
 
     def test_named_filter_map(self):
         report = self.translate(r"""

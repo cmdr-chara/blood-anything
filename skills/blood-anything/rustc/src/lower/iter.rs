@@ -2924,16 +2924,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             ("find_map", [f]) => {
                 let found = self.check.expr_ty(e);
-                if !self.plain_copy_data(found) || self.program.types.borrowed(found) {
+                let text = matches!(found.kind(), ty::Adt(_, args)
+                    if crate::types::shared_str(args.type_at(0)));
+                if !text && (!self.plain_copy_data(found) || self.program.types.borrowed(found)) {
                     return Err("find_map item".into());
                 }
                 // Test the stored option: invoking the mapper a second time
                 // could repeat its effects or return a different value.
                 let mapped = self.iterator_callback(f, &[&item], &mut captures)?;
-                (
-                    ".None".into(),
-                    format!("{acc} = {mapped}\nif {acc}.is_some() {{ break }}"),
-                )
+                let update = if text {
+                    // Copy the text before the iteration's bindings expire.
+                    let candidate = self.unique_local(format!("baCandidate{n}"));
+                    format!(
+                        "let {candidate}: {ty} = {mapped}\nif {candidate}.is_some() {{\n    {acc} = {candidate}.clone()\n    break\n}}"
+                    )
+                } else {
+                    format!("{acc} = {mapped}\nif {acc}.is_some() {{ break }}")
+                };
+                (".None".into(), update)
             }
             ("find", [f]) => {
                 let found = self.check.expr_ty(e);
