@@ -3730,6 +3730,61 @@ fn integers() {
     floats();
 }
 
+fn json_cursors() {
+    use serde_json::{Map, Value};
+    const MAP: &str = "map__Map_alloc__string__String__value__Value__";
+
+    fn check<T>(
+        mut iter: impl DoubleEndedIterator<Item = T> + ExactSizeIterator,
+        prefix: &str,
+        constructor: &str,
+        expected: impl Fn(T) -> String,
+    ) {
+        println!("    let it = {constructor}");
+        for step in 0..iter.len() + 2 {
+            let (lo, hi) = iter.size_hint();
+            println!("    assert {prefix}len(it) == {}u64", iter.len());
+            println!("    let hint{step} = {prefix}size_hint(it)");
+            println!("    assert hint{step}.0 == {lo}u64 && hint{step}.1.unwrap_or(99) == {}u64", hi.unwrap());
+            let (method, next) = if step % 2 == 0 {
+                ("next", iter.next())
+            } else {
+                ("next_back", iter.next_back())
+            };
+            let call = format!("{prefix}{method}(mut it)");
+            match next {
+                Some(item) => println!("    assert match {call} {{ .Some(v) => {}, .None => false }}", expected(item)),
+                None => println!("    assert {call}.is_none()"),
+            }
+        }
+        println!("}}");
+    }
+
+    let mut map = Map::new();
+    let mut setup = format!("    let m = {MAP}new()\n");
+    for (k, v) in [("z", "last"), ("a", "old"), ("é", "accent"), ("a", "new"), ("", "empty")] {
+        map.insert(k.into(), Value::String(v.into()));
+        setup.push_str(&format!("    let _ = {MAP}insert(mut m, {k:?}, Value.String {{ field0: {v:?} }})\n"));
+    }
+    let string = |place: &str, value: &Value| {
+        format!("(match {place} {{ .String {{ field0: s }} => s == {:?}, _ => false }})", value.as_str().unwrap())
+    };
+    let pair = |(k, v): (&String, &Value)| format!("v.0 == {k:?} && {}", string("v.1", v));
+    let start = |name: &str| println!("test \"JSON cursor {name}\" {{\n{setup}");
+    start("pairs");
+    check(map.iter(), "map__Iter__a__", &format!("{MAP}iter(m)"), pair);
+    start("borrowed");
+    check((&map).into_iter(), "map__Iter__a__", &format!("__a_{MAP}into_iter(m)"), pair);
+    start("keys");
+    check(map.keys(), "map__Keys__a__", &format!("{MAP}keys(m)"), |k| format!("v == {k:?}"));
+    start("values");
+    check(map.values(), "map__Values__a__", &format!("{MAP}values(m)"), |v| string("v", v));
+    start("owned values");
+    check(map.clone().into_values(), "map__IntoValues_", &format!("{MAP}into_values(move m)"), |v| string("v", &v));
+    start("owned pairs");
+    check(map.into_iter(), "map__IntoIter_", &format!("{MAP}into_iter(move m)"), |(k, v)| pair((&k, &v)));
+}
+
 fn json_numbers() {
     digits("decode_hex_val_slow", decode_hex_val_slow);
     use serde_json::Number;
@@ -5413,6 +5468,12 @@ fn regex_set_matches() {
             for i in 0..=matches.len() {
                 println!("    assert {prefix}_matched(set, {i}u64) == {}", matches.matched(i));
             }
+            let capacity = matches.len();
+            let indices: Vec<_> = matches.into_iter().collect();
+            assert_eq!(indices, (0..capacity).filter(|&i| which[i]).collect::<Vec<_>>());
+            println!("    let iter = {prefix}_into_iter(move set)");
+            println!("    assert iter.it == (0u64, {capacity}u64)");
+            println!("    assert iter.patset.len == {count}u64 && iter.patset.which == {which:?}");
             println!("}}");
         }};
     }
@@ -6806,6 +6867,7 @@ fn main() {
             typed_merged::json();
             typed_witness::json();
             typed_witness::json_maps();
+            json_cursors();
             typed_fmt::json();
             typed_fmt::debug_json();
             json_numbers();

@@ -64,6 +64,7 @@ pz-lua-api = { path = "$pz_crates/pz-lua-api" }
 pz-script-parser = { path = "$pz_crates/pz-script-parser" }
 pz-scripts = { path = "$pz_crates/pz-scripts" }
 pz-network = { path = "$pz_crates/pz-network" }
+pz-pathfind = { path = "$pz_crates/pz-pathfind" }
 pz-world-render = { path = "$pz_crates/pz-world-render" }
 EOF
 cargo +nightly-2026-10-01 run --manifest-path "$oracle_dir/Cargo.toml" -- pz-port

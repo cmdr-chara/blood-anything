@@ -208,6 +208,48 @@ test "phantom parameters remain distinct from stored data" {
 """)
         subprocess.run(["blood", "test", "--engine", "native"], cwd=output, check=True)
 
+    def test_shared_generic_index_snapshot(self):
+        source = self.root / "arena.rs"
+        source.write_text("""
+pub struct Entry { data: Vec<i32> }
+pub struct Table<T> { items: Vec<T> }
+impl<T> Table<T> {
+    pub fn get(&self, at: usize) -> &T { &self.items[at] }
+}
+impl<T> std::ops::Index<usize> for Table<T> {
+    type Output = T;
+    fn index(&self, at: usize) -> &T { self.get(at) }
+}
+pub fn read(table: &Table<Entry>, i: usize) -> i32 { table[i].data[0] }
+pub fn probe(a: i32, b: i32) -> i32 {
+    let mut table = Table { items: vec![Entry { data: vec![a] }, Entry { data: vec![b] }] };
+    let first = read(&table, 0);
+    table.items[0].data[0] = b;
+    first ^ table[0].data[0] ^ table.get(1).data[0].rotate_left(7)
+}
+
+pub struct State { value: std::cell::Cell<i32> }
+pub fn unsound(t: &Table<State>) -> i32 { t[0].value.get() }
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["verified_symbols"], ["probe"])
+        self.assertEqual(report["verified_samples"], 32)
+        self.assertTrue(items["unsound"]["todo"])
+        (port / "arena_test.blood").write_text("""namespace baport
+test "shared generic reads and snapshots" {
+    let table: Table<i32> = Table<i32> { items: [7, 19] }
+    assert Table_T__index<i32>(table, 1) == 19
+    assert Table_T__get<i32>(table, 0) == 7
+    let entries: Table<Entry> = Table<Entry> { items: [Entry { data: [5] }] }
+    let copy = Table_T__index__Entry(entries, 0)
+    copy.data[0] = 11
+    assert read(entries, 0) == 5
+    assert copy.data[0] == 11
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "native"], cwd=port, check=True)
+
     def test_integer_heap(self):
         source = self.root / "heap.rs"
         source.write_text("""

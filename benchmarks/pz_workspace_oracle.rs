@@ -841,11 +841,72 @@ fn scanlines(namespace: &str, constructor: &str, prefix: &str, operation: &str) 
     tests
 }
 
+fn vehicle_bounds() -> String {
+    use pz_pathfind::VehiclePoly;
+
+    let mut tests = String::from("namespace ba_pz_pathfind\n");
+    for (i, (x, y)) in [(-3.75, 2.25), (0.0, -0.0), (19.5, -6.0)].into_iter().enumerate() {
+        let poly = VehiclePoly {
+            x1: x, y1: y, x2: y, y2: x, x3: -x, y3: y, x4: x, y4: -y, z: -0.5,
+        };
+        let rect = poly.aabb();
+        writeln!(tests, "test \"vehicle bounds {i}\" {{").unwrap();
+        writeln!(tests, "    let p = VehiclePoly {{ x1: {x:?}f32, y1: {y:?}f32, x2: {y:?}f32, y2: {x:?}f32, x3: {:?}f32, y3: {y:?}f32, x4: {x:?}f32, y4: {:?}f32, z: -0.5f32 }}", -x, -y).unwrap();
+        writeln!(tests, "    let rect = visibility__vehicle__VehiclePoly_aabb(p)").unwrap();
+        writeln!(tests, "    assert rect.z == {} && rect.vehicle.is_none() && rect.cluster.is_none()", rect.z).unwrap();
+        for (side, expected) in [
+            ("left", rect.left()), ("right", rect.right()),
+            ("top", rect.top()), ("bottom", rect.bottom()),
+        ] {
+            writeln!(tests, "    assert visibility__vehicle__VehicleRect_{side}(rect) == {expected}").unwrap();
+        }
+        tests.push_str("}\n");
+    }
+    tests
+}
+
+fn pool_reads() -> String {
+    use pz_pathfind::{pool::Pool, square::Square};
+
+    let mut tests = String::from("namespace ba_pz_pathfind\ntest \"shared pool reads\" {\n");
+    let mut pool = Pool::default();
+    let mut ints = Pool::default();
+    tests.push_str("    let pool: Pool<Square> = Pool<Square> { items: [], free: [] }\n");
+    tests.push_str("    let ints: Pool<i32> = Pool<i32> { items: [], free: [] }\n");
+    for (i, x) in [-93, 0, 7, 7, 2501].into_iter().enumerate() {
+        let id = pool.alloc(Square {
+            x, y: -x, z: 32, bits: 1 << i, cost: i as i16, slope_dir: None,
+            slope_min: -0.0, slope_max: 0.5,
+        });
+        let int_id = ints.alloc(x);
+        writeln!(tests, "    let s{i} = Square {{ x: {x}, y: {}, z: 32, bits: {}u64, cost: {i}, slope_dir: .None, slope_min: -0.0f32, slope_max: 0.5f32 }}", -x, 1 << i).unwrap();
+        writeln!(tests, "    let slot{i} = pool__Pool_T__alloc<Square>(mut pool, move s{i})\n    let id{i} = Id<BaMarker_Square> {{ raw: slot{i}.raw, _marker: () }}").unwrap();
+        writeln!(tests, "    assert id{i}.raw == {}u32", id.raw()).unwrap();
+        writeln!(tests, "    let int{i} = pool__Pool_T__alloc<i32>(mut ints, {x})").unwrap();
+        for (method, expected, scalar) in [
+            ("get", pool.get(id), *ints.get(int_id)),
+            ("index", &pool[id], ints[int_id]),
+        ] {
+            writeln!(tests, "    let {method}{i} = pool__Pool_T__{method}__square__Square(pool, id{i})").unwrap();
+            writeln!(tests, "    assert {method}{i}.x == {} && {method}{i}.bits == {}u64", expected.x, expected.bits).unwrap();
+            writeln!(tests, "    assert {method}{i}.slope_min.to_bits() == {}u32", expected.slope_min.to_bits()).unwrap();
+            writeln!(tests, "    assert pool__Pool_T__{method}<i32>(ints, int{i}.clone()) == {scalar}").unwrap();
+        }
+        pool[id].x += 10;
+        writeln!(tests, "    pool.items[{i}].x += 10").unwrap();
+        writeln!(tests, "    assert pool__Pool_T__index__square__Square(pool, id{i}).x == {}", pool[id].x).unwrap();
+    }
+    tests.push_str("}\n");
+    tests
+}
+
 fn main() -> std::io::Result<()> {
     let output = std::env::args_os()
         .nth(1)
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
+    std::fs::write(output.join("pool_test.blood"), pool_reads())?;
+    std::fs::write(output.join("vehicle_test.blood"), vehicle_bounds())?;
     std::fs::write(output.join("value_tags_test.blood"), value_tags())?;
     std::fs::write(output.join("categories_test.blood"), debug_categories())?;
     std::fs::write(

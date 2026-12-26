@@ -1025,7 +1025,7 @@ impl<'tcx> Types<'tcx> {
     // Snapshotting a recursive shared-reference graph could copy a cyclic or
     // shared structure recursively. Owned recursion remains fine; a repeated
     // type on a path containing a shared reference does not.
-    fn snapshot_cloneable_data(&self, ty: Ty<'tcx>) -> bool {
+    pub(crate) fn snapshot_cloneable_data(&self, ty: Ty<'tcx>) -> bool {
         let mut shared_cycle = false;
         self.cloneable_data_at(ty, 0, &mut Vec::new(), &mut shared_cycle) && !shared_cycle
     }
@@ -1686,6 +1686,58 @@ impl<'tcx> Types<'tcx> {
         borrowed
     }
 
+    // Ordered-map cursor iterators are finite snapshots of their remaining
+    // sequence. The vector representation consumes elements as `next` or
+    // `next_back` yields them, so no copying out of a generic view is needed.
+    // Mutable iterators are excluded: yielding `&mut` elements would be a
+    // stored loan rather than ownership of the remaining sequence.
+    pub fn sequence_cursor_item(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let tcx = self.tcx;
+        let ty::Adt(def, args) = *ty.kind() else {
+            return None;
+        };
+        if def.did().is_local() || !matches!(tcx.crate_name(def.did().krate).as_str(), "alloc" | "std") {
+            return None;
+        }
+        let path = tcx.def_path_str(def.did());
+        let supported = ["Iter", "Keys", "Values", "IntoIter", "IntoValues"]
+            .iter()
+            .any(|name| {
+                path.ends_with(&format!("collections::btree::map::{name}"))
+                    || path.ends_with(&format!("collections::btree_map::{name}"))
+            });
+        if !supported {
+            return None;
+        }
+        // Keys and Values project just one half, but constructing the
+        // snapshot reads both. IntoValues also discards the keys up front.
+        let mut params = args.types();
+        let (key, value) = (params.next()?, params.next()?);
+        if (params.next().is_some() && !self.global_allocator(args))
+            || !self.snapshot_cloneable_data(key)
+            || !self.snapshot_cloneable_data(value)
+        {
+            return None;
+        }
+        let item = tcx.get_diagnostic_item(sym::IteratorItem)?;
+        let projected = Ty::new_projection(tcx, ty::IsRigid::No, item, [ty]);
+        let env = self
+            .typing_env
+            .borrow()
+            .unwrap_or_else(ty::TypingEnv::fully_monomorphized);
+        let item = tcx
+            .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(projected))
+            .ok()?;
+        if item
+            .walk()
+            .filter_map(|arg| arg.as_type())
+            .any(|part| matches!(part.kind(), ty::Ref(_, _, hir::Mutability::Mut)))
+        {
+            return None;
+        }
+        self.cloneable_data(item).then_some(item)
+    }
+
     pub fn blood(&self, ty: Ty<'tcx>) -> Code {
         self.blood_inner(ty)
             .map(|text| self.substitute_projection_tokens(&text))
@@ -1728,6 +1780,11 @@ impl<'tcx> Types<'tcx> {
         }
         if let Some((_, name)) = self.nested_constants.borrow().get(&ty) {
             return Ok(name.clone());
+        }
+        if let Some(item) = self.sequence_cursor_item(ty) {
+            let item = self.blood(item)?;
+            self.helpers.borrow_mut().insert("baSeqCursor".into());
+            return Ok(format!("BaSeqCursor<{item}>"));
         }
         if let Some(projected) = into_iterator_item_projection(tcx, ty) {
             return self.blood(projected);
@@ -2075,8 +2132,16 @@ impl<'tcx> Types<'tcx> {
                 && !wide_int(args.type_at(0)))
     }
 
+    pub fn tree_map_parts(&self, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, Ty<'tcx>)> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        (self.tcx.is_diagnostic_item(sym::BTreeMap, def.did()) && self.global_allocator(args))
+            .then(|| (args.type_at(0), args.type_at(1)))
+    }
+
     pub fn tree_map(&self, ty: Ty<'tcx>) -> bool {
-        matches!(ty.kind(), ty::Adt(def,args) if self.tcx.is_diagnostic_item(sym::BTreeMap, def.did()) && self.global_allocator(args))
+        self.tree_map_parts(ty).is_some()
     }
 
     // `std::vec::IntoIter<T>` is represented as its backing Vec. That is
@@ -2309,11 +2374,15 @@ impl<'tcx> Types<'tcx> {
         let Some(arg) = args[0].as_type() else {
             return false;
         };
+        // Blood's derived Copy requires every argument to be Copy. Rust
+        // wrappers can implement Copy independently of their phantom target.
         matches!(*arg.kind(), ty::Adt(target, target_args)
             if target.did().is_local()
                 && target_args.is_empty()
                 && self.phantom_wrapper(def)
-                && self.recursive_declaration(target))
+                && (self.recursive_declaration(target)
+                    || (!self.is_copy(arg)
+                        && self.is_copy(Ty::new_adt(self.tcx, def, args)))))
     }
 
     fn phantom_wrapper(&self, def: ty::AdtDef<'tcx>) -> bool {

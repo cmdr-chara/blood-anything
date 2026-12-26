@@ -784,10 +784,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         // a concrete copy: Blood correctly propagates mutable access through
         // the type parameter, while a concrete array projection would look
         // like immutable copied storage.
-        if target.is_local()
-            && let Ok(sig) = normalized_signature(self.tcx, Key::original(target))
-        {
+        let mut snapshot = None;
+        if let Ok(sig) = normalized_signature(self.tcx, Key::original(target)) {
             let output = sig.output();
+            // A shared &T can use an owned structural snapshot once T is
+            // concrete, even if the generic declaration required Copy.
+            if let ty::Ref(_, inner, hir::Mutability::Not) = output.kind()
+                && let ty::Param(param) = inner.kind()
+            {
+                snapshot = args.get(param.index as usize).and_then(|arg| arg.as_type());
+            }
             if crate::types::mutable_view(self.tcx, output) || crate::types::mutable_unit(output) {
                 return Ok(Key::original(target));
             }
@@ -812,6 +818,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             ty::Adt(def, params) if def.did().is_local() && params.is_empty() => {
                 self.program.types.is_copy(t)
+                    || (snapshot == Some(t) && self.program.types.snapshot_cloneable_data(t))
                     || (def.is_struct()
                         && def.non_enum_variant().fields.is_empty()
                         && !def.has_dtor(self.tcx))
@@ -7511,6 +7518,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if let Some(code) = self.sequence_cursor_constructor(e, receiver, args, id, name)? {
+            return Ok(code);
+        }
+        if let Some(code) = self.sequence_cursor_method(e, receiver, args, id, name)? {
+            return Ok(code);
+        }
         if args.is_empty()
             && matches!(name, "is" | "is_some" | "is_none" | "copied")
             && let Some(code) = self.static_any(e, receiver, id, name)?
