@@ -3521,8 +3521,48 @@ impl<'tcx> Lower<'_, 'tcx> {
                         || key_ty.is_char();
                     let copy_param = matches!(key_ty.kind(), ty::Param(_))
                         && self.plain_copy_data(key_ty);
+                    let mut concrete_cmp = None;
                     if !primitive && !copy_param {
-                        return Err("iterator key".into());
+                        if !self.plain_copy_data(key_ty) || !self.program.types.is_copy(key_ty) {
+                            return Err("iterator key".into());
+                        }
+                        let Some(ord) = self.tcx.get_diagnostic_item(rustc_span::sym::Ord) else {
+                            return Err("iterator key".into());
+                        };
+                        let Some(cmp) = self
+                            .tcx
+                            .associated_items(ord)
+                            .in_definition_order()
+                            .find(|item| item.name().as_str() == "cmp")
+                        else {
+                            return Err("iterator key".into());
+                        };
+                        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                        let instance = ty::Instance::try_resolve(
+                            self.tcx,
+                            env,
+                            cmp.def_id,
+                            self.tcx.mk_args(&[key_ty.into()]),
+                        )
+                        .ok()
+                        .flatten()
+                        .ok_or("iterator key")?;
+                        if !instance.def_id().is_local() {
+                            return Err("iterator key".into());
+                        }
+                        let cmp_key = Key::original(instance.def_id());
+                        let Some(function) = self.program.functions.get(&cmp_key) else {
+                            return Err("iterator key".into());
+                        };
+                        if function.todo.is_some() {
+                            return Err("iterator key".into());
+                        }
+                        self.calls.push(crate::program::Call {
+                            target: cmp_key,
+                            handles_error: false,
+                            origins: vec![None],
+                        });
+                        concrete_cmp = Some(function.name.clone());
                     }
                     let best_key = self.unique_local(format!("baBestKey{n}"));
                     let item_key = self.unique_local(format!("baItemKey{n}"));
@@ -3544,13 +3584,20 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
     .Some({item}) }}"
                     );
                     let cached = cached_key;
-                    if name == "min_by_key" {
-                        format!("if {item_key} < {cached} {{ {best_key} = .Some({item_key})
-    .Some({item}) }} else {{ .Some({best}) }}")
+                    let replace_test = if let Some(cmp) = concrete_cmp {
+                        let arms = if name == "min_by_key" {
+                            ".Less => true, .Equal => false, .Greater => false"
+                        } else {
+                            ".Less => false, .Equal => true, .Greater => true"
+                        };
+                        format!("match {cmp}({item_key}, {cached}) {{ {arms} }}")
+                    } else if name == "min_by_key" {
+                        format!("{item_key} < {cached}")
                     } else {
-                        format!("if {item_key} >= {cached} {{ {best_key} = .Some({item_key})
+                        format!("{item_key} >= {cached}")
+                    };
+                    format!("if {replace_test} {{ {best_key} = .Some({item_key})
     .Some({item}) }} else {{ .Some({best}) }}")
-                    }
                 } else {
                     let ordering = self.unique_local(format!("baOrdering{n}"));
                     let compared = self.iterator_callback(compare, &[&best, &item], &mut captures)?;

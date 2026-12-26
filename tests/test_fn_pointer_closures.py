@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -68,7 +69,7 @@ test "direct generic function pointer comparator" {
                 cwd=port,
                 capture_output=True,
                 text=True,
-                env={"PATH": "/home/ubuntu/.local/ba-tools-023:/usr/bin:/bin", "BLOOD_CC": "/usr/bin/clang-19", "BLOOD_NO_VERDICT_CACHE": "1"},
+                env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19", "BLOOD_NO_VERDICT_CACHE": "1"},
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("executed=1", result.stdout + result.stderr)

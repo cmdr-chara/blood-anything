@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -43,6 +44,37 @@ fn count_effects(xs: &[u64]) -> u64 {
     events.wrapping_mul(100).wrapping_add(out)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReverseKey(u64);
+impl PartialOrd for ReverseKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ReverseKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.0.cmp(&self.0)
+    }
+}
+fn reverse_key(xs: &[u64]) -> u64 {
+    xs.iter().enumerate().max_by_key(|&(_, &value)| ReverseKey(value)).map(|(idx, _)| idx as u64).unwrap_or(99)
+}
+fn reverse_key_effects(xs: &[u64]) -> u64 {
+    let mut events = 0u64;
+    let out = xs.iter().enumerate().max_by_key(|&(_, value)| {
+        events = events.wrapping_mul(10).wrapping_add(*value);
+        ReverseKey(*value)
+    }).map(|(_, &x)| x).unwrap_or(0);
+    events.wrapping_mul(100).wrapping_add(out)
+}
+fn compare_reverse(xs: &[u64]) -> u64 {
+    let mut events = 0u64;
+    xs.iter().max_by(|a, b| {
+        events = events.wrapping_mul(10).wrapping_add(**a);
+        events = events.wrapping_mul(10).wrapping_add(**b);
+        ReverseKey(**a).cmp(&ReverseKey(**b))
+    }).copied().unwrap_or(0).wrapping_mul(1000).wrapping_add(events)
+}
 fn compare_effects(xs: &[u64]) -> u64 {
     let mut events = 0u64;
     let max = xs.iter().max_by(|a, b| {
@@ -92,6 +124,18 @@ pub fn empty_probe(n: i32) -> i32 {
     (max_key(&xs).wrapping_add(n as u64)) as i32
 }
 
+pub fn reverse_probe(n: i32) -> i32 {
+    let xs = [4u64, (n as u64 % 2) + 1, 2, 2, 5];
+    reverse_key(&xs) as i32
+}
+pub fn reverse_effect_probe(n: i32) -> i32 {
+    let xs = [n as u64 % 7, 2, 5, 5, 1];
+    reverse_key_effects(&xs) as i32
+}
+pub fn compare_reverse_probe(n: i32) -> i32 {
+    let xs = [3u64, 1, (n as u64 % 2) + 2, 2];
+    compare_reverse(&xs) as i32
+}
 pub fn compare_probe(n: i32) -> i32 {
     let xs = [3u64, 1, (n as u64 % 2) + 2, 2];
     compare_effects(&xs) as i32
@@ -121,7 +165,8 @@ pub fn range_effect_probe(n: i32) -> i32 {
                 report["verified_symbols"],
                 [
                     "max_probe", "generic_probe", "effect_probe", "empty_probe",
-                    "compare_probe", "inclusive_probe", "inclusive_empty_probe", "range_effect_probe",
+                    "compare_probe", "reverse_probe", "reverse_effect_probe", "compare_reverse_probe",
+                    "inclusive_probe", "inclusive_empty_probe", "range_effect_probe",
                 ],
             )
             self.assertGreaterEqual(report["verified_samples"], 200)
@@ -139,10 +184,41 @@ test "direct generic keyed minimum" {
                 cwd=port,
                 capture_output=True,
                 text=True,
-                env={"PATH": "/home/ubuntu/.local/ba-tools-023:/usr/bin:/bin", "BLOOD_CC": "/usr/bin/clang-19", "BLOOD_NO_VERDICT_CACHE": "1"},
+                env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19", "BLOOD_NO_VERDICT_CACHE": "1"},
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("executed=1", result.stdout + result.stderr)
+
+
+    def test_noncopy_custom_key_remains_blocked(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "noncopy.rs"
+            source.write_text(r"""
+struct HeavyKey(u64);
+impl PartialEq for HeavyKey {
+    fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+}
+impl Eq for HeavyKey {}
+impl PartialOrd for HeavyKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+}
+impl Ord for HeavyKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering { self.0.cmp(&other.0) }
+}
+fn heavy(xs: &[u64]) -> u64 {
+    xs.iter().max_by_key(|&&value| HeavyKey(value)).copied().unwrap_or(0)
+}
+pub fn probe(n: i32) -> i32 {
+    heavy(&[n as u64, 2]) as i32
+}
+""")
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["rust"]: item for item in report["functions"]}
+            self.assertEqual(functions["heavy"]["todo"], "iterator key")
+            self.assertEqual(functions["probe"]["todo"], "blocked by heavy")
 
     def test_override_and_inclusive_range_traps(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -223,7 +299,7 @@ fn main() {
                     cwd=port,
                     capture_output=True,
                     text=True,
-                    env={"PATH": "/home/ubuntu/.local/ba-tools-023:/usr/bin:/bin", "BLOOD_CC": "/usr/bin/clang-19", "BLOOD_NO_VERDICT_CACHE": "1"},
+                    env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19", "BLOOD_NO_VERDICT_CACHE": "1"},
                 )
                 self.assertNotEqual(result.returncode, 0, f"Blood accepted {mode}: {result.stdout}{result.stderr}")
                 self.assertIn("blood trap", result.stdout + result.stderr)
@@ -239,7 +315,7 @@ fn main() {
                 cwd=port,
                 capture_output=True,
                 text=True,
-                env={"PATH": "/home/ubuntu/.local/ba-tools-023:/usr/bin:/bin", "BLOOD_CC": "/usr/bin/clang-19", "BLOOD_NO_VERDICT_CACHE": "1"},
+                env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19", "BLOOD_NO_VERDICT_CACHE": "1"},
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("executed=1", result.stdout + result.stderr)
