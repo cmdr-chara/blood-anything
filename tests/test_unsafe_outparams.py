@@ -217,8 +217,27 @@ fn main() {{
         manifest = Path(os.environ.get("BLOOD_ANYTHING_RYU", "/tmp/baclones/ryu/Cargo.toml"))
         root = manifest.parent / "src"
         oracle = self.root / "d2d_oracle.rs"
+        cases = [
+            (1, 0),
+            (4503599627370495, 0),
+            (0, 1),
+            (0, 1023),
+            (2251799813685248, 1023),
+            (123456789, 997),
+            (4503599627370495, 2046),
+        ]
+        state = 0x9E3779B97F4A7C15
+        while len(cases) < 32:
+            state = (state * 6364136223846793005 + 1442695040888963407) & ((1 << 64) - 1)
+            mantissa = state & ((1 << 52) - 1)
+            exponent = (state >> 52) & 0x7FF
+            if mantissa == 0 and exponent == 0:
+                mantissa = 1
+            cases.append((mantissa, exponent))
+
         def inc(name):
             return json.dumps(str(root / name))
+        probes = "\n".join(f"    probe({mantissa}, {exponent});" for mantissa, exponent in cases)
         oracle.write_text(f"""
 mod common {{ include!({inc("common.rs")}); }}
 mod d2s_intrinsics {{ include!({inc("d2s_intrinsics.rs")}); }}
@@ -229,13 +248,7 @@ fn probe(m: u64, e: u32) {{
     println!("{{}} {{}}", v.mantissa, v.exponent);
 }}
 fn main() {{
-    probe(1, 0);
-    probe(4503599627370495, 0);
-    probe(0, 1);
-    probe(0, 1023);
-    probe(2251799813685248, 1023);
-    probe(123456789, 997);
-    probe(4503599627370495, 2046);
+{probes}
 }}
 """)
         binary = self.root / "d2d_oracle"
@@ -246,15 +259,6 @@ fn main() {{
         )
         self.assertEqual(compile_result.returncode, 0, compile_result.stderr)
         rows = [list(map(int, line.split())) for line in subprocess.check_output([binary], text=True).splitlines()]
-        cases = [
-            (1, 0),
-            (4503599627370495, 0),
-            (0, 1),
-            (0, 1023),
-            (2251799813685248, 1023),
-            (123456789, 997),
-            (4503599627370495, 2046),
-        ]
         self.assertEqual(len(rows), len(cases))
 
         port = self.root / "ryu-d2d-port"
