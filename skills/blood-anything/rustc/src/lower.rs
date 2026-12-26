@@ -9710,6 +9710,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     self.ty(ty.peel_refs())?
                 ))
             }
+            // A cast with the same source and target type is a no-op in Rust;
+            // preserving the operand also preserves its single evaluation.
+            E::Cast(x, _) if self.check.expr_ty(x) == ty => self.expr(x),
             E::Cast(x, _) if ty.is_integral() && self.check.expr_ty(x).is_enum() => {
                 self.enum_cast(x, ty)
             }

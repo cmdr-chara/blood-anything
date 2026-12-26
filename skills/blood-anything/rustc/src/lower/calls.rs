@@ -6604,7 +6604,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             (some, self.copy_option_place(arg, body))
         } else {
-            let body = self.closure(arg, &[&payload], &mut lines)?;
+            let body = if let Some(body) = self.constructor_callback(arg, &payload)? {
+                body
+            } else {
+                self.closure(arg, &[&payload], &mut lines)?
+            };
             match name {
                 "filter" => (
                     if affine {
