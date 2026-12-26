@@ -277,9 +277,40 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    // Both method syntax and <[T]>::join/concat resolve to the inherent
+    // slice methods in alloc. Avoid treating a similarly named trait as one.
+    fn text_join_call(
+        &mut self,
+        id: DefId,
+        receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Option<Code> {
+        if id.is_local() {
+            return None;
+        }
+        let tcx = self.tcx;
+        let sep = match (tcx.opt_item_name(id)?.as_str(), args) {
+            ("join", [sep]) => Some(sep),
+            ("concat", []) => None,
+            _ => return None,
+        };
+        if !matches!(tcx.crate_name(id.krate).as_str(), "alloc" | "std")
+            || tcx.trait_of_assoc(id).is_some()
+        {
+            return None;
+        }
+        let owner = tcx.type_of(tcx.impl_of_assoc(id)?)
+            .instantiate_identity()
+            .skip_normalization();
+        if !owner.is_slice() {
+            return Some(Err("join receiver".into()));
+        }
+        Some(self.join_text(receiver, sep))
+    }
+
     fn join_text(
         &mut self,
-        receiver: &'tcx Expr<'tcx>,
+        mut receiver: &'tcx Expr<'tcx>,
         sep: Option<&'tcx Expr<'tcx>>,
     ) -> Code {
         let tcx = self.tcx;
@@ -304,6 +335,9 @@ impl<'tcx> Lower<'_, 'tcx> {
 
         // The helper borrows both arguments for the call, so even a range of
         // non-Copy Strings can be used without moving its elements or owner.
+        while let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, inner) = receiver.kind {
+            receiver = inner;
+        }
         let parts = match receiver.kind {
             E::Index(base, index, _)
                 if matches!(index.kind, E::Struct(..))
@@ -3303,6 +3337,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("while {output}.len() < {length} {{ {output}.push({item}{copy}) }}"),
                 output,
             ]));
+        }
+        if let [receiver, rest @ ..] = args
+            && let Some(code) = self.text_join_call(id, receiver, rest)
+        {
+            return code;
         }
         if let [receiver, value] = args
             && self.inherent_slice_method(id, &["contains"])
@@ -7582,14 +7621,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             return Ok(format!("({}).{name}({})", self.expr(receiver)?, pattern));
         }
-        if matches!(tcx.crate_name(id.krate).as_str(), "core" | "alloc" | "std")
-            && tcx.trait_of_assoc(id).is_none()
-        {
-            match (name, args) {
-                ("join", [sep]) => return self.join_text(receiver, Some(sep)),
-                ("concat", []) => return self.join_text(receiver, None),
-                _ => {}
-            }
+        if let Some(code) = self.text_join_call(id, receiver, args) {
+            return code;
         }
         // str::find returns the byte index as an Option; blood's find is a
         // fail-channel substring search over byte offsets, exact for both.
