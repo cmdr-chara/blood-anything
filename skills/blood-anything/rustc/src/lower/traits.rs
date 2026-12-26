@@ -1643,6 +1643,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 match capture.info.capture_kind {
                     ty::UpvarCapture::ByRef(ty::BorrowKind::Immutable) => {
                         self.program.types.cloneable_data(capture.place.base_ty)
+                            && !self
+                                .program
+                                .types
+                                .handwritten_clone_data(capture.place.base_ty)
                     }
                     ty::UpvarCapture::ByValue => {
                         tcx.type_is_copy_modulo_regions(

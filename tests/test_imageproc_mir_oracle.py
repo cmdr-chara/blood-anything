@@ -455,6 +455,80 @@ test "interpolate bilinear and nearest direct generics" {
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
             self.assertIn("executed=4 passed=4 failed=0", native.stdout + native.stderr)
 
+
+    def test_operation_closure_capture_hardening(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            patched = root / "patched-imageproc"
+            patched.mkdir()
+            shutil.copytree(IMAGEPROC / "src", patched / "src")
+            for name in ["Cargo.toml", "Cargo.lock", "README.md", "LICENSE"]:
+                source = IMAGEPROC / name
+                if source.exists():
+                    shutil.copy(source, patched / name)
+            pixelops = patched / "src/pixelops.rs"
+            pixelops.write_text(pixelops.read_text() + r'''
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+static CAPTURE_CLONES: AtomicU8 = AtomicU8::new(0);
+struct EffectfulCapture(u8);
+impl Clone for EffectfulCapture {
+    fn clone(&self) -> Self {
+        CAPTURE_CLONES.fetch_add(1, Ordering::Relaxed);
+        Self(self.0)
+    }
+}
+
+fn probe_cell_capture<P: Pixel>(left: P, right: P) -> P {
+    let cell = Cell::new(1u8);
+    left.map2(&right, |a, _b| {
+        let _seen = cell.get();
+        a
+    })
+}
+
+fn probe_effectful_capture<P: Pixel>(left: P, right: P) -> P {
+    let effectful = EffectfulCapture(1);
+    left.map2(&right, |a, _b| {
+        let _seen = &effectful;
+        a
+    })
+}
+
+fn probe_projected_alias_capture<P: Pixel>(left: P, right: P, weight: f32) -> P {
+    let scale = if weight > 0.5 { 3u8 } else { 4u8 };
+    let alias = &scale;
+    left.map2(&right, |a, b| if *alias == 3 { a } else { b })
+}
+
+fn probe_short_lived_capture<P: Pixel>(left: P, right: P) -> P {
+    left.map2(&right, {
+        let temporary = (2u8, 3u8);
+        move |a, _b| {
+            let _seen = temporary.0;
+            a
+        }
+    })
+}
+''')
+            port = root / "port"
+            result = subprocess.run(
+                [*CLI, patched / "Cargo.toml", port], capture_output=True, text=True
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertIsNone(items["weighted_sum"]["todo"])
+            for name in [
+                "probe_cell_capture",
+                "probe_effectful_capture",
+                "probe_projected_alias_capture",
+                "probe_short_lived_capture",
+            ]:
+                self.assertEqual(items[name]["todo"], "generic trait operation", name)
+
     def test_operation_closure_rejects_mutable_capture(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
