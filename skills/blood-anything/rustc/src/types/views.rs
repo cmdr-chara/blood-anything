@@ -20,7 +20,7 @@ pub struct View {
     params: Vec<usize>,
     // A nested view is still partial. Only a complete field ends the check.
     fields: HashMap<Symbol, Option<DefId>>,
-    // Available only to a checked scalar read. Never expose the RefCell
+    // Available only to a checked Copy read. Never expose the RefCell
     // itself as a projected place or pass a guard across a call boundary.
     cells: HashMap<Symbol, DefId>,
 }
@@ -275,21 +275,50 @@ impl<'tcx> Types<'tcx> {
     // Recognize only a whole getter body, so there is no other operation
     // between acquiring and dropping the guard. The accessor must itself
     // be exactly `self.field.borrow()`, with no user code or custom deref.
-    pub fn cell_read(&self, body: &'tcx hir::Body<'tcx>) -> Option<(hir::HirId, Symbol)> {
+    pub fn cell_read(
+        &self,
+        body: &'tcx hir::Body<'tcx>,
+    ) -> Option<(hir::HirId, &'tcx hir::Expr<'tcx>, Symbol)> {
         let (binding, tail) = getter_tail(body)?;
-        let read = match tail.kind {
+        let check = self.tcx.typeck_body(body.id());
+        let mut read = match tail.kind {
             E::Cast(value, _) => value,
+            E::Binary(_, value, rhs)
+                if check.expr_ty(value).is_primitive() && matches!(rhs.kind, E::Lit(_)) =>
+            {
+                value
+            }
             _ => tail,
         };
+        // Copy the complete projected field before any further field access.
+        // Only built-in projections can be evaluated after releasing the guard.
+        while let E::Field(base, _) = read.kind
+            && matches!(base.kind, E::Field(..))
+            && check.expr_adjustments(base).is_empty()
+        {
+            read = base;
+        }
         let E::Field(guard, field) = read.kind else {
             return None;
         };
-        let check = self.tcx.typeck_body(body.id());
-        if !check.expr_ty(read).is_primitive() {
+        let field_ty = check.expr_ty(read);
+        if !self.is_copy(field_ty) || field_ty.walk().any(|arg| arg.as_region().is_some()) {
             return None;
         }
         let E::MethodCall(_, receiver, [], _) = guard.kind else {
             return None;
+        };
+        // Accept an inline borrow or inspect the body of a local accessor.
+        let (receiver, this, borrow, types) = if let E::Field(owner, _) = receiver.kind {
+            (owner, binding, guard, check)
+        } else {
+            let id = check.type_dependent_def_id(guard.hir_id)?;
+            if self.tcx.trait_of_assoc(id).is_some() {
+                return None;
+            }
+            let accessor = self.tcx.hir_maybe_body_owned_by(id.as_local()?)?;
+            let (this, borrow) = getter_tail(accessor)?;
+            (receiver, this, borrow, self.tcx.typeck_body(accessor.id()))
         };
         let ty::Ref(_, target, hir::Mutability::Not) = *check.expr_ty(receiver).kind() else {
             return None;
@@ -299,12 +328,6 @@ impl<'tcx> Types<'tcx> {
         if view.cells.is_empty() || !local_path(receiver, binding) {
             return None;
         }
-        let id = check.type_dependent_def_id(guard.hir_id)?;
-        if self.tcx.trait_of_assoc(id).is_some() {
-            return None;
-        }
-        let accessor = self.tcx.hir_maybe_body_owned_by(id.as_local()?)?;
-        let (this, borrow) = getter_tail(accessor)?;
         let E::MethodCall(method, place, [], _) = borrow.kind else {
             return None;
         };
@@ -312,7 +335,6 @@ impl<'tcx> Types<'tcx> {
             return None;
         };
         let inner = *view.cells.get(&cell.name)?;
-        let types = self.tcx.typeck_body(accessor.id());
         let borrow_id = types.type_dependent_def_id(borrow.hir_id)?;
         if method.ident.name.as_str() != "borrow"
             || !local_path(base, this)
@@ -332,7 +354,7 @@ impl<'tcx> Types<'tcx> {
         {
             return None;
         }
-        Some((read.hir_id, cell.name))
+        Some((read.hir_id, receiver, cell.name))
     }
 
     pub fn input_type(&self, body: &'tcx hir::Body<'tcx>, index: usize, ty: Ty<'tcx>) -> Code {

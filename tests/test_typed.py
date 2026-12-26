@@ -40,12 +40,19 @@ class TypedTranslation(unittest.TestCase):
         output = self.root / "port"
         source.write_text("""
 use std::{cell::{Ref, RefCell}, rc::Rc};
-pub struct State { value: i32, hidden: Rc<u32> }
+#[derive(Clone, Copy)]
+pub struct Point { x: i32 }
+pub struct State { value: i32, point: Point, hidden: Rc<u32> }
 pub struct Owner { state: RefCell<State> }
 impl Owner {
     pub fn st(&self) -> Ref<'_, State> { self.state.borrow() }
     pub fn read(&self) -> i32 { self.st().value }
     pub fn wide(&self) -> i64 { self.st().value as i64 }
+    pub fn direct(&self) -> i32 { self.state.borrow().value }
+    pub fn nonzero(&self) -> bool { self.st().value != 0 }
+    pub fn point(&self) -> Point { self.st().point }
+    pub fn nested(&self) -> i32 { self.state.borrow().point.x }
+    pub fn exclusive(&self) -> i32 { self.state.borrow_mut().value }
     pub fn hidden(&self) -> u32 { *self.st().hidden }
     pub fn write(&self) { self.state.borrow_mut().value = 5; }
     pub fn effect(&self) -> Ref<'_, State> { self.write(); self.state.borrow() }
@@ -53,18 +60,23 @@ impl Owner {
 }
 """)
         _, items = self.translate(source, output)
-        for name in ("st", "hidden", "write", "effect", "changed"):
+        for name in ("st", "hidden", "write", "effect", "changed", "exclusive"):
             self.assertTrue(items["Owner_" + name]["todo"])
         runner = self.root / "oracle.rs"
         runner.write_text("""
 include!("getter.rs");
 fn main() {
     for value in [-17, 0, i32::MAX] {
-        let o = Owner { state: RefCell::new(State { value, hidden: Rc::new(7) }) };
+        let x = !value;
+        let o = Owner { state: RefCell::new(State { value, point: Point { x }, hidden: Rc::new(7) }) };
         println!("test \\"read {value}\\" {{");
-        println!("    let o = OwnerView {{ state: .Some(StateView {{ value: {value} }}) }}");
+        println!("    let o = OwnerView {{ state: .Some(StateView {{ value: {value}, point: Point {{ x: {x} }} }}) }}");
         let _shared = o.st();
         println!("    assert Owner_read(o) == {}", o.read());
+        println!("    assert Owner_direct(o) == {}", o.direct());
+        println!("    assert Owner_nonzero(o) == {}", o.nonzero());
+        println!("    assert Owner_point(o).x == {}", o.point().x);
+        println!("    assert Owner_nested(o) == {}", o.nested());
         println!("    assert Owner_wide(o) == {}\\n}}", o.wide());
         drop(_shared);
         let _exclusive = o.state.borrow_mut();

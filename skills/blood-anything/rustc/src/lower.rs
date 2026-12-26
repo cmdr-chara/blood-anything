@@ -7746,8 +7746,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(block(&lines))
             }
             E::Field(x, field) => {
-                if let E::MethodCall(_, receiver, [], _) = x.kind
-                    && let Some((read, cell)) = self.program.types.cell_read(
+                if matches!(x.kind, E::MethodCall(_, _, [], _))
+                    && let Some((read, receiver, cell)) = self.program.types.cell_read(
                         self.tcx.hir_body_owned_by(self.id.expect_local()),
                     )
                     && read == e.hir_id
