@@ -2687,7 +2687,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         else {
             return Ok(None);
         };
-        if wide_int(element) || !self.program.types.inert_primitive(element) {
+        if wide_int(element) || !self.program.types.inert_snapshot_element(element) {
             return Ok(None);
         }
         let element_ty = self.ty(element)?;
@@ -2727,7 +2727,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(element) = self.program.types.enumerate_slice_iter_element(recv_ty) else {
             return Ok(None);
         };
-        if wide_int(element) || !self.program.types.inert_primitive(element) {
+        if wide_int(element) || !self.program.types.inert_snapshot_element(element) {
             return Ok(None);
         }
         let n = recv.hir_id.local_id.as_u32();

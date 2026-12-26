@@ -1080,18 +1080,46 @@ impl<'tcx> Types<'tcx> {
     }
 
     // Elements stored in a shared-slice iterator snapshot must be inert
-    // primitive data. rustc's Freeze query is the authoritative interior-
+    // immutable data. rustc's Freeze query is the authoritative interior-
     // mutability test: Cell/RefCell/atomics are not snapshot-safe even when
-    // their payload is primitive.
-    pub fn inert_primitive(&self, ty: Ty<'tcx>) -> bool {
-        if !ty.is_primitive() {
+    // their payload is primitive. Besides primitives, admit only immutable
+    // value-shaped data whose erased Blood representation is exact: text,
+    // transparent shared Arc<str> text, and immutable aggregates of those.
+    pub fn inert_snapshot_element(&self, ty: Ty<'tcx>) -> bool {
+        self.inert_snapshot_element_at(ty, 0, &mut Vec::new())
+    }
+
+    fn inert_snapshot_element_at(
+        &self,
+        ty: Ty<'tcx>,
+        depth: u32,
+        visiting: &mut Vec<Ty<'tcx>>,
+    ) -> bool {
+        if depth > 32 || visiting.contains(&ty) {
             return false;
         }
         let env = self
             .typing_env
             .borrow()
             .unwrap_or_else(ty::TypingEnv::fully_monomorphized);
-        ty.is_freeze(self.tcx, env)
+        if !ty.is_freeze(self.tcx, env) {
+            return false;
+        }
+        visiting.push(ty);
+        let result = match ty.kind() {
+            ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Str => true,
+            ty::Tuple(fields) => fields
+                .iter()
+                .all(|field| self.inert_snapshot_element_at(field, depth + 1, visiting)),
+            ty::Array(inner, _) => self.inert_snapshot_element_at(*inner, depth + 1, visiting),
+            ty::Adt(def, args) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option) => {
+                self.inert_snapshot_element_at(args.type_at(0), depth + 1, visiting)
+            }
+            ty::Adt(..) => self.shared_text(ty),
+            _ => false,
+        };
+        visiting.pop();
+        result
     }
 
     // Immutable data can leave its original scope as a deep value snapshot
@@ -1189,7 +1217,7 @@ impl<'tcx> Types<'tcx> {
                 let tcx = self.tcx;
                 let id = def.did();
                 if let Some(element) = self.slice_iter_element(ty) {
-                    return self.inert_primitive(element);
+                    return self.inert_snapshot_element(element);
                 }
                 if let Some(inner) = self.enumerate_inner(ty) {
                     return self.cloneable_data_at(inner, depth + 1, visiting, shared_cycle);
@@ -1978,7 +2006,7 @@ impl<'tcx> Types<'tcx> {
                     return self.blood(args.type_at(0));
                 }
                 if let Some(element) = self.slice_iter_element(ty) {
-                    if wide_int(element) || !self.inert_primitive(element) {
+                    if wide_int(element) || !self.inert_snapshot_element(element) {
                         return Err(format!("slice iterator element {element}"));
                     }
                     let element = self.blood(element)?;

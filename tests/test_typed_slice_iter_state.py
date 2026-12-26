@@ -76,10 +76,32 @@ impl<'a> DoubleEndedIterator for PatternSetIter<'a> {
         None
     }
 }
+
+use std::sync::Arc;
+pub struct OptNames<'a> {
+    it: core::slice::Iter<'a, Option<Arc<str>>>,
+}
+impl<'a> OptNames<'a> {
+    pub fn new(values: &'a [Option<Arc<str>>]) -> Self {
+        Self { it: values.iter() }
+    }
+}
+impl<'a> Iterator for OptNames<'a> {
+    type Item = Option<&'a str>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.it.next().map(|x| x.as_deref())
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.it.size_hint()
+    }
+    fn count(self) -> usize {
+        self.it.count()
+    }
+}
 '''
 
 APP = r'''
-use depiter::{PatternSet, PatternSetIter};
+use depiter::{OptNames, PatternSet, PatternSetIter};
 use std::iter::Enumerate;
 use std::slice::Iter;
 
@@ -96,6 +118,23 @@ pub fn size_hint_probe(it: &Borrowed<'_>) -> (usize, Option<usize>) {
 }
 pub fn next_back_probe(it: &mut Borrowed<'_>) -> Option<usize> {
     it.0.next_back().map(|id| id.as_usize())
+}
+
+pub struct Names<'r>(OptNames<'r>);
+pub fn wrap_names<'r>(inner: OptNames<'r>) -> Names<'r> {
+    Names(inner)
+}
+impl<'r> Iterator for Names<'r> {
+    type Item = Option<&'r str>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+    fn count(self) -> usize {
+        self.0.count()
+    }
 }
 
 pub struct Bits {
@@ -184,8 +223,9 @@ pub fn cell_iter(values: &[std::cell::Cell<bool>]) -> Iter<'_, core::cell::Cell<
 '''
 
 ORACLE = r'''
-use appiter::{counting_probe, effect_probe, literal_probe, make_probe, next_probe, next_back_probe, size_hint_probe, Bits, BitsIter};
-use depiter::PatternSet;
+use appiter::{counting_probe, effect_probe, literal_probe, make_probe, next_probe, next_back_probe, size_hint_probe, wrap_names, Bits, BitsIter};
+use depiter::{OptNames, PatternSet};
+use std::sync::Arc;
 
 fn exercise_bits(mut it: BitsIter<'_>) {
     assert_eq!(it.size_hint(), (3, Some(3)));
@@ -218,6 +258,24 @@ fn main() {
     assert_eq!(effect_probe(&[true, false], &mut calls), Some(0));
     assert_eq!(calls, 2);
     assert_eq!(counting_probe(), 1);
+
+    let values = vec![
+        None,
+        Some(Arc::<str>::from("year")),
+        None,
+        Some(Arc::<str>::from("day")),
+    ];
+    let mut names = wrap_names(OptNames::new(&values));
+    assert_eq!(names.size_hint(), (4, Some(4)));
+    assert_eq!(names.next(), Some(None));
+    assert_eq!(names.next(), Some(Some("year")));
+    assert_eq!(names.size_hint(), (2, Some(2)));
+    assert_eq!(names.next(), Some(None));
+    assert_eq!(names.next(), Some(Some("day")));
+    assert_eq!(names.next(), None);
+    let mut partial = wrap_names(OptNames::new(&values));
+    assert_eq!(partial.next(), Some(None));
+    assert_eq!(partial.count(), 3);
 }
 '''
 
@@ -263,6 +321,10 @@ class TypedSliceIterState(unittest.TestCase):
                 "literal_probe",
                 "effect_probe",
                 "counting_probe",
+                "wrap_names",
+                "Names__r__next",
+                "Names__r__size_hint",
+                "Names__r__count",
             }
             for name in positive:
                 self.assertIsNone(items[name]["todo"], name)
@@ -318,6 +380,19 @@ test "slice iterator literals and receiver effects" {
     assert calls == 2u64
     assert counting_probe() == 1u64
 }
+
+test "plain slice iterator with option deref closure matches rust" {
+    let names = Names { field0: Ext_depiter__OptNames { it: ([Option<str>.None, Option<str>.Some("year"), Option<str>.None, Option<str>.Some("day")], (0u64, 4u64)) } }
+    assert Names__r__size_hint(names) == (4u64, .Some(4u64))
+    assert Names__r__next(mut names) == .Some(.None)
+    assert Names__r__next(mut names) == .Some(.Some("year"))
+    assert Names__r__size_hint(names) == (2u64, .Some(2u64))
+    assert Names__r__next(mut names) == .Some(.None)
+    assert Names__r__next(mut names) == .Some(.Some("day"))
+    assert Names__r__next(mut names) == .None
+    let rest = Names { field0: Ext_depiter__OptNames { it: ([Option<str>.None, Option<str>.Some("byte")], (1u64, 2u64)) } }
+    assert Names__r__count(move rest) == 1u64
+}
 ''')
             env = dict(os.environ)
             env["BLOOD_NO_VERDICT_CACHE"] = "1"
@@ -332,7 +407,7 @@ test "slice iterator literals and receiver effects" {
                 capture_output=True,
                 text=True,
             )
-            self.assertIn("executed=3 passed=3", tested.stdout)
+            self.assertIn("executed=4 passed=4", tested.stdout)
 
 
 if __name__ == "__main__":

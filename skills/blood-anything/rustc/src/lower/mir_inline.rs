@@ -1949,8 +1949,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 if self.assignments(dest.local) != 1 {
                                     return Err("machine reassigned opaque local".into());
                                 }
-                                if self.machine_local_type(value.ty).is_err() {
-                                    return Err("machine opaque local type".into());
+                                if let Err(type_error) = self.machine_local_type(value.ty) {
+                                    return Err(format!(
+                                        "machine opaque local type {}: {type_error}",
+                                        value.ty
+                                    ));
                                 }
                                 env.insert(dest.local, value);
                                 continue;
@@ -2094,14 +2097,27 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     // cannot be a Blood value, so the combination is a match
                     // with the closure machine inline.
                     let closure_input = args.get(1).and_then(|operand| {
-                        let (mir::Operand::Move(place) | mir::Operand::Copy(place)) = &operand.node
-                        else {
-                            return None;
-                        };
-                        if !place.projection.is_empty() {
-                            return None;
+                        match &operand.node {
+                            mir::Operand::Move(place) | mir::Operand::Copy(place) => {
+                                if place.projection.is_empty() {
+                                    return self.closures.borrow().get(&place.local).cloned();
+                                }
+                                None
+                            }
+                            mir::Operand::Constant(constant) => {
+                                let constant_ty = self.instantiate_ty(constant.const_.ty());
+                                let ty::Closure(closure_id, closure_args) = constant_ty.kind()
+                                else {
+                                    return None;
+                                };
+                                if closure_args.as_closure().upvar_tys().is_empty() {
+                                    Some((*closure_id, *closure_args, Vec::new()))
+                                } else {
+                                    None
+                                }
+                            }
+                            mir::Operand::RuntimeChecks(_) => None,
                         }
-                        self.closures.borrow().get(&place.local).cloned()
                     });
                     if let Some((closure_id, closure_args, captures)) = closure_input {
                         let method = self.tcx().item_name(id);
@@ -2441,7 +2457,7 @@ else "
                 .standard_slice_iter_constructor(id, dest_ty)
                 && let Some(element) = self.lower.program.types.slice_iter_element(dest_ty)
             {
-                if wide_int(element) || !self.lower.program.types.inert_primitive(element) {
+                if wide_int(element) || !self.lower.program.types.inert_snapshot_element(element) {
                     return Err("machine slice iterator element".into());
                 }
                 let element_ty = self.lower.ty(element)?;
@@ -2485,6 +2501,65 @@ else "
                 });
             }
             let receiver_ty = inputs[0].ty.peel_refs();
+            if let Some(element) = self.lower.program.types.slice_iter_element(receiver_ty)
+                && matches!(method_name, "next" | "next_back" | "size_hint" | "count")
+                && self.standard_iterator_terminal(id, method_name)
+            {
+                let base = inputs[0].text.clone();
+                let start = format!("({base}).1.0");
+                let end = format!("({base}).1.1");
+                let read = |index: String| {
+                    let read = format!("({base}).0[{index}]");
+                    if self.lower.program.types.is_copy(element) {
+                        read
+                    } else {
+                        format!("({read}).clone()")
+                    }
+                };
+                let value = match method_name {
+                    "size_hint" => {
+                        let size = format!("baMaSliceSize{}", self.depth);
+                        format!(
+                            "{{ let {size}: u64 = if {start} >= {end} {{ 0u64 }} else {{ {end} - {start} }}
+({size}, Option<u64>.Some({size})) }}"
+                        )
+                    }
+                    "count" => {
+                        format!("if {start} >= {end} {{ 0u64 }} else {{ {end} - {start} }}")
+                    }
+                    "next" | "next_back" => {
+                        if !matches!(inputs[0].ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+                            return Err("machine immutable slice iterator advance".into());
+                        }
+                        let output = self.lower.ty(dest_ty)?;
+                        if method_name == "next" {
+                            format!(
+                                "if {start} >= {end} {{ {output}.None }} else {{ let baMaSliceValue{} = {}
+{start} += 1
+{output}.Some(baMaSliceValue{}) }}",
+                                self.depth,
+                                read(start.clone()),
+                                self.depth
+                            )
+                        } else {
+                            format!(
+                                "if {start} >= {end} {{ {output}.None }} else {{ {end} -= 1
+let baMaSliceValue{} = {}
+{output}.Some(baMaSliceValue{}) }}",
+                                self.depth,
+                                read(end.clone()),
+                                self.depth
+                            )
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                return Ok(MirValue {
+                    text: value,
+                    ty: dest_ty,
+                    shape: MirShape::Plain,
+                });
+            }
             if self
                 .lower
                 .program
@@ -2525,6 +2600,32 @@ else "
                 };
                 return Ok(MirValue {
                     text: value,
+                    ty: dest_ty,
+                    shape: MirShape::Plain,
+                });
+            }
+        }
+        if crate_is_std
+            && method_name == "as_deref"
+            && inputs.len() == 1
+            && let ty::Adt(input_def, input_args) = inputs[0].ty.peel_refs().kind()
+            && self.tcx().is_lang_item(input_def.did(), crate::LangItem::Option)
+            && let ty::Adt(output_def, output_args) = dest_ty.kind()
+            && self.tcx().is_lang_item(output_def.did(), crate::LangItem::Option)
+        {
+            let input_inner = input_args.type_at(0);
+            let output_inner = output_args.type_at(0).peel_refs();
+            if let Ok(input_rendered) = self.lower.ty(input_inner)
+                && let Ok(output_rendered) = self.lower.ty(output_inner)
+                && input_rendered == output_rendered
+            {
+                let text = if self.lower.program.types.is_copy(input_inner) {
+                    inputs[0].text.clone()
+                } else {
+                    format!("({}).clone()", inputs[0].text)
+                };
+                return Ok(MirValue {
+                    text,
                     ty: dest_ty,
                     shape: MirShape::Plain,
                 });
@@ -2641,9 +2742,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                         shape: MirShape::Plain,
                     });
                 }
-                _ => {
-                    return Err(format!("machine std call {path}"));
-                }
+                _ => {}
             }
         }
         let (resolved, resolved_args) = self.lower.resolved(id, nested_args);
@@ -2771,9 +2870,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             probe.instantiate_ty(body.return_ty())
         };
+        let snapshot_refs = self.program.types.snapshot_borrowed_output(output_ty);
         if output_ty.walk().any(|part| {
-            part.as_type().is_some_and(|ty| {
-                matches!(ty.kind(), ty::Ref(..) | ty::Dynamic(..) | ty::Alias(..))
+            part.as_type().is_some_and(|ty| match ty.kind() {
+                ty::Ref(_, _, hir::Mutability::Mut) | ty::Dynamic(..) | ty::Alias(..) => true,
+                ty::Ref(_, _, hir::Mutability::Not) => !snapshot_refs,
+                _ => false,
             })
         }) {
             return Ok(None);
@@ -2850,7 +2952,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         if input_types.iter().any(|input| match input.kind() {
             ty::Ref(_, _, hir::Mutability::Not) => !self.program.types.snapshot_ref(*input),
             _ if input.has_escaping_bound_vars() => true,
-            _ => !self.program.types.is_copy(*input),
+            _ => {
+                !self.program.types.is_copy(*input)
+                    && !self.program.types.cloneable_data(*input)
+            }
         }) {
             return Ok(None);
         }
