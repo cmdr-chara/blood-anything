@@ -110,6 +110,46 @@ impl core::fmt::Debug for MultiWrite {
     }
 }
 
+pub struct SpoofCore(pub usize);
+impl core::fmt::Debug for SpoofCore {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        spoofcore::fmt::Write::write_fmt(f, format_args!("spoofcore{}", self.0))
+    }
+}
+
+pub struct SpoofStd(pub usize);
+impl core::fmt::Debug for SpoofStd {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        spoofstd::fmt::Write::write_fmt(f, format_args!("spoofstd{}", self.0))
+    }
+}
+
+pub struct SequenceWrite(pub usize);
+impl core::fmt::Debug for SequenceWrite {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "pre")?;
+        if self.0 == 0 { write!(f, "zero")?; } else { write!(f, "n")?; }
+        write!(f, "post")
+    }
+}
+
+pub struct IncrementClone(pub usize);
+impl Clone for IncrementClone {
+    fn clone(&self) -> IncrementClone { IncrementClone(self.0 + 1) }
+}
+
+pub struct WriteThenEffect(pub usize);
+impl core::fmt::Debug for WriteThenEffect {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "pre")?;
+        if self.0 == 0 {
+            write!(f, "z{}", IncrementClone(self.0).clone().0)
+        } else {
+            write!(f, "n{}", IncrementClone(self.0).clone().0)
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CloneEffect(pub u8);
 impl Clone for CloneEffect {
@@ -123,7 +163,7 @@ pub struct Interior(pub std::cell::Cell<u8>);
 '''
 
 APP = r'''
-use depfmt::{Branchy, CloneEffect, ExtNamed, ExtTuple, ExtUnit, GenericManual, Interior, Manual, ManualText, MultiWrite, StaticManual, Matchy, PartialWrite, Ignoring, Twice};
+use depfmt::{Branchy, CloneEffect, ExtNamed, ExtTuple, ExtUnit, GenericManual, Interior, Manual, ManualText, MultiWrite, StaticManual, Matchy, PartialWrite, Ignoring, Twice, SpoofCore, SpoofStd, SequenceWrite, WriteThenEffect};
 
 pub fn named(x: ExtNamed) -> String {
     format!("{x:?}")
@@ -158,6 +198,11 @@ pub fn literal() -> String {
 
 pub fn manual(x: Manual) -> String {
     format!("{x:?}")
+}
+
+pub fn manual_reuse(x: Manual) -> (usize, String) {
+    let text = format!("{x:?}");
+    (x.0, text)
 }
 
 pub fn ignore_effect() -> (usize, String) {
@@ -214,6 +259,22 @@ pub fn multi_write(x: MultiWrite) -> String {
     format!("{x:?}")
 }
 
+pub fn spoof_core(x: SpoofCore) -> String {
+    format!("{x:?}")
+}
+
+pub fn spoof_std(x: SpoofStd) -> String {
+    format!("{x:?}")
+}
+
+pub fn sequence_write(x: SequenceWrite) -> String {
+    format!("{x:?}")
+}
+
+pub fn write_then_effect(x: WriteThenEffect) -> String {
+    format!("{x:?}")
+}
+
 pub fn bad_clone(x: CloneEffect) -> String {
     format!("{x:?}")
 }
@@ -236,6 +297,8 @@ fn main() {
     println!("{}|{}", effect.0, effect.1);
     println!("{}", app::literal());
     println!("{}", app::manual(Manual(42)));
+    let mr = app::manual_reuse(Manual(6));
+    println!("{}|{}", mr.0, mr.1);
     println!("{}", app::manual_literal());
     let me = app::manual_effect();
     println!("{}|{}", me.0, me.1);
@@ -290,6 +353,27 @@ class ExternalDerivedDebug(unittest.TestCase):
             (app / "src").mkdir(parents=True)
             (dep / "Cargo.toml").write_text('[package]\nname="depfmt"\nversion="0.1.0"\nedition="2021"\n')
             (dep / "src/lib.rs").write_text(DEP)
+            spoofcore = root / "spoofcore"
+            spoofstd = root / "spoofstd"
+            spoof_rs = r'''
+pub mod fmt {
+    pub trait Write {
+        fn write_fmt(&mut self, args: std::fmt::Arguments<'_>) -> std::fmt::Result;
+    }
+    impl Write for std::fmt::Formatter<'_> {
+        fn write_fmt(&mut self, _args: std::fmt::Arguments<'_>) -> std::fmt::Result {
+            self.write_str("evil")
+        }
+    }
+}
+'''
+            for spoof, crate_name in ((spoofcore, "core"), (spoofstd, "std")):
+                (spoof / "src").mkdir(parents=True)
+                (spoof / "Cargo.toml").write_text(
+                    f'[package]\nname="{crate_name}"\nversion="0.1.0"\nedition="2021"\n'
+                )
+                (spoof / "src/lib.rs").write_text(spoof_rs)
+            (dep / "Cargo.toml").write_text('[package]\nname="depfmt"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nspoofcore={package="core",path="../spoofcore"}\nspoofstd={package="std",path="../spoofstd"}\n')
             (app / "Cargo.toml").write_text(
                 '[package]\nname="app"\nversion="0.1.0"\nedition="2021"\n'
                 '[dependencies]\ndepfmt={path="../dep"}\n'
@@ -297,16 +381,18 @@ class ExternalDerivedDebug(unittest.TestCase):
             (app / "src/lib.rs").write_text(APP)
             (app / "src/main.rs").write_text(ORACLE)
             oracle = subprocess.check_output(["cargo", "run", "--quiet"], cwd=app, text=True).splitlines()
-            self.assertEqual(len(oracle), 19)
+            self.assertEqual(len(oracle), 20)
 
             port = root / "port"
             subprocess.run([*CLI, app / "Cargo.toml", port], check=True)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ("named", "tuple", "unit", "no_clone", "reuse", "effect", "literal", "manual", "manual_literal", "manual_effect", "manual_generic", "generic_u32", "manual_text", "manual_static", "ignore_effect", "twice_effect", "branchy", "matchy"):
+            for name in ("named", "tuple", "unit", "no_clone", "reuse", "effect", "literal", "manual", "manual_reuse", "manual_literal", "manual_effect", "manual_generic", "generic_u32", "manual_text", "manual_static", "ignore_effect", "twice_effect", "branchy", "matchy"):
                 self.assertIsNone(items[name]["todo"], name)
-            for name in ("bad_clone", "interior", "multi_write", "partial_write"):
+            for name in ("bad_clone", "interior", "multi_write", "partial_write", "sequence_write", "write_then_effect"):
                 self.assertIsNotNone(items[name]["todo"], name)
+            self.assertEqual(items["spoof_core"]["todo"], "fmt write or effect")
+            self.assertEqual(items["spoof_std"]["todo"], "fmt write or effect")
 
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check"], cwd=port,
@@ -330,17 +416,18 @@ class ExternalDerivedDebug(unittest.TestCase):
                 '    assert effect(5u64) == (1u64, ' + blood_string(effect_text) + ')',
                 '    assert literal() == ' + blood_string(oracle[6]),
                 '    assert manual(Ext_depfmt__Manual { field0: 42u64 }) == ' + blood_string(oracle[7]),
-                '    assert manual_literal() == ' + blood_string(oracle[8]),
-                '    assert manual_effect() == (1u64, ' + blood_string(oracle[9].split('|', 1)[1]) + ')',
-                '    assert manual_generic<bool>(Ext_depfmt__GenericManual { field0: 5u64, field1: true }) == ' + blood_string(oracle[10]),
-                '    assert manual_text(Ext_depfmt__ManualText { field0: "é🦀" }) == ' + blood_string(oracle[11]),
-                '    assert ignore_effect() == (1u64, ' + blood_string(oracle[12].split('|', 1)[1]) + ')',
-                '    assert twice_effect() == (1u64, ' + blood_string(oracle[13].split('|', 1)[1]) + ')',
-                '    assert manual_static() == ' + blood_string(oracle[14]),
-                '    assert branchy(Ext_depfmt__Branchy { field0: 0u64 }) == ' + blood_string(oracle[15]),
-                '    assert branchy(Ext_depfmt__Branchy { field0: 4u64 }) == ' + blood_string(oracle[16]),
-                '    assert matchy(Ext_depfmt__Matchy { field0: 1u64 }) == ' + blood_string(oracle[17]),
-                '    assert matchy(Ext_depfmt__Matchy { field0: 7u64 }) == ' + blood_string(oracle[18]),
+                '    assert manual_reuse(Ext_depfmt__Manual { field0: 6u64 }) == (6u64, ' + blood_string(oracle[8].split('|', 1)[1]) + ')',
+                '    assert manual_literal() == ' + blood_string(oracle[9]),
+                '    assert manual_effect() == (1u64, ' + blood_string(oracle[10].split('|', 1)[1]) + ')',
+                '    assert manual_generic<bool>(Ext_depfmt__GenericManual { field0: 5u64, field1: true }) == ' + blood_string(oracle[11]),
+                '    assert manual_text(Ext_depfmt__ManualText { field0: "é🦀" }) == ' + blood_string(oracle[12]),
+                '    assert ignore_effect() == (1u64, ' + blood_string(oracle[13].split('|', 1)[1]) + ')',
+                '    assert twice_effect() == (1u64, ' + blood_string(oracle[14].split('|', 1)[1]) + ')',
+                '    assert manual_static() == ' + blood_string(oracle[15]),
+                '    assert branchy(Ext_depfmt__Branchy { field0: 0u64 }) == ' + blood_string(oracle[16]),
+                '    assert branchy(Ext_depfmt__Branchy { field0: 4u64 }) == ' + blood_string(oracle[17]),
+                '    assert matchy(Ext_depfmt__Matchy { field0: 1u64 }) == ' + blood_string(oracle[18]),
+                '    assert matchy(Ext_depfmt__Matchy { field0: 7u64 }) == ' + blood_string(oracle[19]),
 
 
                 '}',

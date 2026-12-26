@@ -286,10 +286,21 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         args: ty::GenericArgsRef<'tcx>,
     ) -> bool {
         let tcx = self.tcx();
-        if !matches!(tcx.crate_name(id.krate).as_str(), "core" | "std")
-            || !tcx.def_path_str(id).contains("fmt::")
-            || tcx.item_name(id).as_str() != "write_fmt"
-        {
+        let write_trait = tcx.get_diagnostic_item(rustc_span::Symbol::intern("FmtWrite"));
+        let formatter_type = tcx.get_diagnostic_item(sym::Formatter);
+        let protocol = tcx.trait_of_assoc(id) == write_trait
+            || tcx.impl_of_assoc(id).is_some_and(|imp| {
+                let implements_write = tcx.impl_opt_trait_ref(imp).is_some_and(|tr| {
+                    Some(tr.instantiate_identity().skip_normalization().def_id) == write_trait
+                });
+                let inherent_formatter = tcx.impl_opt_trait_ref(imp).is_none()
+                    && matches!(
+                        tcx.type_of(imp).instantiate_identity().skip_normalization().kind(),
+                        ty::Adt(def, _) if Some(def.did()) == formatter_type
+                    );
+                implements_write || inherent_formatter
+            });
+        if !protocol || tcx.item_name(id).as_str() != "write_fmt" {
             return false;
         }
         let sig = tcx.instantiate_bound_regions_with_erased(
