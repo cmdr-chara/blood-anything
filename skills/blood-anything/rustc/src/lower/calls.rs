@@ -3678,6 +3678,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         None
     }
 
+    fn plain_then_output(&self, output: Ty<'tcx>) -> bool {
+        self.plain_copy_data(output)
+            && (!self.program.types.borrowed(output) || self.program.types.owned_text(output))
+    }
+
     // Shared slice elements returned by get, first or last are immutable in
     // Rust. When their payload is cloneable data, return an independent Blood
     // snapshot while preserving the None bounds behavior exactly.
@@ -7117,6 +7122,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Ok(format!("{stripped}.unwrap_or({default})"));
         }
+        if name == "unwrap_or"
+            && self.is_option_method(id)
+            && let [fallback] = args
+            && crate::types::shared_str(self.check.expr_ty(e))
+        {
+            // Rust copies Option<&str>, whereas Blood consumes Option<str>.
+            let source = self.expr(receiver)?;
+            let default = self.expr(fallback)?;
+            return Ok(format!("({source}).clone().unwrap_or(({default}).clone())"));
+        }
         if option
             && matches!(
                 name,
@@ -7302,13 +7317,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let [callback] = args
         {
             let output = self.check.expr_ty(e);
-            if !self.plain_copy_data(output) || self.program.types.borrowed(output) {
+            if !self.plain_then_output(output) {
                 return Err("then payload".into());
             }
             let test = self.unique_local(format!("baTest{}", e.hir_id.local_id.as_u32()));
             let ty = self.ty(output)?;
             let mut lines = vec![format!("let {test}: bool = {}", self.expr(receiver)?)];
             let value = self.closure(callback, &[], &mut lines)?;
+            // Text inside Some is owned. Copy only inside the selected arm,
+            // so a rejected condition never evaluates a slicing expression.
+            let value = if self.program.types.borrowed(output) {
+                format!("({value}).clone()")
+            } else {
+                value
+            };
             lines.push(format!(
                 "if {test} {{ {ty}.Some({value}) }} else {{ {ty}.None }}"
             ));
@@ -7320,9 +7342,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let [value] = args
         {
             let output = self.check.expr_ty(e);
-            if !self.program.types.snapshot_output(output)
-                && (!self.plain_copy_data(output) || self.program.types.borrowed(output))
-            {
+            if !self.program.types.snapshot_output(output) && !self.plain_then_output(output) {
                 return Err("then_some payload".into());
             }
             // Rust evaluates the payload even when the condition is false.
