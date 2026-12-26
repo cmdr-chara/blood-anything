@@ -5565,9 +5565,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut bodies = HashMap::new();
     for &id in &ids {
         if program.functions[&id].todo.is_none() {
-            let initial = program.body(id);
-            let fatal = initial.1.fatal;
-            let mut lowered = initial.0;
+            let (initial_body, initial_lower) = program.body(id);
+            let fatal = initial_lower.fatal;
+            let mut lowered = initial_body;
+            let mut final_operations = initial_lower.operations;
+            let mut final_concrete_witnesses = initial_lower.concrete_witnesses;
             if lowered.is_err() && program.functions[&id].copy_relaxed && !fatal {
                 let name = program.functions[&id].name.clone();
                 let mut retry = Function {
@@ -5583,11 +5585,21 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 if let Some(reason) = signature_todo {
                     lowered = Err(reason);
                 } else {
-                    lowered = program.body(id).0;
+                    let (retried_body, retried_lower) = program.body(id);
+                    lowered = retried_body;
+                    final_operations = retried_lower.operations;
+                    final_concrete_witnesses = retried_lower.concrete_witnesses;
                 }
             }
             match lowered {
                 Ok(body) => {
+                    // The final lowering can differ from the speculative pass
+                    // after copy-signature relaxation. Keep the operations it
+                    // actually emitted; otherwise a virtual call can be missing
+                    // from the trait declaration even though the body uses it.
+                    let function = program.functions.get_mut(&id).unwrap();
+                    function.operations = final_operations;
+                    function.concrete_witnesses = final_concrete_witnesses;
                     bodies.insert(id, body);
                 }
                 Err(reason) => program.functions.get_mut(&id).unwrap().todo = Some(reason),
