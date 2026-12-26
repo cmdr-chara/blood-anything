@@ -63,6 +63,42 @@ pub fn view(s: &[u16], b: bool) -> bool { b.then(|| s).is_some() }
         self.assertEqual(report["blocked"], 3)
         self.assertEqual({f["todo"] for f in report["functions"]}, {"escaping borrow", "then payload"})
 
+    def test_unwrap_shared_text(self):
+        self.differential(r"""
+struct Model { shader: Option<String> }
+fn blank(s: &Option<String>) -> bool {
+    s.as_deref().is_none_or(|s| s.trim().is_empty())
+}
+impl Model {
+    fn shader_name(&self) -> &str {
+        if blank(&self.shader) { "basicEffect" } else { self.shader.as_deref().unwrap() }
+    }
+}
+fn twice(name: Option<&str>) -> usize {
+    let text = name.expect("name");
+    text.len() + name.unwrap().len()
+}
+pub fn probe(x: u32) -> u32 {
+    let shader = match x % 3 {
+        0 => Some(String::from("écran")),
+        1 => Some(String::from("  ")),
+        _ => None,
+    };
+    let model = Model { shader };
+    let name = model.shader_name();
+    twice(Some(name)) as u32 + if name == "écran" { 100 } else { 0 }
+}
+""")
+
+    def test_unwrap_unproven_text(self):
+        report = self.translate(r"""
+pub fn computed(name: Option<&str>) -> &str {
+    name.expect({ assert!(name.is_some()); "name" })
+}
+pub fn mutable(name: Option<&mut str>) -> &mut str { name.unwrap() }
+""")
+        self.assertEqual(report["blocked"], 2)
+
     def test_checked_slice_ranges(self):
         self.differential(r"""
 pub fn tail<T: Copy>(s: &[T], at: usize) -> Option<&[T]> { s.get(at..) }
