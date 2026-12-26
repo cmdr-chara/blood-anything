@@ -475,6 +475,14 @@ json="$src/json/src"
   sed -n '/^pub struct Rect {/,/^}/p' "$img/math/rect.rs"
   echo 'impl Rect {'
   sed -n '/^    fn is_in_bounds(/,/^    }/p' "$img/math/rect.rs"
+  sed -n '/^    pub(crate) fn test_in_bounds_of(/,/^    }/p' "$img/math/rect.rs"
+  echo '}'
+  echo 'use image::{error, GenericImageView};'
+  echo 'use image::error::{ImageError, ImageResult, ParameterError, ParameterErrorKind};'
+  echo 'use std::borrow::Cow;'
+  sed -n '/^pub struct IcoFrame</,/^}/p' "$img/codecs/ico/encoder.rs"
+  echo "impl<'a> IcoFrame<'a> {"
+  sed -n '/^    pub fn with_encoded(/,/^    }/p' "$img/codecs/ico/encoder.rs"
   echo '}'
 } > "$probe/src/image_helpers.rs"
 {

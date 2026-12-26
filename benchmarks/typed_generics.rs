@@ -1364,7 +1364,51 @@ mod pixels {
     }
     include!("image_helpers.rs");
 
+    fn checked_frames() {
+        println!("struct EncodedFrame {{ data: Vec<u8> }}");
+        println!("impl BaTrait_std_convert_Into<BaCowBytes> for EncodedFrame {{");
+        println!("    fn into_T(move arg0: EncodedFrame) -> BaCowBytes {{ .Owned {{ field0: arg0.data }} }}");
+        println!("}}");
+        for (w, h) in [(1, 1), (256, 255), (32, 256), (0, 0), (257, 3), (2, 257)] {
+            let result = IcoFrame::with_encoded(vec![0, 42, 255], w, h, ExtendedColorType::Rgb8);
+            println!("test \"icon frame {w} by {h}\" {{");
+            println!("    let frame = EncodedFrame {{ data: [0u8, 42u8, 255u8] }}");
+            println!("    let result = try codecs__ico__encoder__IcoFrame__a__with_encoded<EncodedFrame>(move frame, {w}, {h}, .Rgb8)");
+            match result {
+                Ok(frame) => {
+                    println!("    assert match result {{ .Ok(f) => f.width == {} && f.height == {}, _ => false }}", frame.width, frame.height);
+                    println!("    assert match result {{ .Ok(IcoFrame {{ encoded_image: .Owned {{ field0: data }}, .. }}) => data.len() == 3u64 && data[1] == 42, _ => false }}");
+                }
+                Err(ImageError::Parameter(err)) => {
+                    let ParameterErrorKind::Generic(message) = err.kind() else { unreachable!() };
+                    println!("    assert match result {{ .Err(e) => match e.value {{ .Parameter {{ field0: p }} => match p.kind {{ .Generic {{ field0: msg }} => msg == {message:?}, _ => false }}, _ => false }}, _ => false }}");
+                }
+                Err(err) => panic!("{err}"),
+            }
+            println!("}}");
+        }
+    }
+
+    fn checked_color_spaces() {
+        use image::metadata::{Cicp, CicpMatrixCoefficients};
+        let mut image = image::GrayImage::new(1, 1);
+        let mut invalid = Cicp::SRGB;
+        invalid.matrix = CicpMatrixCoefficients::Bt709;
+        println!("test \"color profile updates preserve the previous profile on failure\" {{");
+        println!("    let rgb = CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}");
+        println!("    let buf = ImageBuffer<Luma<u8>, Vec<u8>> {{ width: 1, height: 1, color: rgb, data: [9u8], _phantom: () }}");
+        for (i, space) in [Cicp::DISPLAY_P3, invalid, Cicp::SRGB].into_iter().enumerate() {
+            let ok = image.set_color_space(space).is_ok();
+            println!("    let space{i} = Cicp {{ primaries: .{:?}, transfer: .SRgb, matrix: .{:?}, full_range: .FullRange }}", space.primaries, space.matrix);
+            println!("    assert match (try images__buffer__ImageBuffer_P__Container__set_color_space<Luma<u8>, Vec<u8>>(mut buf, space{i})) {{ .Ok(_) => {ok}, .Err(_) => {} }}", !ok);
+            println!("    assert match buf.color.primaries {{ .{:?} => true, _ => false }}", image.color_space().primaries);
+        }
+        println!("}}");
+    }
+
     pub fn compare() {
+        checked_frames();
+        checked_color_spaces();
         layouts();
         println!("test \"Storage conversions and geometry\" {{");
         for n in [
@@ -1486,6 +1530,8 @@ mod pixels {
                 "    assert math__rect__Rect_is_in_bounds(Rect {{ x: {x}, y: {y}, width: {width}, height: {height} }}, (8, 8)) == {}",
                 rect.is_in_bounds((8, 8))
             );
+            let ok = rect.test_in_bounds_of(&image::GrayImage::new(8, 8)).is_ok();
+            println!("    assert match (try math__rect__Rect_test_in_bounds_of<Rgba<u8>, TestView>(Rect {{ x: {x}, y: {y}, width: {width}, height: {height} }}, TestView {{ w: 8, h: 8 }})) {{ .Ok(_) => {ok}, .Err(_) => {} }}", !ok);
         }
         println!("}}");
         for (i, (width, height, original)) in [
@@ -2353,7 +2399,42 @@ fn generic_slice_clones() {
     }
 }
 
+fn integer_formats_and_powers() {
+    use the_algorithms_rust::bit_manipulation::binary_coded_decimal;
+    use the_algorithms_rust::ciphers::base16_encode;
+    use the_algorithms_rust::math::{
+        generate_perfect_numbers, get_mersenne_primes, is_mersenne_prime,
+    };
+
+    println!("test \"integers written into String accumulators\" {{");
+    for n in [-1, 0, 7, 10, 809, i32::MAX] {
+        println!("    assert binary_coded_decimal({n}) == {:?}", binary_coded_decimal(n));
+    }
+    for bytes in [vec![], vec![0], vec![1, 15, 16, 255], (0..=255u8).collect()] {
+        println!("    assert base16_encode({bytes:?}) == {:?}", base16_encode(&bytes));
+    }
+    println!("}}");
+    println!("test \"checked integer powers and perfect numbers\" {{");
+    for n in 2..=13 {
+        println!("    assert is_mersenne_prime({n}) == {}", is_mersenne_prime(n));
+    }
+    // Every positive limit starts at n = 1 and underflows n - 2 in debug Rust.
+    println!("    assert get_mersenne_primes(0).len() == {}", get_mersenne_primes(0).len());
+    println!("    provide {{ BaFfi }} {{");
+    for n in [0, 5, 6, 28, 495, 496, 8128] {
+        let values = generate_perfect_numbers(n);
+        println!("        let numbers{n} = generate_perfect_numbers({n})");
+        println!("        assert numbers{n}.len() == {}", values.len());
+        for (index, value) in values.iter().enumerate() {
+            println!("        assert numbers{n}[{index}] == {value}");
+        }
+    }
+    println!("    }}");
+    println!("}}");
+}
+
 fn algorithms() {
+    integer_formats_and_powers();
     generic_slice_clones();
     println!("test \"local tuple step\" {{");
     for x in (-16..=16).filter(|&x| x != 0) {
@@ -5691,6 +5772,377 @@ fn regexset_patterns() {
     );
 }
 
+
+fn regex_capture_accessors() {
+    fn nonmax(value: usize) -> String {
+        format!(
+            "Option<Ext_regex_automata__util__primitives__NonMaxUsize>.Some(Ext_regex_automata__util__primitives__NonMaxUsize {{ field0: {}u64 }})",
+            value + 1
+        )
+    }
+    fn render_slots(len: usize, spans: &[Option<(usize, usize)>]) -> String {
+        let mut items = Vec::new();
+        for index in 0..len {
+            match spans[index] {
+                Some((start, end)) => {
+                    items.push(nonmax(start));
+                    items.push(nonmax(end));
+                }
+                None => {
+                    items.push("Option<Ext_regex_automata__util__primitives__NonMaxUsize>.None".to_string());
+                    items.push("Option<Ext_regex_automata__util__primitives__NonMaxUsize>.None".to_string());
+                }
+            }
+        }
+        format!("([{}]).to_vec()", items.join(", "))
+    }
+    fn group_info(len: usize) -> String {
+        format!(
+            "Ext_regex_automata__util__captures__GroupInfo {{ field0: Ext_regex_automata__util__captures__GroupInfoInner {{ slot_ranges: ([(Ext_regex_automata__util__primitives__SmallIndex {{ field0: 2u32 }}, Ext_regex_automata__util__primitives__SmallIndex {{ field0: {}u32 }})]).to_vec(), name_to_index: [], index_to_name: [], memory_extra: 0u64 }} }}",
+            len * 2
+        )
+    }
+    fn capture_state(len: usize, spans: &[Option<(usize, usize)>]) -> String {
+        format!(
+            "Ext_regex_automata__util__captures__Captures {{ group_info: {}, pid: Option<Ext_regex_automata__PatternID>.Some(Ext_regex_automata__PatternID {{ field0: Ext_regex_automata__util__primitives__SmallIndex {{ field0: 0u32 }} }}), slots: {} }}",
+            group_info(len),
+            render_slots(len, spans)
+        )
+    }
+    fn render_match_assert(call: &str, expected: Option<(usize, usize)>, start_fn: &str, end_fn: &str) -> String {
+        match expected {
+            Some((start, end)) => format!(
+                "assert match {call} {{ .Some(m) => {start_fn}(m) == {start}u64 && {end_fn}(m) == {end}u64, .None => false }}"
+            ),
+            None => format!("assert match {call} {{ .Some(_) => false, .None => true }}"),
+        }
+    }
+    fn render_pair(expected: Option<(usize, usize)>) -> String {
+        expected.map_or("Option<(u64, u64)>.None".to_string(), |(start, end)| {
+            format!("Option<(u64, u64)>.Some(({start}u64, {end}u64))")
+        })
+    }
+    macro_rules! emit_accessors {
+        ($caps:expr, $haystack:expr, $kind:literal, $captures:literal, $locations:literal, $case:expr, $bytes:literal) => {{
+            let caps = $caps;
+            let len = caps.len();
+            assert_eq!(len, 4);
+            let spans = (0..len)
+                .map(|index| caps.get(index).map(|m| (m.start(), m.end())))
+                .collect::<Vec<_>>();
+            assert_eq!(caps.get(0).map(|m| (m.start(), m.end())), spans[0]);
+            assert_eq!(caps.get(len), None);
+            assert_eq!(caps.get(usize::MAX), None);
+            let state = capture_state(len, &spans);
+            let prefix = concat!("regex__", $kind, "__Captures__h__");
+            println!("test \"regex capture accessors {} {}\" {{", $kind, $case);
+            if $bytes {
+                println!("    let input = {{ let x: [u8] = {:?}; x }}", $haystack);
+                println!("    let raw = {state}");
+                println!("    let state = {} {{ haystack: input, caps: raw.clone(), static_captures_len: Option<u64>.None }}", $captures);
+            } else {
+                println!("    let raw = {state}");
+                println!("    let state = {} {{ haystack: {:?}, caps: raw.clone(), static_captures_len: Option<u64>.None }}", $captures, $haystack);
+            }
+            println!("    assert {}len(state) == {}u64", prefix, len);
+            for (index, expected) in spans.iter().copied().enumerate() {
+                println!(
+                    "    {}",
+                    render_match_assert(
+                        &format!("{}get(state, {}u64)", prefix, index),
+                        expected,
+                        &format!("{}Match__h__start", concat!("regex__", $kind, "__")),
+                        &format!("{}Match__h__end", concat!("regex__", $kind, "__")),
+                    )
+                );
+            }
+            println!(
+                "    {}",
+                render_match_assert(
+                    &format!("{}get(state, {}u64)", prefix, len),
+                    None,
+                    &format!("{}Match__h__start", concat!("regex__", $kind, "__")),
+                    &format!("{}Match__h__end", concat!("regex__", $kind, "__")),
+                )
+            );
+            println!("    let whole = {}get_match(state)", prefix);
+            println!(
+                "    assert {}Match__h__start(whole) == {}u64 && {}Match__h__end(whole) == {}u64",
+                concat!("regex__", $kind, "__"),
+                spans[0].expect("whole match").0,
+                concat!("regex__", $kind, "__"),
+                spans[0].expect("whole match").1,
+            );
+            println!("    let locs = {} {{ field0: raw }}", $locations);
+            println!("    assert regex__{}__CaptureLocations_len(locs) == {}u64", $kind, len);
+            for (index, expected) in spans.iter().copied().enumerate() {
+                println!(
+                    "    assert regex__{}__CaptureLocations_get(locs, {}u64) == {}",
+                    $kind,
+                    index,
+                    render_pair(expected)
+                );
+                println!(
+                    "    assert regex__{}__CaptureLocations_pos(locs, {}u64) == {}",
+                    $kind,
+                    index,
+                    render_pair(expected)
+                );
+            }
+            println!(
+                "    assert regex__{}__CaptureLocations_get(locs, {}u64) == Option<(u64, u64)>.None",
+                $kind,
+                len
+            );
+            println!("}}");
+        }};
+    }
+
+    let pattern = r"(?<year>[0-9]+)-(?<month>[0-9]+)(x)?";
+    let text = "2024-03x";
+    let string_re = regex::Regex::new(pattern).unwrap();
+    emit_accessors!(
+        string_re.captures(text).unwrap(),
+        text,
+        "string",
+        "Captures_2",
+        "CaptureLocations_2",
+        0,
+        false
+    );
+    let bytes_re = regex::bytes::Regex::new(pattern).unwrap();
+    emit_accessors!(
+        bytes_re.captures(text.as_bytes()).unwrap(),
+        text,
+        "bytes",
+        "Captures",
+        "CaptureLocations",
+        1,
+        true
+    );
+
+    let absent = "2024-03";
+    let string_absent = string_re.captures(absent).unwrap();
+    assert_eq!(string_absent.get(3), None);
+    emit_accessors!(
+        string_absent,
+        absent,
+        "string",
+        "Captures_2",
+        "CaptureLocations_2",
+        2,
+        false
+    );
+    let bytes_absent = bytes_re.captures(absent.as_bytes()).unwrap();
+    assert_eq!(bytes_absent.get(3), None);
+    emit_accessors!(
+        bytes_absent,
+        absent,
+        "bytes",
+        "Captures",
+        "CaptureLocations",
+        3,
+        true
+    );
+}
+
+
+
+fn regex_subcapture_iterator_state() {
+    fn nonmax(value: usize) -> String {
+        format!(
+            "Option<Ext_regex_automata__util__primitives__NonMaxUsize>.Some(Ext_regex_automata__util__primitives__NonMaxUsize {{ field0: {}u64 }})",
+            value + 1
+        )
+    }
+    fn render_slots(len: usize, spans: &[Option<(usize, usize)>]) -> String {
+        let mut items = Vec::new();
+        for index in 0..len {
+            match spans[index] {
+                Some((start, end)) => {
+                    items.push(nonmax(start));
+                    items.push(nonmax(end));
+                }
+                None => {
+                    items.push("Option<Ext_regex_automata__util__primitives__NonMaxUsize>.None".to_string());
+                    items.push("Option<Ext_regex_automata__util__primitives__NonMaxUsize>.None".to_string());
+                }
+            }
+        }
+        format!("([{}]).to_vec()", items.join(", "))
+    }
+    fn names(len: usize) -> String {
+        let mut values = vec!["Option<str>.None".to_string()];
+        values.push("Option<str>.Some(\"year\")".to_string());
+        values.push("Option<str>.Some(\"month\")".to_string());
+        while values.len() < len {
+            values.push("Option<str>.None".to_string());
+        }
+        format!("([{}]).to_vec()", values.join(", "))
+    }
+    fn group_info(len: usize) -> String {
+        format!(
+            "Ext_regex_automata__util__captures__GroupInfo {{ field0: Ext_regex_automata__util__captures__GroupInfoInner {{ slot_ranges: ([(Ext_regex_automata__util__primitives__SmallIndex {{ field0: 2u32 }}, Ext_regex_automata__util__primitives__SmallIndex {{ field0: {}u32 }})]).to_vec(), name_to_index: [], index_to_name: ([{}]).to_vec(), memory_extra: 0u64 }} }}",
+            len * 2,
+            names(len)
+        )
+    }
+    fn capture_state(len: usize, spans: &[Option<(usize, usize)>]) -> String {
+        format!(
+            "Ext_regex_automata__util__captures__Captures {{ group_info: {}, pid: Option<Ext_regex_automata__PatternID>.Some(Ext_regex_automata__PatternID {{ field0: Ext_regex_automata__util__primitives__SmallIndex {{ field0: 0u32 }} }}), slots: {} }}",
+            group_info(len),
+            render_slots(len, spans)
+        )
+    }
+    fn iterator_state(len: usize) -> String {
+        format!(
+            "Ext_regex_automata__util__captures__CapturesPatternIter {{ caps: raw.clone(), names: Ext_core__iter__Enumerate<Ext_regex_automata__util__captures__GroupInfoPatternNames> {{ iter: Ext_regex_automata__util__captures__GroupInfoPatternNames {{ it: ({}, (0u64, {len}u64)) }}, count: 0u64 }} }}",
+            names(len)
+        )
+    }
+    macro_rules! emit_iter {
+        ($caps:expr, $haystack:expr, $kind:literal, $captures:literal, $subcaptures:literal, $case:expr, $bytes:literal) => {{
+            let caps = $caps;
+            let len = caps.len();
+            let spans = (0..len)
+                .map(|index| caps.get(index).map(|m| (m.start(), m.end())))
+                .collect::<Vec<_>>();
+            let mut oracle = caps.iter();
+            assert_eq!(oracle.size_hint(), (len, Some(len)));
+            assert_eq!(oracle.count(), len);
+            let raw = capture_state(len, &spans);
+            let iter = iterator_state(len);
+            let sub_prefix = concat!("regex__", $kind, "__SubCaptureMatches__c___h__");
+            let cap_prefix = concat!("regex__", $kind, "__Captures__h__iter");
+            println!("test \"regex subcapture iterator state {} {}\" {{", $kind, $case);
+            if $bytes {
+                println!("    let input = {{ let x: [u8] = {:?}; x }}", $haystack);
+                println!("    let raw = {raw}");
+                println!("    let state = {} {{ haystack: input, caps: raw.clone(), static_captures_len: Option<u64>.None }}", $captures);
+                println!("    let manual = {} {{ haystack: input, it: {iter} }}", $subcaptures);
+            } else {
+                println!("    let raw = {raw}");
+                println!("    let state = {} {{ haystack: {:?}, caps: raw.clone(), static_captures_len: Option<u64>.None }}", $captures, $haystack);
+                println!("    let manual = {} {{ haystack: {:?}, it: {iter} }}", $subcaptures, $haystack);
+            }
+            println!(
+                "    assert {}size_hint(manual) == ({}u64, Option<u64>.Some({}u64))",
+                sub_prefix, len, len
+            );
+            println!("    assert {}count(move manual) == {}u64", sub_prefix, len);
+            println!("    let made = {}(state)", cap_prefix);
+            println!(
+                "    assert {}size_hint(made) == ({}u64, Option<u64>.Some({}u64))",
+                sub_prefix, len, len
+            );
+            println!("    assert {}count(move made) == {}u64", sub_prefix, len);
+            println!("}}");
+        }};
+    }
+
+    let pattern = r"(?<year>[0-9]+)-(?<month>[0-9]+)(x)?";
+    let text = "2024-03x";
+    let string_re = regex::Regex::new(pattern).unwrap();
+    emit_iter!(
+        string_re.captures(text).unwrap(),
+        text,
+        "string",
+        "Captures_2",
+        "SubCaptureMatches_2",
+        0,
+        false
+    );
+    let bytes_re = regex::bytes::Regex::new(pattern).unwrap();
+    emit_iter!(
+        bytes_re.captures(text.as_bytes()).unwrap(),
+        text,
+        "bytes",
+        "Captures",
+        "SubCaptureMatches",
+        1,
+        true
+    );
+}
+
+fn regex_replacer_ref_forwarding() {
+    struct AppendProbe {
+        hits: usize,
+    }
+    impl regex::Replacer for AppendProbe {
+        fn replace_append(&mut self, _: &regex::Captures<'_>, dst: &mut String) {
+            self.hits += 1;
+            dst.push_str("xy");
+        }
+    }
+    impl regex::bytes::Replacer for AppendProbe {
+        fn replace_append(&mut self, _: &regex::bytes::Captures<'_>, dst: &mut Vec<u8>) {
+            self.hits += 1;
+            dst.extend_from_slice(b"xy");
+        }
+    }
+
+    let string_re = regex::Regex::new("a").unwrap();
+    let string_caps = string_re.captures("a").unwrap();
+    let mut string_probe = AppendProbe { hits: 0 };
+    {
+        let mut forwarded = regex::Replacer::by_ref(&mut string_probe);
+        let mut dst = String::from("a");
+        regex::Replacer::replace_append(&mut forwarded, &string_caps, &mut dst);
+        assert_eq!(dst, "axy");
+    }
+    assert_eq!(string_probe.hits, 1);
+
+    let bytes_re = regex::bytes::Regex::new("a").unwrap();
+    let bytes_caps = bytes_re.captures(b"a").unwrap();
+    let mut bytes_probe = AppendProbe { hits: 0 };
+    {
+        let mut forwarded = regex::bytes::Replacer::by_ref(&mut bytes_probe);
+        let mut dst = b"a".to_vec();
+        regex::bytes::Replacer::replace_append(&mut forwarded, &bytes_caps, &mut dst);
+        assert_eq!(dst, b"axy");
+    }
+    assert_eq!(bytes_probe.hits, 1);
+
+    println!("pub struct ReplacerProbe {{ hits: u64 }}");
+    println!("impl BaTrait_regex_string_Replacer for ReplacerProbe {{");
+    println!("    fn no_expansion(mut this: ReplacerProbe) -> Option<BaCowStr> {{ Option<BaCowStr>.None }}");
+    println!("    fn replace_append(mut this: ReplacerProbe, unused1: Captures_2, mut dst: str) -> () {{");
+    println!("        this.hits += 1u64");
+    println!("        std.text.push(mut dst, \"xy\")");
+    println!("    }}");
+    println!("}}");
+    println!("impl BaTrait_regex_bytes_Replacer for ReplacerProbe {{");
+    println!("    fn no_expansion(mut this: ReplacerProbe) -> Option<BaCowBytes> {{ Option<BaCowBytes>.None }}");
+    println!("    fn replace_append(mut this: ReplacerProbe, unused1: Captures, mut dst: Vec<u8>) -> () {{");
+    println!("        this.hits += 1u64");
+    println!("        dst.push(120u8)");
+    println!("        dst.push(121u8)");
+    println!("    }}");
+    println!("}}");
+    println!("priv fn baReplacerCaps() -> Ext_regex_automata__util__captures__Captures {{");
+    println!("    let inner = Ext_regex_automata__util__captures__GroupInfoInner {{ slot_ranges: [], name_to_index: [], index_to_name: [], memory_extra: 0u64 }}");
+    println!("    let info = Ext_regex_automata__util__captures__GroupInfo {{ field0: inner }}");
+    println!("    Ext_regex_automata__util__captures__Captures {{ group_info: info, pid: Option<Ext_regex_automata__PatternID>.Some(Ext_regex_automata__PatternID {{ field0: Ext_regex_automata__util__primitives__SmallIndex {{ field0: 0u32 }} }}), slots: [] }}");
+    println!("}}");
+    println!("test \"generic replacer ref forwards string replace append\" {{");
+    println!("    let caps = Captures_2 {{ haystack: \"a\", caps: baReplacerCaps(), static_captures_len: Option<u64>.Some(1u64) }}");
+    println!("    let rep = {{ let probe = ReplacerProbe {{ hits: 0u64 }}; probe.hits += 1u64; probe }}");
+    println!("    let dst = \"a\"");
+    println!("    regex__string__ReplacerRef__a__R__replace_append<ReplacerProbe>(mut rep, caps, mut dst)");
+    println!("    assert dst == \"axy\"");
+    println!("    assert rep.hits == 2u64");
+    println!("}}");
+    println!("test \"generic replacer ref forwards bytes replace append\" {{");
+    println!("    let input = {{ let x: [u8] = \"a\"; x }}");
+    println!("    let caps = Captures {{ haystack: input, caps: baReplacerCaps(), static_captures_len: Option<u64>.Some(1u64) }}");
+    println!("    let rep = ReplacerProbe {{ hits: 0u64 }}");
+    println!("    let dst: Vec<u8> = [97u8][..].to_vec()");
+    println!("    regex__bytes__ReplacerRef__a__R__replace_append<ReplacerProbe>(mut rep, caps, mut dst)");
+    println!("    assert dst.len() == 3u64 && dst[0] == 97u8 && dst[1] == 120u8 && dst[2] == 121u8");
+    println!("    assert rep.hits == 1u64");
+    println!("}}");
+}
+
 fn regex_matches() {
     let string_re = regex::Regex::new("α+").unwrap();
     let bytes_re = regex::bytes::Regex::new("α+").unwrap();
@@ -6405,7 +6857,7 @@ fn clone_aggregate_image_runtime() {
             panic!()
         };
         println!(
-            "    let decoding{format:?} = DecodingError {{ format: ImageFormatHint.Exact {{ field0: .{format:?} }}, underlying: .None }}"
+            "    let decoding{format:?} = error__DecodingError_from_format_hint(move ImageFormatHint.Exact {{ field0: .{format:?} }})"
         );
         println!(
             "    assert match error__DecodingError_format_hint(decoding{format:?}) {{ .Exact {{ field0: .{decoded:?} }} => true, _ => false }}"
@@ -6416,7 +6868,7 @@ fn clone_aggregate_image_runtime() {
             panic!()
         };
         println!(
-            "    let encoding{format:?} = EncodingError {{ format: ImageFormatHint.Exact {{ field0: .{format:?} }}, underlying: .None }}"
+            "    let encoding{format:?} = error__EncodingError_from_format_hint(move ImageFormatHint.Exact {{ field0: .{format:?} }})"
         );
         println!(
             "    assert match error__EncodingError_format_hint(encoding{format:?}) {{ .Exact {{ field0: .{encoded:?} }} => true, _ => false }}"
@@ -6447,7 +6899,7 @@ fn clone_aggregate_image_runtime() {
         let error = ParameterError::from_kind(rust);
         let kind = error.kind();
         println!(
-            "    let parameter_{name} = ParameterError {{ kind: ParameterErrorKind.{blood}, underlying: .None }}"
+            "    let parameter_{name} = error__ParameterError_from_kind(move ParameterErrorKind.{blood})"
         );
         println!(
             "    assert match error__ParameterError_kind(parameter_{name}) {{ .{blood} => true, _ => false }}",
@@ -6683,9 +7135,11 @@ impl BaTrait_core_convert_AsRef for Replacement {
 
     println!("impl BaTrait_regex_bytes_Replacer for u8 {{");
     println!("    fn no_expansion(mut arg0: u8) -> Option<BaCowBytes> {{ Option<BaCowBytes>.None }}");
+    println!("    fn replace_append(mut arg0: u8, arg1: Captures, mut arg2: Vec<u8>) -> () {{ () }}");
     println!("}}");
     println!("impl BaTrait_regex_string_Replacer for u8 {{");
     println!("    fn no_expansion(mut arg0: u8) -> Option<BaCowStr> {{ Option<BaCowStr>.None }}");
+    println!("    fn replace_append(mut arg0: u8, arg1: Captures_2, mut arg2: str) -> () {{ () }}");
     println!("}}");
     let mut byte_default = ByteDefault;
     assert!(BytesReplacer::no_expansion(&mut byte_default).is_none());
@@ -6998,6 +7452,9 @@ fn main() {
             regex_set_matches();
             regex_capture_names();
             regexset_patterns();
+            regex_capture_accessors();
+            regex_subcapture_iterator_state();
+            regex_replacer_ref_forwarding();
             regex_cow_snapshots();
             typed_witness::regex();
         }

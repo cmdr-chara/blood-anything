@@ -128,6 +128,34 @@ pub fn baseline(n: u32) -> u32 { n }
             self.assertEqual(items[name]["todo"], "non-Copy or borrowed Option payload", name)
         self.assertIsNotNone(items["identity"]["todo"])
 
+    def test_absent_opaque_error_field(self):
+        source = self.root / "opaque.rs"
+        source.write_text("""
+use std::error::Error;
+pub struct Failure { code: i32, cause: Option<Box<dyn Error + Send + Sync>> }
+pub fn simple(code: i32) -> Failure { Failure { code, cause: None } }
+pub fn nested(code: i32) -> Failure {
+    Failure { code, cause: Some(std::io::Error::other("inner").into()) }
+}
+pub fn wrap(cause: Box<dyn Error + Send + Sync>) -> Failure {
+    Failure { code: 7, cause: Some(cause) }
+}
+""")
+        output = self.root / "port"
+        _, items = self.translate(source, output)
+        self.assertIsNone(items["simple"]["todo"])
+        self.assertIsNotNone(items["nested"]["todo"])
+        self.assertIsNotNone(items["wrap"]["todo"])
+        (output / "opaque_test.blood").write_text("""namespace baport
+test "absent opaque cause" {
+    let failure = simple(42)
+    assert failure.code == 42
+    assert match failure.cause { .None => true, _ => false }
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "native"],
+                       cwd=output, check=True)
+
     def test_io_errors(self):
         source = self.root / "io.rs"
         source.write_text("""

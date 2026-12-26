@@ -568,11 +568,14 @@ pub fn repeated_parameterized_bound(tcx: TyCtxt<'_>, id: DefId) -> bool {
         }
         current = explicit.parent;
     }
-    bounds.iter().enumerate().any(|(at, (param, tr, arguments))| {
-        bounds[at + 1..]
-            .iter()
-            .any(|(other, other_tr, others)| param == other && tr == other_tr && arguments != others)
-    })
+    bounds
+        .iter()
+        .enumerate()
+        .any(|(at, (param, tr, arguments))| {
+            bounds[at + 1..].iter().any(|(other, other_tr, others)| {
+                param == other && tr == other_tr && arguments != others
+            })
+        })
 }
 
 fn trait_requirement_shapes(tcx: TyCtxt<'_>, tr: DefId) -> (bool, bool) {
@@ -1183,14 +1186,7 @@ impl<'tcx> Types<'tcx> {
         // Equality bounds such as `C: Deref<Target = [T]>` determine an
         // associated projection inside the caller. Use that normal form before
         // deciding whether the snapshot carries cloneable data.
-        if matches!(ty.kind(), ty::Alias(..))
-            && ty.has_non_region_param()
-            && let Some(env) = *self.typing_env.borrow()
-            && let Ok(normal) = self
-                .tcx
-                .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(ty))
-            && normal != ty
-        {
+        if let Some(normal) = self.normalized_alias(ty) {
             return self.cloneable_data_at(normal, depth, visiting, shared_cycle);
         }
         match ty.kind() {
@@ -1227,6 +1223,7 @@ impl<'tcx> Types<'tcx> {
                 self.cloneable_data_at(args.type_at(0), depth + 1, visiting, shared_cycle)
             }
             ty::Adt(_, _) if self.shared_arc_slice(ty) => true,
+            ty::Adt(_, _) if self.shared_arc_data_at(ty, depth, visiting, shared_cycle) => true,
             ty::Adt(def, args) => {
                 let tcx = self.tcx;
                 let id = def.did();
@@ -1828,6 +1825,26 @@ impl<'tcx> Types<'tcx> {
             .filter(|&normal| normal != ty)
     }
 
+    // A regionful iterator over immutable, cloneable data can be represented
+    // as the remaining immutable sequence. This is not available to borrowed
+    // data types in general: their lifetime may come from a mutable lender.
+    pub fn immutable_iterator_item(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let tcx = self.tcx;
+        let item = tcx.get_diagnostic_item(sym::IteratorItem)?;
+        let projected = Ty::new_projection(tcx, ty::IsRigid::No, item, [ty]);
+        let env = (*self.typing_env.borrow())
+            .or_else(|| (!ty.has_non_region_param()).then(ty::TypingEnv::fully_monomorphized))?;
+        let item = tcx
+            .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(projected))
+            .ok()?;
+        (self.cloneable_data(item) && !item.walk().any(|part| {
+            part.as_type().is_some_and(|part| {
+                matches!(part.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+            })
+        }))
+        .then_some(item)
+    }
+
     // Ordered-map cursor iterators are finite snapshots of their remaining
     // sequence. The vector representation consumes elements as `next` or
     // `next_back` yields them, so no copying out of a generic view is needed.
@@ -2049,6 +2066,10 @@ impl<'tcx> Types<'tcx> {
                 if let Some(element) = self.shared_arc_slice_element(ty) {
                     return Ok(format!("Vec<{}>", self.blood(element)?));
                 }
+                if self.shared_arc_data(ty) {
+                    let target = self.shared_arc_target(ty).expect("checked Arc data");
+                    return self.blood(target);
+                }
                 // Shared text is immutable, so a copy is indistinguishable
                 // unless the program compares addresses or counts.
                 if self.shared_text(ty) {
@@ -2128,7 +2149,10 @@ impl<'tcx> Types<'tcx> {
                                 .is_some_and(|region| region != tcx.lifetimes.re_static)
                         });
                         let unsized_borrow = matches!(arg.kind(), ty::Slice(_) | ty::Str);
-                        if regionful || unsized_borrow {
+                        if (regionful || unsized_borrow)
+                            && !(self.cloneable_data(arg)
+                                && self.immutable_iterator_item(arg).is_some())
+                        {
                             return Err(format!("borrowed generic argument {arg}"));
                         }
                         let value = self.blood(arg)?;
@@ -2273,14 +2297,16 @@ impl<'tcx> Types<'tcx> {
             })
     }
 
-    fn shared_arc_slice_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    pub fn shared_arc_target(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         let ty::Adt(def, args) = ty.kind() else {
             return None;
         };
-        if !self.tcx.is_diagnostic_item(sym::Arc, def.did()) || !self.global_allocator(args) {
-            return None;
-        }
-        let ty::Slice(element) = *args.type_at(0).kind() else {
+        (self.tcx.is_diagnostic_item(sym::Arc, def.did()) && self.global_allocator(args))
+            .then(|| args.type_at(0))
+    }
+
+    pub fn shared_arc_slice_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Slice(element) = *self.shared_arc_target(ty)?.kind() else {
             return None;
         };
         // Do not recurse into cloneable_data here. A node can itself contain
@@ -2291,12 +2317,126 @@ impl<'tcx> Types<'tcx> {
         (string || self.inert_snapshot_element(element)).then_some(element)
     }
 
+    // A deep structural copy of immutable destructor-free data is exact, but
+    // calling a handwritten Clone impl is not: it can run user code or build a
+    // different value. Standard library containers are exempted because their
+    // clone implementations are structural for the representable shapes; other
+    // manual impls are rejected conservatively.
+    fn handwritten_clone_in_tree(
+        &self,
+        value: Ty<'tcx>,
+        depth: u32,
+        visiting: &mut Vec<Ty<'tcx>>,
+    ) -> bool {
+        if depth > 64 || visiting.contains(&value) {
+            return false;
+        }
+        visiting.push(value);
+        let result = match value.kind() {
+            ty::Tuple(fields) => fields
+                .iter()
+                .any(|field| self.handwritten_clone_in_tree(field, depth + 1, visiting)),
+            ty::Array(inner, _) | ty::Slice(inner) => {
+                self.handwritten_clone_in_tree(*inner, depth + 1, visiting)
+            }
+            ty::Ref(_, inner, _) => self.handwritten_clone_in_tree(*inner, depth + 1, visiting),
+            ty::Adt(def, args) => {
+                let library_container = def.is_box()
+                    || self.tcx.is_lang_item(def.did(), crate::LangItem::String)
+                    || self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                    || self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    || self.hash_map(value)
+                    || self.hash_set(value)
+                    || self.tree_map(value)
+                    || self.shared_arc_target(value).is_some();
+                if library_container {
+                    let result = args
+                        .types()
+                        .any(|arg| self.handwritten_clone_in_tree(arg, depth + 1, visiting));
+                    visiting.pop();
+                    return result;
+                }
+                if let Some(clone_fn) = self.tcx.lang_items().clone_fn() {
+                    let env = self
+                        .typing_env
+                        .borrow()
+                        .unwrap_or_else(ty::TypingEnv::fully_monomorphized);
+                    let clone_args = self.tcx.mk_args(&[value.into()]);
+                    if let Ok(Some(instance)) =
+                        ty::Instance::try_resolve(self.tcx, env, clone_fn, clone_args)
+                        && let Some(imp) = self.tcx.impl_of_assoc(instance.def_id())
+                        && !self.tcx.is_automatically_derived(imp)
+                    {
+                        let krate = self.tcx.crate_name(instance.def_id().krate);
+                        if !matches!(krate.as_str(), "core" | "alloc" | "std") {
+                            visiting.pop();
+                            return true;
+                        }
+                    }
+                }
+                args.types()
+                    .any(|arg| self.handwritten_clone_in_tree(arg, depth + 1, visiting))
+                    || def.all_fields().any(|field| {
+                        let field_ty = self
+                            .tcx
+                            .type_of(field.did)
+                            .instantiate(self.tcx, args)
+                            .skip_normalization();
+                        self.handwritten_clone_in_tree(field_ty, depth + 1, visiting)
+                    })
+            }
+            _ => false,
+        };
+        visiting.pop();
+        result
+    }
+
+    fn shared_element_freeze(&self, ty: Ty<'tcx>) -> bool {
+        let env = self
+            .typing_env
+            .borrow()
+            .unwrap_or_else(ty::TypingEnv::fully_monomorphized);
+        ty.is_freeze(self.tcx, env)
+    }
+
     // An Arc slice of immutable cloneable data has the same observable value
     // as a Blood vector when only shared reads cross the representation. The
     // strong count and allocation are not observable in the supported subset;
     // Freeze still rejects Cell/RefCell/atomics inside the element.
     pub fn shared_arc_slice(&self, ty: Ty<'tcx>) -> bool {
         self.shared_arc_slice_element(ty).is_some()
+    }
+
+    fn shared_arc_data_at(
+        &self,
+        ty: Ty<'tcx>,
+        depth: u32,
+        visiting: &mut Vec<Ty<'tcx>>,
+        shared_cycle: &mut bool,
+    ) -> bool {
+        let Some(target) = self.shared_arc_target(ty) else {
+            return false;
+        };
+        // Only erase a record handle. Scalar handles can themselves be
+        // the observable payload returned to a caller, e.g. Option<Arc<u32>>.
+        if !target.ty_adt_def().is_some_and(|def| def.is_struct()) {
+            return false;
+        }
+        // Erasing the Arc indirection must not make a finite shared recursive
+        // type into an infinite value type.
+        if visiting.contains(&target) {
+            return false;
+        }
+        self.shared_element_freeze(target)
+            && self.cloneable_data_at(target, depth + 1, visiting, shared_cycle)
+            && !self.handwritten_clone_in_tree(target, 0, &mut Vec::new())
+    }
+
+    // Shared ownership of immutable destructor-free data is transparent for
+    // the value operations this representation admits. Identity and strong
+    // counts remain unsupported, so deep cloning cannot be observed.
+    pub fn shared_arc_data(&self, ty: Ty<'tcx>) -> bool {
+        self.shared_arc_data_at(ty, 0, &mut Vec::new(), &mut false)
     }
 
     pub fn shared_text(&self, ty: Ty<'tcx>) -> bool {
@@ -2406,7 +2546,9 @@ impl<'tcx> Types<'tcx> {
             ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Str => true,
             ty::Ref(_, inner, hir::Mutability::Not) => self.hash_key(*inner),
             ty::Tuple(fields) => !fields.is_empty() && fields.iter().all(|f| self.hash_key(f)),
-            ty::Adt(def, _) => self.tcx.is_lang_item(def.did(), crate::LangItem::String),
+            ty::Adt(def, _) => {
+                self.tcx.is_lang_item(def.did(), crate::LangItem::String) || self.shared_text(ty)
+            }
             _ => false,
         }
     }

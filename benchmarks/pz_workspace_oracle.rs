@@ -1665,6 +1665,51 @@ fn floor_items() -> String {
     tests
 }
 
+fn native_math() -> String {
+    use pz_bullet::bt::linear_math::{
+        bt_acos, bt_asin, bt_atan2, bt_cos, bt_fmod, bt_normalize_angle, bt_pow, bt_sin, bt_sincos,
+    };
+
+    let mut tests = String::from("namespace ba_pz_bullet\n");
+    let inputs = [
+        (-0.0, 3.0),
+        (0.0, -1.0),
+        (-1.25, 2.0),
+        (0.375, -0.25),
+        (std::f64::consts::PI, 0.0),
+        (-9.75, 0.5),
+        (f64::from_bits(1), f64::MIN_POSITIVE),
+        (f64::INFINITY, 2.0),
+        (f64::from_bits(0x7ff8_0000_0000_0042), 1.5),
+    ];
+    for (case, (x, y)) in inputs.into_iter().enumerate() {
+        writeln!(tests, "test \"platform math {case}\" {{\n    provide {{ BaFfi }} {{").unwrap();
+        writeln!(tests, "        let x = f64.from_bits({}u64)", x.to_bits()).unwrap();
+        writeln!(tests, "        let y = f64.from_bits({}u64)", y.to_bits()).unwrap();
+        for (call, expected) in [
+            ("bt_sin(x)", bt_sin(x)),
+            ("bt_cos(x)", bt_cos(x)),
+            ("bt_acos(x)", bt_acos(x)),
+            ("bt_asin(x)", bt_asin(x)),
+            ("bt_normalize_angle(x)", bt_normalize_angle(x)),
+            ("bt_atan2(x, y)", bt_atan2(x, y)),
+            ("bt_fmod(x, y)", bt_fmod(x, y)),
+            ("bt_pow(x, y)", bt_pow(x, y)),
+        ] {
+            writeln!(tests, "        assert {call}.to_bits() == {}u64", expected.to_bits()).unwrap();
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let (s, c) = bt_sincos(x);
+            writeln!(tests, "        let (s, c) = bt_sincos(x)").unwrap();
+            writeln!(tests, "        assert s.to_bits() == {}u64", s.to_bits()).unwrap();
+            writeln!(tests, "        assert c.to_bits() == {}u64", c.to_bits()).unwrap();
+        }
+        tests.push_str("    }\n}\n");
+    }
+    tests
+}
+
 fn main() -> std::io::Result<()> {
     let output = std::env::args_os()
         .nth(1)
@@ -1682,6 +1727,7 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("vehicle_setters_test.blood"), vehicles)?;
     std::fs::write(output.join("pool_test.blood"), pool_reads())?;
     std::fs::write(output.join("rigid_test.blood"), rigid_body())?;
+    std::fs::write(output.join("math_test.blood"), native_math())?;
     let (vm, api) = runtime_errors();
     std::fs::write(output.join("vm_errors_test.blood"), vm)?;
     std::fs::write(output.join("api_errors_test.blood"), api)?;

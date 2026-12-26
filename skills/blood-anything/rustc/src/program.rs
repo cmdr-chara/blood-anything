@@ -4674,6 +4674,42 @@ fn fuse_clone_implementation(operations: &BTreeMap<String, Operation>) -> Option
     ))
 }
 
+const LIBM_UNARY: &[&str] = &[
+    "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "exp", "exp2", "log",
+    "log2", "log10",
+];
+const LIBM_BINARY: &[&str] = &["atan2", "fmod", "pow"];
+
+pub fn libm_symbol(symbol: &str, output: Ty<'_>, arity: usize) -> bool {
+    let base = match output.kind() {
+        ty::Float(ty::FloatTy::F32) => symbol.strip_suffix('f'),
+        ty::Float(ty::FloatTy::F64) => Some(symbol),
+        _ => None,
+    };
+    base.is_some_and(|name| match arity {
+        1 => LIBM_UNARY.contains(&name),
+        2 => LIBM_BINARY.contains(&name),
+        _ => false,
+    })
+}
+
+fn libm_service() -> String {
+    let mut service = String::from("extern service BaFfi {\n");
+    for (ty, suffix) in [("f64", ""), ("f32", "f")] {
+        for name in LIBM_UNARY.iter().chain(LIBM_BINARY) {
+            let args = match *name {
+                "atan2" => format!("y: {ty}, x: {ty}"),
+                name if LIBM_BINARY.contains(&name) => format!("x: {ty}, y: {ty}"),
+                _ => format!("x: {ty}"),
+            };
+            let symbol = format!("{name}{suffix}");
+            service.push_str(&format!("    fn {symbol}({args}) -> {ty} = \"{symbol}\"\n"));
+        }
+    }
+    service.push('}');
+    service
+}
+
 pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace>) -> Value {
     let mut types = Types {
         tcx,
@@ -6363,10 +6399,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     );
     if used_external.contains("BaFfi.") {
         // typed.py lists these symbols in the package manifest.
-        definitions.insert(
-            0,
-            "extern service BaFfi {\n    fn sin(x: f64) -> f64 = \"sin\"\n    fn cos(x: f64) -> f64 = \"cos\"\n    fn tan(x: f64) -> f64 = \"tan\"\n    fn asin(x: f64) -> f64 = \"asin\"\n    fn acos(x: f64) -> f64 = \"acos\"\n    fn atan(x: f64) -> f64 = \"atan\"\n    fn sinh(x: f64) -> f64 = \"sinh\"\n    fn cosh(x: f64) -> f64 = \"cosh\"\n    fn tanh(x: f64) -> f64 = \"tanh\"\n    fn exp(x: f64) -> f64 = \"exp\"\n    fn exp2(x: f64) -> f64 = \"exp2\"\n    fn log(x: f64) -> f64 = \"log\"\n    fn log2(x: f64) -> f64 = \"log2\"\n    fn log10(x: f64) -> f64 = \"log10\"\n    fn atan2(y: f64, x: f64) -> f64 = \"atan2\"\n    fn sinf(x: f32) -> f32 = \"sinf\"\n    fn cosf(x: f32) -> f32 = \"cosf\"\n    fn tanf(x: f32) -> f32 = \"tanf\"\n    fn asinf(x: f32) -> f32 = \"asinf\"\n    fn acosf(x: f32) -> f32 = \"acosf\"\n    fn atanf(x: f32) -> f32 = \"atanf\"\n    fn sinhf(x: f32) -> f32 = \"sinhf\"\n    fn coshf(x: f32) -> f32 = \"coshf\"\n    fn tanhf(x: f32) -> f32 = \"tanhf\"\n    fn expf(x: f32) -> f32 = \"expf\"\n    fn exp2f(x: f32) -> f32 = \"exp2f\"\n    fn logf(x: f32) -> f32 = \"logf\"\n    fn log2f(x: f32) -> f32 = \"log2f\"\n    fn log10f(x: f32) -> f32 = \"log10f\"\n    fn atan2f(y: f32, x: f32) -> f32 = \"atan2f\"\n}".to_owned(),
-        );
+        definitions.insert(0, libm_service());
     }
     for (name, declaration) in program.types.witness_declarations.borrow().iter() {
         if used_external.contains(name) {

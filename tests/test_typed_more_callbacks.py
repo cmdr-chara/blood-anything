@@ -352,6 +352,73 @@ pub fn effect(xs: &[u32]) -> usize {
         self.assertEqual(items["escaping"]["todo"], "filter_map item")
         self.assertEqual(items["effect"]["todo"], "filter_map callback")
 
+    def test_write_into_string_and_qualified_try_into(self):
+        report = self.translate(r"""
+use std::fmt::Write;
+pub fn append(x: u32) -> String {
+    let mut out = String::from("a");
+    let n: u8 = TryInto::try_into(x).unwrap();
+    write!(out, "{n:02X}/{n:04b}").unwrap();
+    out
+}
+pub struct Reject;
+impl Write for Reject {
+    fn write_str(&mut self, _: &str) -> std::fmt::Result { Err(std::fmt::Error) }
+}
+pub fn rejected(x: u32) {
+    let mut out = Reject;
+    write!(out, "{x}").unwrap();
+}
+""", direct="""namespace baport
+test "format an integer twice into a nonempty string" {
+    assert append(10) == "a0A/1010"
+    assert append(255) == "aFF/11111111"
+}
+""")
+        functions = {f["name"]: f for f in report["functions"]}
+        self.assertIsNone(functions["append"]["todo"])
+        self.assertIsNotNone(functions["rejected"]["todo"])
+
+    def test_foreign_math_uses_symbol_and_signature(self):
+        report = self.translate(r"""
+unsafe extern "C" {
+    #[link_name = "fmod"]
+    fn remainder(a: f64, b: f64) -> f64;
+    fn powf(a: f32, b: f32) -> f32;
+    #[link_name = "other_sin"]
+    fn sin(x: f64) -> f64;
+    fn atan2(x: f64) -> f64;
+    fn cosf(x: f64) -> f64;
+    fn exp(x: f64, ...) -> f64;
+}
+unsafe extern "C-unwind" { fn tan(x: f64) -> f64; }
+pub fn modulo(a: f64, b: f64) -> f64 { unsafe { remainder(a, b) } }
+pub fn power(a: f32, b: f32) -> f32 { unsafe { powf(a, b) } }
+pub fn wrong_symbol(x: f64) -> f64 { unsafe { sin(x) } }
+pub fn wrong_arity(x: f64) -> f64 { unsafe { atan2(x) } }
+pub fn wrong_type(x: f64) -> f64 { unsafe { cosf(x) } }
+pub fn variadic(x: f64) -> f64 { unsafe { exp(x) } }
+pub fn unwind(x: f64) -> f64 { unsafe { tan(x) } }
+pub fn cos(x: f64) -> f64 { x + 7.0 }
+pub fn ordinary(x: f64) -> f64 { cos(x) }
+""", direct="""namespace baport
+test "linker symbol and local function" {
+    provide { BaFfi } {
+        assert modulo(-5.25, 2.0) == -1.25
+        assert power(2.0f32, 3.0f32) == 8.0f32
+    }
+    assert ordinary(1.0) == 8.0
+}
+""")
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ["modulo", "power"]:
+            self.assertEqual(functions[name]["needs"], ["BaFfi"])
+        self.assertEqual(functions["ordinary"]["needs"], [])
+        self.assertEqual(
+            {name for name, f in functions.items() if f["todo"]},
+            {"wrong_symbol", "wrong_arity", "wrong_type", "variadic", "unwind"},
+        )
+
     def test_numeric_functions(self):
         report = self.translate(r"""
 pub fn levels(n: i32, limit: u32) -> i32 {

@@ -19,9 +19,9 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Cargo workspace translation
 
-Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.23, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 11,767 checked bodies out of 29,796 (39.49%) across 49 libraries and one binary. The remaining 18,029 bodies have TODOs. The checked subset includes 1,076 of 1,560 bodies in `pz-core` (68.97%) and 592 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
+Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.23, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 11,838 checked bodies out of 29,796 (39.73%) across 49 libraries and one binary. The remaining 17,958 bodies have TODOs. The checked subset includes 1,076 of 1,560 bodies in `pz-core` (68.97%) and 592 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
 
-The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. In the current run, all 235 native Blood tests passed. The fixtures contain 3,240 assertions, including direct calls to generic `GameCharacter<I>` getters, chat settings, table operations, radial menu angles and serialization. In a separate run, all 22 infallible getters tested with conflicting borrows trapped as expected.
+The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. In the current run, all 245 native Blood tests passed. The fixtures contain 3,337 assertions, including direct calls to generic `GameCharacter<I>` getters, chat settings, table operations, radial menu angles and serialization. In a separate run, all 22 infallible getters tested with conflicting borrows trapped as expected.
 
 ~~~sh
 git clone https://github.com/H4ZM47/pz-rs.git ../pz-rs
@@ -39,7 +39,7 @@ For optional fields with a projected payload, the host supplies `Option<ChildVie
 
 ### Shared allocations and serialization in pz-rs
 
-The [workspace oracle](../benchmarks/pz_workspace_oracle.rs) generates 121 of the native tests for the linked package. Cases include parser searches, bitwise float packet round trips, inventory item methods and the state returned by `SpriteModel::set`. Four network tests compare each returned writer and its receiver byte for byte after chained writes and check the final access-denied packet. Eight exercise `TableRef` length and emptiness, including the fallible getters during a write. Another 30 cover chat, Java maps, global objects and retired table values. It checks 48 pairs of table handles against `TableRef::ptr_eq` with no borrow, a reader or a writer. Rust owns the tables and assigns one token per allocation. Two more getters use snapshots after changes through aliases (seven preset limits and four frame indices). The three serialization tests compare 15 byte buffers, including supplementary Unicode characters. The table map and garbage collector remain in Rust.
+The [workspace oracle](../benchmarks/pz_workspace_oracle.rs) generates 131 of the native tests for the linked package. Cases include parser searches, bitwise float packet round trips, inventory item methods and the state returned by `SpriteModel::set`. Four network tests compare each returned writer and its receiver byte for byte after chained writes and check the final access-denied packet. Eight exercise `TableRef` length and emptiness, including the fallible getters during a write. Another 30 cover chat, Java maps, global objects and retired table values. It checks 48 pairs of table handles against `TableRef::ptr_eq` with no borrow, a reader or a writer. Rust owns the tables and assigns one token per allocation. Two more getters use snapshots after changes through aliases (seven preset limits and four frame indices). The three serialization tests compare 15 byte buffers, including supplementary Unicode characters. The table map and garbage collector remain in Rust.
 
 Run from the repository root after translating the workspace above. The Rust oracle builds `pz-engine` and needs the native build dependencies of pz-rs.
 
@@ -94,29 +94,31 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 59.38% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in one library, `libm`.** It left 2,718 bodies (40.62%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 60.04% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in one library, `libm`.** It left 2,674 bodies (39.96%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
-All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,031 native Blood tests with Clang 19. The separate fixtures passed 60 iterator tests, 41 tuple-image tests and six image buffer tests. Both iterator overflow cases and the image buffer overflow trapped as expected.
+All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,052 native Blood tests with Clang 19. The separate fixtures passed 60 iterator tests, 41 tuple-image tests and six image buffer tests. Both iterator overflow cases and the image buffer overflow trapped as expected.
 
 | Library | Active bodies | Generated | Blocked | Generated share | Native tests passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 837 | 500 | 62.60% | 425 |
+| Rust | 1,337 | 846 | 491 | 63.28% | 431 |
 | imageproc | 504 | 210 | 294 | 41.67% | 90 |
 | itertools | 914 | 448 | 466 | 49.02% | 51 |
 | itoa | 26 | 6 | 20 | 23.08% | 1 |
 | ryu | 40 | 28 | 12 | 70.00% | 1 |
-| regex | 311 | 127 | 184 | 40.84% | 42 |
+| regex | 311 | 149 | 162 | 47.91% | 50 |
 | log | 81 | 57 | 24 | 70.37% | 22 |
 | json | 1,009 | 599 | 410 | 59.37% | 543 |
-| image | 1,441 | 633 | 808 | 43.93% | 214 |
+| image | 1,441 | 646 | 795 | 44.83% | 221 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **3,974** | **2,718** | **59.38%** | **2,031** |
+| **Total** | **6,692** | **4,018** | **2,674** | **60.04%** | **2,052** |
+
+The ten translations took 16.69 seconds in sequence. The native test commands took 17.21 seconds with fresh databases. The regex byte replacement trait now requires both `no_expansion` and `replace_append`. The standalone `no_expansion` body for byte slices is available, but the driver cannot generate a complete trait implementation for them yet.
 
 The JSON fixtures call 58 generic deserializer bodies with owned and borrowed maps. They compare the error text for unconsumed entries against Rust. The iterator fixtures compare predicate calls as well as the result of `find_or_first`.
 
 The builder fixtures check the receiver and the returned value after 72 syntax updates across the four regex builders and eight setters on `log::RecordBuilder`. A mutable partial view can return the original receiver when rustc identifies a unique mutable input and the final expression names that input.
 
-Compared with `6185539`, 19 previously generated signatures changed, one in TheAlgorithms/Rust, eight in `imageproc` and ten in `image`. Changes include explicit return provenance for shared slices and updated generic bounds. All 723 baseline `impl` lines remain. The driver added ten in TheAlgorithms/Rust, one in `regex`, three in `json`, one in `image` and 18 in `libm`. Handwritten `Pixel` implementations now need `apply`, `apply2` and `apply_with_alpha` for the three generic mapping defaults.
+Compared with `6185539`, 27 previously generated signatures changed, nine in TheAlgorithms/Rust, eight in `imageproc` and ten in `image`. Changes include explicit return provenance for shared slices and updated generic bounds. All 723 baseline `impl` lines remain. The driver added eight in TheAlgorithms/Rust, three in `json`, one in `image` and 18 in `libm`. Handwritten `Pixel` implementations now need `apply`, `apply2` and `apply_with_alpha` for the three generic mapping defaults.
 
 The driver emits the two `Float` implementations for `libm`, including `IMPLICIT_BIT`. The tests invoke all three generic `Norm` functions for both float widths and compare the f64 specialization. Another 42 bitwise checks cover direct calls to generic `sqrt` and `sqrt_round` and both `sqrt_round` specializations, including signed zero, subnormals and positive infinity.
 

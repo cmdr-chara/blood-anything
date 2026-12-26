@@ -74,6 +74,36 @@ impl PatternSet {
     }
 }
 
+pub struct Group {
+    pub ranges: Vec<(usize, usize)>,
+}
+pub struct CaptureState {
+    pub group: std::sync::Arc<Group>,
+    pub slots: Vec<Option<usize>>,
+}
+impl CaptureState {
+    pub fn group_len(&self, pid: usize) -> Option<usize> {
+        let (start, end) = self.group.ranges.get(pid)?;
+        if end < start {
+            return None;
+        }
+        Some(1 + ((end - start) / 2))
+    }
+    pub fn slot_pair(&self, index: usize) -> Option<(usize, usize)> {
+        let slot_start = index.checked_mul(2)?;
+        let start = self.slots.get(slot_start).copied()??;
+        let end = self.slots.get(slot_start.checked_add(1)?).copied()??;
+        Some((start, end))
+    }
+    pub fn mapped(start: Option<usize>) -> Option<(usize, usize)> {
+        start.map(|start| (start, start + 1))
+    }
+    pub fn map_or_group_start(&self, pid: Option<usize>) -> usize {
+        let start = pid.map_or(99, |pid| self.group.ranges[pid].0);
+        start + self.slots.len()
+    }
+}
+
 pub struct DropCell(String);
 impl Drop for DropCell {
     fn drop(&mut self) {}
@@ -89,7 +119,7 @@ impl DropBox {
 '''
 
 APP = r'''
-use depbox::{DropBox, PatternSet, SmallIndex};
+use depbox::{CaptureState, DropBox, PatternSet, SmallIndex};
 
 pub fn capacity_probe(set: &PatternSet) -> usize {
     set.capacity()
@@ -107,13 +137,29 @@ pub fn discard_probe(set: &PatternSet, at: usize) -> bool {
     set.discard(at)
 }
 
+pub fn capture_group_len(state: &CaptureState, pid: usize) -> Option<usize> {
+    state.group_len(pid)
+}
+
+pub fn capture_slot_pair(state: &CaptureState, index: usize) -> Option<(usize, usize)> {
+    state.slot_pair(index)
+}
+
+pub fn capture_mapped(start: Option<usize>) -> Option<(usize, usize)> {
+    CaptureState::mapped(start)
+}
+
+pub fn capture_map_or_group_start(state: &CaptureState, pid: Option<usize>) -> usize {
+    state.map_or_group_start(pid)
+}
+
 pub fn drop_probe(set: &DropBox) -> bool {
     set.erase_is_unsound()
 }
 '''
 
 ORACLE = r'''
-use depbox::{PatternSet, SmallIndex};
+use depbox::{CaptureState, Group, PatternSet, SmallIndex};
 fn main() {
     let mut partial = PatternSet::new(vec![false; 3]);
     partial.insert(0);
@@ -135,6 +181,24 @@ fn main() {
     assert_eq!(empty.capacity(), 0);
     assert!(empty.is_full());
     assert!(!empty.contains(SmallIndex::new_unchecked(0)));
+    let state = CaptureState {
+        group: std::sync::Arc::new(Group { ranges: vec![(0, 4), (2, 2)] }),
+        slots: vec![Some(3), Some(8), None, Some(13)],
+    };
+    assert_eq!(state.group_len(0), Some(3));
+    assert_eq!(state.group_len(1), Some(1));
+    assert_eq!(state.group_len(2), None);
+    assert_eq!(state.slot_pair(0), Some((3, 8)));
+    assert_eq!(state.slot_pair(1), None);
+    assert_eq!(state.slot_pair(2), None);
+    assert_eq!(CaptureState::mapped(Some(4)), Some((4, 5)));
+    assert_eq!(CaptureState::mapped(None), None);
+    assert_eq!(state.map_or_group_start(Some(0)), 4);
+    assert_eq!(state.map_or_group_start(None), 103);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.map_or_group_start(Some(9))
+    }))
+    .is_err());
 }
 '''
 
@@ -164,7 +228,16 @@ class TypedExternalBoxMir(unittest.TestCase):
             subprocess.run([*CLI, app / "Cargo.toml", port], check=True)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ("capacity_probe", "full_probe", "contains_probe", "discard_probe"):
+            for name in (
+                "capacity_probe",
+                "full_probe",
+                "contains_probe",
+                "discard_probe",
+                "capture_group_len",
+                "capture_slot_pair",
+                "capture_mapped",
+                "capture_map_or_group_start",
+            ):
                 self.assertIsNone(items[name]["todo"])
             self.assertEqual(
                 items["drop_probe"]["todo"],
@@ -199,6 +272,34 @@ test "empty external boxed slice" {
     assert full_probe(empty)
     assert !contains_probe(empty, 0u64)
 }
+
+test "option try map checked arithmetic and transparent arc" {
+    let group = Ext_depbox__Group { ranges: [(0u64, 4u64), (2u64, 2u64)] }
+    let state = Ext_depbox__CaptureState { group: group, slots: [Option<u64>.Some(3u64), Option<u64>.Some(8u64), Option<u64>.None, Option<u64>.Some(13u64)] }
+    assert capture_group_len(state, 0u64) == Option<u64>.Some(3u64)
+    assert capture_group_len(state, 1u64) == Option<u64>.Some(1u64)
+    assert capture_group_len(state, 2u64) == Option<u64>.None
+    assert capture_slot_pair(state, 0u64) == Option<(u64, u64)>.Some((3u64, 8u64))
+    assert capture_slot_pair(state, 1u64) == Option<(u64, u64)>.None
+    assert capture_slot_pair(state, 2u64) == Option<(u64, u64)>.None
+    assert capture_mapped(Option<u64>.Some(4u64)) == Option<(u64, u64)>.Some((4u64, 5u64))
+    assert capture_mapped(Option<u64>.None) == Option<(u64, u64)>.None
+    assert capture_map_or_group_start(state, Option<u64>.Some(0u64)) == 4u64
+    assert capture_map_or_group_start(state, Option<u64>.None) == 103u64
+}
+
+test "mir literal and effect receivers" {
+    let mapped = {
+        let x: Option<u64> = Option<u64>.Some(6u64)
+        capture_mapped(x)
+    }
+    assert mapped == Option<(u64, u64)>.Some((6u64, 7u64))
+    let group = Ext_depbox__Group { ranges: [(0u64, 2u64)] }
+    let state = Ext_depbox__CaptureState { group: group, slots: [Option<u64>.Some(1u64), Option<u64>.Some(2u64)] }
+    assert capture_group_len(state, 0u64) == Option<u64>.Some(2u64)
+    assert capture_slot_pair(state, 0u64) == Option<(u64, u64)>.Some((1u64, 2u64))
+    assert capture_map_or_group_start({ let effect = state; effect }, Option<u64>.Some(0u64)) == 2u64
+}
 ''')
             db = root / "native" / "native.db"
             db.parent.mkdir()
@@ -211,7 +312,22 @@ test "empty external boxed slice" {
                 text=True,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("executed=2 passed=2", result.stdout + result.stderr)
+            self.assertIn("executed=4 passed=4", result.stdout + result.stderr)
+
+            (port / "mapor_panic_test.blood").write_text("""namespace baport
+test "map_or closure indexing keeps the bounds assert" {
+    let group = Ext_depbox__Group { ranges: [(0u64, 4u64)] }
+    let state = Ext_depbox__CaptureState { group: group, slots: [] }
+    assert capture_map_or_group_start(state, Option<u64>.Some(9u64)) >= 0u64
+}
+""")
+            mapor_trap = subprocess.run(
+                ["blood", "test", "map_or closure indexing keeps the bounds assert", "--engine", "native",
+                 "--db", str(root / "mapor-panic.db")],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(mapor_trap.returncode, 0)
+            self.assertIn("blood trap:", mapor_trap.stdout + mapor_trap.stderr)
 
             (port / "panic_test.blood").write_text('''namespace baport
 test "discarded index result still checks bounds" {

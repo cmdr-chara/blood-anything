@@ -24,6 +24,7 @@ def installed():
 
 APP = r'''
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub struct Patterns {
@@ -50,6 +51,69 @@ pub fn ptr_same(a: &Patterns, b: &Patterns) -> bool {
     Arc::ptr_eq(&a.values, &b.values)
 }
 
+pub struct Inner {
+    pub x: u32,
+}
+pub struct Wrapper {
+    pub shared: Arc<Inner>,
+}
+pub fn read_direct(w: &Wrapper) -> u32 {
+    w.shared.x
+}
+pub fn clone_inner(w: &Wrapper) -> Arc<Inner> {
+    w.shared.clone()
+}
+
+pub struct NameTable {
+    table: HashMap<Arc<str>, u32>,
+}
+pub fn NameTable_new(table: HashMap<Arc<str>, u32>) -> NameTable {
+    NameTable { table }
+}
+pub fn lookup(table: &NameTable, name: &str) -> Option<u32> {
+    table.table.get(name).copied()
+}
+
+pub struct Rec {
+    value: u32,
+    next: Option<Arc<Rec>>,
+}
+pub fn recursive_value(r: &Rec) -> u32 {
+    r.value + r.next.as_ref().map(|n| n.value).unwrap_or(0)
+}
+
+pub struct Node {
+    value: u32,
+    next: Option<Arc<Node>>,
+}
+pub struct NodeSlice {
+    values: Arc<[Node]>,
+}
+pub fn node_slice(v: &NodeSlice) -> &[Node] {
+    &v.values
+}
+
+pub struct OddClone {
+    x: u32,
+}
+impl Clone for OddClone {
+    fn clone(&self) -> Self {
+        Self { x: self.x + 1 }
+    }
+}
+pub struct OddCloneBox {
+    shared: Arc<OddClone>,
+}
+pub fn odd_clone_value(v: &OddCloneBox) -> u32 {
+    v.shared.x
+}
+pub struct OddCloneSlice {
+    values: Arc<[OddClone]>,
+}
+pub fn odd_clone_slice(v: &OddCloneSlice) -> &[OddClone] {
+    &v.values
+}
+
 pub struct CellPatterns {
     values: Arc<[Cell<bool>]>,
 }
@@ -70,7 +134,8 @@ pub fn drop_patterns(p: &DropPatterns) -> &[DropElement] {
 '''
 
 ORACLE = r'''
-use arcviews::{effect_patterns, patterns, Patterns};
+use std::collections::HashMap;
+use arcviews::{clone_inner, effect_patterns, lookup, patterns, read_direct, Inner, Patterns, Wrapper};
 
 fn main() {
     let values = Patterns::new(vec!["alpha".into(), "beta".into(), "gamma".into()]);
@@ -85,6 +150,17 @@ fn main() {
     assert_eq!(calls, 2);
     let shared = arcviews::shared_clone(&values);
     assert_eq!(&*shared, ["alpha", "beta", "gamma"]);
+
+    let wrapper = Wrapper { shared: std::sync::Arc::new(Inner { x: 42 }) };
+    assert_eq!(read_direct(&wrapper), 42);
+    assert_eq!(clone_inner(&wrapper).x, 42);
+    let mut table = HashMap::new();
+    table.insert(std::sync::Arc::<str>::from("year"), 7);
+    table.insert(std::sync::Arc::<str>::from("month"), 3);
+    let names = arcviews::NameTable_new(table);
+    assert_eq!(lookup(&names, "year"), Some(7));
+    assert_eq!(lookup(&names, "month"), Some(3));
+    assert_eq!(lookup(&names, "day"), None);
 }
 '''
 
@@ -110,14 +186,27 @@ class TypedArcSliceViews(unittest.TestCase):
             self.assertIsNone(items["patterns"]["todo"])
             self.assertIsNone(items["effect_patterns"]["todo"])
             self.assertIsNone(items["shared_clone"]["todo"])
+            self.assertIsNone(items["read_direct"]["todo"])
+            self.assertIsNone(items["clone_inner"]["todo"])
+            self.assertIsNone(items["NameTable_new"]["todo"])
+            self.assertIsNone(items["lookup"]["todo"])
+            self.assertEqual(items["recursive_value"]["todo"], "unavailable field Rec.next")
+            self.assertEqual(items["node_slice"]["todo"], "unsupported item NodeSlice")
+            self.assertEqual(items["odd_clone_value"]["todo"], "unsupported item OddCloneBox")
+            self.assertEqual(items["odd_clone_slice"]["todo"], "unsupported item OddCloneSlice")
             self.assertEqual(items["strong_count"]["todo"], "call to std::sync::Arc::<T, A>::strong_count")
             self.assertEqual(items["ptr_same"]["todo"], "call to std::sync::Arc::<T, A>::ptr_eq")
             self.assertEqual(items["cell_patterns"]["todo"], "unsupported item CellPatterns")
             self.assertEqual(items["drop_patterns"]["todo"], "unsupported item DropPatterns")
             blood = (port / "port.blood").read_text()
             self.assertIn("pub struct Patterns { values: Vec<str> }", blood)
+            self.assertIn("pub struct Wrapper { shared: Inner }", blood)
+            self.assertIn("pub struct NameTable { table: Map<str, u32> }", blood)
             self.assertNotIn("pub struct CellPatterns", blood)
             self.assertNotIn("pub struct DropPatterns", blood)
+            self.assertNotIn("pub struct NodeSlice", blood)
+            self.assertNotIn("pub struct OddCloneBox", blood)
+            self.assertNotIn("pub struct OddCloneSlice", blood)
 
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors"],
@@ -147,6 +236,19 @@ test "arc slice receiver literals and effects" {
     assert copied.len() == 2u64
     assert copied[1] == "beta"
 }
+
+test "transparent immutable arc struct and hash key match rust oracle" {
+    let wrapper = Wrapper { shared: Inner { x: 42u32 } }
+    assert read_direct(wrapper) == 42u32
+    assert clone_inner(wrapper).x == 42u32
+    let table: Map<str, u32> = Map.new()
+    table.insert("year", 7u32)
+    table.insert("month", 3u32)
+    let names = NameTable_new(move table)
+    assert lookup(names, "year") == .Some(7u32)
+    assert lookup(names, "month") == .Some(3u32)
+    assert lookup(names, "day") == .None
+}
 ''')
             env = dict(os.environ)
             env["BLOOD_NO_VERDICT_CACHE"] = "1"
@@ -161,7 +263,7 @@ test "arc slice receiver literals and effects" {
                 capture_output=True,
                 text=True,
             )
-            self.assertIn("executed=2 passed=2", tested.stdout)
+            self.assertIn("executed=3 passed=3", tested.stdout)
 
 
 if __name__ == "__main__":

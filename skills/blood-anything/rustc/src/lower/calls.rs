@@ -3064,6 +3064,26 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
+        // A direct import is identified by its linker symbol, C calling
+        // convention and entire signature. A local Rust function with the
+        // same spelling, or an alias of another symbol, is unrelated.
+        if matches!(fun.kind, E::Path(_)) && tcx.is_foreign_item(id) {
+            let attrs = tcx.codegen_fn_attrs(id);
+            let symbol = attrs.symbol_name.unwrap_or_else(|| tcx.item_name(id));
+            let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
+            let output = sig.output();
+            if attrs.link_ordinal.is_none()
+                && sig.abi() == (rustc_abi::ExternAbi::C { unwind: false })
+                && !sig.c_variadic()
+                && sig.inputs().len() == args.len()
+                && sig.inputs().iter().all(|&arg| arg == output)
+                && crate::program::libm_symbol(symbol.as_str(), output, args.len())
+            {
+                let operands = args.iter().map(|arg| self.expr(arg)).collect::<Result<Vec<_>, _>>()?;
+                self.effects.needs.insert("BaFfi".into());
+                return Ok(format!("BaFfi.{symbol}({})", operands.join(", ")));
+            }
+        }
         if let Some([left, right]) = self.program.types.rc_ptr_eq(self.check.raw, e) {
             return Ok(format!(
                 "({}.token == {}.token)",
@@ -8783,6 +8803,33 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("[{}]", elements.join(", ")),
             ]));
         }
+        // The standard String writer cannot fail for primitive formatters.
+        // Keep the receiver a local place so evaluating it has no effects.
+        if name == "unwrap"
+            && args.is_empty()
+            && result_parts(tcx, ty).is_some()
+            && tcx.impl_of_assoc(id).is_some()
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.crate_name(id.krate).as_str() == "core"
+            && let E::MethodCall(_, buffer, [template], _) = receiver.kind
+            && let Some(write) = self.check.type_dependent_def_id(receiver.hir_id)
+            && tcx.item_name(write).as_str() == "write_fmt"
+            && let Some(owner) = tcx.trait_of_assoc(write)
+            && tcx.crate_name(owner.krate).as_str() == "core"
+            && matches!(tcx.def_path_str(owner).as_str(), "core::fmt::Write" | "std::fmt::Write")
+            && let E::Path(ref path) = buffer.kind
+            && matches!(self.check.qpath_res(path, buffer.hir_id), Res::Local(_))
+            && self.check.expr_ty(buffer).ty_adt_def()
+                .is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::String))
+            && let Some((tokens, ctors, values)) = self.fmt_parse_write(template)
+            && values.values.iter().all(|v| self.check.expr_ty(v).peel_refs().is_integral())
+        {
+            let buf = self.expr(buffer)?;
+            let mut lines = Vec::new();
+            self.fmt_emit(&buf, &tokens, ctors, values, &mut lines)?;
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
         // Unwrapping an integer `TryFrom` conversion is a range assert followed
         // by the conversion. The input is materialized before the assert, so
         // panics in the input keep Rust's order. A checked conversion of a
@@ -8808,10 +8855,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.crate_name(id.krate).as_str() == "core"
         {
             if let E::Call(fun, [value]) = receiver.kind
+                && matches!(fun.kind, E::Path(_))
                 && let ty::FnDef(callee, _) = *self.check.expr_ty(fun).kind()
                 && tcx
                     .trait_of_assoc(callee)
-                    .is_some_and(|tr| tcx.is_diagnostic_item(sym::TryFrom, tr))
+                    .is_some_and(|tr| {
+                        tcx.is_diagnostic_item(sym::TryFrom, tr)
+                            || tcx.is_diagnostic_item(sym::TryInto, tr)
+                    })
             {
                 return self.integer_try_from_unwrap(value, payload);
             }

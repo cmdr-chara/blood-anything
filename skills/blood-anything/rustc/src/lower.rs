@@ -9789,6 +9789,27 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 self.value(fields[0].expr)
             }
             E::Struct(path, fields, hir::StructTailExpr::None) => {
+                // Returning a moved lifetime-bearing owner alongside other
+                // views can invalidate a loan of that owner. Until we track
+                // the lenders through local calls, reject ambiguous siblings.
+                if fields.iter().filter(|field| {
+                    self.check.expr_ty(field.expr).walk().any(|arg| arg.as_region().is_some())
+                }).take(2).count() == 2 {
+                    let function = &self.program.functions[&self.key];
+                    let body = self.tcx.hir_body_owned_by(self.id.expect_local());
+                    for field in fields {
+                        if let E::Path(ref path) = field.expr.kind
+                            && let Res::Local(binding) = self.check.qpath_res(path, field.expr.hir_id)
+                            && self.check.expr_ty(field.expr).walk().any(|arg| arg.as_region().is_some())
+                            && function.owned.iter().any(|index| matches!(
+                                body.params[*index].pat.kind,
+                                PatKind::Binding(_, id, _, _) if id == binding
+                            ))
+                        {
+                            return Err("moved owner with unresolved sibling views".into());
+                        }
+                    }
+                }
                 let mut name = self.constructor_name(e)?;
                 if let Res::Def(hir::def::DefKind::Variant, id) =
                     self.check.qpath_res(path, e.hir_id)
@@ -9803,7 +9824,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     {
                         self.program.functions[&self.key].cow_observed.set(true);
                     }
-                    let value = if wide_int(self.check.expr_ty(field.expr)) {
+                    // None has no payload. The declared field provides the
+                    // type even for an opaque, host-owned error resource.
+                    let value = if let E::Path(ref path) = field.expr.kind
+                        && let Res::Def(hir::def::DefKind::Ctor(..), ctor) =
+                            self.check.qpath_res(path, field.expr.hir_id)
+                        && self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionNone)
+                    {
+                        ".None".into()
+                    } else if wide_int(self.check.expr_ty(field.expr)) {
                         self.direct_value(field.expr)?
                     } else if self.constructor_param_slice(ty, field)
                         && crate::types::shared_slice_through_refs(
