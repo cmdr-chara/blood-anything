@@ -4198,6 +4198,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if !matches!(loan.kind, crate::program::LoanProjectionKind::Indexed(_)) {
             return Ok(false);
         }
+        // An implicit DerefMut may select different storage and run code.
+        // The invocation below must receive the actual owner directly.
+        if self.check.expr_ty_adjusted(owner).peel_refs() != self.check.expr_ty(owner).peel_refs() {
+            return Ok(false);
+        }
         let owner = match owner.kind {
             E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) => place,
             _ => owner,
@@ -4205,10 +4210,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let ty::Adt(def, args) = self.check.expr_ty(owner).peel_refs().kind() else {
             return Ok(false);
         };
-        if !self.tcx.is_diagnostic_item(sym::Vec, def.did())
-            || args.type_at(0) != self.check.expr_ty(init).peel_refs()
-            || !self.local_field_place(owner)
-        {
+        // An indexed projection may select a vector field of a local
+        // struct. The callee validates each returned slice against its
+        // owner, so the caller need not repeat the field or index lookup.
+        let supported = if self.tcx.is_diagnostic_item(sym::Vec, def.did()) {
+            args.type_at(0) == self.check.expr_ty(init).peel_refs()
+        } else {
+            def.is_struct() && def.did().is_local()
+        };
+        if !supported || !self.local_field_place(owner) {
             return Ok(false);
         }
         let root = self.place_root(owner).ok_or("mutable loan owner place")?;

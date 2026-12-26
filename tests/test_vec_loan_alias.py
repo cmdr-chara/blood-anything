@@ -149,13 +149,28 @@ pub fn field_copy(s: &mut Single) {
     let o = s.obj_mut();
     o.value += 1;
 }
+pub struct Proxy { objects: Vec<Collision>, calls: usize }
+impl std::ops::Deref for Proxy {
+    type Target = Vec<Collision>;
+    fn deref(&self) -> &Self::Target { &self.objects }
+}
+impl std::ops::DerefMut for Proxy {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.calls += 1;
+        &mut self.objects
+    }
+}
+pub fn implicit_deref(p: &mut Proxy) {
+    let o = p.obj_mut(0);
+    o.value += 3;
+}
 """)
         subprocess.run([*CLI, self.source, self.port, "--verify", "--edges"], check=True)
         report = json.loads((self.port / "translation.json").read_text())
         self.assertEqual(report["verified_symbols"], ["probe"])
         self.assertEqual(report["verified_samples"], 32)
         todos = {f["name"]: f["todo"] for f in report["functions"]}
-        for name in ("retarget", "computed_owner", "sparse", "field_copy", "unresolved"):
+        for name in ("retarget", "computed_owner", "sparse", "field_copy", "unresolved", "implicit_deref"):
             self.assertEqual(todos[name], "local mutable reference alias", name)
         self.assertEqual(todos["escape"], "mutable loan projection")
 
@@ -218,6 +233,82 @@ test "simultaneous loans on disjoint vector fields" {
     pair(mut p)
     assert p.left[0].value == 3
     assert p.right[1].value == 5
+}
+""")
+        subprocess.run(["blood", "test"], cwd=self.port, check=True)
+
+    def test_indexed_projection_from_struct_fields(self):
+        self.source.write_text("""
+pub struct Node { front: u32, back: u32 }
+pub struct Store { first: Vec<Node>, second: Vec<Node>, calls: u32 }
+impl Store {
+    fn at(&mut self, id: usize) -> &mut Node {
+        self.calls += 1;
+        if id < 2 { return &mut self.first[id]; }
+        &mut self.second[id - 2]
+    }
+    pub fn swap(&mut self, id: usize, stop: bool) -> Result<(), u32> {
+        let node = self.at(id);
+        std::mem::swap(&mut node.front, &mut node.back);
+        bump(node, stop)?;
+        node.back += 10;
+        Ok(())
+    }
+}
+fn bump(node: &mut Node, stop: bool) -> Result<(), u32> {
+    node.front += 1;
+    if stop { return Err(7); }
+    Ok(())
+}
+pub fn probe(x: u32) -> u32 {
+    let mut s = Store {
+        first: vec![Node { front: 1, back: 2 }, Node { front: 3, back: 4 }],
+        second: vec![Node { front: 5, back: 6 }, Node { front: 7, back: 8 }],
+        calls: 0,
+    };
+    let id = (x % 4) as usize;
+    let code = match s.swap(id, x & 4 != 0) { Ok(()) => 0, Err(e) => e };
+    let mut score = s.calls * 10 + code;
+    let mut i = 0;
+    while i < 2 {
+        score = score * 10 + s.first[i].front + 20 * s.first[i].back;
+        score = score * 10 + s.second[i].front + 20 * s.second[i].back;
+        i += 1;
+    }
+    score
+}
+pub struct Sparse { items: Vec<Option<Node>> }
+impl Sparse {
+    fn at(&mut self, id: usize) -> &mut Node {
+        self.items[id].as_mut().expect("missing")
+    }
+    pub fn edit(&mut self, id: usize) {
+        let n = self.at(id);
+        n.front += 1;
+    }
+}
+""")
+        subprocess.run([*CLI, self.source, self.port, "--verify", "--edges"], check=True)
+        report = json.loads((self.port / "translation.json").read_text())
+        self.assertEqual(report["verified_symbols"], ["probe"])
+        self.assertEqual(report["verified_samples"], 32)
+        todos = {f["name"]: f["todo"] for f in report["functions"]}
+        self.assertEqual(todos["Sparse_at"], "mutable loan projection")
+        self.assertEqual(todos["Sparse_edit"], "local mutable reference alias")
+        (self.port / "direct_test.blood").write_text("""namespace baport
+
+test "field projection preserves writes on failure and subsequent reuse" {
+    let s = Store { first: [Node { front: 1, back: 2 }], second: [Node { front: 3, back: 4 }], calls: 0 }
+    let bad = try Store_swap(mut s, 2, true)
+    assert bad.is_err()
+    assert s.second[0].front == 5
+    assert s.second[0].back == 3
+    assert s.first[0].front == 1
+    let good = try Store_swap(mut s, 0, false)
+    assert good.is_ok()
+    assert s.first[0].front == 3
+    assert s.first[0].back == 11
+    assert s.calls == 2
 }
 """)
         subprocess.run(["blood", "test"], cwd=self.port, check=True)
