@@ -1390,7 +1390,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(())
     }
 
-    fn closure_literal(&mut self, expr: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>) -> Code {
+    pub(super) fn closure_literal(&mut self, expr: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>) -> Code {
         let E::Closure(closure) = expr.kind else {
             return Err("function value is not a closure".into());
         };
@@ -2091,7 +2091,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if self.register_std_to_string_impl(owner, actual) {
                         continue;
                     }
-                    if self.register_std_range_iterator_impl(owner, actual) {
+                    if self.register_std_range_iterator_impl(owner, actual, &function.operations)? {
                         self.concrete_witnesses.push((owner, actual));
                         continue;
                     }
@@ -3107,7 +3107,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if !self.check.expr_ty(place).is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id)) {
                     return Err("fn pointer to shared mutable state".into());
                 }
-                if !pure || place.hir_id == arg.hir_id {
+                let forwarding = matches!(place.kind, E::Path(_))
+                    && place.hir_id == arg.hir_id
+                    && matches!(arg_ty.kind(), ty::Ref(_, _, hir::Mutability::Not));
+                if (!pure || place.hir_id == arg.hir_id) && !forwarding {
                     return Err("fn pointer reference argument".into());
                 }
                 immediate.push(self.expr(place)?);
@@ -3884,6 +3887,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(format!(
                     "{{ std.text.push_char(mut {buf}, std.text.Char({value})) }}"
                 ));
+            }
+            // The structural io::Error representation stores exactly the
+            // text used by its Display implementation. Constructors either
+            // preserve the custom payload text or use the ErrorKind
+            // description, and no other operation can mutate that text.
+            let display_forward = tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::Display, tr));
+            if display_forward
+                && matches!(recv_ty.kind(), ty::Adt(def, _) if crate::types::is_io_error(tcx, def.did()))
+            {
+                return Ok(format!("{{ {buf}.push(({value}).message) }}"));
             }
             if is_text {
                 return Ok(format!("{{ {buf}.push({value}) }}"));
@@ -7995,27 +8010,42 @@ impl<'tcx> Lower<'_, 'tcx> {
         &mut self,
         owner: rustc_span::def_id::DefId,
         actual: rustc_middle::ty::Ty<'tcx>,
-    ) -> bool {
+        required_operations: &[crate::lower::Operation<'tcx>],
+    ) -> Result<bool, String> {
         if self.tcx.lang_items().iterator_trait() != Some(owner)
             || !self.program.types.integer_range(actual)
         {
-            return false;
+            return Ok(false);
         }
         let ty::Adt(_, args) = actual.kind() else {
-            return false;
+            return Ok(false);
         };
         let Ok(item) = self.program.types.blood(args.type_at(0)) else {
-            return false;
+            return Ok(false);
         };
         let Ok(implementor) = self.program.types.blood(actual) else {
-            return false;
+            return Ok(false);
         };
-        let entry = (owner, implementor, item);
+        let reductions_safe = self.resolve_cross_impl(owner, actual).is_some_and(|imp| {
+            let implemented = self.tcx.impl_item_implementor_ids(imp);
+            let next = self.tcx.lang_items().get(LangItem::IteratorNext);
+            let overridden = self.tcx.associated_items(owner).in_definition_order().any(|method| {
+                matches!(method.name().as_str(), "try_fold" | "fold" | "sum")
+                    && implemented.contains_key(&method.def_id)
+            });
+            next.is_some_and(|next| implemented.contains_key(&next)) && !overridden
+        });
+        if required_operations.iter().filter(|op| op.owner == owner)
+            .any(|op| !self.program.range_iterator_operation_supported(op, &item, reductions_safe))
+        {
+            return Err("range Iterator operation witness".into());
+        }
+        let entry = (owner, implementor, item, reductions_safe);
         let mut impls = self.program.std_range_iterator_impls.borrow_mut();
         if !impls.contains(&entry) {
             impls.push(entry);
         }
-        true
+        Ok(true)
     }
 
     // The standard ToString witness for text is exact: String, str and their
@@ -8897,6 +8927,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(format!(
                     "{{ std.text.push_char(mut {buf}, std.text.Char({value})) }}"
                 ));
+            }
+            if matches!(recv_ty.kind(), ty::Adt(def, _) if crate::types::is_io_error(tcx, def.did())) {
+                return Ok(format!("{{ {buf}.push(({value}).message) }}"));
             }
             if recv_ty.is_str()
                 || matches!(recv_ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))

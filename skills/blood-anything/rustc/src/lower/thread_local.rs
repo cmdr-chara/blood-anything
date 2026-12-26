@@ -51,6 +51,8 @@ fn scalar(ty: Ty<'_>) -> bool {
 
 enum CellAccess<'tcx> {
     Read,
+    Index(&'tcx Expr<'tcx>),
+    UpdateArray(Vec<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)>),
     Write(&'tcx Expr<'tcx>),
     // Cell::take on Option replaces the value with None.
     Replace(Option<&'tcx Expr<'tcx>>),
@@ -164,6 +166,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             let ty = self.ty(ty)?;
             let call = match input {
                 CellAccess::Read => format!("{service}.get()"),
+                CellAccess::Index(index) => format!("{service}.get()[{}]", self.expr(index)?),
+                CellAccess::UpdateArray(writes) => {
+                    // Bounds failures must leave the original Cell untouched.
+                    let array = self.unique_local("baCellArray".into());
+                    let mut lines = vec![format!("let {array}: {ty} = {service}.get()")];
+                    for (index, value) in writes {
+                        lines.push(format!("{array}[{}] = {}", self.expr(index)?, self.expr(value)?));
+                    }
+                    lines.push(format!("{service}.set({array})"));
+                    block(&lines)
+                }
                 CellAccess::Write(value) => format!("{service}.set({})", self.expr(value)?),
                 CellAccess::Replace(value) => {
                     // The key is thread-local and Copy payloads cannot run
@@ -259,6 +272,7 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     fn cell_payload(&self, ty: Ty<'tcx>) -> bool {
         match *ty.kind() {
+            ty::Array(element, _) => scalar(element) || element.is_floating_point(),
             ty::Adt(def, args) if def.is_struct() && args.is_empty() => {
                 let fields = &def.non_enum_variant().fields;
                 !fields.is_empty()
@@ -280,6 +294,71 @@ impl<'tcx> Lower<'_, 'tcx> {
             E::Tup(items) => items.iter().all(|item| self.cell_input(item)),
             _ => false,
         }
+    }
+
+    // A get copies the entire array. Only accept built-in indexing on
+    // that copy and a final set of the same binding on the original key.
+    fn cell_array_access(
+        &self,
+        body: &'tcx Expr<'tcx>,
+        handle: hir::HirId,
+        array: Ty<'tcx>,
+    ) -> Option<CellAccess<'tcx>> {
+        let tcx = self.tcx;
+        let local = |expr: &Expr<'tcx>, id| {
+            matches!(expr.kind, E::Path(ref p) if self.check.qpath_res(p, expr.hir_id) == Res::Local(id))
+        };
+        let method = |expr: &Expr<'tcx>, name: &str| {
+            let E::MethodCall(_, receiver, args, _) = expr.kind else { return None };
+            let id = self.check.type_dependent_def_id(expr.hir_id)?;
+            let owner = tcx.type_of(tcx.impl_of_assoc(id)?).skip_binder().ty_adt_def()?;
+            (local(receiver, handle)
+                && tcx.is_diagnostic_item(sym::Cell, owner.did())
+                && tcx.trait_of_assoc(id).is_none()
+                && tcx.item_name(id).as_str() == name).then_some(args)
+        };
+        let index_of = |expr: &'tcx Expr<'tcx>| {
+            let E::Index(base, index, _) = expr.kind else { return None };
+            (self.check.expr_ty(base) == array && self.check.expr_ty(index) == tcx.types.usize
+                && self.cell_input(index)).then_some((base, index))
+        };
+        if let Some((base, index)) = index_of(body)
+            && method(base, "get")?.is_empty()
+        {
+            return Some(CellAccess::Index(index));
+        }
+        let E::Block(block, _) = body.kind else { return None };
+        let (first, rest) = block.stmts.split_first()?;
+        let StmtKind::Let(binding) = first.kind else { return None };
+        let PatKind::Binding(hir::BindingMode::MUT, copy, _, None) = binding.pat.kind else {
+            return None;
+        };
+        if !method(binding.init?, "get")?.is_empty() {
+            return None;
+        }
+        let (set, updates) = match block.expr {
+            Some(tail) => (tail, rest),
+            None => {
+                let (last, updates) = rest.split_last()?;
+                let StmtKind::Semi(set) = last.kind else { return None };
+                (set, updates)
+            }
+        };
+        let [value] = method(set, "set")? else { return None };
+        if !local(value, copy) {
+            return None;
+        }
+        let mut writes = Vec::new();
+        for stmt in updates {
+            let StmtKind::Semi(expr) = stmt.kind else { return None };
+            let E::Assign(place, rhs, _) = expr.kind else { return None };
+            let (base, index) = index_of(place)?;
+            if !local(base, copy) || !self.cell_input(rhs) {
+                return None;
+            }
+            writes.push((index, rhs));
+        }
+        Some(CellAccess::UpdateArray(writes))
     }
 
     fn cell_access(
@@ -308,6 +387,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return None;
                 };
                 let mut operation = body.value;
+                if inner.is_array()
+                    && let Some(access) = self.cell_array_access(operation, handle, inner)
+                {
+                    return Some((inner, access));
+                }
                 if let E::MethodCall(_, get, [], _) = operation.kind
                     && let Some(id) = self.check.type_dependent_def_id(operation.hir_id)
                     && self.program.types.is_option_method(id)

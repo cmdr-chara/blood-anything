@@ -3547,7 +3547,6 @@ pub fn then(b: i64, n: &mut i64) -> Option<i64> { (b > 2).then(|| { *n += 1; 10 
         _, items = self.translate(source, port)
         self.assertEqual({name: item["todo"] for name, item in items.items() if item["todo"]}, {
             "early": "lazy iterator argument",
-            "sum_range": "concrete trait witness",
             "some": "borrowed iterator parameter",
             "alt": "pattern",
         })
@@ -3575,6 +3574,7 @@ impl BaTrait_std_iter_Iterator<u32> for Cursor {
     }
 }
 test "iterator parameters" {
+    assert sum_range() == 9u32
     assert twice<Cursor>(Cursor { pos: 2 }) == 9u32
     assert twice<Cursor>(Cursor { pos: 4 }) == 4u32
     let v: Vec<u32> = [5, 2, 3]

@@ -285,6 +285,107 @@ CHECKS
         )
         self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
 
+    def test_array_copy_and_writeback(self):
+        source = r'''
+use std::cell::Cell;
+thread_local! { static KEY: Cell<[bool; 3]> = const { Cell::new([false; 3]) }; }
+pub fn read(i: usize) -> bool { KEY.with(|c| c.get()[i]) }
+pub fn edit(i: usize, j: usize, v: bool) {
+    KEY.with(|c| {
+        let mut a = c.get();
+        a[i] = true;
+        a[j] = v;
+        c.set(a);
+    })
+}
+pub fn indirect(i: usize) -> bool {
+    KEY.with(|c| c.get()[{ c.set([true; 3]); i }])
+}
+pub fn early(i: usize) {
+    KEY.with(|c| {
+        let mut a = c.get();
+        a[if i == 0 { return } else { i }] = true;
+        c.set(a);
+    })
+}
+pub fn effect(i: usize) {
+    KEY.with(|c| {
+        let mut a = c.get();
+        a[{ c.set([true; 3]); i }] = false;
+        c.set(a);
+    })
+}
+'''
+        report = self.translate(source)
+        self.assertEqual({f["name"] for f in report["functions"] if f["todo"]},
+                         {"indirect", "early", "effect"})
+        code = (self.port / "port.blood").read_text()
+        service, = re.findall(r"pub service (BaThreadCell\d+)", code)
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source + r'''
+fn main() {
+    assert!(std::panic::catch_unwind(|| edit(0, 3, true)).is_err());
+    assert_eq!(KEY.get(), [false; 3]);
+    for (i, j, value) in [(0, 2, true), (1, 1, false), (2, 0, false), (0, 2, false)] {
+        edit(i, j, value);
+        println!("        edit({i}, {j}, {value})");
+        for k in 0..3 {
+            println!("        assert read({k}) == {}", read(k));
+        }
+    }
+}
+''')
+        exe = self.root / "oracle"
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
+                        "-o", exe], check=True)
+        oracle_run = subprocess.run([exe], text=True, capture_output=True, check=True)
+        self.assertIn("index out of bounds", oracle_run.stderr)
+        checks = oracle_run.stdout
+        (self.port / "array_test.blood").write_text(r'''
+namespace baport
+layer Slot: CellService {
+    let bits: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(0)
+    fn get() -> [bool; 3] {
+        let n = bits.load(std.sync.Ordering.Acquire)
+        [(n & 1) != 0, (n & 2) != 0, (n & 4) != 0]
+    }
+    fn set(value: [bool; 3]) {
+        let n: i64 = 0
+        if value[0] { n += 1 }
+        if value[1] { n += 2 }
+        if value[2] { n += 4 }
+        bits.store(n, std.sync.Ordering.Release)
+    }
+}
+test "array copy and writeback" {
+    provide { Slot } {
+'''.replace("CellService", service) + checks + "    }\n}\n")
+        subprocess.run(["blood", "check", "--json", "--all-errors", "--db",
+                        self.root / "check.db"], cwd=self.port, check=True)
+        result = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=self.port, text=True,
+        )
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
+
+        # A premature set would trap in the service before the second index.
+        (self.port / "bounds_test.blood").write_text(r'''
+namespace baport
+layer ReadOnly: CellService {
+    fn get() -> [bool; 3] { [false, false, false] }
+    fn set(value: [bool; 3]) { assert false }
+}
+test "failed second index" {
+    provide { ReadOnly } { edit(0, 3, true) }
+}
+'''.replace("CellService", service))
+        trap = subprocess.run(
+            ["blood", "test", "failed second index", "--engine", "native", "--db",
+             self.root / "bounds.db"], cwd=self.port, text=True, capture_output=True,
+        )
+        self.assertNotEqual(trap.returncode, 0)
+        self.assertIn("blood trap: bounds_check in baport:baport.edit", trap.stdout + trap.stderr)
+
     def test_optional_cell_presence_and_exchange(self):
         source = r'''
 use std::cell::Cell;

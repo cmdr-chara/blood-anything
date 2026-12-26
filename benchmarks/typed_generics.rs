@@ -2584,7 +2584,60 @@ fn integer_formats_and_powers() {
     println!("}}");
 }
 
+fn algorithm_constructors_and_slices() {
+    use the_algorithms_rust::data_structures::{Heap, VebTree};
+    for (kind, mut heap) in [("min", Heap::<i32>::new_min()), ("max", Heap::<i32>::new_max())] {
+        println!("test \"{kind} heap comparator\" {{");
+        println!("    let h = data_structures__heap__Heap_T__new_{kind}<i32>()");
+        println!("    assert data_structures__heap__Heap_T__is_empty<i32>(h) == {}", heap.is_empty());
+        println!("    let compare = h.comparator");
+        for (a, b) in [(1, 2), (3, -5), (4, 4)] {
+            heap.add(a);
+            heap.add(b);
+            let first = heap.pop().unwrap();
+            heap.pop().unwrap();
+            println!("    assert compare({a}, {b}) == {}", first == a && a != b);
+        }
+        println!("}}");
+    }
+    for n in [0, 1, 2, 3, 8, 9, 17] {
+        let tree = VebTree::new(n);
+        println!("test \"VebTree size {n}\" {{");
+        let prefix = "data_structures__veb_tree__VebTree_";
+        println!("    let tree = {prefix}new({n}u32)");
+        println!("    assert {prefix}min(tree) == {}u32", tree.min());
+        println!("    assert {prefix}max(tree) == {}u32", tree.max());
+        println!("    assert {prefix}empty(tree) == {}", tree.empty());
+        println!("    assert tree.size == {}u32", n.next_power_of_two());
+        println!("}}");
+    }
+    for (i, mut data) in [vec![], vec![0], vec![9, 0, 9, 7, 16], vec![1024, 5, 256, 1]].into_iter().enumerate() {
+        println!("test \"radix sort {i}\" {{");
+        println!("    let values: Vec<u64> = {data:?}");
+        the_algorithms_rust::sorting::radix_sort(&mut data);
+        println!("    radix_sort(mut values)");
+        println!("    assert values == {data:?}");
+        println!("}}");
+    }
+    println!("test \"palindrome inclusive boundaries\" {{");
+    for input in ["", "a", "abc", "abba", "aaaaa", "abacaba", "12344321x"] {
+        let expected = the_algorithms_rust::string::manacher(input.to_owned());
+        println!("    assert manacher({input:?}) == {expected:?}");
+    }
+    println!("}}");
+    println!("test \"postfix numeric parsing and errors\" {{");
+    for input in ["", "1", "+17 -5 +", "4 7 -", "6 2 / 5 *", "1\t2\n+", "1 0 /", "1 ?", "2 3 ?", "1 2", "9223372036854775808"] {
+        let call = format!("try evaluate_postfix({input:?})");
+        match the_algorithms_rust::math::evaluate_postfix(input) {
+            Ok(n) => println!("    assert match ({call}) {{ .Ok(n) => n == {n}, _ => false }}"),
+            Err(e) => println!("    assert match ({call}) {{ .Err(e) => e.value is .{e:?}, _ => false }}"),
+        }
+    }
+    println!("}}");
+}
+
 fn algorithms() {
+    algorithm_constructors_and_slices();
     integer_formats_and_powers();
     generic_slice_clones();
     generic_merge_sorts();
@@ -4040,6 +4093,7 @@ fn json_unit_constant_oracles() {
 
 fn json_string_writes() {
     use serde_core::ser::Serializer;
+    use serde_json::ser::{Formatter, PrettyFormatter};
     use std::io::{self, Write};
 
     #[derive(Default)]
@@ -4077,6 +4131,51 @@ impl BaTrait_core_io_Write for StringSink {
     }
 }
 "#);
+    // Interrupt the same nested sequence at every write, including each
+    // indentation step. Keep the state immediately after the failed call.
+    let mut last_write = 0;
+    for fail_at in 0.. {
+        let mut fmt = PrettyFormatter::new();
+        let mut sink = StringSink { fail_at, ..StringSink::default() };
+        println!("test \"pretty formatter failure index {fail_at}\" {{");
+        println!("    let fmt = ser__PrettyFormatter__a__new()");
+        println!("    let w = StringSink {{ bytes: [], calls: 0, fail_at: {fail_at} }}");
+        macro_rules! step {
+            ($method:ident, $depth:literal, $has_value:literal $(, $first:literal)?) => {{
+                let result = fmt.$method(&mut sink $(, $first)?);
+                let args = concat!("mut fmt, mut w" $(, ", ", stringify!($first))?);
+                println!("    assert (try ser__PrettyFormatter__a__{}<StringSink>({args})).ok().is_some() == {}", stringify!($method), result.is_ok());
+                assert_eq!(format!("{fmt:?}"), format!("PrettyFormatter {{ current_indent: {}, has_value: {}, indent: [32, 32] }}", $depth, $has_value));
+                println!("    assert fmt.current_indent == {} && fmt.has_value == {}", $depth, $has_value);
+                println!("    assert w.calls == {} && w.bytes == {}", sink.calls, byte_vec(&sink.bytes));
+                result?;
+            }};
+        }
+        let result = (|| -> io::Result<()> {
+            step!(begin_array, 1, false);
+            step!(begin_array_value, 1, false, true);
+            step!(begin_object, 2, false);
+            step!(begin_object_key, 2, false, true);
+            step!(begin_object_value, 2, false);
+            step!(end_object_value, 2, true);
+            step!(end_object, 1, true);
+            step!(end_array_value, 1, true);
+            step!(begin_array_value, 1, true, false);
+            step!(end_array_value, 1, true);
+            step!(end_array, 0, true);
+            Ok(())
+        })();
+        println!("}}");
+        if fail_at == 0 {
+            result.unwrap();
+            last_write = sink.calls;
+        } else {
+            assert!(result.is_err());
+        }
+        if fail_at == last_write {
+            break;
+        }
+    }
     fn check_writer(
         case: &str,
         method: &str,
@@ -4144,6 +4243,27 @@ impl BaTrait_core_io_Write for StringSink {
         println!("    s.writer.bytes.clear()");
         println!("    assert (try {prefix}__serialize_char<StringSink, CompactFormatter>(mut s, 10u32)).ok().is_some()");
         println!("    assert s.writer.bytes == {}", byte_vec(&serde_json::to_vec(&'\n').unwrap()));
+        println!("}}");
+    }
+}
+
+fn json_error_text() {
+    use std::io::{Error, ErrorKind};
+    let custom = serde_json::Error::io(Error::new(ErrorKind::InvalidData, "bad payload"));
+    let kind = serde_json::Error::io(Error::from(ErrorKind::NotFound));
+    println!("test \"JSON I/O error text\" {{");
+    println!("    let custom = BaIoError {{ kind: .InvalidData, message: \"bad payload\" }}");
+    println!("    let error = error__Error_io(move custom)");
+    println!("    assert error__Error_fmt(error) == {:?}", custom.to_string());
+    println!("    assert error__Error_fmt_debug(error) == {:?}", format!("{custom:?}"));
+    println!("    let kind = BaIoError {{ kind: .NotFound, message: baIoErrorKindMessage(BaIoErrorKind.NotFound) }}");
+    println!("    assert error__Error_fmt(error__Error_io(move kind)) == {:?}", kind.to_string());
+    println!("}}");
+    for (input, code) in [("[", "EofWhileParsingList"), ("\"\\q\"", "InvalidEscape"), ("{", "EofWhileParsingObject")] {
+        let error = serde_json::from_str::<serde_json::Value>(input).unwrap_err();
+        println!("test \"JSON syntax error {code}\" {{");
+        println!("    let e = ErrorImpl {{ code: .{code}, line: {}, column: {} }}", error.line(), error.column());
+        println!("    assert error__ErrorImpl_fmt(e) == {:?}", error.to_string());
         println!("}}");
     }
 }
@@ -5527,8 +5647,68 @@ fn animation_nonzero_snapshots() {
     println!("}}");
 }
 
+#[derive(Default)]
+struct HashWrites {
+    bytes: Vec<u8>,
+    unsigned: u64,
+    signed: i64,
+    calls: usize,
+}
+
+impl std::hash::Hasher for HashWrites {
+    fn finish(&self) -> u64 {
+        unreachable!()
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.calls += 1;
+        self.unsigned = n;
+    }
+
+    fn write_i64(&mut self, n: i64) {
+        self.calls += 1;
+        self.signed = n;
+    }
+}
+
+fn number_hash_writes() {
+    use std::hash::Hash;
+    println!("{}", r#"
+struct NumberWrites { calls: u64, unsigned: u64, signed: i64 }
+impl BaTrait_core_hash_Hasher for NumberWrites {
+    fn write_u64(mut h: Self, n: u64) { h.calls += 1u64
+        h.unsigned = n }
+    fn write_i64(mut h: Self, n: i64) { h.calls += 1u64
+        h.signed = n }
+}
+test "generic number hash preserves signed writes and normalizes zero" {
+    let h = NumberWrites { calls: 0u64, unsigned: 0u64, signed: 0i64 }"#);
+    let mut writes = HashWrites::default();
+    for input in ["18446744073709551615", "-18", "0.0", "-0.0", "3.25", "-1.5"] {
+        let number: serde_json::Number = input.parse().unwrap();
+        let arg = if let Some(n) = number.as_u64() {
+            format!("PosInt {{ field0: {n}u64 }}")
+        } else if let Some(n) = number.as_i64() {
+            format!("NegInt {{ field0: {n}i64 }}")
+        } else {
+            format!("Float {{ field0: {input}f64 }}")
+        };
+        number.hash(&mut writes);
+        assert!(writes.bytes.is_empty());
+        println!("    number__N_hash<NumberWrites>(N.{arg}, mut h)");
+        println!("    assert h.calls == {}u64 && h.unsigned == {}u64 && h.signed == {}i64",
+            writes.calls, writes.unsigned, writes.signed);
+    }
+    println!("}}");
+}
+
 fn maybe_static_str_snapshots() {
     use maybe_static_original::MaybeStaticStr;
+    use std::hash::Hash;
     let owned = String::from("borrowed text");
     let cases = [
         (
@@ -5556,8 +5736,25 @@ fn maybe_static_str_snapshots() {
             "MaybeStaticStr.Borrowed { field0: \"borrowed text\" }",
         ),
     ];
-    println!("test \"MaybeStaticStr reference snapshots\" {{");
+    println!("{}", r#"
+struct TextWrites { bytes: Vec<u8> }
+impl BaTrait_core_hash_Hasher for TextWrites {
+    fn write_str(mut h: Self, s: str) {
+        let bytes: [u8] = s
+        for b in bytes { h.bytes.push(b) }
+        h.bytes.push(255u8)
+    }
+}
+test "MaybeStaticStr reference snapshots" {
+    let h = TextWrites { bytes: Vec<u8>.new() }"#);
+    let mut writes = HashWrites::default();
     for (left, left_input) in &cases {
+        left.hash(&mut writes);
+        println!("    MaybeStaticStr_____hash<TextWrites>({left_input}, mut h)");
+        println!("    assert h.bytes.len() == {}u64", writes.bytes.len());
+        for (i, byte) in writes.bytes.iter().enumerate() {
+            println!("    assert h.bytes[{i}] == {byte}u8");
+        }
         println!(
             "    assert MaybeStaticStr__a__get({left_input}) == {:?}",
             left.get()
@@ -8558,12 +8755,14 @@ fn main() {
             typed_witness::json_maps();
             json_cursors();
             json_string_writes();
+            json_error_text();
             json_utf8_as_str_oracle();
             json_unit_constant_oracles();
             json_identity_constructor_oracles();
             typed_fmt::json();
             typed_fmt::debug_json();
             json_numbers();
+            number_hash_writes();
             typed_errors::json_errors::compare();
             typed_values::compare();
             typed_traits::json();

@@ -19,7 +19,7 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Cargo workspace translation
 
-Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.23, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 12,815 checked bodies out of 29,796 (43.01%) across 49 libraries and one binary. The remaining 16,981 bodies have TODOs. The checked subset includes 1,111 of 1,560 bodies in `pz-core` (71.22%) and 732 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
+Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.23, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 12,827 checked bodies out of 29,796 (43.05%) across 49 libraries and one binary. The remaining 16,969 bodies have TODOs. The checked subset includes 1,112 of 1,560 bodies in `pz-core` (71.28%) and 732 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
 
 The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. In the current run, all 341 native Blood tests passed. The fixtures contain 5,019 assertions, including direct calls to generic `GameCharacter<I>` getters, chat settings, table operations, radial menu angles and serialization. In a separate run, all 22 infallible getters tested with conflicting borrows trapped as expected.
 
@@ -87,7 +87,7 @@ cargo +nightly-2026-10-01 run --manifest-path "$oracle_dir/Cargo.toml" -- pz-por
 
 For a checked getter, supply a fresh snapshot from Rust for each call. A collection length can use `Option<u64>` with `.Some(0u64)` for an empty collection and `.None` for a conflicting borrow. Infallible getters trap on a conflict. The fallible table getters return `TableAccessError.Borrowed`. Separate fields have independent borrow states, so a write to the chat messages can coexist with a read of the chat settings.
 
-Workspace translation took 151.73 seconds and native testing took 4.75 seconds. All 12,800 earlier source signatures and 304 implementation declarations from `dfdf71c` match. Four alarm scenarios compare the state and seven effect flags after each update. Log timestamps cover nine years including both `i64` extremes. Account timestamps cover a missing login, year 1, year 42, a leap day and the last second of year 9999. Other tests drain and reuse thread-local queues, distinguish the three states of `Option<Option<T>>` and compare float bits for water splashes, depth buffers and layered noise. The MT19937 test checks the output, cursor and four array entries after 1, 623, 624, 625 and 10,000 draws. It restores the 624-element array into a second generator with `copy_from_slice` and compares the next three draws across the wrap boundary. The translator requires matching fixed array lengths and scalar elements.
+Workspace translation took 155.50 seconds and native testing took 3.22 seconds. All 12,815 earlier source signatures and 304 implementation declarations from `e608563` match. The 12 new bodies include accessors for a thread-local array. They copy the array on read and commit the updated copy after the last successful assignment. Four alarm scenarios compare the state and seven effect flags after each update. Log timestamps cover nine years including both `i64` extremes. Account timestamps cover a missing login, year 1, year 42, a leap day and the last second of year 9999. Other tests drain and reuse thread-local queues, distinguish the three states of `Option<Option<T>>` and compare float bits for water splashes, depth buffers and layered noise. The MT19937 test checks the output, cursor and four array entries after 1, 623, 624, 625 and 10,000 draws. It restores the 624-element array into a second generator with `copy_from_slice` and compares the next three draws across the wrap boundary. The translator requires matching fixed array lengths and scalar elements.
 
 The registry tests exercise thread-local maps cleared after loading Lua data. The service for each key delegates the borrow and collection operation to the host. A separate test updates one pose while two poses share an immutable skeleton.
 
@@ -110,25 +110,25 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 62.48% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in one library, `libm`.** It left 2,511 bodies (37.52%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 62.67% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in one library, `libm`.** It left 2,498 bodies (37.33%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
-All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,140 native Blood tests with Clang 19. Separate fixtures passed 115 tests covering iterators (60), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding (2), matrix indexing (1) and JSON reader construction (1). Nine negative cases trapped as expected, including integer overflow and out-of-bounds pixel access.
+All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,176 native Blood tests with Clang 19. Separate fixtures passed 115 tests covering iterators (60), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding (2), matrix indexing (1) and JSON reader construction (1). Nine negative cases trapped as expected, including integer overflow and out-of-bounds pixel access.
 
 | Library | Active bodies | Generated | Blocked | Generated share | Native tests passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 900 | 437 | 67.31% | 443 |
-| imageproc | 504 | 216 | 288 | 42.86% | 90 |
+| Rust | 1,337 | 906 | 431 | 67.76% | 458 |
+| imageproc | 504 | 217 | 287 | 43.06% | 90 |
 | itertools | 914 | 448 | 466 | 49.02% | 51 |
 | itoa | 26 | 6 | 20 | 23.08% | 1 |
 | ryu | 40 | 28 | 12 | 70.00% | 1 |
 | regex | 311 | 174 | 137 | 55.95% | 67 |
-| log | 81 | 59 | 22 | 72.84% | 23 |
-| json | 1,009 | 662 | 347 | 65.61% | 594 |
+| log | 81 | 60 | 21 | 74.07% | 23 |
+| json | 1,009 | 667 | 342 | 66.11% | 615 |
 | image | 1,441 | 659 | 782 | 45.73% | 228 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **4,181** | **2,511** | **62.48%** | **2,140** |
+| **Total** | **6,692** | **4,194** | **2,498** | **62.67%** | **2,176** |
 
-The ten translations took 45.33 seconds in sequence. The native test commands took 32.02 seconds with fresh databases. The Python suite ran in parallel during part of the measurement. All 4,168 source signatures and 755 implementation declarations from `dfdf71c` match. Four new bodies operate on nested boolean arrays. Eight more serialize JSON strings, characters and unit variants. The generic `ImageBuffer::deref` returns every sample in the container, including any beyond the image dimensions. In `image`, a generic `Deref` implementation for `Vec<T>` replaces the byte-only implementation and supports `ImageBuffer::from_vec` with an associated subpixel type. The regex byte replacement trait now requires both `no_expansion` and `replace_append`. The standalone `no_expansion` body for byte slices is available, but the driver cannot generate a complete trait implementation for them yet.
+The ten translations took 21.10 seconds in sequence. The native test commands took 24.11 seconds with fresh databases. The Python suite ran in parallel during part of the measurement. All 4,181 source signatures and 755 implementation declarations from `e608563` match. The 13 additions include numeric parsing in postfix expressions, projected pixel callbacks and mutable hashers in JSON and log. The hash tests invoke the generic methods directly and compare the sequence of writes with Rust. The generic `ImageBuffer::deref` returns every sample in the container, including any beyond the image dimensions. In `image`, a generic `Deref` implementation for `Vec<T>` replaces the byte-only implementation and supports `ImageBuffer::from_vec` with an associated subpixel type. The regex byte replacement trait now requires both `no_expansion` and `replace_append`. The standalone `no_expansion` body for byte slices is available, but the driver cannot generate a complete trait implementation for them yet.
 
 The partition fixture compares both 64-bit words with Rust for six inputs up to 500. Indexed updates evaluate the right operand first and check each index before evaluating the next. The log fixtures compare the initial ranges of both iterators. Separate tests consume opaque iterators with captureless closures, exercise early exit and verify interleaved calls to `next` on two distinct closures. A panic on the second call and an unwrap on an absent value trap in the corresponding functions.
 

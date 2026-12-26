@@ -182,6 +182,7 @@ pub fn borrowed_loop_n(left: u64) -> u64 {
                 "fail_inside_n",
                 "manual_next_n",
                 "direct_count_n",
+                "default_count_n",
                 "direct_size_hint_n",
                 "pair_loop_n",
                 "payload_loop_n",
@@ -190,7 +191,6 @@ pub fn borrowed_loop_n(left: u64) -> u64 {
                 self.assertIsNone(functions[name]["todo"], name)
             self.assertCountEqual(report["verified_symbols"], positive)
             self.assertEqual(report["verified_samples"], 40 * len(positive))
-            self.assertEqual(functions["default_count_n"]["todo"], "iterator source DefaultCounter")
             self.assertTrue(functions["borrowed_loop_n"]["todo"])
             check = subprocess.run(
                 ["blood", "check"], cwd=port, capture_output=True, text=True

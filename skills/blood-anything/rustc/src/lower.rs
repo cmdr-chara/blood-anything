@@ -8362,8 +8362,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         let ty::Adt(def, _) = self.check.expr_ty(index).kind() else {
             return false;
         };
-        use crate::LangItem::{Range, RangeFrom, RangeTo, RangeToInclusive};
-        [Range, RangeFrom, RangeTo, RangeToInclusive]
+        use crate::LangItem::{Range, RangeFrom, RangeInclusiveStruct, RangeTo, RangeToInclusive};
+        [Range, RangeFrom, RangeInclusiveStruct, RangeTo, RangeToInclusive]
             .iter()
             .any(|&item| self.tcx.is_lang_item(def.did(), item))
     }
@@ -8508,6 +8508,30 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         index: &'tcx Expr<'tcx>,
         source: String,
     ) -> Code {
+        if let E::Call(fun, [lo, hi]) = index.kind
+            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+            && self.tcx.is_lang_item(id, crate::LangItem::RangeInclusiveNew)
+            && self.check.expr_ty(lo) == self.tcx.types.usize
+            && self.check.expr_ty(hi) == self.tcx.types.usize
+        {
+            if !matches!(base.kind, E::Path(_)) {
+                return Err("inclusive slice base".into());
+            }
+            let n = index.hir_id.local_id.as_u32();
+            let start = self.unique_local(format!("baSliceStart{n}"));
+            let end = self.unique_local(format!("baSliceEnd{n}"));
+            // A plain base has no evaluation effect, so delaying it until the
+            // slice expression preserves Rust's base-then-bounds order while
+            // keeping the borrowed view tied to the owner rather than to a
+            // block-local copy.
+            return Ok(block(&[
+                format!("let {start}: u64 = {}", self.expr(lo)?),
+                format!("let {end}: u64 = {}", self.expr(hi)?),
+                format!("assert {end} < {source}.len()"),
+                format!("assert {start} <= ({end}) + 1u64"),
+                format!("{source}[{start}..({end}) + 1u64]"),
+            ]));
+        }
         let E::Struct(_, fields, hir::StructTailExpr::None) = index.kind else {
             let adjusted_base = self.check.expr_ty_adjusted(base);
             let view_base = crate::types::shared_slice(self.check.expr_ty(base))
@@ -9599,10 +9623,33 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 if let E::Let(local) = cond.kind
                     && result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() =>
             {
+                let parsed_ok = match local.pat.kind {
+                    PatKind::TupleStruct(ref path, ..) => self
+                        .check
+                        .qpath_res(path, local.pat.hir_id)
+                        .opt_def_id()
+                        .is_some_and(|ctor| {
+                            self.tcx
+                                .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultOk)
+                        }),
+                    _ => false,
+                };
                 let subject = if let Some(subject) =
                     self.integer_try_from_unobserved(local.init, local.pat)?
                 {
                     subject
+                } else if parsed_ok && let Some(parsed) = self.parse_number(local.init)? {
+                    let ok_ty = result_parts(self.tcx, self.check.expr_ty(local.init))
+                        .map(|pair| pair.0)
+                        .ok_or("parse Result shape")?;
+                    let ok = self.ty(ok_ty)?;
+                    let payload = self.unique_local(format!(
+                        "baParseOk{}",
+                        local.init.hir_id.local_id.as_u32()
+                    ));
+                    format!(
+                        "match {parsed} {{ .Some({payload}) => std.Result<{ok}, ()>.Ok({payload}), .None => std.Result<{ok}, ()>.Err(()) }}"
+                    )
                 } else {
                     self.capture_result(local.init)?
                 };
@@ -11017,6 +11064,15 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             E::InlineAsm(asm) => self
                 .pure_float_asm(asm)?
                 .ok_or_else(|| "unsupported inline assembly".into()),
+            E::Closure(closure)
+                if self.tcx.closure_captures(closure.def_id).is_empty()
+                    && matches!(self.check.expr_ty_adjusted(e).kind(), ty::FnPtr(..)) =>
+            {
+                // Rust coerces a non-capturing closure to a function pointer.
+                // Blood function values are first-class, so the literal can be
+                // stored and called without capturing or cloning any state.
+                self.closure_literal(e, None)
+            }
             E::Closure(_) => Err("escaping closure".into()),
             _ => Err(format!(
                 "unsupported expression at {}",

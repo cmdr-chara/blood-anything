@@ -2035,9 +2035,8 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
     }
 
     // Render a parametric trait dispatch discovered inside dependency MIR.
-    // This is deliberately limited to operations whose Rust ABI has only
-    // shared/read inputs: mutable trait receivers need write-through
-    // ownership that a value-level inline cannot represent.
+    // Only the MIR machine can carry a single mutable caller place
+    // through dispatch. Value-level inlining accepts shared inputs.
     fn mir_trait_operation(
         &mut self,
         method: DefId,
@@ -2057,9 +2056,15 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         let implementor_ty = method_args.type_at(0);
         // A Rust predicate alone does not ensure a matching Blood
         // operation, e.g. the built-in Ord bound carries no synthetic impl.
-        if let ty::Param(param) = implementor_ty.kind()
-            && !self.lower.program.functions[&self.lower.key].traits.contains(&(owner, param.index))
-        {
+        let hidden_param_bound = matches!(implementor_ty.kind(), ty::Param(param)
+            if !self.lower.program.functions[&self.lower.key].traits.contains(&(owner, param.index)));
+        // A hidden associated-type trait cannot be written exactly from this
+        // use alone: Iterator::size_hint, for example, does not determine the
+        // Item parameter of Blood's all-or-nothing Iterator witness. Such a
+        // use may still fall back to an exactly resolved default body.
+        let propagate_param_bound = hidden_param_bound
+            && crate::types::associated_types(self.tcx(), owner).is_empty();
+        if hidden_param_bound && !propagate_param_bound {
             return Ok(None);
         }
         if !self.mir_trait_bound_proven(owner, implementor_ty) {
@@ -2116,9 +2121,24 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             .tcx()
             .instantiate_bound_regions_with_erased(raw_sig.skip_normalization());
         if sig.inputs().len() != inputs.len()
-            || sig.inputs().iter().any(|input| {
-                matches!(input.kind(), ty::Ref(_, _, hir::Mutability::Mut))
-                    || input.is_raw_ptr()
+            || sig.inputs().iter().any(|input| input.is_raw_ptr())
+        {
+            return Ok(None);
+        }
+        let mutable_inputs: Vec<usize> = sig
+            .inputs()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, input)| {
+                matches!(input.kind(), ty::Ref(_, _, hir::Mutability::Mut)).then_some(index)
+            })
+            .collect();
+        // Machine mode already represents the sole mutable input as a stable
+        // caller place, so a trait operation can write through that same
+        // place. Structured/value mode has no write-through owner.
+        if mutable_inputs.len() > 1
+            || mutable_inputs.iter().any(|&index| {
+                !self.machine || !matches!(inputs[index].shape, MirShape::MutablePlace)
             })
         {
             return Ok(None);
@@ -2136,7 +2156,8 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         };
         let mut params = Vec::new();
         for (index, input) in identity_sig.inputs().iter().enumerate() {
-            params.push(format!("arg{index}: {}", render_ty(*input)?));
+            let mode = if mutable_inputs.contains(&index) { "mut " } else { "" };
+            params.push(format!("{mode}arg{index}: {}", render_ty(*input)?));
         }
         let result = render_ty(identity_sig.output())?;
         let method_symbol = self.tcx().item_name(method);
@@ -2194,7 +2215,14 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         let output_self = sig.output().peel_refs() == implementor_ty;
         let values = inputs
             .iter()
-            .map(|input| input.text.as_str())
+            .enumerate()
+            .map(|(index, input)| {
+                if mutable_inputs.contains(&index) {
+                    format!("mut {}", input.text)
+                } else {
+                    input.text.clone()
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let call = if !input_self && output_self {
@@ -2204,6 +2232,17 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         } else {
             return Ok(None);
         };
+        if propagate_param_bound {
+            // The use was hidden inside dependency MIR, so the HIR scan did
+            // not know this caller signature needs the witness. rustc proves
+            // the same bound in the caller environment; record it for the
+            // post-lowering propagation pass, which writes it into the
+            // signature before the package is typechecked.
+            self.lower
+                .propagated_refs
+                .borrow_mut()
+                .push(ty::TraitRef::new(self.tcx(), owner, [implementor_ty]));
+        }
         Ok(Some(MirValue {
             text: call,
             ty: output_ty,

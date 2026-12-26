@@ -383,16 +383,20 @@ fn callable<'tcx>(
         .iter()
         .map(|ty| !ty.is_ref() && !types.is_copy(ty.peel_refs()))
         .collect();
+    // FnMut and FnOnce may carry mutable or consumed state. Their
+    // projected returns require the dedicated forwarding path below.
+    let shared = kinds.contains(&ty::ClosureKind::Fn);
     let callable_type = |ty: ty::Ty<'tcx>| {
-        // An owned iterator item uses the same projected type as the
-        // witness. Its calling convention above still consumes the item.
+        // An associated projection uses the same synthetic type as the
+        // witness that the signature scan declares for this function.
         let inner = match ty.kind() {
             ty::Ref(_, inner, hir::Mutability::Not) => *inner,
             _ => ty,
         };
         if let ty::Alias(_, alias) = inner.kind()
             && let ty::AliasTyKind::Projection { def_id } = alias.kind
-            && (ty.is_ref()
+            && (shared
+                || ty.is_ref()
                 || tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)
                 || (tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tcx.parent(def_id))
                     && tcx.item_name(def_id).as_str() == "Item"))
@@ -413,7 +417,7 @@ fn callable<'tcx>(
             callable_type(*ty).map(|ty| if *consume { format!("move {ty}") } else { ty })
         })
         .collect::<Result<Vec<_>, _>>();
-    let output = types.blood(output);
+    let output = if shared { callable_type(output) } else { types.blood(output) };
     let (inputs, output) = match (inputs, output) {
         (Ok(inputs), Ok(output)) => (inputs.join(", "), output),
         (Err(error), _) | (_, Err(error)) => {
@@ -427,6 +431,28 @@ fn callable<'tcx>(
         text: format!("({inputs}) -> {output}"),
         moves,
     }))
+}
+
+// A type that also appears inside Self or another argument still needs
+// its own name, so only whole parameters can be replaced.
+fn whole_parameter(sig: ty::FnSig<'_>, index: u32) -> bool {
+    let is = |t: Ty<'_>| matches!(t.kind(), ty::Param(p) if p.index == index);
+    let within = |t: Ty<'_>| t.walk().filter_map(|arg| arg.as_type()).any(is);
+    sig.inputs().iter().any(|&t| is(t))
+        && sig.inputs().iter().all(|&t| is(t) || !within(t))
+        && !within(sig.output())
+}
+
+fn callable_parameter<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &hir::Body<'tcx>,
+    sig: ty::FnSig<'tcx>,
+    index: u32,
+) -> bool {
+    whole_parameter(sig, index)
+        || (!sig.output().walk().filter_map(|arg| arg.as_type()).any(
+            |t| matches!(t.kind(), ty::Param(p) if p.index == index),
+        ) && invokes_param(tcx, body, index))
 }
 
 fn invokes_param<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> bool {
@@ -991,7 +1017,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
             return;
         }
         match expr.kind {
-            hir::ExprKind::MethodCall(_, receiver, _, _) => {
+            hir::ExprKind::MethodCall(_, receiver, args, _) => {
                 if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
                     && let Some(tr) = self.tcx.trait_of_assoc(method)
                 {
@@ -1008,6 +1034,27 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         }
                     } else {
                         self.record(ty, tr);
+                    }
+                    if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
+                        && matches!(
+                            self.tcx.item_name(method).as_str(),
+                            "min_by_key" | "max_by_key"
+                        )
+                        && let [callback] = args
+                    {
+                        let key = match *self.check.expr_ty(callback).kind() {
+                            ty::Closure(_, parts) => {
+                                Some(parts.as_closure().sig().skip_binder().output())
+                            }
+                            _ => None,
+                        };
+                        if let Some(key) = key
+                            && let ty::Param(param) = key.peel_refs().kind()
+                        {
+                            // The terminal compares cached keys even though no
+                            // comparison appears syntactically in the caller.
+                            self.comparisons.insert(param.index);
+                        }
                     }
                     if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
                         && self.tcx.item_name(method).as_str() == "cycle"
@@ -1217,6 +1264,39 @@ fn needed_trait_uses<'tcx>(
             .liberate_late_bound_regions(id, tcx.fn_sig(id).instantiate_identity().skip_norm_wip());
         for ty in sig.inputs_and_output.iter() {
             for part in ty.walk().filter_map(|arg| arg.as_type()) {
+                if let ty::Alias(_, alias) = part.kind()
+                    && let ty::AliasTyKind::Projection { def_id } = alias.kind
+                    && let ty::Param(param) = alias.args.type_at(0).kind()
+                {
+                    scan.uses.insert((tcx.parent(def_id), param.index));
+                }
+            }
+        }
+        // Include projections in the signatures of callable parameters.
+        // A closure stored inside an adaptor retains its own generic type and
+        // does not impose a new witness requirement on the constructor.
+        for clause in tcx.param_env(id).caller_bounds() {
+            let (receiver, signature_ty) = if let Some(bound) = clause.as_trait_clause()
+                && let bound = bound.skip_binder()
+                && tcx.fn_trait_kind_from_def_id(bound.def_id()).is_some()
+            {
+                (bound.self_ty(), bound.trait_ref.args.type_at(1))
+            } else if let Some(bound) = clause.as_projection_clause()
+                && let bound = bound.skip_binder()
+                && tcx.is_lang_item(tcx.parent(bound.def_id()), crate::LangItem::FnOnce)
+                && let Some(result) = bound.term.as_type()
+            {
+                (bound.projection_term.self_ty(), result)
+            } else {
+                continue;
+            };
+            let ty::Param(callback) = receiver.kind() else {
+                continue;
+            };
+            if !callable_parameter(tcx, body, sig, callback.index) {
+                continue;
+            }
+            for part in signature_ty.walk().filter_map(|arg| arg.as_type()) {
                 if let ty::Alias(_, alias) = part.kind()
                     && let ty::AliasTyKind::Projection { def_id } = alias.kind
                     && let ty::Param(param) = alias.args.type_at(0).kind()
@@ -2190,24 +2270,13 @@ impl<'tcx> Function<'tcx> {
                 }
             }
         }
-        // A type that also appears inside Self or another argument still needs
-        // its own name, so only whole parameters can be replaced.
-        let whole = |index: u32| {
-            let is = |ty: ty::Ty<'tcx>| matches!(ty.kind(), ty::Param(p) if p.index == index);
-            let within = |ty: ty::Ty<'tcx>| ty.walk().filter_map(|arg| arg.as_type()).any(is);
-            sig.inputs().iter().any(|&ty| is(ty))
-                && sig.inputs().iter().all(|&ty| is(ty) || !within(ty))
-                && !within(sig.output())
-        };
+        let whole = |index| whole_parameter(sig, index);
         for i in 0..generics.count() {
             let param = generics.param_at(i, tcx);
             match param.kind {
                 ty::GenericParamDefKind::Type { .. } if key.args.is_some() => (),
                 ty::GenericParamDefKind::Type { .. }
-                    if (invokes_param(tcx, body, param.index) || whole(param.index))
-                        && !sig.output().walk().filter_map(|arg| arg.as_type()).any(
-                            |ty| matches!(ty.kind(), ty::Param(part) if part.index == param.index),
-                        )
+                    if callable_parameter(tcx, body, sig, param.index)
                         && let Some(callable) = callable(types, id, param)? =>
                 {
                     self.callables.insert(param.index, callable);
@@ -3499,9 +3568,9 @@ pub struct Program<'tcx> {
     pub std_to_string_impls:
         std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String)>>,
     // Concrete integer Range implementors whose Iterator cursor is the exact
-    // half-open tuple representation: (trait, implementor, item).
+    // half-open tuple representation: (trait, implementor, item, default reductions).
     pub std_range_iterator_impls:
-        std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String, String)>>,
+        std::cell::RefCell<Vec<(DefId, String, String, bool)>>,
     // Dependency-crate impls required by concrete instantiations:
     // (trait, impl block, self type).
     pub cross_impls:
@@ -3755,18 +3824,36 @@ impl<'tcx> Program<'tcx> {
     // instantiates it for a concrete local implementor must prove that every
     // operation row needed by that witness has a compatible body. Otherwise
     // the emitted package would typecheck only until the caller was used.
+    pub fn range_iterator_operation_supported(
+        &self,
+        operation: &Operation<'tcx>,
+        item: &str,
+        reductions_safe: bool,
+    ) -> bool {
+        let tcx = self.types.tcx;
+        tcx.is_lang_item(operation.method, crate::LangItem::IteratorNext)
+            || (reductions_safe
+                && tcx.item_name(operation.method).as_str() == "sum"
+                && operation.result == item)
+    }
+
     fn concrete_local_witness_supported(&self, owner: DefId, actual: Ty<'tcx>) -> bool {
-        // The synthesized range implementation can only supply next. Every
-        // operation in the package is part of the same Blood trait, including
-        // requirements introduced by unrelated generic users.
         if self.types.tcx.lang_items().iterator_trait() == Some(owner)
             && self.types.integer_range(actual)
         {
+            let Ok(implementor) = self.types.blood(actual) else {
+                return false;
+            };
+            let ranges = self.std_range_iterator_impls.borrow();
+            let Some((_, _, item, reductions)) = ranges.iter().find(|(_, name, _, _)| *name == implementor) else {
+                return false;
+            };
+            // All users contribute methods to a single Blood trait.
             return self.functions.values()
                 .filter(|f| f.todo.is_none())
                 .flat_map(|f| &f.operations)
                 .filter(|op| op.owner == owner)
-                .all(|op| self.types.tcx.is_lang_item(op.method, crate::LangItem::IteratorNext));
+                .all(|op| self.range_iterator_operation_supported(op, item, *reductions));
         }
         let Some((imp, implementor_ty)) = self.concrete_local_witness(owner, actual) else {
             return false;
@@ -6222,20 +6309,20 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         if tcx.crate_name(id.krate).as_str() == "core"
             && tcx.is_lang_item(id, crate::LangItem::Iterator)
-            && operations.values().all(|op| tcx.is_lang_item(op.method, crate::LangItem::IteratorNext))
         {
             let mut seen = std::collections::HashSet::new();
-            for (owner, implementor, item) in program.std_range_iterator_impls.borrow().iter() {
-                if *owner != id || !seen.insert((implementor.clone(), item.clone())) {
+            for (owner, implementor, item, reductions) in program.std_range_iterator_impls.borrow().iter() {
+                if *owner != id
+                    || !operations.values().all(|op| program.range_iterator_operation_supported(op, item, *reductions))
+                    || !seen.insert((implementor.clone(), item.clone())) {
                     continue;
                 }
                 if operations.is_empty() {
                     definitions.push(format!("impl {name}<{item}> for {implementor} {{}}"));
                     continue;
                 }
-                definitions.push(format!(
-                    "impl {name}<{item}> for {implementor} {{
-    fn next(mut arg0: Self) -> Option<{item}> {{
+                let next = format!(
+                    "fn next(mut arg0: Self) -> Option<{item}> {{
         let baRangeNext: {item} = arg0.0
         if baRangeNext < arg0.1 {{
             arg0.0 += 1
@@ -6243,8 +6330,38 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }} else {{
             Option<{item}>.None
         }}
-    }}
-}}"
+    }}"
+                );
+                let mut methods = Vec::new();
+                for operation in operations.values() {
+                    if tcx.is_lang_item(operation.method, crate::LangItem::IteratorNext) {
+                        methods.push(next.clone());
+                        continue;
+                    }
+                    // Integer Sum::sum is iter.fold(0, |a, b| a + b). The
+                    // registration checked that this Range impl overrides neither
+                    // fold nor try_fold, so a loop over next is the same reduction.
+                    let accumulate = if tcx.sess.overflow_checks() {
+                        "baSumAcc += baRangeNext"
+                    } else {
+                        "baSumAcc = baSumAcc.wrapping_add(baRangeNext)"
+                    };
+                    methods.push(format!(
+                        "{} {{
+        let baSumAcc: {item} = 0
+        while arg0.0 < arg0.1 {{
+            let baRangeNext: {item} = arg0.0
+            arg0.0 += 1
+            {accumulate}
+        }}
+        baSumAcc
+    }}",
+                        operation.declaration
+                    ));
+                }
+                definitions.push(format!(
+                    "impl {name}<{item}> for {implementor} {{\n    {}\n}}",
+                    methods.join("\n    ")
                 ));
             }
         }
