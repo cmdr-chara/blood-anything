@@ -5400,8 +5400,9 @@ fn regex_builders() {
             println!("test \"{} syntax configuration\" {{", $prefix);
             println!("    let cfg = Ext_regex_automata__util__syntax__Config {{ {initial} }}");
             println!(
-                "    let b = {} {{ builder: BuilderView {{ pats: [\"a+\"], syntaxc: cfg }} }}",
-                $view
+                "    let b = {} {{ builder: BuilderView {{ pats: [\"a+\"], metac: {}, syntaxc: cfg }} }}",
+                $view,
+                regex_test_meta_config_expr()
             );
             macro_rules! set {
                 ($field:ident, $value:expr) => {{
@@ -5592,6 +5593,41 @@ fn regex_capture_names() {
 }
 
 
+fn regex_test_meta_config_expr() -> &'static str {
+    "Ext_regex_automata__meta__ConfigView { match_kind: .None, utf8_empty: .None, autopre: .None, which_captures: .None, nfa_size_limit: .None, onepass_size_limit: .None, hybrid_cache_capacity: .None, hybrid: .None, dfa: .None, dfa_size_limit: .None, dfa_state_limit: .None, onepass: .None, backtrack: .None, byte_classes: .None, line_terminator: .None, pool_capacity: .None }"
+}
+
+fn regex_test_meta_expr(pattern_len: usize) -> String {
+    let props = if pattern_len == 0 {
+        "[]".to_owned()
+    } else {
+        let items = (0..pattern_len)
+            .map(|_| "prop.clone()")
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("[{items}]")
+    };
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{{\n        let config = {}\n",
+        regex_test_meta_config_expr()
+    ));
+    out.push_str("        let look = Ext_regex_syntax__hir__LookSet { bits: 0 }\n");
+    out.push_str("        let prop = Ext_regex_syntax__hir__Properties { field0: std.Box.new(Ext_regex_syntax__hir__PropertiesI { minimum_len: .None, maximum_len: .None, look_set: look, look_set_prefix: look, look_set_suffix: look, look_set_prefix_any: look, look_set_suffix_any: look, utf8: true, explicit_captures_len: 0u64, static_explicit_captures_len: .None, literal: false, alternation_literal: false }) }\n");
+    out.push_str(&format!("        let info = Ext_regex_automata__meta__regex__RegexInfoView {{ field0: Ext_regex_automata__meta__regex__RegexInfoIView {{ config: config, props: {props}, props_union: prop }} }}\n"));
+    out.push_str("        Ext_regex_automata__meta__RegexView { imp: Ext_regex_automata__meta__regex__RegexIView { info: info } }\n    }");
+    out
+}
+
+fn regex_test_splitn_expr(limit: usize) -> String {
+    let meta = regex_test_meta_expr(1);
+    let input = "Ext_regex_automata__InputView { span: Ext_regex_automata__Span { start: 0, end: 0 }, anchored: Ext_regex_automata__Anchored.No, earliest: false }";
+    let searcher = format!("Ext_regex_automata__util__iter__SearcherView {{ input: {input}, last_match_end: .None }}");
+    let finder = format!("Ext_regex_automata__meta__FindMatchesView {{ re: {meta}, it: {searcher} }}");
+    let splits = format!("Ext_regex_automata__meta__SplitView {{ finder: {finder}, last: 0 }}");
+    format!("Ext_regex_automata__meta__SplitNView {{ splits: {splits}, limit: {limit}u64 }}")
+}
+
 fn regexset_patterns() {
     macro_rules! emit_patterns {
         ($set:expr, $expected:expr, $kind:literal, $view:literal, $case:expr) => {{
@@ -5599,6 +5635,8 @@ fn regexset_patterns() {
             let expected: &[&str] = $expected;
             let actual: Vec<&str> = set.patterns().iter().map(String::as_str).collect();
             assert_eq!(actual, expected);
+            assert_eq!(set.len(), expected.len());
+            assert_eq!(set.is_empty(), expected.is_empty());
             let rendered = actual
                 .iter()
                 .map(|pattern| format!("{pattern:?}"))
@@ -5606,7 +5644,18 @@ fn regexset_patterns() {
                 .join(", ");
             let prefix = concat!("regexset__", $kind, "__RegexSet_patterns");
             println!("test \"regexset patterns {} {}\" {{", $kind, $case);
-            println!("    let set = {} {{ patterns: [{}] }}", $view, rendered);
+            let meta = regex_test_meta_expr(actual.len());
+            println!("    let set = {} {{ meta: {}, patterns: [{}] }}", $view, meta, rendered);
+            let len_prefix = concat!("regexset__", $kind, "__RegexSet_len");
+            let empty_prefix = concat!("regexset__", $kind, "__RegexSet_is_empty");
+            println!(
+                "    assert {len_prefix}(set) == {}u64",
+                actual.len()
+            );
+            println!(
+                "    assert {empty_prefix}({{ let effect = set.clone(); effect }}) == {}",
+                actual.is_empty()
+            );
             println!(
                 "    assert {prefix}(set).len() == {}u64",
                 actual.len()
@@ -5649,6 +5698,45 @@ fn regexset_patterns() {
     );
 }
 
+
+fn regex_splitn_size_hint() {
+    macro_rules! emit {
+        ($re:expr, $haystack:expr, $kind:literal, $view:literal, $case:expr) => {{
+            let re = $re;
+            for (index, limit) in [0usize, 1, 3].iter().enumerate() {
+                let oracle = re.splitn($haystack, *limit);
+                assert_eq!(oracle.size_hint(), (0, Some(*limit)));
+                let inner = regex_test_splitn_expr(*limit);
+                let prefix = concat!("regex__", $kind, "__SplitN__r___h__size_hint");
+                println!("test \"regex splitn size hint {} {} {}\" {{", $kind, $case, index);
+                println!("    let it = {} {{ it: {} }}", $view, inner);
+                println!(
+                    "    assert {prefix}(it) == (0u64, Option<u64>.Some({}u64))",
+                    limit
+                );
+                println!(
+                    "    assert {prefix}({{ let effect = it.clone(); effect }}) == (0u64, Option<u64>.Some({}u64))",
+                    limit
+                );
+                println!("}}");
+            }
+        }};
+    }
+    emit!(
+        regex::Regex::new("a+").unwrap(),
+        "aa",
+        "string",
+        "SplitN_2View",
+        0
+    );
+    emit!(
+        regex::bytes::Regex::new("a+").unwrap(),
+        b"aa",
+        "bytes",
+        "SplitNView",
+        1
+    );
+}
 
 fn regex_capture_accessors() {
     fn nonmax(value: usize) -> String {
@@ -7331,6 +7419,7 @@ fn main() {
             regexset_patterns();
             regex_capture_accessors();
             regex_subcapture_iterator_state();
+            regex_splitn_size_hint();
             regex_replacer_ref_forwarding();
             regex_cow_snapshots();
             typed_witness::regex();
