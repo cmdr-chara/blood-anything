@@ -3563,9 +3563,9 @@ pub struct Program<'tcx> {
     pub std_to_string_impls:
         std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String)>>,
     // Concrete integer Range implementors whose Iterator cursor is the exact
-    // half-open tuple representation: (trait, implementor, item, default reductions safe).
+    // half-open tuple representation: (trait, self type, implementor, item, default reductions safe).
     pub std_range_iterator_impls:
-        std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String, String, bool)>>,
+        std::cell::RefCell<Vec<(rustc_span::def_id::DefId, Ty<'tcx>, String, String, bool)>>,
     // Dependency-crate impls required by concrete instantiations:
     // (trait, impl block, self type).
     pub cross_impls:
@@ -3819,7 +3819,52 @@ impl<'tcx> Program<'tcx> {
     // instantiates it for a concrete local implementor must prove that every
     // operation row needed by that witness has a compatible body. Otherwise
     // the emitted package would typecheck only until the caller was used.
+    fn range_iterator_operation_supported(
+        tcx: TyCtxt<'tcx>,
+        operation: &Operation<'tcx>,
+        item: &str,
+        reductions_safe: bool,
+    ) -> bool {
+        operation.name == "next"
+            || (reductions_safe
+                && tcx.item_name(operation.method).as_str() == "sum"
+                && operation.result == item)
+    }
+
     fn concrete_local_witness_supported(&self, owner: DefId, actual: Ty<'tcx>) -> bool {
+        let tcx = self.types.tcx;
+        let erased = tcx.erase_and_anonymize_regions(actual);
+        if let Some((item, reductions_safe)) = self
+            .std_range_iterator_impls
+            .borrow()
+            .iter()
+            .find(|(trait_owner, ty, _, _, _)| {
+                *trait_owner == owner && tcx.erase_and_anonymize_regions(*ty) == erased
+            })
+            .map(|(_, _, _, item, reductions_safe)| (item.clone(), *reductions_safe))
+        {
+            let mut seen = HashSet::new();
+            for operation in self
+                .functions
+                .values()
+                .filter(|function| function.todo.is_none())
+                .flat_map(|function| function.operations.iter())
+                .filter(|operation| operation.owner == owner)
+            {
+                if !seen.insert((operation.method, operation.name.clone(), operation.projection.map(|(item, _)| item))) {
+                    continue;
+                }
+                if !Self::range_iterator_operation_supported(
+                    tcx,
+                    operation,
+                    &item,
+                    reductions_safe,
+                ) {
+                    return false;
+                }
+            }
+            return true;
+        }
         let Some((imp, implementor_ty)) = self.concrete_local_witness(owner, actual) else {
             return false;
         };
@@ -3827,10 +3872,11 @@ impl<'tcx> Program<'tcx> {
         for operation in self
             .functions
             .values()
+            .filter(|function| function.todo.is_none())
             .flat_map(|function| function.operations.iter())
             .filter(|operation| operation.owner == owner)
         {
-            if !seen.insert((operation.method, operation.projection.map(|(item, _)| item))) {
+            if !seen.insert((operation.method, operation.name.clone(), operation.projection.map(|(item, _)| item))) {
                 continue;
             }
             let key = self.witness_key(operation, imp, implementor_ty);
@@ -6276,7 +6322,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 .any(|operation| operation.name == "next")
         {
             let mut seen = std::collections::HashSet::new();
-            for (owner, implementor, item, reductions_safe) in
+            for (owner, _, implementor, item, reductions_safe) in
                 program.std_range_iterator_impls.borrow().iter()
             {
                 if *owner != id || !seen.insert((implementor.clone(), item.clone())) {
@@ -6309,13 +6355,18 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     // Integer Sum::sum is iter.fold(0, |a, b| a + b). The
                     // registration checked that this Range impl overrides neither
                     // fold nor try_fold, so a loop over next is the same reduction.
+                    let accumulate = if tcx.sess.overflow_checks() {
+                        "baSumAcc += baRangeNext"
+                    } else {
+                        "baSumAcc = baSumAcc.wrapping_add(baRangeNext)"
+                    };
                     methods.push(format!(
                         "{} {{
         let baSumAcc: {item} = 0
         while arg0.0 < arg0.1 {{
             let baRangeNext: {item} = arg0.0
             arg0.0 += 1
-            baSumAcc += baRangeNext
+            {accumulate}
         }}
         baSumAcc
     }}",

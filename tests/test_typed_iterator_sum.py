@@ -30,6 +30,16 @@ pub fn twice(mut xs: impl Iterator<Item = u32>) -> u32 {
     let a = xs.next().unwrap();
     a + xs.sum::<u32>()
 }
+pub fn twice_ufcs(mut xs: impl Iterator<Item = u32>) -> u32 {
+    let a = Iterator::next(&mut xs).unwrap();
+    a + xs.sum::<u32>()
+}
+pub fn indirect(xs: impl Iterator<Item = u32>) -> u32 {
+    twice_ufcs(xs)
+}
+pub fn transitive() -> u32 {
+    indirect(1..4)
+}
 pub fn direct() -> Option<u32> {
     generic_first(1..4)
 }
@@ -52,18 +62,25 @@ fn main() {
     assert_eq!(direct(), Some(1));
     assert_eq!(concrete(), 6);
     assert_eq!(one_rest(), 1);
+    assert_eq!(transitive(), 6);
     assert!(std::panic::catch_unwind(|| empty_first()).is_err());
     assert!(std::panic::catch_unwind(|| overflow_u32()).is_err());
 }
 '''
 
 MIN_SOURCE = r'''
-pub fn use_min(mut xs: impl Iterator<Item = u32>) -> u32 {
-    let a = xs.next().unwrap();
-    a + xs.min().unwrap_or(0)
+pub fn first(mut xs: impl Iterator<Item = u32>) -> Option<u32> {
+    xs.next()
 }
-pub fn concrete() -> u32 {
-    use_min(1..4)
+pub fn first_range() -> Option<u32> {
+    first(2..5)
+}
+pub fn next_then_min(mut xs: impl Iterator<Item = u32>) -> u32 {
+    let x = xs.next().unwrap();
+    x + xs.min().unwrap_or(0)
+}
+pub fn min_range() -> u32 {
+    next_then_min(2..5)
 }
 '''
 
@@ -101,6 +118,9 @@ class TypedIteratorSum(unittest.TestCase):
             for name in (
                 "generic_first",
                 "twice",
+                "twice_ufcs",
+                "indirect",
+                "transitive",
                 "direct",
                 "concrete",
                 "one_rest",
@@ -128,6 +148,8 @@ test "range sum consumes only the remaining state" {
     assert one_rest() == 1
     assert twice<(u32, u32)>(move (1, 2)) == 1
     assert twice<(u32, u32)>(move (1, 4)) == 6
+    assert twice_ufcs<(u32, u32)>(move (1, 4)) == 6
+    assert transitive() == 6
     assert generic_first<(u32, u32)>(move (4, 1)) == Option<u32>.None
 }
 ''')
@@ -184,8 +206,13 @@ test "range sum overflow traps" {
             subprocess.run([*CLI, source, port], check=True)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            self.assertIsNone(items["use_min"]["todo"])
-            self.assertEqual(items["concrete"]["todo"], "range Iterator operation witness")
+            self.assertIsNone(items["first"]["todo"])
+            self.assertIsNone(items["next_then_min"]["todo"])
+            self.assertEqual(items["first_range"]["todo"], "concrete trait witness")
+            self.assertEqual(items["min_range"]["todo"], "range Iterator operation witness")
+            blood = (port / "port.blood").read_text()
+            self.assertNotIn("first<(u32, u32)>", blood)
+            self.assertNotIn("next_then_min<(u32, u32)>", blood)
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors"],
                 cwd=port,
@@ -194,6 +221,82 @@ test "range sum overflow traps" {
                 text=True,
             )
             self.assertTrue(json.loads(checked.stdout)["ok"])
+
+    def test_overflow_checks_off_uses_wrapping_sum(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            crate = root / "crate"
+            (crate / "src").mkdir(parents=True)
+            (crate / "Cargo.toml").write_text(
+                '[package]\nname = "offprobe"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                '[profile.dev]\noverflow-checks = false\n'
+            )
+            body = r'''
+pub fn twice(mut xs: impl Iterator<Item = u32>) -> u32 {
+    let a = xs.next().unwrap();
+    a + xs.sum::<u32>()
+}
+pub fn overflow_wraps() -> u32 {
+    twice(1..92683)
+}
+'''
+            (crate / "src/lib.rs").write_text(body)
+            oracle = root / "oracle.rs"
+            oracle.write_text(body + r'''
+fn main() {
+    assert_eq!(overflow_wraps(), 55607);
+}
+''')
+            binary = root / "oracle-bin"
+            subprocess.run(
+                [
+                    "rustc",
+                    "+" + TOOLCHAIN,
+                    "--edition",
+                    "2021",
+                    "-C",
+                    "overflow-checks=off",
+                    oracle,
+                    "-o",
+                    binary,
+                ],
+                check=True,
+            )
+            subprocess.run([binary], check=True)
+            port = root / "port"
+            subprocess.run([*CLI, crate / "Cargo.toml", port], check=True)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertIsNone(items["twice"]["todo"])
+            self.assertIsNone(items["overflow_wraps"]["todo"])
+            blood = (port / "port.blood").read_text()
+            self.assertIn("baSumAcc = baSumAcc.wrapping_add(baRangeNext)", blood)
+            checked = subprocess.run(
+                ["blood", "check", "--json", "--all-errors"],
+                cwd=port,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertTrue(json.loads(checked.stdout)["ok"])
+            (port / "behavior.blood").write_text('''namespace baport
+
+test "overflow checks off wraps range sum" {
+    assert overflow_wraps() == 55607
+}
+''')
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            db = root / "native" / "native.db"
+            db.parent.mkdir()
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", str(db)],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("executed=1 passed=1", result.stdout + result.stderr)
 
     def test_wide_range_sum_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

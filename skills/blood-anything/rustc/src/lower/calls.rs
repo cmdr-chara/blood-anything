@@ -2056,6 +2056,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         continue;
                     }
                     if self.register_std_range_iterator_impl(owner, actual, &function.operations)? {
+                        self.concrete_witnesses.push((owner, actual));
                         continue;
                     }
                     // A trait and implementor that both come from dependency
@@ -7950,7 +7951,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("range Iterator operation witness".into());
         }
-        let entry = (owner, implementor, item, reductions_safe);
+        let entry = (owner, actual, implementor, item, reductions_safe);
         let mut impls = self.program.std_range_iterator_impls.borrow_mut();
         if !impls.contains(&entry) {
             impls.push(entry);
