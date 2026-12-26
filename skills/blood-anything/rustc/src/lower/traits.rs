@@ -1881,7 +1881,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .map_err(|_| "generic trait operation argument".to_string())?
             } else if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
                 && self.program.types.is_partial_view(*inner)
-                && self.program.types.partial_view_snapshot_stable(*inner)
+                && self.program.types.partial_view_snapshot_stable(
+                    *inner,
+                    ty::TypingEnv::post_analysis(self.tcx, self.id),
+                )
             {
                 self.program.types.partial_view_type(*inner)?
             } else {

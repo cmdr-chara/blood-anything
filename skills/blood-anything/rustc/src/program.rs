@@ -2215,6 +2215,18 @@ impl<'tcx> Function<'tcx> {
         } else {
             self.error.is_none() && self.effects.fails.is_empty()
         };
+        // Interior mutation can make an implementation need writeback even
+        // though the Rust receiver is only shared. Blood cannot pass that
+        // mutable place through a read-borrow trait ABI; such a witness must
+        // be absent rather than type-invalid or silently weakened. A mutable
+        // trait ABI remains usable by a non-mutating implementation.
+        let mutable_compatible =
+            operation_input_parts(&operation.declaration).is_some_and(|inputs| {
+                inputs.len() == self.params.len()
+                    && inputs.iter().enumerate().all(|(index, (mode, _))| {
+                        !self.effects.mutable.contains(&index) || *mode == "mut "
+                    })
+            });
         self.todo.is_none()
             && !self.erased_borrows
             && self.output_constructor.is_none()
@@ -2224,6 +2236,7 @@ impl<'tcx> Function<'tcx> {
             && self.effects.needs.is_empty()
             && self.params.len() == operation.arg_count
             && error_matches
+            && mutable_compatible
     }
 
     fn signature(
@@ -6784,7 +6797,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         .as_ref()
                         .and_then(|inputs| inputs.get(index));
                     let operation_move = operation_input.is_some_and(|(mode, _)| *mode == "move ");
-                    let mode = if function.effects.mutable.contains(&index) {
+                    let operation_mut = operation_input.is_some_and(|(mode, _)| *mode == "mut ");
+                    let mode = if operation_mut || function.effects.mutable.contains(&index) {
                         "mut "
                     } else if operation_move
                         || (operation_input.is_none() && function.owned.contains(&index))
