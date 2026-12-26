@@ -2777,7 +2777,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if !self.plain_copy_data(input) && !self.program.types.snapshot_ref(input) {
                     return Err("position item".into());
                 }
-            } else if self.variant_predicate(f).is_none()
+            } else if !matches!(self.check.expr_ty(f).kind(), ty::FnDef(..))
                 || (name == "rposition" && !steps.is_empty())
             {
                 return Err("position predicate".into());
