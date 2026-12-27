@@ -113,7 +113,8 @@ const UNIX_PATH_JOIN: &str = "fn baUnixPathJoin(base: Vec<u8>, suffix: [u8]) -> 
 }";
 
 fn join_text(name: &str, item: &str, read: &str) -> String {
-    format!(r#"fn {name}(parts: [{item}], separator: str) -> str {{
+    format!(
+        r#"fn {name}(parts: [{item}], separator: str) -> str {{
     let text: str = ""
     let i: u64 = 0
     while i < parts.len() {{
@@ -122,7 +123,8 @@ fn join_text(name: &str, item: &str, read: &str) -> String {
         i += 1
     }}
     text
-}}"#)
+}}"#
+    )
 }
 
 const TRIM_START: &str = "fn baTrimStart(s: str) -> u64 {
@@ -196,7 +198,8 @@ const TRIM_TEXT: &str = "fn baTrimText(s: str, by: str, left: bool) -> str {
     (s[start..end]).clone()
 }";
 
-const SPLIT_ONCE_BY: &str = "fn baSplitOnceBy(s: str, last: bool, by: u32 -> bool) -> Option<(str, str)> {
+const SPLIT_ONCE_BY: &str =
+    "fn baSplitOnceBy(s: str, last: bool, by: u32 -> bool) -> Option<(str, str)> {
     let at: u64 = 0
     let start: u64 = 0
     let end: u64 = 0
@@ -314,6 +317,59 @@ const FMT_EXP: &str = r#"fn baFmtExp(mut out: str, x: f64, upper: bool) {
     let zeros = significand.trailing_zeros()
     let odd = significand >> zeros
     let binary = (if exp == 0 { 1i64 } else { exp }) - 1075 + zeros.to_i64()
+    // At a power of two the narrower lower interval can force Ryu to
+    // choose the odd upper candidate already.
+    if binary == scale - 1 && odd % 4 == 1 && digits % 2 == 0 {
+        let fives = scale
+        while fives > 0 && odd % 5 == 0 { odd /= 5; fives -= 1 }
+        if fives <= 0 { digits += 1 }
+    }
+    let mantissa: str = ""
+    std.text.push_u64(mut mantissa, digits)
+    out.push(mantissa[0..1])
+    if mantissa.len() > 1 { out.push("."); out.push(mantissa[1..]) }
+    out.push(marker)
+    std.text.push_i64(mut out, scale + mantissa.len().to_i64() - 1)
+}"#;
+
+// The f32 shortest-format proof is the same as baFmtExp, with the
+// exponent/significand widths of binary32.
+const FMT_EXP32: &str = r#"fn baFmtExp32(mut out: str, x: f32, upper: bool) {
+    if x.is_nan() { out.push("NaN"); return }
+    let bits = x.to_bits()
+    if (bits >> 31) != 0 { out.push("-") }
+    if x.is_infinite() { out.push("inf"); return }
+    let marker: str = if upper { "E" } else { "e" }
+    if x == 0.0 { out.push("0"); out.push(marker); out.push("0"); return }
+
+    let shortest: str = ""
+    std.text.push_f32_shortest(mut shortest, x.abs())
+    let digits: u64 = 0
+    let scale: i64 = 0
+    let fraction = false
+    let at: u64 = 0
+    while at < shortest.len() {
+        let c = std.text.scalar_at(shortest, at)
+        at += 1
+        if c == 101 {
+            let exponent: Option<i64> = try std.num.parse_i64(shortest[at..])
+            scale += match exponent { .Some(n) => n, .None => { assert false } }
+            break
+        }
+        if c == 46 {
+            fraction = true
+        } else {
+            digits = digits * 10 + (c - 48).to_u64()
+            if fraction { scale -= 1 }
+        }
+    }
+    while digits % 10 == 0 { digits /= 10; scale += 1 }
+    let exp = ((bits >> 23) & 255).to_i64()
+    let significand = bits & 0x007fffffu32
+    if exp != 0 { significand |= 1u32 << 23 }
+    let zeros = significand.trailing_zeros()
+    let odd = significand >> zeros
+    let binary = (if exp == 0 { 1i64 } else { exp }) - 150 + zeros.to_i64()
     // At a power of two the narrower lower interval can force Ryu to
     // choose the odd upper candidate already.
     if binary == scale - 1 && odd % 4 == 1 && digits % 2 == 0 {
@@ -1034,12 +1090,10 @@ const STABLE_ORDER: &str =
     order
 }";
 
-
 // Stable merge order for text keys. Blood str is heap-owned rather than Copy,
 // but comparisons only read the immutable bytes; the permutation is the same
 // stable order as the scalar helper.
-const STABLE_ORDER_STR: &str =
-    "fn baStableOrderStr(some: [bool], keys: [str]) -> Vec<u64> {
+const STABLE_ORDER_STR: &str = "fn baStableOrderStr(some: [bool], keys: [str]) -> Vec<u64> {
     let order: Vec<u64> = []
     for i in 0..keys.len() {
         order.push(i)
@@ -1307,6 +1361,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baParseSigned" => &[PARSE_SIGNED],
         "baParseF64" => &[PARSE_F64],
         "baFmtExp" => &[FMT_EXP],
+        "baFmtExp32" => &[FMT_EXP32],
         "baDecimal128" => &[WIDE_NEG128, DECIMAL_DIGITS, DECIMAL_128],
         "baFloatDecimal" => &[WIDE_MUL_U128, include_str!("helpers/float_decimal.blood")],
         "baParseF32" => &[PARSE_F32],
