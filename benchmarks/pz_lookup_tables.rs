@@ -88,24 +88,33 @@ fn char_vars() -> String {
 }
 
 fn radio_decompose() -> String {
-    let mut cases = vec!['A', 'a', '0', 'é', 'ß', '中', '🙂'];
+    let mut cases = Vec::new();
+    for scalar in 0u32..=0x7f {
+        cases.push(char::from_u32(scalar).expect("ASCII scalar"));
+    }
+    for scalar in [0xe9, 0xdf, 0x4e2d, 0x1f642] {
+        cases.push(char::from_u32(scalar).expect("Unicode scalar"));
+    }
     for c in '\u{c0}'..='\u{17f}' {
-        if decompose(c) != vec![c] || c.is_ascii() {
+        if decompose(c) != vec![c] {
             cases.push(c);
         }
     }
     cases.sort_unstable();
     cases.dedup();
-    let mut tests = String::from("namespace ba_pz_radio\ntest \"radio character decomposition\" {\n");
-    for c in cases {
-        let expected = decompose(c);
-        writeln!(tests, "    let out{} = decompose({}u32)", c as u32, c as u32).unwrap();
-        writeln!(tests, "    assert out{}.len() == {}u64", c as u32, expected.len()).unwrap();
-        for (index, value) in expected.iter().enumerate() {
-            writeln!(tests, "    assert out{}[{}] == {}u32", c as u32, index, *value as u32).unwrap();
+    let mut tests = String::from("namespace ba_pz_radio\n");
+    for (part, chunk) in cases.chunks(64).enumerate() {
+        writeln!(tests, "test \"radio character decomposition {part}\" {{").unwrap();
+        for &c in chunk {
+            let expected = decompose(c);
+            writeln!(tests, "    let out{} = decompose({}u32)", c as u32, c as u32).unwrap();
+            writeln!(tests, "    assert out{}.len() == {}u64", c as u32, expected.len()).unwrap();
+            for (index, value) in expected.iter().enumerate() {
+                writeln!(tests, "    assert out{}[{}] == {}u32", c as u32, index, *value as u32).unwrap();
+            }
         }
+        tests.push_str("}\n");
     }
-    tests.push_str("}\n");
     tests
 }
 
