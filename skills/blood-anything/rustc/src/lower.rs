@@ -4274,7 +4274,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             .flatten()
             .ok_or("fmt debug resolve")?;
         if !instance.def_id().is_local() {
-            return Err("fmt debug nonlocal".into());
+            return self.mir_external_debug_text(instance, ty, value);
         }
         let key = self.call_key(instance.def_id(), instance.args)?;
         let Some(function) = self.program.functions.get(&key) else {
@@ -4316,7 +4316,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             .flatten()
             .ok_or("fmt debug resolve")?;
         if !instance.def_id().is_local() {
-            return Err("fmt debug nonlocal".into());
+            let value = self.expr(arg)?;
+            return self.mir_external_debug_text(instance, recv, value);
         }
         let key = self.call_key(instance.def_id(), instance.args)?;
         self.invoke(key, &[arg], None)
