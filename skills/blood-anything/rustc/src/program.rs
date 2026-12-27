@@ -1575,8 +1575,8 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                 if let Some(method) = self.check.type_dependent_def_id(expr.hir_id) {
                     let input = self.check.expr_ty(receiver).peel_refs();
                     let output = self.check.expr_ty(expr);
-                    // Ordered set edits and map cursors depend on the key's
-                    // native ordering even without an explicit comparison.
+                    // Ordered set edits, map accesses, and ordered cursors depend
+                    // on the key's native ordering even without an explicit comparison.
                     if let ty::Adt(def, args) = input.kind()
                         && let Some(key) = args.types().next()
                         && let ty::Param(param) = key.kind()
@@ -1586,15 +1586,20 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         let set_edit = self.tcx.is_diagnostic_item(
                             rustc_span::Symbol::intern("BTreeSet"), def.did(),
                         ) && owner.is_none() && matches!(name.as_str(), "insert" | "remove");
-                        let map_cursor = self.tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did())
+                        let map_operation = self.tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did())
                             && match name.as_str() {
-                                "iter" | "keys" | "values" | "into_values" => owner.is_none(),
+                                "insert" | "remove" | "contains_key" | "get" | "get_mut"
+                                | "iter" | "keys" | "values" | "into_values" => owner.is_none(),
                                 "into_iter" => owner.is_some_and(|tr| {
                                     self.tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tr)
                                 }),
+                                "index" => owner.is_some_and(|tr| {
+                                    self.tcx.crate_name(tr.krate).as_str() == "core"
+                                        && self.tcx.item_name(tr).as_str() == "Index"
+                                }),
                                 _ => false,
                             };
-                        if set_edit || map_cursor {
+                        if set_edit || map_operation {
                             self.comparisons.insert(param.index);
                         }
                     }
@@ -1626,6 +1631,17 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                 }
             }
             hir::ExprKind::Index(base, _, _) => {
+                if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
+                    && let Some(owner) = self.tcx.trait_of_assoc(method)
+                    && self.tcx.crate_name(owner.krate).as_str() == "core"
+                    && self.tcx.item_name(owner).as_str() == "Index"
+                    && let ty::Adt(def, args) = self.check.expr_ty(base).peel_refs().kind()
+                    && self.tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did())
+                    && let Some(key) = args.types().next()
+                    && let ty::Param(param) = key.kind()
+                {
+                    self.comparisons.insert(param.index);
+                }
                 if let Some(deref) = self.tcx.lang_items().deref_trait()
                     && let ty::Param(param) = self.check.expr_ty(base).peel_refs().kind()
                     && self.check.expr_adjustments(base).iter().any(|adjustment| {

@@ -18,6 +18,7 @@ SERDE_JSON_ROOT = Path(os.environ.get("BLOOD_ANYTHING_SERDE_JSON", ROOT.parent /
 SERDE_JSON = SERDE_JSON_ROOT / "Cargo.toml"
 
 SOURCE = r"""
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 pub struct Table { map: BTreeMap<String, u32> }
@@ -96,6 +97,30 @@ impl<'a> IntoIterator for &'a TextSource {
 pub fn extend_borrowed(map: &mut BTreeMap<String, u32>, iter: &TextSource) {
     map.extend(iter)
 }
+
+pub fn generic_insert<K: Copy + Ord, V: Copy>(mut map: BTreeMap<K, V>, key: K, value: V) -> BTreeMap<K, V> {
+    map.insert(key, value);
+    map
+}
+pub fn generic_index<K: Copy + Ord, V: Copy>(map: &BTreeMap<K, V>, key: &K) -> V {
+    map[key]
+}
+pub fn generic_insert_specialized(n: u32) -> u32 {
+    let mut map = BTreeMap::new();
+    map.insert(9u32, n + 20);
+    map.insert(1u32, n);
+    let map = generic_insert(map, 5u32, n + 10);
+    map.len() as u32 + map[&1]
+}
+pub fn generic_index_specialized(n: u32) -> u32 {
+    let mut map = BTreeMap::new();
+    map.insert(9u32, n + 20);
+    map.insert(1u32, n);
+    generic_index(&map, &9)
+}
+pub fn cell_index(map: &BTreeMap<u32, Cell<u32>>, key: &u32) -> u32 {
+    map[key].get()
+}
 """
 
 
@@ -129,12 +154,17 @@ class OrderedMapCollect(unittest.TestCase):
                 "Table_from_iter",
                 "extend_plain",
                 "extend_table",
+                "generic_insert",
+                "generic_index",
+                "generic_insert_specialized",
+                "generic_index_specialized",
             ):
                 self.assertIsNone(items[name]["todo"], name)
             self.assertEqual(items["collect_custom"]["todo"], "collect target")
             self.assertEqual(items["custom_keyed"]["todo"], "ordered map from_iter item")
             self.assertEqual(items["extend_custom_key"]["todo"], "ordered map extend item")
             self.assertEqual(items["extend_borrowed"]["todo"], "ordered map extend source")
+            self.assertEqual(items["cell_index"]["todo"], "map index requires a snapshot")
             generated = (port / "port.blood").read_text()
             self.assertIn("impl BaTrait_std_iter_IntoIterator<(str, u32), TextStream> for TextSource", generated)
             self.assertIn("let baAcc", generated)
@@ -164,6 +194,13 @@ test "ordered collect direct generic" {
     assert table_extend.map == [("a", 3u32), ("b", 4u32)]
     extend_table<TextStream, TextSource>(mut table_extend, TextSource { start: 4u32 })
     assert table_extend.map == [("a", 3u32), ("b", 4u32)]
+    assert generic_insert<u32, u32>([(1u32, 2u32), (9u32, 20u32)], 5u32, 7u32) == [(1u32, 2u32), (5u32, 7u32), (9u32, 20u32)]
+    assert generic_insert<u32, u32>([(1u32, 2u32), (5u32, 7u32)], 5u32, 9u32) == [(1u32, 2u32), (5u32, 9u32)]
+    assert generic_insert<u32, u32>([], 5u32, 7u32) == [(5u32, 7u32)]
+    assert generic_index<u32, u32>([(1u32, 2u32), (5u32, 7u32), (9u32, 20u32)], 5u32) == 7u32
+    assert generic_index<u32, u32>([(1u32, 2u32), (5u32, 7u32), (9u32, 20u32)], 9u32) == 20u32
+    assert generic_insert_specialized(3u32) == 6u32
+    assert generic_index_specialized(3u32) == 23u32
 }
 """)
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
@@ -208,11 +245,18 @@ fn main() {
     let mut table_extend = Table { map: extended.clone() };
     extend_table(&mut table_extend, TextSource { start: 4 });
     println!("{} {} {}", table_extend.map.len(), table_extend.map["a"], table_extend.map["b"]);
+    let mut generic = BTreeMap::new();
+    generic.insert(9u32, 23u32);
+    generic.insert(1u32, 3u32);
+    let generic = generic_insert(generic, 5u32, 13u32);
+    println!("{} {} {}", generic.len(), generic[&1], generic[&5]);
+    println!("{}", generic_index(&generic, &9));
+    println!("{} {}", generic_insert_specialized(3), generic_index_specialized(3));
 }
 """)
             binary = root / "oracle-bin"
             subprocess.run(["rustc", "--edition", "2024", oracle, "-o", binary], check=True, capture_output=True)
-            self.assertEqual(subprocess.check_output([binary], text=True), "2 3\n2 3\n23 24 2 0\n3 4 0 3 4\n3 4\n2 3 4\n")
+            self.assertEqual(subprocess.check_output([binary], text=True), "2 3\n2 3\n23 24 2 0\n3 4 0 3 4\n3 4\n2 3 4\n3 3 13\n23\n6 23\n")
 
             check = subprocess.run(
                 ["blood", "--db", str(root / "check-db"), "check", "--json", "--all-errors", "port.blood"],
