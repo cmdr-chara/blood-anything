@@ -3646,6 +3646,7 @@ mod pz_display;
 mod pz_slice_ends;
 mod pz_lookup_tables;
 mod pz_anim_events;
+mod pz_clipper_proof;
 #[path = "pz_worldmap.rs"]
 mod worldmap_probe;
 
@@ -4055,6 +4056,7 @@ fn main() -> std::io::Result<()> {
     pz_slice_ends::generate(output)?;
     pz_lookup_tables::generate(output)?;
     pz_anim_events::generate(output)?;
+    pz_clipper_proof::generate(output)?;
     worldmap_probe::generate(output)?;
     optional_vectors(output)?;
     cached_revision(output)?;
