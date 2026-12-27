@@ -486,13 +486,43 @@ impl<'tcx> Lower<'_, 'tcx> {
     pub(super) fn clone_witness(&mut self) -> Option<String> {
         let owner = self.tcx.lang_items().clone_trait()?;
         let method = self.tcx.lang_items().clone_fn()?;
+        self.register_clone(owner, method, "clone_op", "arg0: Self", "Self", 1)
+    }
+
+    pub(super) fn clone_from_witness(&mut self) -> Option<String> {
+        let owner = self.tcx.lang_items().clone_trait()?;
+        let method = self
+            .tcx
+            .associated_items(owner)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "clone_from")?
+            .def_id;
+        self.register_clone(
+            owner,
+            method,
+            "clone_from",
+            "mut arg0: Self, arg1: Self",
+            "()",
+            2,
+        )
+    }
+
+    fn register_clone(
+        &mut self,
+        owner: DefId,
+        method: DefId,
+        name: &str,
+        args: &str,
+        result: &str,
+        arg_count: usize,
+    ) -> Option<String> {
         self.operations.push(Operation {
             owner,
             method,
-            name: "clone_op".into(),
-            declaration: "fn clone_op(arg0: Self) -> Self".into(),
-            result: "Self".into(),
-            arg_count: 1,
+            name: name.into(),
+            declaration: format!("fn {name}({args}) -> {result}"),
+            result: result.into(),
+            arg_count,
             fallible: false,
             error_value: false,
             constant: false,

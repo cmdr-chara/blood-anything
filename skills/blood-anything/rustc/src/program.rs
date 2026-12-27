@@ -165,6 +165,9 @@ pub struct Function<'tcx> {
     pub nested_traits: HashSet<DefId>,
     // Fn parameters become Blood function values.
     pub callables: HashMap<u32, Callable>,
+    // Fn stored by value in an ADT retains its own type and captured state.
+    // Map each such parameter to the element of its Fn(T, T) -> T bound.
+    pub binary_callbacks: HashMap<u32, Ty<'tcx>>,
     // Iterator parameters received as a slice of their items.
     pub streams: HashMap<u32, ty::Ty<'tcx>>,
     // std::io::Read parameters received as the bytes a bridge has read.
@@ -605,6 +608,63 @@ fn whole_parameter(sig: ty::FnSig<'_>, index: u32) -> bool {
     sig.inputs().iter().any(|&t| is(t))
         && sig.inputs().iter().all(|&t| is(t) || !within(t))
         && !within(sig.output())
+}
+
+fn stored_binary_callback<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: DefId,
+    sig: ty::FnSig<'tcx>,
+    index: u32,
+) -> Option<Ty<'tcx>> {
+    let mut element = None;
+    let mut output = None;
+    for clause in tcx.param_env(id).caller_bounds() {
+        if let Some(bound) = clause.as_trait_clause()
+            && let bound = bound.skip_binder()
+            && bound.self_ty().is_param(index)
+            && tcx.fn_trait_kind_from_def_id(bound.def_id()) == Some(ty::ClosureKind::Fn)
+        {
+            let ty::Tuple(inputs) = bound.trait_ref.args.type_at(1).kind() else {
+                return None;
+            };
+            if inputs.len() != 2
+                || inputs[0] != inputs[1]
+                || !matches!(inputs[0].kind(), ty::Param(_))
+            {
+                return None;
+            }
+            if element
+                .replace(inputs[0])
+                .is_some_and(|old| old != inputs[0])
+            {
+                return None;
+            }
+        }
+        if let Some(bound) = clause.as_projection_clause()
+            && let bound = bound.skip_binder()
+            && bound.projection_term.self_ty().is_param(index)
+            && tcx.is_lang_item(tcx.parent(bound.def_id()), crate::LangItem::FnOnce)
+        {
+            let result = bound.term.as_type()?;
+            if output.replace(result).is_some_and(|old| old != result) {
+                return None;
+            }
+        }
+    }
+    let element = element?;
+    if element != output?
+        || !tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, id), element)
+    {
+        return None;
+    }
+    sig.inputs_and_output
+        .iter()
+        .any(|ty| {
+            matches!(*ty.peel_refs().kind(), ty::Adt(def, args)
+            if def.is_struct() && def.did().is_local()
+                && def.all_fields().any(|f| f.ty(tcx, args).skip_normalization().is_param(index)))
+        })
+        .then_some(element)
 }
 
 fn callable_parameter<'tcx>(
@@ -1297,12 +1357,13 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     let clone_method = self.tcx.trait_of_assoc(method).is_some_and(|tr| {
                         self.tcx.is_lang_item(tr, crate::LangItem::Clone)
                     }) && self.tcx.item_name(method).as_str() == "clone";
-                    if (copy_method || clone_method)
+                    if (inherent_slice_method(self.tcx, method, &["clone_from_slice"])
+                        || ((copy_method || clone_method)
+                            && output.ty_adt_def().is_some_and(|d| {
+                                self.tcx.is_diagnostic_item(rustc_span::sym::Vec, d.did())
+                            })))
                         && let Some(element) = sequence_element
                         && let ty::Param(param) = element.kind()
-                        && output.ty_adt_def().is_some_and(|d| {
-                            self.tcx.is_diagnostic_item(rustc_span::sym::Vec, d.did())
-                        })
                         && let Some(clone) = self.tcx.lang_items().clone_trait()
                     {
                         self.uses.insert((clone, param.index));
@@ -2577,10 +2638,18 @@ impl<'tcx> Function<'tcx> {
         let whole = |index| whole_parameter(sig, index);
         for i in 0..generics.count() {
             let param = generics.param_at(i, tcx);
+            let stored = if key.args.is_none()
+                && matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+            {
+                stored_binary_callback(tcx, id, sig, param.index)
+            } else {
+                None
+            };
             match param.kind {
                 ty::GenericParamDefKind::Type { .. } if key.args.is_some() => (),
                 ty::GenericParamDefKind::Type { .. }
-                    if callable_parameter(tcx, body, sig, param.index)
+                    if stored.is_none()
+                        && callable_parameter(tcx, body, sig, param.index)
                         && let Some(callable) = callable(types, id, param)? =>
                 {
                     self.callables.insert(param.index, callable);
@@ -2700,6 +2769,13 @@ impl<'tcx> Function<'tcx> {
                         }
                     }
                     let name = type_param_name(param.name, param.index);
+                    if let Some(element) = stored {
+                        self.binary_callbacks.insert(param.index, element);
+                        types.witness_declarations.borrow_mut()
+                            .entry("BaTrait_BinaryFn".into())
+                            .or_insert_with(|| "pub trait BaTrait_BinaryFn<T> { fn apply(callback: Self, left: T, right: T) -> T }".into());
+                        traits.push_str(&format!(" + BaTrait_BinaryFn<{}>", types.blood(element)?));
+                    }
                     if bounds.is_empty() && traits.is_empty() {
                         self.generics.push(name)
                     } else if bounds.is_empty() {

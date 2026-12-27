@@ -2499,6 +2499,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.copied_callback.is_some() {
             return Err("unresolved callback default witness".into());
         }
+        for (&index, element) in &function.binary_callbacks {
+            let args = instantiation.ok_or("missing stored callback arguments")?;
+            let ty::Param(callback) = args.type_at(index as usize).kind() else {
+                return Err("concrete stored callback witness".into());
+            };
+            let ty::Param(item) = element.kind() else {
+                return Err("stored callback element".into());
+            };
+            if self.program.functions[&self.key]
+                .binary_callbacks
+                .get(&callback.index)
+                != Some(&args.type_at(item.index as usize))
+            {
+                return Err("missing stored callback witness".into());
+            }
+        }
         // The caller must write the borrowed value back; only the loan paths do.
         if function.loan_projection.is_some() && !std::mem::take(&mut self.loan_claimed) {
             return Err("mutable loan use".into());
@@ -3727,6 +3743,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         None
     }
 
+    fn stored_callback(&self, fun: &'tcx Expr<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Param(param) = self.check.expr_ty(fun).kind() else {
+            return None;
+        };
+        if !matches!(fun.kind, E::Path(_) | E::Field(_, _))
+            || !self.builtin_projection(fun)
+            || !Self::pure_projection(fun)
+        {
+            return None;
+        }
+        self.program.functions[&self.key]
+            .binary_callbacks
+            .get(&param.index)
+            .copied()
+    }
+
     // A resolved FnDef identifies the target, but evaluating its expression
     // can still have effects. Rust runs those before evaluating any argument.
     pub(super) fn with_callee(
@@ -3739,7 +3771,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.extend(self.statement_lines(body)?);
             fun = body.expr.ok_or("missing callee")?;
         }
-        if !matches!(fun.kind, E::Path(_)) && self.deref_callback(fun).is_none() {
+        if !matches!(fun.kind, E::Path(_))
+            && self.deref_callback(fun).is_none()
+            && self.stored_callback(fun).is_none()
+        {
             // Function-pointer values are bound and called by fn_pointer_call,
             // which already evaluates the callee before the arguments.
             if matches!(self.check.expr_ty(fun).kind(), ty::FnPtr(..)) && lines.is_empty() {
@@ -4144,6 +4179,27 @@ impl<'tcx> Lower<'_, 'tcx> {
             let body = self.closure(closure, &names, &mut lines)?;
             lines.push(body);
             return Ok(block(&lines));
+        }
+        if let Some(element) = self.stored_callback(fun) {
+            let [left, right] = args else {
+                return Err("stored callback arity".into());
+            };
+            if self.check.expr_ty(e) != element
+                || args.iter().any(|arg| {
+                    self.check.expr_ty(arg) != element
+                        || !self.builtin_projection(arg)
+                        || !Self::pure_projection(arg)
+                })
+                || self.overwritten_argument(&[left, right])
+            {
+                return Err("stored callback argument".into());
+            }
+            return Ok(format!(
+                "BaTrait_BinaryFn.apply({}, {}, {})",
+                self.expr(fun)?,
+                self.expr(left)?,
+                self.expr(right)?
+            ));
         }
         let explicit_deref_path = self.deref_callback(fun);
         if let ty::Param(param) = self.check.expr_ty(fun).peel_refs().kind()
@@ -5645,18 +5701,36 @@ impl<'tcx> Lower<'_, 'tcx> {
             let item = format!("baElement{suffix}");
             let length = format!("baLength{suffix}");
             let output = format!("baVector{suffix}");
-            let copy = if element.is_primitive() {
-                ""
-            } else {
-                ".clone()"
-            };
-            return Ok(block(&[
+            // Copy does not make a user-defined Clone inert. Vec::from_elem
+            // clones n - 1 times, then stores the original in the last slot.
+            let mut lines = vec![
                 format!("let {item}: {ty} = {}", self.expr(value)?),
                 format!("let {length}: u64 = {}", self.expr(count)?),
                 format!("let {output}: Vec<{ty}> = []"),
-                format!("while {output}.len() < {length} {{ {output}.push({item}{copy}) }}"),
-                output,
-            ]));
+            ];
+            if matches!(element.kind(), ty::Param(_))
+                && tcx.type_is_copy_modulo_regions(
+                    ty::TypingEnv::post_analysis(tcx, self.id),
+                    element,
+                )
+            {
+                let witness = self.clone_witness().ok_or("vector Clone witness")?;
+                lines.push(format!(
+                    "if {length} != 0 {{ while {output}.len() < ({length} - 1) {{ \
+                     {output}.push({witness}.clone_op({item})) }}; {output}.push(move {item}) }}"
+                ));
+            } else {
+                let copy = if element.is_primitive() {
+                    ""
+                } else {
+                    ".clone()"
+                };
+                lines.push(format!(
+                    "while {output}.len() < {length} {{ {output}.push({item}{copy}) }}"
+                ));
+            }
+            lines.push(output);
+            return Ok(block(&lines));
         }
         if let [receiver, rest @ ..] = args
             && let Some(code) = self.text_or_path_call(e, id, receiver, rest)
@@ -12650,6 +12724,40 @@ impl<'tcx> Lower<'_, 'tcx> {
     }}
 }}"
             ));
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
+        // A Copy bound permits indexing the source but does not prove that
+        // Clone::clone_from is an assignment. Keep the caller's witness,
+        // including the old destination value, and check lengths upfront.
+        if name == "clone_from_slice"
+            && self.inherent_slice_method(id, &["clone_from_slice"])
+            && let [source] = args
+            && let ty::Slice(element) = *self.check.expr_ty(receiver).kind()
+            && tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, self.id), element)
+            && self.check.expr_ty(source).peel_refs() == self.check.expr_ty(receiver)
+            && matches!(source.kind, E::Path(_))
+            && self.place_root(source).is_some()
+        {
+            let mut lines = Vec::new();
+            let Some((base, start, end)) = self.subslice_dest(receiver, &mut lines)? else {
+                return Err("clone_from_slice destination".into());
+            };
+            let index = self.unique_local("baCloneIndex".into());
+            let src = self.expr(source)?;
+            let dest = format!("{base}[{start} + {index}]");
+            let assign = if matches!(element.kind(), ty::Param(_)) {
+                let witness = self
+                    .clone_from_witness()
+                    .ok_or("slice clone_from witness")?;
+                format!("{witness}.clone_from(mut {dest}, {src}[{index}])")
+            } else if element.is_primitive() && !wide_int(element) {
+                format!("{dest} = {src}[{index}]")
+            } else {
+                return Err("clone_from_slice element".into());
+            };
+            lines.push(format!("assert {src}.len() == ({end} - {start})"));
+            lines.push(format!("for {index} in 0u64..{src}.len() {{ {assign} }}"));
             lines.push("()".into());
             return Ok(block(&lines));
         }

@@ -12224,7 +12224,21 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             Self::prepend_prologue(prologue, value)
                         }
                         None => {
-                            let mut value = self.direct_value(arm.body)?;
+                            // Detach a Copy element from owned vector storage
+                            // before the value leaves this arm. A slice input
+                            // can itself be a borrowed view.
+                            let mut value = if let E::Index(base, index, _) = arm.body.kind
+                                && self.builtin_index(base, index)
+                                && self.check.expr_ty(base).ty_adt_def().is_some_and(|def| {
+                                    self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                                })
+                                && matches!(match_ty.kind(), ty::Param(_))
+                                && self.program.types.is_copy(match_ty)
+                            {
+                                self.value(arm.body)?
+                            } else {
+                                self.direct_value(arm.body)?
+                            };
                             if let Some(suffix) = literal_suffix {
                                 value = format!("{value}{suffix}");
                             }
