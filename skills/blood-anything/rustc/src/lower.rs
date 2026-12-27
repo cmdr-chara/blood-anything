@@ -813,6 +813,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return self.program.types.mutable_view_type(ty);
         }
         if self.program.types.is_partial_view(ty) {
+            if ty
+                .ty_adt_def()
+                .is_some_and(|def| self.program.types.exclusive_view_field(def.did()).is_some())
+            {
+                return Err("construction of an exclusive view would detach its loan".into());
+            }
             return self.program.types.partial_view_type(ty);
         }
         self.ty(ty)
