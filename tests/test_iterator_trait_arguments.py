@@ -273,6 +273,71 @@ test "caller projected iterator" {{
 """)
             self.check_native(root, port, 3)
 
+    def test_cached_item_is_taken_once_before_resuming_iteration(self):
+        source_text = r"""
+pub struct Data { pub n: i32 }
+#[derive(Clone, Copy)]
+pub struct Counter { pub n: i32 }
+impl Iterator for Counter {
+    type Item = Data;
+    fn next(&mut self) -> Option<Data> {
+        self.n += 1;
+        if self.n == 2 { None } else { Some(Data { n: self.n }) }
+    }
+}
+pub fn cached<I: Iterator>(slot: &mut Option<I::Item>, i: &mut I) -> Option<I::Item> {
+    if let full @ Some(..) = slot.take() { return full; }
+    i.next()
+}
+pub fn run(s: &mut Option<Data>, c: &mut Counter) -> Option<Data> { cached(s, c) }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "cached.rs"
+            source.write_text(source_text)
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            oracle = root / "oracle.rs"
+            oracle.write_text(source_text + r"""
+fn main() {
+    let mut slot = Some(Data { n: 42 });
+    let mut c = Counter { n: 0 };
+    for _ in 0..4 {
+        let item = run(&mut slot, &mut c);
+        assert!(slot.is_none());
+        println!("{} {}", item.map_or(-1, |x| x.n), c.n);
+    }
+}
+""")
+            subprocess.run(
+                ["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", root / "oracle"],
+                check=True,
+            )
+            rows = subprocess.check_output([root / "oracle"], text=True).splitlines()
+            with (port / "port.blood").open("a") as out:
+                for label, function in [
+                    ("generic", "cached<Data, Counter>"),
+                    ("specialized", "cached__Counter"),
+                    ("caller", "run"),
+                ]:
+                    out.write(f"""
+test "{label} cached item" {{
+    let slot = Option<Data>.Some(Data {{ n: 42 }})
+    let c = Counter {{ n: 0 }}
+""")
+                    for row in rows:
+                        value, count = row.split()
+                        out.write(f"""
+    match {function}(mut slot, mut c) {{
+        .Some(x) => assert x.n == {value},
+        .None => assert {value} == -1i32
+    }}
+    assert slot.is_none()
+    assert c.n == {count}
+""")
+                    out.write("}\n")
+            self.check_native(root, port, 3)
+
     def test_higher_ranked_shared_input_then_move_the_noncopy_item(self):
         source_text = r"""
 pub trait Inspect<T> {

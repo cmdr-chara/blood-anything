@@ -10793,6 +10793,33 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
                 ))
             }
+            // A by-value `whole @ Some(..)` only tests the discriminant.
+            // Bind the call result once and inspect it by reference, so a
+            // non-Copy payload stays inside the owned option on success.
+            E::If(cond, yes, no)
+                if let E::Let(local) = cond.kind
+                    && let PatKind::Binding(hir::BindingMode::NONE, key, _, Some(sub)) =
+                        local.pat.kind
+                    && let PatKind::TupleStruct(ref path, fields, dots) = sub.kind
+                    && ((fields.is_empty() && dots.as_opt_usize() == Some(0))
+                        || matches!(fields, [field] if matches!(field.kind, PatKind::Wild)))
+                    && let Some(ctor) = self.check.qpath_res(path, sub.hir_id).opt_def_id()
+                    && self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionSome)
+                    && matches!(local.init.kind, E::Call(..) | E::MethodCall(..))
+                    && matches!(self.check.expr_ty(local.init).kind(), ty::Adt(def, _)
+                        if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)) =>
+            {
+                let subject = self.value(local.init)?;
+                let name = self.local_name(key);
+                let yes = self.expr(yes)?;
+                let no = no
+                    .map(|e| self.expr(e))
+                    .transpose()?
+                    .unwrap_or_else(|| "()".into());
+                Ok(format!(
+                    "match move {subject} {{ {name} if {name}.is_some() => {yes}, _ => {no} }}"
+                ))
+            }
             // if-let with a range-ish pattern carries a guard, which Blood
             // `is` cannot express: same match desugar as the or/tuple forms.
             E::If(cond, yes, no)
