@@ -50,3 +50,25 @@ awk '
     { previous = $0 }
 ' "$crates/pz-world-render/src/hud_camera.rs" > "$out/camera_frame_extracted.rs"
 grep -q 'fn camera(&self, player: usize)' "$out/camera_frame_extracted.rs"
+
+# Extract the private default-skeleton builder on the public RagdollBuilder
+# state. The extracted type is renamed only so the probe crate can give it the
+# private inherent method; fields and the method body are byte-for-byte source.
+builder=$crates/pz-bullet/src/pz/ragdoll_builder.rs
+{
+    awk '
+        /^pub struct RagdollBuilder \{/ { copy = 1 }
+        copy { print }
+        copy && /^}/ { exit }
+    ' "$builder" | sed 's/pub struct RagdollBuilder/pub struct ExtractedRagdollBuilder/'
+    echo
+    echo 'impl ExtractedRagdollBuilder {'
+    awk '
+        /^    fn create_default_skeleton\(&mut self, n: usize\) \{/ { copy = 1 }
+        copy { print }
+        copy && /^    \}/ { exit }
+    ' "$builder"
+    echo '}'
+} > "$out/pose_extracted.rs"
+grep -q 'pub struct ExtractedRagdollBuilder' "$out/pose_extracted.rs"
+grep -q 'fn create_default_skeleton(&mut self, n: usize)' "$out/pose_extracted.rs"
