@@ -939,10 +939,12 @@ fn forwards_input_slice<'tcx>(
 }
 
 // Both the bound scan and the operator lowering must agree on which
-// Option<&H> payloads may be represented by value in Blood.
+// Option<&H> payloads may be represented by value in Blood. The Rust
+// reference itself is Copy even when H is not, but the flattened value
+// representation is only available for the Copy instantiations admitted by
+// the generated Blood signature, so no separate rustc Copy proof is needed.
 pub(crate) fn option_ref_copy_param<'tcx>(
     tcx: TyCtxt<'tcx>,
-    owner: DefId,
     ty: Ty<'tcx>,
 ) -> Option<Ty<'tcx>> {
     let ty::Adt(def, args) = ty.kind() else {
@@ -951,7 +953,6 @@ pub(crate) fn option_ref_copy_param<'tcx>(
     if tcx.is_lang_item(def.did(), crate::LangItem::Option)
         && let ty::Ref(_, inner, hir::Mutability::Not) = *args.type_at(0).kind()
         && matches!(inner.kind(), ty::Param(_))
-        && tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, owner), inner)
     {
         return Some(inner);
     }
@@ -1704,7 +1705,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     };
                     if self.tcx.is_lang_item(tr, crate::LangItem::PartialEq)
                         && ty == self.check.expr_ty(right)
-                        && let Some(inner) = option_ref_copy_param(self.tcx, self.owner, ty)
+                        && let Some(inner) = option_ref_copy_param(self.tcx, ty)
                     {
                         self.record(inner, tr);
                     } else if self.tcx.is_lang_item(tr, crate::LangItem::PartialEq)

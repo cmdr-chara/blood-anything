@@ -6177,7 +6177,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             return None;
         }
         let method = self.eq_method(self.check.type_dependent_def_id(operator)?)?;
-        if let Some(param) = crate::program::option_ref_copy_param(self.tcx, self.id, ty) {
+        if let Some(param) = crate::program::option_ref_copy_param(self.tcx, ty) {
             let owner = self.bound_trait(method, param)?;
             self.operations.push(Operation {
                 owner,
