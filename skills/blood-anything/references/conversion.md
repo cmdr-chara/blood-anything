@@ -91,6 +91,40 @@ Ruby defaults to i64 parameters and an inferred result. Supply `--types` for str
 
 Integer-only inputs with integer or Boolean output use the persistent worker below. Other signatures use one process per call, take arguments in order and write the result without a trailing newline. These commands don't support session export.
 
+## Compare named functions over JSON
+
+Run a trusted module in a fresh process for each argument row. Use one request on stdin or a JSON array of rows with `--cases`. A comparison includes the value or exception, stdout and stderr. A nonzero CLI exit indicates a difference or an adapter failure.
+
+```sh
+echo '{"args":["é", 2]}' | python3 "$BA" function width.rb width
+python3 "$BA" function width.rb width --cases widths.json --against ruby-port
+python3 "$BA" function width.rb width --cases widths.json --against other.py --target-function measure
+```
+
+The reply is `{"value":3,"stdout":"","stderr":""}` or contains `"error":{"type":"ValueError","message":"bad"}` in place of value. Both streams use base64. Use this command as an argv adapter for record/diff with a request string in each stdin case. Verified worker directories expose `port` and require a matching executable digest. The original source must be independently callable.
+
+Send JSON null, Booleans, safe numbers, strings, arrays and records. Reserve the key `$` for tagged values. For example:
+
+```json
+{"args":[{"$":"float","v":"NaN"},{"$":"float","v":"-0"},{"$":"int","v":"9007199254740993"},{"$":"bytes","v":"AP8="},{"$":"map","v":[[1,"one"],["1",true]]}]}
+```
+
+Float tags also accept Infinity and -Infinity. Use decimal strings for large integers, canonical base64 for bytes and ordered key/value pairs for maps. Map keys are distinct integers, text or Booleans with no collisions under Python equality. Record key order is ignored. Error names and messages must match exactly.
+
+| Runtime | Entry point and limits |
+| --- | --- |
+| Python | Top-level def, bytes or bytearray, dict with non-text keys for a map |
+| Node.js 24+ | Named JS/TS export, async supported, BigInt, Uint8Array and Map |
+| Ruby 3 | Top-level method, binary strings for bytes, Hash for maps |
+| PHP 8.1+ | Global function, native integer range, JSON objects become stdClass, associative arrays return maps |
+| Perl | Main package subroutine in scalar context, JSON::PP and Math::BigInt |
+| Lua 5.4 | Global or returned table function, dkjson and LuaSocket mime for bytes, native integers, JSON null sentinel, one result |
+| Bash | Named function with text, integer or Boolean argv. Set REPLY for a text result. A failing status becomes ExitStatus |
+
+PHP, Perl and Lua reject map arguments. Their byte strings lack a distinct binary type. PHP and Lua return invalid UTF-8 as bytes, Perl returns non-ASCII octets as bytes. Use a wrapper when the native runtime cannot preserve a distinction.
+
+For another runtime pass a JSON file such as `{"argv":["java","Probe"]}` as the source. The command runs directly in that file's directory, receives `{"function":"width","args":["é",2]}` on stdin and writes one reply to stdout. Omitted stdout defaults to empty. Omitted stderr comes from the process. Supply either the encoded stderr field or actual stderr. Exit successfully for a represented exception and fail the process for a broken adapter.
+
 ## Call the worker from Node.js
 
 The comparison streams all rows to one Blood process. Export checks the executable digest and packages the executable, report and binding for the same platform. Each session starts `run --serve` once. A request contains space-separated signed decimal integers and a newline. Each reply contains a Boolean or integer followed by a newline.

@@ -250,6 +250,11 @@ def compare(args, name, unit, root, state):
 
 
 def main():
+    if sys.argv[1:2] == ["function"]:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from function_protocol import main as function
+
+        return function(sys.argv[2:])
     if sys.argv[1:3] == ["app", "convert"] or sys.argv[1:2] in (["plan"], ["convert"], ["export"]):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from conversion import main as convert
@@ -297,7 +302,7 @@ def main():
 
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Conversion: app convert, plan, convert, export. See also app (React), lab, workspace, migrate, translate, live-http, bridge (FFI), mcp (stdio). Use COMMAND --help.",
+        epilog="Conversion: app convert, plan, convert, export, function. See also app (React), lab, workspace, migrate, translate, live-http, bridge (FFI), mcp (stdio). Use COMMAND --help.",
     )
     parser.add_argument(
         "action",
