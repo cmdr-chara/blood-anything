@@ -5918,6 +5918,21 @@ pub(crate) fn fuse_reduction_loop(
     )
 }
 
+// The accumulator type in fold::<Self::Item, _> is determined by the
+// iterator witness, even if the implementation renames its type parameters.
+fn folds_items(tcx: TyCtxt<'_>, op: &Operation<'_>) -> bool {
+    tcx.is_lang_item(op.owner, crate::LangItem::Iterator)
+        && tcx.trait_of_assoc(op.method) == Some(op.owner)
+        && tcx.item_name(op.method).as_str() == "fold"
+        && op.projection.is_none()
+        && op.method_types.first().is_some_and(|(_, acc)| {
+            matches!(acc.kind(), ty::Alias(_, alias)
+                if matches!(alias.kind, ty::AliasTyKind::Projection { def_id }
+                    if tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)))
+        })
+        && op.result == "Self_Item"
+}
+
 fn fuse_iterator_implementation<'tcx>(
     tcx: TyCtxt<'tcx>,
     name: &str,
@@ -5926,6 +5941,24 @@ fn fuse_iterator_implementation<'tcx>(
     let mut methods = Vec::<String>::new();
     for operation in operations.values() {
         if iterator_find_trait_default(tcx, operation, operations).is_some() {
+            continue;
+        }
+        // Fuse::fold forwards to the inner iterator's own fold, including
+        // overrides. Once exhausted it returns the initial value untouched.
+        if folds_items(tcx, operation) {
+            let declaration = replace_type_tokens(
+                &operation.declaration,
+                &[("Self_Item".into(), "I_Item".into())],
+            );
+            let method = &operation.name;
+            methods.push(format!(
+                "{declaration} {{
+    match move arg0.iter {{
+        .Some(inner) => {name}.{method}(move inner, move arg1, arg2),
+        .None => arg1,
+    }}
+}}"
+            ));
             continue;
         }
         let reduction = matches!(tcx.item_name(operation.method).as_str(), "all" | "any")
@@ -7123,6 +7156,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         let declarations: Vec<_> = operations
             .values()
             .map(|operation| {
+                if folds_items(tcx, operation) {
+                    // An empty fold returns the initial accumulator itself.
+                    return format!("{} from {{ arg1 }}", operation.declaration);
+                }
                 iterator_reduction_trait_default(tcx, operation, &operations)
                     .or_else(|| iterator_find_trait_default(tcx, operation, &operations))
                     .unwrap_or_else(|| operation.declaration.clone())
@@ -7642,6 +7679,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 continue;
             }
             let mut methods = Vec::new();
+            let mut adapters = Vec::new();
             for operation in operations.values() {
                 if let Some(method) = crate::lower::num_cast_impl(tcx, operation, implementor_ty) {
                     methods.push(method);
@@ -7877,6 +7915,15 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         .position(|&item| projection_name(tcx, "Self", item) == name)
                     {
                         arguments[index].clone()
+                    } else if folds_items(tcx, operation)
+                        && let ty::Param(acc) = tcx.fn_sig(key.id).instantiate_identity()
+                            .skip_normalization().skip_binder().inputs()[1].kind()
+                        && type_param_name(acc.name, acc.index) == name
+                        && let Some(index) = associated.iter().position(|&item| {
+                            tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, item)
+                        })
+                    {
+                        arguments[index].clone()
                     } else if let Some((_, actual)) = operation
                         .method_types
                         .iter()
@@ -7935,6 +7982,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     .collect();
                 let mut params = Vec::new();
                 let mut forward = Vec::new();
+                let mut adapts_callback = false;
                 let mut byte_prologues = Vec::new();
                 let mut byte_writebacks = Vec::new();
                 let operation_inputs = operation_input_parts(&operation.declaration);
@@ -8024,6 +8072,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     if let Some(storage) = byte_storage {
                         forward.push(format!("mut {storage}"));
                     } else if let Some(adapter) = adapted {
+                        adapts_callback = true;
                         forward.push(adapter);
                     } else {
                         forward.push(format!("{forward_mode}{param}"));
@@ -8090,6 +8139,24 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     byte_prologues.push(body);
                     byte_prologues.join("\n")
                 };
+                // Blood rejects an inline closure in a witness with a
+                // provenance row. Perform the mode conversion in an ordinary
+                // function and forward the original callable unchanged.
+                let body = if adapts_callback && folds_items(tcx, operation)
+                    && let [(receiver, _), (init, _), (callback, _)] = function.params.as_slice()
+                {
+                    let adapter = unique_name(
+                        format!("baFold_{}", function.name),
+                        &mut program.global_names,
+                    );
+                    adapters.push(format!(
+                        "priv fn {adapter}({}) -> {result} {{ {body} }}",
+                        params.join(", ")
+                    ));
+                    format!("{adapter}(move {receiver}, move {init}, {callback})")
+                } else {
+                    body
+                };
                 methods.push(format!(
                     "fn {}({}) -> {} {{ {} }}",
                     operation.name,
@@ -8101,6 +8168,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             if !supported {
                 continue;
             }
+            definitions.extend(adapters);
             let mut witness_arguments = trait_arguments.clone();
             witness_arguments.extend(arguments.iter().cloned());
             let arguments = if witness_arguments.is_empty() {

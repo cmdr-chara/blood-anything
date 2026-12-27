@@ -1527,6 +1527,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                         continue;
                     };
                     let outer = tcx.parent(assoc);
+                    // An iterator operation taking its own Item (e.g. as
+                    // the accumulator of fold) dispatches on the iterator.
+                    if method_has_receiver
+                        && outer == tr
+                        && tcx.is_lang_item(tr, crate::LangItem::Iterator)
+                        && tcx.item_name(method).as_str() == "fold"
+                        && alias.args.type_at(0) == site.type_at(0)
+                    {
+                        continue;
+                    }
                     if tcx.def_kind(outer) != hir::def::DefKind::Trait
                         || !(function.traits.contains(&(outer, param.index))
                             || (param.name == rustc_span::kw::SelfUpper

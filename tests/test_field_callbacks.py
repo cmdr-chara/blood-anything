@@ -1174,6 +1174,156 @@ test "reuse a callback after recursion" {
 """
 
 
+MAP_SOURCE = r"""
+pub struct Sequence {
+    pub at: i32,
+    pub end: i32,
+}
+impl Iterator for Sequence {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.at == self.end {
+            return None;
+        }
+        self.at += 1;
+        Some(self.at)
+    }
+}
+pub struct Custom {
+    pub at: i32,
+}
+impl Iterator for Custom {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        self.at += 1;
+        Some(self.at)
+    }
+    fn fold<B, F>(self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        f(init, self.at + 5)
+    }
+}
+pub fn first<I: Iterator, F: FnMut(I::Item, I::Item) -> I::Item>(
+    mut it: I,
+    f: F,
+) -> Option<I::Item> {
+    it.next().map(move |x| it.fold(x, f))
+}
+pub fn relay<T: Into<i32>>(n: T) -> i32 {
+    let mut calls = 0;
+    let out = first(
+        Sequence {
+            at: 0,
+            end: n.into(),
+        },
+        |x, y| {
+            calls += 1;
+            x * 10 + y + calls
+        },
+    );
+    out.unwrap_or(0) + calls * 10000
+}
+pub fn example() -> i32 {
+    relay(4u8)
+}
+pub fn custom() -> Option<i32> {
+    first(Custom { at: 0 }, |x, y| x * 10 + y)
+}
+pub fn fused<I: Iterator>(it: I) -> std::iter::Fuse<I> {
+    it.fuse()
+}
+pub fn delayed<I: Iterator, F: FnMut(I::Item, I::Item) -> I::Item>(
+    mut it: I,
+    f: F,
+) -> Option<I::Item> {
+    let x = it.next().map(move |x| it.fold(x, f));
+    x
+}
+pub struct Bags {
+    pub n: i32,
+}
+impl Iterator for Bags {
+    type Item = Vec<i32>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.n == 0 {
+            return None;
+        }
+        self.n -= 1;
+        Some(vec![self.n])
+    }
+}
+pub fn consume<A, B, F: FnOnce(A) -> B>(x: Option<A>, f: F) -> Option<B> {
+    x.map(move |v| f(v))
+}
+"""
+
+MAP_ORACLE = r"""
+fn main() {
+    let append = |a: i32, b: i32| a * 10 + b;
+    assert_eq!(first(Sequence { at: 0, end: 4 }, append), Some(1234));
+    assert_eq!(relay(4u8), 31357);
+    assert_eq!(example(), 31357);
+    assert_eq!(relay(0u8), 0);
+    assert_eq!(relay(1u8), 1);
+    assert_eq!(first(Custom { at: 0 }, append), Some(16));
+    assert_eq!(custom(), Some(16));
+    assert_eq!(first(fused(Custom { at: 0 }), append), Some(16));
+    let mut empty = fused(Sequence { at: 0, end: 0 });
+    assert_eq!(empty.next(), None);
+    assert_eq!(empty.fold(9, append), 9);
+    let out = first(fused(Bags { n: 3 }), |mut a, b| {
+        a.extend(b);
+        a
+    });
+    assert_eq!(out, Some(vec![2, 1, 0]));
+}
+"""
+
+MAP_NATIVE = r"""
+impl BaTrait_std_convert_Into<i32> for u8 {
+    fn into_T(move x: Self) -> i32 { x.to_i32() }
+}
+fn append(move a:i32, move b:i32) -> i32 { a * 10 + b }
+test "default fold and specialization" {
+    let calls:i32 = 0
+    let v = first<i32,Sequence>(move Sequence { at:0, end:4 }, {
+        (move a:i32, move b:i32) -> i32 => {
+            calls += 1
+            a * 10 + b + calls
+        }
+    })
+    assert v == Option<i32>.Some(1357)
+    assert calls == 3
+    assert relay<u8>(move 4u8) == 31357
+    assert @RELAY@(4u8) == 31357
+    assert example() == 31357
+    assert relay<u8>(move 0u8) == 0
+    assert relay<u8>(move 1u8) == 1
+}
+test "override and fused states" {
+    assert first<i32,Custom>(move Custom { at:0 }, append) == Option<i32>.Some(16)
+    assert custom() == Option<i32>.Some(16)
+    let active = fused<i32,Custom>(move Custom { at:0 })
+    assert first<i32,Ext_std__iter__Fuse<Custom>>(move active, append) == Option<i32>.Some(16)
+    let empty = fused<i32,Sequence>(move Sequence { at:0, end:0 })
+    assert BaTrait_std_iter_Iterator.next(mut empty).is_none()
+    assert BaTrait_std_iter_Iterator.fold_Self_Item_F(move empty,move 9,append) == 9
+}
+test "owned accumulator through fuse" {
+    let iter = fused<Vec<i32>,Bags>(move Bags { n:3 })
+    let out = first<Vec<i32>,Ext_std__iter__Fuse<Bags>>(move iter, {
+        (move a:Vec<i32>, move b:Vec<i32>) -> Vec<i32> => {
+            for x in b { a.push(x) }
+            a
+        }
+    })
+    assert out == Option<Vec<i32>>.Some([2i32, 1, 0])
+}
+"""
+
+
 @unittest.skipUnless(
     shutil.which("blood") and shutil.which("rustup")
     and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
@@ -1219,6 +1369,12 @@ class FieldCallbacks(unittest.TestCase):
         self.compare(
             RECURSIVE_SOURCE, RECURSIVE_ORACLE, RECURSIVE_NATIVE,
             {"guarded", "unrelated", "unproven"}, ("digits",), 2,
+        )
+
+    def test_tail_mapper_forwards_fold_callback(self):
+        self.compare(
+            MAP_SOURCE, MAP_ORACLE, MAP_NATIVE,
+            {"delayed", "consume"}, ("relay",), 3,
         )
 
     def compare(self, rust, main, native, rejected, instances, count):

@@ -431,6 +431,37 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
+    // Option::map evaluates the receiver first and invokes the mapper at
+    // most once. At the function tail an immutable callback parameter can
+    // stay in its own slot until it is passed straight to Iterator::fold.
+    fn tail_fold_capture(
+        &self,
+        mapper: &Expr<'tcx>,
+        body: &hir::Body<'tcx>,
+        key: hir::HirId,
+    ) -> bool {
+        let hir::Node::Expr(call) = self.tcx.parent_hir_node(mapper.hir_id) else {
+            return false;
+        };
+        let E::MethodCall(_, _, [arg], _) = call.kind else {
+            return false;
+        };
+        let E::MethodCall(_, _, [_, callback], _) = body.value.kind else {
+            return false;
+        };
+        arg.hir_id == mapper.hir_id
+            && self.is_body_tail(call)
+            && self.check.type_dependent_def_id(call.hir_id).is_some_and(|id| {
+                self.is_option_method(id) && self.tcx.item_name(id).as_str() == "map"
+            })
+            && self.iterator_method(body.value, "fold")
+            && self.fixed_local(callback)
+            && self.place_root(callback) == Some(key)
+            && self.tcx.hir_body_owned_by(self.id.expect_local()).params.iter().any(|p| {
+                p.pat.hir_id == key
+            })
+    }
+
     pub(super) fn closure(
         &mut self,
         expr: &'tcx Expr<'tcx>,
@@ -533,11 +564,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             if capture.is_by_ref() {
                 continue;
             }
-            // FnMut parameters have a callable signature in Blood, not a
-            // named type. Capturing one by value also transfers its state.
             if let ty::Param(param) = ty.kind()
                 && self.program.functions[&self.key].callables.contains_key(&param.index)
             {
+                if capture.place.projections.is_empty()
+                    && self.tail_fold_capture(expr, body, capture.get_root_variable())
+                {
+                    continue;
+                }
                 return Err("owned iterator callback capture".into());
             }
             if !capture.place.projections.is_empty() {
