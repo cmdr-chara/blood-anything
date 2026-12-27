@@ -73,6 +73,33 @@ pub fn compare(seed: u32) -> u32 {
     let c = wrapper(&mut rows, seed ^ 13);
     a ^ b ^ c ^ rows.data[0] ^ rows.data[1]
 }
+
+use std::ops::{Deref, DerefMut};
+pub trait Unit: Copy { type Elem: Copy; }
+impl Unit for u32 { type Elem = u8; }
+pub struct Frame<P: Unit, B> { items: B, count: u32, marker: std::marker::PhantomData<P> }
+impl<P: Unit, B: Deref<Target = [P::Elem]>> Frame<P, B> {
+    pub fn advance(&mut self) -> u32 {
+        self.count += 1;
+        self.count
+    }
+    pub fn project(&mut self) -> Rows<&mut [P::Elem]> where B: DerefMut {
+        let length = self.advance();
+        Rows { data: self.items.as_mut(), length }
+    }
+}
+pub fn write(src: &mut Frame<u32, Vec<u8>>, x: u8) -> u32 {
+    let r = src.project();
+    r.data[0] = x;
+    r.length
+}
+pub trait Restricted {}
+impl Restricted for Other {}
+impl<B: Restricted> Rows<B> {
+    pub fn restricted<T>(&mut self) -> Rows<&mut [T]> where B: AsMut<[T]> {
+        Rows { data: self.data.as_mut(), length: self.length }
+    }
+}
 """
 
 DIRECT = r"""namespace baport
@@ -118,6 +145,18 @@ test "views keep the original storage" {
     assert rows.length == 8
     assert update(0) == 763
     assert update(3) == 563
+    let src = Frame<u32, Vec<u8>> { items: [1u8, 2u8], count: 1, marker: () }
+    let first = Frame_P__B__project<u8, u32>(mut src)
+    assert first.length == 2
+    first.data[0] = 19
+    assert src.items[0] == 19
+    let second = Frame_P__B__project__u32_std__vec__Vec_u8_(mut src)
+    assert second.length == 3
+    second.data[0] = 23
+    assert src.items[0] == 23
+    assert write(mut src, 66) == 4
+    assert src.items[0] == 66
+    assert src.count == 4
 }
 """
 
@@ -147,8 +186,11 @@ class FieldSliceViews(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             self.assertEqual({"compare", "update"}, set(report["verified_symbols"]))
             blocked = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
-            self.assertEqual(blocked, {"opaque": "unproven slice container",
-                                       "unknown": "unproven slice container"})
+            self.assertEqual(blocked, {
+                "opaque": "unproven slice container",
+                "unknown": "unproven slice container",
+                "Rows_B__restricted": "escaping borrow",
+            })
             generated = "\n".join(path.read_text() for path in port.glob("*.blood"))
             self.assertIn("Rows_B__lend<T>(mut this: Rows<Vec<T>>) -> Rows<[T]> from { this }", generated)
             self.assertIn("Rows_B__slice<T>(this: Rows<Vec<T>>) -> [T] from { this }", generated)

@@ -8381,7 +8381,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             && let Some(function) = self.program.functions.get(&Key::original(target))
                             && let Some(view) = &function.field_slice
                             && view.constructor().is_some()
-                            && view.element(&self.program.types, self.check.node_args(init.hir_id)).is_some()
+                            && let Ok(key) = self.call_key(target, self.check.node_args(init.hir_id))
+                            && self.program.functions.get(&key).is_some_and(|f| f.field_slice.is_some())
                         {
                             view.output_type(&self.program.types, ty)?
                         } else if self.program.types.is_partial_view(ty) {

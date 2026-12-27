@@ -3,11 +3,13 @@
 // to its result. Bind the container to Rust's standard Vec<E> implementation
 // while keeping E generic, and lower the body with that same substitution.
 use super::*;
+use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
 use rustc_span::sym;
 
 pub struct FieldSlice<'tcx> {
     pub args: ty::GenericArgsRef<'tcx>,
     pub container: usize,
+    pub element: Ty<'tcx>,
     pub result: ViewResult,
     pub borrow: hir::HirId,
 }
@@ -33,8 +35,13 @@ impl<'tcx> FieldSlice<'tcx> {
         if !types.tcx.is_diagnostic_item(sym::Vec, def.did()) || !types.global_allocator(params) {
             return None;
         }
-        // The receiver and element are the only two type parameters.
-        let element = args.get(1 - self.container)?.as_type()?;
+        let element = match self.element.kind() {
+            ty::Param(param) => args.get(param.index as usize)?.as_type()?,
+            // Projection arguments have been normalized by rustc for this
+            // instance. A different substitution needs its own signature.
+            _ if args == self.args => self.element,
+            _ => return None,
+        };
         (params.type_at(0) == element).then_some(element)
     }
 
@@ -87,6 +94,28 @@ fn lookup_source<'tcx>(
         .then_some(source)
 }
 
+// Recheck the bounds after replacing the container. A user-defined
+// restriction on B, or a different Deref::Target, may exclude Vec<E>.
+fn valid_substitution<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, args: ty::GenericArgsRef<'tcx>) -> bool {
+    use rustc_infer::infer::TyCtxtInferExt;
+    use rustc_infer::traits::Obligation;
+    use rustc_middle::traits::ObligationCause;
+    use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+    let infcx = tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+    let env = tcx.param_env(id);
+    env.caller_bounds().all(|clause| {
+        if clause.as_trait_clause().is_none() && clause.as_projection_clause().is_none() {
+            return false;
+        }
+        let bound = ty::EarlyBinder::bind(tcx, clause)
+            .instantiate(tcx, args)
+            .skip_normalization();
+        let obligation = Obligation::new(tcx, ObligationCause::dummy(), env, bound.as_predicate());
+        infcx.predicate_must_hold_modulo_regions(&obligation)
+    })
+}
+
 pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSlice<'tcx>> {
     use hir::ExprKind as E;
     let tcx = types.tcx;
@@ -121,11 +150,27 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
     let E::Block(block, None) = body.value.kind else {
         return None;
     };
-    if !block.stmts.is_empty() {
-        return None;
-    }
     let tail = block.expr?;
     let check = tcx.typeck_body(body.id());
+    // Metadata can be computed before the borrow. Keep its evaluation
+    // in the ordinary statements path, with no competing live lender.
+    for stmt in block.stmts {
+        let hir::StmtKind::Let(local) = stmt.kind else {
+            return None;
+        };
+        let value = local.init?;
+        if local.els.is_some()
+            || !matches!(value.kind, E::MethodCall(_, base, [], _)
+            if loan_path_local(check, base) == Some(binding))
+            || !types.cloneable_data(check.expr_ty(value))
+            || !tcx.type_is_copy_modulo_regions(
+                ty::TypingEnv::post_analysis(tcx, id),
+                check.expr_ty(value),
+            )
+        {
+            return None;
+        }
+    }
     let (view, expr, result) = match *sig.output().kind() {
         ty::Ref(..) => (sig.output(), tail, ViewResult::Slice),
         ty::Adt(def, args)
@@ -135,7 +180,9 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
             let source = lookup_source(tcx, check, tail)?;
             (args.type_at(0), source, ViewResult::Indexed(binding))
         }
-        ty::Adt(def, args) if def == owner_def && args.len() == 1 => {
+        ty::Adt(def, args)
+            if def.is_struct() && def.did().is_local() && !def.has_dtor(tcx) && args.len() == 1 =>
+        {
             let E::Struct(_, fields, hir::StructTailExpr::None) = tail.kind else {
                 return None;
             };
@@ -151,7 +198,9 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
                         return None;
                     }
                     payload = Some(value);
-                } else if !matches!(value.kind, E::Field(base, _) if loan_path_local(check, base) == Some(binding))
+                } else if !(matches!(value.kind, E::Field(base, _) if loan_path_local(check, base) == Some(binding))
+                    || loan_path_local(check, value).is_some()
+                    || loan_option_none(tcx, check, value))
                     || ty.has_non_region_param()
                     || !types.cloneable_data(ty)
                     || !tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, id), ty)
@@ -170,12 +219,18 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
     let ty::Ref(out_region, target, out_mode) = *view.kind() else {
         return None;
     };
+    let target = tcx
+        .try_normalize_erasing_regions(
+            ty::TypingEnv::post_analysis(tcx, id),
+            ty::Unnormalized::new_wip(target),
+        )
+        .ok()?;
     let (element, target) = match result {
         ViewResult::Indexed(_) => (target, Ty::new_slice(tcx, target)),
         _ if let ty::Slice(element) = *target.kind() => (element, target),
         _ => return None,
     };
-    if out_region != region || mode != out_mode || !matches!(element.kind(), ty::Param(_)) {
+    if out_region != region || mode != out_mode {
         return None;
     }
     let E::MethodCall(_, receiver, [], _) = expr.kind else {
@@ -187,10 +242,36 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
     let ty::Param(container) = *check.expr_ty(receiver).kind() else {
         return None;
     };
-    if owner_args.len() != 1
-        || owner_args[0].as_type()? != check.expr_ty(receiver)
-        || element == check.expr_ty(receiver)
-        || check.expr_ty_adjusted(receiver).peel_refs() != check.expr_ty(receiver)
+    let index = container.index as usize;
+    let element_param = match element.kind() {
+        ty::Param(param) => *param,
+        ty::Alias(_, alias)
+            if matches!(alias.kind, ty::AliasTyKind::Projection { .. })
+                && alias.args.len() == 1
+                && let ty::Param(p) = *alias.args.type_at(0).kind() =>
+        {
+            // Concrete shared holders already use the snapshot ABI.
+            if key.args.is_some() && mode == hir::Mutability::Not {
+                return None;
+            }
+            p
+        }
+        _ => return None,
+    };
+    // Do not erase a deref chain. A Vec may borrow itself directly, or
+    // dereference once to its own slice for the slice's AsRef/AsMut.
+    let standard_receiver = match check.expr_adjustments(receiver) {
+        [borrow] => matches!(borrow.kind, Adjust::Borrow(_)),
+        [deref, borrow] => {
+            matches!(deref.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_)))
+                && deref.target == target
+                && matches!(borrow.kind, Adjust::Borrow(_))
+        }
+        _ => false,
+    };
+    if !owner_args.types().any(|ty| ty == check.expr_ty(receiver))
+        || element_param == container
+        || !standard_receiver
     {
         return None;
     }
@@ -202,25 +283,13 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
     };
     if !tcx.is_diagnostic_item(expected, tr)
         || loan_path_local(check, base) != Some(binding)
-        || check.expr_ty(base).peel_refs() != check.expr_ty_adjusted(base).peel_refs()
+        || !check
+            .expr_adjustments(base)
+            .iter()
+            .all(|adj| matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Builtin)))
         || check.expr_ty(expr).peel_refs() != target
     {
         return None;
-    }
-    let index = container.index as usize;
-    // The partial instantiation must satisfy *every* Rust obligation.
-    // Vec<T> implements AsRef<[T]> and AsMut<[T]> for all sized T.
-    for clause in tcx.param_env(id).caller_bounds() {
-        let bound = clause.as_trait_clause()?.skip_binder();
-        if tcx.is_lang_item(bound.def_id(), crate::LangItem::Sized) {
-            continue;
-        }
-        if bound.def_id() != tr
-            || bound.self_ty() != check.expr_ty(receiver)
-            || bound.trait_ref.args.type_at(1) != target
-        {
-            return None;
-        }
     }
     let mut args = key
         .args
@@ -236,10 +305,23 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
         let mut substituted = args.to_vec();
         substituted[index] = Ty::new_adt(tcx, tcx.adt_def(vec_id), vector_args).into();
         args = tcx.mk_args(&substituted);
+        if !valid_substitution(tcx, id, args) {
+            return None;
+        }
     }
+    let element = if key.args.is_some() && element.has_aliases() {
+        tcx.try_normalize_erasing_regions(
+            ty::TypingEnv::post_analysis(tcx, id),
+            ty::EarlyBinder::bind(tcx, element).instantiate(tcx, args),
+        )
+        .ok()?
+    } else {
+        element
+    };
     let view = FieldSlice {
         args,
         container: index,
+        element,
         result,
         borrow: expr.hir_id,
     };

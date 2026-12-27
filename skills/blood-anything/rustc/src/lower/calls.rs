@@ -3021,6 +3021,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let name = read_name.as_ref().unwrap_or(&function.name);
         let mut generic_suffix = String::new();
         if key.args.is_none() && let Some(view) = &function.field_slice {
+            if view.element.has_aliases() {
+                return Err("projected field slice requires specialization".into());
+            }
             let element = instantiation
                 .and_then(|args| view.element(&self.program.types, args))
                 .ok_or("unproven slice container")?;
@@ -9199,6 +9202,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
         let function = &self.program.functions[&self.key];
+        if function.field_slice.as_ref().is_some_and(|view| view.borrow == e.hir_id) {
+            // The proven conversion may include the standard Vec to slice
+            // deref. Project the field directly, before trait dispatch.
+            return Ok(format!("{}[..]", self.expr(receiver)?));
+        }
         if let Some(read) = self.program.types.optional_rc_member(self.check.raw, e) {
             let slot = format!("{}.{}", self.expr(read.base)?, read.name);
             return Ok(if read.predicate {
@@ -10452,11 +10460,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             if output_element.is_some()
                 && slice_element(ty).is_some_and(|element| Some(element) == output_element)
             {
-                if self.program.functions[&self.key].field_slice.as_ref()
-                    .is_some_and(|view| view.borrow == e.hir_id)
-                {
-                    return Ok(format!("{}[..]", self.expr(receiver)?));
-                }
                 return self.expr(receiver);
             }
         }
