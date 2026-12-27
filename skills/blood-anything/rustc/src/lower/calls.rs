@@ -1311,6 +1311,52 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(key)
     }
 
+    // A local struct of scalars and shared slices with only lifetime
+    // parameters gives a finite set of concrete implementations. Resolve
+    // just the operations this fallible helper uses. Its generic Blood
+    // trait may also contain unrelated methods without a usable witness.
+    fn slice_witness(
+        &self,
+        target: DefId,
+        index: usize,
+        actual: Ty<'tcx>,
+    ) -> bool {
+        let ty::Adt(def, params) = *actual.kind() else {
+            return false;
+        };
+        if !def.did().is_local()
+            || !def.is_struct()
+            || def.has_dtor(self.tcx)
+            || params.is_empty()
+            || params.iter().any(|p| p.as_region().is_none())
+            || self.program.types.is_partial_view(actual)
+        {
+            return false;
+        }
+        let mut has_slice = false;
+        for field in def.all_fields() {
+            let ty = field.ty(self.tcx, params).skip_normalization();
+            if crate::types::shared_slice(ty) {
+                has_slice = true;
+            } else if !ty.is_primitive() {
+                return false;
+            }
+        }
+        let key = Key::original(target);
+        if !has_slice || !self.program.functions.get(&key).is_some_and(|f| {
+            f.traits.iter().any(|(owner, p)| owner.is_local() && *p as usize == index)
+        }) {
+            return false;
+        }
+        let Ok(sig) = normalized_signature(self.tcx, key) else {
+            return false;
+        };
+        result_parts(self.tcx, sig.output()).is_some()
+            && sig.inputs().iter().any(|ty| matches!(ty.kind(),
+                ty::Ref(_, inner, _) if matches!(inner.kind(), ty::Param(p) if p.index as usize == index)))
+            && !sig.inputs().iter().any(|ty| matches!(ty.kind(), ty::Param(p) if p.index as usize == index))
+    }
+
     pub(super) fn specialization_key(
         &self,
         target: DefId,
@@ -1402,9 +1448,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                     f.traits.iter().any(|(owner, param)| owner.is_local() && *param as usize == index)
                 })
         };
+        let slice_witness = |(index, arg): (usize, ty::GenericArg<'tcx>)| {
+            arg.as_type().is_some_and(|ty| self.slice_witness(target, index, ty))
+        };
+        let has_slice_witness = args.iter().enumerate().any(slice_witness);
         if args.len() == self.tcx.generics_of(target).count()
             && args.iter().enumerate().all(|(index, a)| {
                 a.as_type().is_some_and(supported)
+                    || (has_slice_witness
+                        && (slice_witness((index, a)) || a.as_type().is_some_and(|t| t.is_unit())))
                     || loan_argument(index, a)
                     || erased_witness(index, a)
                     || (trait_method && index == 0 && a.as_type().is_some_and(wide_int))
