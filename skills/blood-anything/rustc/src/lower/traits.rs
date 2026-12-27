@@ -1237,6 +1237,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let method = self.check.type_dependent_def_id(e.hir_id)?;
         let receiver_ty = self.check.expr_ty(receiver);
+        // A projected trait argument can remain generic even when rustc
+        // has selected the concrete impl. Let ordinary method lowering
+        // invoke that impl with the resolved method arguments.
+        if self.key.is_partial()
+            && method.is_local()
+            && self.tcx.trait_of_assoc(method).is_some()
+            && !receiver_ty.has_non_region_param()
+            && self.resolved(method, self.check.node_args(e.hir_id)).0 != method
+        {
+            return None;
+        }
         if let Some(tr) = self.tcx.trait_of_assoc(method) {
             // `vec::IntoIter<T>` is represented by its backing Vec, so the
             // initial conversion of an owned Vec is the identity. This must

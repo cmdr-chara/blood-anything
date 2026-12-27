@@ -50,6 +50,10 @@ impl Key<'_> {
         self.args.is_none() && self.array_views == 0
     }
 
+    pub fn is_partial(&self) -> bool {
+        self.args.is_some_and(|args| args.has_non_region_param())
+    }
+
     pub fn array_view(&self, index: usize) -> bool {
         index < 64 && self.array_views & (1u64 << index) != 0
     }
@@ -2578,7 +2582,12 @@ impl<'tcx> Function<'tcx> {
         for i in 0..generics.count() {
             let param = generics.param_at(i, tcx);
             match param.kind {
-                ty::GenericParamDefKind::Type { .. } if key.args.is_some() => (),
+                // A partial instance still declares each identity parameter
+                // (and its associated types) at the original rustc index.
+                ty::GenericParamDefKind::Type { .. }
+                    if key.args.is_some_and(|args| {
+                        !matches!(args.type_at(i).kind(), ty::Param(p) if p.index == param.index)
+                    }) => (),
                 ty::GenericParamDefKind::Type { .. }
                     if callable_parameter(tcx, body, sig, param.index)
                         && let Some(callable) = callable(types, id, param)? =>

@@ -1274,15 +1274,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         if target.is_local()
             && let Some(view) = crate::types::shared_as_ref_view(self.tcx, target, args)
         {
-            self.check_ordering(target, view)?;
+            self.check_ordering(Key::original(target), view)?;
             return Ok(Key {
                 id: target,
                 args: Some(view),
                 array_views: 0,
             });
         }
-        self.check_ordering(target, args)?;
         let key = self.specialization_key(target, args)?;
+        // A partial instance has its own Copy and trait requirements.
+        // The unspecialized body's fallback bounds can be stricter.
+        let checked = if key.is_partial() {
+            key
+        } else {
+            Key::original(target)
+        };
+        self.check_ordering(checked, args)?;
         if key.args.is_none()
             && self
                 .program
@@ -1309,6 +1316,70 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("unresolved LowerHex formatter witness".into());
         }
         Ok(key)
+    }
+
+    // Specialize one vector-backed implementor of a local trait over a
+    // projection. The other parameters must be inferable directly from
+    // the mutable receiver. Keep their indices in the callee's environment
+    // so normalization and method selection can use its caller bounds.
+    fn partial_receiver_key(
+        &self,
+        target: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+    ) -> Option<Key<'tcx>> {
+        let tcx = self.tcx;
+        let identity = ty::GenericArgs::identity_for_item(tcx, target);
+        if args.len() != identity.len() || args.len() < 2 {
+            return None;
+        }
+        let inputs = tcx.fn_sig(target).skip_binder().inputs().skip_binder();
+        let ty::Ref(_, receiver, hir::Mutability::Mut) = inputs.first()?.kind() else {
+            return None;
+        };
+        let ty::Adt(_, fields) = receiver.kind() else {
+            return None;
+        };
+        let mut concrete = None;
+        for (index, actual) in args.iter().enumerate() {
+            if !fields.iter().any(|arg| arg == identity[index]) {
+                return None;
+            }
+            match actual.as_type()?.kind() {
+                ty::Param(p) if p.index as usize == index => (),
+                ty::Adt(def, params) if tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                    let element = params.type_at(0);
+                    if concrete.is_some() || params.has_non_region_param()
+                        || !element.is_primitive() || wide_int(element) || element.is_str()
+                    {
+                        return None;
+                    }
+                    concrete = Some(index);
+                }
+                _ => return None,
+            }
+        }
+        let index = concrete?;
+        let projected = tcx.param_env(target).caller_bounds().any(|clause| {
+            let Some(bound) = clause.as_trait_clause() else {
+                return false;
+            };
+            let bound = bound.skip_binder();
+            bound.def_id().is_local()
+                && bound.self_ty() == identity.type_at(index)
+                && bound.trait_ref.args.types().skip(1).any(|t| {
+                    matches!(t.kind(), ty::Alias(_, alias)
+                        if matches!(alias.kind, ty::AliasTyKind::Projection { .. })
+                            && matches!(alias.args.type_at(0).kind(), ty::Param(p)
+                                if p.index as usize != index))
+                })
+        });
+        projected.then(|| Key {
+            id: target,
+            args: Some(tcx.mk_args_from_iter(identity.iter().enumerate().map(|(i, param)| {
+                if i == index { args[i] } else { param }
+            }))),
+            array_views: 0,
+        })
     }
 
     pub(super) fn specialization_key(
@@ -1348,6 +1419,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("growing recursive type arguments".into());
         }
         let scalar = |t: Ty<'tcx>| t.is_primitive() && !wide_int(t) && !t.is_str();
+        if args.has_non_region_param()
+            && let Some(key) = self.partial_receiver_key(target, args)
+        {
+            return Ok(key);
+        }
         let supported = |t: Ty<'tcx>| match t.kind() {
             ty::Adt(def, params) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
                 scalar(params.type_at(0))
@@ -1646,8 +1722,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String))
     }
 
-    fn check_ordering(&self, target: DefId, args: ty::GenericArgsRef<'tcx>) -> Result<(), String> {
-        let Some(function) = self.program.functions.get(&Key::original(target)) else {
+    fn check_ordering(&self, key: Key<'tcx>, args: ty::GenericArgsRef<'tcx>) -> Result<(), String> {
+        let target = key.id;
+        let Some(function) = self.program.functions.get(&key) else {
             return Ok(());
         };
         self.propagation_edges.borrow_mut().push((target, args));

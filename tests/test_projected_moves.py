@@ -358,6 +358,73 @@ test "one mutable loan per call" {
 """
 
 
+PARTIAL = """
+pub trait Feed {
+    type Item;
+    fn take(&mut self) -> Self::Item;
+}
+pub trait Pick<T> {
+    type Out;
+    fn choose<F: Feed<Item = T>>(&self, src: &mut F) -> Self::Out;
+}
+impl<T> Pick<T> for Vec<u32> {
+    type Out = T;
+    fn choose<F: Feed<Item = T>>(&self, src: &mut F) -> T {
+        if self.len() > 1 { let _unused = src.take(); }
+        src.take()
+    }
+}
+pub struct State<F, P> { pub src: F, pub picks: P }
+impl<F: Feed, P: Pick<F::Item>> State<F,P> {
+    pub fn step(&mut self) -> P::Out { self.picks.choose(&mut self.src) }
+}
+pub fn run<S: Feed>(st: &mut State<S, Vec<u32>>) -> S::Item { st.step() }
+pub struct Token { pub n: u32 }
+pub struct Source { pub n: u32 }
+impl Feed for Source {
+    type Item = Token;
+    fn take(&mut self) -> Token { self.n += 1; Token { n: self.n } }
+}
+pub fn concrete(st: &mut State<Source, Vec<u32>>) -> Token { run(st) }
+pub struct Resource { pub n: u32 }
+impl Drop for Resource { fn drop(&mut self) { panic!() } }
+impl Feed for Resource {
+    type Item = u32;
+    fn take(&mut self) -> u32 { self.n }
+}
+pub fn reject(st: &mut State<Resource, Vec<u32>>) -> u32 { run(st) }
+"""
+
+PARTIAL_ORACLE = """
+fn main() {
+    let mut st = State { src: Source { n: 0 }, picks: vec![2u32] };
+    assert_eq!(st.picks.choose(&mut st.src).n, 1);
+    st.picks.push(3);
+    assert_eq!(st.step().n, 3);
+    assert_eq!(run(&mut st).n, 5);
+    assert_eq!(concrete(&mut st).n, 7);
+    assert_eq!(st.src.n, 7);
+}
+"""
+
+PARTIAL_DIRECT = """
+namespace baport
+test "vector impl retains the generic source and non Copy item" {
+    let st = State<Source, Vec<u32>> { src: Source { n: 0 }, picks: [2] }
+    let a = std__vec__Vec_u32__choose<Token, Source>(st.picks, mut st.src)
+    assert a.n == 1
+    st.picks.push(3)
+    let b = State_F__P__step__F_std__vec__Vec_u32_<Token, Source>(mut st)
+    assert b.n == 3
+    let c = run<Token, Source>(mut st)
+    assert c.n == 5
+    let d = concrete(mut st)
+    assert d.n == 7
+    assert st.src.n == 7
+}
+"""
+
+
 @unittest.skipUnless(
     shutil.which("rustup") and shutil.which("blood")
     and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
@@ -408,6 +475,11 @@ class ProjectedMoves(unittest.TestCase):
         generated = self.compare(GETTERS, GETTER_ORACLE, GETTER_DIRECT, 1)
         self.assertIn("Counts_I__current<I>(x.info)", generated)
         self.assertRegex(generated, r"// TODO trap_call .*generic argument that moves")
+
+    def test_partial_receiver_selects_the_generic_method(self):
+        generated = self.compare(PARTIAL, PARTIAL_ORACLE, PARTIAL_DIRECT, 1)
+        self.assertIn("std__vec__Vec_u32__choose<F_Item, F>(this.picks, mut this.src)", generated)
+        self.assertRegex(generated, r"// TODO reject .*Resource")
 
     def test_borrow_mut_dispatches_once_and_keeps_the_subslice(self):
         generated = self.compare(LOANS, LOAN_ORACLE, LOAN_DIRECT, 1)

@@ -115,6 +115,10 @@ impl<'tcx> Checked<'tcx> {
         };
         let raw = ty::EarlyBinder::bind(self.tcx, value).instantiate(self.tcx, args);
         let ty = raw.skip_normalization();
+        if ty.has_aliases() && args.has_non_region_param() && !ty.has_escaping_bound_vars() {
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.raw.hir_owner.def_id);
+            return self.tcx.try_normalize_erasing_regions(env, raw).unwrap_or(ty);
+        }
         if ty.has_aliases() && !ty.has_non_region_param() && !ty.has_escaping_bound_vars() {
             return self
                 .tcx
