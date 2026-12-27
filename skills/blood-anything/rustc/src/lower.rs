@@ -12990,6 +12990,137 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     }
                     return lowered;
                 }
+                // Blood guards are read-only, while Rust guards run after the
+                // pattern has matched and may use overloaded witnesses. For a
+                // unit match over inert snapshot data, move the guard into the
+                // arm body and cascade the remaining arms as its fallback. The
+                // continuation is duplicated textually, never executed twice.
+                let effectful_guard = arms.iter().any(|arm| {
+                    arm.guard.is_some_and(|guard| {
+                        let mut scan = GuardBodyScan::new(&self.check);
+                        <GuardBodyScan as intravisit::Visitor>::visit_expr(&mut scan, guard);
+                        scan.effect
+                    })
+                });
+                if effectful_guard && !result && loan_match.is_none() && self.check.expr_ty(e).is_unit() {
+                    let rewritten = (|| -> Result<Option<String>, String> {
+                        fn simple_pattern(pat: &hir::Pat<'_>) -> bool {
+                            match pat.kind {
+                                PatKind::Wild | PatKind::Expr(_) => true,
+                                PatKind::Binding(
+                                    hir::BindingMode::NONE | hir::BindingMode::REF,
+                                    _,
+                                    _,
+                                    None,
+                                ) => true,
+                                PatKind::Ref(inner, ..) | PatKind::Deref(inner) => simple_pattern(inner),
+                                PatKind::Tuple(parts, rest)
+                                    if rest.as_opt_usize().is_none() =>
+                                {
+                                    parts.iter().all(simple_pattern)
+                                }
+                                PatKind::TupleStruct(_, parts, rest)
+                                    if rest.as_opt_usize().is_none() =>
+                                {
+                                    parts.iter().all(simple_pattern)
+                                }
+                                _ => false,
+                            }
+                        }
+                        fn irrefutable(pat: &hir::Pat<'_>) -> bool {
+                            match pat.kind {
+                                PatKind::Wild => true,
+                                PatKind::Binding(_, _, _, None) => true,
+                                PatKind::Tuple(parts, rest)
+                                    if rest.as_opt_usize().is_none() =>
+                                {
+                                    parts.iter().all(irrefutable)
+                                }
+                                PatKind::Ref(inner, ..) | PatKind::Deref(inner) => irrefutable(inner),
+                                _ => false,
+                            }
+                        }
+                        let head_ty = self.check.expr_ty(head);
+                        let clone_method = self.tcx.lang_items().clone_fn();
+                        let exact_snapshot = self.program.types.snapshot_cloneable_data(head_ty)
+                            && clone_method.is_some_and(|method| {
+                                !self.handwritten_clone_in_tree(
+                                    head_ty,
+                                    method,
+                                    0,
+                                    &mut HashSet::new(),
+                                )
+                            });
+                        if !exact_snapshot
+                            || !arms.iter().all(|arm| {
+                                simple_pattern(arm.pat)
+                                    && !matches!(arm.guard.map(|guard| guard.kind), Some(E::Let(_)))
+                            })
+                            || !arms.last().is_some_and(|arm| irrefutable(arm.pat))
+                        {
+                            return Ok(None);
+                        }
+                        if arms
+                            .iter()
+                            .take(arms.len().saturating_sub(1))
+                            .any(|arm| irrefutable(arm.pat))
+                        {
+                            return Ok(None);
+                        }
+                        let serial = head.hir_id.local_id.as_u32();
+                        let subject_name = self.unique_local(format!("baGuardedSubject{serial}"));
+                        let subject_ty = self.ty(head_ty)?;
+                        let mut lowered = Vec::new();
+                        for arm in arms {
+                            if Self::has_structural_at(arm.pat)
+                                || self.slice_pattern_plan(arm.pat)?.is_some()
+                                || !self.mutable_pattern_rebinds(arm.pat)?.is_empty()
+                            {
+                                return Ok(None);
+                            }
+                            let mut pattern = self.arm_pattern(arm.pat)?;
+                            let implicit = self.take_pattern_guards();
+                            if !implicit.is_empty() {
+                                pattern = format!("{pattern} if ({})", implicit.join(" && "));
+                            }
+                            let guard = arm.guard.map(|guard| self.expr(guard)).transpose()?;
+                            let body = self.direct_value(arm.body)?;
+                            lowered.push((pattern, guard, body, irrefutable(arm.pat)));
+                        }
+                        let mut compiled = None;
+                        for (pattern, guard, body, irrefutable) in lowered.into_iter().rev() {
+                            let subject_copy = format!("({subject_name}).clone()");
+                            let selected = if let Some(guard) = guard {
+                                let Some(fallback) = &compiled else {
+                                    return Ok(None);
+                                };
+                                format!("if ({guard}) {{ {body} }} else {{ {fallback} }}")
+                            } else {
+                                body
+                            };
+                            compiled = Some(match (compiled, irrefutable) {
+                                (None, true) => {
+                                    format!("match {subject_copy} {{ {pattern} => {selected} }}")
+                                }
+                                (None, false) => return Ok(None),
+                                (Some(_), true) => return Ok(None),
+                                (Some(fallback), false) => format!(
+                                    "match {subject_copy} {{ {pattern} => {selected}, _ => {fallback} }}"
+                                ),
+                            });
+                        }
+                        let Some(cascade) = compiled else {
+                            return Ok(None);
+                        };
+                        Ok(Some(block(&[
+                            format!("let {subject_name}: {subject_ty} = {subject}"),
+                            cascade,
+                        ])))
+                    })();
+                    if let Some(code) = rewritten? {
+                        return Ok(code);
+                    }
+                }
                 let owned_some = match arms {
                     [first, fallback] if first.guard.is_none()
                         && fallback.guard.is_none()
@@ -14028,6 +14159,47 @@ impl<'tcx> intravisit::Visitor<'tcx> for KeyUseScan<'_, 'tcx> {
         if !self.found {
             intravisit::walk_expr(self, e);
         }
+    }
+}
+
+// Guards that call user code or an overloaded operator cannot live in a
+// pure Blood pattern guard. Type parameters are conservative: the witness
+// selected for them is not a primitive built-in.
+struct GuardBodyScan<'a, 'tcx> {
+    check: &'a Checked<'tcx>,
+    effect: bool,
+}
+
+impl<'a, 'tcx> GuardBodyScan<'a, 'tcx> {
+    fn new(check: &'a Checked<'tcx>) -> Self {
+        Self { check, effect: false }
+    }
+}
+
+impl<'tcx> intravisit::Visitor<'tcx> for GuardBodyScan<'_, 'tcx> {
+    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        match e.kind {
+            E::Call(..) | E::MethodCall(..) | E::Assign(..) | E::AssignOp(..) => {
+                self.effect = true;
+            }
+            E::Binary(_, left, right) => {
+                let generic_operand = [left, right].iter().any(|operand| {
+                    matches!(
+                        self.check.expr_ty(operand).peel_refs().kind(),
+                        ty::Param(_) | ty::Alias(..)
+                    )
+                });
+                self.effect |= generic_operand || self.check.type_dependent_def_id(e.hir_id).is_some();
+            }
+            E::Unary(_, inner) | E::Index(inner, _, _) => {
+                self.effect |= matches!(
+                    self.check.expr_ty(inner).peel_refs().kind(),
+                    ty::Param(_) | ty::Alias(..)
+                ) || self.check.type_dependent_def_id(e.hir_id).is_some();
+            }
+            _ => {}
+        }
+        intravisit::walk_expr(self, e);
     }
 }
 
