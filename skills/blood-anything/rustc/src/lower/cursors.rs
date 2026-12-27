@@ -14,6 +14,89 @@ fn pair_shape<'tcx>(item: Ty<'tcx>) -> Option<(Ty<'tcx>, Ty<'tcx>)> {
 }
 
 impl<'a, 'tcx> Lower<'a, 'tcx> {
+    // `Peekable` over an owned Vec cursor uses the same remaining-vector
+    // representation. The standard constructor is the identity in that
+    // representation; `peek` snapshots the first remaining element without
+    // consuming it. This is exact for vec::IntoIter because the underlying
+    // source is finite and inert, so whether the first item rests in the
+    // lookahead slot or in the vector is unobservable.
+    pub(super) fn vec_peekable_method(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+        id: hir::def_id::DefId,
+        name: &str,
+    ) -> Result<Option<String>, String> {
+        if !args.is_empty() || !matches!(name, "peekable" | "peek") {
+            return Ok(None);
+        }
+        if name == "peekable" {
+            if !self
+                .tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Iterator))
+            {
+                return Ok(None);
+            }
+            let (target, _) = self.resolved(id, self.check.node_args(e.hir_id));
+            if target != id {
+                return Err("peekable iterator".into());
+            }
+            let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+            let Some(item) = self.program.types.vec_into_iter_item(receiver_ty) else {
+                return Ok(None);
+            };
+            if self.program.types.vec_peekable_item(self.check.expr_ty(e)) != Some(item) {
+                return Err("peekable iterator item".into());
+            }
+            return Ok(Some(self.expr(receiver)?));
+        }
+        let Some(imp) = self.tcx.impl_of_assoc(id) else {
+            return Ok(None);
+        };
+        let owner = self.tcx.type_of(imp).instantiate_identity().skip_normalization();
+        let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+        let Some(item) = self.program.types.vec_peekable_item(receiver_ty) else {
+            return Ok(None);
+        };
+        let same_owner = matches!(
+            (owner.kind(), receiver_ty.kind()),
+            (ty::Adt(owner_def, _), ty::Adt(receiver_def, _))
+                if owner_def.did() == receiver_def.did()
+        );
+        if !same_owner {
+            return Ok(None);
+        }
+        let ty::Adt(option, option_args) = self.check.expr_ty(e).kind() else {
+            return Err("peek output".into());
+        };
+        if !self.tcx.is_lang_item(option.did(), crate::LangItem::Option) {
+            return Err("peek output".into());
+        }
+        let payload = option_args.type_at(0);
+        if !matches!(payload.kind(), ty::Ref(_, inner, hir::Mutability::Not) if *inner == item) {
+            return Err("peek output".into());
+        }
+        if !matches!(item.kind(), ty::Param(_))
+            && !self.program.types.snapshot_cloneable_data(item)
+        {
+            return Err("peek of a mutable element".into());
+        }
+        // The read is inlined at both the emptiness check and the payload
+        // projection. Restrict it to a local place so the receiver cannot be
+        // evaluated or consumed twice; other cursor expressions remain a
+        // conservative unsupported case.
+        if self.expr_local(receiver).is_none() {
+            return Err("peek receiver".into());
+        }
+        let source = self.expr(receiver)?;
+        let item_ty = self.program.types.blood(item)?;
+        let result = format!(
+            "if {source}.len() > 0 {{ Option<{item_ty}>.Some(({source}[0]).clone()) }} else {{ Option<{item_ty}>.None }}"
+        );
+        Ok(Some(result))
+    }
     // Construct the finite remaining-sequence representation of an ordered
     // B-tree cursor. Shared iteration snapshots immutable data; owning
     // iteration moves the backing sequence. Extraction consumes the temporary
@@ -172,6 +255,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             (item, false)
         } else if let Some(item) = self.program.types.vec_into_iter_item(cursor_ty)
             .or_else(|| self.program.types.tree_set_into_iter_item(cursor_ty))
+            .or_else(|| self.program.types.vec_peekable_item(cursor_ty))
         {
             // The owned vector cursor is already represented by its remaining
             // Vec, so removal mutates that vector directly rather than going

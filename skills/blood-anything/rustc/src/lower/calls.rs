@@ -12414,6 +12414,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             return Ok(format!("(({receiver}).{field}).clone()"));
         }
+        if let Some(code) = self.vec_peekable_method(e, receiver, args, id, name)? {
+            return Ok(code);
+        }
         if let Some(code) = self.sequence_cursor_constructor(e, receiver, args, id, name)? {
             return Ok(code);
         }

@@ -2317,6 +2317,18 @@ impl<'tcx> Types<'tcx> {
         if !matches!(ty.kind(), ty::Alias(..)) {
             return None;
         }
+        // alloc's Vec IntoIter implements Iterator with Item exactly equal to
+        // its element parameter. Typeck can leave that projection rigid in a
+        // generic body even though the impl is structural.
+        if let ty::Alias(_, alias) = ty.kind()
+            && let ty::AliasTyKind::Projection { def_id } = alias.kind
+            && self
+                .tcx
+                .is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)
+            && let Some(item) = self.vec_into_iter_item(alias.args.type_at(0))
+        {
+            return Some(item);
+        }
         let env = (*self.typing_env.borrow()).or_else(|| {
             (!ty.has_non_region_param()).then(ty::TypingEnv::fully_monomorphized)
         })?;
@@ -2578,6 +2590,9 @@ impl<'tcx> Types<'tcx> {
                 }
                 if self.vec_into_iter(ty) || self.tree_set_into_iter_item(ty).is_some() {
                     return Ok(format!("Vec<{}>", self.blood(args.type_at(0))?));
+                }
+                if let Some(item) = self.vec_peekable_item(ty) {
+                    return Ok(format!("Vec<{}>", self.blood(item)?));
                 }
                 if tcx.is_diagnostic_item(sym::Vec, id)
                     || tcx.is_lang_item(id, crate::LangItem::Option)
@@ -3169,6 +3184,26 @@ impl<'tcx> Types<'tcx> {
 
     pub fn vec_into_iter(&self, ty: Ty<'tcx>) -> bool {
         self.vec_into_iter_item(ty).is_some()
+    }
+
+    // Peekable<Vec::IntoIter<T>> has the same finite remaining sequence as
+    // that vector cursor. Its one-item lookahead is not observable for this
+    // inert source: reading the first remaining element gives the same value
+    // whether or not it was already stored in the peeked slot.
+    pub fn vec_peekable_item(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty = self.normalized_alias(ty).unwrap_or(ty);
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if !matches!(self.tcx.crate_name(def.did().krate).as_str(), "core" | "std")
+            || !matches!(
+                self.tcx.def_path_str(def.did()).as_str(),
+                "core::iter::Peekable" | "std::iter::Peekable"
+            )
+        {
+            return None;
+        }
+        self.vec_into_iter_item(args.type_at(0))
     }
 
     fn primitive_hash_data(&self, ty: Ty<'tcx>) -> bool {

@@ -2316,6 +2316,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             // IntoIterator implementations remain unsupported sources.
             return self.pipeline_mode(input, before_args, setup, steps, item, prefer_indexed);
         }
+        if let Some(_item) = self.program.types.vec_peekable_item(self.check.expr_ty(x)) {
+            // A peekable vec cursor is already the finite remaining vector.
+            // Pulling it in a terminal consumes exactly that sequence; prior
+            // `next` calls have removed their items from the same vector.
+            return Ok((self.expr(x)?, false));
+        }
         if let ty::Adt(def, params) = self.check.expr_ty(x).kind()
             && self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
             && let element = params.type_at(0)
