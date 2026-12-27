@@ -626,6 +626,29 @@ where I::IntoIter: Reduce<V>
 pub fn forward<R, J: IntoIterator>(start: J) -> R
 where J::IntoIter: Reduce<R> { dispatch(start) }
 pub fn run(s: Start) -> i64 { forward(s) }
+pub struct Hold<I: Iterator, F> { pub iter: I, pub tag: F, pub last: Option<I::Item> }
+pub trait Extra: Iterator {
+    fn consume(&mut self) -> Option<Self::Item> { self.next() }
+    fn stash<F>(mut self, tag: F) -> Hold<Self, F> where Self: Sized {
+        let last = self.next();
+        Hold { iter: self, tag, last }
+    }
+}
+impl<I: Iterator + ?Sized> Extra for I {}
+pub fn make<I: IntoIterator, F>(i: I, f: F) -> Hold<I::IntoIter, F> {
+    Extra::stash(i.into_iter(), f)
+}
+pub fn tagged(s: Start, tag: i16) -> Hold<Cursor, i16> { make(s, tag) }
+pub trait Choose: Iterator {
+    fn pick<T>(self, a: T, _b: T) -> T where Self: Sized { a }
+}
+impl Choose for Cursor {
+    fn pick<T>(self, _a: T, b: T) -> T { b }
+}
+pub fn choose<I: IntoIterator, T>(i: I, a: T, b: T) -> T
+where I::IntoIter: Choose {
+    Choose::pick(i.into_iter(), a, b)
+}
 """
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -633,10 +656,15 @@ pub fn run(s: Start) -> i64 { forward(s) }
             source.write_text(source_text)
             port = root / "port"
             subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            self.assertEqual([f["name"] for f in report["functions"] if f["todo"]], ["choose"])
             oracle = root / "oracle.rs"
             oracle.write_text(source_text + r"""
 fn main() {
-    for x in [-1, 0, 4] { println!("{}", run(Start { x })); }
+    for x in [-1, 0, 4] {
+        let h = tagged(Start { x }, 15);
+        println!("{} {} {} {}", run(Start { x }), h.tag, h.iter.x, h.last.unwrap_or(-1));
+    }
 }
 """)
             subprocess.run(
@@ -649,6 +677,7 @@ fn main() {
 impl BaTrait_Reduce<i64> for Cursor {
     fn reduce_values_V(move arg0: Self) -> i64 { Cursor_reduce_values(arg0) }
 }
+impl BaTrait_Extra<i32> for Cursor {}
 """)
                 for label, function in [
                     ("generic", "dispatch<i64, i32, Cursor, Start>"),
@@ -657,10 +686,23 @@ impl BaTrait_Reduce<i64> for Cursor {
                     ("caller", "run"),
                 ]:
                     out.write(f'test "{label} into iterator bound" {{\n')
-                    for x, value in zip([-1, 0, 4], expected, strict=True):
+                    for x, row in zip([-1, 0, 4], expected, strict=True):
+                        value = row.split()[0]
                         out.write(f"    assert {function}(Start {{ x: {x} }}) == {value}i64\n")
                     out.write("}\n")
-            self.check_native(root, port, 4)
+                for function in ["make<i32, Cursor, Start, i16>", "make__Start_i16", "tagged"]:
+                    out.write(f'test "projected default {function}" {{\n')
+                    for index, row in enumerate(expected):
+                        _, tag, cursor, last = row.split()
+                        x = [-1, 0, 4][index]
+                        out.write(f"""
+    let h{index} = {function}(Start {{ x: {x} }}, 15i16)
+    assert h{index}.tag == {tag}i16
+    assert h{index}.iter.x == {cursor}
+    assert h{index}.last.unwrap_or(-1) == {last}
+""")
+                    out.write("}\n")
+            self.check_native(root, port, 7)
 
     def test_static_item_mapper_at_tail_loop_exit(self):
         source_text = r"""

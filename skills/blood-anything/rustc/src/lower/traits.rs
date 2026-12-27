@@ -460,6 +460,18 @@ pub(super) fn iterator_try_fold_overridden<'tcx>(
     true
 }
 
+fn projected_into_iter(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
+    let ty::Alias(_, alias) = ty.kind() else {
+        return false;
+    };
+    let ty::AliasTyKind::Projection { def_id } = alias.kind else {
+        return false;
+    };
+    tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tcx.parent(def_id))
+        && tcx.item_name(def_id).as_str() == "IntoIter"
+        && matches!(alias.args.type_at(0).kind(), ty::Param(_))
+}
+
 fn iterator_related_trait(tcx: TyCtxt<'_>, owner: DefId) -> bool {
     tcx.lang_items()
         .iterator_trait()
@@ -1611,6 +1623,49 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(Ok(call))
     }
 
+    // Resolving a generic projection can return no Instance even though
+    // a final blanket impl covers it. Prove the impl's actual obligations
+    // before dispatching to the inherited method body.
+    fn blanket_iterator_default(&self, tr: DefId, receiver: Ty<'tcx>) -> bool {
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+        let tcx = self.tcx;
+        if tcx.generics_of(tr).count() != 1
+            || !projected_into_iter(tcx, receiver)
+            || crate::types::associated_types(tcx, tr)
+                .iter()
+                .any(|&assoc| !tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, assoc))
+        {
+            return false;
+        }
+        tcx.all_impls(tr).any(|imp| {
+            if tcx.impl_polarity(imp) != ty::ImplPolarity::Positive
+                || !tcx.defaultness(imp).is_final()
+                || tcx.generics_of(imp).count() != 1
+                || !matches!(
+                    tcx.type_of(imp).instantiate_identity().skip_normalization().kind(),
+                    ty::Param(param) if param.index == 0
+                )
+            {
+                return false;
+            }
+            let infcx = tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+            let args = tcx.mk_args(&[receiver.into()]);
+            let clauses = tcx.clauses_of(imp).instantiate(tcx, args);
+            clauses.into_iter().all(|(clause, _)| {
+                infcx.predicate_must_hold_modulo_regions(&Obligation::new(
+                    tcx,
+                    ObligationCause::dummy(),
+                    tcx.param_env(self.id),
+                    clause.skip_normalization(),
+                ))
+            })
+        })
+    }
+
     fn lower_operation(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -1651,9 +1706,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return call;
         }
         if method_own_generics
-            && !projection_self
             && tr.is_local()
             && tcx.defaultness(method).has_value()
+            && (!projection_self || self.blanket_iterator_default(tr, site.type_at(0)))
             && !self
                 .program
                 .functions
@@ -1668,6 +1723,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .flatten()
                 .all(|&imp| !tcx.impl_item_implementor_ids(imp).contains_key(&method))
         {
+            if projection_self {
+                self.propagated_refs
+                    .borrow_mut()
+                    .push(ty::TraitRef::from_assoc(tcx, tr, site));
+            }
             let key = self.call_key(method, site)?;
             let start = self.calls.len();
             let code = self.invoke_instantiated(key, args, None, Some(site), None, None)?;
@@ -1698,11 +1758,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && !method_own_generics
             && encodes_trait_type_parameters(tcx, tr)
             && crate::types::associated_types(tcx, tr).is_empty()
-            && let ty::Alias(_, alias) = site.type_at(0).kind()
-            && let ty::AliasTyKind::Projection { def_id } = alias.kind
-            && tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tcx.parent(def_id))
-            && tcx.item_name(def_id).as_str() == "IntoIter"
-            && matches!(alias.args.type_at(0).kind(), ty::Param(_))
+            && projected_into_iter(tcx, site.type_at(0))
             && site.len() > 1
             && site.iter().skip(1).all(|arg| {
                 arg.as_type().is_some_and(|ty| matches!(ty.kind(), ty::Param(_)))

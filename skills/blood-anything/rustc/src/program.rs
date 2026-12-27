@@ -6718,6 +6718,27 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 .as_ref()
                 .is_some_and(|name| heads.iter().any(|head| head == name));
             let mut bound = trait_name(tcx, tr);
+            // An iterator extension can refer to its inherited Item. The
+            // blanket impl is selected in Rust, but the extracted default
+            // still requires an explicit witness with that Item in Blood.
+            if writable
+                && tr.is_local()
+                && tcx.generics_of(tr).count() == 1
+                && let [item] = associated_types(tcx, tr).as_slice()
+                && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, *item)
+            {
+                let projection = Ty::new_projection(tcx, ty::IsRigid::No, *item, [self_ty]);
+                if let Ok(ty) = tcx.try_normalize_erasing_regions(
+                    ty::TypingEnv::post_analysis(tcx, key.id),
+                    ty::Unnormalized::new_wip(projection),
+                ) && let Ok(value) = propagation_type_string(tcx, &program.types, ty)
+                    && (!ty.has_non_region_param() || heads.contains(&value))
+                {
+                    bound = format!("{bound}<{value}>");
+                } else {
+                    writable = false;
+                }
+            }
             if writable && encodes_trait_type_parameters(tcx, tr) {
                 let mut arguments = Vec::new();
                 for arg in requirement.args.iter().skip(1) {
