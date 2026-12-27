@@ -3652,6 +3652,7 @@ mod pz_fall_proof;
 mod pz_lighting_proof;
 mod pz_action_context_proof;
 mod pz_action_callers_proof;
+mod pz_lua_world_keys;
 mod pz_btree_debug;
 mod pz_private_state;
 mod pz_raknet_control;
@@ -4639,6 +4640,7 @@ fn main() -> std::io::Result<()> {
     pz_lighting_proof::generate(output)?;
     pz_action_context_proof::generate(output)?;
     pz_action_callers_proof::generate(output)?;
+    pz_lua_world_keys::generate(output)?;
     pz_btree_debug::generate(output)?;
     pz_private_state::generate(output)?;
     std::fs::write(output.join("chunk_level_test.blood"), chunk_level::cases())?;
