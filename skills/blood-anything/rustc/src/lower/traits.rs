@@ -183,6 +183,50 @@ fn numeric_literal(expr: &Expr<'_>) -> bool {
     }
 }
 
+// In `trait Family<S> { type Stream: From<S>; }`, a projected conversion
+// takes the witness parameter S, even if the caller named it differently.
+// Recover the slot from the declaration, rejecting ambiguous substitutions.
+fn projected_from_source<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    tr: DefId,
+    site: ty::GenericArgsRef<'tcx>,
+    assoc: DefId,
+) -> Option<String> {
+    let owner = tcx.parent(assoc);
+    if !tcx.is_diagnostic_item(rustc_span::sym::From, tr)
+        || !owner.is_local()
+        || !encodes_trait_type_parameters(tcx, owner)
+        || !tcx.generics_of(assoc).own_params.is_empty()
+    {
+        return None;
+    }
+    let ty::Alias(_, alias) = site.type_at(0).kind() else {
+        return None;
+    };
+    let source = site.type_at(1);
+    if alias.kind != (ty::AliasTyKind::Projection { def_id: assoc })
+        || !matches!(source.kind(), ty::Param(_))
+    {
+        return None;
+    }
+    let identity = ty::GenericArgs::identity_for_item(tcx, assoc);
+    let mut sources = tcx
+        .explicit_item_bounds(assoc)
+        .iter_instantiated_copied(tcx, identity)
+        .filter_map(|clause| {
+            let bound = clause.skip_norm_wip().0.as_trait_clause()?.skip_binder();
+            if bound.def_id() != tr {
+                return None;
+            }
+            let ty::Param(formal) = bound.trait_ref.args.type_at(1).kind() else {
+                return None;
+            };
+            (formal.index != 0 && alias.args.type_at(formal.index as usize) == source)
+                .then(|| type_param_name(formal.name, formal.index))
+        });
+    sources.next().filter(|_| sources.next().is_none())
+}
+
 // A Blood trait cannot declare associated types or generic operations. Pass the
 // associated types as trait parameters and declare only the operations used,
 // with the method arguments fixed by the call site.
@@ -1527,6 +1571,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
         }
+        let projected_from = projection.and_then(|assoc| projected_from_source(tcx, tr, site, assoc));
         let parents = tcx.generics_of(tr).count();
         let implementor = site
             .iter()
@@ -1909,7 +1954,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mut value = lowered[index].clone().unwrap();
             let self_input = implementor_is_contextual_self
                 && implementor.is_some_and(|implementor| ty.peel_refs() == implementor);
-            let mapped = if byte_buffer_input {
+            let mapped = if let Some(source) = &projected_from {
+                source.clone()
+            } else if byte_buffer_input {
                 "[Option<u8>]".into()
             } else if let Some(projection) = owner_projection(ty) {
                 projection
@@ -2312,6 +2359,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             .into_iter()
             .filter(|arg| arg.as_region().is_none())
             .map(|arg| {
+                if let Some(source) = &projected_from {
+                    return format!("_{source}");
+                }
                 let text = arg.as_type().map_or_else(
                     || format!("{arg}"),
                     |ty| {
@@ -2530,8 +2580,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             });
         }
         self.operations.push(operation);
+        // A projected receiver already supplies the outer implementor.
+        // Iterator<Item = Self> can return Option<Self> through this row.
         let static_implementor =
-            if !input_self && (output_self || explicit_static_implementor.is_some()) {
+            if !(method_has_receiver && projection.is_some())
+                && !input_self
+                && (output_self || explicit_static_implementor.is_some())
+            {
                 if explicit_static_implementor.is_some() {
                     explicit_static_implementor
                 } else {

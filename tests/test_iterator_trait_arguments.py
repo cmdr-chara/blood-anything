@@ -114,6 +114,18 @@ impl BaTrait_std_iter_DoubleEndedIterator<i32> for Manual {
     "requires Blood and the pinned rustc-dev nightly",
 )
 class IteratorTraitArguments(unittest.TestCase):
+    def check_native(self, root, port, expected):
+        result = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", root / "store"],
+            cwd=port,
+            env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
+            capture_output=True,
+            text=True,
+        )
+        log = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, log)
+        self.assertIn(f"executed={expected} passed={expected} ", log)
+
     def test_item_as_trait_input_and_distinct_associated_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -169,14 +181,94 @@ test "{label} preserves item and receiver state" {{
     assert x.op.n == {count}
 }}
 """)
-            result = subprocess.run(
-                ["blood", "test", "--engine", "native", "--db", root / "store"],
-                cwd=port,
-                env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
-                capture_output=True,
-                text=True,
+            self.check_native(root, port, 4)
+
+    def test_associated_iterator_from_trait_argument_yields_outer_self(self):
+        source_text = r"""
+pub trait Family<S>: Sized {
+    type Stream: From<S> + Iterator<Item = Self>;
+}
+#[derive(Copy, Clone)]
+pub struct Seed { pub start: i32 }
+#[derive(Copy, Clone)]
+pub struct Tick { pub n: i32 }
+pub struct Steps { pub remaining: i32 }
+impl Family<Seed> for Tick { type Stream = Steps; }
+impl From<Seed> for Steps {
+    fn from(s: Seed) -> Self { Steps { remaining: s.start + 1 } }
+}
+impl Iterator for Steps {
+    type Item = Tick;
+    fn next(&mut self) -> Option<Tick> {
+        if self.remaining <= 0 { return None; }
+        self.remaining -= 1;
+        Some(Tick { n: self.remaining })
+    }
+}
+pub struct State<A, T: Family<A>> { pub step: T::Stream }
+pub fn make<A, T: Family<A>>(seed: A) -> State<A, T> {
+    State { step: T::Stream::from(seed) }
+}
+pub fn poll<A, T: Family<A>>(x: &mut State<A, T>) -> Option<T> { x.step.next() }
+pub fn run(start: i32) -> i32 {
+    let mut x = make::<Seed, Tick>(Seed { start });
+    match poll(&mut x) { Some(t) => t.n, None => -1 }
+}
+pub fn unrelated<A, T: Family<A>, B>(other: B) -> T::Stream
+where T::Stream: From<B> {
+    T::Stream::from(other)
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "family.rs"
+            port = root / "port"
+            source.write_text(source_text)
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            self.assertEqual(
+                [f["name"] for f in report["functions"] if f["todo"]], ["unrelated"]
             )
-            log = result.stdout + result.stderr
-            self.assertEqual(result.returncode, 0, log)
-            self.assertIn("executed=4", log)
-            self.assertIn("passed=4", log)
+            oracle = root / "oracle.rs"
+            oracle.write_text(source_text + r"""
+fn main() {
+    let mut x = make::<Seed, Tick>(Seed { start: 1 });
+    println!("{} {}", poll(&mut x).unwrap().n, poll(&mut x).unwrap().n);
+    assert!(poll(&mut x).is_none());
+    println!("{} {} {}", x.step.remaining, run(1), run(-1));
+}
+""")
+            subprocess.run(
+                ["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", root / "oracle"],
+                check=True,
+            )
+            first, second, remain, one, empty = subprocess.check_output(
+                [root / "oracle"], text=True
+            ).split()
+            with (port / "port.blood").open("a") as out:
+                out.write(r"""
+impl BaTrait_Family<Seed, Steps> for Tick {
+    fn stream_from_S(move arg0: Seed) -> Steps { Steps_from(arg0) }
+    fn stream_next(mut arg0: Steps) -> Option<Tick> { Steps_next(mut arg0) }
+}
+""")
+                for label, suffix, mode in [
+                    ("generic", "<Seed, Steps, Tick>", "move "),
+                    ("specialized", "__Seed_Tick", ""),
+                ]:
+                    out.write(f"""
+test "{label} projected iterator" {{
+    let x = make{suffix}({mode}Seed {{ start: 1 }})
+    match poll{suffix}(mut x) {{ .Some(v) => assert v.n == {first}, .None => assert false }}
+    match poll{suffix}(mut x) {{ .Some(v) => assert v.n == {second}, .None => assert false }}
+    assert poll{suffix}(mut x).is_none()
+    assert x.step.remaining == {remain}
+}}
+""")
+                out.write(f"""
+test "caller projected iterator" {{
+    assert run(1) == {one}
+    assert run(-1) == {empty}
+}}
+""")
+            self.check_native(root, port, 3)
