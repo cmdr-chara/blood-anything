@@ -3454,7 +3454,8 @@ test "none" { let ignored = increment(4294967295) }
     def test_partial_port_verifies_only_supported_exports(self):
         source = self.root / "partial.rs"
         source.write_text("""
-pub fn broken(x: i32) -> i32 { let f: fn(i32) -> i32 = helper; f(x) }
+fn generic<T>(x: T) -> T { x }
+pub fn broken(x: i32) -> i32 { let f: fn(i32) -> i32 = generic::<i32>; f(x) }
 fn helper(mut x: i32) -> i32 { x += 1; x }
 pub fn good(x: i32) -> i32 { crate::helper(x) }
 """)

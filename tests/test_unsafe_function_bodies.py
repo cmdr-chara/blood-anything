@@ -43,6 +43,15 @@ pub fn unsafe_window_caller(x: u64) -> u64 {
     unsafe { unsafe_window_len::<u32>(&xs, x as usize) as u64 }
 }
 
+pub unsafe fn unsafe_chained_array_read(xs: &Vec<[u32; 4]>, outer: usize, inner: usize) -> u32 {
+    unsafe { *xs.get_unchecked(outer % xs.len()).get_unchecked(inner % 4) }
+}
+
+pub unsafe fn unsafe_numeric_casts(x: u64) -> u64 {
+    let small = x as u32;
+    (small as u64).wrapping_add(1)
+}
+
 pub unsafe fn unsafe_plain(x: u64) -> u64 {
     x.wrapping_mul(3).wrapping_add(1)
 }
@@ -87,6 +96,8 @@ pub unsafe fn unsafe_custom_deref_read(xs: &CustomSlice) -> u32 {
             "unsafe_unchecked_read",
             "unsafe_tail_len",
             "unsafe_window_len",
+            "unsafe_chained_array_read",
+            "unsafe_numeric_casts",
             "unsafe_read_caller",
             "unsafe_tail_caller",
             "unsafe_window_caller",
@@ -113,13 +124,18 @@ fn main() {
     for x in [0u64, 1, 2, 7, u64::MAX] {
         let xs = [10u32, 20, 30];
         println!(
-            "{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{}",
             unsafe { unsafe_unchecked_read(&xs, x as usize) },
             unsafe { unsafe_tail_len::<u32>(&xs, x as usize) },
             unsafe {
                 let xs = vec![10u32, 20, 30, 40];
                 unsafe_window_len::<u32>(&xs, x as usize)
             },
+            unsafe {
+                let nested = vec![[3u32, 5, 7, 11], [13, 17, 19, 23]];
+                unsafe_chained_array_read(&nested, x as usize, (x % 3) as usize)
+            },
+            unsafe { unsafe_numeric_casts(x) },
             unsafe_read_caller(x),
             unsafe_tail_caller(x),
             unsafe_window_caller(x),
@@ -141,13 +157,15 @@ fn main() {
             'test "proven unsafe function bodies" {',
         ]
         for x, row in zip(samples, rows):
-            read, tail, window, read_caller, tail_caller, window_caller, plain, generic, generic_caller = row.split(",")
+            read, tail, window, chained, casts, read_caller, tail_caller, window_caller, plain, generic, generic_caller = row.split(",")
             checks.extend([
                 f"    assert unsafe_unchecked_read([10u32, 20u32, 30u32], {x}u64) == {read}u32",
                 f"    assert unsafe_tail_len<u32>([10u32, 20u32, 30u32], {x}u64) == {tail}u64",
                 f"    assert unsafe_tail_len__u32([10u32, 20u32, 30u32], {x}u64) == {tail}u64",
                 f"    assert unsafe_window_len<u32>([10u32, 20u32, 30u32, 40u32], {x}u64) == {window}u64",
                 f"    assert unsafe_window_len__u32([10u32, 20u32, 30u32, 40u32], {x}u64) == {window}u64",
+                f"    assert unsafe_chained_array_read([[3u32, 5u32, 7u32, 11u32], [13u32, 17u32, 19u32, 23u32]], {x}u64, {x % 3}u64) == {chained}u32",
+                f"    assert unsafe_numeric_casts({x}u64) == {casts}u64",
                 f"    assert unsafe_read_caller({x}u64) == {read_caller}u64",
                 f"    assert unsafe_tail_caller({x}u64) == {tail_caller}u64",
                 f"    assert unsafe_window_caller({x}u64) == {window_caller}u64",

@@ -39,6 +39,17 @@ pub fn padded(sig: u64, width: usize, exp: i32) -> String {
     format!("{}", Part { sig, width, exp })
 }
 pub fn other(n: i8) -> String { format!("{n:04X}|{n:05o}|{n:03b}") }
+pub fn write_ref(n: u8) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    write!(&mut out, "{n:04x}|").unwrap();
+    write!(&mut &mut out, "{n:05o}").unwrap();
+    out
+}
+pub fn write_nonlocal(out: &mut String, n: u8) {
+    use std::fmt::Write as _;
+    write!(&mut *out, "{n:04x}").unwrap();
+}
 pub fn probe(x: u64) -> u64 {
     let width = (x % 18) as usize;
     let mut digest = 0u64;
@@ -48,11 +59,14 @@ pub fn probe(x: u64) -> u64 {
     for b in other(x as i8).bytes() {
         digest = digest.wrapping_mul(257).wrapping_add(b as u64);
     }
+    for b in write_ref(x as u8).bytes() {
+        digest = digest.wrapping_mul(257).wrapping_add(b as u64);
+    }
     digest
 }
 pub fn alternate(x: u32) -> String { format!("{x:#08x}") }
 pub fn signed(x: u32) -> String { format!("{x:+08x}") }
-""", ["alternate", "signed"])
+""", ["alternate", "signed", "write_nonlocal"])
         (port / "width_test.blood").write_text("""namespace baport
 test "padded radix" {
     assert padded(0, 0, 0) == "0x0.0p+0"
@@ -60,6 +74,9 @@ test "padded radix" {
     assert padded(255, 1, -7) == "0x1.ffp-7"
     assert padded(1, 65535, 0).len() == 65542
     assert other(-1) == "00FF|00377|11111111"
+    assert write_ref(0) == "0000|00000"
+    assert write_ref(10) == "000a|00012"
+    assert write_ref(255) == "00ff|00377"
 }
 test "width overflow" {
     let text = padded(1, 65536, 0)

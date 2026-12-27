@@ -9467,6 +9467,17 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
     }
 
     fn path(&mut self, e: &'tcx Expr<'tcx>, path: &hir::QPath<'_>) -> Code {
+        if matches!(self.check.expr_ty(e).kind(), ty::FnDef(..))
+            && matches!(self.check.expr_ty_adjusted(e).kind(), ty::FnPtr(..))
+        {
+            // Stored Blood fn values use view parameters. Require a scalar
+            // result and scalar or borrowed text inputs before reusing the
+            // callback checks for effects and generic arguments.
+            if !self.program.types.snapshot_cloneable_data(self.check.expr_ty_adjusted(e)) {
+                return Err("unsupported function callback".into());
+            }
+            return self.function_value(e, None);
+        }
         match self.check.qpath_res(path, e.hir_id) {
             Res::Local(id) if self.local_closures.contains_key(&id) => {
                 Err("escaping closure".into())
@@ -10575,6 +10586,16 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         {
             let source = self.expr(table)?;
             return self.slice_range_expr(table, index, source);
+        }
+        if let Some((table, index)) = self.unchecked_slice_method(e, false)
+            && let ty::Ref(_, element, hir::Mutability::Not) = self.check.expr_ty(e).kind()
+            && self.program.types.is_copy(*element)
+            && self.plain_copy_data(*element)
+            && !self.program.types.borrowed(*element)
+        {
+            let source = self.expr(table)?;
+            let index = self.slice_bound(index)?;
+            return Ok(format!("({source})[{index}]"));
         }
         if let Some((table, index)) = self.checked_slice_read(e) {
             let source = match self.static_table_field(table) {

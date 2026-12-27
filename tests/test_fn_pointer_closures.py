@@ -74,6 +74,43 @@ test "direct generic function pointer comparator" {
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("executed=1", result.stdout + result.stderr)
 
+    def test_named_function_items_coerce_to_pointers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "named_fnptr.rs"
+            source.write_text(r"""
+fn add(mut a: u32, b: u32) -> u32 { a += b; a }
+fn sub(a: u32, b: u32) -> u32 { a - b }
+pub fn choose_named(sel: bool, a: u32, b: u32) -> u32 {
+    let f: fn(u32, u32) -> u32 = if sel { add } else { sub };
+    f(a, b)
+}
+pub fn reassign(sel: bool, a: u32, b: u32) -> u32 {
+    let mut f: fn(u32, u32) -> u32 = add;
+    if sel { f = sub; }
+    f(a, b)
+}
+pub fn pair(sel: bool, a: u32, b: u32) -> u32 {
+    let (f, k): (fn(u32, u32) -> u32, u32) = if sel { (add, 3) } else { (sub, 5) };
+    f(a, b) + k
+}
+pub fn probe(n: u32) -> u32 {
+    let x = n % 4 + 2;
+    choose_named(x % 2 == 0, x, 1) + reassign(x % 2 == 1, x, 1) + pair(x % 2 == 0, x, 1)
+}
+""")
+            port = root / "port"
+            subprocess.run(
+                [*CLI, source, port, "--verify", "--edges"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            report = json.loads((port / "translation.json").read_text())
+            self.assertEqual(report["blocked"], 0)
+            self.assertEqual(report["verified_symbols"], ["probe"])
+            self.assertEqual(report["verified_samples"], 32)
+
     def test_shared_mutable_state_stays_blocked(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -92,4 +129,40 @@ pub fn call_cell() -> i32 {
             subprocess.run([*CLI, source, port], check=True, capture_output=True, text=True)
             report = json.loads((port / "translation.json").read_text())
             item = next(item for item in report["functions"] if item["name"] == "call_cell")
-            self.assertIsNotNone(item["todo"])
+            self.assertEqual(item["todo"], "unsupported function callback")
+
+    def test_effectful_and_generic_function_items_stay_blocked(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "unsupported_fnptr.rs"
+            source.write_text(r"""
+fn write(x: &mut u32) { *x += 1 }
+pub fn call_mut() -> u32 {
+    let f: fn(&mut u32) = write;
+    let mut x = 1;
+    f(&mut x);
+    x
+}
+fn generic<T: Copy>(x: T) -> T { x }
+pub fn call_generic() -> u32 {
+    let f: fn(u32) -> u32 = generic::<u32>;
+    f(1)
+}
+fn identity(s: String) -> String { s }
+pub fn call_owned(s: String) -> String {
+    let f: fn(String) -> String = identity;
+    f(s)
+}
+pub fn call_constructor(n: u32) -> Option<u32> {
+    let f: fn(u32) -> Option<u32> = Some;
+    f(n)
+}
+""")
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True, capture_output=True, text=True)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertEqual(items["call_mut"]["todo"], "unsupported function callback")
+            self.assertEqual(items["call_generic"]["todo"], "unsupported function callback")
+            self.assertEqual(items["call_owned"]["todo"], "unsupported function callback")
+            self.assertEqual(items["call_constructor"]["todo"], "unsupported function callback")
