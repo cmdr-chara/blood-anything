@@ -1326,8 +1326,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         // the type parameter, while a concrete array projection would look
         // like immutable copied storage.
         let mut snapshot = None;
+        let mut projected_output = None;
         if let Ok(sig) = normalized_signature(self.tcx, Key::original(target)) {
             let output = sig.output();
+            if output.has_aliases() {
+                projected_output = Some(output);
+            }
             // A shared &T can use an owned structural snapshot once T is
             // concrete, even if the generic declaration required Copy.
             if let ty::Ref(_, inner, hir::Mutability::Not) = output.kind()
@@ -1352,6 +1356,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         let supported = |t: Ty<'tcx>| match t.kind() {
             ty::Adt(def, params) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
                 scalar(params.type_at(0))
+            }
+            // A dependency implementation of a projected bound may
+            // itself be generic. Resolve that instance in rustc when its
+            // arguments are all scalars rather than asking Blood for an
+            // unavailable external blanket implementation.
+            ty::Adt(def, params) if !def.did().is_local() && def.is_struct() => {
+                !params.is_empty()
+                    && params.iter().all(|p| p.as_type().is_some_and(scalar))
+                    && self.program.types.is_copy(t)
+                    && projected_output.is_some_and(|output| {
+                        output.walk().filter_map(|part| part.as_type()).any(|part| {
+                            let ty::Alias(_, alias) = part.kind() else { return false };
+                            let ty::AliasTyKind::Projection { def_id } = alias.kind else { return false };
+                            !def_id.is_local() && alias.args.len() == 1
+                                && matches!(alias.args.type_at(0).kind(), ty::Param(param)
+                                    if args.get(param.index as usize).and_then(|a| a.as_type()) == Some(t))
+                        })
+                    })
             }
             ty::Adt(def, params) if def.did().is_local() && !params.is_empty() => {
                 params.iter().all(|p| p.as_type().is_some_and(scalar))

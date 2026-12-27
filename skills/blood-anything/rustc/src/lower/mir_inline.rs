@@ -837,35 +837,23 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             .iter()
             .find_map(|arg| arg.as_type())
             .ok_or_else(|| format!("generic constant {}", tcx.def_path_str(id)))?;
-        let function = &self.lower.program.functions[&self.lower.key];
-        let type_param = |param: ty::ParamTy| {
-            if param.name == rustc_span::kw::SelfUpper {
-                "BaSelf".into()
-            } else {
-                ident(param.name)
-            }
+        // Use the same associated-item identity and operation name as
+        // HIR. A projected constant belongs to the projected implementor,
+        // not to the root parameter's trait.
+        if matches!(self_ty.kind(), ty::Alias(..))
+            && self.mir_trait_bound_proven(const_trait, self_ty)
+        {
+            let text = self.lower.constant_operation(id, args)?;
+            return Ok(self.value(text, ty));
+        }
+        let ty::Param(param) = self_ty.kind() else {
+            return Err(format!("generic constant {}", tcx.def_path_str(id)));
         };
-        let (owner, implementor) = match self_ty.kind() {
-            ty::Param(param) => {
-                if !self.caller_has_param_trait(const_trait, *param) {
-                    return Err(format!("generic constant {}", tcx.def_path_str(id)));
-                }
-                (const_trait, type_param(*param))
-            }
-            ty::Alias(_, alias)
-                if let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
-                    && let ty::Param(param) = alias.args.type_at(0).kind() =>
-            {
-                let owner = tcx.parent(assoc);
-                if tcx.def_kind(owner) != hir::def::DefKind::Trait
-                    || !function.traits.contains(&(owner, param.index))
-                {
-                    return Err(format!("generic constant {}", tcx.def_path_str(id)));
-                }
-                (owner, type_param(*param))
-            }
-            _ => return Err(format!("generic constant {}", tcx.def_path_str(id))),
-        };
+        if !self.caller_has_param_trait(const_trait, *param) {
+            return Err(format!("generic constant {}", tcx.def_path_str(id)));
+        }
+        let implementor = type_param_name(param.name, param.index);
+        let owner = const_trait;
         let output = self
             .lower
             .program
@@ -2057,7 +2045,8 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         if method_args.len() != 1 {
             return Ok(None);
         }
-        let implementor_ty = method_args.type_at(0);
+        let implementor_ty = self.normalize_ty(method_args.type_at(0));
+        let method_args = self.tcx().mk_args(&[implementor_ty.into()]);
         // A Rust predicate alone does not ensure a matching Blood
         // operation, e.g. the built-in Ord bound carries no synthetic impl.
         let hidden_param_bound = matches!(implementor_ty.kind(), ty::Param(param)
@@ -2128,6 +2117,59 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             || sig.inputs().iter().any(|input| input.is_raw_ptr())
         {
             return Ok(None);
+        }
+        if inputs.is_empty() && sig.output() == implementor_ty
+            && let ty::Alias(_, alias) = implementor_ty.kind()
+            && let ty::AliasTyKind::Projection { def_id: item } = alias.kind
+            && alias.args.len() == 1
+        {
+            // Dispatch Self::make() on the trait that supplies the
+            // associated type. An extra independent type parameter could
+            // silently select a different implementation.
+            let tcx = self.tcx();
+            let provider = alias.args.type_at(0);
+            let tr = tcx.parent(item);
+            let function = &self.lower.program.functions[&self.lower.key];
+            let declared = match provider.kind() {
+                ty::Param(param) => {
+                    let name = self.lower.ty(implementor_ty)?;
+                    function.projection_sources.get(&name) == Some(&(tr, param.index, item))
+                }
+                ty::Alias(..) => function.nested_projections.contains_key(&implementor_ty),
+                _ => false,
+            };
+            if !self.machine || !declared || output_ty != implementor_ty
+                || crate::program::track_caller(tcx, method)
+                || !self.mir_trait_bound_proven(tr, provider)
+                || !crate::types::projection_copy(tcx, item)
+            {
+                return Ok(None);
+            }
+            let implementor = self.lower.ty(provider)?;
+            let name = format!(
+                "{}_{}",
+                super::traits::snake_case(tcx.item_name(item).as_str()),
+                tcx.item_name(method)
+            );
+            let result = projection_name(tcx, "Self", item);
+            self.lower.operations.push(Operation {
+                owner: tr,
+                method,
+                name: name.clone(),
+                declaration: format!("fn {name}() -> {result}"),
+                result,
+                arg_count: 0,
+                fallible: false,
+                error_value: false,
+                constant: false,
+                projection: Some((item, method_args)),
+                method_types: Vec::new(),
+                concrete_witness: false,
+                nested_witness: None,
+                byte_buffer_args: Vec::new(),
+            });
+            let call = format!("{}.{name}<{implementor}>()", trait_name(tcx, tr));
+            return Ok(Some(self.value(call, output_ty)));
         }
         let mutable_inputs: Vec<usize> = sig
             .inputs()
@@ -4303,6 +4345,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         if self.assignments(destination.local) != 1 {
                             return Err("machine reassigned opaque call result".into());
                         }
+                        let mut value = value;
+                        if matches!(dest_ty.kind(), ty::Alias(..)) && self.machine_erased_copy(dest_ty, 0) {
+                            // A scalar projection has no structural zero. Store
+                            // it at the call terminator so its effects occur
+                            // even for an unused result or zero-length vector.
+                            let ty = self.lower.ty(dest_ty)?;
+                            let slot = format!("baMa{}x{}", self.depth, destination.local.as_usize());
+                            declarations.push(format!("let {slot}: Option<{ty}> = Option<{ty}>.None"));
+                            lines.push(format!("{slot} = Option<{ty}>.Some({})", value.text));
+                            value.text = format!("(match {slot} {{ .Some(v) => v, .None => {{ assert false }} }})");
+                        }
                         env.insert(destination.local, value);
                     }
                     lines.push(format!("baMbb = {}u32", next.as_u32()));
@@ -4760,6 +4813,29 @@ if {old} < ({place}).1 {{
             ty: dest_ty,
             shape: MirShape::Plain,
         }))
+    }
+
+    // Copy alone does not make Clone inert. For a projected repeat
+    // element require a bound on that exact projection whose entire
+    // implementation set consists of primitive numbers.
+    fn numeric_projection(&self, item: DefId) -> bool {
+        let tcx = self.tcx();
+        let args = ty::GenericArgs::identity_for_item(tcx, item);
+        tcx.explicit_item_bounds(item)
+            .iter_instantiated_copied(tcx, args)
+            .filter_map(|bound| bound.skip_norm_wip().0.as_trait_clause())
+            .any(|clause| {
+                let bound = clause.skip_binder();
+                if !matches!(bound.self_ty().kind(), ty::Alias(_, alias)
+                    if matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if def_id == item))
+                {
+                    return false;
+                }
+                let mut impls = tcx.all_impls(bound.def_id()).peekable();
+                impls.peek().is_some() && impls.all(|imp| {
+                    tcx.type_of(imp).instantiate_identity().skip_normalization().is_numeric()
+                })
+            })
     }
 
     fn machine_call(
@@ -5231,6 +5307,12 @@ let baMaSliceValue{} = {}
                 ("from_elem", 2) if path.contains("vec") => {
                     // vec![elem; n] desugars here; replication clones per slot.
                     let element = inputs[0].clone();
+                    if let ty::Alias(_, alias) = element.ty.kind()
+                        && let ty::AliasTyKind::Projection { def_id } = alias.kind
+                        && !self.numeric_projection(def_id)
+                    {
+                        return Err("machine projected repeat with observable Clone".into());
+                    }
                     let count = inputs[1].text.clone();
                     let vec_ty = self.lower.program.types.blood(dest_ty).unwrap_or_default();
                     let elem_ty = self
