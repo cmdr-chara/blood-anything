@@ -11,6 +11,7 @@ mod derived_debug;
 mod integer;
 mod iter;
 mod state_loan;
+mod state_default;
 pub(crate) use state_loan::state_loan;
 mod state_methods;
 pub(crate) use state_methods::{LoanOperation, StateMethod, emit_state_methods, propagate_state_methods};

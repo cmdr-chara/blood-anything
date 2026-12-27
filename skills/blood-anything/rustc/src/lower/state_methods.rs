@@ -7,24 +7,26 @@ use std::collections::BTreeMap;
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct LoanOperation {
     receiver: String,
+    original_bound: String,
     name: String,
     host: String,
     error: String,
 }
 
 impl LoanOperation {
-    pub(crate) fn add_bound(&self, generics: &mut [String]) {
+    pub(crate) fn dispatch_bound(&self) -> String {
+        format!(
+            "{}<{}, {}, {}>",
+            self.name, self.receiver, self.host, self.error
+        )
+    }
+
+    // The operation is required of the dispatch witness. A receiver used
+    // only here need not additionally implement unrelated dependency calls.
+    pub(crate) fn relax_receiver(&self, generics: &mut [String]) {
         for declaration in generics {
-            if declaration.split(':').next() == Some(&self.receiver) {
-                let sep = if declaration.contains(':') {
-                    " + "
-                } else {
-                    ": "
-                };
-                declaration.push_str(&format!(
-                    "{sep}{}<{}, {}>",
-                    self.name, self.host, self.error
-                ));
+            if declaration == &format!("{}: {}", self.receiver, self.original_bound) {
+                declaration.clone_from(&self.receiver);
             }
         }
     }
@@ -109,13 +111,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let name = format!("BaLoan_{}_{kind}", self.program.types.external_name(method));
         self.loan_operations.insert(LoanOperation {
+            original_bound: crate::types::trait_name(tcx, tcx.parent(method)),
             name: name.clone(),
             receiver: type_param_name(p.name, p.index),
             host: self.ty(host)?,
             error: self.ty(error)?,
         });
         Ok(format!(
-            "{name}.run({}, mut {})",
+            "{name}.run<BaProvider>({}, mut {})",
             self.expr(receiver)?,
             f.params[0].0
         ))
@@ -219,11 +222,42 @@ pub(crate) fn propagate_state_methods<'tcx>(program: &mut Program<'tcx>, ids: &[
             }
             let mut methods = BTreeMap::new();
             let mut operations = BTreeSet::new();
+            let mut required = Vec::new();
             for call in &function.calls {
                 methods.extend(program.functions[&call.target].state_methods.clone());
-                operations.extend(program.functions[&call.target].loan_operations.clone());
+                let callee = &program.functions[&call.target];
+                if callee.state_mut {
+                    for declaration in &callee.generics {
+                        if function
+                            .generics
+                            .iter()
+                            .any(|g| g == declaration.split(':').next().unwrap())
+                        {
+                            required.push(declaration.clone());
+                        }
+                    }
+                    for mut operation in callee.loan_operations.clone() {
+                        if let Some(i) = callee
+                            .params
+                            .iter()
+                            .position(|(_, ty)| ty == &operation.receiver)
+                            && let Some(&Some(index)) = call.origins.get(i)
+                        {
+                            operation.receiver.clone_from(&function.params[index].1);
+                        }
+                        operations.insert(operation);
+                    }
+                }
             }
             let f = program.functions.get_mut(&key).unwrap();
+            for declaration in required {
+                if let Some((name, _)) = declaration.split_once(':')
+                    && let Some(g) = f.generics.iter_mut().find(|g| **g == name)
+                {
+                    *g = declaration;
+                    changed = true;
+                }
+            }
             let old = f.state_methods.len() + f.loan_operations.len();
             f.loan_operations.extend(operations);
             f.state_methods.extend(methods);
@@ -252,7 +286,7 @@ pub(crate) fn emit_state_methods<'tcx>(
         for operation in &f.loan_operations {
             let name = &operation.name;
             if external.insert(name) {
-                definitions.push(format!("pub trait {name}<L, E> {{ fn run(value: Self, mut loan: L) -> std.Result<(), E> }}"));
+                definitions.push(format!("pub trait {name}<V, L, E> {{ fn run(value: V, mut loan: L) -> std.Result<(), E> }}"));
             }
         }
         for method in f.state_methods.values() {

@@ -85,25 +85,28 @@ fn checkError(e: Error) -> bool {
     }, _ => false }
 }
 
-impl BaTrait_serde_Serialize for bool {
-    fn serialize_value__ser__MapKeySerializer(arg0: Self, move arg1: MapKeySerializer_2) -> std.Result<str, Error> {
-        match (try value__ser__MapKeySerializer_serialize_bool(move arg1, arg0)) { .Ok(v) => .Ok(v), .Err(e) => .Err(e.value) }
-    }
-    fn serialize_value__ser__Serializer(arg0: Self, move arg1: Serializer_2) -> std.Result<Value, Error> {
-        match (try value__ser__Serializer_serialize_bool(move arg1, arg0)) { .Ok(v) => .Ok(v), .Err(e) => .Err(e.value) }
+struct FieldProvider {}
+
+impl BaLoan_Ext_serde__Serialize__serialize_MapKeySerializer<str, Serializer<Sink, CompactFormatter>, Error> for FieldProvider {
+    fn run(value: str, mut loan: Serializer<Sink, CompactFormatter>) -> std.Result<(), Error> {
+        match (try ser__MapKeySerializer__a__W__F__serialize_str<Sink, CompactFormatter>(mut loan, value)) {
+            .Ok(v) => .Ok(v), .Err(e) => .Err(e.value)
+        }
     }
 }
 
-impl BaLoan_Ext_serde__Serialize__serialize_Ref<Serializer<Sink, CompactFormatter>, Error> for bool {
-    fn run(value: Self, mut loan: Serializer<Sink, CompactFormatter>) -> std.Result<(), Error> {
+impl BaLoan_Ext_serde__Serialize__serialize_Ref<bool, Serializer<Sink, CompactFormatter>, Error> for FieldProvider {
+    fn run(value: bool, mut loan: Serializer<Sink, CompactFormatter>) -> std.Result<(), Error> {
         match (try __a_mut_ser__Serializer_W__F__serialize_bool<Sink, CompactFormatter>(mut loan, value)) {
             .Ok(v) => .Ok(v), .Err(e) => .Err(e.value)
         }
     }
 }
 
-impl BaLoan_Ext_serde__Serialize__serialize_MapKeySerializer<Serializer<Sink, CompactFormatter>, Error> for bool {
-    fn run(value: Self, mut loan: Serializer<Sink, CompactFormatter>) -> std.Result<(), Error> {
+struct KeyProvider {}
+
+impl BaLoan_Ext_serde__Serialize__serialize_MapKeySerializer<bool, Serializer<Sink, CompactFormatter>, Error> for KeyProvider {
+    fn run(value: bool, mut loan: Serializer<Sink, CompactFormatter>) -> std.Result<(), Error> {
         match (try ser__MapKeySerializer__a__W__F__serialize_bool<Sink, CompactFormatter>(mut loan, value)) {
             .Ok(v) => .Ok(v), .Err(e) => .Err(e.value)
         }
@@ -175,13 +178,14 @@ test "{trait} length {length} failure {fail_at}" {{
 def generate_updates(oracle):
     # Try another element after the failed write. In particular an error
     # while serializing the value must leave the separator state advanced.
-    for trait, method, args, suffix in CASES[:5]:
+    for trait, method, args, suffix in CASES:
         length = "None" if trait in ("Seq", "Map") else "2"
         constructor = f"serialize_{method}({args}{length})"
         op = "serialize_element" if trait in ("Seq", "Tuple") else "serialize_field"
         if trait == "Map":
             op = "serialize_key"
-        rust_call = f"serde::ser::Serialize{trait}::{op}(&mut c, &true)"
+        key = '"key", ' if trait.startswith("Struct") else ""
+        rust_call = f"serde::ser::Serialize{trait}::{op}(&mut c, {key}&true)"
         rust_retry = rust_call.replace("&true", "&false")
         extra = "serde::ser::SerializeMap::serialize_value(&mut c, &true).unwrap();" if trait == "Map" else ""
         body = f"""
@@ -201,8 +205,9 @@ def generate_updates(oracle):
         end = ORACLE.index("println!")
         source = (ORACLE[:start] + body + ORACLE[end:]).replace("FORMATTER", "CompactFormatter")
         # Skip failures in the constructor (covered separately).
-        first = 7 if trait == "TupleVariant" else 2
-        failures = [0, first, first + 1, first + 2] if trait == "Map" else [0, first]
+        first = 7 if trait.endswith("Variant") else 2
+        writes = 5 if key else 3 if trait == "Map" else 1
+        failures = [0, *range(first, first + writes)]
         source = source.replace("0..=14", str(failures))
         (oracle / "src/main.rs").write_text(source)
         rows = subprocess.check_output(["cargo", "run", "--quiet"], cwd=oracle, text=True)
@@ -210,10 +215,13 @@ def generate_updates(oracle):
         item_types = "Sink, CompactFormatter, bool, BaWitness<CompactFormatter, Sink>"
         blood_len = "Option<u64>.None" if length == "None" else "2u64"
         overload = "_2" if trait in ("Tuple", "TupleVariant") else ""
-        call = f"ser__Compound__a__W__F__{op}{overload}<{item_types}>"
+        if key:
+            overload = "_3" if trait == "Struct" else "_4"
+        provider = "KeyProvider" if trait == "Map" else "FieldProvider"
+        call = f"ser__Compound__a__W__F__{op}{overload}<{item_types}, {provider}>"
         value = ""
         if trait == "Map":
-            value = f"assert (try ser__Compound__a__W__F__serialize_value<{item_types}>(mut s, true, mut state)).ok().is_some()"
+            value = f"assert (try ser__Compound__a__W__F__serialize_value<{item_types}, FieldProvider>(mut s, true, mut state)).ok().is_some()"
         for row in rows.splitlines():
             fail_at, stage, calls, data = row.split(" ", 3)
             expected = ", ".join(f"{b}u8" for b in json.loads(data))
@@ -225,12 +233,12 @@ test "{trait} retry after failure {fail_at}" {{
     }}
     let state = (try __a_mut_ser__Serializer_W__F__serialize_{method}<{types}>(mut s, {args}{blood_len})).ok() ?? State.Empty
     assert match state {{ .First => true, _ => false }}
-    let stage: u64 = match (try {call}(mut s, true, mut state)) {{
+    let stage: u64 = match (try {call}(mut s, {key}true, mut state)) {{
         .Ok(_) => 0u64, .Err(e) => {{ assert checkError(e.value); 1u64 }}
     }}
     assert stage == {stage}
     assert match state {{ .Rest => true, _ => false }}
-    assert (try {call}(mut s, false, mut state)).ok().is_some()
+    assert (try {call}(mut s, {key}false, mut state)).ok().is_some()
     {value}
     assert (try ser__Compound__a__W__F__end{suffix}<{types}>(mut s, move state)).ok().is_some()
     assert s.writer.calls == {calls}

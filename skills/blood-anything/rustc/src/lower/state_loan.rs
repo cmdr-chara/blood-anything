@@ -153,6 +153,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("indirect state loan consumption".into());
         }
+        if function.state_mut
+            && let E::Call(fun, args) = value.kind
+            && let ty::FnDef(id, site) = *self.check.expr_ty(fun).kind()
+            && !id.is_local()
+            && self.tcx.trait_of_assoc(id).is_some()
+            && self.resolved(id, site.skip_binder()).0 == id
+        {
+            return self.state_default(value, id, site.skip_binder(), args);
+        }
         let code = self.expr(value)?;
         if !self
             .calls

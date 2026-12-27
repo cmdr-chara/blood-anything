@@ -3828,12 +3828,18 @@ impl<'tcx> Function<'tcx> {
         } else {
             self.generics.clone()
         };
-        for operation in &self.loan_operations {
-            operation.add_bound(&mut generics);
+        if self.operations.is_empty() {
+            for operation in &self.loan_operations {
+                operation.relax_receiver(&mut generics);
+            }
         }
         if !self.state_methods.is_empty() {
             let bounds = self.state_methods.keys().cloned().collect::<Vec<_>>().join(" + ");
             generics.push(format!("BaDispatch: {bounds}"));
+        }
+        if !self.loan_operations.is_empty() {
+            let bounds = self.loan_operations.iter().map(crate::lower::LoanOperation::dispatch_bound).collect::<Vec<_>>().join(" + ");
+            generics.push(format!("BaProvider: {bounds}"));
         }
         if !generics.is_empty() {
             head.push_str(&format!("<{}>", generics.join(", ")));

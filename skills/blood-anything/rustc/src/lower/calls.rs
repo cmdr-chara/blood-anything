@@ -3246,15 +3246,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else if function.state_input {
             values.push(format!("move {}", self.program.functions[&self.key].params[1].0));
         }
-        if !function.state_methods.is_empty() {
+        if !function.state_methods.is_empty() || !function.loan_operations.is_empty() {
             let declared = function.generics.iter()
                 .map(|param| param.split(':').next().unwrap())
                 .collect::<Vec<_>>().join(", ");
             if generic_suffix != format!("<{declared}>") {
                 return Err("non-identity state dispatch substitution".into());
             }
-            let head = generic_suffix.strip_suffix('>').ok_or("unbound state dispatch")?;
-            generic_suffix = format!("{head}, BaDispatch>");
+            generic_suffix.pop();
+            if !function.state_methods.is_empty() {
+                generic_suffix.push_str(", BaDispatch");
+            }
+            if !function.loan_operations.is_empty() {
+                generic_suffix.push_str(", BaProvider");
+            }
+            generic_suffix.push('>');
         }
         if let Some(context) = function.caller_context {
             let Some(site) = caller_site else {
