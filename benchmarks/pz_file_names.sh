@@ -4,9 +4,7 @@ set -eu
 crates=$1
 out=$2
 
-if git -C "$crates/.." rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    test "$(git -C "$crates/.." rev-parse HEAD)" = 1049195dbbef05fd72a2dead13ce44478d17441f
-fi
+test "$(git -C "$crates/.." rev-parse HEAD)" = 1049195dbbef05fd72a2dead13ce44478d17441f
 
 mcd=$crates/pz-popman/src/native/mcd.rs
 popman=$crates/pz-popman/src/native/popman.rs

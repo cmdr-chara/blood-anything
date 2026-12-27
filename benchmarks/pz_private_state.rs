@@ -95,7 +95,12 @@ fn constructor_name(ty: &str, base: &str, args: &[String]) -> String {
     }
 }
 
-fn render_value(types: &str, ty: &str, substitutions: &[(String, String)], path: &str) -> String {
+pub(crate) fn render_value(
+    types: &str,
+    ty: &str,
+    substitutions: &[(String, String)],
+    path: &str,
+) -> String {
     let mut ty = ty.trim().to_string();
     for (param, replacement) in substitutions {
         if ty == *param {
@@ -115,8 +120,11 @@ fn render_value(types: &str, ty: &str, substitutions: &[(String, String)], path:
         "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => return format!("0{ty}"),
         _ => {}
     }
-    if ty.starts_with("Vec<") || ty.starts_with("Set<") {
+    if ty.starts_with("Vec<") {
         return "[]".into();
+    }
+    if ty.starts_with("Set<") {
+        return "Set.new()".into();
     }
     if ty.starts_with("Map<") {
         return "Map.new()".into();
