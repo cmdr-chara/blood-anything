@@ -163,7 +163,7 @@ pub fn generate(output: &Path) -> std::io::Result<()> {
     let sandbox = output.join(format!("metadata-{}", std::process::id()));
     fs::create_dir(&sandbox)?;
     std::env::set_current_dir(&sandbox)?;
-    let result = examples(&output);
+    let result = examples(&output).and_then(|()| super::pz_reads::generate(&output));
     std::env::set_current_dir(cwd)?;
     fs::remove_dir_all(sandbox)?;
     result

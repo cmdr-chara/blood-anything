@@ -22,6 +22,12 @@ audio=$crates/pz-audio/src
     sed -n '/^pub fn game_bank_dir(/,/^}/p' "$audio/lib.rs"
     sed -n '/^pub(crate) fn tile_definition_dir(/,/^}/p' "$crates/pz-world/src/tiledef.rs"
 } > "$out/path_layouts.rs"
+{
+    echo 'struct Save { save_dir: PathBuf }'
+    echo 'impl Save {'
+    sed -n '/^    pub fn file_in_save(/,/^    }/p; /^    fn read_world_version(/,/^    }/p' "$crates/pz-engine/src/iso_world.rs"
+    echo '}'
+} > "$out/save_version.rs"
 sed '/^\/\/!/d' "$audio/riff.rs" > "$out/riff.rs"
 {
     echo 'mod fsb5 {'

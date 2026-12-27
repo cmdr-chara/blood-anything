@@ -4274,6 +4274,40 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         if !id.is_local() {
+            if let [path] = args
+                && tcx.def_kind(id) == DefKind::Fn
+                && tcx.crate_name(id.krate).as_str() == "std"
+                && matches!(tcx.item_name(id).as_str(), "read" | "read_to_string")
+                && matches!(tcx.def_path_str(id).as_str(), "std::fs::read" | "std::fs::read_to_string")
+            {
+                let ty = self.check.expr_ty(path).peel_refs();
+                let text = ty.is_str() || ty.ty_adt_def().is_some_and(|def| {
+                    tcx.is_lang_item(def.did(), LangItem::String)
+                });
+                if !text && !ty.ty_adt_def().is_some_and(|def| {
+                    crate::types::is_std_path(tcx, def.did())
+                        || crate::types::is_std_path_buf(tcx, def.did())
+                }) {
+                    return Err("custom file path conversion".into());
+                }
+                self.ty(self.check.expr_ty(e))?;
+                self.program.types.witness_declarations.borrow_mut().insert(
+                    "BaFileRead".into(),
+                    "pub service BaFileRead {\n    fn read(path: [u8]) -> std.Result<Vec<u8>, BaIoError>;\n    fn read_to_string(path: [u8]) -> std.Result<str, BaIoError>;\n}".into(),
+                );
+                self.effects.needs.insert("BaFileRead".into());
+                self.std_results.insert(e.hir_id);
+                let method = tcx.item_name(id);
+                let held = self.unique_local("baFilePath".into());
+                let bytes = self.unique_local("baFileBytes".into());
+                let source = self.expr(path)?;
+                let suffix = if text { "" } else { ".encoded" };
+                return Ok(block(&[
+                    format!("let {held} = {source}"),
+                    format!("let {bytes}: [u8] = {held}{suffix}"),
+                    format!("BaFileRead.{method}({bytes})"),
+                ]));
+            }
             if tcx.def_kind(id) == DefKind::AssocFn
                 && tcx.item_name(id).as_str() == "replace_range"
                 && tcx.trait_of_assoc(id).is_none()

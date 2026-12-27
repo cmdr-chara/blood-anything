@@ -740,6 +740,10 @@ fn float_packets() -> String {
 // Fill unrelated fields of the generated inventory, UI and vehicle views with
 // neutral values. Only the fields read by these methods come from the case.
 fn view_record(types: &str, name: &str, inputs: &[(&str, String)]) -> String {
+    qualified_record(types, "", name, inputs)
+}
+
+fn qualified_record(types: &str, namespace: &str, name: &str, inputs: &[(&str, String)]) -> String {
     let prefix = format!("pub struct {name} {{ ");
     let fields = types
         .lines()
@@ -747,7 +751,7 @@ fn view_record(types: &str, name: &str, inputs: &[(&str, String)]) -> String {
         .unwrap_or_else(|| panic!("missing view {name}"))
         .strip_suffix(" }")
         .unwrap();
-    let mut result = format!("{name} {{ ");
+    let mut result = format!("{namespace}{name} {{ ");
     // A field type can contain tuples and collections of tuples.
     let mut depth = 0;
     let fields = fields.split(|c| {
@@ -758,7 +762,7 @@ fn view_record(types: &str, name: &str, inputs: &[(&str, String)]) -> String {
         }
         c == ',' && depth == 0
     });
-    for (i, field) in fields.map(str::trim).enumerate() {
+    for (i, field) in fields.map(str::trim).filter(|field| !field.is_empty()).enumerate() {
         let (key, ty) = field.split_once(": ").unwrap();
         if i != 0 {
             result.push_str(", ");
@@ -775,18 +779,21 @@ fn view_record(types: &str, name: &str, inputs: &[(&str, String)]) -> String {
                 "Transmission" => ".N".into(),
                 "[f32; 8]" => format!("[{}]", ["0.0f32"; 8].join(", ")),
                 "[Option<VehicleImpulse>; 4]" => "[.None, .None, .None, .None]".into(),
-                "[WheelInfo; 4]" | "[Vector2; 4]" => {
-                    let element = ty[1..].split_once(';').unwrap().0;
-                    format!("[{}]", vec![view_record(types, element, &[]); 4].join(", "))
+                "[WheelInfo; 4]" | "[Vector2; 4]" | "[TypeCounters; 7]" | "[FireSoundSlot; 20]" => {
+                    let (item, count) = ty[1..ty.len() - 1].split_once("; ").unwrap();
+                    let value = qualified_record(types, namespace, item, &[]);
+                    format!("[{}]", vec![value; count.parse().unwrap()].join(", "))
                 }
                 "[f32; 4]" => "[0.0f32, 0.0f32, 0.0f32, 0.0f32]".into(),
                 "[bool; 4]" => "[false, false, false, false]".into(),
+                "(i32, i32, i32)" => "(0, 0, 0)".into(),
+                "[i32; 4]" => "[0, 0, 0, 0]".into(),
                 "ba_pz_entity.RuntimeComponentsView" => format!("{ty} {{ entries: 0u64 }}"),
                 _ if ty.starts_with("Map<") => "Map.new()".into(),
                 _ if ty.starts_with("Set<") => "Set.new()".into(),
                 _ if ty.starts_with("Option<") => ".None".into(),
                 _ if ty.starts_with("Vec<") => "[]".into(),
-                _ => view_record(types, ty, &[]),
+                _ => qualified_record(types, namespace, ty, &[]),
             },
         };
         write!(result, "{key}: {value}").unwrap();
@@ -1198,14 +1205,18 @@ test "sprite setter preserves receiver state" {
     tests
 }
 
+fn config_service(defs: &str) -> &str {
+    defs.lines()
+        .filter_map(|line| line.strip_prefix("pub service "))
+        .find(|name| name.starts_with("BaThreadCallback"))
+        .unwrap().split_whitespace().next().unwrap()
+}
+
 fn config_log(defs: &str) -> String {
     use pz_core::config::{ConfigOption, set_log_hook};
     use std::cell::RefCell;
 
-    let service = defs.lines()
-        .filter_map(|line| line.strip_prefix("pub service "))
-        .find(|name| name.starts_with("BaThreadCallback"))
-        .unwrap().split_whitespace().next().unwrap();
+    let service = config_service(defs);
     let mut tests = String::from("namespace ba_pz_core\n");
     for enabled in [false, true] {
         let messages = Rc::new(RefCell::new(Vec::<String>::new()));
@@ -3628,6 +3639,7 @@ fn double_formats() -> (String, String) {
 mod pz_geometry;
 mod pz_bytes;
 mod pz_metadata;
+mod pz_reads;
 mod pz_slice_ends;
 
 // Extract the private functions from the same checkout as the translation.
