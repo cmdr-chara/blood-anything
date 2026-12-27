@@ -87,7 +87,7 @@ impl<'a> StringPair<'a> {
 }
 pub struct Owned { pub s: String, pub n: u8 }
 impl Owned {
-    pub fn negative_noncopy(&self) -> u8 {
+    pub fn shared_noncopy(&self) -> u8 {
         let Owned { s, n } = self;
         s.len() as u8 + *n
     }
@@ -132,6 +132,7 @@ fn main() {
     let left_text = String::from("abcd");
     let right_text = String::from("xy");
     println!("p1={}", StringPair { left: &left_text, right: &right_text }.tuple_ref_len());
+    println!("o0={}", Owned { s: String::from("abc"), n: 4 }.shared_noncopy());
 }
 '''
             )
@@ -147,7 +148,7 @@ fn main() {
             for line in run.stdout.splitlines():
                 key, value = line.split("=", 1)
                 oracle[key] = value.strip()
-            self.assertEqual(len(oracle), 10)
+            self.assertEqual(len(oracle), 11)
             inv = eval(oracle["i0"], {"Some": lambda x: x, "None": None})
             self.assertIsNotNone(inv)
             inv_literals = ", ".join(blood_f64(x) for x in inv)
@@ -157,9 +158,9 @@ fn main() {
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["Line_distance", "inverse2", "Duo_T__first_generic", "direct_generic", "range_start", "range_end", "range_reuse", "RefPair__a__tuple_ref_sum", "StringPair__a__tuple_ref_len"]:
+            for name in ["Line_distance", "inverse2", "Duo_T__first_generic", "direct_generic", "range_start", "range_end", "range_reuse", "RefPair__a__tuple_ref_sum", "StringPair__a__tuple_ref_len", "Owned_shared_noncopy"]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
-            for name in ["Owned_negative_noncopy", "Interior_negative_cell", "range_string", "range_cell"]:
+            for name in ["Interior_negative_cell", "range_string", "range_cell"]:
                 self.assertEqual(items[name]["todo"], "destructuring binding")
 
             test = f'''namespace baport
@@ -182,6 +183,8 @@ test "shared struct and array destructuring" {{
     assert RefPair__a__tuple_ref_sum(pair) == {oracle["p0"]}u8
     let string_pair = StringPair {{ left: "abcd", right: "xy" }}
     assert StringPair__a__tuple_ref_len(string_pair) == {oracle["p1"]}u64
+    let owned = Owned {{ s: "abc", n: 4 }}
+    assert Owned_shared_noncopy(owned) == {oracle["o0"]}u8
 }}
 '''
             (port / "destructure_test.blood").write_text(test)

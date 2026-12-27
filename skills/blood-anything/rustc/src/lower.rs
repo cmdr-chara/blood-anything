@@ -6864,20 +6864,18 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Not)) =>
             {
                 // Match ergonomics bind fields of a shared place by reference.
-                // For a Copy field the referent cannot change while that shared
-                // reference is live, so reading it once is the same value the
-                // reference would produce at every later use.
-                let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind() else {
+                // The referent cannot change while that shared reference is
+                // live. The materialized owner is a representation snapshot,
+                // so reading or moving one field out of it preserves the same
+                // immutable value.
+                let ty::Ref(_, _, hir::Mutability::Not) = ty.kind() else {
                     return Err("destructuring binding".into());
                 };
-                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-                if self.program.types.borrowed(*inner)
-                    || !self.tcx.type_is_copy_modulo_regions(env, *inner)
-                {
+                if !self.program.types.snapshot_borrowed_data(ty) {
                     return Err("destructuring binding".into());
                 }
                 let local = self.local_name(key);
-                lines.push(format!("let {local}: {} = {base}", self.ty(*inner)?));
+                lines.push(format!("let {local}: {} = {base}", self.ty(ty)?));
                 self.bindings.insert(key, local);
                 Ok(())
             }
@@ -6888,9 +6886,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 Ok(())
             }
             PatKind::Struct(_, fields, _)
-                if ty
-                    .ty_adt_def()
-                    .is_some_and(|d| d.is_struct() && d.did().is_local()) =>
+                if match ty.kind() {
+                    ty::Ref(_, inner, hir::Mutability::Not) => inner.ty_adt_def(),
+                    _ => ty.ty_adt_def(),
+                }
+                .is_some_and(|d| d.is_struct() && d.did().is_local()) =>
             {
                 for field in fields {
                     self.bind_parts(field.pat, &format!("{base}.{}", ident(field.ident)), lines)?;
@@ -8911,7 +8911,23 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     {
                         let base = self
                             .unique_local(format!("baParts{}", local.pat.hir_id.local_id.as_u32()));
-                        lines.push(format!("let {base}: {} = {value}", self.ty(ty)?));
+                        let source_ty = local
+                            .init
+                            .map(|init| self.check.expr_ty(init))
+                            .unwrap_or(ty);
+                        let mut ultimate = source_ty;
+                        while let ty::Ref(_, inner, hir::Mutability::Not) = ultimate.kind() {
+                            ultimate = *inner;
+                        }
+                        let base_value = if source_ty.is_ref()
+                            && !self.program.types.is_copy(ultimate)
+                            && self.program.types.snapshot_borrowed_data(source_ty)
+                        {
+                            format!("({value}).clone()")
+                        } else {
+                            value.clone()
+                        };
+                        lines.push(format!("let {base}: {} = {base_value}", self.ty(ty)?));
                         self.bind_parts(local.pat, &base, &mut lines)?;
                         continue;
                     }

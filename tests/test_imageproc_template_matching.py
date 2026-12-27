@@ -41,6 +41,37 @@ impl<'a> ImageTemplate<'a> {
     }
 }'''
 
+IMAGE_TEMPLATE_MASK_SOURCE = '''struct ImageTemplateMask<'a> {
+    inner: ImageTemplate<'a>,
+    mask: &'a GrayImage,
+}
+impl<'a> ImageTemplateMask<'a> {
+    fn new(image: &'a GrayImage, template: &'a GrayImage, mask: &'a GrayImage) -> Self {
+        assert_eq!(
+            template.dimensions(),
+            mask.dimensions(),
+            "the template and mask must be the same size"
+        );
+        let inner = ImageTemplate::new(image, template);
+        Self { inner, mask }
+    }
+    unsafe fn slide_window_at(&self, (x, y): (u32, u32), mut for_each: impl FnMut(f32, f32, f32)) {
+        let Self { mask, inner } = self;
+        let (image, template) = (inner.image, inner.template);
+        debug_assert!(x + template.width() - 1 < image.width());
+        debug_assert!(y + template.height() - 1 < image.height());
+
+        for dy in 0..template.height() {
+            for dx in 0..template.width() {
+                let image_value = unsafe { image.unsafe_get_pixel(x + dx, y + dy)[0] as f32 };
+                let template_value = unsafe { template.unsafe_get_pixel(dx, dy)[0] as f32 };
+                let mask_value = unsafe { mask.unsafe_get_pixel(dx, dy)[0] as f32 };
+                for_each(image_value, template_value, mask_value);
+            }
+        }
+    }
+}'''
+
 
 @unittest.skipUnless(installed(), "requires Blood, pinned rustc and BA_IMAGEPROC_CHECKOUT")
 class ImageprocTemplateMatching(unittest.TestCase):
@@ -51,6 +82,7 @@ class ImageprocTemplateMatching(unittest.TestCase):
         self.assertEqual(actual, pinned["image-rs/imageproc"])
         source = (checkout / "src/template_matching.rs").read_text()
         self.assertIn(IMAGE_TEMPLATE_SOURCE, source)
+        self.assertIn(IMAGE_TEMPLATE_MASK_SOURCE, source)
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -64,6 +96,11 @@ class ImageprocTemplateMatching(unittest.TestCase):
                 "template_matching__methods__SseNormalized_score_at",
                 "template_matching__methods__Ccorr_score_at",
                 "template_matching__methods__CcorrNormalized_score_at",
+                "template_matching__ImageTemplateMask__a__slide_window_at",
+                "template_matching__methods__SseWithMask_score_at",
+                "template_matching__methods__SseNormalizedWithMask_score_at",
+                "template_matching__methods__CcorrWithMask_score_at",
+                "template_matching__methods__CcorrNormalizedWithMask_score_at",
             ]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
 
@@ -79,9 +116,9 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
 ''')
             (root / "src/main.rs").write_text(r'''
 use imageproc::image::{GenericImageView, GrayImage, ImageBuffer, Luma};
-use imageproc::template_matching::{match_template, MatchTemplateMethod};
+use imageproc::template_matching::{match_template, match_template_with_mask, MatchTemplateMethod};
 
-''' + IMAGE_TEMPLATE_SOURCE + r'''
+''' + IMAGE_TEMPLATE_SOURCE + '\n\n' + IMAGE_TEMPLATE_MASK_SOURCE + r'''
 
 fn blood_bytes(image: &GrayImage) -> String {
     image.as_raw().iter().map(|value| format!("{value}u8")).collect::<Vec<_>>().join(", ")
@@ -93,6 +130,9 @@ fn main() {
     });
     let template = ImageBuffer::<Luma<u8>, Vec<u8>>::from_fn(20, 20, |x, y| {
         Luma([((x * 23 + y * 41 + 7) % 251) as u8])
+    });
+    let mask = ImageBuffer::<Luma<u8>, Vec<u8>>::from_fn(20, 20, |x, y| {
+        Luma([((x * 13 + y * 29 + 3) % 251) as u8])
     });
     let color = "Ext_image__metadata__cicp__CicpRgb { primaries: Ext_image__metadata__CicpColorPrimaries.SRgb, transfer: Ext_image__metadata__CicpTransferCharacteristics.Bt709, luminance: Ext_image__metadata__cicp__DerivedLuminance.Constant }";
     println!("namespace baport");
@@ -107,7 +147,13 @@ fn main() {
         color,
         blood_bytes(&template)
     );
+    println!(
+        "    let mask_input = Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> {{ width: 20u32, height: 20u32, _phantom: (), color: {} , data: [{}] }}",
+        color,
+        blood_bytes(&mask)
+    );
     println!("    let input = ImageTemplate {{ image: image_input, template: template_input }}");
+    println!("    let mask_input_obj = ImageTemplateMask {{ inner: (input).clone(), mask: mask_input }}");
 
     let copied = ImageTemplate::new(&image, &template);
     let mut slide_acc = 0.5f32;
@@ -127,6 +173,24 @@ fn main() {
     println!("    assert slide_acc == {slide_acc:?}f32");
     println!("    assert slide_count == {slide_count}u32");
 
+    let copied_mask = ImageTemplateMask::new(&image, &template, &mask);
+    let mut mask_acc = 0.5f32;
+    let mut mask_count = 0u32;
+    unsafe {
+        copied_mask.slide_window_at((1, 1), |i, t, m| {
+            mask_acc = mask_acc * 1.0001 + i * 3.5 + t + m * 0.25;
+            mask_count += 1;
+        })
+    };
+    println!("    let mask_acc: f32 = 0.5f32");
+    println!("    let mask_count: u32 = 0");
+    println!("    template_matching__ImageTemplateMask__a__slide_window_at((mask_input_obj).clone(), (1u32, 1u32), {{ (i: f32, t: f32, m: f32) -> () => {{");
+    println!("        mask_acc = mask_acc * 1.0001f32 + i * 3.5f32 + t + m * 0.25f32");
+    println!("        mask_count += 1");
+    println!("    }} }})");
+    println!("    assert mask_acc == {mask_acc:?}f32");
+    println!("    assert mask_count == {mask_count}u32");
+
     for (label, constructor, method) in [
         ("sse", "Sse {}", MatchTemplateMethod::SumOfSquaredErrors),
         ("ssen", "template_matching__methods__SseNormalized_init((input).clone())", MatchTemplateMethod::SumOfSquaredErrorsNormalized),
@@ -144,6 +208,26 @@ fn main() {
             };
             println!(
                 "    assert {function}({constructor}, ({x}u32, {y}u32), (input).clone()) == {expected:?}f32"
+            );
+        }
+    }
+    for (label, constructor, method) in [
+        ("ssem", "SseWithMask {}", MatchTemplateMethod::SumOfSquaredErrors),
+        ("ssenm", "template_matching__methods__SseNormalizedWithMask_init((mask_input_obj).clone())", MatchTemplateMethod::SumOfSquaredErrorsNormalized),
+        ("ccorrm", "CcorrWithMask {}", MatchTemplateMethod::CrossCorrelation),
+        ("ccorrnm", "template_matching__methods__CcorrNormalizedWithMask_init((mask_input_obj).clone())", MatchTemplateMethod::CrossCorrelationNormalized),
+    ] {
+        let scored = match_template_with_mask(&image, &template, method, &mask);
+        for (x, y) in [(0u32, 0u32), (1, 1), (2, 0)] {
+            let expected = scored.get_pixel(x, y)[0];
+            let function = match label {
+                "ssem" => "template_matching__methods__SseWithMask_score_at",
+                "ssenm" => "template_matching__methods__SseNormalizedWithMask_score_at",
+                "ccorrm" => "template_matching__methods__CcorrWithMask_score_at",
+                _ => "template_matching__methods__CcorrNormalizedWithMask_score_at",
+            };
+            println!(
+                "    assert {function}({constructor}, ({x}u32, {y}u32), (mask_input_obj).clone()) == {expected:?}f32"
             );
         }
     }
