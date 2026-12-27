@@ -2124,7 +2124,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         )
     }
 
-    fn builtin_read(check: &Checked<'tcx>, expr: &Expr<'tcx>) -> bool {
+    fn builtin_read(check: &TypeckResults<'tcx>, expr: &Expr<'tcx>) -> bool {
         check.expr_adjustments(expr).iter().all(|adjustment| {
             matches!(
                 adjustment.kind,
@@ -2161,6 +2161,78 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         found
+    }
+
+    // For holder.field().observe(), keep the field as a place through
+    // the shared call. This avoids copying unrelated generic parameters
+    // of the holder just to satisfy the getter's standalone signature.
+    fn shared_getter(&self, arg: &'tcx Expr<'tcx>) -> Option<(&'tcx Expr<'tcx>, String)> {
+        let E::MethodCall(_, receiver, [], _) = arg.kind else {
+            return None;
+        };
+        let ty::Ref(_, inner, hir::Mutability::Not) = *self.check.expr_ty(arg).kind() else {
+            return None;
+        };
+        let ty::Ref(_, outer, hir::Mutability::Not) = *self.check.expr_ty_adjusted(receiver).kind()
+        else {
+            return None;
+        };
+        if !outer.has_non_region_param()
+            || !outer.ty_adt_def()?.is_struct()
+            || !inner.ty_adt_def()?.is_struct()
+            || self.program.types.is_partial_view(outer)
+            || self.program.types.is_partial_view(inner)
+            || !self.local_field_place(receiver)
+            || !Self::builtin_read(&self.check, receiver)
+            || !Self::builtin_read(&self.check, arg)
+        {
+            return None;
+        }
+        let tcx = self.tcx;
+        let hir::Node::Expr(parent) = tcx.parent_hir_node(arg.hir_id) else {
+            return None;
+        };
+        let E::MethodCall(_, base, [], _) = parent.kind else {
+            return None;
+        };
+        let observer = self.check.type_dependent_def_id(parent.hir_id)?;
+        let result = self.check.expr_ty(parent);
+        if base.hir_id != arg.hir_id
+            || !observer.is_local()
+            || tcx.trait_of_assoc(observer).is_some()
+            || !matches!(
+                tcx.fn_sig(observer).skip_binder().inputs().skip_binder()[0].kind(),
+                ty::Ref(_, _, hir::Mutability::Not)
+            )
+            || result.has_non_region_param()
+            || result.walk().any(|part| part.as_region().is_some())
+            || !self.program.types.is_copy(result)
+        {
+            return None;
+        }
+        let id = self.check.type_dependent_def_id(arg.hir_id)?;
+        if tcx.trait_of_assoc(id).is_some() || tcx.fn_sig(id).skip_binder().safety().is_unsafe() {
+            return None;
+        }
+        let body = tcx.hir_maybe_body_owned_by(id.as_local()?)?;
+        let (binding, tail) = crate::types::views::getter_tail(body)?;
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = tail.kind else {
+            return None;
+        };
+        let E::Field(base, field) = place.kind else {
+            return None;
+        };
+        let check = tcx.typeck_body(body.id());
+        if !matches!(base.kind, E::Path(ref path)
+                if check.qpath_res(path, base.hir_id) == Res::Local(binding))
+            || !Self::builtin_read(check, base)
+            || !check.expr_adjustments(place).is_empty()
+            || !Self::builtin_read(check, tail)
+            || !Self::builtin_read(check, body.value)
+        {
+            return None;
+        }
+        Some((receiver, ident(field)))
     }
 
     // The standard Vec<T> -> &[T] borrow preserves the entire sequence.
@@ -2210,27 +2282,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let local = id.as_local()?;
         let body = tcx.hir_maybe_body_owned_by(local)?;
-        let [param] = body.params else { return None };
-        let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = param.pat.kind else {
-            return None;
-        };
+        let (binding, tail) = crate::types::views::getter_tail(body)?;
         let check = Checked {
             raw: tcx.typeck(local),
             tcx,
             args: Some(instance.args),
         };
-        if !matches!(check.pat_ty(param.pat).kind(), ty::Ref(_, _, hir::Mutability::Not))
+        if !matches!(check.pat_ty(body.params[0].pat).kind(), ty::Ref(_, _, hir::Mutability::Not))
             || tcx.fn_sig(id).skip_binder().safety().is_unsafe()
         {
             return None;
         }
-        let E::Block(block, None) = body.value.kind else {
-            return None;
-        };
-        if !block.stmts.is_empty() {
-            return None;
-        }
-        let tail = block.expr?;
         if !check.expr_ty(tail).is_usize() && !check.expr_ty(tail).is_bool() {
             return None;
         }
@@ -9349,6 +9411,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
         let function = &self.program.functions[&self.key];
+        if let Some((base, field)) = self.shared_getter(e) {
+            return Ok(format!("{}.{field}", self.expr(base)?));
+        }
         if let Some(read) = self.program.types.optional_rc_member(self.check.raw, e) {
             let slot = format!("{}.{}", self.expr(read.base)?, read.name);
             return Ok(if read.predicate {

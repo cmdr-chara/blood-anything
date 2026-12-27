@@ -1262,7 +1262,9 @@ fn moves_into_record(body: &hir::Body<'_>, index: usize) -> bool {
     block.stmts.is_empty() && fields.iter().any(|field| local_path(field.expr, binding))
 }
 
-fn getter_tail<'tcx>(body: &'tcx hir::Body<'tcx>) -> Option<(hir::HirId, &'tcx hir::Expr<'tcx>)> {
+pub(crate) fn getter_tail<'tcx>(
+    body: &'tcx hir::Body<'tcx>,
+) -> Option<(hir::HirId, &'tcx hir::Expr<'tcx>)> {
     let [param] = body.params else { return None };
     let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = param.pat.kind else {
         return None;

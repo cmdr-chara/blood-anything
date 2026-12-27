@@ -231,6 +231,59 @@ test "shared observation preserves storage until consumption" {
 """
 
 
+GETTERS = """
+pub struct Counts<I> { pub count: u32, pub inner: I }
+impl<I> Counts<I> {
+    pub fn current(&self) -> u32 { self.count }
+}
+pub struct Holder<I, B> { pub info: Counts<I>, pub data: B }
+impl<I, B> Holder<I, B> {
+    pub fn info(&self) -> &Counts<I> { &self.info }
+    pub fn trap(&self) -> &Counts<I> {
+        assert!(self.info.count < 7);
+        &self.info
+    }
+}
+pub fn change<I>(x: &mut Holder<I, Vec<u32>>) -> u32 {
+    let before = x.info().current();
+    x.info.count += 1;
+    x.data.push(before);
+    before * 10 + x.info().current()
+}
+pub fn trap_call<I>(x: &Holder<I, Vec<u32>>) -> u32 { x.trap().current() }
+pub fn twice(x: &mut Holder<u32, Vec<u32>>) -> u32 { change(x) + change(x) }
+"""
+
+GETTER_ORACLE = """
+fn main() {
+    let mut x = Holder { info: Counts { count: 3, inner: 9u32 }, data: vec![] };
+    assert_eq!(change(&mut x), 34);
+    assert_eq!(change::<u32>(&mut x), 45);
+    assert_eq!(twice(&mut x), 123);
+    assert_eq!(x.info.count, 7);
+    assert_eq!(x.info.inner, 9);
+    assert_eq!(x.data, vec![3, 4, 5, 6]);
+    assert!(std::panic::catch_unwind(|| trap_call(&x)).is_err());
+}
+"""
+
+GETTER_DIRECT = """
+namespace baport
+test "a getter reads the same field after mutation" {
+    let info = Counts<u32> { count: 3, inner: 9 }
+    let x = Holder<u32, Vec<u32>> { info: move info, data: [] }
+    assert change<u32>(mut x) == 34
+    assert change__u32(mut x) == 45
+    assert twice(mut x) == 123
+    assert x.info.count == 7
+    assert x.info.inner == 9
+    assert x.data.len() == 4
+    assert x.data[0] == 3
+    assert x.data[3] == 6
+}
+"""
+
+
 @unittest.skipUnless(
     shutil.which("rustup") and shutil.which("blood")
     and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
@@ -276,6 +329,11 @@ class ProjectedMoves(unittest.TestCase):
         generated = self.compare(BORROWS, BORROW_ORACLE, BORROW_DIRECT, 1)
         self.assertIn("impl BaTrait_std_borrow_Borrow for Vec<u32>", generated)
         self.assertRegex(generated, r"// TODO reject .*local trait witness")
+
+    def test_getter_reborrow_ends_before_mutation(self):
+        generated = self.compare(GETTERS, GETTER_ORACLE, GETTER_DIRECT, 1)
+        self.assertIn("Counts_I__current<I>(x.info)", generated)
+        self.assertRegex(generated, r"// TODO trap_call .*generic argument that moves")
 
 
 if __name__ == "__main__":
