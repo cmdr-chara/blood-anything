@@ -57,21 +57,28 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && buffer_method(self.tcx, id, self.check.expr_ty(e), "new"))
     }
 
-    pub(super) fn decimal_format(&self, e: &Expr<'tcx>, receiver: &Expr<'tcx>) -> bool {
-        let Some(id) = self.check.type_dependent_def_id(e.hir_id) else {
-            return false;
-        };
+    // The boolean result records whether the verified entry point is the
+    // finite-only method. zmij's checked `format` prepends its exact
+    // nonfinite spellings before delegating to the same finite writer.
+    pub(super) fn decimal_format_kind(&self, e: &Expr<'tcx>, receiver: &Expr<'tcx>) -> Option<bool> {
+        let id = self.check.type_dependent_def_id(e.hir_id)?;
         let ty = self.check.expr_ty(receiver);
-        let method = match self.tcx.crate_name(id.krate).as_str() {
-            "itoa" => "format",
-            "zmij" => "format_finite",
-            _ => return false,
+        let crate_name = self.tcx.crate_name(id.krate);
+        let finite = match crate_name.as_str() {
+            "itoa" if buffer_method(self.tcx, id, ty, "format") => true,
+            "zmij" if buffer_method(self.tcx, id, ty, "format_finite") => true,
+            "zmij" if buffer_method(self.tcx, id, ty, "format") => false,
+            _ => return None,
         };
-        buffer_method(self.tcx, id, ty, method)
-            && matches!(self.check.expr_ty_adjusted(receiver).kind(),
-                ty::Ref(_, inner, hir::Mutability::Mut) if *inner == ty)
+        (matches!(self.check.expr_ty_adjusted(receiver).kind(),
+            ty::Ref(_, inner, hir::Mutability::Mut) if *inner == ty)
             && matches!(self.check.expr_ty(e).kind(),
-                ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str())
+                ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str()))
+        .then_some(finite)
+    }
+
+    pub(super) fn decimal_format(&self, e: &Expr<'tcx>, receiver: &Expr<'tcx>) -> bool {
+        self.decimal_format_kind(e, receiver).is_some()
     }
 
     // Both buffers contain only MaybeUninit storage without Drop. Each
@@ -108,34 +115,43 @@ impl<'tcx> Lower<'_, 'tcx> {
         !scan.invalid
     }
 
-    pub(super) fn decimal_text(&mut self, arg: &'tcx Expr<'tcx>) -> Code {
-        let ty = self.check.expr_ty(arg);
-        if !self.check.expr_adjustments(arg).is_empty() {
-            return Err("adjusted decimal argument".into());
-        }
+    // Method identity used by MIR evaluation, where the receiver has already
+    // been reborrowed. The formatting result is owned text in Blood: Rust's
+    // shared result cannot coexist with another mutable use of the scratch
+    // buffer, and each verified method writes all returned bytes independently.
+    pub(super) fn decimal_method_kind(&self, id: DefId, receiver: Ty<'tcx>) -> Option<bool> {
+        let buffer = receiver.peel_refs();
+        let crate_name = self.tcx.crate_name(id.krate);
+        let finite = match crate_name.as_str() {
+            "itoa" if buffer_method(self.tcx, id, buffer, "format") => true,
+            "zmij" if buffer_method(self.tcx, id, buffer, "format_finite") => true,
+            "zmij" if buffer_method(self.tcx, id, buffer, "format") => false,
+            _ => return None,
+        };
+        let sig = self.tcx.instantiate_bound_regions_with_erased(
+            self.tcx.fn_sig(id).instantiate_identity().skip_normalization(),
+        );
+        (sig.inputs().len() == 2
+            && matches!(sig.inputs()[0].kind(), ty::Ref(_, inner, hir::Mutability::Mut) if *inner == buffer)
+            && matches!(sig.output().kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str()))
+        .then_some(finite)
+    }
+
+    pub(super) fn decimal_scalar_text(&mut self, ty: Ty<'tcx>, value: String, finite: bool) -> Code {
         if let ty::Float(width) = ty.kind() {
-            let value = self.expr(arg)?;
-            self.helper("baFloatDecimal");
+            let helper = if finite { "baFloatDecimal" } else { "baFloatFormat" };
+            self.helper(helper);
             return match width {
                 ty::FloatTy::F32 => Ok(format!(
-                    "baFloatDecimal(({value}).to_bits().to_u64(), true)"
+                    "{helper}(({value}).to_bits().to_u64(), true)"
                 )),
-                ty::FloatTy::F64 => Ok(format!("baFloatDecimal(({value}).to_bits(), false)")),
+                ty::FloatTy::F64 => Ok(format!("{helper}(({value}).to_bits(), false)")),
                 _ => Err("unsupported decimal float width".into()),
             };
         }
-        if !ty.is_integral() {
+        if !ty.is_integral() || wide_int(ty) {
             return Err("unproven decimal argument".into());
         }
-        if wide_int(ty) {
-            self.helper("baDecimal128");
-            return Ok(format!(
-                "baDecimal128({}, {})",
-                self.wide_value(arg)?,
-                ty.is_signed()
-            ));
-        }
-        let value = self.expr(arg)?;
         let conv = self.fmt_int_conv(ty, value)?;
         let push = if ty.is_signed() {
             "push_i64"
@@ -148,5 +164,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             format!("std.text.{push}(mut {buf}, {conv})"),
             buf,
         ]))
+    }
+
+    pub(super) fn decimal_text(&mut self, arg: &'tcx Expr<'tcx>, finite: bool) -> Code {
+        let ty = self.check.expr_ty(arg);
+        if !self.check.expr_adjustments(arg).is_empty() {
+            return Err("adjusted decimal argument".into());
+        }
+        if wide_int(ty) {
+            if !ty.is_integral() {
+                return Err("unproven decimal argument".into());
+            }
+            self.helper("baDecimal128");
+            return Ok(format!(
+                "baDecimal128({}, {})",
+                self.wide_value(arg)?,
+                ty.is_signed()
+            ));
+        }
+        let value = self.expr(arg)?;
+        self.decimal_scalar_text(ty, value, finite)
     }
 }

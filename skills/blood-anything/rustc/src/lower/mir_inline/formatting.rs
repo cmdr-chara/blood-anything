@@ -248,11 +248,13 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         }
     }
 
-    pub(super) fn is_formatter_write_str(&self, id: DefId) -> bool {
+    pub(super) fn is_formatter_write_str(&self, id: DefId, actual: Ty<'tcx>) -> bool {
         let tcx = self.tcx();
-        if tcx.crate_name(id.krate).as_str() != "core"
-            || !tcx.def_path_str(id).contains("fmt::Formatter")
+        if !matches!(tcx.crate_name(id.krate).as_str(), "core" | "std")
             || tcx.item_name(id).as_str() != "write_str"
+            || !matches!(actual.kind(), ty::Ref(_, formatter, hir::Mutability::Mut)
+                if matches!(formatter.kind(), ty::Adt(def, _)
+                    if matches!(tcx.def_path_str(def.did()).as_str(), "core::fmt::Formatter" | "std::fmt::Formatter")))
         {
             return false;
         }
@@ -261,6 +263,37 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         );
         let inputs = sig.inputs();
         if inputs.len() != 2 || !inputs[1].peel_refs().is_str() {
+            return false;
+        }
+        let Some((ok, error)) = crate::types::result_parts(tcx, sig.output()) else {
+            return false;
+        };
+        ok.is_unit()
+            && matches!(
+                error.kind(),
+                ty::Adt(def, _)
+                    if matches!(
+                        tcx.def_path_str(def.did()).as_str(),
+                        "core::fmt::Error" | "std::fmt::Error"
+                    )
+            )
+    }
+
+    pub(super) fn is_formatter_write_fmt(&self, id: DefId, actual: Ty<'tcx>) -> bool {
+        let tcx = self.tcx();
+        if !matches!(tcx.crate_name(id.krate).as_str(), "core" | "std")
+            || tcx.item_name(id).as_str() != "write_fmt"
+            || !matches!(actual.kind(), ty::Ref(_, formatter, hir::Mutability::Mut)
+                if matches!(formatter.kind(), ty::Adt(def, _)
+                    if matches!(tcx.def_path_str(def.did()).as_str(), "core::fmt::Formatter" | "std::fmt::Formatter")))
+        {
+            return false;
+        }
+        let sig = tcx.instantiate_bound_regions_with_erased(
+            tcx.fn_sig(id).instantiate_identity().skip_normalization(),
+        );
+        let inputs = sig.inputs();
+        if inputs.len() != 2 || !self.lower.program.types.format_arguments(inputs[1].peel_refs()) {
             return false;
         }
         let Some((ok, error)) = crate::types::result_parts(tcx, sig.output()) else {
@@ -287,28 +320,63 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         instance: ty::Instance<'tcx>,
         receiver: &MirValue<'tcx>,
     ) -> Result<String, String> {
+        self.eval_write_fmt(instance.def_id(), instance.args, receiver)
+    }
+
+    pub(super) fn eval_write_fmt(
+        &mut self,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        receiver: &MirValue<'tcx>,
+    ) -> Result<String, String> {
         let tcx = self.tcx();
-        if self.depth >= 7 || !tcx.is_mir_available(instance.def_id()) {
+        if id.is_local() {
+            let key = Key::original(id);
+            if let Some(function) = self.lower.program.functions.get(&key)
+                && function.display_fmt
+                && function.todo.is_none()
+                && function.generics.is_empty()
+                && function.params.len() == 1
+                && function.output == "str"
+            {
+                self.lower.calls.push(crate::program::Call {
+                    target: key,
+                    handles_error: false,
+                    origins: vec![None],
+                });
+                return Ok(format!("{}({})", function.name, receiver.text));
+            }
+        }
+        if self.depth >= 7 || !tcx.is_mir_available(id) {
             return Err("fmt concrete dispatch metadata".into());
         }
-        let body = tcx.optimized_mir(instance.def_id());
+        let body = tcx.optimized_mir(id);
         if body.arg_count != 2 {
             return Err("fmt concrete dispatch arity".into());
         }
         let mut inline = MirInline {
             lower: self.lower,
             body,
-            args: instance.args,
+            args,
             depth: self.depth + 1,
             aliases: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
             has_bounds_check: false,
+            enum_constraints: Vec::new(),
             fmt_tail: true,
         };
         let receiver_ty = inline.local_ty(mir::Local::from_usize(1));
         let formatter_ty = inline.local_ty(mir::Local::from_usize(2));
+        inline.enum_constraints = self
+            .enum_constraints
+            .iter()
+            .filter(|(text, base_ty, _)| {
+                *text == receiver.text && base_ty.peel_refs() == receiver_ty.peel_refs()
+            })
+            .cloned()
+            .collect();
         let mut env = HashMap::new();
         env.insert(
             mir::Local::from_usize(1),
@@ -340,11 +408,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
 
     pub(super) fn adt_display_text(&mut self, value: &MirValue<'tcx>) -> Code {
         let ty = value.ty.peel_refs();
-        if !matches!(value.shape, MirShape::Adt { .. })
-            || !ty.is_adt()
-            || ty.has_non_region_param()
-            || ty.has_escaping_bound_vars()
-        {
+        if !ty.is_adt() || ty.has_non_region_param() || ty.has_escaping_bound_vars() {
             return Err("fmt unproven receiver".into());
         }
         let display = self.tcx().get_diagnostic_item(sym::Display).ok_or("Display")?;
@@ -458,6 +522,38 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         }
     }
 
+    fn mir_fmt_debug_push(
+        &mut self,
+        buf: &str,
+        value: &MirValue<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let ty = value.ty.peel_refs();
+        if ty.is_str()
+            || matches!(ty.kind(), ty::Adt(def, _)
+                if self.tcx().is_lang_item(def.did(), LangItem::String))
+        {
+            self.lower.helper("baFmtDebugText");
+            lines.push(format!(
+                "{buf}.push(baFmtDebugText({}, true))",
+                value.text
+            ));
+            return Ok(());
+        }
+        if matches!(ty.kind(), ty::Char) {
+            self.lower.helper("baFmtDebugText");
+            lines.push(format!(
+                "{buf}.push(baFmtDebugText(std.text.from_scalar({}), false))",
+                value.text
+            ));
+            return Ok(());
+        }
+        if matches!(ty.kind(), ty::Float(_)) {
+            return Err("mir fmt debug float".into());
+        }
+        self.mir_fmt_push(buf, value, lines)
+    }
+
     // Evaluate the compressed rt template used by format_args!. This is only
     // exact for holes without a format spec whose concrete Display impls are
     // the pure standard implementations accepted above.
@@ -499,10 +595,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     let Some(argument) = constructors.get(position as usize) else {
                         return Err("mir fmt hole position".into());
                     };
-                    let MirShape::FormatArgument(value) = &argument.shape else {
-                        return Err("mir fmt non-display argument".into());
-                    };
-                    self.mir_fmt_push(&buf, value, &mut lines)?;
+                    match &argument.shape {
+                        MirShape::FormatArgument(value) => {
+                            self.mir_fmt_push(&buf, value, &mut lines)?;
+                        }
+                        MirShape::FormatArgumentDebug(value) => {
+                            self.mir_fmt_debug_push(&buf, value, &mut lines)?;
+                        }
+                        _ => return Err("mir fmt non-display argument".into()),
+                    }
                 }
             }
         }

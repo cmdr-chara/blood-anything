@@ -68,7 +68,17 @@ enum MirShape<'tcx> {
         variant: rustc_abi::VariantIdx,
         fields: Vec<MirValue<'tcx>>,
     },
+    // Runtime discriminant of one enum value. The base text is the erased
+    // representation of that exact value in this machine, and `allowed` is a
+    // control-flow fact proven by enclosing switch branches.
+    EnumTag {
+        base_text: String,
+        base_ty: Ty<'tcx>,
+        allowed: Option<Vec<u128>>,
+    },
     FormatArgument(Box<MirValue<'tcx>>),
+    FormatArgumentDebug(Box<MirValue<'tcx>>),
+    Diverging,
     FormatTemplate(Vec<u8>),
     FormattedText,
     FormatArgumentsText,
@@ -110,6 +120,9 @@ struct MirInline<'a, 'b, 'tcx> {
     has_bounds_check: bool,
     // Follow only a statically determined path to an infallible tail write.
     fmt_tail: bool,
+    // Control-flow restrictions proven by enclosing discriminant switches.
+    // They apply only to the enum value with exactly this representation text.
+    enum_constraints: Vec<(String, Ty<'tcx>, Vec<u128>)>,
 }
 
 fn mir_tuple_text(parts: &[String]) -> String {
@@ -471,7 +484,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     }
 
     fn diverging(&mut self, ty: Ty<'tcx>) -> MirValue<'tcx> {
-        self.value("assert false".into(), ty)
+        MirValue {
+            text: "assert false".into(),
+            ty,
+            shape: MirShape::Diverging,
+        }
     }
 
     fn eval_operand(
@@ -1230,7 +1247,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     } else {
                         "_".to_owned()
                     };
-                    let subject = self.machine_duplicated_text(&value)?;
+                    let subject = if self.fmt_tail {
+                        self.fmt_copy_subject(&value)?
+                    } else {
+                        self.machine_duplicated_text(&value)?
+                    };
                     return Ok(self.value(
                         format!(
                             "(match {} {{ {some} => {binder}, {none} => {{ assert false }} }})",
@@ -1319,12 +1340,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     MirShape::Closure(..) => Err("mir closure projection".into()),
                     MirShape::LocalTail(_)
                     | MirShape::FormatArgument(_)
+                    | MirShape::FormatArgumentDebug(_)
                     | MirShape::FormatTemplate(_)
                     | MirShape::FormattedText
                     | MirShape::FormatArgumentsText => Err("mir format projection".into()),
                     MirShape::DynConcrete { .. } => Err("mir trait object projection".into()),
                     MirShape::ScalarConst(_)
                     | MirShape::ScalarRange { .. }
+                    | MirShape::EnumTag { .. }
+                    | MirShape::Diverging
                     | MirShape::Plain
                     | MirShape::EmptyPartial
                     | MirShape::ScalarCapture
@@ -1492,12 +1516,24 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         }
     }
 
+    // Append-only dynamic formatting can test the same enum in several
+    // residual branches. Rust reached that representation through a Copy (or
+    // an immutable borrow of a Copy enum), so duplicating it is exact; Blood
+    // still requires each duplicated ADT value to state the copy explicitly.
+    fn fmt_copy_subject(&self, value: &MirValue<'tcx>) -> Result<String, String> {
+        let ty = value.ty.peel_refs();
+        if self.lower.program.types.is_copy(ty) {
+            return Ok(format!("{}.clone()", value.text));
+        }
+        self.machine_duplicated_text(value)
+    }
+
     // Machine blocks are a loop, so even a value that MIR moves once must be
     // duplicated when it is stored into an aggregate or seeded into a nested
     // machine. Only structural immutable data can be duplicated exactly; a
     // handwritten Clone or destructor would make the extra copy observable.
     fn machine_duplicated_text(&self, value: &MirValue<'tcx>) -> Result<String, String> {
-        if !self.machine || value.ty.is_unit() {
+        if !(self.machine || self.fmt_tail) || value.ty.is_unit() {
             return Ok(value.text.clone());
         }
         if matches!(value.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
@@ -1625,10 +1661,27 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     let value = self.lower.render_scalar(ty, discr.val, width, &suffix)?;
                     arms.push(format!("{pattern} => {value}"));
                 }
-                Ok(self.value(
-                    format!("(match {} {{ {} }})", base.text, arms.join(", ")),
+                let base_text = base.text.clone();
+                let subject = if self.fmt_tail {
+                    self.fmt_copy_subject(&base)?
+                } else {
+                    base.text.clone()
+                };
+                let allowed = self
+                    .enum_constraints
+                    .iter()
+                    .rev()
+                    .find(|(text, base_ty, _)| *text == base_text && *base_ty == base.ty)
+                    .map(|(_, _, allowed)| allowed.clone());
+                Ok(MirValue {
+                    text: format!("(match {} {{ {} }})", subject, arms.join(", ")),
                     ty,
-                ))
+                    shape: MirShape::EnumTag {
+                        base_text,
+                        base_ty: base.ty,
+                        allowed,
+                    },
+                })
             }
             mir::Rvalue::BinaryOp(op, operands) => {
                 let (left_operand, right_operand) = &**operands;
@@ -2778,6 +2831,25 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         None
     }
 
+    fn eval_constrained_block(
+        &mut self,
+        target: mir::BasicBlock,
+        env: HashMap<mir::Local, MirValue<'tcx>>,
+        gas: &mut usize,
+        path: &mut HashSet<mir::BasicBlock>,
+        constraint: Option<(String, Ty<'tcx>, Vec<u128>)>,
+    ) -> Result<MirValue<'tcx>, String> {
+        let constrained = constraint.is_some();
+        if let Some(constraint) = constraint {
+            self.enum_constraints.push(constraint);
+        }
+        let result = self.eval_block(target, env, gas, path);
+        if constrained {
+            self.enum_constraints.pop();
+        }
+        result
+    }
+
     fn switch_expression(
         &mut self,
         discr: &mir::Operand<'tcx>,
@@ -2788,8 +2860,9 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
     ) -> Result<MirValue<'tcx>, String> {
         let length_of = self.slice_length_source(discr);
         let discr = self.eval_operand(discr, env)?;
-        if self.fmt_tail {
-            let tag = Self::scalar_const(&discr.shape).ok_or("fmt dynamic branch")?;
+        if self.fmt_tail
+            && let Some(tag) = Self::scalar_const(&discr.shape)
+        {
             return self.eval_block(targets.target_for_value(tag), env.clone(), gas, path);
         }
         if Self::shape_has_address(&discr.shape) {
@@ -2820,27 +2893,118 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             let else_env = env.clone();
             let then = self.eval_block(target, then_env, gas, path)?;
             let otherwise = self.eval_block(otherwise, else_env, gas, path)?;
-            return Ok(self.value(
-                format!(
+            let shape = if self.fmt_tail {
+                match (&then.shape, &otherwise.shape) {
+                    (MirShape::FormattedText, MirShape::FormattedText) => MirShape::FormattedText,
+                    (MirShape::FormattedText, _) if matches!(otherwise.shape, MirShape::Diverging) || otherwise.ty.is_never() => MirShape::FormattedText,
+                    (_, MirShape::FormattedText) if matches!(then.shape, MirShape::Diverging) || then.ty.is_never() => MirShape::FormattedText,
+                    _ => return Err("fmt dynamic branch write".into()),
+                }
+            } else {
+                MirShape::Plain
+            };
+            return Ok(MirValue {
+                text: format!(
                     "(if {} == {} {{ {} }} else {{ {} }})",
                     discr.text, literals[0], then.text, otherwise.text
                 ),
-                then.ty,
-            ));
+                ty: then.ty,
+                shape,
+            });
         }
-        let mut expr = self.eval_block(otherwise, env.clone(), gas, path)?;
-        for ((_, target), literal) in cases.iter().zip(&literals).rev() {
+        let base_constraint = match &discr.shape {
+            MirShape::EnumTag {
+                base_text,
+                base_ty,
+                allowed,
+            } => Some((base_text.clone(), *base_ty, allowed.clone())),
+            _ => None,
+        };
+        let all_variants = base_constraint.as_ref().and_then(|(_, base_ty, _)| {
+            let ty::Adt(def, _) = base_ty.peel_refs().kind() else {
+                return None;
+            };
+            def.is_enum().then(|| {
+                def.discriminants(self.tcx())
+                    .map(|(_, discr)| discr.val)
+                    .collect::<Vec<_>>()
+            })
+        });
+        let runtime_allowed = base_constraint
+            .as_ref()
+            .and_then(|(_, _, allowed)| allowed.clone());
+        let possible = |value: u128| {
+            runtime_allowed
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&value))
+        };
+        let case_values = cases.iter().map(|(value, _)| *value).collect::<Vec<_>>();
+        let otherwise_possible = runtime_allowed.as_ref().is_none_or(|allowed| {
+            allowed.iter().any(|value| !case_values.contains(value))
+        });
+        let constrained = |values: Vec<u128>| {
+            let (base_text, base_ty, prior) = base_constraint.clone()?;
+            let all = all_variants.clone()?;
+            let prior = prior.unwrap_or(all);
+            let values = values
+                .into_iter()
+                .filter(|value| prior.contains(value))
+                .collect::<Vec<_>>();
+            Some((base_text, base_ty, values))
+        };
+        let otherwise_values = all_variants.as_ref().map(|all| {
+            all.iter()
+                .copied()
+                .filter(|value| !case_values.contains(value))
+                .collect::<Vec<_>>()
+        });
+        let mut expr = if otherwise_possible {
+            Some(self.eval_constrained_block(
+                otherwise,
+                env.clone(),
+                gas,
+                path,
+                otherwise_values.and_then(constrained),
+            )?)
+        } else {
+            None
+        };
+        for ((value, target), literal) in cases.iter().zip(&literals).rev() {
+            if !possible(*value) {
+                continue;
+            }
             let arm_env = env.clone();
-            let arm = self.eval_block(*target, arm_env, gas, path)?;
-            expr = self.value(
-                format!(
+            let arm = self.eval_constrained_block(
+                *target,
+                arm_env,
+                gas,
+                path,
+                constrained(vec![*value]),
+            )?;
+            let Some(previous) = expr else {
+                expr = Some(arm);
+                continue;
+            };
+            let shape = if self.fmt_tail {
+                match (&arm.shape, &previous.shape) {
+                    (MirShape::FormattedText, MirShape::FormattedText) => MirShape::FormattedText,
+                    (MirShape::FormattedText, _) if matches!(previous.shape, MirShape::Diverging) || previous.ty.is_never() => MirShape::FormattedText,
+                    (_, MirShape::FormattedText) if matches!(arm.shape, MirShape::Diverging) || arm.ty.is_never() => MirShape::FormattedText,
+                    _ => return Err("fmt dynamic branch write".into()),
+                }
+            } else {
+                MirShape::Plain
+            };
+            expr = Some(MirValue {
+                text: format!(
                     "(if {} == {literal} {{ {} }} else {{ {} }})",
-                    discr.text, arm.text, expr.text
+                    discr.text, arm.text, previous.text
                 ),
-                arm.ty,
-            );
+                ty: arm.ty,
+                shape,
+            });
         }
-        return Ok(expr);
+        return expr.ok_or_else(|| "mir impossible switch".into());
     }
 
     // A dependency can wrap str::trim_matches in a tiny function. rustc
@@ -2908,6 +3072,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             closure_refs: Default::default(),
             machine: false,
             has_bounds_check: false,
+            enum_constraints: Vec::new(),
             fmt_tail: false,
         };
         let env = HashMap::from([(mir::Local::from_usize(2), scalar)]);
@@ -3326,36 +3491,75 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     path.remove(&start);
                     return Ok(self.diverging(self.instantiate(self.local_ty(destination.local))));
                 }
-                if self.fmt_tail {
-                    if destination.as_local() != Some(mir::RETURN_PLACE)
-                        || !target.is_some_and(|next| self.tail_returns(self.body, next))
-                    {
+                let mut fmt_write_values = None;
+                if self.fmt_tail && args.len() == 2 {
+                    let first_node = args[0].node.clone();
+                    let second_node = args[1].node.clone();
+                    if let (Ok(first), Ok(write)) = (
+                        self.eval_operand(&first_node, &env),
+                        self.eval_operand(&second_node, &env),
+                    ) {
+                        let write_fmt = self.is_formatter_write_fmt(id, first.ty)
+                            && matches!(write.shape, MirShape::FormatArgumentsText);
+                        let write_str = self.is_formatter_write_str(id, first.ty);
+                        let display_delegate = self.tcx().trait_of_assoc(id)
+                            .is_some_and(|tr| self.tcx().is_diagnostic_item(sym::Display, tr))
+                            && second_node.place().and_then(|p| p.as_local()) == Some(mir::Local::from_usize(2))
+                            && first.ty.is_ref()
+                            && nested_args.type_at(0) == first.ty.peel_refs();
+                        if write_fmt || write_str || display_delegate {
+                            fmt_write_values = Some((first, write, display_delegate));
+                        }
+                    }
+                }
+                if self.fmt_tail
+                    && let Some((first, mut write, display_delegate)) = fmt_write_values
+                {
+                    let direct_tail = destination.as_local() == Some(mir::RETURN_PLACE)
+                        && target.is_some_and(|next| self.tail_returns(self.body, next));
+                    if !direct_tail && destination.projection.is_empty() {
+                        // A match arm often stores the infallible write result in
+                        // a temporary before the join. Carry exactly one write as
+                        // text through that temporary; a second write would need
+                        // concatenation and remains rejected below.
+                        if env.values().any(|value| matches!(value.shape, MirShape::FormattedText)) {
+                            return Err("fmt multiple writes".into());
+                        }
+                    } else if !direct_tail {
                         return Err("fmt non-tail call".into());
                     }
-                    let [first, second] = args.as_ref() else {
-                        return Err("fmt call arity".into());
-                    };
-                    let first = self.eval_operand(&first.node, &env)?;
-                    let mut write = self.eval_operand(&second.node, &env)?;
                     if Self::shape_has_address(&first.shape) || Self::shape_has_address(&write.shape) {
                         return Err("mir observable address call".into());
                     }
-                    if !self.is_formatter_write_str(id) {
+                    if self.is_formatter_write_fmt(id, first.ty)
+                        && matches!(write.shape, MirShape::FormatArgumentsText)
+                    {
+                        // Arguments were already rendered as one append-only
+                        // memory buffer; write_fmt appends exactly those bytes.
+                        write = self.value(
+                            format!("(({}).text).clone()", write.text),
+                            self.tcx().types.str_,
+                        );
+                    } else if !self.is_formatter_write_str(id, first.ty) {
                         // Delegation must forward the original formatter directly.
-                        if !self.tcx().trait_of_assoc(id)
-                            .is_some_and(|tr| self.tcx().is_diagnostic_item(sym::Display, tr))
-                            || second.node.place().and_then(|p| p.as_local()) != Some(mir::Local::from_usize(2))
-                            || !first.ty.is_ref()
-                            || nested_args.type_at(0) != first.ty.peel_refs()
-                        {
+                        if !display_delegate {
                             return Err("fmt write or effect".into());
                         }
                         let text = self.adt_display_text(&first)?;
                         write = self.value(text, self.tcx().types.str_);
                     }
                     write.shape = MirShape::FormattedText;
+                    if direct_tail {
+                        path.remove(&start);
+                        return Ok(write);
+                    }
+                    let Some(next) = target else {
+                        return Err("fmt diverging write".into());
+                    };
+                    env.insert(destination.local, write);
+                    let out = self.eval_block(*next, env, gas, path);
                     path.remove(&start);
-                    return Ok(write);
+                    return out;
                 }
                 if let [source, pattern] = args.as_ref()
                     && self.place_ty_of(&source.node).peel_refs().is_str()
@@ -3395,6 +3599,24 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                         return Err("mir observable address call".into());
                     }
                     inputs.push(input);
+                }
+                if let [receiver, value] = inputs.as_slice()
+                    && let Some(finite) = self.lower.decimal_method_kind(id, receiver.ty)
+                    && destination.projection.is_empty()
+                    && let Some(next) = target
+                {
+                    let text = self.lower.decimal_scalar_text(value.ty, value.text.clone(), finite)?;
+                    env.insert(
+                        destination.local,
+                        MirValue {
+                            text,
+                            ty: self.local_ty(destination.local),
+                            shape: MirShape::Plain,
+                        },
+                    );
+                    let out = self.eval_block(*next, env, gas, path);
+                    path.remove(&start);
+                    return out;
                 }
                 // Once formatting has produced an owned String, use the
                 // actual translated local consumer. Only a direct tail call
@@ -3539,18 +3761,23 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     }
                     path.remove(&start);
                     return Ok(self.diverging(self.instantiate(self.local_ty(destination.local))));
-                } else if self.tcx().crate_name(id.krate).as_str() == "core"
+                } else if matches!(self.tcx().crate_name(id.krate).as_str(), "core" | "std")
                     && self.tcx().def_path_str(id).contains("fmt::rt::Argument")
-                    && self.tcx().item_name(id).as_str() == "new_display"
+                    && matches!(self.tcx().item_name(id).as_str(), "new_display" | "new_debug")
                     && inputs.len() == 1
                 {
                     let input = inputs[0].clone();
+                    let debug = self.tcx().item_name(id).as_str() == "new_debug";
                     MirValue {
                         text: input.text.clone(),
                         ty: self.local_ty(destination.local),
-                        shape: MirShape::FormatArgument(Box::new(input)),
+                        shape: if debug {
+                            MirShape::FormatArgumentDebug(Box::new(input))
+                        } else {
+                            MirShape::FormatArgument(Box::new(input))
+                        },
                     }
-                } else if self.tcx().crate_name(id.krate).as_str() == "core"
+                } else if matches!(self.tcx().crate_name(id.krate).as_str(), "core" | "std")
                     && self.tcx().def_path_str(id).contains("fmt::Arguments")
                     && self.tcx().item_name(id).as_str() == "new"
                     && inputs.len() == 2
@@ -3719,6 +3946,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                         closure_refs: std::cell::RefCell::new(HashMap::new()),
                         machine: false,
                         has_bounds_check: false,
+                        enum_constraints: Vec::new(),
                         fmt_tail: false,
                     };
                     let mut nested_env = HashMap::new();
@@ -5294,6 +5522,7 @@ else "
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: true,
             has_bounds_check: false,
+            enum_constraints: Vec::new(),
             fmt_tail: false,
         };
         for (local, target) in nested_mutable_inputs {
@@ -6287,6 +6516,7 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
             has_bounds_check: false,
+            enum_constraints: Vec::new(),
             fmt_tail: false,
         };
         let mut nested_env = HashMap::new();
@@ -6314,6 +6544,7 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
             has_bounds_check: false,
+            enum_constraints: Vec::new(),
             fmt_tail: false,
         };
         nested.machine = true;
@@ -6436,6 +6667,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 closure_refs: std::cell::RefCell::new(HashMap::new()),
                 machine: false,
                 has_bounds_check: false,
+                enum_constraints: Vec::new(),
                 fmt_tail: false,
             };
             (1..=body.arg_count)
@@ -6467,6 +6699,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 closure_refs: std::cell::RefCell::new(HashMap::new()),
                 machine: false,
                 has_bounds_check: false,
+                enum_constraints: Vec::new(),
                 fmt_tail: false,
             };
             probe.instantiate_ty(body.return_ty())
@@ -6524,6 +6757,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: true,
             has_bounds_check: false,
+            enum_constraints: Vec::new(),
             fmt_tail: false,
         };
         machine
@@ -6574,6 +6808,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             closure_refs: RefCell::default(),
             machine: true,
             has_bounds_check: false,
+            enum_constraints: Vec::new(),
             fmt_tail: false,
         };
         let snapshot = machine.lower.unique_local("baSnapshot".into());
@@ -6704,6 +6939,50 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
+    // Evaluate a nonlocal Display implementation as the text it appends.
+    // The receiver is already lowered by the caller; dynamic enum branches are
+    // kept as runtime matches by the fmt evaluator rather than folded eagerly.
+    pub(super) fn mir_display_text(
+        &mut self,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        text: String,
+        receiver_ty: Ty<'tcx>,
+        enum_allowed: Option<Vec<u128>>,
+    ) -> Result<Option<String>, String> {
+        if !self.tcx.is_mir_available(id) {
+            return Ok(None);
+        }
+        let body = self.tcx.optimized_mir(id);
+        if body.arg_count != 2 {
+            return Ok(None);
+        }
+        let receiver = MirValue {
+            text: text.clone(),
+            ty: receiver_ty,
+            shape: MirShape::Plain,
+        };
+        let mut shell = MirInline {
+            lower: self,
+            body,
+            args,
+            depth: 0,
+            aliases: std::cell::RefCell::new(HashMap::new()),
+            closures: std::cell::RefCell::new(HashMap::new()),
+            closure_refs: std::cell::RefCell::new(HashMap::new()),
+            machine: false,
+            has_bounds_check: false,
+            enum_constraints: enum_allowed
+                .map(|allowed| vec![(text.clone(), receiver_ty.peel_refs(), allowed)])
+                .unwrap_or_default(),
+            fmt_tail: false,
+        };
+        match shell.eval_write_fmt(id, args, &receiver) {
+            Ok(text) => Ok(Some(text)),
+            Err(_) => Ok(None),
+        }
+    }
+
     pub(super) fn inline_mir_call(
         &mut self,
         id: DefId,
@@ -6765,22 +7044,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 ty::Ref(_, implementor, hir::Mutability::Not) => Some(*implementor),
                                 _ => None,
                             }
-                        })
-                        .filter(|implementor| {
-                            let peeled = implementor.peel_refs();
-                            peeled.is_str()
-                                || peeled.is_bool()
-                                || peeled.is_char()
-                                || matches!(
-                                    peeled.kind(),
-                                    ty::Uint(kind) if !matches!(kind, ty::UintTy::U128)
-                                )
-                                || matches!(
-                                    peeled.kind(),
-                                    ty::Int(kind) if !matches!(kind, ty::IntTy::I128)
-                                )
-                                || matches!(peeled.kind(), ty::Adt(def, _)
-                                    if self.tcx.is_lang_item(def.did(), LangItem::String))
                         });
                     if let Some(implementor) = implementor {
                         return (implementor, Some((*object, implementor)));
@@ -6946,6 +7209,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
             has_bounds_check: false,
+            enum_constraints: Vec::new(),
             fmt_tail: false,
         };
         let mut gas = 220;
@@ -6980,6 +7244,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         closure_refs: std::cell::RefCell::new(HashMap::new()),
                         machine: true,
                         has_bounds_check: false,
+                        enum_constraints: Vec::new(),
                         fmt_tail: false,
                     };
                     match machine.eval_machine(inputs) {

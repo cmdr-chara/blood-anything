@@ -5857,6 +5857,17 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         Self::single_pattern_binding(key)
     }
 
+    pub(super) fn expr_local_through_refs(&self, e: &Expr<'tcx>) -> Option<hir::HirId> {
+        let mut inner = e;
+        loop {
+            match inner.kind {
+                E::DropTemps(next) | E::Use(next, _) | E::AddrOf(_, _, next) => inner = next,
+                _ => break,
+            }
+        }
+        self.expr_local(inner)
+    }
+
     pub(super) fn expr_local(&self, e: &Expr<'tcx>) -> Option<hir::HirId> {
         let E::Path(ref path) = e.kind else {
             return None;

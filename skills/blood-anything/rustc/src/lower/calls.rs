@@ -5979,6 +5979,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .trait_of_assoc(id)
                     .is_some_and(|tr| tcx.is_diagnostic_item(sym::Debug, tr));
             let value = self.expr(receiver)?;
+            let display_forward = tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::Display, tr));
+            let enum_allowed = self
+                .expr_local_through_refs(receiver)
+                .and_then(|key| self.fmt_enum_constraints.get(&key).cloned());
+            if display_forward
+                && !target.is_local()
+                && Self::fmt_repeatable_through_refs(receiver)
+                && let Some(text) = self.mir_display_text(
+                    target,
+                    types,
+                    value.clone(),
+                    self.check.expr_ty_adjusted(receiver),
+                    enum_allowed,
+                )?
+            {
+                return Ok(format!("{{ {buf}.push({text}) }}"));
+            }
             if debug_text {
                 self.helper("baFmtDebugText");
                 let (text, string) = if matches!(recv_ty.kind(), ty::Char) {
@@ -6021,9 +6040,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             // text used by its Display implementation. Constructors either
             // preserve the custom payload text or use the ErrorKind
             // description, and no other operation can mutate that text.
-            let display_forward = tcx
-                .trait_of_assoc(id)
-                .is_some_and(|tr| tcx.is_diagnostic_item(sym::Display, tr));
             if display_forward
                 && matches!(recv_ty.kind(), ty::Adt(def, _) if crate::types::is_io_error(tcx, def.did()))
             {
@@ -11091,11 +11107,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return offset;
         }
         if let [value] = args
-            && self.decimal_format(e, receiver)
+            && let Some(finite) = self.decimal_format_kind(e, receiver)
             && (self.decimal_new(receiver)
                 || self.expr_local(receiver).is_some_and(|key| self.decimal_buffers.contains(&key)))
         {
-            return self.decimal_text(value);
+            return self.decimal_text(value, finite);
         }
         let function = &self.program.functions[&self.key];
         if let Some((base, field)) = self.shared_getter(e) {
@@ -12353,6 +12369,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                         | ty::Int(rustc_middle::ty::IntTy::I128)
                 );
             let value = self.expr(receiver)?;
+            let enum_allowed = self
+                .expr_local_through_refs(receiver)
+                .and_then(|key| self.fmt_enum_constraints.get(&key).cloned());
+            if Self::fmt_repeatable_through_refs(receiver)
+                && let Some(text) = self.mir_display_text(
+                target,
+                types,
+                value.clone(),
+                self.check.expr_ty_adjusted(receiver),
+                enum_allowed,
+            )? {
+                return Ok(format!("{{ {buf}.push({text}) }}"));
+            }
             if numeric {
                 let conv = self.fmt_int_conv(recv_ty, value)?;
                 let push = if matches!(recv_ty.kind(), ty::Int(..)) {
