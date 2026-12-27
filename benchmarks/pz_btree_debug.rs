@@ -4,8 +4,6 @@
 //! `mod pz_btree_debug;` and invoked with `pz_btree_debug::generate(output)?`.
 
 use pz_core::debug::{DebugLogProfile, DebugType, LogSeverity};
-use pz_popman::manager::{ZombiePopulationManager, pack_cell};
-use pz_popman::native::Native;
 use pz_scripts::objects::definitions::FluidDefinitionScript;
 use pz_scripts::objects::entity::component_script::ComponentScript;
 use pz_scripts::objects::entity::components::crafting::{CraftBenchScript, CraftRecipe};
@@ -14,6 +12,11 @@ use pz_scripts::{ScriptLoadMode, ScriptManager, ScriptObject};
 use std::collections::BTreeSet;
 use std::fmt::{Debug, Write};
 use std::path::Path;
+
+#[path = "pz_lua_known_anim_probe.rs"]
+mod known_anim_probe;
+#[path = "pz_popman_manager_probe.rs"]
+mod popman_manager_probe;
 
 fn q(text: &str) -> String {
     format!("{text:?}").replace('$', "$$")
@@ -487,18 +490,19 @@ fn script_getter_tests(types: &str) -> String {
 
 fn popman_tests(types: &str) -> String {
     let manager_view = render_value(types, "ZombiePopulationManagerView<u32>", &[], "manager");
-    let mut manager = ZombiePopulationManager::<u32>::new(Native::new(5489));
-    let mut expected = BTreeSet::new();
+    let mut manager = popman_manager_probe::new_manager_u32_probe();
     let calls = [(1, 2), (-1, 2), (0, -1), (1, 2), (-1, 2)];
     for &(cx, cy) in &calls {
         manager.request_save_cell(cx, cy);
-        expected.insert(pack_cell(cx, cy));
     }
+    let expected = popman_manager_probe::pending_save_cells_probe(&manager);
     manager.client = true;
     manager.request_save_cell(9, 9);
     manager.client = false;
     manager.stopped = true;
     manager.request_save_cell(8, 8);
+    let after_blocked = popman_manager_probe::pending_save_cells_probe(&manager);
+    assert_eq!(after_blocked, expected);
 
     let mut tests = String::from("test \"population manager save cell requests\" {\n");
     writeln!(tests, "    let manager = {manager_view}").unwrap();
@@ -548,25 +552,8 @@ fn popman_tests(types: &str) -> String {
 }
 
 fn known_anim_vars_tests() -> String {
-    let expected = [
-        "aim",
-        "attacktype",
-        "baimatfloor",
-        "battackfrombehind",
-        "bdead",
-        "bfalling",
-        "bundervehicle",
-        "canclimbdownrope",
-        "collided",
-        "collidetype",
-        "fallonfront",
-        "frombehind",
-        "hashitreaction",
-        "hitreaction",
-        "intrees",
-        "isattacking",
-        "reanimatetimer",
-    ];
+    let (expected, dirty) = known_anim_probe::default_known_vars_probe();
+    assert!(dirty);
     let mut tests = String::from("test \"known animation variables default\" {\n");
     tests.push_str("    let known = bind_monitors__KnownAnimVars_default()\n");
     writeln!(
@@ -578,7 +565,7 @@ fn known_anim_vars_tests() -> String {
     for (index, value) in expected.iter().enumerate() {
         writeln!(tests, "    assert known.vars[{index}] == {}", q(value)).unwrap();
     }
-    tests.push_str("    assert known.dirty\n");
+    writeln!(tests, "    assert known.dirty == {dirty}").unwrap();
     tests.push_str("}\n");
     tests
 }
