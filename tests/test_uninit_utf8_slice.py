@@ -133,6 +133,10 @@ fn blood_text(text: &str) -> String {
 
 fn main() {
     println!("test \"validated uninit byte conversion\" {{");
+    println!(
+        "    assert pure_unsafe() == {}u8",
+        unsafe { probe::pure_unsafe() }
+    );
     for (bytes, offset) in [
         (&b"xhello"[..], 2usize),
         (&[104u8, 195, 169][..], 0usize),
@@ -229,13 +233,12 @@ class UninitUtf8Slice(unittest.TestCase):
             )
             report = json.loads((port / "translation.json").read_text())
             functions = {item["name"]: item for item in report["functions"]}
-            for name in ["slice_tail", "slice_whole", "checked_tail", "unchecked_len"]:
+            for name in ["slice_tail", "slice_whole", "checked_tail", "unchecked_len", "pure_unsafe"]:
                 self.assertIsNone(functions[name]["todo"], functions[name])
             for name in [
                 "raw_read",
                 "write_unchecked",
                 "mutable_unchecked_read",
-                "pure_unsafe",
                 "closure_conversion",
                 "returned_callee",
                 "foreign_cast",

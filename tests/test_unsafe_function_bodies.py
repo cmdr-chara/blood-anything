@@ -49,6 +49,10 @@ pub unsafe fn unsafe_plain(x: u64) -> u64 {
 
 pub unsafe fn unsafe_generic_identity<T>(x: T) -> T { x }
 
+pub fn unsafe_generic_caller(x: u64) -> u64 {
+    unsafe { unsafe_generic_identity(x.wrapping_add(1)) }
+}
+
 pub unsafe fn unsafe_unchecked_write(xs: &mut [u32], at: usize, value: u32) {
     let at = at % xs.len();
     unsafe { *xs.get_unchecked_mut(at) = value }
@@ -78,11 +82,12 @@ pub unsafe fn unsafe_custom_deref_read(xs: &CustomSlice) -> u32 {
             "unsafe_read_caller",
             "unsafe_tail_caller",
             "unsafe_window_caller",
+            "unsafe_plain",
+            "unsafe_generic_identity",
+            "unsafe_generic_caller",
         ]:
             self.assertIsNone(items[name]["todo"], name)
         for name in [
-            "unsafe_plain",
-            "unsafe_generic_identity",
             "unsafe_unchecked_write",
         ]:
             self.assertEqual(items[name]["todo"], "unsafe or variadic function", name)
@@ -98,7 +103,7 @@ fn main() {
     for x in [0u64, 1, 2, 7, u64::MAX] {
         let xs = [10u32, 20, 30];
         println!(
-            "{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{}",
             unsafe { unsafe_unchecked_read(&xs, x as usize) },
             unsafe { unsafe_tail_len::<u32>(&xs, x as usize) },
             unsafe {
@@ -108,6 +113,9 @@ fn main() {
             unsafe_read_caller(x),
             unsafe_tail_caller(x),
             unsafe_window_caller(x),
+            unsafe { unsafe_plain(x) },
+            unsafe { unsafe_generic_identity::<u64>(x) },
+            unsafe_generic_caller(x),
         );
     }
 }
@@ -123,7 +131,7 @@ fn main() {
             'test "proven unsafe function bodies" {',
         ]
         for x, row in zip(samples, rows):
-            read, tail, window, read_caller, tail_caller, window_caller = row.split(",")
+            read, tail, window, read_caller, tail_caller, window_caller, plain, generic, generic_caller = row.split(",")
             checks.extend([
                 f"    assert unsafe_unchecked_read([10u32, 20u32, 30u32], {x}u64) == {read}u32",
                 f"    assert unsafe_tail_len<u32>([10u32, 20u32, 30u32], {x}u64) == {tail}u64",
@@ -133,6 +141,10 @@ fn main() {
                 f"    assert unsafe_read_caller({x}u64) == {read_caller}u64",
                 f"    assert unsafe_tail_caller({x}u64) == {tail_caller}u64",
                 f"    assert unsafe_window_caller({x}u64) == {window_caller}u64",
+                f"    assert unsafe_plain({x}u64) == {plain}u64",
+                f"    assert unsafe_generic_identity<u64>({x}u64) == {generic}u64",
+                f"    assert unsafe_generic_identity__u64({x}u64) == {generic}u64",
+                f"    assert unsafe_generic_caller({x}u64) == {generic_caller}u64",
             ])
         checks.append("}")
         (port / "unsafe_functions_test.blood").write_text("\n".join(checks) + "\n")

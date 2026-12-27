@@ -106,7 +106,6 @@ pub(super) fn proven(tcx: TyCtxt<'_>, id: DefId) -> bool {
         tcx: TyCtxt<'tcx>,
         check: &'tcx TypeckResults<'tcx>,
         valid: bool,
-        approved: bool,
     }
     impl<'tcx> Visitor<'tcx> for Scan<'tcx> {
         fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
@@ -126,7 +125,6 @@ pub(super) fn proven(tcx: TyCtxt<'_>, id: DefId) -> bool {
                             && let [bytes] = args
                             && let Some(source) = byte_source(tcx, self.check, bytes)
                         {
-                            self.approved = true;
                             self.visit_expr(source);
                         } else {
                             self.valid = false;
@@ -138,11 +136,9 @@ pub(super) fn proven(tcx: TyCtxt<'_>, id: DefId) -> bool {
                     if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
                         && tcx.fn_sig(method).skip_binder().safety().is_unsafe() =>
                 {
-                    if unchecked_range(tcx, self.check, expr).is_some()
-                        || unchecked_element(tcx, self.check, expr).is_some()
+                    if unchecked_range(tcx, self.check, expr).is_none()
+                        && unchecked_element(tcx, self.check, expr).is_none()
                     {
-                        self.approved = true;
-                    } else {
                         self.valid = false;
                     }
                 }
@@ -177,8 +173,7 @@ pub(super) fn proven(tcx: TyCtxt<'_>, id: DefId) -> bool {
         tcx,
         check: tcx.typeck(local),
         valid: true,
-        approved: false,
     };
     scan.visit_expr(tcx.hir_body_owned_by(local).value);
-    scan.valid && scan.approved
+    scan.valid
 }

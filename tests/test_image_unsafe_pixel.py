@@ -29,13 +29,39 @@ class ImageUnsafePixel(unittest.TestCase):
             oracle_src = root / "src"
             oracle_src.mkdir()
             (oracle_src / "main.rs").write_text(r"""
-use image::{GenericImageView, GrayImage, ImageBuffer, Luma};
+use image::{GenericImage, GenericImageView, GrayImage, ImageBuffer, Luma};
+
+struct Tiny {
+    w: u32,
+    h: u32,
+    data: [u8; 4],
+}
+
+impl GenericImageView for Tiny {
+    type Pixel = Luma<u8>;
+    fn dimensions(&self) -> (u32, u32) { (self.w, self.h) }
+    fn get_pixel(&self, x: u32, y: u32) -> Luma<u8> {
+        Luma([self.data[(y * self.w + x) as usize]])
+    }
+}
+
+impl GenericImage for Tiny {
+    fn put_pixel(&mut self, x: u32, y: u32, pixel: Luma<u8>) {
+        self.data[(y * self.w + x) as usize] = pixel[0];
+    }
+}
 
 fn main() {
     let image: GrayImage = ImageBuffer::from_vec(3, 2, vec![3u8, 5, 7, 11, 13, 17]).unwrap();
     for &(x, y) in &[(0u32, 0u32), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)] {
         println!("{}", unsafe { image.unsafe_get_pixel(x, y) }[0]);
     }
+    let tiny = Tiny { w: 2, h: 2, data: [3, 5, 7, 11] };
+    println!("{}", unsafe { tiny.unsafe_get_pixel(1, 0) }[0]);
+    println!("{}", unsafe { tiny.unsafe_get_pixel(0, 1) }[0]);
+    let mut tiny = Tiny { w: 2, h: 2, data: [3, 5, 7, 11] };
+    unsafe { tiny.unsafe_put_pixel(1, 1, Luma([13])) };
+    println!("{}", tiny.data[3]);
 }
 """)
             (root / "Cargo.toml").write_text(f"""
@@ -52,7 +78,7 @@ image = {{ path = {json.dumps(str(checkout))}, default-features = false }}
             )
             self.assertEqual(oracle.returncode, 0, oracle.stderr)
             values = [int(line) for line in oracle.stdout.splitlines()]
-            self.assertEqual(len(values), 6)
+            self.assertEqual(len(values), 9)
 
             cases = [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)]
             lines = [
@@ -86,6 +112,39 @@ image = {{ path = {json.dumps(str(checkout))}, default-features = false }}
             lines.append("}")
             (port / "unsafe_pixel_test.blood").write_text("\n".join(lines) + "\n")
 
+            default_lines = [
+                "namespace baport",
+                "",
+                "pub struct TinyMutable { w: u32, h: u32, data: Vec<u8> }",
+                "",
+                "impl BaTrait_images_generic_image_GenericImageView<Luma<u8>> for TinyMutable {",
+                "    fn dimensions(arg0: TinyMutable) -> (u32, u32) { (arg0.w, arg0.h) }",
+                "    fn get_pixel(arg0: TinyMutable, move arg1: u32, move arg2: u32) -> Luma<u8> {",
+                "        Luma<u8> { field0: [arg0.data[(arg2 * arg0.w + arg1).to_u64()]] }",
+                "    }",
+                "    fn height(arg0: TinyMutable) -> u32 { arg0.h }",
+                "    fn pixel_CHANNEL_COUNT() -> u8 { 1u8 }",
+                "    fn pixel_blend(mut arg0: Luma<u8>, arg1: Luma<u8>) -> () { () }",
+                "    fn pixel_invert(mut arg0: Luma<u8>) -> () { () }",
+                "    fn width(arg0: TinyMutable) -> u32 { arg0.w }",
+                "}",
+                "",
+                "impl BaTrait_images_generic_image_GenericImage<Luma<u8>> for TinyMutable {",
+                "    fn put_pixel(mut arg0: TinyMutable, move arg1: u32, move arg2: u32, move arg3: Luma<u8>) -> () {",
+                "        arg0.data[(arg2 * arg0.w + arg1).to_u64()] = arg3.field0[0]",
+                "    }",
+                "}",
+                "",
+                'test "default unsafe pixel forwarding" {',
+                "    let image = TinyMutable { w: 2u32, h: 2u32, data: [3u8, 5u8, 7u8, 11u8] }",
+                f"    assert unsafe_get_pixel<Luma<u8>, TinyMutable>(image, 1u32, 0u32).field0[0] == {values[6]}u8",
+                f"    assert unsafe_get_pixel<Luma<u8>, TinyMutable>(image, 0u32, 1u32).field0[0] == {values[7]}u8",
+                "    unsafe_put_pixel<Luma<u8>, TinyMutable>(mut image, 1u32, 1u32, move Luma<u8> { field0: [13u8] })",
+                f"    assert image.data[3] == {values[8]}u8",
+                "}",
+            ]
+            (port / "default_unsafe_pixel_test.blood").write_text("\n".join(default_lines) + "\n")
+
             env = dict(os.environ)
             env["BLOOD_NO_VERDICT_CACHE"] = "1"
             check = subprocess.run(
@@ -102,6 +161,15 @@ image = {{ path = {json.dumps(str(checkout))}, default-features = false }}
             self.assertIn(
                 "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0",
                 native.stdout,
+            )
+            default_native = subprocess.run(
+                ["blood", "test", "default_unsafe_pixel_test.blood", "--engine", "native", "--db", root / "default-native.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(default_native.returncode, 0, default_native.stdout + default_native.stderr)
+            self.assertIn(
+                "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0",
+                default_native.stdout,
             )
 
 
