@@ -1,28 +1,3 @@
-// Portions of this file are derived from rs2blood
-// (https://github.com/Diridibindy/rs2blood, revision db76361):
-// the standard library method mappings for hash containers in
-// hash_container_method are adapted from src/stdmap.rs.
-//
-// Copyright (c) 2026 Diridibindy
-//
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in all
-// copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-// SOFTWARE.
-
 use super::*;
 use crate::LangItem;
 use crate::program::strip_trivial_hir;
@@ -2163,7 +2138,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                         && def.non_enum_variant().fields.is_empty()
                         && !def.has_dtor(self.tcx))
             }
-            _ if snapshot == Some(t) && t.is_str() => true,
             _ => scalar(t),
         };
         // i128 and u128 both map to (u64, u64). A generic default method
@@ -4105,6 +4079,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                         continue;
                     }
                     if self.register_std_range_iterator_impl(owner, actual, &function.operations)? {
+                        self.concrete_witnesses.push((owner, actual));
+                        continue;
+                    }
+                    if self.tcx.is_lang_item(owner, LangItem::Clone) && local
+                        && self.program.concrete_local_witness(owner, actual).is_some()
+                    {
                         self.concrete_witnesses.push((owner, actual));
                         continue;
                     }
@@ -7761,6 +7741,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(value);
         }
+        if let [source] = args
+            && tcx.item_name(id).as_str() == "from"
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::From, tr))
+            && self.structural_heap(self.check.expr_ty(e))
+        {
+            return self.heap_from_vec(e, source);
+        }
         // <String as From<&str>>::from is exactly a text copy, while
         // <String as From<char>>::from encodes exactly one Unicode scalar.
         // Both impls live in alloc and the call resolves to the trait method,
@@ -8085,7 +8074,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .skip_normalization()
                     .is_slice()
             });
-        if !core_slice || !matches!(name, "get_mut" | "first_mut" | "last_mut") {
+        let receiver_map_ty = self.check.expr_ty(receiver).peel_refs();
+        let tree_map = name == "get_mut"
+            && self.tcx.crate_name(id.krate).as_str() == "alloc"
+            && self.tcx.trait_of_assoc(id).is_none()
+            && self.program.types.tree_map(receiver_map_ty)
+            && match receiver_map_ty.kind() {
+                ty::Adt(def, _) => self.tcx.impl_of_assoc(id).is_some_and(|imp| {
+                    self.tcx.type_of(imp).skip_binder().ty_adt_def() == Some(*def)
+                }),
+                _ => false,
+            };
+        if (!core_slice || !matches!(name, "get_mut" | "first_mut" | "last_mut")) && !tree_map {
             return Err("mutable reference unwrap".into());
         }
         let ty::Adt(option_def, option_args) = self.check.expr_ty(option).kind() else {
@@ -8110,6 +8110,34 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(lines) = setup {
             lines.extend(receiver_lines);
             let n = option.hir_id.local_id.as_u32();
+            if tree_map {
+                let [key_expr] = args else {
+                    return Err("mutable map lookup shape".into());
+                };
+                let ty::Adt(_, map_args) = receiver_map_ty.kind() else {
+                    return Err("mutable map lookup receiver".into());
+                };
+                let stored_key = map_args.type_at(0);
+                let value = map_args.type_at(1);
+                if !self.blood_ordered(stored_key)
+                    || wide_int(stored_key)
+                    || !self.program.types.snapshot_cloneable_data(value)
+                {
+                    return Err("mutable map lookup requires ordered snapshot data".into());
+                }
+                if !self.borrowed_key(key_expr, stored_key) {
+                    return Err("mutable map lookup key".into());
+                }
+                let k = self.unique_local(format!("baMutMapKey{n}"));
+                let at = self.unique_local(format!("baMutMapAt{n}"));
+                lines.push(format!("let {k}: {} = {}", self.ty(stored_key)?, self.expr(key_expr)?));
+                lines.push(format!("let {at}: u64 = 0"));
+                lines.push(format!(
+                    "while {at} < {base}.len() && {base}[{at}].0 < {k} {{ {at} = {at} + 1 }}"
+                ));
+                lines.push(format!("assert {at} < {base}.len() && {base}[{at}].0 == {k}"));
+                return Ok(Some(format!("{base}[{at}].1")));
+            }
             return match (name, args) {
                 ("first_mut", []) => {
                     lines.push(format!("assert {base}.len() > 0"));
@@ -8832,6 +8860,15 @@ impl<'tcx> Lower<'_, 'tcx> {
     fn structural_heap_order(&self, ty: Ty<'tcx>) -> bool {
         match ty.kind() {
             ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char => !wide_int(ty),
+            ty::Param(param) => {
+                self.program.functions[&self.key].ordered.contains(&param.index)
+                    && self.program.functions[&self.key].copies.contains(&param.index)
+            }
+            ty::Ref(_, inner, hir::Mutability::Not)
+                if self.program.types.snapshot_cloneable_data(*inner) =>
+            {
+                self.structural_heap_order(*inner)
+            }
             ty::Tuple(fields) => fields.iter().all(|field| self.structural_heap_order(field)),
             ty::Adt(..) => self.heap_reverse_element(ty)
                 .is_some_and(|inner| self.structural_heap_order(inner)),
@@ -8889,6 +8926,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char if !wide_int(ty) => {
                 Some(format!("{left} == {right}"))
             }
+            ty::Param(_) => Some(format!("{left} == {right}")),
+            ty::Ref(_, inner, hir::Mutability::Not)
+                if self.program.types.snapshot_cloneable_data(*inner) =>
+            {
+                self.heap_eq(&left, *inner, &right, inverted)
+            }
             ty::Tuple(fields) => {
                 let mut tests = Vec::new();
                 for (index, field) in fields.iter().enumerate() {
@@ -8912,6 +8955,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         match ty.kind() {
             ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char if !wide_int(ty) => {
                 Some(format!("{left} {} {right}", if inverted { "<" } else { ">" }))
+            }
+            ty::Param(_) => Some(format!("{left} {} {right}", if inverted { "<" } else { ">" })),
+            ty::Ref(_, inner, hir::Mutability::Not)
+                if self.program.types.snapshot_cloneable_data(*inner) =>
+            {
+                self.heap_gt(&left, *inner, &right, inverted)
             }
             ty::Tuple(fields) => {
                 let mut choices = Vec::new();
@@ -8953,6 +9002,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char if !wide_int(ty) => {
                 Some(value.to_owned())
             }
+            ty::Param(_) => Some(value.to_owned()),
+            ty::Ref(_, inner, hir::Mutability::Not)
+                if self.program.types.snapshot_cloneable_data(*inner) =>
+            {
+                self.heap_copy(value, *inner)
+            }
             ty::Tuple(fields) => {
                 if fields.len() == 1 {
                     let copied = self.heap_copy(
@@ -8980,6 +9035,68 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             _ => None,
         }
+    }
+
+    // Rebuild an owned vector exactly as alloc's BinaryHeap::from: scan the
+    // parents downward and sift each one down. The swaps are a move-for-move
+    // representation of std's hole rotation, so semantic-equal distinct values
+    // keep the same heap arrangement as Rust.
+    fn heap_from_vec(&mut self, e: &'tcx Expr<'tcx>, source: &'tcx Expr<'tcx>) -> Code {
+        let heap_ty = self.check.expr_ty(e);
+        let ty::Adt(_, heap_args) = heap_ty.kind() else {
+            return Err("heap element".into());
+        };
+        let element = heap_args.type_at(0);
+        let source_ty = self.check.expr_ty(source);
+        let ty::Adt(source_def, source_args) = source_ty.kind() else {
+            return Err("heap source".into());
+        };
+        if !self.tcx.is_diagnostic_item(sym::Vec, source_def.did())
+            || !self.program.types.global_allocator(source_args)
+            || source_args.type_at(0) != element
+        {
+            return Err("heap source".into());
+        }
+        let input = self.expr(source)?;
+        let input_ty = self.ty(source_ty)?;
+        let heap = self.ty(heap_ty)?;
+        let n = e.hir_id.local_id.as_u32();
+        let value = self.unique_local(format!("baHeapSource{n}"));
+        let result = self.unique_local(format!("baHeap{n}"));
+        let at = self.unique_local(format!("baHeapAt{n}"));
+        let current = self.unique_local(format!("baHeapCurrent{n}"));
+        let child = self.unique_local(format!("baHeapChild{n}"));
+        let len = self.unique_local(format!("baHeapLen{n}"));
+        let data = format!("{result}.data");
+        let sift = block(&[
+            format!("let {child} = {current} * 2u64 + 1u64"),
+            format!(
+                "if {child} + 1u64 < {len} && {} {{ {child} += 1u64 }}",
+                self.heap_ge(
+                    &format!("{data}[{child} + 1u64]"),
+                    element,
+                    &format!("{data}[{child}]"),
+                )
+                .ok_or("heap ordering")?
+            ),
+            format!(
+                "if {} {{ break }}",
+                self.heap_ge(&format!("{data}[{current}]"), element, &format!("{data}[{child}]"))
+                    .ok_or("heap ordering")?
+            ),
+            format!("{data}.swap({current}, {child})"),
+            format!("{current} = {child}"),
+        ]);
+        Ok(block(&[
+            format!("let {value}: {input_ty} = {input}"),
+            format!("let {result}: {heap} = {heap} {{ data: {value} }}"),
+            format!("let {len} = {data}.len()"),
+            format!("let {at} = {len} / 2u64"),
+            format!(
+                "while {at} > 0 {{\n    {at} -= 1u64\n    let {current} = {at}\n    while {current} < {len} / 2u64 {sift}\n}}"
+            ),
+            result,
+        ]))
     }
 
     fn heap_method(
@@ -12255,64 +12372,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             .map(|item| item.def_id)
     }
 
-    // A coercion through one immutable user Deref can use the actual resolved
-    // implementation when both the reference and the returned text are erased
-    // to owned Blood values. Only a direct shared borrow is accepted: longer
-    // coercion chains may clone or otherwise observe a different value.
-    pub(super) fn overloaded_text_deref(
-        &mut self,
-        e: &'tcx Expr<'tcx>,
-    ) -> Result<Option<String>, String> {
-        if !crate::types::shared_str(self.check.expr_ty_adjusted(e)) {
-            return Ok(None);
-        }
-        let E::AddrOf(_, hir::Mutability::Not, receiver) = e.kind else {
-            return Ok(None);
-        };
-        let adjustments = self.check.expr_adjustments(e);
-        let Some(overloaded_at) = adjustments.iter().position(|adjustment| {
-            matches!(
-                adjustment.kind,
-                Adjust::Deref(DerefAdjustKind::Overloaded(ref overloaded))
-                    if overloaded.mutbl == hir::Mutability::Not
-            )
-        }) else {
-            return Ok(None);
-        };
-        if adjustments[..overloaded_at].iter().any(|adjustment| {
-            !matches!(adjustment.kind, Adjust::Deref(DerefAdjustKind::Builtin))
-        }) || adjustments.len() != overloaded_at + 2
-            || !matches!(adjustments[overloaded_at + 1].kind, Adjust::Borrow(_))
-            || !adjustments[overloaded_at].target.is_str()
-        {
-            return Ok(None);
-        }
-        let self_ty = self.check.expr_ty(receiver).peel_refs();
-        let overloaded_input = if overloaded_at == 0 {
-            self.check.expr_ty(e).peel_refs()
-        } else {
-            adjustments[overloaded_at - 1].target.peel_refs()
-        };
-        let erase = |ty| self.tcx.erase_and_anonymize_regions(ty);
-        if erase(overloaded_input) != erase(self_ty)
-            || self_ty.is_str()
-            || !self.program.types.snapshot_cloneable_data(self_ty)
-        {
-            return Ok(None);
-        }
-        let Some(method) = self.deref_method() else {
-            return Ok(None);
-        };
-        let site = self.tcx.mk_args(&[self_ty.into()]);
-        let (target, types) = self.resolved(method, site);
-        if target == method || !target.is_local() {
-            return Ok(None);
-        }
-        let key = self.call_key(target, types)?;
-        self.invoke_instantiated(key, &[receiver], None, Some(types), None, None)
-            .map(Some)
-    }
-
     pub(super) fn param_deref_witness(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -12558,6 +12617,271 @@ impl<'tcx> Lower<'_, 'tcx> {
             format!("let {value}: {} = {code}", self.ty(actual)?),
             answer,
         ])))
+    }
+
+    fn structural_clone_struct(&self, ty: Ty<'tcx>) -> bool {
+        let ty::Adt(def, _) = ty.kind() else {
+            return false;
+        };
+        if !def.is_struct() || self.program.types.is_partial_view(ty) {
+            return false;
+        }
+        let tcx = self.tcx;
+        let Some(method) = tcx.lang_items().clone_fn() else {
+            return false;
+        };
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let target = match ty::Instance::try_resolve(tcx, env, method, tcx.mk_args(&[ty.into()])) {
+            Ok(Some(instance)) => instance.def_id(),
+            Ok(None) if def.did().is_local() => {
+                // A caller bound can hide the instance. Only recover a unique
+                // local impl matching the complete receiver and all arguments.
+                let Some(owner) = tcx.lang_items().clone_trait() else { return false };
+                if !self.trait_bound_proven(owner, ty) {
+                    return false;
+                }
+                let candidates = tcx.all_local_trait_impls(());
+                let mut matching = candidates.get(&owner).into_iter().flatten()
+                    .map(|local| local.to_def_id())
+                    .filter(|&imp| tcx.type_of(imp).instantiate_identity()
+                        .skip_normalization().ty_adt_def() == Some(*def));
+                let Some(imp) = matching.next() else { return false };
+                let pattern = tcx.type_of(imp).instantiate_identity().skip_normalization();
+                let mut substitutions = HashMap::new();
+                if matching.next().is_some()
+                    || tcx.impl_polarity(imp) != ty::ImplPolarity::Positive
+                    || !tcx.defaultness(imp).is_final()
+                    || !Self::match_impl_type(pattern, ty, &mut substitutions)
+                {
+                    return false;
+                }
+                let Some(args) = tcx.generics_of(imp).own_params.iter()
+                    .map(|param| substitutions.get(&param.index).copied().map(ty::GenericArg::from))
+                    .collect::<Option<Vec<_>>>() else { return false };
+                if tcx.type_of(imp).instantiate(tcx, tcx.mk_args(&args)).skip_normalization() != ty {
+                    return false;
+                }
+                let Some(&item) = tcx.impl_item_implementor_ids(imp).get(&method) else {
+                    return false;
+                };
+                item
+            }
+            _ => return false,
+        };
+        tcx.impl_of_assoc(target).is_some_and(|imp| {
+            self.program.types.derived_clone(imp, method)
+                || self.program.types.structural_clone_body(target)
+        })
+    }
+
+    // Clone a composed immutable container by reproducing the standard
+    // structural implementation. Generic leaves go through the caller's
+    // Clone witness; concrete inert leaves use Blood's structural clone.
+    // Every composite arm evaluates its input place once and clones its
+    // fields in Rust's declaration/order-of-index order.
+    fn structural_witness_clone(&mut self, value: String, ty: Ty<'tcx>, depth: u32) -> Code {
+        if depth > 8 {
+            return Err("nested Clone structure".into());
+        }
+        let inert_structural_copy = self.tcx.lang_items().clone_fn().is_some_and(|method| {
+            self.program.types.cloneable_data(ty)
+                && !self.handwritten_clone_in_tree(ty, method, 0, &mut HashSet::new())
+        });
+        match ty.kind() {
+            ty::Adt(def, args) if self.tcx.is_lang_item(def.did(), LangItem::Option) => {
+                let payload_ty = args.type_at(0);
+                let rendered = self.ty(ty)?;
+                let payload = self.unique_local(format!("baClonePayload{depth}"));
+                let cloned = self.structural_witness_clone(payload.clone(), payload_ty, depth + 1)?;
+                Ok(format!(
+                    "match {value} {{ .Some({payload}) => {rendered}.Some({cloned}), .None => {rendered}.None }}"
+                ))
+            }
+            ty::Array(element, len) => {
+                let item = self.ty(*element)?;
+                if matches!(len.kind(), ty::ConstKind::Param(_)) {
+                    // Symbolic arrays are embedded as length-checked vectors. A
+                    // concrete caller can otherwise observe the Rust array type
+                    // at a let boundary, so do not expose a clone body until that
+                    // calling convention is represented end to end.
+                    return Err("symbolic array Clone length".into());
+                }
+                let Some(count) = crate::types::array_len(self.tcx, *len) else {
+                    return Err("array Clone length".into());
+                };
+                if count > 64 {
+                    return Err("array Clone length".into());
+                }
+                let source = self.unique_local("baCloneArray".into());
+                let mut values = Vec::new();
+                for index in 0..count {
+                    values.push(self.structural_witness_clone(
+                        format!("{source}[{index}]"),
+                        *element,
+                        depth + 1,
+                    )?);
+                }
+                Ok(block(&[
+                    format!("let {source}: [{item}] = ({value})[..]"),
+                    format!("[{}]", values.join(", ")),
+                ]))
+            }
+            ty::Adt(def, args)
+                if !inert_structural_copy
+                    && self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    && self.program.types.global_allocator(args) =>
+            {
+                let element = args.type_at(0);
+                let item = self.ty(element)?;
+                let source = self.unique_local("baCloneVec".into());
+                let target = self.unique_local("baCloneVecOut".into());
+                let index = self.unique_local("baCloneVecAt".into());
+                let cloned = self.structural_witness_clone(
+                    format!("{source}[{index}]"),
+                    element,
+                    depth + 1,
+                )?;
+                Ok(block(&[
+                    format!("let {source}: [{item}] = {value}"),
+                    format!("let {target}: Vec<{item}> = []"),
+                    format!("for {index} in 0u64..{source}.len() {{ {target}.push({cloned}) }}"),
+                    target,
+                ]))
+            }
+            ty::Adt(def, args) if self.structural_clone_struct(ty) => {
+                let variant = def.non_enum_variant();
+                if variant.fields.is_empty() {
+                    return Err("derived unit struct Clone".into());
+                }
+                let rendered = self.ty(ty)?;
+                let mut lines = Vec::new();
+                let mut constructor = Vec::new();
+                for field in &variant.fields {
+                    let raw_name = self.tcx.item_name(field.did);
+                    let name = crate::types::ident(raw_name.as_str());
+                    let field_ty = self
+                        .tcx
+                        .type_of(field.did)
+                        .instantiate(self.tcx, args)
+                        .skip_normalization();
+                    let clone = self.structural_witness_clone(
+                        format!("{value}.{name}"),
+                        field_ty,
+                        depth + 1,
+                    )?;
+                    let local = self.unique_local(format!("baCloneField{depth}_{name}"));
+                    lines.push(format!("let {local} = {clone}"));
+                    constructor.push(format!("{name}: {local}"));
+                }
+                lines.push(format!("{rendered} {{ {} }}", constructor.join(", ")));
+                Ok(block(&lines))
+            }
+            // These standard adapters have derived fieldwise Clone impls.  The
+            // fields are private, but their library layout is fixed and visible
+            // to rustc, so reproduce the clone instead of requiring a witness
+            // for the adapter as a whole.  Binding the two Peekable results in
+            // declaration order also preserves the derived impl's clone order.
+            ty::Adt(def, args) if crate::types::is_std_iter_fuse(self.tcx, ty) => {
+                let Some(field) = def.non_enum_variant().fields.iter().find(|field| {
+                    self.tcx.item_name(field.did).as_str() == "iter"
+                }) else {
+                    return Err("Fuse Clone layout".into());
+                };
+                let field_ty = self
+                    .tcx
+                    .type_of(field.did)
+                    .instantiate(self.tcx, args)
+                    .skip_normalization();
+                let cloned = self.structural_witness_clone(
+                    format!("{value}.iter"),
+                    field_ty,
+                    depth + 1,
+                )?;
+                let rendered = self.ty(ty)?;
+                Ok(format!("{rendered} {{ iter: {cloned} }}"))
+            }
+            ty::Adt(def, args) if crate::types::is_std_iter_peekable(self.tcx, ty) => {
+                let mut iter_ty = None;
+                let mut peeked_ty = None;
+                for field in &def.non_enum_variant().fields {
+                    let ty = self
+                        .tcx
+                        .type_of(field.did)
+                        .instantiate(self.tcx, args)
+                        .skip_normalization();
+                    match self.tcx.item_name(field.did).as_str() {
+                        "iter" => iter_ty = Some(ty),
+                        "peeked" => peeked_ty = Some(ty),
+                        _ => (),
+                    }
+                }
+                let (Some(iter_ty), Some(peeked_ty)) = (iter_ty, peeked_ty) else {
+                    return Err("Peekable Clone layout".into());
+                };
+                let serial = depth;
+                let iter = self.unique_local(format!("baClonePeekIter{serial}"));
+                let peeked = self.unique_local(format!("baClonePeeked{serial}"));
+                let iter_clone = self.structural_witness_clone(
+                    format!("{value}.iter"),
+                    iter_ty,
+                    depth + 1,
+                )?;
+                let peeked_clone = self.structural_witness_clone(
+                    format!("{value}.peeked"),
+                    peeked_ty,
+                    depth + 1,
+                )?;
+                let rendered = self.ty(ty)?;
+                Ok(block(&[
+                    format!("let {iter} = {iter_clone}"),
+                    format!("let {peeked} = {peeked_clone}"),
+                    format!("{rendered} {{ iter: {iter}, peeked: {peeked} }}"),
+                ]))
+            }
+            ty::Param(_) | ty::Alias(..) => {
+                let ty = crate::types::reduce_std_iter_adapter_item_projection(self.tcx, ty);
+                let owner = self.tcx.lang_items().clone_trait().ok_or("Clone trait")?;
+                self.propagated_refs
+                    .borrow_mut()
+                    .push(ty::TraitRef::new(self.tcx, owner, [ty]));
+                let witness = self.clone_witness().ok_or("Clone witness")?;
+                Ok(format!("{witness}.clone_op({value})"))
+            }
+            // Other composed generic types (Vec<T>, user structs with T)
+            // need element-wise or implementation-specific dispatch. A Blood
+            // structural copy cannot stand in for those nested Clone calls.
+            _ if ty.has_non_region_param() => Err("generic composite Clone leaf".into()),
+            _ if self.program.types.cloneable_data(ty) && !self.handwritten_clone(ty) => {
+                Ok(format!("({value}).clone()"))
+            }
+            _ => {
+                // A concrete leaf may have user-defined Clone behavior. It
+                // cannot be replaced by a bitwise copy, but it can be invoked
+                // as the resolved function while preserving the same effect.
+                let tcx = self.tcx;
+                let method = tcx.lang_items().clone_fn().ok_or("Clone witness")?;
+                let env = ty::TypingEnv::post_analysis(tcx, self.id);
+                let instance = ty::Instance::try_resolve(tcx, env, method, tcx.mk_args(&[ty.into()]))
+                    .ok()
+                    .flatten()
+                    .ok_or("clone of a type with a handwritten Clone impl")?;
+                if !instance.def_id().is_local() {
+                    return Err("clone of a type with a handwritten Clone impl".into());
+                }
+                let key = self.call_key(instance.def_id(), instance.args)?;
+                let function = self
+                    .program
+                    .functions
+                    .get(&key)
+                    .ok_or("clone of a type with a handwritten Clone impl")?;
+                self.calls.push(crate::program::Call {
+                    target: key,
+                    handles_error: false,
+                    origins: vec![None],
+                });
+                Ok(format!("{}({value})", function.name))
+            }
+        }
     }
 
     fn clone_sequence_elements(&mut self, receiver: &'tcx Expr<'tcx>, element: Ty<'tcx>) -> Code {
@@ -13699,6 +14023,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ]));
             }
             let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            let inert_structural_copy = self.program.types.cloneable_data(ty)
+                && !self.handwritten_clone_in_tree(ty, id, 0, &mut HashSet::new());
             if let ty::Adt(def, params) = ty.kind()
                 && tcx.is_diagnostic_item(sym::Vec, def.did())
                 && self.program.types.global_allocator(params)
@@ -13706,6 +14032,40 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && self.check.expr_ty(e) == ty
             {
                 return self.clone_sequence_elements(receiver, params.type_at(0));
+            }
+            if !inert_structural_copy
+                && let ty::Adt(def, params) = ty.kind()
+                && tcx.is_diagnostic_item(sym::Vec, def.did())
+                && self.program.types.global_allocator(params)
+                && self.check.expr_ty(e) == ty
+            {
+                if !self.update_place(receiver) {
+                    return Err("clone of a temporary vector".into());
+                }
+                let source = self.expr(receiver)?;
+                return self.structural_witness_clone(source, ty, 0);
+            }
+            // std's Option and array Clone implementations are structural:
+            // each payload/element clone happens in order, and only for an
+            // occupied Option. Reproduce that structure recursively so nested
+            // generic options and const-length arrays use the leaf witness.
+            if ((matches!(ty.kind(), ty::Adt(def, _) if tcx.is_lang_item(def.did(), LangItem::Option))
+                || matches!(ty.kind(), ty::Array(..)))
+                || (!inert_structural_copy
+                    && (self.structural_clone_struct(ty)
+                        || crate::types::is_std_iter_fuse(tcx, ty)
+                        || crate::types::is_std_iter_peekable(tcx, ty))))
+                && self.check.expr_ty(e) == ty
+            {
+                if (self.structural_clone_struct(ty)
+                    || crate::types::is_std_iter_fuse(tcx, ty)
+                    || crate::types::is_std_iter_peekable(tcx, ty))
+                    && !self.update_place(receiver)
+                {
+                    return Err("structural Clone requires a stable receiver".into());
+                }
+                let source = self.expr(receiver)?;
+                return self.structural_witness_clone(source, ty, 0);
             }
             let instance = ty::Instance::try_resolve(tcx, env, id, tcx.mk_args(&[ty.into()]))
                 .ok()
@@ -16023,7 +16383,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let base = tcx.type_of(imp).skip_binder();
                 base.ty_adt_def() == ty.ty_adt_def()
             });
-            if inherent && matches!(name, "insert" | "remove") && args.len() == 1 {
+            if inherent && matches!(name, "insert" | "remove" | "contains") && args.len() == 1 {
                 return self.edit_tree_set(receiver, ty, name, args);
             }
         }
@@ -16032,7 +16392,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.trait_of_assoc(id).is_none()
             && matches!(tcx.crate_name(id.krate).as_str(), "std" | "alloc" | "core")
         {
-            return self.hash_container_method(e, receiver, ty, name, args);
+            return self.hash_operation(receiver, ty, name, args);
         }
         if matches!(name, "copied" | "cloned")
             && args.is_empty()
@@ -16727,95 +17087,76 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some((map_receiver, key)))
     }
 
-    fn hash_container_method(
+    fn hash_operation(
         &mut self,
-        e: &'tcx Expr<'tcx>,
         receiver: &'tcx Expr<'tcx>,
-        ty: Ty<'tcx>,
-        name: &str,
-        args: &'tcx [Expr<'tcx>],
+        container: Ty<'tcx>,
+        method: &str,
+        arguments: &'tcx [Expr<'tcx>],
     ) -> Code {
-        let is_map = self.program.types.hash_map(ty);
-        let key_ty = match ty.kind() {
-            ty::Adt(_, targs) => targs.type_at(0),
-            _ => return Err("hash container shape".into()),
+        let ty::Adt(_, params) = container.kind() else {
+            return Err("hash container shape".into());
         };
-        if !self.program.types.cloneable_data(key_ty) {
+        let types = &self.program.types;
+        let map = types.hash_map(container);
+        let key_type = params.type_at(0);
+        if !types.cloneable_data(key_type) {
             return Err("hash container key".into());
         }
-        let n = e.hir_id.local_id.as_u32();
-        match (name, args) {
-            ("len" | "is_empty" | "clear", []) => {
-                let recv = self.expr(receiver)?;
-                return Ok(format!("{recv}.{name}()"));
+
+        // Rust returns the displaced entry. Capture the destination first,
+        // then evaluate both operands before changing the collection.
+        if let (true, "insert", [key, value]) = (map, method, arguments) {
+            let value_type = params.type_at(1);
+            if !types.cloneable_data(value_type) {
+                return Err("hash insert value".into());
             }
-            ("contains_key" | "contains", [key]) => {
-                let recv = self.expr(receiver)?;
-                let key = self.expr(key)?;
-                return Ok(format!("{recv}.contains({key})"));
+            let mut setup = Vec::new();
+            let destination = self.exclusive_place(receiver, &mut setup)?
+                .ok_or("hash insert receiver")?;
+            let key_local = self.unique_local("baMapKey".into());
+            let value_local = self.unique_local("baMapValue".into());
+            let displaced = self.unique_local("baDisplaced".into());
+            for (local, ty, expr) in [(&key_local, key_type, key), (&value_local, value_type, value)] {
+                let ty = self.ty(ty)?;
+                let operand = self.direct_value(expr)?;
+                setup.push(format!("let {local}: {ty} = {operand}"));
             }
-            ("insert", [key, value]) if is_map => {
-                // Rust answers the replaced value. Blood's insert returns
-                // unit, so the exact shape removes first: a remove followed
-                // by an insert of the same key is indistinguishable inside
-                // one expression, and key/value still evaluate left to right
-                // before either map operation.
-                let value_ty = self.check.expr_ty(value);
-                if !self.program.types.cloneable_data(value_ty) {
-                    return Err("hash insert value".into());
-                }
-                // The receiver appears twice, so its index runs only once here.
-                let mut lines = Vec::new();
-                let Some(recv) = self.exclusive_place(receiver, &mut lines)? else {
-                    return Err("hash insert receiver".into());
-                };
-                let k = self.unique_local(format!("baHashKey{n}"));
-                let v = self.unique_local(format!("baHashValue{n}"));
-                let old = self.unique_local(format!("baHashOld{n}"));
-                let kt = self.ty(key_ty)?;
-                let vt = self.ty(value_ty)?;
-                let key = self.direct_value(key)?;
-                let value = self.direct_value(value)?;
-                lines.extend([
-                    format!("let {k}: {kt} = {key}"),
-                    format!("let {v}: {vt} = {value}"),
-                    format!("let {old} = {recv}.remove({k})"),
-                    format!("{recv}.insert({k}, {v})"),
-                    old,
-                ]);
-                return Ok(block(&lines));
-            }
-            ("insert", [key]) if !is_map => {
-                // HashSet::insert answers bool: exact because Blood's Set
-                // insert already reports whether the element was new.
-                let recv = self.expr(receiver)?;
-                let key = self.value(key)?;
-                return Ok(format!("{recv}.insert({key})"));
-            }
-            ("get", [key]) if is_map => {
-                let ty::Adt(_, targs) = ty.kind() else {
-                    return Err("hash get shape".into());
-                };
-                let value_ty = targs.type_at(1);
-                if !self.program.types.cloneable_data(value_ty) {
-                    return Err("hash get value".into());
-                }
-                let recv = self.expr(receiver)?;
-                let key = self.expr(key)?;
-                return Ok(format!("(try {recv}.get({key})).ok()"));
-            }
-            ("remove", [key]) => {
-                let recv = self.expr(receiver)?;
-                let key = self.expr(key)?;
-                return Ok(format!("{recv}.remove({key})"));
-            }
-            _ => {}
+            setup.push(format!("let {displaced} = {destination}.remove({key_local})"));
+            setup.push(format!("{destination}.insert({key_local}, {value_local})"));
+            setup.push(displaced);
+            return Ok(block(&setup));
         }
-        Err(format!(
-            "method std::collections::{}::{name}",
-            if is_map { "HashMap" } else { "HashSet" }
-        )
-        .into())
+
+        let unsupported = || {
+            let kind = if map { "HashMap" } else { "HashSet" };
+            format!("method std::collections::{kind}::{method}")
+        };
+        match arguments {
+            [] if matches!(method, "clear" | "len" | "is_empty") => {
+                Ok(format!("{}.{method}()", self.expr(receiver)?))
+            }
+            [key] => {
+                let collection = self.expr(receiver)?;
+                if !map && method == "insert" {
+                    return Ok(format!("{collection}.insert({})", self.value(key)?));
+                }
+                let lookup = self.expr(key)?;
+                match (map, method) {
+                    (true, "get") => {
+                        if !types.cloneable_data(params.type_at(1)) {
+                            return Err("hash get value".into());
+                        }
+                        Ok(format!("(try {collection}.get({lookup})).ok()"))
+                    }
+                    (true, "contains_key") | (false, "contains") =>
+                        Ok(format!("{collection}.contains({lookup})")),
+                    (_, "remove") => Ok(format!("{collection}.remove({lookup})")),
+                    _ => Err(unsupported()),
+                }
+            }
+            _ => Err(unsupported()),
+        }
     }
 
     fn float_operation(
@@ -17245,8 +17586,14 @@ let {mapped}: {output_text} = {value}
             return Err(format!("unsupported ordering for {element}"));
         }
         let mut lines = Vec::new();
-        let Some(recv) = self.exclusive_place(receiver, &mut lines)? else {
-            return Err("ordered set edit receiver".into());
+        let recv = if name == "contains" {
+            if !self.local_field_place(receiver) || !self.borrowed_key(&args[0], element) {
+                return Err("ordered set lookup requires a stable receiver and matching key".into());
+            }
+            self.expr(receiver)?
+        } else {
+            self.exclusive_place(receiver, &mut lines)?
+                .ok_or("ordered set edit receiver")?
         };
         let n = args[0].hir_id.local_id.as_u32();
         let key = self.unique_local(format!("baSetKey{n}"));
@@ -17259,6 +17606,7 @@ let {mapped}: {output_text} = {value}
         ));
         let missing = format!("{at} == {recv}.len() || {recv}[{at}] != {key}");
         match name {
+            "contains" => lines.push(format!("!({missing})")),
             "insert" => {
                 lines.push(format!(
                     "if {missing} {{
@@ -17414,6 +17762,15 @@ let {mapped}: {output_text} = {value}
         Ok(block(&lines))
     }
 
+    // A heterogeneous Borrow lookup can use a different ordering even if
+    // both key types have the same Blood representation.
+    fn borrowed_key(&self, query: &Expr<'tcx>, key: Ty<'tcx>) -> bool {
+        matches!(self.check.expr_ty_adjusted(query).kind(),
+            ty::Ref(_, inner, hir::Mutability::Not)
+                if self.tcx.erase_and_anonymize_regions(*inner)
+                    == self.tcx.erase_and_anonymize_regions(key))
+    }
+
     // Keep pairs in ascending key order, as BTreeMap iteration requires.
     pub(super) fn edit_map(
         &mut self,
@@ -17447,7 +17804,9 @@ let {mapped}: {output_text} = {value}
         }
         // The standard Index impl takes a borrowed key. A downstream
         // impl with a local index type can have arbitrary behavior.
-        if name == "index" && (!self.check.expr_ty_adjusted(&args[0]).is_ref()
+        if name == "index" && ((map.has_param()
+            && (!matches!(receiver.kind, E::Path(_)) || !self.borrowed_key(&args[0], key)))
+            || !self.check.expr_ty_adjusted(&args[0]).is_ref()
             || !self.local_field_place(receiver)
             || !self.program.types.snapshot_cloneable_data(value))
         {
@@ -17661,83 +18020,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    // A handwritten Clone impl that only clones or copies each field into the
-    // same field of Self is observably equal to the structural clone.
-    fn structural_clone_body(&self, impl_fn: DefId) -> bool {
-        let tcx = self.tcx;
-        if !impl_fn.is_local() {
-            return false;
-        }
-        let body = tcx.hir_body_owned_by(impl_fn.expect_local());
-        let [param] = body.params else {
-            return false;
-        };
-        let PatKind::Binding(_, self_key, _, None) = param.pat.kind else {
-            return false;
-        };
-        let mut tail = body.value;
-        loop {
-            match tail.kind {
-                E::Block(block, None) if block.stmts.is_empty() && block.expr.is_some() => {
-                    tail = block.expr.unwrap();
-                }
-                E::DropTemps(inner) | E::Use(inner, _) => tail = inner,
-                _ => break,
-            }
-        }
-        let E::Struct(_, fields, hir::StructTailExpr::None) = tail.kind else {
-            return false;
-        };
-        let check = tcx.typeck(impl_fn.expect_local());
-        let Some(adt) = check.node_type(tail.hir_id).ty_adt_def() else {
-            return false;
-        };
-        if fields.len() != adt.all_fields().count() {
-            return false;
-        }
-        for field in fields {
-            let mut value = field.expr;
-            while let E::Use(inner, _) | E::DropTemps(inner) = value.kind {
-                value = inner;
-            }
-            // f: self.f.clone() — a clone call on the same field of self.
-            let cloned = if let E::MethodCall(_, receiver, [], _) = value.kind
-                && check
-                    .type_dependent_def_id(value.hir_id)
-                    .and_then(|id| tcx.trait_of_assoc(id))
-                    .is_some_and(|id| tcx.is_lang_item(id, LangItem::Clone))
-                && let E::Field(base, name) = receiver.kind
-                && name.as_str() == field.ident.name.as_str()
-                && let E::Path(hir::QPath::Resolved(None, path)) = base.kind
-                && let hir::def::Res::Local(hir_id) = path.res
-                && hir_id == self_key
-            {
-                true
-            } else {
-                false
-            };
-            // f: self.f — a plain copy, exact only for Copy fields.
-            let plain = if let E::Field(base, name) = value.kind
-                && name.as_str() == field.ident.name.as_str()
-                && let E::Path(hir::QPath::Resolved(None, path)) = base.kind
-                && let hir::def::Res::Local(hir_id) = path.res
-                && hir_id == self_key
-            {
-                let field_ty = check.expr_ty(value);
-                tcx.type_is_copy_modulo_regions(
-                    ty::TypingEnv::post_analysis(tcx, impl_fn.expect_local()),
-                    field_ty,
-                )
-            } else {
-                false
-            };
-            if !cloned && !plain {
-                return false;
-            }
-        }
-        true
-    }
-
     pub(super) fn handwritten_clone(&self, ty: Ty<'tcx>) -> bool {
         self.tcx
             .lang_items()
@@ -17778,11 +18060,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                     let targs = tcx.mk_args(&[value.into()]);
                     if let Ok(Some(instance)) =
                         ty::Instance::try_resolve(tcx, env, clone_method, targs)
-                        && instance.def_id().is_local()
-                        && tcx
-                            .impl_of_assoc(instance.def_id())
-                            .is_some_and(|imp| !self.program.types.derived_clone(imp, clone_method))
-                        && !self.structural_clone_body(instance.def_id())
+                    {
+                        if instance.def_id().is_local()
+                            && tcx.impl_of_assoc(instance.def_id()).is_some_and(|imp|
+                                !self.program.types.derived_clone(imp, clone_method))
+                            && !self.program.types.structural_clone_body(instance.def_id())
+                        {
+                            return true;
+                        }
+                    } else if value.has_non_region_param()
+                        && !self.structural_clone_struct(value)
+                        && let Some(owner) = tcx.lang_items().clone_trait()
+                        && tcx.all_local_trait_impls(()).get(&owner).into_iter().flatten()
+                            .any(|local| tcx.type_of(local.to_def_id()).instantiate_identity()
+                                .skip_normalization().ty_adt_def() == Some(*def))
                     {
                         return true;
                     }

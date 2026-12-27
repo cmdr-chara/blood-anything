@@ -107,6 +107,7 @@ fn main() {
     show("bool_ref_true", ba_probe_bool_ref(&Value::Bool(true)));
     show("bool_ref_null", ba_probe_bool_ref(&Value::Null));
     show("bool_owned_false", ba_probe_bool_owned(Value::Bool(false)));
+    show("bool_owned_null", ba_probe_bool_owned(Value::Null));
     show("bool_owned_str", ba_probe_bool_owned(Value::String("abc".into())));
     show("i8_ref_num", ba_probe_i8_ref(&Value::from(7i64)));
     show("i8_ref_bool", ba_probe_i8_ref(&Value::Bool(true)));
@@ -191,7 +192,7 @@ class JsonExpectedDynamic(unittest.TestCase):
             oracle_output = subprocess.check_output(
                 ["cargo", f"+{TOOLCHAIN}", "run", "--quiet"], cwd=oracle_crate, text=True
             ).splitlines()
-            self.assertEqual(len(oracle_output), 17)
+            self.assertEqual(len(oracle_output), 18)
             oracle = {}
             for line in oracle_output:
                 label, result = line.split(": ", 1)
@@ -251,6 +252,7 @@ class JsonExpectedDynamic(unittest.TestCase):
                 "",
                 'test "expected dynamic visitors" {',
                 "    assert (__de_value__Value_deserialize_bool<bool, BaProbeBoolVisitor>(Value.Bool { field0: true }, move BaProbeBoolVisitor {}))? == true",
+                "    assert (value__Value_deserialize_bool<bool, BaProbeBoolVisitor>(move Value.Bool { field0: false }, move BaProbeBoolVisitor {}))? == false",
                 "    assert (__de_value__Value_deserialize_i8<i8, BaProbeI8Visitor>(value__Value_from_4(7i64), move BaProbeI8Visitor {}))? == 7i8",
                 "    assert (__de_value__Value_deserialize_i8__value__de__BaProbeI8Visitor(value__Value_from_4(7i64), move BaProbeI8Visitor {}))? == 7i8",
                 '    let generic_key = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "true" } }',
@@ -275,6 +277,7 @@ class JsonExpectedDynamic(unittest.TestCase):
             ]
             errors = [
                 ("__de_value__Value_deserialize_bool<bool, BaProbeBoolVisitor>(Value.Null, move BaProbeBoolVisitor {})", oracle["bool_ref_null"]),
+                ("value__Value_deserialize_bool<bool, BaProbeBoolVisitor>(move Value.Null, move BaProbeBoolVisitor {})", oracle["bool_owned_null"]),
                 ("__de_value__Value_deserialize_i8<i8, BaProbeI8Visitor>(Value.Bool { field0: true }, move BaProbeI8Visitor {})", oracle["i8_ref_bool"]),
                 ('value__de__MapKeyDeserializer__de__deserialize_bool<bool, BaProbeBoolVisitor>(move MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "x" } }, move BaProbeBoolVisitor {})', oracle["key_bool_x"]),
                 ("ba_probe_bool_ref(Value.Null)", oracle["bool_ref_null"]),

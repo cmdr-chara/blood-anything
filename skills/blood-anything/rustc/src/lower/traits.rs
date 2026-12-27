@@ -6,6 +6,26 @@ use crate::types::{
 };
 use rustc_middle::ty::{TypeFoldable, TypeVisitableExt};
 
+// The witness implementation substitutes only method-owned type arguments.
+// Trait parameters and associated types are resolved by the witness itself.
+pub(super) fn method_type_arguments<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    method: DefId,
+    site: ty::GenericArgsRef<'tcx>,
+) -> Vec<(String, Ty<'tcx>)> {
+    tcx.generics_of(method)
+        .own_params
+        .iter()
+        .filter_map(|param| {
+            if !matches!(param.kind, ty::GenericParamDefKind::Type { .. }) {
+                return None;
+            }
+            let actual = site.get(param.index as usize)?.as_type()?;
+            Some((type_param_name(param.name, param.index), actual))
+        })
+        .collect()
+}
+
 // Recognize a default that copies *self, forwards its arguments to a
 // required method on that copy and returns it. Blood treats a local bound
 // to a read parameter as a view, so this body needs an owned Copy receiver.
@@ -3848,18 +3868,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("recursive concrete trait witness".into());
         }
-        let method_types = tcx
-            .generics_of(method)
-            .own_params
-            .iter()
-            .filter_map(|param| {
-                if !matches!(param.kind, ty::GenericParamDefKind::Type { .. }) {
-                    return None;
-                }
-                let actual = site.get(param.index as usize)?.as_type()?;
-                Some((type_param_name(param.name, param.index), actual))
-            })
-            .collect();
+        let method_types = method_type_arguments(tcx, method, site);
         // A projected receiver (e.g. a callback consuming T::A::B)
         // dispatches on T just like a method returning that nested type.
         // Only the proven path used to render the operation may contribute

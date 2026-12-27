@@ -520,7 +520,7 @@ fn callable<'tcx>(
     let mut kinds = Vec::new();
     for clause in tcx.param_env(id).caller_bounds() {
         if let Some(bound) = clause.as_trait_clause()
-            && let bound = bound.skip_binder()
+            && let bound = tcx.instantiate_bound_regions_with_erased(bound)
             && is_param(bound.self_ty())
             && matches!(
                 tcx.fn_trait_kind_from_def_id(bound.def_id()),
@@ -531,7 +531,7 @@ fn callable<'tcx>(
             inputs = Some(bound.trait_ref.args.type_at(1));
         }
         if let Some(bound) = clause.as_projection_clause()
-            && let bound = bound.skip_binder()
+            && let bound = tcx.instantiate_bound_regions_with_erased(bound)
             && is_param(bound.projection_term.self_ty())
             && tcx.is_lang_item(tcx.parent(bound.def_id()), crate::LangItem::FnOnce)
         {
@@ -546,10 +546,10 @@ fn callable<'tcx>(
     };
     let inputs: Vec<_> = raw_inputs
         .iter()
-        .map(|ty| crate::types::erase_bound_regions(tcx, ty))
+        .map(|ty| tcx.erase_and_anonymize_regions(ty))
         .collect();
     let static_factory = inputs.is_empty() && types.static_handle(output).is_some();
-    let output = crate::types::erase_bound_regions(tcx, output);
+    let output = tcx.erase_and_anonymize_regions(output);
     let input_ok = |ty: ty::Ty<'tcx>| {
         let inner = ty.peel_refs();
         !crate::types::wide_int(inner)
@@ -1618,17 +1618,16 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         let owner = self.tcx.trait_of_assoc(method);
                         let set_edit = self.tcx.is_diagnostic_item(
                             rustc_span::Symbol::intern("BTreeSet"), def.did(),
-                        ) && owner.is_none() && matches!(name.as_str(), "insert" | "remove");
+                        ) && owner.is_none() && matches!(name.as_str(), "insert" | "remove" | "contains");
                         let map_cursor = self.tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did())
                             && match name.as_str() {
                                 "iter" | "keys" | "values" | "into_values" | "insert" | "remove"
-                                | "entry" | "get" | "contains_key" | "get_key_value" | "remove_entry" => owner.is_none(),
+                                | "entry" | "get" | "get_mut" | "contains_key" | "get_key_value" | "remove_entry" => owner.is_none(),
                                 "into_iter" => owner.is_some_and(|tr| {
                                     self.tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tr)
                                 }),
                                 "index" => owner.is_some_and(|tr| {
-                                    self.tcx.crate_name(tr.krate).as_str() == "core"
-                                        && self.tcx.item_name(tr).as_str() == "Index"
+                                    self.tcx.lang_items().index_trait() == Some(tr)
                                 }),
                                 _ => false,
                             };
@@ -1661,6 +1660,21 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                             }
                         }
                     }
+                    if let ty::Adt(def, args) = input.kind()
+                        && !def.did().is_local()
+                        && self.tcx.crate_name(def.did().krate).as_str() == "alloc"
+                        && self.tcx.def_path_str(def.did()) == "std::collections::BinaryHeap"
+                        && self.tcx.trait_of_assoc(method).is_none()
+                        && matches!(self.tcx.item_name(method).as_str(), "push" | "pop")
+                    {
+                        // Heap maintenance uses the element ordering even when
+                        // the source contains no explicit comparison.
+                        for part in args.type_at(0).walk().filter_map(|arg| arg.as_type()) {
+                            if let ty::Param(param) = part.kind() {
+                                self.comparisons.insert(param.index);
+                            }
+                        }
+                    }
                     if (copy_method || clone_method)
                         && let Some(element) = sequence_element
                         && let ty::Param(param) = element.kind()
@@ -1676,14 +1690,16 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
             }
             hir::ExprKind::Index(base, _, _) => {
                 if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
-                    && let Some(owner) = self.tcx.trait_of_assoc(method)
-                    && self.tcx.crate_name(owner.krate).as_str() == "core"
-                    && self.tcx.item_name(owner).as_str() == "Index"
+                    && self.tcx.item_name(method).as_str() == "index"
+                    && self.tcx.trait_of_assoc(method).is_some_and(|tr| {
+                        self.tcx.lang_items().index_trait() == Some(tr)
+                    })
                     && let ty::Adt(def, args) = self.check.expr_ty(base).peel_refs().kind()
                     && self.tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did())
-                    && let Some(key) = args.types().next()
-                    && let ty::Param(param) = key.kind()
+                    && let ty::Param(param) = args.type_at(0).kind()
                 {
+                    // Indexing an ordered map performs the same hidden key
+                    // lookup as get, even though the source uses index syntax.
                     self.comparisons.insert(param.index);
                 }
                 if let Some(deref) = self.tcx.lang_items().deref_trait()
@@ -7376,6 +7392,35 @@ fn fuse_clone_implementation(operations: &BTreeMap<String, Operation>) -> Option
     ))
 }
 
+// Vec<T>::clone clones elements in forward order into a fresh vector.
+// clone_from is deliberately not approximated: Rust may reuse the existing
+// allocation and clone a different number of elements, which is observable
+// for user-defined Clone implementations.
+fn vec_clone_implementation(
+    trait_name: &str,
+    operations: &BTreeMap<String, Operation>,
+) -> Option<String> {
+    let mut methods = Vec::<String>::new();
+    for operation in operations.values() {
+        let method = match operation.name.as_str() {
+            "clone_op" => format!("fn clone_op(arg0: Self) -> Self {{
+    let source: [T] = arg0
+    let out: Vec<T> = []
+    for index in 0u64..source.len() {{ out.push({trait_name}.clone_op(source[index])) }}
+    out
+}}"),
+            _ => return None,
+        };
+        methods.push(method);
+    }
+    Some(format!(
+        "impl<T: {trait_name}> {trait_name} for Vec<T> {{
+    {}
+}}",
+        methods.join("\n    ")
+    ))
+}
+
 const LIBM_UNARY: &[&str] = &[
     "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "exp", "exp2", "log",
     "log2", "log10",
@@ -7925,6 +7970,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     // for cycles, and reject only callers still acquiring new requirements.
     let mut unwritable: HashSet<Key> = HashSet::new();
     let mut debug_floats = HashSet::new();
+    let mut concrete_clone_witnesses: HashMap<Key, Vec<(DefId, Ty)>> = HashMap::new();
     let limit = edge_list.len().max(64);
     for round in 0..=limit {
         let mut changed = false;
@@ -7985,6 +8031,17 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         // invented implementation for the erased closure type.
                         program.functions.get_mut(caller).unwrap().todo
                             .get_or_insert_with(|| "concrete callback witness".into());
+                    }
+                    if tcx.is_lang_item(tr, crate::LangItem::Clone)
+                        && input
+                            .peel_refs()
+                            .ty_adt_def()
+                            .is_some_and(|def| def.did().is_local())
+                    {
+                        concrete_clone_witnesses
+                            .entry(*caller)
+                            .or_default()
+                            .push((tr, input));
                     }
                     continue;
                 }
@@ -8630,6 +8687,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     .push((owner, actual));
             }
         }
+    }
+    for (caller, required) in concrete_clone_witnesses {
+        transitive_witnesses.entry(caller).or_default().extend(required);
     }
     program.validate_concrete_witnesses(&ids, &transitive_witnesses);
     crate::lower::emit_state_methods(&mut program, &ids, &mut definitions);
@@ -9282,6 +9342,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             && tcx.is_lang_item(id, crate::LangItem::Clone)
             && fuse_type_used
             && let Some(implementation) = fuse_clone_implementation(&operations)
+        {
+            definitions.push(implementation);
+        }
+        if tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.is_lang_item(id, crate::LangItem::Clone)
+            && let Some(implementation) = vec_clone_implementation(&name, &operations)
         {
             definitions.push(implementation);
         }

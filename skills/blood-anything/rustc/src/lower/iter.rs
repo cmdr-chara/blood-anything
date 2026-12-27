@@ -1700,6 +1700,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(name)
     }
 
+    fn mutable_iteration_place(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        setup: &mut Vec<String>,
+    ) -> Result<Option<String>, String> {
+        if self.contains_partial_slice(expr) {
+            let view = self.mutable_subslice_view(expr, setup)?
+                .ok_or("mutable iteration over partial slice")?;
+            return Ok(Some(view));
+        }
+        self.exclusive_place(expr, setup)
+    }
+
     fn owned_array_input(&self, expr: &Expr<'tcx>) -> Option<usize> {
         self.owned_arrays.get(&self.expr_local(expr)?).copied()
     }
@@ -2269,7 +2282,28 @@ impl<'tcx> Lower<'_, 'tcx> {
         let value_ty = self.ty(value)?;
         let source = self.collection(recv, before_args, setup)?;
         let n = recv.hir_id.local_id.as_u32();
-        let current = item.clone();
+        let mut current = item.clone();
+        if key.has_param() || value.has_param() {
+            // Blood keeps generic vector elements as views unless the loop
+            // first takes an owned snapshot. Cloning the pair is exact here:
+            // shared ordered iteration only exposes immutable data, and the
+            // clone must be structural rather than a user implementation.
+            let clone_method = self
+                .tcx
+                .lang_items()
+                .clone_fn()
+                .ok_or("Clone::clone")?;
+            if self.handwritten_clone_in_tree(key, clone_method, 0, &mut HashSet::new())
+                || self.handwritten_clone_in_tree(value, clone_method, 0, &mut HashSet::new())
+            {
+                return Err("ordered map iterator data".into());
+            }
+            let owner = self.unique_local(format!("baTreeOwner{n}"));
+            steps.push(format!(
+                "let {owner}: ({key_ty}, {value_ty}) = ({current}).clone()"
+            ));
+            current = owner;
+        }
         if op == "keys" {
             let out = self.unique_local(format!("baTreeKey{n}"));
             let part = self.ordered_snapshot_part(key, format!("{current}.0"))?;
@@ -2912,7 +2946,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ""
                 };
                 if !mode.is_empty() && self.contains_partial_slice(recv) {
-                    return Err("mutable iteration over partial slice".into());
+                    let view = self.mutable_subslice_view(recv, setup)?
+                        .ok_or("mutable iteration over partial slice")?;
+                    return Ok((format!("mut {view}"), false));
                 }
                 let source = self.collection(recv, before_args, setup)?;
                 if mode.is_empty() && prefer_indexed {
@@ -3745,7 +3781,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ""
             };
             if !mode.is_empty() && self.contains_partial_slice(x) {
-                return Err("mutable iteration over partial slice".into());
+                let view = self.mutable_subslice_view(x, setup)?
+                    .ok_or("mutable iteration over partial slice")?;
+                return Ok((format!("mut {view}"), false));
             }
             // Bind the owned input once, even when evaluating it has effects.
             // The move loop yields owned elements in order and releases the
@@ -8242,11 +8280,11 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 {
                     let mut left_setup = Vec::new();
                     let mut right_setup = Vec::new();
-                    if let Some(left_place) = self.exclusive_place(left_place_expr, &mut left_setup)?
-                        && let Some(right_place) = self.exclusive_place(right_place_expr, &mut right_setup)?
-                        && left_setup.is_empty()
-                        && right_setup.is_empty()
+                    if let Some(left_place) = self.mutable_iteration_place(left_place_expr, &mut left_setup)?
+                        && let Some(right_place) = self.mutable_iteration_place(right_place_expr, &mut right_setup)?
                     {
+                        setup.extend(left_setup);
+                        setup.extend(right_setup);
                         self.bindings.insert(left_key, format!("{left_place}[{binder}]"));
                         self.bindings.insert(right_key, format!("{right_place}[{binder}]"));
                         steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
@@ -8270,7 +8308,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     )
                 {
                     let mut place_setup = Vec::new();
-                    if let Some(place) = self.exclusive_place(place_expr, &mut place_setup)? {
+                    if let Some(place) = self.mutable_iteration_place(place_expr, &mut place_setup)? {
                         // Rust evaluates the receiver before the zip argument.
                         // Index the mutable place once, on its own side of zip.
                         if mutable_left {
@@ -8325,7 +8363,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && let PatKind::Tuple([target, value], dots) = field.pat.kind
             && dots.as_opt_usize().is_none()
             && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = target.kind
-            && let Some(left) = self.exclusive_place(place, &mut setup)?
+            && let Some(left) = self.mutable_iteration_place(place, &mut setup)?
         {
             // Write through the left element. A tuple would hold a copy.
             let (right, indexable) =

@@ -1,27 +1,3 @@
-// Portions derived from rs2blood (https://github.com/Diridibindy/rs2blood),
-// revision db76361: higher-ranked region erasure for closure values.
-//
-// MIT License
-//
-// Copyright (c) 2026 Diridibindy
-//
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in all
-// copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-// SOFTWARE.
 use hir::def_id::DefId;
 use rustc_middle::ty::{self, Interner, Ty, TyCtxt, TypeVisitableExt, Upcast, consts::ConstExt};
 use rustc_span::sym;
@@ -977,28 +953,6 @@ pub(crate) fn replace_type_token(ty: &str, token: &str, replacement: &str) -> St
     out
 }
 
-// Higher-ranked references in a closure bound are calling-convention
-// lifetimes. Blood passes the immutable values themselves, so those regions
-// are erased before measuring or naming the value type.
-pub fn erase_bound_regions<'tcx>(tcx: TyCtxt<'tcx>, value: Ty<'tcx>) -> Ty<'tcx> {
-    if !value.has_escaping_bound_vars() {
-        return tcx.erase_and_anonymize_regions(value);
-    }
-    struct Replace<'tcx>(TyCtxt<'tcx>);
-    impl<'tcx> ty::BoundVarReplacerDelegate<'tcx> for Replace<'tcx> {
-        fn replace_region(&mut self, _: ty::BoundRegion<'tcx>) -> ty::Region<'tcx> {
-            self.0.lifetimes.re_erased
-        }
-        fn replace_ty(&mut self, _: ty::BoundTy<'tcx>) -> Ty<'tcx> {
-            self.0.types.unit
-        }
-        fn replace_const(&mut self, _: ty::BoundConst<'tcx>) -> ty::Const<'tcx> {
-            unreachable!()
-        }
-    }
-    tcx.erase_and_anonymize_regions(tcx.replace_escaping_bound_vars_uncached(value, Replace(tcx)))
-}
-
 pub struct Types<'tcx> {
     pub vector_trees: HashMap<DefId, VectorTree>,
     pub owned_chains: HashMap<DefId, owned_chain::Chain<'tcx>>,
@@ -1510,7 +1464,7 @@ impl<'tcx> Types<'tcx> {
     // A local Clone for a wrapper can be as inert as a derive. Verify a
     // single record construction, copying or cloning each corresponding
     // field. The caller checks the entire tree for custom field effects.
-    fn structural_clone_body(&self, method: DefId) -> bool {
+    pub(crate) fn structural_clone_body(&self, method: DefId) -> bool {
         let Some(local) = method.as_local() else { return false };
         let body = self.tcx.hir_body_owned_by(local);
         let [param] = body.params else { return false };
@@ -1522,12 +1476,21 @@ impl<'tcx> Types<'tcx> {
         };
         let check = self.tcx.typeck(local);
         let Some(record) = check.expr_ty(tail).ty_adt_def() else { return false };
-        block.stmts.is_empty() && record.is_struct() && fields.iter().all(|field| {
+        let declared = record.all_fields();
+        if !block.stmts.is_empty() || !record.is_struct() || fields.len() != declared.count() {
+            return false;
+        }
+        // Preserve evaluation order. A plain field read must also be inert
+        // under Clone, since even Copy types can customize the operation.
+        fields.iter().zip(record.all_fields()).all(|(field, expected)| {
+            if field.ident.name != expected.name {
+                return false;
+            }
             let value = match field.expr.kind {
                 hir::ExprKind::MethodCall(_, receiver, [], _)
                     if check.type_dependent_def_id(field.expr.hir_id) == self.tcx.lang_items().clone_fn()
                         && check.expr_ty(receiver) == check.expr_ty(field.expr) => receiver,
-                hir::ExprKind::Field(..) => field.expr,
+                hir::ExprKind::Field(..) if check.expr_ty(field.expr).is_primitive() => field.expr,
                 _ => return false,
             };
             matches!(value.kind, hir::ExprKind::Field(base, name)
@@ -2692,6 +2655,26 @@ impl<'tcx> Types<'tcx> {
                                 && (self.owns_params(id) || self.tree_wrapper(id))
                             {
                                 params.push(self.snapshot_type(arg)?);
+                                continue;
+                            }
+                            // Copy on the aggregate only proves that its pointers
+                            // can be copied. Erasing them also copies the pointees.
+                            // Never use assumed Copy bounds for that operation.
+                            let current_env = *self.typing_env.borrow();
+                            if !arg.is_ref()
+                                && let Some(env) = current_env
+                                && tcx.type_is_copy_modulo_regions(env, arg)
+                                && arg.walk().filter_map(|a| a.as_type()).all(|part| {
+                                    match part.kind() {
+                                        ty::Ref(_, inner, hir::Mutability::Not) =>
+                                            tcx.type_is_copy_modulo_regions(env, *inner),
+                                        ty::Ref(..) => false,
+                                        _ => true,
+                                    }
+                                })
+                                && self.snapshot_borrowed_data(arg)
+                            {
+                                params.push(self.blood(arg)?);
                                 continue;
                             }
                             return Err(format!("borrowed generic argument {arg}"));

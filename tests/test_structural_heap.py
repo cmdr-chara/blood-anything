@@ -82,6 +82,80 @@ pub fn custom_order_probe(n: i32) -> i64 {
 }
 '''
 
+GENERIC_SOURCE = r'''
+use std::collections::BinaryHeap;
+
+pub fn drain_generic<V: Ord + Copy>(values: Vec<V>) -> Vec<V> {
+    let mut heap = BinaryHeap::new();
+    for value in values { heap.push(value); }
+    let mut out = Vec::new();
+    while let Some(value) = heap.pop() { out.push(value); }
+    out
+}
+pub fn drain_u8(values: Vec<u8>) -> Vec<u8> { drain_generic(values) }
+'''
+
+REF_SOURCE = r'''
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+pub fn drain_refs_generic<V: Ord + Copy>(a: &V, b: &V, c: &V) -> Vec<(u8, V, u8)> {
+    let mut heap = BinaryHeap::new();
+    heap.push(Reverse((7u8, b, 1u8)));
+    heap.push(Reverse((7u8, a, 2u8)));
+    heap.push(Reverse((6u8, c, 3u8)));
+    let mut out = Vec::new();
+    while let Some(Reverse((cost, vertex, tag))) = heap.pop() {
+        out.push((cost, *vertex, tag));
+    }
+    out
+}
+
+pub fn drain_refs_u8(a: &u8, b: &u8, c: &u8) -> Vec<(u8, u8, u8)> {
+    drain_refs_generic(a, b, c)
+}
+
+pub fn noncopy_refs<V: Ord>(a: &V, b: &V) -> u8 {
+    let mut heap = BinaryHeap::new();
+    heap.push(Reverse((a, 1u8)));
+    heap.push(Reverse((b, 2u8)));
+    let mut out = 0;
+    while let Some(Reverse((_, tag))) = heap.pop() { out += tag; }
+    out
+}
+'''
+
+FROM_SOURCE = r'''
+use std::collections::BinaryHeap;
+
+pub fn drain_from(values: Vec<u8>) -> Vec<u8> {
+    let mut heap = BinaryHeap::from(values);
+    let mut out = Vec::new();
+    while let Some(value) = heap.pop() { out.push(value); }
+    out
+}
+pub fn drain_from_generic<V: Ord + Copy>(values: Vec<V>) -> Vec<V> {
+    let mut heap = BinaryHeap::from(values);
+    let mut out = Vec::new();
+    while let Some(value) = heap.pop() { out.push(value); }
+    out
+}
+pub fn drain_from_u8(values: Vec<u8>) -> Vec<u8> { drain_from_generic(values) }
+pub fn interleaved_from(values: Vec<u8>, extra: u8) -> Vec<u8> {
+    let mut heap = BinaryHeap::from(values);
+    heap.push(extra);
+    let mut out = Vec::new();
+    if let Some(first) = heap.pop() { out.push(first); }
+    heap.push(0);
+    while let Some(value) = heap.pop() { out.push(value); }
+    out
+}
+pub fn array_from() -> u8 {
+    let mut heap = BinaryHeap::from([3u8, 1, 4]);
+    heap.pop().unwrap()
+}
+'''
+
 REAL_SOURCE = r'''
 #[path=''' + json.dumps(str(CHECKOUT / "src/greedy/smallest_range.rs")) + r''']
 mod smallest_range;
@@ -134,6 +208,158 @@ class StructuralHeap(unittest.TestCase):
             self.assertIsNone(functions["plain_tuple_probe"]["todo"])
             self.assertIsNone(functions["unary_tuple_probe"]["todo"])
             self.assertIn("BinaryHeap", functions["custom_order_probe"]["todo"])
+
+
+    def test_generic_heap_direct_specialization_and_custom_witness(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = root / "heap_generic.rs"
+            fixture.write_text(GENERIC_SOURCE)
+            port = root / "heap-generic-port"
+            self.translate(fixture, port)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["rust"]: item for item in report["functions"]}
+            self.assertIsNone(functions["drain_generic"]["todo"])
+            self.assertIsNone(functions["drain_u8"]["todo"])
+
+            oracle = root / "oracle.rs"
+            oracle.write_text(GENERIC_SOURCE + r'''
+fn main() {
+    println!("{:?}", drain_generic::<u8>(vec![3, 1, 4, 1, 5, 9, 2, 6, 5]));
+    println!("{:?}", drain_u8(vec![7, 7, 0, 2]));
+}
+''')
+            binary = root / "oracle-bin"
+            build = subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", "--edition", "2021", oracle, "-o", binary],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr)
+            rust = subprocess.run([binary], capture_output=True, text=True)
+            self.assertEqual(rust.returncode, 0, rust.stderr)
+            self.assertEqual(
+                rust.stdout.splitlines(),
+                ["[9, 6, 5, 5, 4, 3, 2, 1, 1]", "[7, 7, 2, 0]"],
+            )
+            self.native(
+                port,
+                "generic_heap_test.blood",
+                '''test "generic heap" {
+    assert baport.drain_generic<u8>([3u8, 1u8, 4u8, 1u8, 5u8, 9u8, 2u8, 6u8, 5u8]) == [9u8, 6u8, 5u8, 5u8, 4u8, 3u8, 2u8, 1u8, 1u8]
+    assert baport.drain_generic__u8([7u8, 7u8, 0u8, 2u8]) == [7u8, 7u8, 2u8, 0u8]
+    assert baport.drain_u8([7u8, 7u8, 0u8, 2u8]) == [7u8, 7u8, 2u8, 0u8]
+}
+''',
+            )
+
+
+
+    def test_referenced_heap_elements_direct_generic(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = root / "heap_refs.rs"
+            fixture.write_text(REF_SOURCE)
+            port = root / "heap-refs-port"
+            self.translate(fixture, port)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["rust"]: item for item in report["functions"]}
+            self.assertIsNone(functions["drain_refs_generic"]["todo"])
+            self.assertIsNone(functions["drain_refs_u8"]["todo"])
+            self.assertIn("borrowed generic argument", functions["noncopy_refs"]["todo"])
+
+            oracle = root / "oracle.rs"
+            oracle.write_text(REF_SOURCE + r'''
+fn main() {
+    println!("{:?}", drain_refs_generic::<u8>(&1, &2, &3));
+    println!("{:?}", drain_refs_u8(&1, &2, &3));
+}
+''')
+            binary = root / "oracle-bin"
+            build = subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", "--edition", "2021", oracle, "-o", binary],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr)
+            rust = subprocess.run([binary], capture_output=True, text=True)
+            self.assertEqual(rust.returncode, 0, rust.stderr)
+            self.assertEqual(
+                rust.stdout.splitlines(),
+                [
+                    "[(6, 3, 3), (7, 1, 2), (7, 2, 1)]",
+                    "[(6, 3, 3), (7, 1, 2), (7, 2, 1)]",
+                ],
+            )
+            self.native(
+                port,
+                "heap_refs_test.blood",
+                '''test "referenced heap elements" {
+    assert baport.drain_refs_generic<u8>(1u8, 2u8, 3u8) == [(6u8, 3u8, 3u8), (7u8, 1u8, 2u8), (7u8, 2u8, 1u8)]
+    assert baport.drain_refs_generic__u8(1u8, 2u8, 3u8) == [(6u8, 3u8, 3u8), (7u8, 1u8, 2u8), (7u8, 2u8, 1u8)]
+    assert baport.drain_refs_u8(1u8, 2u8, 3u8) == [(6u8, 3u8, 3u8), (7u8, 1u8, 2u8), (7u8, 2u8, 1u8)]
+}
+''',
+            )
+
+    def test_heap_from_vec_direct_generic_and_negative_array(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = root / "heap_from.rs"
+            fixture.write_text(FROM_SOURCE)
+            port = root / "heap-from-port"
+            self.translate(fixture, port)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["rust"]: item for item in report["functions"]}
+            self.assertIsNone(functions["drain_from"]["todo"])
+            self.assertIsNone(functions["drain_from_generic"]["todo"])
+            self.assertIsNone(functions["drain_from_u8"]["todo"])
+            self.assertIsNone(functions["interleaved_from"]["todo"])
+            self.assertIn("heap source", functions["array_from"]["todo"])
+
+            oracle = root / "oracle.rs"
+            oracle.write_text(FROM_SOURCE + r'''
+fn main() {
+    println!("{:?}", drain_from(vec![3, 1, 4, 1, 5, 9, 2, 6, 5]));
+    println!("{:?}", drain_from(Vec::<u8>::new()));
+    println!("{:?}", drain_from_generic::<u8>(vec![7, 7, 0, 2]));
+    println!("{:?}", interleaved_from(vec![3, 1, 4, 1, 5], 2));
+    println!("{:?}", interleaved_from(vec![3, 1, 4, 1, 5], 9));
+}
+''')
+            binary = root / "oracle-bin"
+            build = subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", "--edition", "2021", oracle, "-o", binary],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr)
+            rust = subprocess.run([binary], capture_output=True, text=True)
+            self.assertEqual(rust.returncode, 0, rust.stderr)
+            self.assertEqual(
+                rust.stdout.splitlines(),
+                [
+                    "[9, 6, 5, 5, 4, 3, 2, 1, 1]",
+                    "[]",
+                    "[7, 7, 2, 0]",
+                    "[5, 4, 3, 2, 1, 1, 0]",
+                    "[9, 5, 4, 3, 1, 1, 0]",
+                ],
+            )
+            self.native(
+                port,
+                "heap_from_test.blood",
+                '''test "heap from vec" {
+    assert baport.drain_from([3u8, 1u8, 4u8, 1u8, 5u8, 9u8, 2u8, 6u8, 5u8]) == [9u8, 6u8, 5u8, 5u8, 4u8, 3u8, 2u8, 1u8, 1u8]
+    assert baport.drain_from([]) == []
+    assert baport.drain_from_generic<u8>([7u8, 7u8, 0u8, 2u8]) == [7u8, 7u8, 2u8, 0u8]
+    assert baport.drain_from_generic__u8([7u8, 7u8, 0u8, 2u8]) == [7u8, 7u8, 2u8, 0u8]
+    assert baport.drain_from_u8([7u8, 7u8, 0u8, 2u8]) == [7u8, 7u8, 2u8, 0u8]
+    assert baport.interleaved_from([3u8, 1u8, 4u8, 1u8, 5u8], 2u8) == [5u8, 4u8, 3u8, 2u8, 1u8, 1u8, 0u8]
+    assert baport.interleaved_from([3u8, 1u8, 4u8, 1u8, 5u8], 9u8) == [9u8, 5u8, 4u8, 3u8, 1u8, 1u8, 0u8]
+}
+''',
+            )
 
     @unittest.skipUnless((CHECKOUT / "Cargo.toml").is_file(), "requires the Rust checkout")
     def test_real_smallest_range_oracle_and_native(self):

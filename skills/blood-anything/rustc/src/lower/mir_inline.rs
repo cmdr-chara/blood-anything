@@ -2590,10 +2590,8 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         let Some(owner) = self.tcx().trait_of_assoc(method) else {
             return Ok(None);
         };
-        // Only a plain Self instantiation is representable without the HIR
-        // call-site type argument recovery. Erased trait-object lifetimes do
-        // not affect the data representation of the single fmt protocol
-        // receiver, so those calls may carry additional region arguments.
+        // MIR supplies the method type arguments at the call site. The
+        // formatter protocol has a fixed receiver and erases only regions.
         let fmt_protocol = self.fmt_signature(method).is_some();
         let mut type_args = method_args.types();
         let Some(first_type) = type_args.next() else {
@@ -2666,30 +2664,20 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         // still prove and inline the dependency's unique implementation; if
         // it cannot, emitting a trait operation would only produce a missing
         // impl in the final Blood package.
-        // A method-generic operation is only needed when the implementor
-        // itself is parametric: a concrete implementor is always resolved
-        // exactly by ordinary static dispatch below, and emitting an
-        // operation would require a method-generic witness row that the
-        // implementor body often cannot satisfy.
         let peeled = implementor_ty.peel_refs();
-        let parametric_implementor = matches!(peeled.kind(), ty::Param(_) | ty::Alias(..));
-        if extra_types != 0 && !parametric_implementor {
+        let parametric = matches!(peeled.kind(), ty::Param(_) | ty::Alias(..));
+        if !parametric
+            && (extra_types != 0
+                || (!owner.is_local() && !peeled.ty_adt_def().is_some_and(|def| def.did().is_local())))
+        {
             return Ok(None);
         }
-        if !owner.is_local() {
-            let representable = parametric_implementor
-                || (extra_types == 0
-                    && peeled
-                        .ty_adt_def()
-                        .is_some_and(|def| def.did().is_local()));
-            if !representable {
-                return Ok(None);
-            }
+        // A witness row is shared by all callers. A type parameter from
+        // one caller would escape its scope in the method declaration.
+        let method_types = super::traits::method_type_arguments(self.tcx(), method, operation_args);
+        if method_types.iter().any(|(_, ty)| ty.has_non_region_param()) {
+            return Ok(None);
         }
-        let identity_raw = self.tcx().fn_sig(method).instantiate_identity();
-        let identity_sig = self
-            .tcx()
-            .instantiate_bound_regions_with_erased(identity_raw.skip_normalization());
         let raw_sig = self
             .tcx()
             .fn_sig(method)
@@ -2697,25 +2685,13 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         let sig = self
             .tcx()
             .instantiate_bound_regions_with_erased(raw_sig.skip_normalization());
-        let identity_args = ty::GenericArgs::identity_for_item(self.tcx(), method);
+        // Keep the trait's own parameters formal, including Self. Substitute
+        // only the type arguments belonging to this method.
         let parents = self.tcx().generics_of(owner).count();
-        let formal_trait_parameter = |index: usize| {
-            crate::types::encodes_trait_type_parameters(self.tcx(), owner)
-                && index < parents
-                && index != 0
-                && identity_args.get(index).and_then(|arg| arg.as_type()).is_some_and(|ty| {
-                    matches!(ty.kind(), ty::Param(param) if param.name != rustc_span::kw::SelfUpper)
-                })
-        };
-        let declaration_args = self.tcx().mk_args_from_iter(identity_args.iter().enumerate().map(
-            |(index, arg)| {
-                if index == 0 || formal_trait_parameter(index) {
-                    arg
-                } else {
-                    operation_args.get(index).copied().unwrap_or(arg)
-                }
-            },
-        ));
+        let identity = ty::GenericArgs::identity_for_item(self.tcx(), method);
+        let declaration_args = self.tcx().mk_args_from_iter(
+            identity.iter().take(parents).chain(operation_args.iter().skip(parents)),
+        );
         let declaration_sig = self.tcx().instantiate_bound_regions_with_erased(
             self.tcx()
                 .fn_sig(method)
@@ -2762,7 +2738,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     }));
                 }
             }
-            let receiver_ty = render_ty(identity_sig.inputs()[0])?;
+            let receiver_ty = render_ty(declaration_sig.inputs()[0])?;
             let method_name = self.tcx().item_name(method).as_str().to_owned();
             self.lower.operations.push(Operation {
                 owner,
@@ -2877,30 +2853,10 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         if method_name == "clone" && !self.tcx().is_lang_item(owner, LangItem::Clone) {
             return Ok(None);
         }
-        let method_types: Vec<(String, Ty<'tcx>)> = self
-            .tcx()
-            .generics_of(method)
-            .own_params
-            .iter()
-            .filter_map(|param| {
-                if !matches!(param.kind, ty::GenericParamDefKind::Type { .. }) {
-                    return None;
-                }
-                let actual = operation_args.get(param.index as usize)?.as_type()?;
-                Some((type_param_name(param.name, param.index), actual))
-            })
-            .collect();
         let mut suffix = String::new();
         for (_, actual) in &method_types {
-            let rendered = if matches!(actual.kind(), ty::Param(param) if param.index == 0) {
-                "Self".into()
-            } else if let ty::Param(param) = actual.kind() {
-                type_param_name(param.name, param.index)
-            } else {
-                match self.lower.program.types.signature_type(*actual) {
-                    Ok(text) => text,
-                    Err(_) => return Ok(None),
-                }
+            let Ok(rendered) = self.lower.program.types.signature_type(*actual) else {
+                return Ok(None);
             };
             suffix.push_str(&format!("_{rendered}").replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
         }

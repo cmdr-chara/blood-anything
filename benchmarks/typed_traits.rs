@@ -1387,6 +1387,7 @@ pub fn json() {
     }
     println!("    fn visit_enum_value__de__EnumDeserializer(move arg0: Self, move arg1: EnumDeserializer) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
     println!("    fn visit_enum_value__de__EnumRefDeserializer____(move arg0: Self, move arg1: EnumRefDeserializer) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
+    println!("    fn visit_enum_Ext_serde__de__value__CowStrDeserializer_Error_(arg0: Self, arg1: Ext_serde__de__value__CowStrDeserializer<Error>) -> std.Result<Seen, Error> {{ .Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
     println!("    fn visit_enum_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
     println!("    fn visit_newtype_struct__value__Value(move arg0: Self, arg1: Value) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
     println!("    fn visit_newtype_struct_value__Value(move arg0: Self, move arg1: Value) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");

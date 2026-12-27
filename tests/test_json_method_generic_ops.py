@@ -45,6 +45,18 @@ pub fn probe_enum_key() {
 SER_PROBE = r"""
 #[doc(hidden)]
 pub fn probe_ser() {
+    use serde::Serialize;
+    use std::io::{self, Write};
+
+    struct MarkArrays;
+    impl crate::ser::Formatter for MarkArrays {
+        fn begin_array<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+            writer.write_all(b"<seq>")
+        }
+        fn end_array<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+            writer.write_all(b"</seq>")
+        }
+    }
     let cases = [
         Value::Null,
         Value::Bool(true),
@@ -70,6 +82,17 @@ pub fn probe_ser() {
     ];
     for (index, value) in cases.iter().enumerate() {
         std::println!("ser {} {}", index, crate::to_string(value).unwrap());
+    }
+    let marked = Value::Array(std::vec![Value::Null, Value::Bool(true)]);
+    for value in [&marked, &cases[0], &cases[2]] {
+        let mut bytes = std::vec::Vec::new();
+        value.serialize(&mut crate::Serializer::with_formatter(&mut bytes, MarkArrays)).unwrap();
+        std::println!("marked {}", std::str::from_utf8(&bytes).unwrap());
+    }
+    let array = Value::Array(std::vec![Value::Null]);
+    for value in [&cases[1], &cases[0], &array] {
+        let mut full = &mut [0u8; 0][..];
+        std::println!("failed {}", crate::to_writer(&mut full, value).is_err());
     }
 }
 """
@@ -190,7 +213,15 @@ fn ser_value_marked(value: Value) -> str {
 }
 impl BaTrait_serde_Serializer<str, UnitErr, DummySeq, DummyTuple, DummyTupleStruct, DummyTupleVariant, MapSer, DummyStruct, DummyStructVariant> for MarkSer {
     fn collect_seq_Vec_Value_(arg0: MarkSer, arg1: Vec<Value>) -> std.Result<str, UnitErr> {
-        .Ok("<seq>")
+        let out = "<seq>".clone()
+        let at = 0u64
+        while at < arg1.len() {
+            if at != 0 { out.push(",") }
+            out.push(ser_value_marked(arg1[at].clone()))
+            at += 1
+        }
+        out.push("</seq>")
+        .Ok(out)
     }
     fn serialize_bool(move arg0: MarkSer, move arg1: bool) -> std.Result<str, UnitErr> { .Ok(if arg1 { "true" } else { "false" }) }
     fn serialize_f64(move arg0: MarkSer, move arg1: f64) -> std.Result<str, UnitErr> { assert false }
@@ -257,6 +288,11 @@ class JsonMethodGenericOps(unittest.TestCase):
             enum_rows = [row for row in expected if row.startswith("enum ")]
             self.assertEqual(len(ser_rows), 10, expected)
             self.assertEqual(enum_rows, ["enum borrowed 7", "enum owned 7"], expected)
+            self.assertEqual([row for row in expected if row.startswith("marked ")], [
+                "marked <seq>null,true</seq>", "marked null", "marked 5",
+            ])
+            self.assertEqual([row for row in expected if row.startswith("failed ")],
+                             ["failed true"] * 3)
             parts = [SERIALIZER, visitor_witness((port / "port.blood").read_text())]
             values = [
                 "Value.Null",
@@ -306,7 +342,7 @@ test "value serialize array dispatch witness override" {
     let items = Vec<Value>.new()
     items.push(Value.Null)
     items.push(Value.Bool { field0: true })
-    assert ser_value_marked(Value.Array { field0: items }) == "<seq>"
+    assert ser_value_marked(Value.Array { field0: items }) == "<seq>null,true</seq>"
 }
 test "value serialize scalar same across witnesses" {
     assert ser_value_marked(Value.Null) == "null"
@@ -339,14 +375,17 @@ test "mapkey deserialize enum owned" {
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             output = ""
             for command in (["check", "--json", "--all-errors"], ["test", "--engine", "native"]):
-                run = subprocess.run(["blood", *command], cwd=port, env=env,
+                run = subprocess.run(["blood", "--db", root / command[0], *command], cwd=port, env=env,
                                      text=True, capture_output=True)
                 output = run.stdout + run.stderr
                 self.assertEqual(run.returncode, 0, output)
                 if command[0] == "check":
                     self.assertTrue(json.loads(run.stdout)["ok"], output)
             count = 10 + 2 + 2 + 3
-            self.assertIn(f"executed={count} passed={count} failed=0", output, output)
+            self.assertIn(
+                f"listed=0 picked={count} executed={count} passed={count} failed=0 skipped=0 refused=0",
+                output,
+            )
 
 
 if __name__ == "__main__":

@@ -11401,6 +11401,14 @@ let {pair} = {value}[{at}].clone()
                 // the place dereference is an identity on the erased value.
                 self.expr(x)
             }
+            E::Unary(UnOp::Deref, x)
+                if let Some(field) = self.deref_vec_field(self.check.expr_ty(x).peel_refs(), false) =>
+            {
+                // The MIR proof accepts only a Deref implementation that
+                // borrows one whole Vec field. The overloaded operation is
+                // therefore exactly that field selection, not user behavior.
+                Ok(format!("{}.{}", self.expr(x)?, field))
+            }
             E::Unary(UnOp::Deref, _) => Err("overloaded dereference".into()),
             E::Unary(UnOp::Neg, _) if wide_int(ty) => self.wide_value(e),
             E::Unary(op, x) => {
@@ -12124,6 +12132,10 @@ let {pair} = {value}[{at}].clone()
                 let computed = self.computed_mutable_slice_index(x)?;
                 let assignment = if let Some((view, _, _, index)) = &computed {
                     format!("{view}[{index}] {op} {rhs}")
+                } else if let E::Unary(hir::UnOp::Deref, reference) = x.kind
+                    && let Some(target) = self.mutable_slice_place_at(reference, Some(&mut lines))?
+                {
+                    format!("{target} {op} {rhs}")
                 } else {
                     format!("{} {op} {rhs}", self.expr(x)?)
                 };

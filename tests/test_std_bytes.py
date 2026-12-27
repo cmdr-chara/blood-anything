@@ -326,7 +326,7 @@ pub fn callback_order(seed: u64) -> u64 {
             ["callback_order", "full_range", "full_view", "passing_never_clones", "reused_source", "structural_clone"],
         )
 
-    def test_unsupported_clones_and_results_stay_todo(self):
+    def test_vec_clone_dispatch_and_result_combinators(self):
         source = self.root / "todo.rs"
         source.write_text("""
 #[derive(Clone)]
@@ -349,12 +349,13 @@ pub fn crossed_clone(n: i32) -> i32 { let v = vec![Crossed { a: n, b: 1 }]; v.cl
 pub fn mapped(n: i32) -> Result<i32, i32> { fallible(n).map(|x| x / 2) }
 pub fn mapped_error(n: i32) -> Result<i32, i32> { let x = fallible(n).map_err(|x| x / 2)?; Ok(x) }
 """)
-        _, functions = self.translate(source, self.root / "todo-out")
+        report, functions = self.translate(source, self.root / "todo-out", "--verify")
         self.assertIsNone(functions["clone_local"]["todo"])
-        for name in ("handwritten_in_vec", "handwritten_nested", "inherent_clone", "crossed_clone"):
-            self.assertEqual(
-                functions[name]["todo"], "clone of a type with a handwritten Clone impl"
-            )
+        self.assertCountEqual(
+            report["verified_symbols"],
+            ["handwritten_in_vec", "handwritten_nested", "inherent_clone", "crossed_clone"],
+        )
+        self.assertEqual(report["verified_samples"], 128)
         # A returned value combinator with a cloneable scalar error type is
         # exact; map_err with a same-type scalar conversion through ? as well.
         self.assertIsNone(functions["mapped"]["todo"], "mapped")

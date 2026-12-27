@@ -3987,16 +3987,21 @@ pub fn unicode(n: u32) -> u32 {
 }
 fn alias(xs: &mut [u32]) { xs[..1][0] += 1; }
 fn mutable(xs: &mut [u32]) { for x in &mut xs[..1] { *x += 1; } }
+pub fn mutable_probe(n: u32) -> u32 {
+    let mut xs = [n % 100, 3];
+    mutable(&mut xs);
+    xs[0] * 10 + xs[1]
+}
 fn cells(xs: &[std::cell::Cell<u32>]) -> usize { xs[..1].len() }
 fn borrowed(xs: &mut [u32]) -> u32 { *xs.iter_mut().nth(0).unwrap() }
 """)
         report, items = self.translate(source, self.root / "port", "--verify", "--edges")
         self.assertCountEqual(report["verified_symbols"],
-                              ["ordered", "reversed", "effects", "moved", "sliced", "unicode"])
-        self.assertEqual(report["verified_samples"], 192)
+                              ["ordered", "reversed", "effects", "moved", "sliced", "unicode", "mutable_probe"])
+        self.assertEqual(report["verified_samples"], 224)
         self.assertIsNone(items["copy_head"]["todo"])
         self.assertIn("assignment through partial slice", items["alias"]["todo"])
-        self.assertIn("mutable iteration over partial slice", items["mutable"]["todo"])
+        self.assertIsNone(items["mutable"]["todo"])
         self.assertIn("non-Copy slice element", items["cells"]["todo"])
         self.assertIsNotNone(items["borrowed"]["todo"])
 

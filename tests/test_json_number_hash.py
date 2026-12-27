@@ -54,9 +54,9 @@ def oracle(root):
     for name in ("Cargo.toml", "Cargo.lock", "build.rs"):
         if (JSON / name).is_file():
             shutil.copy2(JSON / name, root / name)
-    with (root / "src/lib.rs").open("a") as lib:
-        lib.write("\nuse serde_json::Number;\n" + PROBE)
-    (root / "src/main.rs").write_text("fn main() { serde_json::probe(); }\n")
+    (root / "src/main.rs").write_text(
+        "use serde_json::Number;\n" + PROBE + "\nfn main() { probe(); }\n"
+    )
     return subprocess.check_output(
         ["cargo", "+nightly-2026-10-01", "run", "--quiet", "--bin", "serde_json"],
         cwd=root, text=True,
@@ -118,7 +118,7 @@ test "number hash second witness {index} {kind}" {{
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             output = ""
             for command in (["check", "--json", "--all-errors"], ["test", "--engine", "native"]):
-                run = subprocess.run(["blood", *command], cwd=port, env=env,
+                run = subprocess.run(["blood", "--db", root / command[0], *command], cwd=port, env=env,
                                      text=True, capture_output=True)
                 output = run.stdout + run.stderr
                 self.assertEqual(run.returncode, 0, output)

@@ -2620,7 +2620,6 @@ pub fn image() {
         println!("    assert pixel.field0 == {:?} && calls == {calls}", pixel.0);
         println!("}}");
     }
-    println!("impl BaTrait_std_ops_Deref<[u8]> for [u8] {{ fn deref(data: Self) -> [u8] {{ data }} }}");
     println!("impl BaTrait_std_ops_Deref<[u16]> for [u16] {{ fn deref(data: Self) -> [u16] {{ data }} }}");
 
     println!("test \"missing image invert colors\" {{");
@@ -4777,6 +4776,7 @@ impl BaTrait_serde_de_Visitor<(u64, u64)> for WideProbe {
     fn visit_str_error__Error(move arg0: Self, arg1: str) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_enum_value__de__EnumDeserializer(move arg0: Self, move arg1: EnumDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_enum_value__de__EnumRefDeserializer____(move arg0: Self, move arg1: EnumRefDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_enum_Ext_serde__de__value__CowStrDeserializer_Error_(arg0: Self, arg1: Ext_serde__de__value__CowStrDeserializer<Error>) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_enum_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_i128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<(u64, u64), Error> { .Ok(arg1) }

@@ -64,9 +64,14 @@ fn main() {
 }
 '''
 
-NEGATIVE_SOURCE = r'''
+HEAP_SOURCE = r'''
 use std::collections::BinaryHeap;
-pub fn heap() -> BinaryHeap<u8> { BinaryHeap::from(vec![1u8, 3, 2]) }
+fn heap(n: u8) -> BinaryHeap<u8> { BinaryHeap::from(vec![1u8, 3, n]) }
+pub fn maximum(n: u8) -> u8 {
+    let mut values = heap(n);
+    values.pop().unwrap()
+}
+pub fn array_heap() -> BinaryHeap<u8> { BinaryHeap::from([1u8, 3, 2]) }
 '''
 
 
@@ -164,11 +169,14 @@ class VecVecDequeConversion(unittest.TestCase):
     def test_other_vector_conversions_do_not_become_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            source = root / "negative.rs"
-            source.write_text(NEGATIVE_SOURCE)
+            source = root / "heap.rs"
+            source.write_text(HEAP_SOURCE)
             port = root / "port"
-            translated = subprocess.run([*CLI, source, port], capture_output=True, text=True)
+            translated = subprocess.run([*CLI, source, port, "--verify", "--edges"], capture_output=True, text=True)
             self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
             report = json.loads((port / "translation.json").read_text())
-            item = next(item for item in report["functions"] if item["rust"] == "heap")
-            self.assertIsNotNone(item["todo"])
+            self.assertEqual(report["verified_symbols"], ["maximum"])
+            self.assertEqual(report["verified_samples"], 32)
+            items = {item["rust"]: item for item in report["functions"]}
+            self.assertIsNone(items["heap"]["todo"])
+            self.assertEqual(items["array_heap"]["todo"], "heap source")
