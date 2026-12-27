@@ -871,7 +871,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 (owner, Some(assoc), type_param(*param))
             }
             ty::Alias(..)
-                if let Some((owner, name)) = function.nested_constants.get(&self_ty)
+                if let Some((Some(owner), name)) = function.nested_projections.get(&self_ty)
                     && *owner == const_trait
                     && args.len() == 1
                     && raw_ty == self_ty =>

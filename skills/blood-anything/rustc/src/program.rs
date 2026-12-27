@@ -146,9 +146,9 @@ pub struct Function<'tcx> {
     // Traits whose associated types are passed as extra parameters.
     pub traits: Vec<(DefId, u32)>,
     pub projections: BTreeSet<String>,
-    // Two successive associated types used as a constant receiver, keyed
+    // Two successive associated types and optional constant witness, keyed
     // by the exact Rust type so identically named items cannot alias.
-    pub nested_constants: HashMap<Ty<'tcx>, (DefId, String)>,
+    pub nested_projections: HashMap<Ty<'tcx>, (Option<DefId>, String)>,
     pub projection_types: BTreeMap<String, String>,
     // Type parameters exactly equal to an associated projection are printed
     // as that projection so operation witnesses typecheck.
@@ -899,10 +899,75 @@ pub(crate) fn option_ref_copy_param<'tcx>(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct NestedConstant {
+struct NestedProjection {
     first: DefId,
     second: DefId,
-    owner: DefId,
+    owner: Option<DefId>,
+}
+
+impl NestedProjection {
+    fn from_type(ty: Ty<'_>) -> Option<(Self, u32)> {
+        fn projection(ty: Ty<'_>) -> Option<(DefId, Ty<'_>)> {
+            if let ty::Alias(_, alias) = ty.kind()
+                && let ty::AliasTyKind::Projection { def_id } = alias.kind
+                && alias.args.len() == 1
+            {
+                Some((def_id, alias.args.type_at(0)))
+            } else {
+                None
+            }
+        }
+        let (second, inner) = projection(ty)?;
+        let (first, root) = projection(inner)?;
+        let ty::Param(param) = root.kind() else {
+            return None;
+        };
+        Some((
+            Self {
+                first,
+                second,
+                owner: None,
+            },
+            param.index,
+        ))
+    }
+
+    fn first_name(self, tcx: TyCtxt<'_>, param: &ty::GenericParamDef) -> String {
+        projection_name(
+            tcx,
+            projection_owner_name(param.name, param.index),
+            self.first,
+        )
+    }
+
+    fn resolve<'tcx>(
+        self,
+        tcx: TyCtxt<'tcx>,
+        id: DefId,
+        param: &ty::GenericParamDef,
+    ) -> Option<Ty<'tcx>> {
+        let first = normalize_param_projection(tcx, id, param, self.first)?;
+        if !same_projection(first, self.first, param)
+            || tcx.generics_of(self.second).count() != 1
+            || !Function::implied_trait(tcx, id, tcx.parent(self.second), first)
+            || tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, self.second)
+        {
+            return None;
+        }
+        let projected = Ty::new_projection(tcx, ty::IsRigid::No, self.second, [first]);
+        let term = tcx
+            .try_normalize_erasing_regions(
+                ty::TypingEnv::post_analysis(tcx, id),
+                ty::Unnormalized::new_wip(projected),
+            )
+            .ok()?;
+        // Equalities resolved to concrete types or other projections use
+        // the normal type renderer, never a fresh independent parameter.
+        matches!(term.kind(), ty::Alias(_, alias)
+            if matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if def_id == self.second)
+                && alias.args.type_at(0) == first)
+        .then_some(term)
+    }
 }
 
 #[derive(Default)]
@@ -912,7 +977,7 @@ struct TraitUses {
     comparisons: HashSet<u32>,
     iterator_cursors: HashSet<u32>,
     direct: HashSet<(DefId, u32)>,
-    nested: HashSet<(NestedConstant, u32)>,
+    nested: HashSet<(NestedProjection, u32)>,
 }
 
 struct TraitUseScan<'a, 'tcx> {
@@ -922,7 +987,7 @@ struct TraitUseScan<'a, 'tcx> {
     check: &'a TypeckResults<'tcx>,
     owner: DefId,
     uses: HashSet<(DefId, u32)>,
-    nested_constants: HashSet<(NestedConstant, u32)>,
+    nested_projections: HashSet<(NestedProjection, u32)>,
     edges: Vec<(u32, DefId, u32)>,
     all_trait_impls: &'a HashMap<DefId, Vec<DefId>>,
 }
@@ -966,22 +1031,11 @@ impl<'tcx> TraitUseScan<'_, 'tcx> {
         }
     }
 
-    fn record_nested_constant(&mut self, receiver: Ty<'tcx>, owner: DefId) {
-        if let ty::Alias(_, outer) = receiver.kind()
-            && let ty::AliasTyKind::Projection { def_id: second } = outer.kind
-            && outer.args.len() == 1
-            && let ty::Alias(_, inner) = outer.args.type_at(0).kind()
-            && let ty::AliasTyKind::Projection { def_id: first } = inner.kind
-            && inner.args.len() == 1
-            && let ty::Param(param) = inner.args.type_at(0).kind()
-        {
-            self.record(outer.args.type_at(0), self.tcx.parent(second));
-            let path = NestedConstant {
-                first,
-                second,
-                owner,
-            };
-            self.nested_constants.insert((path, param.index));
+    fn record_nested_projection(&mut self, receiver: Ty<'tcx>, owner: Option<DefId>) {
+        if let Some((mut path, index)) = NestedProjection::from_type(receiver) {
+            path.owner = owner;
+            self.uses.insert((self.tcx.parent(path.first), index));
+            self.nested_projections.insert((path, index));
         }
     }
 
@@ -1186,7 +1240,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                 check,
                 owner: self.owner,
                 uses: HashSet::new(),
-                nested_constants: HashSet::new(),
+                nested_projections: HashSet::new(),
                 edges: Vec::new(),
                 all_trait_impls: self.all_trait_impls,
             };
@@ -1194,7 +1248,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
             self.comparisons.extend(nested.comparisons);
             self.iterator_cursors.extend(nested.iterator_cursors);
             self.uses.extend(nested.uses);
-            self.nested_constants.extend(nested.nested_constants);
+            self.nested_projections.extend(nested.nested_projections);
             self.edges.extend(nested.edges);
             return;
         }
@@ -1438,7 +1492,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                                     .skip_normalization()
                                     == self.tcx.types.self_param
                             {
-                                self.record_nested_constant(self_ty, tr);
+                                self.record_nested_projection(self_ty, Some(tr));
                             }
                         }
                     } else if args.has_non_region_param()
@@ -1503,20 +1557,37 @@ fn needed_trait_uses<'tcx>(
             check,
             owner: id,
             uses: HashSet::new(),
-            nested_constants: HashSet::new(),
+            nested_projections: HashSet::new(),
             edges: Vec::new(),
             all_trait_impls,
         };
         hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
         let sig = tcx
             .liberate_late_bound_regions(id, tcx.fn_sig(id).instantiate_identity().skip_norm_wip());
-        for ty in sig.inputs_and_output.iter() {
+        let absent = direct_tail(body.value).is_some_and(|tail| loan_option_none(tcx, check, tail));
+        for (index, ty) in sig.inputs_and_output.iter().enumerate() {
             for part in ty.walk().filter_map(|arg| arg.as_type()) {
+                // A direct None already has a tag-only representation if its
+                // payload cannot be rendered. Keep that ABI.
+                if index < sig.inputs().len() || !absent {
+                    scan.record_nested_projection(part, None);
+                }
                 if let ty::Alias(_, alias) = part.kind()
                     && let ty::AliasTyKind::Projection { def_id } = alias.kind
                     && let ty::Param(param) = alias.args.type_at(0).kind()
                 {
                     scan.uses.insert((tcx.parent(def_id), param.index));
+                }
+            }
+        }
+        // A nested projection may only appear in a constraint such as
+        // C: Deref<Target = [<T::Element as Storage>::Word]>.
+        for clause in tcx.param_env(id).caller_bounds() {
+            if let Some(bound) = clause.as_projection_clause()
+                && let Some(term) = bound.skip_binder().term.as_type()
+            {
+                for part in term.walk().filter_map(|arg| arg.as_type()) {
+                    scan.record_nested_projection(part, None);
                 }
             }
         }
@@ -1559,7 +1630,7 @@ fn needed_trait_uses<'tcx>(
                 comparisons: scan.comparisons,
                 iterator_cursors: scan.iterator_cursors,
                 direct: scan.uses,
-                nested: scan.nested_constants,
+                nested: scan.nested_projections,
             },
         );
         edges.insert(id, scan.edges);
@@ -2536,7 +2607,7 @@ impl<'tcx> Function<'tcx> {
         }
         types.projections.borrow_mut().clear();
         types.projection_types.borrow_mut().clear();
-        types.nested_constants.borrow_mut().clear();
+        types.nested_projections.borrow_mut().clear();
         if let Some(tag) = any_identity(tcx, id, sig, body) {
             let mut declarations = types.witness_declarations.borrow_mut();
             declarations
@@ -2573,6 +2644,43 @@ impl<'tcx> Function<'tcx> {
                     }
                 }
             }
+        }
+        // Register the exact terms before rendering any witnesses: an
+        // earlier parameter can refer to a later parameter's projection.
+        let mut nested = Vec::new();
+        if key.args.is_none() {
+            let mut paths: Vec<_> = uses.nested.iter().copied().collect();
+            // A constant needs the same parameter as its receiver type.
+            // Process it first so the second sighting can reuse the witness.
+            paths.sort_by_key(|(path, index)| {
+                (
+                    *index,
+                    tcx.def_path_str(path.first),
+                    tcx.def_path_str(path.second),
+                    path.owner.is_none(),
+                )
+            });
+            for (path, index) in paths {
+                let param = generics.param_at(index as usize, tcx);
+                let Some(term) = path.resolve(tcx, id, param) else {
+                    if path.owner.is_some() {
+                        return Err("unsupported nested constant".into());
+                    }
+                    continue;
+                };
+                if self.nested_projections.contains_key(&term) {
+                    if path.owner.is_some() {
+                        return Err("ambiguous nested constant".into());
+                    }
+                    continue;
+                }
+                let name = projection_name(tcx, path.first_name(tcx, param), path.second);
+                self.nested_projections.insert(term, (path.owner, name));
+                nested.push((path, index));
+            }
+            types
+                .nested_projections
+                .replace(self.nested_projections.clone());
         }
         let whole = |index| whole_parameter(sig, index);
         for i in 0..generics.count() {
@@ -2720,21 +2828,8 @@ impl<'tcx> Function<'tcx> {
                 }
             }
         }
-        if key.args.is_none() {
-            let mut nested: Vec<_> = uses.nested.iter().copied().collect();
-            nested.sort_by_key(|(path, index)| {
-                (
-                    *index,
-                    tcx.def_path_str(path.first),
-                    tcx.def_path_str(path.second),
-                )
-            });
-            for (path, index) in nested {
-                self.nested_constant(tcx, id, generics.param_at(index as usize, tcx), path)?;
-            }
-            types
-                .nested_constants
-                .replace(self.nested_constants.clone());
+        for (path, index) in nested {
+            self.declare_nested_projection(tcx, generics.param_at(index as usize, tcx), path)?;
         }
         for clause in tcx.param_env(id).caller_bounds() {
             let Some(bound) = clause.as_projection_clause() else {
@@ -3322,23 +3417,15 @@ impl<'tcx> Function<'tcx> {
         Ok(())
     }
 
-    fn implied_trait(
-        &self,
-        types: &Types<'tcx>,
-        id: DefId,
-        owner: DefId,
-        param: &ty::GenericParamDef,
-    ) -> bool {
+    fn implied_trait(tcx: TyCtxt<'tcx>, id: DefId, owner: DefId, param_ty: Ty<'tcx>) -> bool {
         use rustc_infer::infer::TyCtxtInferExt;
         use rustc_infer::traits::Obligation;
         use rustc_middle::traits::ObligationCause;
         use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
 
-        let tcx = types.tcx;
         if tcx.generics_of(owner).count() != 1 {
             return false;
         }
-        let param_ty = ty::Ty::new_param(tcx, param.index, param.name);
         let infcx = tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
         let obligation = Obligation::new(
             tcx,
@@ -3349,32 +3436,31 @@ impl<'tcx> Function<'tcx> {
         infcx.predicate_must_hold_modulo_regions(&obligation)
     }
 
-    // For T::Pixel::Subpixel, tie both synthetic parameters to their
-    // respective Rust witnesses before dispatching the constant on Subpixel.
-    fn nested_constant(
+    // For <T::Element as Storage>::Word, tie both synthetic parameters
+    // to their Rust witnesses. Only constant dispatch needs a third trait.
+    fn declare_nested_projection(
         &mut self,
         tcx: TyCtxt<'tcx>,
-        id: DefId,
         param: &ty::GenericParamDef,
-        path: NestedConstant,
+        path: NestedProjection,
     ) -> Result<(), String> {
-        let NestedConstant {
+        let NestedProjection {
             first,
             second,
             owner,
         } = path;
         let middle = tcx.parent(second);
         let root = tcx.parent(first);
-        let first_name =
-            projection_name(tcx, projection_owner_name(param.name, param.index), first);
+        let first_name = path.first_name(tcx, param);
         let name = projection_name(tcx, &first_name, second);
-        let unsupported = || format!("unsupported nested constant {name}");
-        if ![root, middle, owner]
-            .iter()
-            .all(|&tr| tr.is_local() && tcx.generics_of(tr).count() == 1)
+        let unsupported = || format!("unsupported nested projection {name}");
+        if owner.is_some_and(|tr| {
+            ![root, middle, tr].iter().all(|&id| id.is_local())
+                || tcx.generics_of(tr).count() != 1
+                || !associated_types(tcx, tr).is_empty()
+                || !projection_copy(tcx, second)
+        }) || tcx.generics_of(middle).count() != 1
             || associated_types(tcx, middle) != [second]
-            || !associated_types(tcx, owner).is_empty()
-            || !projection_copy(tcx, second)
             || !self.projections.contains(&first_name)
             || !self
                 .projection_sources
@@ -3393,31 +3479,21 @@ impl<'tcx> Function<'tcx> {
         {
             return Err(unsupported());
         }
-        let first_ty = normalize_param_projection(tcx, id, param, first).ok_or_else(unsupported)?;
-        if !same_projection(first_ty, first, param) {
-            return Err(unsupported());
-        }
-        let ty = Ty::new_projection(tcx, ty::IsRigid::No, second, [first_ty]);
-        let env = ty::TypingEnv::post_analysis(tcx, id);
-        let ty = tcx
-            .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(ty))
-            .map_err(|_| unsupported())?;
-        if !matches!(ty.kind(), ty::Alias(_, alias)
-            if matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if def_id == second)
-                && alias.args.type_at(0) == first_ty)
-        {
-            return Err(unsupported());
-        }
         ensure_generic_bound(
             &mut self.generics,
             &first_name,
             &format!("{}<{name}>", trait_name(tcx, middle)),
         );
-        self.generics
-            .push(format!("{name}: Copy + {}", trait_name(tcx, owner)));
-        self.nested_traits.extend([middle, owner]);
-        self.projection_copies.insert(name.clone());
-        self.nested_constants.insert(ty, (owner, name));
+        self.nested_traits.insert(middle);
+        self.generics.push(name.clone());
+        if projection_copy(tcx, second) {
+            ensure_generic_bound(&mut self.generics, &name, "Copy");
+            self.projection_copies.insert(name.clone());
+        }
+        if let Some(tr) = owner {
+            ensure_generic_bound(&mut self.generics, &name, &trait_name(tcx, tr));
+            self.nested_traits.insert(tr);
+        }
         Ok(())
     }
 
@@ -3465,6 +3541,25 @@ impl<'tcx> Function<'tcx> {
             let Some(term) = bound.term.as_type() else {
                 continue;
             };
+            // Caller predicates can contain non-rigid projections, while
+            // typeck uses the normalized rigid term in the body.
+            if !self.nested_projections.is_empty()
+                && term.has_aliases()
+                && let Ok(normal) = tcx.try_normalize_erasing_regions(
+                    ty::TypingEnv::post_analysis(tcx, id),
+                    ty::Unnormalized::new_wip(term),
+                )
+                && normal
+                    .walk()
+                    .filter_map(|arg| arg.as_type())
+                    .any(|ty| self.nested_projections.contains_key(&ty))
+                && let Ok(rendered) = self.blood_with_current_projections(types, normal)
+            {
+                concrete_terms.insert(bound.def_id(), normal);
+                concrete.insert(bound.def_id(), rendered);
+                concrete_ground.insert(bound.def_id(), false);
+                continue;
+            }
             let symbolic = if let ty::Alias(_, alias) = term.peel_refs().kind()
                 && let ty::AliasTyKind::Projection { def_id: item } = alias.kind
                 && let ty::Param(owner_param) = alias.args.type_at(0).kind()
@@ -3505,7 +3600,14 @@ impl<'tcx> Function<'tcx> {
             && tcx
                 .lang_items()
                 .get(crate::LangItem::Iterator)
-                .is_some_and(|iterator| self.implied_trait(types, id, iterator, param));
+                .is_some_and(|iterator| {
+                    Self::implied_trait(
+                        tcx,
+                        id,
+                        iterator,
+                        Ty::new_param(tcx, param.index, param.name),
+                    )
+                });
         let implementor_name = type_param_name(param.name, param.index);
         let explicit_trait = tcx.param_env(id).caller_bounds().find_map(|clause| {
             let bound = clause.as_trait_clause()?.skip_binder();
@@ -3739,7 +3841,12 @@ impl<'tcx> Function<'tcx> {
                     && !marker_or_auto_trait(tcx, owner)
                     && !tcx.is_diagnostic_item(rustc_span::sym::Debug, owner)
                     && tcx.fn_trait_kind_from_def_id(owner).is_none()
-                    && self.implied_trait(types, id, owner, param)
+                    && Self::implied_trait(
+                        tcx,
+                        id,
+                        owner,
+                        Ty::new_param(tcx, param.index, param.name),
+                    )
             })
             .collect();
         implied.sort_by_key(|(owner, _)| tcx.def_path_str(*owner));
@@ -4535,8 +4642,8 @@ impl<'tcx> Program<'tcx> {
             .replace(self.functions[&key].projection_types.clone());
         let previous_nested = self
             .types
-            .nested_constants
-            .replace(self.functions[&key].nested_constants.clone());
+            .nested_projections
+            .replace(self.functions[&key].nested_projections.clone());
         let previous_substitutions = self
             .types
             .projection_substitutions
@@ -4639,7 +4746,7 @@ impl<'tcx> Program<'tcx> {
                 lower = fallback;
             }
         }
-        self.types.nested_constants.replace(previous_nested);
+        self.types.nested_projections.replace(previous_nested);
         self.types.typing_env.replace(previous_env);
         if (dispatch_only || matches!(&code, Err(reason) if reason == "generic trait operation"))
             && lower.request.is_none()
@@ -6114,7 +6221,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         cow_bytes_used: false.into(),
         projections: Default::default(),
         projection_types: Default::default(),
-        nested_constants: Default::default(),
+        nested_projections: Default::default(),
         projection_substitutions: Default::default(),
         typing_env: std::cell::RefCell::new(None),
         external_definitions: Default::default(),

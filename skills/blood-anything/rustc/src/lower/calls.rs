@@ -3071,7 +3071,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         mapped.push(self.ty(types[type_index])?);
                         type_index += 1;
                     } else if let Some((&term, _)) = function
-                        .nested_constants
+                        .nested_projections
                         .iter()
                         .find(|(_, (_, declared))| declared == name)
                     {

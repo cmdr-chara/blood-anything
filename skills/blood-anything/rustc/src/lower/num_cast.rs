@@ -149,7 +149,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         };
         let f = &self.program.functions[&self.key];
-        let &(owner, ref parameter) = f.nested_constants.get(&channel)?;
+        let &(Some(owner), ref parameter) = f.nested_projections.get(&channel)? else {
+            return None;
+        };
         // Never substitute a numeric cast for a user-defined conversion.
         let implementations = self.program.types.all_trait_impls.get(&owner)?;
         if implementations.is_empty()
