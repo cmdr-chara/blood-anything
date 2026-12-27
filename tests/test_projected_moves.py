@@ -613,6 +613,87 @@ test "forward an owned vector of associated items" {
 """
 
 
+PROJECTED_ITERATOR = r"""
+pub trait Drain<S>: Sized {
+    type Iter: Iterator<Item = Self>;
+}
+pub struct Slot<S, T: Drain<S>> {
+    pub marker: S,
+    pub values: T::Iter,
+}
+impl<S, T: Drain<S>> Slot<S, T> {
+    pub fn pull(&mut self) -> Option<T> {
+        self.values.next()
+    }
+}
+pub struct Token { pub n: u32 }
+pub struct Steps { pub left: u32 }
+impl Iterator for Steps {
+    type Item = Token;
+    fn next(&mut self) -> Option<Token> {
+        if self.left == 0 { return None; }
+        self.left -= 1;
+        Some(Token { n: self.left })
+    }
+}
+impl Drain<u32> for Token { type Iter = Steps; }
+pub fn caller(x: &mut Slot<u32, Token>) -> Option<Token> { x.pull() }
+pub fn next_token<S, T: Drain<S>>(x: &mut Slot<S, T>) -> Option<T> { x.pull() }
+pub trait Loose<S> {
+    type Iter: Iterator;
+}
+pub fn borrowed_only_here<S, T: Loose<S>>(x: &mut T::Iter) -> Option<T>
+where T::Iter: Iterator<Item = T> {
+    x.next()
+}
+pub struct Count { pub left: u32 }
+impl Iterator for Count {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.left == 0 { return None; }
+        self.left -= 1;
+        Some(self.left)
+    }
+}
+impl Drain<u32> for u32 { type Iter = Count; }
+pub fn scalar(x: &mut Slot<u32, u32>) -> Option<u32> { x.pull() }
+"""
+
+PROJECTED_ITERATOR_ORACLE = """
+fn main() {
+    let mut a = Slot::<u32, Token> { marker: 0, values: Steps { left: 2 } };
+    assert_eq!(a.pull().unwrap().n, 1);
+    assert_eq!(next_token(&mut a).unwrap().n, 0);
+    assert!(a.pull().is_none());
+    let mut b = Slot::<u32, u32> { marker: 0, values: Count { left: 2 } };
+    assert_eq!(b.pull(), Some(1));
+    assert_eq!(scalar(&mut b), Some(0));
+    assert_eq!(scalar(&mut b), None);
+}
+"""
+
+PROJECTED_ITERATOR_DIRECT = """
+namespace baport
+impl BaTrait_Drain<u32, Steps> for Token {
+    fn iter_next(mut arg0: Steps) -> Option<Token> { Steps_next(mut arg0) }
+}
+test "the iterator yields the owner of its projection" {
+    let a = Slot<u32, Token, Steps> { marker: 0, values: Steps { left: 2 } }
+    let first = Slot_S__T__pull<u32, Steps, Token>(mut a)
+    assert first.is_some()
+    if first is .Some(x) { assert x.n == 1 }
+    let second = next_token<u32, Steps, Token>(mut a)
+    assert second.is_some()
+    if second is .Some(x) { assert x.n == 0 }
+    assert Slot_S__T__pull<u32, Steps, Token>(mut a).is_none()
+    let b = Slot<u32, u32, Count> { marker: 0, values: Count { left: 2 } }
+    assert Slot_S__T__pull__u32_u32(mut b).unwrap_or(42u32) == 1
+    assert scalar(mut b).unwrap_or(42u32) == 0
+    assert scalar(mut b).is_none()
+}
+"""
+
+
 @unittest.skipUnless(
     shutil.which("rustup") and shutil.which("blood")
     and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
@@ -682,6 +763,14 @@ class ProjectedMoves(unittest.TestCase):
         self.assertRegex(generated, r"// TODO reject .*borrowed iterator override")
         self.assertRegex(generated, r"// TODO shortcut .*borrowed iterator override")
         self.assertRegex(generated, r"// TODO drops .*Guard")
+
+    def test_reborrow_projected_iterator_yielding_its_owner(self):
+        generated = self.compare(
+            PROJECTED_ITERATOR, PROJECTED_ITERATOR_ORACLE, PROJECTED_ITERATOR_DIRECT, 1,
+        )
+        self.assertIn("BaTrait_Drain.iter_next<T>(mut this.values)", generated)
+        self.assertRegex(generated, r"// TODO borrowed_only_here .*uninferable static")
+        self.assertRegex(generated, r"// TODO caller .*concrete trait witness")
 
     def test_borrow_mut_dispatches_once_and_keeps_the_subslice(self):
         generated = self.compare(LOANS, LOAN_ORACLE, LOAN_DIRECT, 1)

@@ -416,6 +416,29 @@ pub(super) fn iterator_try_fold_overridden<'tcx>(
     true
 }
 
+// The witness is shared by all uses of the outer trait. A caller-local
+// equality on its iterator cannot justify returning Option<Self> there.
+fn iterator_yields_owner<'tcx>(tcx: TyCtxt<'tcx>, iterator: Ty<'tcx>) -> bool {
+    let ty::Alias(_, alias) = iterator.kind() else {
+        return false;
+    };
+    let ty::AliasTyKind::Projection { def_id } = alias.kind else {
+        return false;
+    };
+    tcx.explicit_item_bounds(def_id)
+        .iter_instantiated_copied(tcx, alias.args)
+        .any(|clause| {
+            let Some(bound) = clause.skip_norm_wip().0.as_projection_clause() else {
+                return false;
+            };
+            let bound = bound.skip_binder();
+            tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, bound.def_id())
+                && bound.term.as_type() == Some(alias.args.type_at(0))
+                && matches!(bound.projection_term.self_ty().kind(),
+                    ty::Alias(_, target) if target.kind == alias.kind && target.args == alias.args)
+        })
+}
+
 fn iterator_related_trait(tcx: TyCtxt<'_>, owner: DefId) -> bool {
     tcx.lang_items()
         .iterator_trait()
@@ -2328,7 +2351,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let output_self = self_type_token(&result);
         let explicit_static_implementor = implementor.and_then(|implementor| {
-            if let ty::Param(param) = implementor.kind() {
+            if output_self
+                && tcx.is_lang_item(method, crate::LangItem::IteratorNext)
+                && projection_type == Some(implementor)
+                && iterator_yields_owner(tcx, implementor)
+            {
+                projection_implementor.clone()
+            } else if let ty::Param(param) = implementor.kind() {
                 self.program.functions[&self.key]
                     .traits
                     .contains(&(owner, param.index))
