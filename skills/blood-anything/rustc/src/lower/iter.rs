@@ -2057,6 +2057,74 @@ impl<'tcx> Lower<'_, 'tcx> {
         None
     }
 
+    // Ordered-map iteration has a deterministic ascending order in both
+    // Rust and the sorted-pair representation. Shared iteration cannot move
+    // out of the map, so copy Copy leaves bitwise and clone only standard
+    // structural containers whose clone is an inert snapshot. A handwritten
+    // Clone implementation would make that snapshot observable and stays
+    // unsupported.
+    fn ordered_snapshot_part(&self, part: Ty<'tcx>, access: String) -> Result<String, String> {
+        if self.program.types.is_copy(part) {
+            return Ok(access);
+        }
+        let clone_method = self
+            .tcx
+            .lang_items()
+            .clone_fn()
+            .ok_or("Clone::clone")?;
+        if !self.program.types.cloneable_data(part)
+            || self.handwritten_clone_in_tree(part, clone_method, 0, &mut HashSet::new())
+        {
+            return Err("ordered map iterator data".into());
+        }
+        Ok(format!("({access}).clone()"))
+    }
+
+    fn ordered_map_iter_source(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        op: &str,
+        before_args: bool,
+        setup: &mut Vec<String>,
+        steps: &mut Vec<String>,
+        item: &mut String,
+    ) -> Result<(String, bool), String> {
+        let ty = self.check.expr_ty(recv).peel_refs();
+        let Some((key, value)) = self.program.types.tree_map_parts(ty) else {
+            return Err("ordered map iterator receiver".into());
+        };
+        if wide_int(key) || !self.blood_ordered(key) {
+            return Err("ordered map iterator key".into());
+        }
+        let key_ty = self.ty(key)?;
+        let value_ty = self.ty(value)?;
+        let source = self.collection(recv, before_args, setup)?;
+        let n = recv.hir_id.local_id.as_u32();
+        let current = item.clone();
+        if op == "keys" {
+            let out = self.unique_local(format!("baTreeKey{n}"));
+            let part = self.ordered_snapshot_part(key, format!("{current}.0"))?;
+            steps.push(format!("let {out}: {key_ty} = {part}"));
+            *item = out;
+        } else if op == "values" {
+            let out = self.unique_local(format!("baTreeValue{n}"));
+            let part = self.ordered_snapshot_part(value, format!("{current}.1"))?;
+            steps.push(format!("let {out}: {value_ty} = {part}"));
+            *item = out;
+        } else {
+            let key_out = self.unique_local(format!("baTreeKey{n}"));
+            let value_out = self.unique_local(format!("baTreeValue{n}"));
+            let pair = self.unique_local(format!("baTreePair{n}"));
+            let key_part = self.ordered_snapshot_part(key, format!("{current}.0"))?;
+            let value_part = self.ordered_snapshot_part(value, format!("{current}.1"))?;
+            steps.push(format!("let {key_out}: {key_ty} = {key_part}"));
+            steps.push(format!("let {value_out}: {value_ty} = {value_part}"));
+            steps.push(format!("let {pair} = ({key_out}, {value_out})"));
+            *item = pair;
+        }
+        Ok((source, false))
+    }
+
     // Peel only compiler-resolved standard adapters. Preserve their order and
     // evaluate each map once, including when the following filter rejects it.
     pub(super) fn pipeline(
@@ -2205,6 +2273,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let base = self.path(recv, path)?;
                 let mode = if mutable { "mut " } else { "" };
                 return Ok((format!("{mode}{base}.{field}"), !mutable));
+            }
+            let tree_cursor = (matches!(op.as_str(), "iter" | "keys" | "values")
+                && self.tcx.trait_of_assoc(id).is_none())
+                || (op.as_str() == "into_iter"
+                    && self.tcx.trait_of_assoc(id).is_some_and(|tr| {
+                        self.tcx.is_diagnostic_item(sym::IntoIterator, tr)
+                    }));
+            if args.is_empty()
+                && tree_cursor
+                && !id.is_local()
+                && matches!(self.tcx.crate_name(id.krate).as_str(), "std" | "alloc" | "core")
+                && self.program.types.tree_map(ty)
+            {
+                let op = if op.as_str() == "into_iter" { "iter" } else { op.as_str() };
+                return self.ordered_map_iter_source(recv, op, before_args, setup, steps, item);
             }
             // Hash map and set iteration. Blood hash containers iterate their
             // key view directly; values are copied out through a lookup that
@@ -3473,6 +3556,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             let source = self.collection(x, before_args, setup)?;
             return Ok((format!("{mode}{source}"), mode.is_empty()));
+        }
+        // `for pair in &ordered_map` is the same ascending shared iteration
+        // as iter(); owned inert snapshots may use the same representation
+        // because consuming the detached copy is unobservable.
+        if self.program.types.tree_map(ty) {
+            return self.ordered_map_iter_source(x, "iter", before_args, setup, steps, item);
         }
         // `for pair in &map` and `for key in &set` iterate the container
         // through the shared IntoIterator impl without naming a method.

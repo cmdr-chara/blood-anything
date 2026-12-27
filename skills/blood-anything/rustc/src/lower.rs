@@ -13259,8 +13259,14 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             arm_condition = Some((format!("{pattern} => if ({guard})"), true));
                         } else {
                             // Blood guards permit pure reads only. The cases above
-                            // evaluate the guard as an ordinary if expression.
-                            if self.scalar_text_conversions != conversions {
+                            // evaluate the guard as an ordinary if expression. A
+                            // consuming operand is not a pure read even when the
+                            // Rust operand is Copy: Blood cannot backtrack that
+                            // move if the guard fails.
+                            if self.scalar_text_conversions != conversions
+                                || guard.split(|c: char| !(c == '_' || c.is_ascii_alphanumeric()))
+                                    .any(|word| word == "move")
+                            {
                                 return Err("match guard".into());
                             }
                             pattern = format!("{pattern} {joint} ({guard})");

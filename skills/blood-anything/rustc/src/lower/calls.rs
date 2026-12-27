@@ -2409,7 +2409,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // A custom Rust Ord implementation can reverse the natural ordering.
     // Only forward parameters with the same bound or use built-in scalar order.
     // Types whose `<` in Blood is the `Ord` Rust uses.
-    fn blood_ordered(&self, ty: Ty<'tcx>) -> bool {
+    pub(super) fn blood_ordered(&self, ty: Ty<'tcx>) -> bool {
         matches!(ty.kind(), ty::Param(p)
             if self.program.functions[&self.key].ordered.contains(&p.index))
             || ty.is_integral()
