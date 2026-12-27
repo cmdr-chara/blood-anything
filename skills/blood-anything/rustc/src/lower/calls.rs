@@ -3682,9 +3682,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             (target, None, None)
         };
-        // The base is evaluated before the bounds in Rust. Restricting it to
-        // a total, effect-free local path or field projection makes the
-        // helper's start/end/source evaluation order observably identical.
+        // Only form a mutable cut of a stable local place.
         if !self.local_field_place(base) {
             return Err("mutable array conversion source".into());
         }
@@ -3709,15 +3707,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         let base = self.expr(view.base)?;
         let count = view.count;
         let start = match view.start {
-            Some(start) => self.expr(start)?,
+            Some(start) => self.slice_bound(start)?,
             None => "0u64".into(),
         };
         let end = match view.end {
-            Some(end) => self.expr(end)?,
-            None => format!("{base}.len()"),
+            Some(end) => self.slice_bound(end)?,
+            None => String::new(),
         };
         Ok(Some(format!(
-            "baTryArrayMut({start}, {end}, {count}, mut {base})"
+            "baTryArrayMut({count}, mut {base}[{start}..{end}])"
         )))
     }
 
@@ -5971,6 +5969,64 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    // `bytemuck::cast_slice::<u8, u8>` is the identity view. Keep the
+    // typed receiver evaluation, but do not copy it: the Rust result remains
+    // tied to the same immutable input storage. Other element widths need a
+    // type-punned byte view, which Blood cannot represent as a borrowed slice.
+    fn pod_slice_byte_cast(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        id: DefId,
+        fn_args: ty::GenericArgsRef<'tcx>,
+        value: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let tcx = self.tcx;
+        if id.is_local()
+            || tcx.def_path_str(id) != "bytemuck::cast_slice"
+            || !verified_definition(
+                tcx,
+                id,
+                "BA_VERIFIED_BYTEMUCK",
+                "md5=d94d2a070fc71fa9aaa4de4c7c0b9c36",
+                "sha256=d4256f4efdfaf8ef19dbcef82777e740dcb9f3b78d44c3836fec611b26294cce",
+            )
+        {
+            return Ok(None);
+        }
+        let sig = tcx
+            .fn_sig(id)
+            .instantiate(tcx, fn_args)
+            .skip_normalization()
+            .skip_binder();
+        let [input] = sig.inputs() else {
+            return Err("pod byte cast input".into());
+        };
+        let ty::Ref(_, input_slice, hir::Mutability::Not) = *input.kind() else {
+            return Err("pod byte cast input".into());
+        };
+        let ty::Ref(_, output_slice, hir::Mutability::Not) = *sig.output().kind() else {
+            return Err("pod byte cast output".into());
+        };
+        let ty::Slice(element) = *input_slice.kind() else {
+            return Err("pod byte cast input".into());
+        };
+        let ty::Slice(output_element) = *output_slice.kind() else {
+            return Err("pod byte cast output".into());
+        };
+        let byte = |ty: Ty<'tcx>| matches!(ty.kind(), ty::Uint(ty::UintTy::U8));
+        if !byte(element)
+            || !byte(output_element)
+            || self.check.expr_ty(e).peel_refs() != output_slice
+        {
+            return Err("unsupported pod byte cast".into());
+        }
+        let source = self.unique_local(format!("baPodBytesSrc{}", e.hir_id.local_id.as_u32()));
+        Ok(Some(block(&[
+            format!("let {source}: {} = {}", self.ty(input_slice)?, self.expr(value)?),
+            source,
+        ])))
+    }
+
     pub(super) fn call(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -6176,6 +6232,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(code) = self.num_cast(e, id, generic_args.skip_binder(), value)
         {
             return code;
+        }
+        if let [value] = args
+            && matches!(fun.kind, E::Path(_))
+            && let Some(code) = self.pod_slice_byte_cast(e, id, generic_args.skip_binder(), value)?
+        {
+            return Ok(code);
         }
         if let [receiver, index] = args
             && let Some(code) = self.vec_index_edit(e, id, receiver, index)?
@@ -13127,6 +13189,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 _ => unreachable!(),
             };
             return Ok(format!("(({receiver}).{field}).clone()"));
+        }
+        if let Some(code) = self.vec_peekable_method(e, receiver, args, id, name)? {
+            return Ok(code);
         }
         if let Some(code) = self.sequence_cursor_constructor(e, receiver, args, id, name)? {
             return Ok(code);

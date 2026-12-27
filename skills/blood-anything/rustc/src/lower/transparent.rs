@@ -643,7 +643,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         // only that prefix to the concrete callee's mutable view variant.
         if let ty::Array(_, len) = self.check.expr_ty(expr).peel_refs().kind() {
             let count = array_len(self.tcx, *len).ok_or("associated buffer length")?;
-            return Ok(format!("baTryArrayMut(0u64, {count}, {count}, mut {base})"));
+            return Ok(format!("baTryArrayMut({count}, mut {base}[0u64..{count}])"));
         }
         Ok(format!("({base})[..]"))
     }
