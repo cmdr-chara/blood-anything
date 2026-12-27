@@ -4232,6 +4232,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         ) {
             return true;
         }
+        // Result-bearing Iterator::collect is lowered by the iterator module
+        // as a std.Result value, not as a call on the enclosing fail channel.
+        if matches!(expr.kind, E::MethodCall(..))
+            && self.iterator_method(expr, "collect")
+            && result_parts(self.tcx, self.check.expr_ty(expr)).is_some()
+        {
+            return true;
+        }
         let callee = match expr.kind {
             E::Call(fun, _) => match self.check.expr_ty(fun).kind() {
                 ty::FnDef(id, _) => Some(*id),

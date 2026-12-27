@@ -44,6 +44,205 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    fn try_desugar_operands(&self, expr: &'tcx Expr<'tcx>) -> Vec<Option<&'tcx Expr<'tcx>>> {
+        struct Scan<'tcx> {
+            tcx: TyCtxt<'tcx>,
+            operands: Vec<Option<&'tcx Expr<'tcx>>>,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for Scan<'tcx> {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                if let E::Match(head, _, MatchSource::TryDesugar(_)) = e.kind {
+                    self.operands.push(match head.kind {
+                        E::Call(_, [operand]) => Some(operand),
+                        _ => None,
+                    });
+                }
+                if let E::Closure(closure) = e.kind {
+                    self.visit_expr(self.tcx.hir_body(closure.body).value);
+                    return;
+                }
+                intravisit::walk_expr(self, e);
+            }
+        }
+        let mut scan = Scan { tcx: self.tcx, operands: Vec::new() };
+        intravisit::Visitor::visit_expr(&mut scan, expr);
+        scan.operands
+    }
+
+    fn only_plain_closure_captures(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        struct Scan<'a, 'b, 'tcx> {
+            lower: &'a Lower<'b, 'tcx>,
+            bad: bool,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for Scan<'_, '_, 'tcx> {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                if let E::Closure(closure) = e.kind {
+                    let lower = self.lower;
+                    let env = ty::TypingEnv::post_analysis(lower.tcx, lower.id);
+                    self.bad |= lower.tcx.closure_captures(closure.def_id).iter().any(|capture| {
+                        if matches!(
+                            capture.info.capture_kind,
+                            ty::UpvarCapture::ByRef(ty::BorrowKind::Mutable)
+                        ) {
+                            return true;
+                        }
+                        !lower
+                            .tcx
+                            .type_is_copy_modulo_regions(env, capture.place.base_ty)
+                            && !lower.program.types.cloneable_data(capture.place.base_ty)
+                    });
+                    self.visit_expr(lower.tcx.hir_body(closure.body).value);
+                    return;
+                }
+                intravisit::walk_expr(self, e);
+            }
+        }
+        let mut scan = Scan { lower: self, bad: false };
+        intravisit::Visitor::visit_expr(&mut scan, expr);
+        !scan.bad
+    }
+
+    fn type_contains_drop(&self, ty: Ty<'tcx>) -> bool {
+        ty.walk().filter_map(|arg| arg.as_type()).any(|part| {
+            matches!(part.kind(), ty::Adt(def, _) if def.has_dtor(self.tcx))
+        })
+    }
+
+    // When the collect expression itself is the operand of the enclosing
+    // function's `?`, an error propagated by a closure-local `?` has exactly
+    // the same externally visible control flow as producing that Err item:
+    // collection stops and the enclosing function returns immediately. The
+    // admitted iterator/captures carry no mutable or destructor state whose
+    // drop order this shortcut could skip. This proof is needed only because
+    // Blood has no closure-local early exit.
+    fn directly_propagated_result(&self, hir_id: hir::HirId) -> bool {
+        let mut parents = self.tcx.hir_parent_iter(hir_id);
+        let Some((_, hir::Node::Expr(branch_call))) = parents.next() else {
+            return false;
+        };
+        let E::Call(fun, [operand]) = branch_call.kind else {
+            return false;
+        };
+        if operand.hir_id != hir_id {
+            return false;
+        }
+        let E::Path(ref path) = fun.kind else {
+            return false;
+        };
+        let Res::Def(_, branch) = self.check.qpath_res(path, fun.hir_id) else {
+            return false;
+        };
+        if !self.tcx.is_lang_item(branch, crate::LangItem::TryTraitBranch) {
+            return false;
+        }
+        let Some((_, hir::Node::Expr(try_match))) = parents.next() else {
+            return false;
+        };
+        matches!(try_match.kind, E::Match(head, _, MatchSource::TryDesugar(_))
+            if head.hir_id == branch_call.hir_id)
+    }
+
+    // A guard such as `if cond { return value; }` at statement level is a
+    // closure-local early exit. Since the rest of the closure is unreachable
+    // when the guard fires, it is exactly the expression
+    // `if cond { value } else { continuation }`. Only simple sequential lets
+    // and a solitary return in the guard are rewritten; arbitrary control
+    // flow still stays blocked.
+    fn closure_guard_return(
+        &self,
+        stmt: &'tcx hir::Stmt<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)> {
+        let expr = match stmt.kind {
+            StmtKind::Expr(expr) | StmtKind::Semi(expr) => expr,
+            StmtKind::Let(_) | StmtKind::Item(_) => return None,
+        };
+        let E::If(cond, yes, None) = expr.kind else {
+            return None;
+        };
+        let E::Block(then, None) = yes.kind else {
+            return None;
+        };
+        let returned = if then.stmts.is_empty() {
+            then.expr?
+        } else if let [stmt] = then.stmts
+            && then.expr.is_none()
+        {
+            match stmt.kind {
+                StmtKind::Expr(expr) | StmtKind::Semi(expr) => expr,
+                StmtKind::Let(_) | StmtKind::Item(_) => return None,
+            }
+        } else {
+            return None;
+        };
+        let E::Ret(Some(value)) = returned.kind else {
+            return None;
+        };
+        Some((cond, value))
+    }
+
+    fn closure_simple_statements(
+        &mut self,
+        stmts: &'tcx [hir::Stmt<'tcx>],
+    ) -> Result<Vec<String>, String> {
+        let mut lines = Vec::new();
+        for stmt in stmts {
+            if let StmtKind::Expr(expr) | StmtKind::Semi(expr) = stmt.kind {
+                if !self.check.expr_ty(expr).is_unit() {
+                    return Err("iterator closure guard statement".into());
+                }
+                lines.push(self.expr(expr)?);
+                continue;
+            }
+            let StmtKind::Let(local) = stmt.kind else {
+                return Err("iterator closure guard statement".into());
+            };
+            if local.els.is_some() {
+                return Err("iterator closure guard let else".into());
+            }
+            let Some(init) = local.init else {
+                return Err("iterator closure guard uninitialized let".into());
+            };
+            let ty = self.check.pat_ty(local.pat);
+            let value = self.direct_value(init)?;
+            let base = self.unique_local(format!(
+                "baClosureInit{}",
+                init.hir_id.local_id.as_u32()
+            ));
+            lines.push(format!("let {base}: {} = {value}", self.ty(ty)?));
+            self.bind_pattern(local.pat, &base, &mut lines)?;
+        }
+        Ok(lines)
+    }
+
+    fn closure_guard_value_parts(
+        &mut self,
+        stmts: &'tcx [hir::Stmt<'tcx>],
+        tail: Option<&'tcx Expr<'tcx>>,
+    ) -> Code {
+        for (index, stmt) in stmts.iter().enumerate() {
+            let Some((cond, returned)) = self.closure_guard_return(stmt) else {
+                continue;
+            };
+            let mut lines = self.closure_simple_statements(&stmts[..index])?;
+            let cond = self.expr(cond)?;
+            let yes = self.direct_value(returned)?;
+            let no = self.closure_guard_value_parts(&stmts[index + 1..], tail)?;
+            lines.push(format!("if {cond} {{ {yes} }} else {{ {no} }}"));
+            return Ok(block(&lines));
+        }
+        let mut lines = self.closure_simple_statements(stmts)?;
+        if let Some(tail) = tail {
+            lines.push(self.direct_value(tail)?);
+        }
+        Ok(block(&lines))
+    }
+
+    fn closure_has_guard_return(&self, b: &'tcx hir::Block<'tcx>) -> bool {
+        b.stmts
+            .iter()
+            .any(|stmt| self.closure_guard_return(stmt).is_some())
+    }
+
     pub(crate) fn bind_pattern(
         &mut self,
         pat: &'tcx Pat<'tcx>,
@@ -564,7 +763,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let previous = self.in_closure;
         self.in_closure = true;
-        let result = self.expr(body.value);
+        let result = if let E::Block(closure_block, None) = body.value.kind
+            && self.closure_has_guard_return(closure_block)
+        {
+            self.closure_guard_value_parts(closure_block.stmts, closure_block.expr)
+        } else {
+            self.expr(body.value)
+        };
         self.in_closure = previous;
         self.bindings = outer;
         if locals.is_empty() {
@@ -4533,6 +4738,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut acc_ty = ty.clone();
         let mut collect_wrap = None;
         let mut collect_string_result = None;
+        let mut collect_vec_result = None;
         let mut captures = Vec::new();
         let (init, update) = match (name, args) {
             // Rust's floating-point Sum preserves -0.0 for empty iterators.
@@ -4809,9 +5015,18 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 let ty::Adt(def, args) = self.check.expr_ty(e).kind() else {
                     return Err("collect target".into());
                 };
+                let vec_result_element = match result_parts(self.tcx, out).map(|pair| pair.0).map(|ty| ty.kind()) {
+                    Some(ty::Adt(vec_def, vec_args))
+                        if self.tcx.is_diagnostic_item(sym::Vec, vec_def.did()) =>
+                    {
+                        Some(vec_args.type_at(0))
+                    }
+                    _ => None,
+                };
                 if let Some((collected, error_ty)) = result_parts(self.tcx, out)
-                    && matches!(collected.kind(), ty::Adt(string_def, _)
+                    && (matches!(collected.kind(), ty::Adt(string_def, _)
                         if self.tcx.is_lang_item(string_def.did(), crate::LangItem::String))
+                        || vec_result_element.is_some())
                 {
                     // Result::from_iter short-circuits on the first Err and
                     // does not consume later items. The tuple accumulator keeps
@@ -4839,20 +5054,71 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     let Some((piece, item_error)) = result_parts(self.tcx, element) else {
                         return Err("collect result item".into());
                     };
-                    if item_error != error_ty || !piece.peel_refs().is_char() {
+                    if item_error != error_ty {
                         return Err("collect result item".into());
                     }
+                    let try_operands = self.try_desugar_operands(recv);
+                    if !try_operands.is_empty() {
+                        let outer = normalized_signature(self.tcx, self.key)?.output();
+                        let outer_error = result_parts(self.tcx, outer).map(|pair| pair.1);
+                        let erased_error = self.tcx.erase_and_anonymize_regions(error_ty);
+                        let same_error = outer_error
+                            .map(|ty| self.tcx.erase_and_anonymize_regions(ty))
+                            == Some(erased_error);
+                        let unchanged = try_operands.iter().all(|operand| {
+                            operand.is_some_and(|operand| {
+                                result_parts(self.tcx, self.check.expr_ty(operand))
+                                    .map(|pair| self.tcx.erase_and_anonymize_regions(pair.1))
+                                    == Some(erased_error)
+                            })
+                        });
+                        if !same_error
+                            || !unchanged
+                            || !self.only_plain_closure_captures(recv)
+                            || self.type_contains_drop(self.check.expr_ty(recv))
+                            || !self.directly_propagated_result(e.hir_id)
+                        {
+                            return Err("collect result closure propagation".into());
+                        }
+                    }
                     let error_blood = self.ty(error_ty)?;
-                    acc_ty = format!("(str, Option<{error_blood}>)");
-                    collect_string_result = Some(error_blood.clone());
                     let piece_name = self.unique_local(format!("baCollectPiece{n}"));
                     let error_name = self.unique_local(format!("baCollectError{n}"));
-                    (
-                        format!("(\"\", Option<{error_blood}>.None)"),
-                        format!(
-                            "match {item} {{ .Ok({piece_name}) => std.text.push_scalar(mut {acc}.0, {piece_name}), .Err({error_name}) => {{{acc} = (({acc}.0).clone(), Option<{error_blood}>.Some({error_name}))\n    break\n}} }}"
-                        ),
-                    )
+                    let failure = format!("{{{acc} = (({acc}.0).clone(), Option<{error_blood}>.Some({error_name}))\n    break\n}}");
+                    if let Some(vec_element) = vec_result_element {
+                        if vec_element != piece
+                            || piece.walk().any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))
+                            || (!self.plain_copy_data(piece) && !self.program.types.cloneable_data(piece))
+                        {
+                            return Err("collect result item".into());
+                        }
+                        let piece_blood = self.ty(piece)?;
+                        acc_ty = format!("(Vec<{piece_blood}>, Option<{error_blood}>)");
+                        collect_vec_result = Some((error_blood.clone(), piece_blood));
+                        let push = if piece.is_numeric() || piece.is_bool() || piece.is_char() {
+                            format!("{acc}.0.push({piece_name})")
+                        } else {
+                            format!("{acc}.0.push(move {piece_name})")
+                        };
+                        (
+                            format!("([], Option<{error_blood}>.None)"),
+                            format!(
+                                "match {item} {{ .Ok({piece_name}) => {push}, .Err({error_name}) => {failure} }}"
+                            ),
+                        )
+                    } else {
+                        if !piece.peel_refs().is_char() {
+                            return Err("collect result item".into());
+                        }
+                        acc_ty = format!("(str, Option<{error_blood}>)");
+                        collect_string_result = Some(error_blood.clone());
+                        (
+                            format!("(\"\", Option<{error_blood}>.None)"),
+                            format!(
+                                "match {item} {{ .Ok({piece_name}) => std.text.push_scalar(mut {acc}.0, {piece_name}), .Err({error_name}) => {failure} }}"
+                            ),
+                        )
+                    }
                 } else if self.tcx.is_lang_item(def.did(), crate::LangItem::String) {
                     // String also implements FromIterator for strings and
                     // string slices. Only char items are Unicode scalars.
@@ -5025,6 +5291,10 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             format!(
                 "match move {acc} {{ (baCollectText, .Some(baCollectFailure)) => std.Result<str, {error_blood}>.Err(baCollectFailure), (baCollectText, .None) => std.Result<str, {error_blood}>.Ok(baCollectText) }}"
             )
+        } else if let Some((error_blood, piece_blood)) = collect_vec_result.as_ref() {
+            format!(
+                "match move {acc} {{ (baCollectValues, .Some(baCollectFailure)) => std.Result<Vec<{piece_blood}>, {error_blood}>.Err(baCollectFailure), (baCollectValues, .None) => std.Result<Vec<{piece_blood}>, {error_blood}>.Ok(baCollectValues) }}"
+            )
         } else {
             acc
         };
@@ -5033,7 +5303,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         } else {
             setup.extend([format!("for {binder} in {source} {}", block(&steps)), result]);
         }
-        if collect_string_result.is_some() {
+        if collect_string_result.is_some() || collect_vec_result.is_some() {
             self.std_results.insert(e.hir_id);
         }
         Ok(block(&setup))
