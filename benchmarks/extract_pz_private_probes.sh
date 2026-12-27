@@ -40,3 +40,13 @@ grep -q '^pub enum TargetKind' "$out/pass_target_extracted.rs"
 grep -q '^pub enum PassTarget' "$out/pass_target_extracted.rs"
 grep -q '^impl PassTarget' "$out/pass_target_extracted.rs"
 grep -q 'PassTarget::Sky(..)' "$out/pass_target_extracted.rs"
+
+# Extract CameraFrame with its derives so the probe can call its private selector.
+awk '
+    /^pub struct CameraFrame \{/ { print previous; copy = 1 }
+    /^impl CameraFrame \{/ { copy = 1 }
+    copy { print }
+    /^}/ { copy = 0 }
+    { previous = $0 }
+' "$crates/pz-world-render/src/hud_camera.rs" > "$out/camera_frame_extracted.rs"
+grep -q 'fn camera(&self, player: usize)' "$out/camera_frame_extracted.rs"

@@ -2637,10 +2637,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
                         let inner = recv_item(self.tcx, env, self.check.expr_ty(recv))
                             .ok_or("flatten item")?;
-                        if !inner.ty_adt_def().is_some_and(|def| {
-                            self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
-                        }) || !self.plain_copy_data(inner)
-                        {
+                        // Flattening &Option<T> yields &T. Blood can snapshot the
+                        // payload only if it has no interior mutation or shared cycle.
+                        let types = &self.program.types;
+                        let supported = match *inner.kind() {
+                            ty::Ref(_, option, hir::Mutability::Not) => types
+                                .option_payload(option)
+                                .is_some_and(|ty| types.snapshot_cloneable_data(ty)),
+                            _ => types.option_payload(inner).is_some() && self.plain_copy_data(inner),
+                        };
+                        if !supported {
                             return Err("flatten item".into());
                         }
                         let flat =
