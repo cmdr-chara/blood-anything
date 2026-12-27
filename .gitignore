@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 .blood/
 .blood-anything/
+.*.ba-link.json
 examples/line-count/original
 examples/line-count/candidate
 .DS_Store

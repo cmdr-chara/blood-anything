@@ -125,6 +125,25 @@ PHP, Perl and Lua reject map arguments. Their byte strings lack a distinct binar
 
 For another runtime pass a JSON file such as `{"argv":["java","Probe"]}` as the source. The command runs directly in that file's directory, receives `{"function":"width","args":["é",2]}` on stdin and writes one reply to stdout. Omitted stdout defaults to empty. Omitted stderr comes from the process. Supply either the encoded stderr field or actual stderr. Exit successfully for a represented exception and fail the process for a broken adapter.
 
+## Switch a caller and roll back
+
+Use a verified worker with a pure Python function or a Node.js 24+ named ES module function. Start with a shadow comparison.
+
+```sh
+echo 'def width(s, n): return len(s) + n' > caller.py
+python3 "$BA" activate caller.py width ruby-port --cases widths.json --shadow
+python3 -c 'from caller import width; print(width("é", 2))'
+python3 "$BA" restore caller.py
+echo 'export function width(s, n) { return Buffer.byteLength(s) + n; }' > caller.mjs
+python3 "$BA" activate caller.mjs width go-port --cases widths.json
+node --input-type=module -e 'import {width} from "./caller.mjs"; console.log(width("é", 2))'
+python3 "$BA" restore caller.mjs
+```
+
+Activation checks the executable digest and compares both the existing and generated functions with the worker before replacing the file. Each live call checks the digest and starts a subprocess. Shadow mode returns the original result and logs a mismatch or worker failure on stderr. Active mode returns the worker result. Only supplied rows are verified.
+
+Use one synchronous top-level def or export function per switch with simple parameters and no defaults, decorators, recursion or side effects. Reserve names starting with `_ba_`. Keep the worker at the same relative path. The hidden sibling `.NAME.ba-link.json` contains the original source. Keep it private until restoration. Restore before switching modes. Restoration checks both digests and refuses to overwrite subsequent edits.
+
 ## Call the worker from Node.js
 
 The comparison streams all rows to one Blood process. Export checks the executable digest and packages the executable, report and binding for the same platform. Each session starts `run --serve` once. A request contains space-separated signed decimal integers and a newline. Each reply contains a Boolean or integer followed by a newline.
