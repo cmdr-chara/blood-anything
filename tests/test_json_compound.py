@@ -253,6 +253,69 @@ test "{trait} retry after failure {fail_at}" {{
 """
 
 
+def generate_byte_arrays(oracle):
+    source = RUST_SINK + r"""
+fn check<F: serde_json::ser::Formatter + Default>(pretty: bool, data: &[u8]) {
+    for fail_at in 0..=24 {
+        let mut sink = Sink { fail_at, ..Default::default() };
+        let mut s = serde_json::Serializer::with_formatter(&mut sink, F::default());
+        let result = s.serialize_bytes(data);
+        if let Err(e) = &result {
+            assert_eq!(e.io_error_kind(), Some(io::ErrorKind::BrokenPipe));
+        } else if fail_at != 0 {
+            break;
+        }
+        // The same PrettyFormatter may retain an unfinished indentation level.
+        s.serialize_bytes(&[7]).unwrap();
+        println!("{} {} {} {} {} {:?}", pretty, data.len(), fail_at,
+                 result.is_err(), sink.calls, sink.bytes);
+    }
+}
+fn main() {
+    for data in [&[][..], &[0, 10, 255][..]] {
+        check::<serde_json::ser::CompactFormatter>(false, data);
+        check::<serde_json::ser::PrettyFormatter>(true, data);
+    }
+}
+"""
+    (oracle / "src/main.rs").write_text(source)
+    rows = subprocess.check_output(["cargo", "run", "--quiet"], cwd=oracle, text=True)
+    for row in rows.splitlines():
+        pretty, length, fail_at, failed, calls, data = row.split(" ", 5)
+        fmt = "PrettyFormatter" if pretty == "true" else "CompactFormatter"
+        init = "ser__PrettyFormatter__a__new()" if pretty == "true" else "CompactFormatter {}"
+        values = "" if length == "0" else "0u8, 10u8, 255u8"
+        expected = ", ".join(f"{b}u8" for b in json.loads(data))
+        types = f"Sink, {fmt}, BaWitness<{fmt}, Sink>"
+        default = f"write_byte_array<{fmt}, Sink, BaWitness<{fmt}, Sink>>"
+        caller = f"__a_mut_ser__Serializer_W__F__serialize_bytes<{types}>"
+        yield f"""
+test "bytes {fmt} length {length} failure {fail_at}" {{
+    let data: Vec<u8> = [{values}]
+    let retryData: Vec<u8> = [7u8]
+    let expected: Vec<u8> = [{expected}]
+    let sink = Sink {{ bytes: [], calls: 0, fail_at: {fail_at} }}
+    let formatter = {init}
+    let direct = (try {default}(mut formatter, mut sink, data)).ok().is_none()
+    assert direct == {failed}
+    assert (try {default}(mut formatter, mut sink, retryData)).ok().is_some()
+    assert sink.calls == {calls}
+    assert sink.bytes == expected
+    let s = Serializer<Sink, {fmt}> {{
+        writer: Sink {{ bytes: [], calls: 0, fail_at: {fail_at} }},
+        formatter: {init}
+    }}
+    let failed = match (try {caller}(mut s, data)) {{
+        .Ok(_) => false, .Err(e) => {{ assert checkError(e.value); true }}
+    }}
+    assert failed == {failed}
+    assert (try {caller}(mut s, retryData)).ok().is_some()
+    assert s.writer.calls == {calls}
+    assert s.writer.bytes == expected
+}}
+"""
+
+
 def generate_direct_loans(oracle):
     source = RUST_SINK + r"""
 use serde::ser::SerializeMap;
@@ -432,6 +495,7 @@ pub fn ignored<T>(loan: &mut Loan<'_>, value: &T) -> Result<(), u8> {
             )
             tests = "".join(generate_tests(oracle)) + "".join(generate_updates(oracle))
             tests += "".join(generate_direct_loans(oracle))
+            tests += "".join(generate_byte_arrays(oracle))
             (port / "compound.blood").write_text(tests)
             result = subprocess.run(["blood", "--db", str(root / "db"), "test", "--engine", "native", "compound.blood"],
                                     cwd=port, capture_output=True, text=True,

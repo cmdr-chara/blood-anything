@@ -3247,12 +3247,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             values.push(format!("move {}", self.program.functions[&self.key].params[1].0));
         }
         if !function.state_methods.is_empty() || !function.loan_operations.is_empty() {
-            if !(function.state_input || function.state_output) {
+            let declared = if function.state_input || function.state_output {
+                function.generics.iter()
+                    .map(|param| param.split(':').next().unwrap())
+                    .collect::<Vec<_>>().join(", ")
+            } else if let Some(site) = instantiation
+                && self.propagation_edges.borrow().contains(&(key.id, site))
+            {
+                state_methods::dispatch_arguments(self.program, key, site)
+                    .ok_or("unproven default witness substitution")?
+            } else {
                 return Err("unproven direct loan witness forwarding".into());
-            }
-            let declared = function.generics.iter()
-                .map(|param| param.split(':').next().unwrap())
-                .collect::<Vec<_>>().join(", ");
+            };
             if generic_suffix != format!("<{declared}>") {
                 return Err("non-identity state dispatch substitution".into());
             }

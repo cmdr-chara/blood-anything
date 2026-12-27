@@ -44,7 +44,69 @@ pub(crate) struct StateMethod {
     flag: bool,
 }
 
+// Rebind the two arguments of an inherited default on a generic receiver.
+// Concrete calls still require a specialization verified by rustc.
+fn method_arguments(site: ty::GenericArgsRef<'_>) -> Option<String> {
+    if site.len() != 2 || site.types().count() != 2 {
+        return None;
+    }
+    let (ty::Param(f), ty::Param(w)) = (site.type_at(0).kind(), site.type_at(1).kind()) else {
+        return None;
+    };
+    Some(format!(
+        "{}, {}",
+        type_param_name(f.name, f.index),
+        type_param_name(w.name, w.index)
+    ))
+}
+
+pub(super) fn dispatch_arguments<'tcx>(
+    program: &Program<'tcx>,
+    key: Key<'tcx>,
+    site: ty::GenericArgsRef<'tcx>,
+) -> Option<String> {
+    let target = program.functions.get(&key)?;
+    if !key.is_original()
+        || target.state_input
+        || target.state_output
+        || !target.loan_operations.is_empty()
+        || target.state_methods.is_empty()
+    {
+        return None;
+    }
+    let tcx = program.types.tcx;
+    let owner = tcx.trait_of_assoc(key.id)?;
+    let declared = method_arguments(ty::GenericArgs::identity_for_item(tcx, key.id))?;
+    if target.state_methods.iter().any(|(bound, method)| {
+        method.owner != owner || *bound != format!("{}<{declared}>", method.name)
+    }) {
+        return None;
+    }
+    method_arguments(site)
+}
+
 impl<'tcx> Lower<'_, 'tcx> {
+    // A default can call another overridable method on the same Self and
+    // writer. Bind those operations to the same witness at every call.
+    pub(super) fn default_state_dispatch(
+        &self,
+        owner: DefId,
+        site: ty::GenericArgsRef<'tcx>,
+    ) -> bool {
+        self.key.is_original()
+            && self.tcx.trait_of_assoc(self.id) == Some(owner)
+            && self.tcx.generics_of(self.id).count() == 2
+            && site == ty::GenericArgs::identity_for_item(self.tcx, self.id)
+            && self.program.functions[&self.key]
+                .effects
+                .mutable
+                .contains(&0)
+            && self.program.functions[&self.key]
+                .effects
+                .mutable
+                .contains(&1)
+    }
+
     // A method on an exclusive loan (or its single-field owner) can pass
     // it to a dependency operation directly without splitting a state tag.
     pub(super) fn direct_loan_method(&self) -> bool {
@@ -198,18 +260,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("unsupported state method signature".into());
         }
-        let (ty::Param(f), ty::Param(w)) = (site.type_at(0).kind(), site.type_at(1).kind()) else {
-            return Err("indirect state method parameters".into());
-        };
-        let receiver = type_param_name(f.name, f.index);
-        let writer = type_param_name(w.name, w.index);
+        let parameters = method_arguments(site).ok_or("indirect state method parameters")?;
         let default = self
             .program
             .functions
             .get(&Key::original(method))
             .ok_or("missing method default")?;
         let name = format!("BaMethod_{}", default.name);
-        let bound = format!("{name}<{receiver}, {writer}>");
+        let bound = format!("{name}<{parameters}>");
         let result = format!("std.Result<(), {}>", self.ty(error)?);
         let mut values = Vec::new();
         for (index, arg) in args.iter().enumerate() {
@@ -232,6 +290,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 values.push(format!("mut {}", self.expr(arg)?));
             } else if matches!(arg.kind, E::Lit(_))
+                || (self.check.expr_ty(arg).is_bool() && self.expr_local(arg).is_some())
                 || matches!(arg.kind, E::Binary(op, left, right) if op.node == hir::BinOpKind::Eq
                     && matches!(left.kind, E::Unary(UnOp::Deref, inner) if self.check.expr_ty(inner).is_ref()
                         && matches!(inner.kind,E::Path(_)))
@@ -258,9 +317,36 @@ impl<'tcx> Lower<'_, 'tcx> {
 
 // Split loans may only be forwarded with the same referent. Restrict these
 // edges to identical generic declarations so the witness remains in scope.
-pub(crate) fn propagate_state_methods<'tcx>(program: &mut Program<'tcx>, ids: &[Key<'tcx>]) {
+pub(crate) fn propagate_state_methods<'tcx>(
+    program: &mut Program<'tcx>,
+    ids: &[Key<'tcx>],
+    edges: &[(Key<'tcx>, Key<'tcx>, ty::GenericArgsRef<'tcx>)],
+) {
     loop {
         let mut changed = false;
+        for &(caller, callee, site) in edges {
+            let Some(args) = dispatch_arguments(program, callee, site) else {
+                continue;
+            };
+            let target = &program.functions[&callee];
+            if target.todo.is_some()
+                || !program.functions[&caller]
+                    .calls
+                    .iter()
+                    .any(|call| call.target == callee)
+            {
+                continue;
+            }
+            let methods = target
+                .state_methods
+                .values()
+                .map(|method| (format!("{}<{args}>", method.name), method.clone()))
+                .collect::<Vec<_>>();
+            let f = program.functions.get_mut(&caller).unwrap();
+            let old = f.state_methods.len();
+            f.state_methods.extend(methods);
+            changed |= old != f.state_methods.len();
+        }
         for &key in ids {
             let function = &program.functions[&key];
             if function.todo.is_some() || !(function.state_input || function.state_output) {
@@ -271,7 +357,9 @@ pub(crate) fn propagate_state_methods<'tcx>(program: &mut Program<'tcx>, ids: &[
             let mut required = Vec::new();
             for call in &function.calls {
                 let callee = &program.functions[&call.target];
-                methods.extend(callee.state_methods.clone());
+                if callee.state_input || callee.state_output {
+                    methods.extend(callee.state_methods.clone());
+                }
                 if callee.state_mut {
                     for declaration in &callee.generics {
                         if let Some((name, _)) = declaration.split_once(':')

@@ -6849,7 +6849,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     }
 
     program.propagate(&ids);
-    crate::lower::propagate_state_methods(&mut program, &ids);
+    crate::lower::propagate_state_methods(&mut program, &ids, &edge_list);
     // Blood treats a declaration named main as a program root. A translated
     // library function that takes an injected service must instead be callable
     // under a provider. Rename before regenerating the calls below.
