@@ -1,5 +1,6 @@
 mod atomic;
 mod byte_cursor;
+mod byte_search;
 pub(crate) use atomic::atomic_store_wrapper;
 mod calls;
 mod clock;

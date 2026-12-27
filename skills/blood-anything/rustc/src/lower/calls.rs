@@ -5276,131 +5276,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             let recv = self.expr(arg)?;
             return self.unwrap_option_call(self.check.expr_ty(e), &recv, false);
         }
-        if let [needle, haystack] = args
-            && !id.is_local()
-            && tcx.crate_name(id.krate).as_str() == "memchr"
-            && tcx.def_path_str(id) == "memchr::memchr"
-            && self.check.expr_ty_adjusted(needle) == tcx.types.u8
-            && let ty::Ref(_, slice, hir::Mutability::Not) =
-                *self.check.expr_ty_adjusted(haystack).kind()
-            && matches!(*slice.kind(), ty::Slice(element) if element == tcx.types.u8)
-            && let ty::Adt(def, params) = self.check.expr_ty(e).kind()
-            && tcx.is_lang_item(def.did(), LangItem::Option)
-            && params.type_at(0).is_usize()
-        {
-            // Evaluate both arguments exactly once, even for an empty slice.
-            let suffix = e.hir_id.local_id.as_u32();
-            let byte = self.unique_local(format!("baNeedle{suffix}"));
-            let bytes = format!("baBytes{suffix}");
-            let index = format!("baIndex{suffix}");
-            let found = format!("baFound{suffix}");
-            let hit = block(&[format!("{found} = .Some({index})"), "break".into()]);
-            let search = block(&[format!("if {bytes}[{index}] == {byte} {hit}")]);
-            return Ok(block(&[
-                format!("let {byte}: u8 = {}", self.expr(needle)?),
-                format!("let {bytes}: [u8] = {}", self.expr(haystack)?),
-                format!("let {found}: Option<u64> = .None"),
-                format!("for {index} in 0u64..{bytes}.len() {search}"),
-                found,
-            ]));
-        }
-        if let [needle, haystack] = args
-            && !id.is_local()
-            && tcx.crate_name(id.krate).as_str() == "memchr"
-            && tcx.def_path_str(id) == "memchr::memchr_iter"
-            && self.check.expr_ty_adjusted(needle) == tcx.types.u8
-            && let ty::Ref(_, slice, hir::Mutability::Not) =
-                *self.check.expr_ty_adjusted(haystack).kind()
-            && matches!(*slice.kind(), ty::Slice(element) if element == tcx.types.u8)
-            && matches!(
-                self.check.expr_ty(e).kind(),
-                ty::Adt(def, _)
-                    if tcx.crate_name(def.did().krate).as_str() == "memchr"
-                        && tcx.item_name(def.did()).as_str() == "Memchr"
-            )
-        {
-            // The adapter is lazy in Rust. Materializing its finite positions is
-            // unobservable because the input slice is immutable and every scan
-            // terminates; ordering and multiplicity are preserved exactly.
-            let suffix = e.hir_id.local_id.as_u32();
-            let byte = self.unique_local(format!("baNeedle{suffix}"));
-            let bytes = format!("baBytes{suffix}");
-            let index = format!("baIndex{suffix}");
-            let positions = format!("baPositions{suffix}");
-            let push = block(&[format!("{positions}.push({index})")]);
-            let search = block(&[format!("if {bytes}[{index}] == {byte} {push}")]);
-            return Ok(block(&[
-                format!("let {byte}: u8 = {}", self.expr(needle)?),
-                format!("let {bytes}: [u8] = {}", self.expr(haystack)?),
-                format!("let {positions}: Vec<u64> = []"),
-                format!("for {index} in 0u64..{bytes}.len() {search}"),
-                positions,
-            ]));
-        }
-        if let [needle, haystack] = args
-            && !id.is_local()
-            && tcx.crate_name(id.krate).as_str() == "memchr"
-            && tcx.def_path_str(id) == "memchr::memrchr"
-            && self.check.expr_ty_adjusted(needle) == tcx.types.u8
-            && let ty::Ref(_, slice, hir::Mutability::Not) =
-                *self.check.expr_ty_adjusted(haystack).kind()
-            && matches!(*slice.kind(), ty::Slice(element) if element == tcx.types.u8)
-            && let ty::Adt(def, params) = self.check.expr_ty(e).kind()
-            && tcx.is_lang_item(def.did(), LangItem::Option)
-            && params.type_at(0).is_usize()
-        {
-            // Evaluate both arguments once in source order, then scan backward.
-            let suffix = e.hir_id.local_id.as_u32();
-            let byte = self.unique_local(format!("baNeedle{suffix}"));
-            let bytes = format!("baBytes{suffix}");
-            let index = format!("baRevIndex{suffix}");
-            let found = format!("baFound{suffix}");
-            let hit = block(&[format!("{found} = .Some({index})"), "break".into()]);
-            let step = block(&[
-                format!("{index} = {index} - 1u64"),
-                format!("if {bytes}[{index}] == {byte} {hit}"),
-            ]);
-            return Ok(block(&[
-                format!("let {byte}: u8 = {}", self.expr(needle)?),
-                format!("let {bytes}: [u8] = {}", self.expr(haystack)?),
-                format!("let {found}: Option<u64> = .None"),
-                format!("let {index}: u64 = {bytes}.len()"),
-                format!("while {index} != 0u64 {step}"),
-                found,
-            ]));
-        }
-        if let [needle1, needle2, haystack] = args
-            && !id.is_local()
-            && tcx.crate_name(id.krate).as_str() == "memchr"
-            && tcx.def_path_str(id) == "memchr::memchr2"
-            && self.check.expr_ty_adjusted(needle1) == tcx.types.u8
-            && self.check.expr_ty_adjusted(needle2) == tcx.types.u8
-            && let ty::Ref(_, slice, hir::Mutability::Not) =
-                *self.check.expr_ty_adjusted(haystack).kind()
-            && matches!(*slice.kind(), ty::Slice(element) if element == tcx.types.u8)
-            && let ty::Adt(def, params) = self.check.expr_ty(e).kind()
-            && tcx.is_lang_item(def.did(), LangItem::Option)
-            && params.type_at(0).is_usize()
-        {
-            // Evaluate all arguments once in source order, then scan forward.
-            let suffix = e.hir_id.local_id.as_u32();
-            let byte1 = self.unique_local(format!("baNeedleA{suffix}"));
-            let byte2 = self.unique_local(format!("baNeedleB{suffix}"));
-            let bytes = format!("baBytes{suffix}");
-            let index = format!("baIndex{suffix}");
-            let found = format!("baFound{suffix}");
-            let hit = block(&[format!("{found} = .Some({index})"), "break".into()]);
-            let search = block(&[format!(
-                "if {bytes}[{index}] == {byte1} || {bytes}[{index}] == {byte2} {hit}"
-            )]);
-            return Ok(block(&[
-                format!("let {byte1}: u8 = {}", self.expr(needle1)?),
-                format!("let {byte2}: u8 = {}", self.expr(needle2)?),
-                format!("let {bytes}: [u8] = {}", self.expr(haystack)?),
-                format!("let {found}: Option<u64> = .None"),
-                format!("for {index} in 0u64..{bytes}.len() {search}"),
-                found,
-            ]));
+        if let Some(search) = self.byte_search(e, fun, args, false)? {
+            return Ok(search);
         }
         if args.is_empty()
             && !id.is_local()
@@ -9297,20 +9174,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.bound_callback(index, args);
         }
         if args.is_empty()
-            && self
-                .check
-                .type_dependent_def_id(e.hir_id)
-                .is_some_and(|mid| self.tcx.item_name(mid).as_str() == "count")
-            && matches!(
-                self.check.expr_ty_adjusted(receiver).peel_refs().kind(),
-                ty::Adt(def, _)
-                    if self.tcx.crate_name(def.did().krate).as_str() == "memchr"
-                        && self.tcx.item_name(def.did()).as_str() == "Memchr"
-            )
+            && let Some(count) = self.byte_search_count(e, receiver)?
         {
-            // The iterator adapter is represented by its finite ordered position list.
-            let iter = self.expr(receiver)?;
-            return Ok(format!("({iter}).len()"));
+            return Ok(count);
         }
         if self
             .check

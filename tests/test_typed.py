@@ -2782,21 +2782,10 @@ pub fn negative_zero() -> u32 { f32::to_bits(-0.0) }
         subprocess.run(["blood", "test"], cwd=port, check=True)
 
     def test_byte_search_evaluates_arguments_once_in_order(self):
-        # An offline Cargo fixture with the dependency's public API.
-        dependency = self.root / "memchr"
-        dependency.mkdir()
-        (dependency / "Cargo.toml").write_text(
-            '[package]\nname="memchr"\nversion="2.8.4"\nedition="2021"\n[lib]\npath="lib.rs"\n'
-        )
-        (dependency / "lib.rs").write_text("""
-pub fn memchr(needle: u8, bytes: &[u8]) -> Option<usize> {
-    bytes.iter().position(|&byte| byte == needle)
-}
-""")
         manifest = self.root / "Cargo.toml"
         manifest.write_text(
             '[package]\nname="search"\nversion="0.1.0"\nedition="2021"\n[lib]\npath="lib.rs"\n'
-            '[dependencies]\nmemchr={path="memchr"}\n'
+            '[dependencies]\nmemchr="=2.8.4"\n'
         )
         (self.root / "lib.rs").write_text("""
 pub fn lookup(bytes: &[u8]) -> usize {
