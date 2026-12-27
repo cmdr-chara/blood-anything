@@ -75,3 +75,11 @@ grep -q 'fn create_default_skeleton(&mut self, n: usize)' "$out/pose_extracted.r
 
 sed -n '/^fn split_lines(/,/^}/p' "$crates/pz-lua-api/src/bind_misc.rs" > "$out/split_lines_extracted.rs"
 grep -q '^fn split_lines(' "$out/split_lines_extracted.rs"
+# Extract the private float caller verbatim. It is package-private because
+# joypad configuration files use Java's String.valueOf(float) spelling.
+awk '
+    /^fn java_float\(v: f32\) -> String \{/ { copy = 1 }
+    copy { print }
+    copy && /^}/ { exit }
+' "$crates/pz-input/src/controller.rs" > "$out/input_java_float_extracted.rs"
+grep -q '^fn java_float(v: f32)' "$out/input_java_float_extracted.rs"
