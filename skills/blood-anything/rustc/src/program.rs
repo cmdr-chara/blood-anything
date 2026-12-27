@@ -6798,7 +6798,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     // call sites with final effects before committing any generated body.
     let mut bodies = HashMap::new();
     let mut loan_operations = BTreeMap::new();
-    let mut loan_targets = HashSet::new();
+    let mut loan_bounds = HashMap::<Key<'_>, Vec<(String, String)>>::new();
+    let mut loan_forwards = HashMap::new();
+    let mut generic_calls = Vec::new();
     for &id in &ids {
         if program.functions[&id].todo.is_none() {
             let (initial_body, initial_lower) = program.body(id);
@@ -6806,6 +6808,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let mut lowered = initial_body;
             let mut final_operations = initial_lower.operations;
             let mut final_loans = initial_lower.loan_operations;
+            let mut forward = initial_lower.loan_forward;
+            let mut calls = initial_lower.calls;
             let mut final_concrete_witnesses = initial_lower.concrete_witnesses;
             if lowered.is_err() && program.functions[&id].copy_relaxed && !fatal {
                 let name = program.functions[&id].name.clone();
@@ -6826,6 +6830,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     lowered = retried_body;
                     final_operations = retried_lower.operations;
                     final_loans = retried_lower.loan_operations;
+                    forward = retried_lower.loan_forward;
+                    calls = retried_lower.calls;
                     final_concrete_witnesses = retried_lower.concrete_witnesses;
                 }
             }
@@ -6837,13 +6843,24 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     // from the trait declaration even though the body uses it.
                     let function = program.functions.get_mut(&id).unwrap();
                     function.operations = final_operations;
+                    if let [call] = calls.as_slice()
+                        && forward == Some(call.target)
+                        && final_loans.is_empty()
+                    {
+                        loan_forwards.insert(id, call.target);
+                    }
+                    for call in calls {
+                        if call.target.is_original() {
+                            generic_calls.push((id, call.target));
+                        }
+                    }
                     for operation in final_loans {
                         ensure_generic_bound(
                             &mut function.generics,
                             &operation.receiver,
                             &operation.bound,
                         );
-                        loan_targets.insert(id);
+                        loan_bounds.entry(id).or_default().push((operation.receiver, operation.bound));
                         loan_operations.insert(operation.name, id);
                     }
                     function.concrete_witnesses = final_concrete_witnesses;
@@ -6853,14 +6870,31 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
         }
     }
+    // Propagate along identity instantiations only. Every forwarding
+    // function has one direct call, hence one source of bounds.
+    loop {
+        let mut changed = false;
+        for (&caller, target) in &loan_forwards {
+            if !loan_bounds.contains_key(&caller)
+                && let Some(bounds) = loan_bounds.get(target).cloned()
+            {
+                let function = program.functions.get_mut(&caller).unwrap();
+                for (receiver, bound) in &bounds {
+                    ensure_generic_bound(&mut function.generics, receiver, bound);
+                }
+                loan_bounds.insert(caller, bounds);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     // Concrete specializations resolve the implementation independently.
-    // A call to the generic entry point still needs a matching loan witness.
-    for &id in &ids {
-        let function = program.functions.get_mut(&id).unwrap();
-        if function.todo.is_none()
-            && function.calls.iter().any(|call| loan_targets.contains(&call.target))
-        {
-            function.todo = Some("unresolved loan operation witness".into());
+    for (caller, target) in generic_calls {
+        if loan_bounds.contains_key(&target) && loan_forwards.get(&caller) != Some(&target) {
+            program.functions.get_mut(&caller).unwrap().todo =
+                Some("unresolved loan operation witness".into());
         }
     }
     program.propagate(&ids);

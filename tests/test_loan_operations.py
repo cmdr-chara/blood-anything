@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -69,12 +70,48 @@ pub fn guarded<T, V: Visitor>(s: Guard<T>, v: V) -> Result<V::Output, u32> {
 pub fn indirect<T, V: Visitor>(s: &mut State<T>, v: V) -> Result<V::Output, u32> {
     run(s, v)
 }
+pub fn changed<V: Visitor>(s: &mut State<u32>, v: V) -> Result<V::Output, u32> {
+    run(s, v)
+}
+pub struct Outer<'a,T> { inner: &'a mut State<T> }
+pub struct Inner<'a,T> { inner: &'a mut State<T> }
+impl<'a,T> Outer<'a,T> {
+    fn new(s: &'a mut State<T>) -> Self { Self { inner: s } }
+    fn effect(s: &'a mut State<T>) -> Self { s.n += 5; Self { inner: s } }
+}
+impl<'a,T> Inner<'a,T> {
+    fn new(s: &'a mut State<T>) -> Self { Self { inner: s } }
+}
+impl<T> Reader for Outer<'_,T> {
+    type Failure = u32;
+    fn read(self) -> Result<u32, u32> { self.inner.read() }
+}
+impl<T> Reader for Inner<'_,T> {
+    type Failure = u32;
+    fn read(self) -> Result<u32, u32> { self.inner.n += 2; self.inner.read() }
+}
+pub fn effect<T,V:Visitor>(s:&mut State<T>, v:V) -> Result<V::Output,u32> {
+    v.consume(Outer::effect(s))
+}
+pub fn choose<T,V:Visitor>(s:&mut State<T>, v:V, outer:bool) -> Result<V::Output,u32> {
+    if outer {
+        let result = v.consume(Outer::new(s));
+        s.n += 10;
+        result
+    } else {
+        v.consume(Inner::new(s))
+    }
+}
+pub fn forward<T,V:Visitor>(s:&mut State<T>, v:V, outer:bool) -> Result<V::Output,u32> {
+    choose(s, v, outer)
+}
 """
 
 ORACLE = """
 fn main() {
     for start in [0, 1, 3, 9] {
-        for case in ["run", "wrapper", "field", "specialized", "caller"] {
+        for case in ["run", "wrapper", "field", "specialized", "caller", "indirect",
+                     "outer", "inner", "forward_outer", "forward_inner"] {
             let mut s = State {data: 5u32, n: start};
             let v = Count { bias: 13 };
             let result = match case {
@@ -82,6 +119,11 @@ fn main() {
                 "wrapper" => wrapper(Loan(&mut s), v),
                 "field" => field(Loan(&mut s), v),
                 "caller" => caller(&mut s, 13),
+                "indirect" => indirect(&mut s, v),
+                "outer" => choose(&mut s, v, true),
+                "inner" => choose(&mut s, v, false),
+                "forward_outer" => forward(&mut s, v, true),
+                "forward_inner" => forward(&mut s, v, false),
                 _ => unreachable!(),
             };
             let outcome = result.unwrap_or_else(|err| 1000 + err);
@@ -135,23 +177,46 @@ class LoanOperations(unittest.TestCase):
             subprocess.run([*CLI, source, port], check=True, stdout=subprocess.PIPE)
             report = json.loads((port / "translation.json").read_text())
             todos = {f["name"]: f["todo"] for f in report["functions"] + report["instances"]}
-            for name in ("run", "wrapper", "field", "caller", "run__u32_Count",
+            for name in ("run", "wrapper", "field", "caller", "indirect", "choose", "forward", "run__u32_Count",
                          "Count_consume___mut_State_u32_"):
-                self.assertIsNone(todos[name], name)
+                self.assertIsNone(todos[name], (name, todos[name]))
             self.assertTrue(todos["guarded"])
-            self.assertTrue(todos["indirect"])
+            self.assertTrue(todos["changed"])
+            self.assertTrue(todos["effect"])
             source.write_text(SOURCE + ORACLE)
             oracle = root / "oracle"
             subprocess.run(["rustc", f"+{NIGHTLY}", source, "-o", oracle], check=True)
             cases = subprocess.check_output([oracle], text=True).splitlines()
-            self.assertEqual(len(cases), 20)
+            self.assertEqual(len(cases), 40)
             tests = [WITNESS]
+            code = (port / "port.blood").read_text()
+            outer, inner = re.findall(r"(BaLoan_choose_consume_\d+)\.invoke", code)
+            self.assertNotEqual(outer, inner)
+            tests.append(f"""
+impl {outer}<State<u32>, std.Result<u32, u32>> for Count {{
+    fn invoke(move visitor: Count, mut input: State<u32>) -> std.Result<u32, u32> {{
+        Count_consume___mut_State_u32_(visitor, mut input)
+    }}
+}}
+impl {inner}<State<u32>, std.Result<u32, u32>> for Count {{
+    fn invoke(move visitor: Count, mut input: State<u32>) -> std.Result<u32, u32> {{
+        match (try Inner_____T__read<u32>(mut input)) {{
+            .Ok(n) => .Ok(n + visitor.bias),
+            .Err(e) => .Err(e.value)
+        }}
+    }}
+}}
+""")
             for line in cases:
                 name, start, outcome, end = line.split()
                 call = {
                     "caller": "caller(mut s, 13)",
                     "specialized": "run__u32_Count(mut s, Count { bias: 13 })",
                 }.get(name, f"{name}<u32, u32, Count>(mut s, move Count {{ bias: 13 }})")
+                if name.endswith(("outer", "inner")):
+                    target = "forward" if name.startswith("forward") else "choose"
+                    flag = "true" if name.endswith("outer") else "false"
+                    call = f"{target}<u32, u32, Count>(mut s, move Count {{ bias: 13 }}, {flag})"
                 tests.append(f"""
 test "{name} from {start}" {{
     let s = State<u32> {{ data: 5, n: {start} }}
@@ -161,9 +226,9 @@ test "{name} from {start}" {{
 """)
             (port / "dispatch_test.blood").write_text("\n".join(tests))
             native = subprocess.run(
-                ["blood", "test"], cwd=port, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
+                ["blood", "test", "--engine", "native"], cwd=port, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
                 text=True, capture_output=True,
             )
             output = native.stdout + native.stderr
             self.assertEqual(native.returncode, 0, output)
-            self.assertIn("executed=20 passed=20 failed=0", output, output)
+            self.assertIn("executed=40 passed=40 failed=0", output, output)

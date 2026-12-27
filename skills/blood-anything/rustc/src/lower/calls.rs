@@ -3310,6 +3310,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                 }
                 if type_index == types.len() {
+                    // A forwarding call may reuse the exact same loan
+                    // bounds only when all parameters and projections
+                    // survive unchanged, including the visitor output.
+                    if self.key.is_original()
+                        && constants.is_empty()
+                        && types.iter().all(|ty| matches!(ty.kind(), ty::Param(_)))
+                        && mapped.iter().map(String::as_str).eq(caller.iter().map(|g| base(g)))
+                        && mapped.iter().map(String::as_str).eq(function.generics.iter().map(|g| base(g)))
+                    {
+                        self.loan_forward = Some(key);
+                    }
                     generic_suffix = format!("<{}>", mapped.join(", "));
                 }
             }

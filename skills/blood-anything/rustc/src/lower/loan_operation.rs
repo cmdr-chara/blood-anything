@@ -25,6 +25,69 @@ impl<'tcx> Lower<'_, 'tcx> {
             .position(|p| matches!(p.pat.kind, PatKind::Binding(hir::BindingMode::NONE, key, _, None) if key == id))
     }
 
+    // The loan can be forwarded through an immediate constructor if
+    // its complete HIR body just stores that parameter in the sole
+    // field. Neither the call nor the field may run user adjustments.
+    fn constructed_loan(
+        &self,
+        loan: &'tcx Expr<'tcx>,
+        target: Ty<'tcx>,
+    ) -> Option<&'tcx Expr<'tcx>> {
+        let E::Call(fun, [arg]) = loan.kind else {
+            return None;
+        };
+        let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+            return None;
+        };
+        let tcx = self.tcx;
+        if !matches!(fun.kind, E::Path(_))
+            || !matches!(tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn)
+            || tcx.trait_of_assoc(id).is_some()
+            || !matches!(self.check.expr_ty(arg).kind(),
+                ty::Ref(_, inner, hir::Mutability::Mut) if *inner == target)
+            || self.check.expr_adjustments(arg).iter().any(|a| {
+                !matches!(
+                    a.kind,
+                    Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+                )
+            })
+        {
+            return None;
+        }
+        let local = id.as_local()?;
+        let body = tcx.hir_maybe_body_owned_by(local)?;
+        let [param] = body.params else { return None };
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = param.pat.kind else {
+            return None;
+        };
+        let E::Block(block, _) = body.value.kind else {
+            return None;
+        };
+        if !block.stmts.is_empty() {
+            return None;
+        }
+        let value = block.expr?;
+        let E::Struct(_, [field], hir::StructTailExpr::None) = value.kind else {
+            return None;
+        };
+        let E::Path(ref path) = field.expr.kind else {
+            return None;
+        };
+        let check = tcx.typeck(local);
+        if check.qpath_res(path, field.expr.hir_id) != Res::Local(key)
+            || check.expr_adjustments(field.expr).iter().any(|a| {
+                !matches!(
+                    a.kind,
+                    Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+                )
+            })
+            || check.expr_ty(value).ty_adt_def()? != self.check.expr_ty(loan).ty_adt_def()?
+        {
+            return None;
+        }
+        Some(arg)
+    }
+
     pub(super) fn loan_operation(
         &mut self,
         method: DefId,
@@ -71,7 +134,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let (place, target) = match *actual.kind() {
             ty::Ref(_, inner, hir::Mutability::Mut) => {
                 let base = if let E::Field(base, _) = loan.kind {
-                    if crate::types::loan_wrapper_inner(tcx, self.check.expr_ty(base))? != inner {
+                    if crate::types::loan_wrapper_inner(tcx, self.check.expr_ty(base))? != inner
+                        || !self.check.expr_adjustments(base).is_empty()
+                    {
                         return None;
                     }
                     base
@@ -80,13 +145,27 @@ impl<'tcx> Lower<'_, 'tcx> {
                 };
                 (base, inner)
             }
-            _ => (loan, crate::types::loan_wrapper_inner(tcx, actual)?),
+            _ => {
+                let target = crate::types::loan_wrapper_inner(tcx, actual)?;
+                let place = if matches!(loan.kind, E::Call(..)) {
+                    self.constructed_loan(loan, target)?
+                } else {
+                    loan
+                };
+                (place, target)
+            }
         };
         let slot = self.parameter_index(place)?;
         let types = &self.program.types;
         let data = target.ty_adt_def()?;
         if !data.did().is_local()
             || data.has_dtor(tcx)
+            || self.check.expr_adjustments(loan).iter().any(|a| {
+                !matches!(
+                    a.kind,
+                    Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+                )
+            })
             || types.is_partial_view(target)
             || !function.effects.mutable.contains(&slot)
             || tcx.erase_and_anonymize_regions(actual)
@@ -113,7 +192,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         }
         let channel = function.error.as_ref()?;
-        let name = format!("BaLoan_{}_{}", function.name, tcx.item_name(method));
+        let mut name = format!("BaLoan_{}_{}", function.name, tcx.item_name(method));
+        if matches!(loan.kind, E::Call(..)) {
+            // Distinct wrapper types can have the same Blood referent
+            // and result but select different Rust implementations.
+            name.push_str(&format!("_{}", call.hir_id.local_id.as_u32()));
+        }
         let operation = LoanOperation {
             site: call.hir_id,
             receiver: type_param_name(param.name, param.index),
