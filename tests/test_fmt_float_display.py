@@ -66,6 +66,8 @@ pub fn reordered() -> (String, u32) {
 
 pub fn debug32(x: f32) -> String { format!("{x:?}") }
 pub fn debug64(x: f64) -> String { format!("{x:?}") }
+pub fn text32(x: f32) -> String { x.to_string() }
+pub fn text64(x: f64) -> String { x.to_string() }
 pub fn precision_float(x: f32) -> String { format!("{x:.2}") }
 """)
         port = root / "port"
@@ -120,6 +122,7 @@ pub fn precision_float(x: f32) -> String { format!("{x:.2}") }
             width, bits, raw, debug = line.split()
             test.append(f"    assert debug{width}(f{width}.from_bits({bits}u{width})) == {json.dumps(debug)}")
             expected = json.dumps(bytes.fromhex(raw).decode())
+            test.append(f"    assert text{width}(f{width}.from_bits({bits}u{width})) == {expected}")
             if width == "32":
                 test.append(f"    assert show32(f32.from_bits({bits}u32)) == {expected}")
                 test.append(f"    assert caller32(f32.from_bits({bits}u32)) == {expected}")

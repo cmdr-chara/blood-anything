@@ -120,18 +120,21 @@ pub fn rle_real(n: i32) -> i32 {
         self.assertIsNone(items["decimal_to_octal"]["todo"])
         self.assertIsNone(items["run_length_encoding"]["todo"])
 
-    def test_float_to_string_still_rejected(self):
+    def test_float_to_string_length_differentially(self):
         source = self.root / "float_string.rs"
         source.write_text("""
 pub fn float_string(n: i32) -> usize {
     (n as f64).to_string().len()
 }
+pub fn float_length(n: i32) -> i32 {
+    float_string(n) as i32
+}
 """)
         output = self.root / "float_port"
-        subprocess.run([*CLI, source, output], check=True)
-        report = json.loads((output / "translation.json").read_text())
-        items = {item["name"]: item for item in report["functions"]}
-        self.assertEqual(items["float_string"]["todo"], "method std::string::ToString::to_string")
+        report, items = self.translate(source, output, "--verify", "--edges")
+        self.assertIsNone(items["float_string"]["todo"])
+        self.assertEqual(report["verified_symbols"], ["float_length"])
+        self.assertEqual(report["verified_samples"], 32)
 
 
 if __name__ == "__main__":

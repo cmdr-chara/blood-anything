@@ -313,6 +313,7 @@ pub struct Lower<'a, 'tcx> {
     slice_owners: HashSet<hir::HirId>,
     aliases: HashMap<hir::HirId, hir::HirId>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
+    local_fn_closures: HashSet<hir::HirId>,
     byte_buffer_casts: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     byte_cursors: HashMap<hir::HirId, ByteCursor>,
     byte_const_sources: HashMap<hir::HirId, (String, String)>,
@@ -355,6 +356,7 @@ pub struct Lower<'a, 'tcx> {
     loan_claimed: bool,
     suppress_box_copy: bool,
     in_closure: bool,
+    closure_output: Option<Ty<'tcx>>,
     scalar_text_conversions: usize,
     option_snapshot: bool,
     tail_option_closure: bool,
@@ -673,6 +675,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             slice_owners: HashSet::new(),
             aliases: HashMap::new(),
             local_closures: HashMap::new(),
+            local_fn_closures: HashSet::new(),
             byte_buffer_casts: HashMap::new(),
             byte_cursors,
             byte_const_sources: HashMap::new(),
@@ -728,6 +731,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             pattern_guards: RefCell::new(Vec::new()),
             or_pattern_depth: std::cell::Cell::new(0),
             in_closure: false,
+            closure_output: None,
             scalar_text_conversions: 0,
             option_snapshot: false,
             tail_option_closure: false,
@@ -8200,6 +8204,21 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         continue;
                     }
                     if let Some(init) = local.init
+                        && let E::Closure(_) = init.kind
+                        && let PatKind::Binding(mode, key, _, None) = local.pat.kind
+                        && (mode == hir::BindingMode::NONE
+                            || mode == hir::BindingMode::MUT && !self.local_reassigned(b, key))
+                        && self.check.expr_ty(init) == ty
+                        && local.els.is_none()
+                        && let Some((fn_ty, value)) = self.stored_closure_value(init)?
+                    {
+                        let name = self.local_name(key);
+                        lines.push(format!("let {name}: {fn_ty} = {value}"));
+                        self.local_fn_closures.insert(key);
+                        self.bindings.insert(key, name);
+                        continue;
+                    }
+                    if let Some(init) = local.init
                         && let E::Closure(closure) = init.kind
                         && let PatKind::Binding(mode, key, _, None) = local.pat.kind
                         && (mode == hir::BindingMode::NONE
@@ -12379,14 +12398,17 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 if matches!(value.kind, E::Call(..) | E::MethodCall(..)) {
                     self.raw_results.insert(value.hir_id);
                 }
-                let ret = normalized_signature(self.tcx, self.key)?.output();
+                let ret = match self.closure_output {
+                    Some(output) => output,
+                    None => normalized_signature(self.tcx, self.key)?.output(),
+                };
                 let option = |t: Ty<'tcx>| {
                     t.ty_adt_def()
                         .is_some_and(|d| self.tcx.is_lang_item(d.did(), crate::LangItem::Option))
                 };
                 if option(self.check.expr_ty(value))
                     && option(ret)
-                    && (!self.in_closure || self.tail_option_closure)
+                    && (!self.in_closure || self.tail_option_closure || self.closure_output.is_some())
                 {
                     let n = e.hir_id.local_id.as_u32();
                     let subject = self.unique_local(format!("baTry{n}"));

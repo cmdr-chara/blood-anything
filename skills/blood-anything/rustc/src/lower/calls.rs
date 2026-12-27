@@ -2506,10 +2506,10 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     pub(super) fn closure_literal(&mut self, expr: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>) -> Code {
-        let E::Closure(closure) = expr.kind else {
-            return Err("function value is not a closure".into());
-        };
-        let body = self.tcx.hir_body(closure.body);
+        self.closure_literal_shape(expr, expected_moves, false)
+    }
+
+    fn closure_uses_try(value: &'tcx Expr<'tcx>) -> bool {
         #[derive(Default)]
         struct TryScan(bool);
         impl<'tcx> hir::intravisit::Visitor<'tcx> for TryScan {
@@ -2521,10 +2521,62 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         let mut tries = TryScan::default();
-        hir::intravisit::Visitor::visit_expr(&mut tries, body.value);
-        if tries.0 {
-            return Err("try operator in function closure".into());
+        hir::intravisit::Visitor::visit_expr(&mut tries, value);
+        tries.0
+    }
+
+    // A captureless closure with a concrete scalar ABI can be stored as a
+    // Blood `fn` value. Unlike iterator callback inlining, that real closure
+    // gives `return` and Option `?` the closure-local meaning Rust has.
+    pub(super) fn stored_closure_value(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+    ) -> Result<Option<(String, String)>, String> {
+        let E::Closure(closure) = expr.kind else {
+            return Ok(None);
+        };
+        if !self.tcx.closure_captures(closure.def_id).is_empty() {
+            return Ok(None);
         }
+        let body = self.tcx.hir_body(closure.body);
+        if body.params.is_empty() || !Self::closure_uses_try(body.value) {
+            return Ok(None);
+        }
+        let mut input_types = Vec::new();
+        for param in body.params {
+            let ty = self.check.pat_ty(param.pat);
+            if !ty.is_primitive() || wide_int(ty) || ty.has_non_region_param() {
+                return Ok(None);
+            }
+            input_types.push(self.ty(ty)?);
+        }
+        let ty::Closure(_, parts) = self.check.expr_ty(expr).kind() else {
+            return Ok(None);
+        };
+        let output = parts.as_closure().sig().output().skip_binder();
+        let ty::Adt(def, args) = output.kind() else {
+            return Ok(None);
+        };
+        if !self.tcx.is_lang_item(def.did(), crate::LangItem::Option) {
+            return Ok(None);
+        }
+        let payload = args.type_at(0);
+        if payload.has_non_region_param() || self.program.types.borrowed(payload) {
+            return Ok(None);
+        }
+        let output = self.ty(output)?;
+        let value = self.closure_literal_shape(expr, None, true)?;
+        Ok(Some((
+            format!("fn({}) -> {output}", input_types.join(", ")),
+            value,
+        )))
+    }
+
+    fn closure_literal_shape(&mut self, expr: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>, bare: bool) -> Code {
+        let E::Closure(closure) = expr.kind else {
+            return Err("function value is not a closure".into());
+        };
+        let body = self.tcx.hir_body(closure.body);
         // A reborrow of a static object may appear as a dereference projection
         // in the capture list. Only a direct static parameter can be returned
         // this way. Cloning the handle keeps the original object identity.
@@ -2592,6 +2644,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let sig = parts.as_closure().sig();
         let output = sig.output().skip_binder();
+        if !bare && Self::closure_uses_try(body.value) {
+            let option = output
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::Option));
+            if !option {
+                return Err("try operator in function closure".into());
+            }
+        }
         let outer = self.bindings.clone();
         let mut parameters = Vec::new();
         let mut prologue = Vec::new();
@@ -2624,14 +2684,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 parameter
             };
-            let consume = if consume { "move " } else { "" };
-            parameters.push(format!("{consume}{parameter}: {mapped}"));
+            if bare {
+                parameters.push(parameter);
+            } else {
+                let consume = if consume { "move " } else { "" };
+                parameters.push(format!("{consume}{parameter}: {mapped}"));
+            }
         }
         let previous = self.in_closure;
+        let previous_output = self.closure_output;
         let writebacks = self.writebacks.len();
         self.in_closure = true;
+        self.closure_output = Some(output);
         let result = self.expr(body.value);
         self.in_closure = previous;
+        self.closure_output = previous_output;
         self.bindings = outer;
         if self.writebacks.len() != writebacks {
             return Err("closure writeback".into());
@@ -2641,12 +2708,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             prologue.push(result);
             result = block(&prologue);
         }
-        Ok(format!(
-            "{{ ({}) -> {} => {} }}",
-            parameters.join(", "),
-            self.ty(output)?,
-            result
-        ))
+        if bare {
+            Ok(format!("{{ {} => {} }}", parameters.join(", "), result))
+        } else {
+            Ok(format!(
+                "{{ ({}) -> {} => {} }}",
+                parameters.join(", "),
+                self.ty(output)?,
+                result
+            ))
+        }
     }
 
     pub(super) fn scalar_constructor(&self, id: DefId, sig: ty::FnSig<'tcx>, item: &str) -> Code {
@@ -5537,6 +5608,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let E::Path(ref path) = fun.kind
             && let Res::Local(key) = self.check.qpath_res(path, fun.hir_id)
+            && self.local_fn_closures.contains(&key)
+        {
+            let mut lines = Vec::new();
+            let mut names = Vec::new();
+            for (index, arg) in args.iter().enumerate() {
+                let ty = self.check.expr_ty_adjusted(arg);
+                let name =
+                    self.unique_local(format!("baFnArg{}_{index}", e.hir_id.local_id.as_u32()));
+                lines.push(format!("let {name}: {} = {}", self.ty(ty)?, self.expr(arg)?));
+                names.push(name);
+            }
+            let callee = self.expr(fun)?;
+            lines.push(format!("{callee}({})", names.join(", ")));
+            return Ok(block(&lines));
+        }
+        if let E::Path(ref path) = fun.kind
+            && let Res::Local(key) = self.check.qpath_res(path, fun.hir_id)
             && let Some(&closure) = self.local_closures.get(&key)
         {
             let mut lines = Vec::new();
@@ -5788,6 +5876,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(value) = self.split_terminal(e, id, iter, &[])?
         {
             return Ok(value);
+        }
+        if let [iter] = args
+            && matches!(fun.kind, E::Path(_))
+            && tcx.item_name(id).as_str() == "collect"
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Iterator))
+        {
+            let (target, _) = self.resolved(id, generic_args.skip_binder());
+            if target != id {
+                return Err("overridden iterator collect".into());
+            }
+            return self.reduce(e, iter, "collect", &[]);
         }
         // Hash container constructors lower to the native Blood ones. The
         // Default::default() on a hash container is the empty map/set: the
@@ -15233,11 +15334,51 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if name == "to_string"
             && args.is_empty()
-            && tcx
-                .trait_of_assoc(id)
-                .is_some_and(|tr| tcx.def_path_str(tr).ends_with("string::ToString"))
+            && tcx.is_diagnostic_item(rustc_span::Symbol::intern("to_string_method"), id)
         {
+            // Display for char's case-mapping iterators writes every scalar
+            // produced by the mapping. A char has no word context, so the
+            // generated unconditional Unicode tables are the complete result.
+            // Coherence prevents a user Display or ToString override for the
+            // standard iterator type.
+            if let E::MethodCall(_, case_receiver, [], _) = receiver.kind
+                && let Some(case_id) = self.check.type_dependent_def_id(receiver.hir_id)
+                && matches!(
+                    tcx.item_name(case_id).as_str(),
+                    "to_uppercase" | "to_lowercase"
+                )
+                && self.inherent_char_method(case_id)
+                && self.check.expr_ty(case_receiver).peel_refs().is_char()
+            {
+                let upper = tcx.item_name(case_id).as_str() == "to_uppercase";
+                let suffix = e.hir_id.local_id.as_u32();
+                let input = self.unique_local(format!("baCaseInput{suffix}"));
+                let scalars = self.unique_local(format!("baCaseScalars{suffix}"));
+                let out = self.unique_local(format!("baCaseOut{suffix}"));
+                return Ok(block(&[
+                    format!("let {input}: u32 = {}", self.expr(case_receiver)?),
+                    format!("let {scalars}: [u32; 3] = baCaseMapping({input}, {upper})"),
+                    format!("let {out} = std.bytes.Bytes.new()"),
+                    format!("baPushChar(mut {out}, {scalars}[0])"),
+                    format!(
+                        "if {scalars}[1] != 0u32 {{ baPushChar(mut {out}, {scalars}[1]) }}"
+                    ),
+                    format!(
+                        "if {scalars}[2] != 0u32 {{ baPushChar(mut {out}, {scalars}[2]) }}"
+                    ),
+                    format!("{out}.to_str() ?? \"\""),
+                ]));
+            }
             let value = self.expr(receiver)?;
+            if matches!(ty.kind(), ty::Float(..)) {
+                let buf = self.unique_local(format!("baFloatText{}", e.hir_id.local_id.as_u32()));
+                let mut lines = vec![format!("let {buf}: str = \"\"")];
+                self.fmt_push_typed(
+                    &buf, ty, value, receiver, None, FmtCtor::Display, &[], &[], &mut lines,
+                )?;
+                lines.push(buf);
+                return Ok(block(&lines));
+            }
             if ty.is_bool() {
                 return Ok(format!("if {value} {{ \"true\" }} else {{ \"false\" }}"));
             }
