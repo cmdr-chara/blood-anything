@@ -10658,6 +10658,17 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     {
                         return self.call_operation(e, owner, id, &[x], false);
                     }
+                    let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
+                    let implementation = self.tcx.parent(target);
+                    let const_only_impl = self
+                        .tcx
+                        .generics_of(implementation)
+                        .own_params
+                        .iter()
+                        .all(|param| !matches!(param.kind, ty::GenericParamDefKind::Type { .. }));
+                    if target.is_local() && const_only_impl {
+                        return self.invoke(self.call_key(target, types)?, &[x], None);
+                    }
                     if !receiver.peel_refs().is_primitive() {
                         return Err("overloaded unary operation".into());
                     }
