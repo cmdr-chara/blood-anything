@@ -3028,6 +3028,78 @@ impl<'tcx> Types<'tcx> {
             .is_some_and(|self_ty| matches!(self_ty.kind(), ty::Slice(_)))
     }
 
+
+    // `Chars` and pure map/filter adapters over it can use the same
+    // vector-plus-cursor snapshot as a shared slice iterator. The exact std
+    // adapter types are recognized by their crate and canonical/internal
+    // paths; user types cannot inhabit those paths in core.
+    pub fn chars_iter(&self, ty: Ty<'tcx>) -> bool {
+        let ty::Adt(def, _) = ty.kind() else {
+            return false;
+        };
+        self.tcx.crate_name(def.did().krate).as_str() == "core"
+            && matches!(
+                self.tcx.def_path_str(def.did()).as_str(),
+                "core::str::iter::Chars" | "core::str::Chars" | "std::str::iter::Chars" | "std::str::Chars"
+            )
+    }
+
+    pub fn filter_adapter_inner(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if self.tcx.crate_name(def.did().krate).as_str() == "core"
+            && matches!(
+                self.tcx.def_path_str(def.did()).as_str(),
+                "core::iter::adapters::filter::Filter" | "core::iter::Filter" | "std::iter::Filter"
+            )
+        {
+            args.types().next()
+        } else {
+            None
+        }
+    }
+
+    pub fn map_adapter_parts(&self, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, Ty<'tcx>)> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if self.tcx.crate_name(def.did().krate).as_str() == "core"
+            && matches!(
+                self.tcx.def_path_str(def.did()).as_str(),
+                "core::iter::adapters::map::Map" | "core::iter::Map" | "std::iter::Map"
+            )
+        {
+            let mut types = args.types();
+            Some((types.next()?, types.next()?))
+        } else {
+            None
+        }
+    }
+
+    pub fn chars_snapshot_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        self.chars_snapshot_element_at(ty, 0)
+    }
+
+    fn chars_snapshot_element_at(&self, ty: Ty<'tcx>, depth: u32) -> Option<Ty<'tcx>> {
+        if depth > 16 {
+            return None;
+        }
+        if self.chars_iter(ty) {
+            return Some(self.tcx.types.char);
+        }
+        if let Some(inner) = self.filter_adapter_inner(ty) {
+            return self.chars_snapshot_element_at(inner, depth + 1);
+        }
+        if let Some((inner, callback)) = self.map_adapter_parts(ty) {
+            self.chars_snapshot_element_at(inner, depth + 1)?;
+            if let ty::Closure(_, parts) = callback.kind() {
+                return Some(parts.as_closure().sig().skip_binder().output());
+            }
+        }
+        None
+    }
+
     pub fn integer_range(&self, ty: Ty<'tcx>) -> bool {
         matches!(ty.kind(), ty::Adt(def, args)
             if self.tcx.is_lang_item(def.did(), crate::LangItem::Range)

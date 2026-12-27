@@ -278,6 +278,7 @@ pub struct Lower<'a, 'tcx> {
     byte_const_sources: HashMap<hir::HirId, (String, String)>,
     raw_byte_slices: HashMap<hir::HirId, RawByteSlice<'tcx>>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
+    chars_snapshots: HashSet<hir::HirId>,
     char_cursors: HashMap<hir::HirId, text::CharCursor>,
     text_splits: HashSet<hir::HirId>,
     pipeline_positions: HashMap<String, PipelinePosition>,
@@ -630,6 +631,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             byte_const_sources: HashMap::new(),
             raw_byte_slices: HashMap::new(),
             lazy_iterators: HashMap::new(),
+            chars_snapshots: HashSet::new(),
             char_cursors: HashMap::new(),
             text_splits: HashSet::new(),
             pipeline_positions: HashMap::new(),
@@ -7760,6 +7762,19 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     {
                         continue;
                     }
+                    if let Some(init) = local.init
+                        && let PatKind::Binding(hir::BindingMode::MUT, key, _, None) =
+                            local.pat.kind
+                        && local.els.is_none()
+                        && let Some((snapshot_ty, snapshot)) = self.chars_snapshot(init)?
+                    {
+                        lines.push(format!(
+                            "let {}: {snapshot_ty} = {snapshot}",
+                            self.local_name(key)
+                        ));
+                        self.chars_snapshots.insert(key);
+                        continue;
+                    }
                     // A grouped slice iterator constructor has no effect and
                     // its owner cannot be mutated while the borrow is live.
                     // Delaying that constructor to its single use is therefore
@@ -10917,6 +10932,25 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     && (matches!(local.pat.kind, PatKind::Binding(_, _, _, Some(_)))
                         || matches!(local.pat.kind, PatKind::Range(..))
                         || matches!(local.pat.kind, PatKind::Or(parts) if parts.iter().any(|part| matches!(part.kind, PatKind::Range(..)))))
+                {
+                    if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                        return Err("conditional Result binding".into());
+                    }
+                    let subject = self.value(local.init)?;
+                    let pattern = self.arm_pattern(local.pat)?;
+                    let implicit = self.take_pattern_guards();
+                    let pattern = if implicit.is_empty() {
+                        pattern
+                    } else {
+                        format!("{pattern} if ({})", implicit.join(" && "))
+                    };
+                    let body = self.loop_body(e.hir_id, label.is_some(), body)?;
+                    return Ok(format!(
+                        "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
+                    ));
+                }
+                if let E::Let(local) = cond.kind
+                    && matches!(local.pat.kind, PatKind::Tuple(..))
                 {
                     if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
                         return Err("conditional Result binding".into());
