@@ -318,6 +318,7 @@ pub struct Lower<'a, 'tcx> {
     chunk_starts: HashMap<hir::HirId, String>,
     chunk_origins: HashMap<hir::HirId, slice_origin::ChunkOrigin<'tcx>>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
+    chars_snapshots: HashSet<hir::HirId>,
     char_cursors: HashMap<hir::HirId, text::CharCursor>,
     text_splits: HashSet<hir::HirId>,
     pipeline_positions: HashMap<String, PipelinePosition>,
@@ -676,6 +677,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             chunk_starts: HashMap::new(),
             chunk_origins: HashMap::new(),
             lazy_iterators: HashMap::new(),
+            chars_snapshots: HashSet::new(),
             char_cursors: HashMap::new(),
             text_splits: HashSet::new(),
             pipeline_positions: HashMap::new(),
@@ -2147,12 +2149,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let Some(method) = tcx.get_diagnostic_item(sym::default_fn) else {
             return false;
         };
+        let Some(default_trait) = tcx.trait_of_assoc(method) else {
+            return false;
+        };
         let (target, _) = self.resolved(method, tcx.mk_args(&[ty.into()]));
-        // The attribute alone is also legal on handwritten impls.
+        // The attribute alone is also legal on handwritten impls. Hygiene
+        // distinguishes rustc's built-in derive from a same-named macro.
         // Explicit field defaults override the field type's Default.
         tcx.impl_of_assoc(target).is_some_and(|implementation| {
-            tcx.is_automatically_derived(implementation)
-                && tcx.def_span(implementation).in_derive_expansion()
+            builtin_derived_impl(tcx, implementation, default_trait, sym::Default)
         }) && ty
             .ty_adt_def()
             .is_some_and(|def| def.all_fields().all(|f| f.value.is_none()))
@@ -2179,6 +2184,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String) => {
                 Some("\"\"".into())
             }
+            ty::Adt(..) if self.program.types.hash_map(ty) => {
+                self.ty(ty).ok()?;
+                Some("Map.new()".into())
+            }
+            ty::Adt(..) if self.program.types.hash_set(ty) => {
+                self.ty(ty).ok()?;
+                Some("Set.new()".into())
+            }
             ty::Adt(def, args) if def.is_struct() && def.did().is_local() => {
                 let tcx = self.tcx;
                 if !self.derived_struct_default(ty) {
@@ -2198,6 +2211,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     })
                     .collect::<Option<Vec<_>>>()?;
                 Some(format!("{} {{ {} }}", self.ty(ty).ok()?, fields.join(", ")))
+            }
+            ty::Adt(def, _) if def.is_enum() && def.did().is_local() => {
+                let tcx = self.tcx;
+                if !self.derived_struct_default(ty) {
+                    return None;
+                }
+                let variant = def.variants().iter().find(|variant| {
+                    #[allow(deprecated)]
+                    tcx.get_attrs(variant.def_id, rustc_span::kw::Default)
+                        .next()
+                        .is_some()
+                })?;
+                if !variant.fields.is_empty() {
+                    return None;
+                }
+                Some(format!("{}.{}", self.ty(ty).ok()?, variant.name))
             }
             // A tuple Default is exact: std implements it for tuples whose
             // members all implement Default, field by field, recursively.
@@ -8137,6 +8166,19 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     {
                         continue;
                     }
+                    if let Some(init) = local.init
+                        && let PatKind::Binding(hir::BindingMode::MUT, key, _, None) =
+                            local.pat.kind
+                        && local.els.is_none()
+                        && let Some((snapshot_ty, snapshot)) = self.chars_snapshot(init)?
+                    {
+                        lines.push(format!(
+                            "let {}: {snapshot_ty} = {snapshot}",
+                            self.local_name(key)
+                        ));
+                        self.chars_snapshots.insert(key);
+                        continue;
+                    }
                     // A grouped slice iterator constructor has no effect and
                     // its owner cannot be mutated while the borrow is live.
                     // Delaying that constructor to its single use is therefore
@@ -11243,7 +11285,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     self.integer_try_from_unobserved(local.init, local.pat)?
                 {
                     subject
-                } else if parsed_ok && let Some(parsed) = self.parse_number(local.init)? {
+                } else if parsed_ok
+                    && let Some(parsed) = self.parse_number(local.init)?.or(self.parse_radix(local.init)?)
+                {
                     let ok_ty = result_parts(self.tcx, self.check.expr_ty(local.init))
                         .map(|pair| pair.0)
                         .ok_or("parse Result shape")?;
@@ -11433,6 +11477,25 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     && (matches!(local.pat.kind, PatKind::Binding(_, _, _, Some(_)))
                         || matches!(local.pat.kind, PatKind::Range(..))
                         || matches!(local.pat.kind, PatKind::Or(parts) if parts.iter().any(|part| matches!(part.kind, PatKind::Range(..)))))
+                {
+                    if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                        return Err("conditional Result binding".into());
+                    }
+                    let subject = self.value(local.init)?;
+                    let pattern = self.arm_pattern(local.pat)?;
+                    let implicit = self.take_pattern_guards();
+                    let pattern = if implicit.is_empty() {
+                        pattern
+                    } else {
+                        format!("{pattern} if ({})", implicit.join(" && "))
+                    };
+                    let body = self.loop_body(e.hir_id, label.is_some(), body)?;
+                    return Ok(format!(
+                        "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
+                    ));
+                }
+                if let E::Let(local) = cond.kind
+                    && matches!(local.pat.kind, PatKind::Tuple(..))
                 {
                     if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
                         return Err("conditional Result binding".into());

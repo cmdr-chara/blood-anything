@@ -1017,6 +1017,164 @@ impl<'tcx> Lower<'_, 'tcx> {
         .then_some(recv)
     }
 
+    fn pure_snapshot_callback(&mut self, arg: &'tcx Expr<'tcx>) -> bool {
+        let callback_expr = match arg.kind {
+            E::Path(ref path)
+                if let Res::Local(path_key) = self.check.qpath_res(path, arg.hir_id)
+                    && let Some(&local) = self.local_closures.get(&path_key) =>
+            {
+                local
+            }
+            _ => arg,
+        };
+        let E::Closure(closure) = callback_expr.kind else {
+            return false;
+        };
+        if !self.tcx.closure_captures(closure.def_id).is_empty()
+            || !self.pure_total_predicate(arg)
+        {
+            return false;
+        }
+        let body = self.tcx.hir_body(closure.body);
+        struct Scan<'a, 'tcx> {
+            tcx: ty::TyCtxt<'tcx>,
+            check: &'a ty::TypeckResults<'tcx>,
+            stable: bool,
+        }
+        impl<'v, 'tcx> Visitor<'v> for Scan<'_, 'tcx> {
+            fn visit_expr(&mut self, expr: &'v Expr<'v>) {
+                if let E::Path(ref path) = expr.kind {
+                    let stable = match self.check.qpath_res(path, expr.hir_id) {
+                        Res::Local(_) => true,
+                        Res::Def(hir::def::DefKind::Const | hir::def::DefKind::AssocConst, _) => true,
+                        Res::Def(hir::def::DefKind::Static { .. }, id) => {
+                            !self.tcx.is_mutable_static(id)
+                        }
+                        _ => false,
+                    };
+                    self.stable &= stable;
+                }
+                if self.stable {
+                    hir::intravisit::walk_expr(self, expr);
+                }
+            }
+        }
+        let mut scan = Scan {
+            tcx: self.tcx,
+            check: &self.check,
+            stable: true,
+        };
+        scan.visit_expr(body.value);
+        scan.stable
+    }
+
+    // A chain of captureless pure map/filter adapters over str::chars is a
+    // finite immutable sequence. Materializing it once is observably identical
+    // to lazy production because the predicates/transformations are total and
+    // cannot depend on mutable state. The representation is the standard
+    // vector plus half-open cursor also used for shared slice snapshots.
+    pub(super) fn pure_chars_snapshot_chain(&mut self, init: &'tcx Expr<'tcx>) -> bool {
+        let mut cursor = init;
+        loop {
+            if let E::MethodCall(_, recv, [callback], _) = cursor.kind
+                && (self.iterator_method(cursor, "map") || self.iterator_method(cursor, "filter"))
+            {
+                if !self.pure_snapshot_callback(callback) {
+                    return false;
+                }
+                cursor = recv;
+                continue;
+            }
+            break;
+        }
+        self.direct_chars_receiver(cursor).is_some()
+    }
+
+    pub(super) fn chars_snapshot(
+        &mut self,
+        init: &'tcx Expr<'tcx>,
+    ) -> Result<Option<(String, String)>, String> {
+        if !self.pure_chars_snapshot_chain(init) {
+            return Ok(None);
+        }
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let Some(element) = recv_item(self.tcx, env, self.check.expr_ty(init)) else {
+            return Ok(None);
+        };
+        if !((element.is_bool() || element.is_char() || element.is_numeric()) && !wide_int(element))
+        {
+            return Ok(None);
+        }
+        let element_blood = self.ty(element)?;
+        let n = init.hir_id.local_id.as_u32();
+        let binder = self.unique_local(format!("baSnapshotItem{n}"));
+        let data = self.unique_local(format!("baSnapshotData{n}"));
+        let len = self.unique_local(format!("baSnapshotLen{n}"));
+        let mut item = binder.clone();
+        let mut setup = Vec::new();
+        let mut steps = Vec::new();
+        let (source, _) = self.pipeline(init, false, &mut setup, &mut steps, &mut item)?;
+        self.seal_positions(&source, &mut steps);
+        steps.push(format!("{data}.push({item})"));
+        setup.push(format!("let {data}: Vec<{element_blood}> = []"));
+        setup.push(format!("for {binder} in {source} {}", block(&steps)));
+        setup.push(format!("let {len}: u64 = {data}.len()"));
+        setup.push(format!("({data}, (0u64, {len}))"));
+        Ok(Some((
+            format!("(Vec<{element_blood}>, (u64, u64))"),
+            block(&setup),
+        )))
+    }
+
+    fn chars_snapshot_terminal(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
+        if !matches!(name, "next" | "next_back") || !args.is_empty() {
+            return Ok(None);
+        }
+        if !self.expr_local(recv).is_some_and(|key| self.chars_snapshots.contains(&key)) {
+            return Ok(None);
+        }
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let Some(element) = recv_item(self.tcx, env, self.check.expr_ty(recv)) else {
+            return Ok(None);
+        };
+        if !matches!(
+            self.check.expr_ty_adjusted(recv).kind(),
+            ty::Ref(_, _, hir::Mutability::Mut)
+        ) {
+            return Ok(None);
+        }
+        let n = recv.hir_id.local_id.as_u32();
+        let mut lines = Vec::new();
+        let Some(place) = self.exclusive_place(recv, &mut lines)? else {
+            return Ok(None);
+        };
+        let start = format!("{place}.1.0");
+        let end = format!("{place}.1.1");
+        let data = format!("{place}.0");
+        let item = self.ty(element)?;
+        let value = self.unique_local(format!("baCharsValue{n}"));
+        let result = if name == "next" {
+            format!(
+                "if {start} >= {end} {{ Option<{item}>.None }} else {{ let {value}: {item} = ({data})[{start}]
+    {start} += 1
+    Option<{item}>.Some({value}) }}"
+            )
+        } else {
+            format!(
+                "if {start} >= {end} {{ Option<{item}>.None }} else {{ {end} -= 1
+    let {value}: {item} = ({data})[{end}]
+    Option<{item}>.Some({value}) }}"
+            )
+        };
+        lines.push(result);
+        Ok(Some(block(&lines)))
+    }
+
     fn direct_chain(
         &mut self,
         recv: &'tcx Expr<'tcx>,
@@ -3279,6 +3437,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         | "is_numeric"
                         | "is_uppercase"
                         | "is_whitespace"
+                        | "to_ascii_lowercase"
+                        | "to_ascii_uppercase"
                 );
                 classifies_char
                     && check.expr_ty(receiver).peel_refs().is_char()
@@ -3910,6 +4070,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let ("rfind", [predicate]) = (name, args) {
             return self.reverse_find(e, recv, predicate);
+        }
+        if let Some(value) = self.chars_snapshot_terminal(recv, name, args)? {
+            return Ok(value);
         }
         if let Some(value) = self.slice_terminal(recv, name, args)? {
             return Ok(value);

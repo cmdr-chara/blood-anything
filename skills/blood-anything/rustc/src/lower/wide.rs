@@ -284,9 +284,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                             && self.tcx.trait_of_assoc(id).is_none()
                             && matches!(
                                 self.check.expr_ty(arg).kind(),
-                                ty::Adt(def, option_args)
-                                    if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
-                                        && option_args.type_at(0) == dest
+                                ty::Adt(def, payload_args)
+                                    if (self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                                        || result_parts(self.tcx, self.check.expr_ty(arg)).is_some())
+                                        && payload_args.type_at(0) == dest
                             ))) =>
             {
                 self.method(expr, arg, args)

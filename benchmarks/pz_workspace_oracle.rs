@@ -3644,6 +3644,9 @@ mod pz_writes;
 mod pz_operations;
 mod pz_display;
 mod pz_slice_ends;
+mod pz_lookup_tables;
+#[path = "pz_worldmap.rs"]
+mod worldmap_probe;
 
 // Extract the private functions from the same checkout as the translation.
 include!("numeric.rs");
@@ -3897,6 +3900,147 @@ mod xml_probe {
     }
 }
 
+
+// Compile the pinned JSON parser in this module to call its private methods.
+// The implementation below is crates/pz-text/src/json.rs at
+// H4ZM47/pz-rs 1049195dbbef05fd72a2dead13ce44478d17441f.
+#[allow(dead_code)]
+mod json_tokener {
+    include!("json.rs");
+
+    use std::fmt::Write as _;
+
+    fn blood_string(text: &str) -> String {
+        format!("{text:?}")
+    }
+
+    fn blood_tokener(t: &Tokener) -> String {
+        format!(
+            "Tokener {{ s: {:?}, pos: {}u64, eof: {}, use_previous: {}, previous: {}, index: {}i64, character: {}i64, character_previous_line: {}i64, line: {}i64, strict: {} }}",
+            t.s, t.pos, t.eof, t.use_previous, t.previous, t.index, t.character,
+            t.character_previous_line, t.line, t.strict
+        )
+    }
+
+    fn write_state(tests: &mut String, t: &Tokener) {
+        writeln!(tests, "    assert t.pos == {}u64", t.pos).unwrap();
+        writeln!(tests, "    assert t.eof == {}", t.eof).unwrap();
+        writeln!(tests, "    assert t.use_previous == {}", t.use_previous).unwrap();
+        writeln!(tests, "    assert t.previous == {}", t.previous).unwrap();
+        writeln!(tests, "    assert t.index == {}i64", t.index).unwrap();
+        writeln!(tests, "    assert t.character == {}i64", t.character).unwrap();
+        writeln!(tests, "    assert t.character_previous_line == {}i64", t.character_previous_line).unwrap();
+        writeln!(tests, "    assert t.line == {}i64", t.line).unwrap();
+        writeln!(tests, "    assert t.strict == {}", t.strict).unwrap();
+    }
+
+    fn primed(src: &str, strict: bool) -> (Tokener, u16) {
+        let mut t = Tokener::new(src, strict);
+        let first = t.next();
+        (t, first)
+    }
+
+    fn string_pattern(result: &Result<String, JsonError>) -> String {
+        match result {
+            Ok(value) => format!(".Ok(v) => v == {}", blood_string(value)),
+            Err(error) => format!(".Err(e) => e.value.field0 == {:?}", error.0),
+        }
+    }
+
+    fn value_pattern(result: &Result<JsonValue, JsonError>) -> String {
+        match result {
+            Ok(JsonValue::String(value)) => format!(
+                ".Ok(v) => match v {{ .String {{ field0: s }} => s == {}, _ => false }}",
+                blood_string(value)
+            ),
+            Ok(JsonValue::Number(value)) => format!(
+                ".Ok(v) => match v {{ .Number {{ field0: s }} => s == {}, _ => false }}",
+                blood_string(value)
+            ),
+            Ok(JsonValue::Bool(value)) => format!(
+                ".Ok(v) => match v {{ .Bool {{ field0: b }} => b == {value}, _ => false }}"
+            ),
+            Ok(JsonValue::Null) => ".Ok(v) => match v { .Null => true, _ => false }".into(),
+            Ok(JsonValue::Object(_) | JsonValue::Array(_)) => unreachable!("simple values are never composite"),
+            Err(error) => format!(".Err(e) => e.value.field0 == {:?}", error.0),
+        }
+    }
+
+    fn string_case(tests: &mut String, case: usize, src: &str, quote: u16, strict: bool) {
+        let (mut tokener, first) = primed(src, strict);
+        assert_eq!(first, quote, "string case {case} does not start with its quote");
+        let before = blood_tokener(&tokener);
+        let result = tokener.next_string(quote);
+        let expected = string_pattern(&result);
+        writeln!(tests, "test \"JSON token string {case}\" {{").unwrap();
+        writeln!(tests, "    let t = {before}").unwrap();
+        writeln!(tests, "    assert match (try json__Tokener_next_string(mut t, {quote})) {{ {expected}, _ => false }}").unwrap();
+        write_state(tests, &tokener);
+        writeln!(tests, "}}").unwrap();
+    }
+
+    fn simple_case(tests: &mut String, case: usize, src: &str, strict: bool) {
+        let (mut tokener, first) = primed(src, strict);
+        let before = blood_tokener(&tokener);
+        let result = tokener.next_simple_value(first);
+        let expected = value_pattern(&result);
+        writeln!(tests, "test \"JSON simple value {case}\" {{").unwrap();
+        writeln!(tests, "    let t = {before}").unwrap();
+        writeln!(tests, "    assert match (try json__Tokener_next_simple_value(mut t, {first})) {{ {expected}, _ => false }}").unwrap();
+        write_state(tests, &tokener);
+        writeln!(tests, "}}").unwrap();
+    }
+
+    pub fn token_cases() -> String {
+        let mut tests = String::from("namespace ba_pz_text\n");
+        for (case, src, quote, strict) in [
+            (0, "\"abc\"rest", 0x22, false),
+            (1, "'é中😀'rest", 0x27, false),
+            (2, "\"a\\t\\n\\r\\b\\f\\/\\\\\\'\\\"\\u0041z\"rest", 0x22, false),
+            (3, "\"\\u+041\"rest", 0x22, false),
+            (4, "\"\\u-041\"rest", 0x22, false),
+            (5, "\"\\uzzzz\"rest", 0x22, false),
+            (6, "\"a\\u12", 0x22, false),
+            (7, "\"\\q\"rest", 0x22, false),
+            (8, "\"ab\ncd\"", 0x22, false),
+            (9, "\"ab\rcd\"", 0x22, false),
+            (10, "\"abc", 0x22, false),
+            (11, "\"ab\r\ncd\"", 0x22, false),
+            (12, "\"ab\0cd\"", 0x22, false),
+            (13, "\"\"rest", 0x22, false),
+            (14, "\"é😀中\"rest", 0x22, true),
+            (15, "\"\\u+41\"rest", 0x22, false),
+        ] {
+            string_case(&mut tests, case, src, quote, strict);
+        }
+        for (case, src, strict) in [
+            (0, "\"abc\",rest", false),
+            (1, "\"abc\",rest", true),
+            (2, "'abc',rest", false),
+            (3, "'abc',rest", true),
+            (4, "abc,next", false),
+            (5, "abc,next", true),
+            (6, "TRUE,next", false),
+            (7, "TRUE,next", true),
+            (8, "false]rest", false),
+            (9, "null}rest", true),
+            (10, "-42.75e+2,rest", true),
+            (11, "-bad,rest", false),
+            (12, "-bad,rest", true),
+            (13, "abc \t", false),
+            (14, ",rest", false),
+            (15, "abc", false),
+            (16, "abc\0def", false),
+            (17, "abc\nnext", false),
+            (18, "123", true),
+            (19, "null", true),
+        ] {
+            simple_case(&mut tests, case, src, strict);
+        }
+        tests
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let output = std::env::args_os()
         .nth(1)
@@ -3908,10 +4052,13 @@ fn main() -> std::io::Result<()> {
     pz_metadata::generate(output)?;
     pz_display::generate(output)?;
     pz_slice_ends::generate(output)?;
+    pz_lookup_tables::generate(output)?;
+    worldmap_probe::generate(output)?;
     optional_vectors(output)?;
     cached_revision(output)?;
     indexed_loans(output)?;
     std::fs::write(output.join("xml_prolog_test.blood"), xml_probe::prologs())?;
+    std::fs::write(output.join("json_tokener_test.blood"), json_tokener::token_cases())?;
     let (paths, lua_strings) = paths_and_lua_strings();
     std::fs::write(output.join("normalize_test.blood"), paths)?;
     std::fs::write(output.join("lua_strings_test.blood"), lua_strings)?;

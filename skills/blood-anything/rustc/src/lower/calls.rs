@@ -3617,15 +3617,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                             None => callable.moves.clone(),
                         })
                 });
-                // A borrowed formal forwards the same callback object. An
-                // instantiation of a by-value formal with &mut F is different:
-                // it may retain the reference or call through a blanket impl.
-                if let ty::Ref(_, inner, hir::Mutability::Mut) = declared[index].kind()
-                    && matches!(inner.kind(), ty::Param(_))
-                    && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, local) = arg.kind
+                // A by-value F instantiated with &mut G forwards the caller's
+                // callback via the blanket FnMut implementation. Only forward
+                // a direct parameter reborrow with matching Blood move modes.
+                let borrowed = matches!(declared[index].kind(),
+                    ty::Ref(_, inner, hir::Mutability::Mut) if matches!(inner.kind(), ty::Param(_)));
+                if let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, local) = arg.kind
                     && self.check.expr_ty_adjusted(arg) == self.check.expr_ty(arg)
                     && let E::Path(ref path) = local.kind
-                    && let Res::Local(_) = self.check.qpath_res(path, local.hir_id)
+                    && let Res::Local(binding) = self.check.qpath_res(path, local.hir_id)
+                    && (borrowed || (matches!(declared[index].kind(), ty::Param(_))
+                        && self.tcx.hir_body_owned_by(self.id.expect_local()).params.iter().any(
+                            |p| matches!(p.pat.kind, hir::PatKind::Binding(_, id, _, _) if id == binding)
+                        )))
                     && let ty::Param(param) = self.check.expr_ty(local).kind()
                     && let Some(callback) = self.program.functions[&self.key]
                         .callables
@@ -14449,7 +14453,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             if ty.is_char() {
                 return Ok(format!("std.text.from_scalar({value})"));
             }
-            if ty.is_integral() && !wide_int(ty) {
+            if ty.is_integral() {
                 return self.integer_text(ty, value, e.hir_id.local_id.as_u32());
             }
         }
@@ -14699,6 +14703,10 @@ impl<'tcx> Lower<'_, 'tcx> {
     pub(super) fn integer_text(&mut self, ty: Ty<'tcx>, value: String, n: u32) -> Code {
         let out = self.unique_local(format!("baToString{n}"));
         let signed = matches!(ty.kind(), ty::Int(_));
+        if wide_int(ty) {
+            self.helper("baDecimal128");
+            return Ok(format!("baDecimal128({value}, {signed})"));
+        }
         let target = if signed { "i64" } else { "u64" };
         let source = self.ty(ty)?;
         let scalar = if source == target {

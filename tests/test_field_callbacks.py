@@ -1096,8 +1096,9 @@ pub fn example() -> i32 {
 pub fn forward_by_value<F: FnMut(i32) -> i32>(mut f: F) -> i32 {
     f(42)
 }
-pub fn unproven<F: FnMut(i32) -> i32>(mut f: F) -> i32 {
-    forward_by_value(&mut f)
+pub fn forward_reborrow<F: FnMut(i32) -> i32>(mut f: F) -> i32 {
+    let first = forward_by_value(&mut f);
+    f(first)
 }
 pub fn guarded(x: Result<i32, Option<i32>>) -> i32 {
     match x {
@@ -1134,6 +1135,12 @@ fn main() {
     assert_eq!(calls, 3);
     assert_eq!(digits(2u8), 32468);
     assert_eq!(example(), 32468);
+    let mut calls = 0;
+    assert_eq!(forward_reborrow(|x| {
+        calls += 1;
+        x + calls
+    }), 45);
+    assert_eq!(calls, 2);
 }
 """
 
@@ -1171,6 +1178,13 @@ test "reuse a callback after recursion" {
     assert digits<u8>(move 2u8) == 32468
     assert @DIGITS@(2u8) == 32468
     assert example() == 32468
+    let count:i32 = 0
+    let result = forward_reborrow({ (x:i32) -> i32 => {
+        count += 1
+        x + count
+    } })
+    assert result == 45
+    assert count == 2
 }
 """
 
@@ -1219,7 +1233,7 @@ class FieldCallbacks(unittest.TestCase):
     def test_recursive_callback_and_nested_error(self):
         self.compare(
             RECURSIVE_SOURCE, RECURSIVE_ORACLE, RECURSIVE_NATIVE,
-            {"guarded", "unrelated", "unproven"}, ("digits",), 2,
+            {"guarded", "unrelated"}, ("digits",), 2,
         )
 
     def compare(self, rust, main, native, rejected, instances, count):
