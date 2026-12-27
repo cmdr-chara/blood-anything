@@ -152,9 +152,68 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
-    // `PartialOrd::partial_cmp` on scalars and text. The result is exact for every
-    // input including NaN: the final None is the unordered case for floats
-    // and unreachable for totally ordered types, matching Rust bit for bit.
+    fn partial_ordering_expression(
+        &self,
+        left: &str,
+        ty: Ty<'tcx>,
+        right: &str,
+        output: &str,
+        ordering: &str,
+        tail: Option<&str>,
+    ) -> Result<String, String> {
+        let ty = ty.peel_refs();
+        let equal_tail = tail
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{output}.Some({ordering}.Equal)"));
+        if let ty::Tuple(fields) = ty.kind() {
+            if fields.len() == 1 {
+                return self.partial_ordering_expression(
+                    &format!("({left}).field0"),
+                    fields[0],
+                    &format!("({right}).field0"),
+                    output,
+                    ordering,
+                    Some(&equal_tail),
+                );
+            }
+            let mut rest = equal_tail;
+            for index in (0..fields.len()).rev() {
+                let field = fields[index].peel_refs();
+                let scalar = (field.is_integral() && !wide_int(field))
+                    || field.is_char()
+                    || field.is_bool()
+                    || field.is_floating_point()
+                    || field.is_str();
+                if !scalar && !matches!(field.kind(), ty::Tuple(_)) {
+                    return Err("unsupported partial ordering operands".into());
+                }
+                rest = self.partial_ordering_expression(
+                    &format!("({left}).{index}"),
+                    field,
+                    &format!("({right}).{index}"),
+                    output,
+                    ordering,
+                    Some(&rest),
+                )?;
+            }
+            return Ok(rest);
+        }
+        let scalar = (ty.is_integral() && !wide_int(ty))
+            || ty.is_char()
+            || ty.is_bool()
+            || ty.is_floating_point()
+            || ty.is_str();
+        if !scalar {
+            return Err("unsupported partial ordering operands".into());
+        }
+        Ok(format!(
+            "if {left} < {right} {{ {output}.Some({ordering}.Less) }} else if {left} > {right} {{ {output}.Some({ordering}.Greater) }} else if {left} == {right} {{ {equal_tail} }} else {{ {output}.None }}"
+        ))
+    }
+
+    // `PartialOrd::partial_cmp` on scalars, text and tuples composed of those
+    // values. Tuple ordering is lexicographic; the chained scalar tests also
+    // preserve the exact short-circuiting unordered case for NaN.
     pub(super) fn partial_ordered_pair(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -162,31 +221,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         right: &'tcx Expr<'tcx>,
     ) -> Code {
         let ty = self.check.expr_ty(left).peel_refs();
-        if !(ty.is_integral()
-            || ty.is_char()
-            || ty.is_bool()
-            || ty.is_floating_point()
-            || ty.is_str())
-            || self.check.expr_ty(right).peel_refs() != ty
-        {
+        if self.check.expr_ty(right).peel_refs() != ty {
             return Err("unsupported partial ordering operands".into());
         }
-        let mapped = self.ty(ty)?;
         let output_ty = self.check.expr_ty(e);
         let ty::Adt(_, output_args) = output_ty.kind() else {
             return Err("partial ordering output".into());
         };
         let ordering = self.ty(output_args.type_at(0))?;
         let output = self.ty(output_ty)?;
+        let mapped = self.ty(ty)?;
         let suffix = e.hir_id.local_id.as_u32();
         let x = self.unique_local(format!("baPleft{suffix}"));
         let y = self.unique_local(format!("baPright{suffix}"));
+        let comparison = self.partial_ordering_expression(&x, ty, &y, &output, &ordering, None)?;
         Ok(block(&[
             format!("let {x}: {mapped} = {}", self.expr(left)?),
             format!("let {y}: {mapped} = {}", self.expr(right)?),
-            format!(
-                "if {x} < {y} {{ {output}.Some({ordering}.Less) }} else if {x} > {y} {{ {output}.Some({ordering}.Greater) }} else if {x} == {y} {{ {output}.Some({ordering}.Equal) }} else {{ {output}.None }}"
-            ),
+            comparison,
         ]))
     }
 
