@@ -1254,6 +1254,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 .is_some_and(|def| self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())))
     }
 
+    // Evaluate the index at the borrow site, even when the write is delayed.
+    fn exclusive_index(
+        &mut self,
+        base: &'tcx Expr<'tcx>,
+        index: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<Option<String>, String> {
+        let Some(base) = self.exclusive_place(base, lines)? else {
+            return Ok(None);
+        };
+        let at = self.unique_local(format!("baAt{}", index.hir_id.local_id.as_u32()));
+        lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
+        lines.push(format!("assert {at} < {base}.len()"));
+        Ok(Some(format!("{base}[{at}]")))
+    }
+
     // The place behind a mutable borrow, with every index evaluated once and
     // checked where Rust takes the borrow.
     fn exclusive_place(
@@ -1333,13 +1349,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         chunk.source, chunk.at, chunk.width
                     )));
                 }
-                let Some(base) = self.exclusive_place(base, lines)? else {
-                    return Ok(None);
-                };
-                let at = self.unique_local(format!("baAt{}", index.hir_id.local_id.as_u32()));
-                lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
-                lines.push(format!("assert {at} < {base}.len()"));
-                Ok(Some(format!("{base}[{at}]")))
+                self.exclusive_index(base, index, lines)
+            }
+            E::MethodCall(..) if let Some((base, index)) = self.unchecked_slice_method(expr, true)
+                && self.check.expr_ty(index) == self.tcx.types.usize =>
+            {
+                self.exclusive_index(base, index, lines)
             }
             E::MethodCall(_, receiver, [], _)
                 if self

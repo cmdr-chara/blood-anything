@@ -86,9 +86,13 @@ pub(crate) fn unchecked_element<'tcx>(
         return None;
     };
     let method = check.type_dependent_def_id(expr.hir_id)?;
-    if !crate::program::inherent_slice_method(tcx, method, &["get_unchecked"])
+    let name = match check.expr_ty(expr).kind() {
+        ty::Ref(_, _, Not) => "get_unchecked",
+        ty::Ref(_, _, hir::Mutability::Mut) => "get_unchecked_mut",
+        _ => return None,
+    };
+    if !crate::program::inherent_slice_method(tcx, method, &[name])
         || check.expr_ty(index) != tcx.types.usize
-        || !matches!(check.expr_ty(expr).kind(), ty::Ref(_, _, Not))
     {
         return None;
     }

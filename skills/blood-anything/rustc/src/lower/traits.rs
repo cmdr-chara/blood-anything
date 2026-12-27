@@ -2485,9 +2485,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && matches!(dest.kind(), ty::RawPtr(byte, hir::Mutability::Mut)
                         if *byte == tcx.types.u8))
             && sig.output().is_usize();
-        if sig.safety().is_unsafe() && !raw_writer {
-            return Err("unsupported trait operation".into());
-        }
+        // An unsafe caller contract does not change the meaning of inputs on
+        // which Rust is defined. Once the operation ABI is representable and
+        // mutable arguments use the ordinary writeback rules, the same virtual
+        // operation is sound; inputs violating the unsafe contract are already
+        // Rust UB and may become Blood traps. Raw-memory operations remain
+        // limited to the closed byte writer above.
         let this = tcx.types.self_param;
         let shared = |arg| {
             matches!(

@@ -135,10 +135,12 @@ fn print_canvas_probe() {
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
     println!("    fn width(arg0: Self) -> u32 {{ 4 }}");
     println!("    fn height(arg0: Self) -> u32 {{ 4 }}");
-    println!("    fn get_pixel(arg0: Self, move arg1: u32, move arg2: u32) -> u8 {{");
-    println!("        let at: u64 = ((arg2 * 4) + arg1).to_u64()");
-    println!("        arg0.data[at]");
-    println!("    }}");
+    for method in ["get_pixel", "unsafe_get_pixel"] {
+        println!("    fn {method}(arg0: Self, move arg1: u32, move arg2: u32) -> u8 {{");
+        println!("        let at: u64 = ((arg2 * 4) + arg1).to_u64()");
+        println!("        arg0.data[at]");
+        println!("    }}");
+    }
     println!("    fn pixel_black() -> u8 {{ 0 }}");
     println!("    fn pixel_white() -> u8 {{ 255 }}");
     println!("    fn pixel_blend(mut arg0: u8, arg1: u8) -> () {{ arg0 = arg1 }}");
@@ -284,7 +286,9 @@ fn canvas_projection_snapshots() {
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
     println!("    fn width(arg0: Self) -> u32 {{ 4 }}");
     println!("    fn height(arg0: Self) -> u32 {{ 4 }}");
-    println!("    fn get_pixel(arg0: Self, move x: u32, move y: u32) -> Ext_image__Luma<u8> {{ let at: u64 = ((y * 4) + x).to_u64()\n        Ext_image__Luma<u8> {{ field0: [arg0.data[at]] }} }}");
+    for method in ["get_pixel", "unsafe_get_pixel"] {
+        println!("    fn {method}(arg0: Self, move x: u32, move y: u32) -> Ext_image__Luma<u8> {{ let at: u64 = ((y * 4) + x).to_u64()\n        Ext_image__Luma<u8> {{ field0: [arg0.data[at]] }} }}");
+    }
     println!("    fn pixel_black() -> Ext_image__Luma<u8> {{ Ext_image__Luma<u8> {{ field0: [0u8] }} }}");
     println!("    fn pixel_white() -> Ext_image__Luma<u8> {{ Ext_image__Luma<u8> {{ field0: [255u8] }} }}");
     println!("    fn pixel_blend(mut arg0: Ext_image__Luma<u8>, other: Ext_image__Luma<u8>) -> () {{ arg0 = other }}");

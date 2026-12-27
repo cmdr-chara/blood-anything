@@ -167,6 +167,24 @@ fn main() {
         blood_bytes(ascii),
         blood_text(text)
     );
+    {
+        let mut writable = initialized(&[1u8, 2, 3]);
+        unsafe { probe::write_unchecked(&mut writable, 1) };
+        let written = unsafe { writable[1].assume_init() };
+        println!("    {{");
+        println!("        let writable: [Option<u8>; 3] = [Option<u8>.Some(1u8), Option<u8>.Some(2u8), Option<u8>.Some(3u8)]");
+        println!("        write_unchecked(mut writable, 1u64)");
+        println!("        assert writable[1] == Option<u8>.Some({}u8)", written);
+        println!("    }}");
+    }
+    for index in [0usize, 2] {
+        let mut readable = vec![4u8, 5, 6];
+        let read = unsafe { probe::mutable_unchecked_read(&mut readable, index) };
+        println!("    {{");
+        println!("        let readable: [u8; 3] = [4u8, 5u8, 6u8]");
+        println!("        assert mutable_unchecked_read(mut readable, {}u64) == {}u8", index, read);
+        println!("    }}");
+    }
     for (bytes, offset) in [(&b"abcd"[..], 1usize), (&b"a"[..], 1usize)] {
         let len = probe::unchecked_len::<u8>(bytes, offset);
         println!(
@@ -269,12 +287,10 @@ test "ordinary function in a dependency named core" {{
             )
             report = json.loads((port / "translation.json").read_text())
             functions = {item["name"]: item for item in report["functions"]}
-            for name in ["slice_tail", "slice_whole", "checked_tail", "unchecked_len", "pure_unsafe"]:
+            for name in ["slice_tail", "slice_whole", "checked_tail", "unchecked_len", "pure_unsafe", "write_unchecked", "mutable_unchecked_read"]:
                 self.assertIsNone(functions[name]["todo"], functions[name])
             for name in [
                 "raw_read",
-                "write_unchecked",
-                "mutable_unchecked_read",
                 "closure_conversion",
                 "returned_callee",
                 "foreign_cast",
