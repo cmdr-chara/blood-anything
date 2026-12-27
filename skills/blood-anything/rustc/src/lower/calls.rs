@@ -3727,7 +3727,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
-    pub(super) fn field_callback(
+    pub(super) fn stored_callback(
         &mut self,
         e: &'tcx Expr<'tcx>,
         fun: &'tcx Expr<'tcx>,
@@ -3739,8 +3739,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         let method = self
             .check
             .type_dependent_def_id(e.hir_id)
-            .ok_or("field call")?;
-        let owner = self.tcx.trait_of_assoc(method).ok_or("field call trait")?;
+            .ok_or("stored callback")?;
+        let owner = self
+            .tcx
+            .trait_of_assoc(method)
+            .ok_or("stored callback trait")?;
         let reference = ty::TraitRef::new(self.tcx, owner, self.check.node_args(e.hir_id));
         let (name, mutable, inputs) = crate::program::field_callback::witness(self.tcx, reference)
             .ok_or("unsupported callback field")?;
@@ -4189,6 +4192,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .collect::<Result<Vec<_>, _>>()?;
             let callee = explicit_deref_path.unwrap_or(fun);
             return Ok(format!("{}({})", self.expr(callee)?, args.join(", ")));
+        }
+        // A constructor can invoke a callback before moving it into its
+        // result. This parameter still has the owner's generic type F.
+        if matches!(self.check.expr_ty(fun).kind(), ty::Param(_))
+            && matches!(fun.kind, E::Path(_))
+            && self
+                .check
+                .type_dependent_def_id(e.hir_id)
+                .and_then(|method| self.tcx.trait_of_assoc(method))
+                .and_then(|owner| self.tcx.fn_trait_kind_from_def_id(owner))
+                == Some(ty::ClosureKind::Fn)
+        {
+            return self.stored_callback(e, fun, args);
         }
         if matches!(self.check.expr_ty(fun).kind(), ty::FnPtr(..)) {
             return self.fn_pointer_call(e, fun, args);
@@ -5659,6 +5675,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             let item = format!("baElement{suffix}");
             let length = format!("baLength{suffix}");
             let output = format!("baVector{suffix}");
+            if matches!(element.kind(), ty::Param(_))
+                && tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, self.id), element)
+            {
+                // Vec::from_elem clones the first n-1 entries, then moves
+                // the original. Copy does not guarantee an inert Clone.
+                let witness = self.clone_witness().ok_or("vector Clone witness")?;
+                let owner = tcx.lang_items().clone_trait().ok_or("Clone trait")?;
+                self.propagated_refs
+                    .borrow_mut()
+                    .push(ty::TraitRef::new(tcx, owner, [element]));
+                return Ok(block(&[
+                    format!("let {item}: {ty} = {}", self.expr(value)?),
+                    format!("let {length}: u64 = {}", self.expr(count)?),
+                    format!("let {output}: Vec<{ty}> = []"),
+                    format!("while {output}.len() + 1u64 < {length} {{ {output}.push({witness}.clone_op({item})) }}"),
+                    format!("if {length} != 0u64 {{ {output}.push({item}) }}"),
+                    output,
+                ]));
+            }
             let copy = if element.is_primitive() {
                 ""
             } else {
@@ -12644,11 +12679,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push("()".into());
             return Ok(block(&lines));
         }
-        // copy_from_slice: exact length check then elementwise copy. Both
-        // sides panic on a length mismatch before writing anything.
-        if name == "copy_from_slice"
+        // Check the destination before evaluating the source, then check
+        // lengths before the first copy or Clone::clone_from call.
+        if matches!(name, "copy_from_slice" | "clone_from_slice")
             && let [source] = args
-            && self.inherent_slice_method(id, &["copy_from_slice"])
+            && self.inherent_slice_method(id, &[name])
         {
             let mut lines = Vec::new();
             // A subslice destination evaluates its bounds and panics before
@@ -12678,6 +12713,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ty::Array(elem, _) => *elem,
                 _ => return Err("copy_from_slice source".into()),
             };
+            if name == "clone_from_slice"
+                && matches!(elem.kind(), ty::Param(_))
+                && tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, self.id), elem)
+                && let Some((base, start, end)) = &subslice
+                && self.fixed_local(source)
+                && matches!(source_ty.kind(), ty::Slice(_))
+            {
+                let witness = self.clone_from_witness(elem).ok_or("slice Clone witness")?;
+                lines.push(format!("let {src} = {}", self.expr(source)?));
+                lines.push(format!("assert {src}.len() == ({end} - {start})"));
+                lines.push(format!(
+                    "for {at} in 0u64..{src}.len() {{ {witness}.clone_from(mut {base}[{start} + {at}], {src}[{at}]) }}"
+                ));
+                lines.push("()".into());
+                return Ok(block(&lines));
+            }
             if !elem.is_numeric() && !elem.is_bool() && !elem.is_char() || wide_int(elem) {
                 return Err("copy_from_slice element".into());
             }

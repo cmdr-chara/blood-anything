@@ -6050,6 +6050,13 @@ fn fuse_clone_implementation(operations: &BTreeMap<String, Operation>) -> Option
     }
 }"
             .into(),
+            // Fuse derives Clone and inherits Clone::clone_from, which
+            // assigns a fresh clone even when both iterators are live.
+            "clone_from" if operations.contains_key("clone_op") =>
+                "fn clone_from(mut arg0: Self, arg1: Self) -> () {
+    arg0 = BaTrait_std_clone_Clone.clone_op(arg1)
+}"
+                .into(),
             _ => return None,
         };
         methods.push(method);

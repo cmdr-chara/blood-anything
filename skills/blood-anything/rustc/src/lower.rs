@@ -11521,7 +11521,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 if matches!(fun.kind, E::Field(..))
                     && matches!(self.check.expr_ty(fun).kind(), ty::Param(_)) =>
             {
-                self.field_callback(e, fun, args)
+                self.stored_callback(e, fun, args)
             }
             E::Call(fun, args) => self.with_callee(fun, |lower| lower.call(e, fun, args)),
             E::MethodCall(_, receiver, args, _) => {

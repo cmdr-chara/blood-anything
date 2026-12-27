@@ -504,6 +504,38 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(trait_name(self.tcx, owner))
     }
 
+    // Even Copy types may override clone_from. Keep the destination slot
+    // and let the actual Clone implementation observe its previous value.
+    pub(super) fn clone_from_witness(&mut self, element: Ty<'tcx>) -> Option<String> {
+        let owner = self.tcx.lang_items().clone_trait()?;
+        let method = self
+            .tcx
+            .associated_items(owner)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "clone_from")?
+            .def_id;
+        self.propagated_refs
+            .borrow_mut()
+            .push(ty::TraitRef::new(self.tcx, owner, [element]));
+        self.operations.push(Operation {
+            owner,
+            method,
+            name: "clone_from".into(),
+            declaration: "fn clone_from(mut arg0: Self, arg1: Self) -> ()".into(),
+            result: "()".into(),
+            arg_count: 2,
+            fallible: false,
+            error_value: false,
+            constant: false,
+            projection: None,
+            method_types: Vec::new(),
+            concrete_witness: false,
+            byte_buffer_args: Vec::new(),
+        });
+        // The default implementation calls clone, including for Fuse.
+        self.clone_witness()
+    }
+
     fn projection_operands(
         &self,
         owner: DefId,

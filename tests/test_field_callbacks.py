@@ -100,9 +100,30 @@ pub fn reassign(mut f: fn(i32) -> i32, g: fn(i32) -> i32, x: i32) -> i32 {
         x
     }) + f(x)
 }
+
+pub struct Built<T, F> {
+    pub values: Vec<T>,
+    pub merge: F,
+}
+pub fn build<T: Copy, F: Fn(T, T) -> T>(src: &[T], initial: T, merge: F) -> Built<T, F> {
+    let n = src.len() + 1;
+    let mut values = vec![initial; n];
+    values[1..n].clone_from_slice(src);
+    values[0] = merge(values[1], values[2]);
+    Built { values, merge }
+}
+pub fn use_build(src: &[i32], combine: fn(i32, i32) -> i32) -> Built<i32, fn(i32, i32) -> i32> {
+    build(src, 0, combine)
+}
 """
 
 ORACLE = r"""
+#[derive(Copy)]
+struct Item(i32);
+impl Clone for Item {
+    fn clone(&self) -> Self { Item(self.0 + 100) }
+    fn clone_from(&mut self, other: &Self) { self.0 += other.0; }
+}
 fn main() {
     fn op(k: i32) -> impl Fn(i32, i32) -> i32 { move |x, y| k*x - y }
     let mut s = Ops { data: vec![0, 7, 3], first: op(1), second: op(2) };
@@ -140,6 +161,14 @@ fn main() {
     assert_eq!(m.map(vec![11]), 8);
     assert_eq!(c, 3);
     assert_eq!(reassign(|x| x+5, |x| x-3, 1), 4);
+
+    let test = build(&[Item(11), Item(5)], Item(3), |x, y| Item(x.0 - y.0));
+    assert_eq!(test.values[1].0, 114);
+    assert_eq!(test.values[2].0, 8);
+    assert_eq!(test.values[0].0, 106);
+    let built = use_build(&[11, 5], |x, y| x-y);
+    assert_eq!(built.values, vec![6, 11, 5]);
+    assert_eq!((built.merge)(1, 4), -3);
 }
 """
 
@@ -218,6 +247,30 @@ test "borrow, move and callee identity" {
     assert m.field0.count == 3
     assert reassign(plus, minus, 1) == 4
 }
+
+@derive(Copy)
+pub struct Item { n: i32 }
+impl BaTrait_std_clone_Clone for Item {
+    fn clone_op(x: Self) -> Self { Item { n: x.n + 100 } }
+    fn clone_from(mut x: Self, y: Self) -> () { x.n += y.n }
+}
+pub struct Diff {}
+impl BaFnVV<Item, Item, Item> for Diff {
+    fn invoke(this: Self, x: Item, y: Item) -> Item { Item { n: x.n - y.n } }
+}
+test "invoke before storing and preserve custom Clone" {
+    let items = [Item { n: 11 }, Item { n: 5 }].to_vec()
+    let t = build<Item, Diff>(items, move Item { n: 3 }, move Diff {})
+    assert t.values[1].n == 114 && t.values[2].n == 8
+    assert t.values[0].n == 106
+    let numbers = [11i32, 5].to_vec()
+    let s = @BUILD@(numbers, 0, sub)
+    assert s.values[0] == 6
+    let b = use_build(numbers, sub)
+    assert b.values[0] == 6 && b.values[1] == 11 && b.values[2] == 5
+    let f = b.merge
+    assert f(1, 4) == -3
+}
 """
 
 
@@ -250,10 +303,11 @@ class FieldCallbacks(unittest.TestCase):
                 {"once", "temporary", "drop_capture"},
             )
             native = NATIVE
-            for name in ("run", "merge"):
+            for name in ("run", "merge", "build"):
+                rust_name = "build" if name == "build" else f"Ops::<T, F>::{name}"
                 instance, = [
                     item for item in report["instances"]
-                    if item["rust"] == f"Ops::<T, F>::{name}" and not item["todo"]
+                    if item["rust"] == rust_name and not item["todo"]
                 ]
                 native = native.replace(f"@{name.upper()}@", instance["name"])
             with (port / "port.blood").open("a") as output:
@@ -265,4 +319,4 @@ class FieldCallbacks(unittest.TestCase):
             )
             log = result.stdout + result.stderr
             self.assertEqual(result.returncode, 0, log)
-            self.assertIn("executed=4 passed=4", log)
+            self.assertIn("executed=5 passed=5", log)
