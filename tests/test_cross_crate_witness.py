@@ -18,6 +18,14 @@ impl<E: ErrT> DeLike for Wrap<E> {
     type Err = E;
     fn get(self) -> u64 { self.value }
 }
+pub trait DeLike2 { type Err; fn get(self) -> u64; }
+pub struct Wrap2<E> { pub value: u64, pub marker: core::marker::PhantomData<E> }
+impl<E: ErrT> DeLike2 for Wrap2<E> {
+    type Err = E;
+    // The untranslatable process call keeps this method out of the workspace
+    // interface, so no conditional witness can forward to it.
+    fn get(self) -> u64 { std::process::id() as u64 + self.value }
+}
 """
 
 USEB = """
@@ -34,6 +42,17 @@ pub fn visit<E: ErrT>(x: u64) -> u64 {
     deserialize(w)
 }
 pub fn concrete() -> u64 { visit::<MyErr>(30) }
+use depa::{DeLike2, Wrap2};
+pub fn deserialize2<D: DeLike2>(d: D) -> u64 {
+    let mut acc = d.get();
+    ACC_LINES
+    acc
+}
+pub fn visit2<E: ErrT>(x: u64) -> u64 {
+    let w = Wrap2::<E> { value: x, marker: core::marker::PhantomData };
+    deserialize2(w)
+}
+pub fn concrete2() -> u64 { visit2::<MyErr>(5) }
 """
 
 ORACLE = r'''
@@ -119,6 +138,19 @@ class CrossCrateWitness(unittest.TestCase):
             # The instantiation-time witness for the bound exists even though
             # no operation of the marker trait is ever called.
             self.assertIn("impl BaTrait_depa_ErrT for MyErr", module)
+
+            # Deep negative: the sibling impl whose method cannot be exported
+            # (untranslatable process call) yields no witness rows at all, and
+            # every dependent — the parametric caller, the instance and the
+            # concrete caller — keeps its TODO.
+            self.assertNotIn("impl<E: BaTrait_depa_ErrT> BaTrait_depa_DeLike2", module)
+            self.assertNotIn("impl BaTrait_depa_DeLike2", module)
+            self.assertIsNotNone(functions["visit2"]["todo"])
+            self.assertIsNotNone(functions["concrete2"]["todo"])
+            instances = {item["name"]: item for item in report["instances"]}
+            self.assertIsNotNone(instances["ba_useb.visit2__MyErr"]["todo"])
+            # The generic target itself is representable: only witness use is blocked.
+            self.assertIsNone(functions["deserialize2"]["todo"])
 
             # Negative control: without workspace linking the dependency
             # methods are not importable, so the same callers keep their
