@@ -428,7 +428,182 @@ fn wall_vines() -> String {
     tests
 }
 
+// Compile the pinned modules in the oracle so the tests can read private
+// fields directly and exercise the same private insertion method as Rust.
+#[allow(dead_code)]
+mod isoregion {
+    use pz_world::isoregion::{get_opposite_dir, hash};
+    mod regions {
+        include!("isoregion_regions.rs");
+    }
+    pub(super) mod data {
+        include!("isoregion_data.rs");
+        use std::fmt::Write;
+
+        pub(in super::super) fn test() -> String {
+            let mut root = DataRoot::new();
+            let manager = &root.region_manager;
+            let mut text = format!(
+                r#"namespace ba_pz_world
+test "DataRoot construction and repeated cell insertion" {{
+    let root = isoregion__data__DataRoot_new()
+    assert root.cell_map.len() == {}u64
+    assert root.cell_order.len() == {}u64
+    assert root.chunks.len() == {}u64
+    assert root.dirty_chunks.len() == {}u64
+    assert root.changed_cells.len() == {}u64
+    assert root.recalcs == {}
+    assert root.flood_fills == {}
+    assert root.merges == {}
+    assert root.region_manager.world_region_count == {}
+    assert root.region_manager.chunk_region_count == {}
+    assert root.region_manager.next_id == {}
+    assert root.region_manager.region_id_stack.len() == {}u64
+"#,
+                root.cell_map.len(),
+                root.cell_order.len(),
+                root.chunks.len(),
+                root.dirty_chunks.len(),
+                root.changed_cells.len(),
+                root.recalcs,
+                root.flood_fills,
+                root.merges,
+                manager.world_region_count(),
+                manager.chunk_region_count(),
+                manager.next_id(),
+                manager.region_id_stack().count(),
+            );
+            for (step, id) in [0, 65536, 0, -1, 131072, -1].into_iter().enumerate() {
+                root.add_cell(id);
+                let cell = &root.cell_map[&id];
+                writeln!(
+                    text,
+                    "    isoregion__data__DataRoot_add_cell(mut root, {id})"
+                )
+                .unwrap();
+                writeln!(
+                    text,
+                    "    assert root.cell_map.len() == {}u64",
+                    root.cell_map.len()
+                )
+                .unwrap();
+                writeln!(
+                    text,
+                    "    assert root.cell_order.len() == {}u64",
+                    root.cell_order.len()
+                )
+                .unwrap();
+                for (index, value) in root.cell_order.iter().enumerate() {
+                    writeln!(text, "    assert root.cell_order[{index}] == {value}").unwrap();
+                }
+                writeln!(
+                    text,
+                    "    assert root.chunks.len() == {}u64",
+                    root.chunks.len()
+                )
+                .unwrap();
+                writeln!(text, "    let cell{step} = match (try root.cell_map.get({id})).ok() {{ .Some(v) => v, .None => assert false }}").unwrap();
+                writeln!(
+                    text,
+                    "    assert cell{step}.data_chunks.len() == {}u64",
+                    cell.data_chunks.len()
+                )
+                .unwrap();
+                writeln!(
+                    text,
+                    "    assert cell{step}.order.len() == {}u64",
+                    cell.order.len()
+                )
+                .unwrap();
+                writeln!(
+                    text,
+                    "    assert cell{step}.java_order.size == {}u64",
+                    cell.java_order.len()
+                )
+                .unwrap();
+            }
+            text.push_str("}\n");
+            text
+        }
+    }
+}
+
+fn world_spawn_test() -> String {
+    let rust = pz_world::spawn_points::SpawnPoints::new();
+    format!(
+        r#"test "SpawnPoints new matches Rust" {{
+    let points = spawn_points__SpawnPoints_new()
+    assert points.points.len() == {}u64
+    assert points.spawn_buildings.len() == {}u64
+    assert points.spawn_building_ids.len() == {}u64
+}}
+"#,
+        rust.points.len(),
+        rust.spawn_buildings.len(),
+        rust.spawn_building_ids.len(),
+    )
+}
+
+#[allow(dead_code)]
+mod inventory {
+    include!("item_configurator.rs");
+    pub(super) fn test() -> String {
+        let rust = ItemConfigurator::new();
+        let next_id = rust.next_id;
+        format!(
+            r#"namespace ba_pz_inventory
+test "ItemConfigurator new matches Rust" {{
+    let configurator = item_configurator__ItemConfigurator_new()
+    assert configurator.next_id == {next_id}
+    assert configurator.string_ids.len() == {}u64
+    assert configurator.tile_ids.len() == {}u64
+    assert item_configurator__ItemConfigurator_get_id_for_string(configurator, "missing") == {}
+    assert item_configurator__ItemConfigurator_get_id_for_sprite(configurator, "missing") == {}
+}}
+"#,
+            rust.string_count(),
+            rust.tile_count(),
+            rust.get_id_for_string("missing"),
+            rust.get_id_for_sprite("missing"),
+        )
+    }
+}
+
+#[allow(dead_code)]
+mod template {
+    include!("template.rs");
+    pub(super) fn test() -> String {
+        let provider = ReplaceProvider::new();
+        let builder = TemplateTextBuilder::new();
+        format!(
+            r#"namespace ba_pz_text
+test "template constructors match Rust" {{
+    let provider = template__ReplaceProvider_new()
+    assert provider.keys.len() == {}u64
+    assert template__ReplaceProvider_has_replacer(provider, "missing") == {}
+    assert template__ReplaceProvider_has_replacer(provider, "MiXeD") == {}
+    let builder = template__TemplateTextBuilder_new()
+    assert builder.keys.len() == {}u64
+}}
+"#,
+            provider.keys.len(),
+            provider.has_replacer("missing"),
+            provider.has_replacer("MiXeD"),
+            builder.keys.len(),
+        )
+    }
+}
+
 pub fn generate(output: &Path) -> std::io::Result<()> {
+    std::fs::write(
+        output.join("constructor_world_test.blood"),
+        isoregion::data::test() + &world_spawn_test(),
+    )?;
+    std::fs::write(
+        output.join("constructor_inventory_test.blood"),
+        inventory::test(),
+    )?;
+    std::fs::write(output.join("constructor_text_test.blood"), template::test())?;
     std::fs::write(
         output.join("item_smart_texture_test.blood"),
         item_smart_texture(),

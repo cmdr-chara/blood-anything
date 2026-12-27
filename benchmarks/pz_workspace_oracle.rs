@@ -10,7 +10,7 @@ use pz_lua_api::bind_java_util::JavaMap;
 use pz_lua_api::chat::{ChatBase, ChatKind, ChatTab};
 use pz_lua_api::global_objects::{GlobalObjectSystem, GridBounds, Side, init_lookup, reset_lookup};
 use pz_lua_api::hud::host::HudCamera;
-use pz_world::java;
+use pz_world::{defs, java};
 use pz_world_render::SharedCameraFrame;
 use std::fmt::Write;
 use std::path::Path;
@@ -3657,6 +3657,7 @@ mod pz_constructors;
 mod pz_text_case;
 mod pz_client_spawn;
 mod pz_audio_guid;
+mod pz_path_filters;
 #[path = "pz_worldmap.rs"]
 mod worldmap_probe;
 
@@ -4599,6 +4600,7 @@ fn main() -> std::io::Result<()> {
     pz_text_case::generate(output)?;
     pz_client_spawn::generate(output)?;
     pz_audio_guid::generate(output)?;
+    pz_path_filters::generate(output)?;
     worldmap_probe::generate(output)?;
     optional_vectors(output)?;
     cached_revision(output)?;
