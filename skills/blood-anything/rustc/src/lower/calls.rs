@@ -4285,7 +4285,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 let param = site.type_at(1 - view.container);
                 generic_suffix = format!("<{}, {}>", self.ty(element)?, self.ty(param)?);
-            } else if view.element.has_aliases() && view.returns_holder()
+            } else if view.element.has_aliases() && (view.returns_holder() || view.returns_slice())
                 && instantiation == Some(view.args) && function.generics.len() == 2
             {
                 let param = view.args.type_at(1 - view.container);
@@ -10464,9 +10464,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else if matches!(name, "map_or" | "map_or_else") && !self.program.types.borrowed(output) {
                 self.iterator_callback(arg, &[&payload], &mut lines)?
             } else if name == "map"
-                && !self.program.types.borrowed(ty)
-                && !self.program.types.borrowed(output)
-                && let Some(body) = self.mapped_trait_item(arg, &payload)
+                && let Some(body) = self.mapped_trait_item(arg, &payload, receiver, output)
             {
                 body?
             } else {

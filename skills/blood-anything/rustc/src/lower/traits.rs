@@ -1780,13 +1780,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.lower_operation(e, tr, method, args, capture, site_override, None)
     }
 
-    // Option::map supplies an owned payload binding instead of a Rust
+    // Option::map supplies a payload binding instead of a Rust
     // argument expression. Dispatch a static function item through the same
     // witness as a direct call, including its associated output type.
     pub(super) fn mapped_trait_item(
         &mut self,
         expr: &'tcx Expr<'tcx>,
         payload: &str,
+        source: &'tcx Expr<'tcx>,
+        output: Ty<'tcx>,
     ) -> Option<Code> {
         let tcx = self.tcx;
         let ty::FnDef(method, args) = *self.check.raw.expr_ty(expr).kind() else {
@@ -1813,22 +1815,74 @@ impl<'tcx> Lower<'_, 'tcx> {
         let [input] = sig.inputs() else {
             return None;
         };
-        let ty::Param(formal) = input.kind() else {
-            return None;
-        };
-        if formal.index == 0
-            || !matches!(site.type_at(formal.index as usize).kind(), ty::Alias(_, alias)
-                if matches!(alias.kind, ty::AliasTyKind::Projection { def_id }
-                    if tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)))
-            || !has_owner_projection(tcx, tr, None, sig.output())
-            || !matches!(sig.output().kind(), ty::Alias(..))
-        {
-            return None;
+        let source_ty = self.check.expr_ty(source).peel_refs();
+        let borrowed = self.program.types.borrowed(source_ty) || self.program.types.borrowed(output);
+        if borrowed {
+            // &[Self::Item] -> &Self can use the direct call's Copy result.
+            // The Some payload is a shared view, never an owned slice.
+            let ty::Ref(region, slice, hir::Mutability::Not) = *input.kind() else {
+                return None;
+            };
+            let ty::Slice(element) = *slice.kind() else {
+                return None;
+            };
+            let ty::Alias(_, projection) = element.kind() else {
+                return None;
+            };
+            let ty::AliasTyKind::Projection { def_id } = projection.kind else {
+                return None;
+            };
+            if site.len() != 1
+                || sig.safety().is_unsafe()
+                || !matches!(region.kind(), ty::ReBound(..))
+                || tcx.parent(def_id) != tr
+                || projection.args.len() != 1
+                || projection.args.type_at(0) != tcx.types.self_param
+                || !matches!(*sig.output().kind(), ty::Ref(out, target, hir::Mutability::Not)
+                    if region == out && target == tcx.types.self_param)
+                || !tcx.type_is_copy_modulo_regions(
+                    ty::TypingEnv::post_analysis(tcx, method),
+                    tcx.types.self_param,
+                )
+            {
+                return None;
+            }
+        } else {
+            let ty::Param(formal) = input.kind() else {
+                return None;
+            };
+            if formal.index == 0
+                || !matches!(site.type_at(formal.index as usize).kind(), ty::Alias(_, alias)
+                    if matches!(alias.kind, ty::AliasTyKind::Projection { def_id }
+                        if tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)))
+                || !has_owner_projection(tcx, tr, None, sig.output())
+                || !matches!(sig.output().kind(), ty::Alias(..))
+            {
+                return None;
+            }
         }
         if self.key.args.is_some() {
-            let (target, actual) = self.resolved(method, self.check.instantiate(site));
+            let instantiated = self.check.instantiate(site);
+            let (target, actual) = self.resolved(method, instantiated);
             if target == method || !target.is_local() || track_caller(tcx, target) {
                 return None;
+            }
+            if borrowed {
+                let item = instantiated.type_at(0);
+                if item.has_non_region_param()
+                    || self.program.types.borrowed(item)
+                    || !self.program.types.snapshot_cloneable_data(item)
+                {
+                    return None;
+                }
+                return Some(self.call_key(target, actual).and_then(|key| {
+                    if self.program.functions.get(&key).is_some_and(|function| {
+                        !function.effects.mutable.is_empty() || function.loan_projection.is_some()
+                    }) {
+                        return Err("unsupported borrowed callback".into());
+                    }
+                    self.invoke_instantiated(key, &[source], Some(payload), Some(actual), None, None)
+                }));
             }
             return Some(self.callback(target, actual, &[payload], false));
         }
@@ -2513,9 +2567,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut values = Vec::new();
         let mut input_self = false;
         if let Some(payload) = payload {
-            let input = self.program.types.signature_type(declaration_sig.inputs()[0])?;
-            params.push(format!("move arg0: {input}"));
-            values.push(format!("move {payload}"));
+            let input = declaration_sig.inputs()[0];
+            if crate::types::shared_slice(input) {
+                let mapped = self.program.types.in_trait(tr, |types| types.signature_type(input))?;
+                params.push(format!("arg0: {mapped}"));
+                values.push(payload.to_owned());
+            } else {
+                let mapped = self.program.types.signature_type(input)?;
+                params.push(format!("move arg0: {mapped}"));
+                values.push(format!("move {payload}"));
+            }
         }
         if self.overwritten_argument(args) {
             return Err("argument changed by a later argument".into());
