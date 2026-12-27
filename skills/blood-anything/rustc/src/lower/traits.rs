@@ -1424,6 +1424,78 @@ impl<'tcx> Lower<'_, 'tcx> {
         capture: bool,
         site_override: Option<ty::GenericArgsRef<'tcx>>,
     ) -> Code {
+        let site = site_override.unwrap_or_else(|| self.check.node_args(e.hir_id));
+        self.lower_operation(e, tr, method, args, capture, site, None)
+    }
+
+    // Option::map supplies an owned payload binding instead of a Rust
+    // argument expression. Dispatch a static function item through the same
+    // witness as a direct call, including its associated output type.
+    pub(super) fn mapped_trait_item(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        payload: &str,
+    ) -> Option<Code> {
+        let tcx = self.tcx;
+        let ty::FnDef(method, args) = *self.check.raw.expr_ty(expr).kind() else {
+            return None;
+        };
+        let tr = tcx.trait_of_assoc(method)?;
+        let site = args.skip_binder();
+        let ty::Param(receiver) = site.type_at(0).kind() else {
+            return None;
+        };
+        if !matches!(expr.kind, E::Path(_))
+            || !tr.is_local()
+            || !tcx.generics_of(method).own_params.is_empty()
+            || !encodes_trait_type_parameters(tcx, tr)
+            || track_caller(tcx, method)
+        {
+            return None;
+        }
+        let sig = tcx
+            .fn_sig(method)
+            .instantiate_identity()
+            .skip_normalization()
+            .skip_binder();
+        let [input] = sig.inputs() else {
+            return None;
+        };
+        let ty::Param(formal) = input.kind() else {
+            return None;
+        };
+        if formal.index == 0
+            || !matches!(site.type_at(formal.index as usize).kind(), ty::Alias(_, alias)
+                if matches!(alias.kind, ty::AliasTyKind::Projection { def_id }
+                    if tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)))
+            || !has_owner_projection(tcx, tr, None, sig.output())
+            || !matches!(sig.output().kind(), ty::Alias(..))
+        {
+            return None;
+        }
+        if self.key.args.is_some() {
+            let (target, actual) = self.resolved(method, self.check.instantiate(site));
+            if target == method || !target.is_local() || track_caller(tcx, target) {
+                return None;
+            }
+            return Some(self.callback(target, actual, &[payload], false));
+        }
+        if !self.program.functions[&self.key].traits.contains(&(tr, receiver.index)) {
+            return None;
+        }
+        Some(self.lower_operation(expr, tr, method, &[], false, site, Some(payload)))
+    }
+
+    fn lower_operation(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        tr: DefId,
+        method: DefId,
+        args: &[&'tcx Expr<'tcx>],
+        capture: bool,
+        site: ty::GenericArgsRef<'tcx>,
+        payload: Option<&str>,
+    ) -> Code {
         let tcx = self.tcx;
         // Local trait implementations can observe the Rust caller, but their
         // generated witness operations have no parameter for its location.
@@ -1431,7 +1503,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         if method.is_local() && track_caller(tcx, method) {
             return Err("track_caller trait operation".into());
         }
-        let site = site_override.unwrap_or_else(|| self.check.node_args(e.hir_id));
         // A default method no local impl overrides can usually call the
         // extracted free function directly. Copied-callback defaults instead
         // need a witness operation: their implementations may override the
@@ -1769,7 +1840,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("generic trait operation".into());
         }
-        if sig.inputs().len() != args.len() {
+        if sig.inputs().len() != args.len() + usize::from(payload.is_some()) {
             return Err("unsupported trait operation".into());
         }
         // Keep the unsafe ABI confined to a closed trait with a by-value
@@ -1809,6 +1880,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut params = Vec::new();
         let mut values = Vec::new();
         let mut input_self = false;
+        if let Some(payload) = payload {
+            let input = self.program.types.signature_type(declaration_sig.inputs()[0])?;
+            params.push(format!("move arg0: {input}"));
+            values.push(format!("move {payload}"));
+        }
         if self.overwritten_argument(args) {
             return Err("argument changed by a later argument".into());
         }
@@ -2546,7 +2622,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             declaration: format!("fn {name}({}) -> {result}{view_row}", params.join(", ")),
             result: result.clone(),
             name: name.clone(),
-            arg_count: args.len() + usize::from(raw_writer),
+            arg_count: sig.inputs().len() + usize::from(raw_writer),
             fallible: channel_error || error_value,
             error_value,
             constant: false,

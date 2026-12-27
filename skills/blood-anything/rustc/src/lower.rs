@@ -10997,6 +10997,20 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             }
             E::Break(dest, None) if self.loop_jump(&dest) => Ok("break".into()),
             E::Break(dest, None) => self.break_from_while(e, &dest),
+            // The value of a tail loop is already the function's return
+            // value. Keep loop exits nested in a larger expression separate.
+            E::Break(dest, Some(value))
+                if !self.in_closure
+                    && self.fmt_target.is_none()
+                    && self.writebacks.is_empty()
+                    && self.loop_jump(&dest)
+                    && dest.target_id.is_ok_and(|id| self.result_exits.contains(&id))
+                    && self.check.expr_ty(value).ty_adt_def().is_some_and(|def| {
+                        self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                    }) =>
+            {
+                Ok(format!("return {}", self.return_value(value)?))
+            }
             E::Continue(dest) if self.loop_jump(&dest) => Ok("continue".into()),
             E::Ret(_) if self.in_closure => Err("early return from iterator closure".into()),
             E::Ret(None) => {

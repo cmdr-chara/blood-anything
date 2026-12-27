@@ -8407,6 +8407,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 body
             } else if matches!(name, "map_or" | "map_or_else") && !self.program.types.borrowed(output) {
                 self.iterator_callback(arg, &[&payload], &mut lines)?
+            } else if name == "map"
+                && !self.program.types.borrowed(ty)
+                && !self.program.types.borrowed(output)
+                && let Some(body) = self.mapped_trait_item(arg, &payload)
+            {
+                body?
             } else {
                 self.closure(arg, &[&payload], &mut lines)?
             };

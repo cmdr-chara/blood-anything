@@ -408,6 +408,92 @@ impl BaTrait_Join<i32, i16, i64> for Mix {
                     out.write("}\n")
             self.check_native(root, port, 3)
 
+    def test_static_item_mapper_at_tail_loop_exit(self):
+        source_text = r"""
+pub trait Convert<T> {
+    type Output;
+    fn scale(v: T) -> Self::Output;
+}
+#[derive(Copy, Clone)]
+pub struct Cursor { pub n: i32 }
+impl Iterator for Cursor {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.n == 0 { return None; }
+        self.n -= 1;
+        Some(self.n)
+    }
+}
+#[derive(Copy, Clone)]
+pub struct Scaler { pub n: i32 }
+impl Convert<i32> for Scaler {
+    type Output = i64;
+    fn scale(v: i32) -> i64 { (v * 7 + 2) as i64 }
+}
+pub fn advance<I: Iterator, F: Convert<I::Item>>(
+    iter: &mut I, mut skip: usize, _op: &F
+) -> Option<F::Output> {
+    loop {
+        if skip == 0 { break iter.next().map(F::scale); }
+        if iter.next().is_none() { break None; }
+        skip -= 1;
+    }
+}
+pub fn run(c: &mut Cursor, n: usize, op: &Scaler) -> Option<i64> { advance(c, n, op) }
+pub fn nested(c: &mut Cursor) -> Option<i32> {
+    let v = loop { break c.next(); };
+    v.map(|x| x + 1)
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "tail.rs"
+            source.write_text(source_text)
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            self.assertEqual(
+                [f["name"] for f in report["functions"] if f["todo"]], ["nested"]
+            )
+            oracle = root / "oracle.rs"
+            oracle.write_text(source_text + r"""
+fn main() {
+    for skip in [0, 1, 2, 3, 5] {
+        let mut c = Cursor { n: 3 };
+        let value = run(&mut c, skip, &Scaler { n: 0 });
+        println!("{} {} {}", skip, value.unwrap_or(-1), c.n);
+    }
+}
+""")
+            subprocess.run(
+                ["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", root / "oracle"],
+                check=True,
+            )
+            rows = subprocess.check_output([root / "oracle"], text=True).splitlines()
+            with (port / "port.blood").open("a") as out:
+                out.write(r"""
+impl BaTrait_Convert<i32, i64> for Scaler {
+    fn scale_T(move arg0: i32) -> i64 { Scaler_scale(arg0) }
+}
+""")
+                for label, function in [
+                    ("generic", "advance<i32, Cursor, i64, Scaler>"),
+                    ("specialized", "advance__Cursor_Scaler"),
+                    ("caller", "run"),
+                ]:
+                    out.write(f'test "{label} map at tail loop exit" {{\n')
+                    out.write("    let op = Scaler { n: 0 }\n")
+                    for row in rows:
+                        skip, value, remaining = row.split()
+                        expected = ".None" if value == "-1" else f".Some({value})"
+                        out.write(f"""
+    let c{skip} = Cursor {{ n: 3 }}
+    assert {function}(mut c{skip}, {skip}u64, op) == Option<i64>{expected}
+    assert c{skip}.n == {remaining}
+""")
+                    out.write("}\n")
+            self.check_native(root, port, 3)
+
     def test_cached_item_is_taken_once_before_resuming_iteration(self):
         source_text = r"""
 pub struct Data { pub n: i32 }
