@@ -2732,10 +2732,30 @@ impl<'tcx> Lower<'_, 'tcx> {
                         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
                         let inner = recv_item(self.tcx, env, self.check.expr_ty(recv))
                             .ok_or("flatten item")?;
-                        if !inner.ty_adt_def().is_some_and(|def| {
-                            self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
-                        }) || !self.plain_copy_data(inner)
-                        {
+                        let mut option = inner;
+                        let mut shared = false;
+                        while let ty::Ref(_, target, hir::Mutability::Not) = option.kind() {
+                            shared = true;
+                            option = *target;
+                        }
+                        let ty::Adt(def, args) = option.kind() else {
+                            return Err("flatten item".into());
+                        };
+                        if !self.tcx.is_lang_item(def.did(), crate::LangItem::Option) {
+                            return Err("flatten item".into());
+                        }
+                        // An owned Option moves its payload out. For a shared
+                        // Option the item stays a shared reference; Blood
+                        // snapshots that payload, so it must be finite inert
+                        // data without interior mutation or a shared cycle.
+                        if if shared {
+                            !self
+                                .program
+                                .types
+                                .snapshot_cloneable_data(args.type_at(0))
+                        } else {
+                            !self.plain_copy_data(inner)
+                        } {
                             return Err("flatten item".into());
                         }
                         let flat =
