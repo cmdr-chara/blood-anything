@@ -382,6 +382,74 @@ test "owned {caller} failure {fail_at}" {{
 """
 
 
+def generate_vector_writers(oracle):
+    (oracle / "src/main.rs").write_text(r"""
+struct Bytes(Vec<u8>, bool);
+impl serde::Serialize for Bytes {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let ok = s.serialize_bytes(&self.0)?;
+        if self.1 { Err(serde::ser::Error::custom("stop")) } else { Ok(ok) }
+    }
+}
+fn main() {
+    for pretty in [false, true] {
+        for length in [0, 2, 50] {
+            let mut data = Bytes(vec![255; length], false);
+            let encode = if pretty { serde_json::to_vec_pretty } else { serde_json::to_vec };
+            let bytes = encode(&data).unwrap();
+            println!("{pretty} {length} {bytes:?}");
+            data.1 = true;
+            assert_eq!(encode(&data).unwrap_err().to_string(), "stop");
+        }
+    }
+}
+""")
+    rows = subprocess.check_output(["cargo", "run", "--quiet"], cwd=oracle, text=True)
+    yield """
+struct Bytes { data: Vec<u8>, failAfter: bool }
+impl BaTrait_core_io_Write for Vec<u8> {
+    fn write_all(mut s: Self, bytes: [u8]) -> std.Result<(), BaIoError> {
+        for b in bytes { s.push(b) }
+        .Ok(())
+    }
+}
+"""
+    for fmt in ("CompactFormatter", "PrettyFormatter"):
+        yield f"""
+impl BaLoan_Ext_serde__Serialize__serialize_Ref_borrowed<Bytes, Serializer<Vec<u8>, {fmt}>, Error> for {fmt}Provider {{
+    fn run(value: Bytes, mut loan: Serializer<Vec<u8>, {fmt}>) -> std.Result<(), Error> {{
+        let result = try __a_mut_ser__Serializer_W__F__serialize_bytes<Vec<u8>, {fmt}, BaWitness<{fmt}, Vec<u8>>>(mut loan, value.data)
+        match result {{
+            .Ok(v) => if value.failAfter {{
+                .Err(Error {{ err: ErrorImpl {{ code: ErrorCode.Message {{ field0: "stop" }}, line: 0, column: 0 }} }})
+            }} else {{ .Ok(v) }},
+            .Err(e) => .Err(e.value)
+        }}
+    }}
+}}
+"""
+    for row in rows.splitlines():
+        pretty, length, data = row.split(" ", 2)
+        expected = ", ".join(f"{b}u8" for b in json.loads(data))
+        source = ", ".join(["255u8"] * int(length))
+        caller = "to_vec_pretty" if pretty == "true" else "to_vec"
+        fmt = "PrettyFormatter" if pretty == "true" else "CompactFormatter"
+        yield f"""
+test "borrowed {caller} length {length}" {{
+    let input = Bytes {{ data: [{source}], failAfter: false }}
+    let expected: Vec<u8> = [{expected}]
+    let actual = try {caller}<Bytes, {fmt}Provider>(input)
+    assert match actual {{ .Ok(bytes) => bytes == expected, .Err(_) => false }}
+    input.failAfter = true
+    let failed = try {caller}<Bytes, {fmt}Provider>(input)
+    assert match failed {{
+        .Ok(_) => false,
+        .Err(e) => match e.value.err.code {{ .Message {{ field0: m }} => m == "stop", _ => false }}
+    }}
+}}
+"""
+
+
 def generate_direct_loans(oracle):
     source = RUST_SINK + r"""
 use serde::ser::SerializeMap;
@@ -492,6 +560,29 @@ pub trait Apply {
             (source / "src/lib.rs").write_text(r"""
 use dep::Apply;
 pub struct Holder<W> { pub inner: W }
+pub fn wrap<W>(raw: W) -> Holder<W> { Holder { inner: raw } }
+pub fn inspect<W>(raw: W) -> Holder<W> {
+    assert!(std::mem::size_of::<W>() > 0);
+    Holder { inner: raw }
+}
+pub fn forward<W, T: dep::SendValue>(writer: W, value: &T) -> Result<(), u8> {
+    let mut out = wrap(writer);
+    value.send(&mut out)
+}
+pub fn observe_type<W, T: dep::SendValue>(writer: W, value: &T) -> Result<(), u8> {
+    let mut out = inspect(writer);
+    value.send(&mut out)
+}
+pub fn preserve<T: dep::SendValue>(value: &T) -> Vec<u8> {
+    let mut storage = Vec::new();
+    let _ = forward(&mut storage, value);
+    storage
+}
+pub fn type_dependent<T: dep::SendValue>(value: &T) -> Vec<u8> {
+    let mut storage = Vec::new();
+    let _ = observe_type(&mut storage, value);
+    storage
+}
 pub struct Dropping<W> { pub inner: W }
 impl<W> Drop for Dropping<W> {
     fn drop(&mut self) { println!("dropping"); }
@@ -558,7 +649,8 @@ pub fn ignored<T>(loan: &mut Loan<'_>, value: &T) -> Result<(), u8> {
                            check=True, stdout=subprocess.DEVNULL)
             text = (port / "port.blood").read_text()
             self.assertIn("pub fn twice<T>", text)
-            for name in ("guarded", "foreign", "effect", "ignored", "dropping", "reuse"):
+            self.assertIn("pub fn preserve<T,", text)
+            for name in ("guarded", "foreign", "effect", "ignored", "dropping", "reuse", "type_dependent"):
                 self.assertIn(f"// TODO {name} at", text)
             for name in ("effect", "ignored"):
                 self.assertRegex(text, rf"// TODO {name} at .*unproven fallible state default")
@@ -580,6 +672,7 @@ pub fn ignored<T>(loan: &mut Loan<'_>, value: &T) -> Result<(), u8> {
             tests += "".join(generate_direct_loans(oracle))
             tests += "".join(generate_byte_arrays(oracle))
             tests += "".join(generate_owned_writers(oracle))
+            tests += "".join(generate_vector_writers(oracle))
             (port / "compound.blood").write_text(tests)
             result = subprocess.run(["blood", "--db", str(root / "db"), "test", "--engine", "native", "compound.blood"],
                                     cwd=port, capture_output=True, text=True,

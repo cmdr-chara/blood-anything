@@ -1,5 +1,13 @@
 use super::*;
 use std::collections::BTreeMap;
+mod writeback;
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Storage {
+    Loan,
+    Owned,
+    Writeback,
+}
 
 // A dependency can accept a generic by-value argument instantiated with
 // either &mut L or an affine wrapper of &mut L. These are distinct Rust
@@ -11,7 +19,7 @@ pub(crate) struct LoanOperation {
     name: String,
     host: String,
     error: String,
-    owns_local: bool,
+    storage: Storage,
 }
 
 impl LoanOperation {
@@ -289,7 +297,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             receiver: type_param_name(p.name, p.index),
             host: self.ty(host)?,
             error: self.ty(error)?,
-            owns_local,
+            storage: if owns_local {
+                Storage::Owned
+            } else {
+                Storage::Loan
+            },
         };
         let value = self.expr(receiver)?;
         let call = if owns_local {
@@ -498,9 +510,14 @@ pub(crate) fn emit_state_methods<'tcx>(
             // A local containing immutable views is not a writable place in
             // Blood. Move its final use to an owned parameter and reborrow
             // there. The provider still only receives the exclusive loan.
-            if operation.owns_local && owned.insert(name) {
+            if operation.storage == Storage::Owned && owned.insert(name) {
                 definitions.push(format!(
                     "fn {name}_owned<V, L, E, P: {name}<V, L, E>>(value: V, move local: L) -> std.Result<(), E> {{\n    {name}.run<P>(value, mut local)\n}}"
+                ));
+            }
+            if operation.storage == Storage::Writeback && owned.insert(name) {
+                definitions.push(format!(
+                    "fn {name}_restore<V, L, E, P: {name}<V, L, E>>(value: V, move local: L) -> (L, std.Result<(), E>) {{\n    let result = {name}.run<P>(value, mut local)\n    (move local, move result)\n}}"
                 ));
             }
         }

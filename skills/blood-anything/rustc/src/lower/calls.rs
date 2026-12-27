@@ -5924,6 +5924,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.caller_location(site.span);
         }
         let key = self.call_key(target, types)?;
+        if key.is_original()
+            && self.program.functions.get(&key).is_some_and(|f| !f.loan_operations.is_empty())
+            && let Some(result) = self.loan_writeback(site, key, types, args)
+        {
+            return Ok(result);
+        }
         if self
             .program
             .functions
