@@ -1994,6 +1994,49 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
+    // A shared view may change the receiver type to a slice of its own
+    // associated element. Keep the actual trait dispatch and prove the
+    // provenance at each local implementation, including generic ones.
+    fn shared_field_view(&self, method: DefId, receiver: &Expr<'tcx>, target: Ty<'tcx>) -> bool {
+        let tcx = self.tcx;
+        let ty::Slice(element) = target.kind() else {
+            return false;
+        };
+        let ty::Alias(_, alias) = element.kind() else {
+            return false;
+        };
+        let ty::AliasTyKind::Projection { def_id } = alias.kind else {
+            return false;
+        };
+        let owner = tcx.parent(def_id);
+        let actual = self.check.expr_ty(receiver);
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        if !owner.is_local()
+            || tcx.trait_of_assoc(method) != Some(owner)
+            || tcx.generics_of(method).count() != 1
+            || alias.args.len() != 1
+            || alias.args.type_at(0) != tcx.types.self_param
+            || !matches!(actual.kind(), ty::Param(_))
+            || !self.fixed_local(receiver)
+            || !matches!(self.check.expr_adjustments(receiver), [borrow]
+                if matches!(borrow.kind, Adjust::Borrow(_)))
+            || !tcx.type_is_copy_modulo_regions(env, actual)
+            || !crate::types::projection_copy(tcx, def_id)
+        {
+            return false;
+        }
+        let Some(impls) = self.program.types.all_trait_impls.get(&owner) else {
+            return false;
+        };
+        !impls.is_empty() && impls.iter().all(|&imp| {
+            tcx.impl_item_implementor_ids(imp)
+                .get(&method)
+                .is_some_and(|&target| {
+                    crate::program::slice_field(tcx, target, hir::Mutability::Not).is_some()
+                })
+        })
+    }
+
     fn lower_operation(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -2265,6 +2308,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             .find_map(|arg| arg.as_type())
             .map(|ty| ty.peel_refs());
         let identity = ty::GenericArgs::identity_for_item(tcx, method);
+        // The witness for a static generic operation uses Self for its
+        // outer owner. Reusing the projected implementor as the method's
+        // type argument would collide with the owner-to-projection row.
+        if !method_has_receiver
+            && let Some(projected) = projection_type
+            && implementor == Some(projected)
+            && site.iter().skip(parents).any(|arg| arg.as_type() == Some(projected))
+        {
+            return Err("ambiguous projected operation argument".into());
+        }
         let projection_from = if tcx.is_diagnostic_item(rustc_span::sym::From, tr)
             && let Some(target) = projection_type
             && implementor == Some(target)
@@ -2697,6 +2750,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             let place = byte_buffer_input
                 || match peeled.kind {
                     E::Path(_) | E::Field(..) => true,
+                    // A built-in dereference of a fixed &mut binding (e.g.
+                    // an iter_mut item) already denotes its writable place.
+                    E::Unary(UnOp::Deref, base) if index == 0 && matches!(e.kind, E::AssignOp(..)) => {
+                        matches!(self.check.expr_ty(base).kind(), ty::Ref(_, inner, hir::Mutability::Mut) if !inner.is_ref())
+                            && self.local_field_place(base)
+                    }
                     // Compound-assignment places are indexed only after their
                     // indices were stabilized in receiver-evaluation order.
                     E::Index(..) if self.loan_receivers.contains_key(&peeled.hir_id) => true,
@@ -3335,7 +3394,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             // Reinterpreting a slice of T as bytes needs a representation
             // guarantee which an unconstrained Blood witness cannot provide.
             if !matches!(*declared.output().kind(), ty::Ref(out, target, hir::Mutability::Not)
-                if region == out && (deref_view || target == source)) {
+                if region == out && (deref_view || target == source
+                    || method_has_receiver && source == tcx.types.self_param
+                        && matches!(args, [receiver] if self.shared_field_view(method, receiver, target)))) {
                 return Err("unproven trait slice conversion".into());
             }
             " from { arg0 }"

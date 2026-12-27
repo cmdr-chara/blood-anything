@@ -11,6 +11,13 @@ MANIFEST = '[package]\nname = "{}"\nversion = "0.1.0"\nedition = "2021"\n[worksp
 DEP = r'''
 use std::ops::Deref;
 
+pub trait Convert<T> {
+    fn convert(self) -> T;
+}
+impl Convert<f32> for i32 {
+    fn convert(self) -> f32 { self as f32 }
+}
+
 pub trait Pix: Copy {
     type Subpixel: Copy;
     const CHANNELS: u8;
@@ -68,6 +75,10 @@ APP = r'''
 use dep::{Buffer, Chan, Channels, Pix, Triple};
 use std::ops::Deref;
 
+pub fn convert_channel(n: i32) -> f32 {
+    dep::Convert::convert(n)
+}
+
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug)]
 pub struct Band { pub v: u8 }
@@ -114,6 +125,9 @@ use app::{firstgeneric, readgeneric, Band};
 use dep::{Buffer, Channels, Triple};
 fn main() {
     println!("test \"external mir pixel direct generic literals\" {{");
+    for n in [0, -17, 16_777_217, -16_777_219, i32::MAX] {
+        println!("    assert convert_channel({n}) == {:.1}f32", app::convert_channel(n));
+    }
     let image = Buffer::<Band, Vec<u8>> {
         width: 3,
         height: 2,
@@ -219,6 +233,7 @@ class MirExternalPixel(unittest.TestCase):
             self.assertIsNone(functions["firstgeneric"]["todo"])
             self.assertIsNone(functions["firstconcrete"]["todo"])
             self.assertIsNone(functions["triplefirst"]["todo"])
+            self.assertIsNone(functions["convert_channel"]["todo"])
             blood = (port / "port.blood").read_text()
             self.assertIn("BaTrait_dep_Pix", blood)
             self.assertIn("impl BaTrait_std_ops_Deref<[u8]> for Vec<u8>", blood)

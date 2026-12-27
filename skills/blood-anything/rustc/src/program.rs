@@ -2384,23 +2384,32 @@ fn direct_tail<'a, 'tcx>(expr: &'a hir::Expr<'tcx>) -> Option<&'a hir::Expr<'tcx
 // Only the builtin array-to-slice coercion on a direct receiver field
 // is transparent. A user Deref or even a prologue may have side effects.
 pub(crate) fn projected_slice_field(tcx: TyCtxt<'_>, method: DefId) -> Option<String> {
+    slice_field(tcx, method, hir::Mutability::Mut)
+}
+
+pub(crate) fn slice_field(
+    tcx: TyCtxt<'_>,
+    method: DefId,
+    mutability: hir::Mutability,
+) -> Option<String> {
     let body = tcx.hir_body_owned_by(method.as_local()?);
     let [param] = body.params else { return None };
     let PatKind::Binding(_, root, _, None) = param.pat.kind else {
         return None;
     };
     let tail = direct_tail(body.value)?;
-    let hir::ExprKind::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = tail.kind else {
+    let hir::ExprKind::AddrOf(hir::BorrowKind::Ref, mode, place) = tail.kind else {
         return None;
     };
     let hir::ExprKind::Field(base, field) = place.kind else {
         return None;
     };
     let check = tcx.typeck_body(body.id());
-    if loan_path_local(check, base) != Some(root)
+    if mode != mutability
+        || loan_path_local(check, base) != Some(root)
         || !matches!(
             check.expr_ty(base).kind(),
-            ty::Ref(_, _, hir::Mutability::Mut)
+            ty::Ref(_, _, mode) if *mode == mutability
         )
         || !matches!(check.expr_adjustments(base), [adjustment]
             if matches!(adjustment.kind, ty::adjustment::Adjust::Deref(ty::adjustment::DerefAdjustKind::Builtin)))

@@ -498,8 +498,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("non-scalar iterator tuple".into());
         }
+        // A by-value pattern on a shared generic item copies it at the
+        // start of the iteration. A later move must consume the local,
+        // never an indexed place in the source view.
+        let copied_item = matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not)
+            if matches!(inner.kind(), ty::Param(_)) && *inner == self.check.pat_ty(pat)
+                && self.tcx.type_is_copy_modulo_regions(
+                    ty::TypingEnv::post_analysis(self.tcx, self.id), *inner));
         match pat.kind {
-            PatKind::Binding(hir::BindingMode::MUT, key, _, None) => {
+            PatKind::Binding(mode, key, _, None)
+                if mode == hir::BindingMode::MUT || mode == hir::BindingMode::NONE && copied_item =>
+            {
                 // A mutable by-value binding can be reassigned without writing
                 // back to the source, even under a shared reference pattern.
                 let ty = self.check.pat_ty(pat);
@@ -1568,8 +1577,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("computed borrow element".into());
                 }
                 let name = format!("baSource{}", recv.hir_id.local_id.as_u32());
+                // A returned shared slice already carries its bounds and
+                // provenance. Re-slicing it makes Blood treat a copied
+                // generic element as a borrow of the view temporary.
+                let view = if matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice()) {
+                    ""
+                } else {
+                    "[..]"
+                };
                 setup.push(format!(
-                    "let {name}: [{}] = {}[..]",
+                    "let {name}: [{}] = {}{view}",
                     self.ty(element)?,
                     self.expr(recv)?
                 ));
