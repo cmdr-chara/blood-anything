@@ -159,9 +159,12 @@ where
 }'''
 
 WITNESS = '''
+impl BaTrait_std_clone_Clone for Ext_image__Luma<u8> {
+    fn clone_op(p: Self) -> Self { p }
+}
 impl BaTrait_image_Pixel<u8> for Ext_image__Luma<u8> {
     fn CHANNEL_COUNT() -> u8 { 1u8 }
-    fn channels_u8(p: Self) -> [u8] { p.field0[..] }
+    fn channels(p: Self) -> [u8] { p.field0[..] }
     fn from_slice(data: [u8]) -> Self {
         assert data.len() == 1
         Ext_image__Luma<u8> { field0: [data[0]] }
@@ -176,6 +179,7 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Luma<u8> {
             255u8
         }
     }
+    fn subpixel_from_P_Subpixel(move x: u8) -> f32 { x.to_f32() }
     fn subpixel_into_f32(move x: u8) -> f32 { x.to_f32() }
 }
 '''
@@ -206,12 +210,9 @@ class ImageprocHistogram(unittest.TestCase):
                 "slide_right",
                 "histogram",
                 "cumulative_histogram",
+                "filter__bilateral__GaussianEuclideanColorDistance_color_distance",
             ]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
-            self.assertEqual(
-                items["filter__bilateral__GaussianEuclideanColorDistance_color_distance"]["todo"],
-                "unproven trait slice conversion",
-            )
 
             (root / "src").mkdir()
             (root / "Cargo.toml").write_text(f'''
@@ -226,6 +227,7 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
             (root / "src/main.rs").write_text(r'''
 use imageproc::definitions::Image;
 use imageproc::image::{GenericImageView, Luma, Pixel};
+use imageproc::filter::bilateral::{ColorDistance, GaussianEuclideanColorDistance};
 use imageproc::stats::{cumulative_histogram, histogram};
 use std::cmp::{max, min};
 
@@ -302,6 +304,15 @@ fn main() {
         println!(
             "    assert initial.data[0][{}] == {}u32",
             value, initial.data[0][value as usize]
+        );
+    }
+    let distance = GaussianEuclideanColorDistance::new(10.0);
+    println!("    let distance = filter__bilateral__GaussianEuclideanColorDistance_new(10.0f32)");
+    for (left, right) in [(5u8, 5u8), (5, 52), (93, 216), (250, 5)] {
+        let expected = distance.color_distance(&Luma([left]), &Luma([right]));
+        println!(
+            "    assert filter__bilateral__GaussianEuclideanColorDistance_color_distance<u8, Ext_image__Luma<u8>>(distance, Ext_image__Luma<u8> {{ field0: [{}u8] }}, Ext_image__Luma<u8> {{ field0: [{}u8] }}) == {:?}f32",
+            left, right, expected
         );
     }
     println!("}}");

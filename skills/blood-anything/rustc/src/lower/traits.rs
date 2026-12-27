@@ -3063,6 +3063,30 @@ impl<'tcx> Lower<'_, 'tcx> {
             && !normalized_output.has_non_region_param()
             && matches!(sig.inputs(), [input] if matches!(input.kind(),
                 ty::Ref(_, _, hir::Mutability::Mut)));
+        let projection_slice_output = (|| {
+            if owner != tr {
+                return None;
+            }
+            let ty::Ref(_, inner, hir::Mutability::Not) = declaration_sig.output().kind() else {
+                return None;
+            };
+            let ty::Slice(element) = inner.kind() else {
+                return None;
+            };
+            let ty::Alias(_, alias) = element.peel_refs().kind() else {
+                return None;
+            };
+            let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind else {
+                return None;
+            };
+            if !trait_includes(tcx, owner, tcx.parent(assoc))
+                || !matches!(alias.args.type_at(0).peel_refs().kind(),
+                    ty::Param(param) if param.name == rustc_span::kw::SelfUpper)
+            {
+                return None;
+            }
+            Some(assoc)
+        })();
         let result = if let Some((value, error)) = result_parts(tcx, normalized_output) {
             let own = normalized_signature(tcx, self.key)?;
             // Projection aliases print distinct inherent/opaque markers even
@@ -3154,7 +3178,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             let projected = owner == tr
                 && has_owner_projection(tcx, owner, implementor, sig.output());
-            if owner == tr && tcx.is_lang_item(method, crate::LangItem::IteratorNext) {
+            if let Some(assoc) = projection_slice_output {
+                // Operation declarations live in the witness trait, where the
+                // associated element is a parameter of Self. Keeping that
+                // projection symbolic is required even when one caller equates
+                // it with a concrete type; other instantiations may differ.
+                format!("[{}]", projection_name(tcx, "Self", assoc))
+            } else if owner == tr && tcx.is_lang_item(method, crate::LangItem::IteratorNext) {
                 // A caller can equate Item with an unrelated trait projection.
                 // Keep next's Option<Self::Item> in the iterator declaration.
                 let item = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)
@@ -3295,7 +3325,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             let ty::Ref(out, target, hir::Mutability::Not) = *declaration_sig.output().kind() else {
                 return String::new();
             };
-            if region != out || target == source || !target.is_slice() {
+            if region != out
+                || target == source
+                || !target.is_slice()
+                || projection_slice_output.is_some()
+            {
                 return String::new();
             }
             let converted = result
@@ -3407,11 +3441,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             // The output lifetime is the input lifetime, so Blood provenance
             // is exact even when the borrowed view has another element type.
-            // Keep that conversion closed at this use: an uninstantiated
-            // projection cannot share one concrete witness row soundly.
+            // A direct associated element stays symbolic in the witness row;
+            // other conversions must be closed at this use.
             if !matches!(*declared.output().kind(), ty::Ref(out, target, hir::Mutability::Not)
                 if region == out
-                    && (deref_view || target == source || !normalized_output.has_non_region_param()))
+                    && (deref_view
+                        || target == source
+                        || projection_slice_output.is_some()
+                        || !normalized_output.has_non_region_param()))
             {
                 return Err("unproven trait slice conversion".into());
             }
