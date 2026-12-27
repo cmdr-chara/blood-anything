@@ -24,6 +24,9 @@ pub fn checked_u128_sub(a: u128, b: u128) -> Option<u128> { CheckedSub::checked_
 pub fn checked_i128_add(a: i128, b: i128) -> Option<i128> { CheckedAdd::checked_add(&a, &b) }
 pub fn checked_i128_sub(a: i128, b: i128) -> Option<i128> { CheckedSub::checked_sub(&a, &b) }
 pub fn checked_u128_mul(a: u128, b: u128) -> Option<u128> { CheckedMul::checked_mul(&a, &b) }
+pub fn checked_i128_mul(a: i128, b: i128) -> Option<i128> { CheckedMul::checked_mul(&a, &b) }
+pub fn product_vec_i(values: Vec<i128>) -> i128 { values.into_iter().product() }
+pub fn product_vec_u(values: Vec<u128>) -> u128 { values.into_iter().product() }
 
 pub fn binary_to_decimal(binary: &str) -> Option<u128> {
     if binary.len() > 128 { return None; }
@@ -94,12 +97,17 @@ class WideCheckedTrait(unittest.TestCase):
             for a, b in unsigned_cases:
                 main.append(f' show_u(widechecked::checked_u128_add({a}u128,{b}u128));')
                 main.append(f' show_u(widechecked::checked_u128_sub({a}u128,{b}u128));')
+                main.append(f' show_u(widechecked::checked_u128_mul({a}u128,{b}u128));')
             for a, b in signed_cases:
                 main.append(f' show_i(widechecked::checked_i128_add({a}i128,{b}i128));')
                 main.append(f' show_i(widechecked::checked_i128_sub({a}i128,{b}i128));')
+                main.append(f' show_i(widechecked::checked_i128_mul({a}i128,{b}i128));')
             for text in binary_cases:
                 escaped = text.replace('\\', '\\\\').replace('"', '\\"')
                 main.append(f' show_u(widechecked::binary_to_decimal("{escaped}"));')
+            main.append(' println!("{}", widechecked::product_vec_i(vec![2i128, -3, 5, -7]));')
+            main.append(' println!("{}", widechecked::product_vec_u(vec![2u128, 3, 5, 7]));')
+            main.append(' println!("{}", widechecked::product_vec_u(vec![]));')
             main.append('}')
             (root / "src/main.rs").write_text("\n".join(main) + "\n")
             run = subprocess.run(
@@ -122,12 +130,11 @@ class WideCheckedTrait(unittest.TestCase):
             items = {item["rust"]: item for item in report["functions"]}
             positive = [
                 "checked_u128_add", "checked_u128_sub", "checked_i128_add", "checked_i128_sub",
+                "checked_u128_mul", "checked_i128_mul", "product_vec_i", "product_vec_u",
                 "binary_to_decimal",
             ]
             for name in positive:
                 self.assertIsNone(items[name]["todo"], name)
-            self.assertIsNotNone(items["checked_u128_mul"]["todo"])
-
             lines = ['test "wide checked trait arithmetic and binary conversion" {']
             cursor = 0
             case_number = 0
@@ -140,12 +147,12 @@ class WideCheckedTrait(unittest.TestCase):
                         f"    match r{number} {{ .Some(v) => assert v == {pair(expected)}, .None => assert false }}"
                     )
             for a, b in unsigned_cases:
-                for fun in ("checked_u128_add", "checked_u128_sub"):
+                for fun in ("checked_u128_add", "checked_u128_sub", "checked_u128_mul"):
                     emit_option(f"baport.{fun}({pair(a)}, {pair(b)})", oracle[cursor], case_number)
                     cursor += 1
                     case_number += 1
             for a, b in signed_cases:
-                for fun in ("checked_i128_add", "checked_i128_sub"):
+                for fun in ("checked_i128_add", "checked_i128_sub", "checked_i128_mul"):
                     emit_option(f"baport.{fun}({pair(a)}, {pair(b)})", oracle[cursor], case_number)
                     cursor += 1
                     case_number += 1
@@ -154,6 +161,9 @@ class WideCheckedTrait(unittest.TestCase):
                 emit_option(f'baport.binary_to_decimal("{escaped}")', oracle[cursor], case_number)
                 cursor += 1
                 case_number += 1
+            lines.append(f"    assert baport.product_vec_i([{pair(2)}, {pair(-3)}, {pair(5)}, {pair(-7)}]) == {pair(oracle[-3])}")
+            lines.append(f"    assert baport.product_vec_u([{pair(2)}, {pair(3)}, {pair(5)}, {pair(7)}]) == {pair(oracle[-2])}")
+            lines.append(f"    assert baport.product_vec_u([]) == {pair(oracle[-1])}")
             lines.append("}")
             test = port / "wide_checked_test.blood"
             test.write_text("\n".join(lines) + "\n")
@@ -171,4 +181,4 @@ class WideCheckedTrait(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("executed=1 passed=1", result.stdout)
-            self.assertEqual(cursor, len(oracle))
+            self.assertEqual(cursor + 3, len(oracle))

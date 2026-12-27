@@ -5348,7 +5348,26 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                     let wide = wide_int(inputs[0].ty.peel_refs())
                         && inputs[0].ty.peel_refs() == inputs[1].ty.peel_refs();
                     if wide && terminal == "checked_mul" {
-                        return Err("mir wide checked multiplication".into());
+                        let x = self.lower.unique_local("baWideMx".to_string());
+                        let y = self.lower.unique_local("baWideMy".to_string());
+                        let product = self.lower.unique_local("baWideMProduct".to_string());
+                        let helper = if inputs[0].ty.peel_refs().is_signed() {
+                            "baWideMulI128"
+                        } else {
+                            "baWideMulU128"
+                        };
+                        self.lower.helper(helper);
+                        return Ok(MirValue {
+                            text: format!(
+                                "{{ let {x}: (u64, u64) = {}
+let {y}: (u64, u64) = {}
+let {product}: ((u64, u64), bool) = {helper}({x}, {y})
+if {product}.1 {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some({product}.0) }} }}",
+                                inputs[0].text, inputs[1].text
+                            ),
+                            ty: dest_ty,
+                            shape: MirShape::Plain,
+                        });
                     }
                     if wide {
                         let x = self.lower.unique_local("baWideCx".to_string());

@@ -4266,6 +4266,34 @@ impl<'tcx> Lower<'_, 'tcx> {
                 (format!("1.0{ty}"), format!("{acc} *= {item}"))
             }
             ("sum", []) => ("0".into(), format!("{acc} += {item}")),
+            ("product", []) if wide_int(self.check.expr_ty(e)) => {
+                if matches!(
+                    self.check.expr_ty(recv).peel_refs().kind(),
+                    ty::Adt(def, _)
+                        if self.tcx.is_lang_item(def.did(), crate::LangItem::Range)
+                            || self.tcx.is_lang_item(def.did(), crate::LangItem::RangeInclusiveStruct)
+                ) {
+                    return Err("wide range iterator".into());
+                }
+                let out = self.check.expr_ty(e);
+                let helper = if out.is_signed() { "baWideMulI128" } else { "baWideMulU128" };
+                self.helper(helper);
+                let product = self.unique_local(format!("baWideProduct{n}"));
+                let checked = self.tcx.sess.overflow_checks();
+                let assert = if checked {
+                    format!("assert !{product}.1")
+                } else {
+                    String::new()
+                };
+                (
+                    "(1u64, 0u64)".into(),
+                    format!(
+                        "{{ let {product}: ((u64, u64), bool) = {helper}({acc}, {item})
+{assert}
+{acc} = {product}.0 }}"
+                    ),
+                )
+            }
             ("product", []) => ("1".into(), format!("{acc} *= {item}")),
             ("count", []) => ("0".into(), format!("{acc} += 1")),
             ("fold", [init, f]) => (

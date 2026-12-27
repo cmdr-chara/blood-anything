@@ -252,6 +252,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             E::MethodCall(_, arg, args, _)
                 if let Some(id) = self.check.type_dependent_def_id(expr.hir_id)
                     && (self.resolve(id, expr.hir_id).is_local()
+                        || (self.tcx.item_name(id).as_str() == "product"
+                            && self.tcx.trait_of_assoc(id) == self.tcx.lang_items().iterator_trait())
                         || self.check.expr_ty(arg).peel_refs().ty_adt_def()
                             .is_some_and(|def| crate::types::is_duration(self.tcx, def.did()))
                         || self.integer_impl(id).is_some_and(wide_int)

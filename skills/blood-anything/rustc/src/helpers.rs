@@ -1121,6 +1121,8 @@ pub fn sources(name: &str) -> Vec<String> {
 
 fn fixed(name: &str) -> &'static [&'static str] {
     match name {
+        "baWideMulU128" => &[WIDE_MUL_U128],
+        "baWideMulI128" => &[WIDE_MUL_U128, WIDE_NEG128, WIDE_ABS_I128, WIDE_MUL_I128],
         "baWidePow128" => &[WIDE_MUL_U128, WIDE_NEG128, WIDE_ABS_I128, WIDE_MUL_I128, WIDE_POW128],
         "baOptionSlice" => &[OPTION_SLICE],
         "baSeqCursor" => &[SEQ_CURSOR],
