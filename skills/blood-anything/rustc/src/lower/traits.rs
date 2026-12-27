@@ -1360,6 +1360,46 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(self.call_operation(e, tr, method, &all, capture))
     }
 
+    // For a local Trait<T>::convert(T) -> Self, the caller may already
+    // declare both Self and T as Blood generics. Use the exact Rust bound
+    // so T stays in scope and conflicting instances fail in propagation.
+    fn local_conversion_bound(
+        &self,
+        tr: DefId,
+        method: DefId,
+        site: ty::GenericArgsRef<'tcx>,
+    ) -> Option<(String, ty::TraitRef<'tcx>)> {
+        let tcx = self.tcx;
+        if !tr.is_local() || site.len() != 2 || tcx.generics_of(tr).count() != 2 {
+            return None;
+        }
+        let input = site[1].as_type()?;
+        if !matches!(input.kind(), ty::Param(_))
+            || !encodes_trait_type_parameters(tcx, tr)
+            || !tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, self.id), input)
+        {
+            return None;
+        }
+        let sig = tcx.fn_sig(method).instantiate_identity().skip_binder();
+        if !matches!(sig.inputs(), [arg] if arg.is_param(1)) || !sig.output().is_param(0) {
+            return None;
+        }
+        tcx.param_env(self.id).caller_bounds().find_map(|clause| {
+            let bound = clause.as_trait_clause()?.no_bound_vars()?;
+            if bound.polarity != ty::ClausePolarity::Positive
+                || bound.def_id() != tr
+                || bound.trait_ref.args != site
+            {
+                return None;
+            }
+            let name = self.program.types.signature_type(bound.self_ty()).ok()?;
+            self.program.functions[&self.key]
+                .projections
+                .contains(&name)
+                .then_some((name, bound.trait_ref))
+        })
+    }
+
     pub(super) fn call_operation(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -1468,7 +1508,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
         }
-        if projection.is_none() {
+        let direct_bound = self.local_conversion_bound(tr, method, site);
+        if projection.is_none() && direct_bound.is_none() {
             let function = &self.program.functions[&self.key];
             // Exact projection receivers are recognized above. For methods
             // with a receiver, do not reinterpret the operation as a method
@@ -2082,7 +2123,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             // Copies are only inserted for operands behind a read or an
             // index, where Blood cannot move the value out.
             let temporary_operand = !matches!(arg.kind, E::Path(_) | E::Field(..) | E::Index(..));
-            if call_mode == "move "
+            // A dereference in a zipped slice lowers to an indexed
+            // place. Copy its value before passing it to a by-value
+            // conversion so the original remains live through the call.
+            if direct_bound.is_some()
+                && call_mode == "move "
+                && matches!(arg.kind, E::Unary(UnOp::Deref, inner)
+                    if self.check.expr_ty(inner).is_ref())
+            {
+                values.push(format!("move ({value}).clone()"));
+            } else if call_mode == "move "
                 && !temporary_operand
                 && !owned_root
                 && self.program.types.is_copy(site_ty)
@@ -2264,6 +2314,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let output_self = self_type_token(&result);
         let explicit_static_implementor = implementor.and_then(|implementor| {
+            if let Some((name, bound)) = direct_bound {
+                self.propagated_refs.borrow_mut().push(bound);
+                return Some(name);
+            }
             if let ty::Param(param) = implementor.kind() {
                 self.program.functions[&self.key]
                     .traits
