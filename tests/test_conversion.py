@@ -25,16 +25,21 @@ class Conversion(unittest.TestCase):
         (self.root / name).write_text(dedent(contents), encoding="utf-8")
 
     def native(self, assertion):
-        (self.root / "out/probe_test.blood").write_text(
-            'namespace converted\ntest "check port" { assert ' + assertion + ' }\n'
-        )
-        run = subprocess.run(
-            ["blood", "test", "--engine", "native", "--db", self.root / "test.db", "--json"],
-            cwd=self.root / "out", capture_output=True, text=True, timeout=120,
-            env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
-        )
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertEqual(json.loads(run.stdout)["executed"], 1)
+        for condition, failures in [(assertion, 0), (f"!({assertion})", 1)]:
+            (self.root / "out/probe_test.blood").write_text(
+                'namespace converted\ntest "check port" { assert ' + condition + ' }\n'
+            )
+            run = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", self.root / f"test-{failures}.db", "--json"],
+                cwd=self.root / "out", capture_output=True, text=True, timeout=120,
+                env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
+            )
+            self.assertEqual(run.returncode, failures, run.stdout + run.stderr)
+            report = json.loads(run.stdout)
+            self.assertEqual(report["executed"], 1)
+            self.assertEqual(report["cached"], 0)
+            self.assertEqual(report["failed"], failures)
+            self.assertEqual(report["passed"], 1 - failures)
 
     @unittest.skipUnless(shutil.which("ruby") and importlib.util.find_spec("tree_sitter_ruby"),
                          "Ruby and grammar")
@@ -52,6 +57,7 @@ class Conversion(unittest.TestCase):
               end
             end
             def floor(n)
+              n -= 2
               n / 4 + n % 3
             end
             def effect(n)
@@ -78,8 +84,9 @@ class Conversion(unittest.TestCase):
         self.source("cost.go", """
             package rates
             func Cost(s string, a,b int64) int64 {
-                var n int64 = int64(len(s + "!"))
-                for i := 0; i < 3; i++ { n += a }
+                s += "!"
+                var n int64 = int64(len(s))
+                for i := 0; i < 3; i++ { n += a; a-- }
                 if n > b { return b }
                 return n
             }
@@ -90,7 +97,7 @@ class Conversion(unittest.TestCase):
         self.source("cases", json.dumps([["é🍁", 3, 100], ["", -5, 3], ["abc", 9, 1]]))
         result = self.cli("convert", "cost.go", "Cost", "out", "--cases", "cases")
         self.assertEqual(result["matched"], 3)
-        self.native('port("é🍁", 3, 100) == 16')
+        self.native('port("é🍁", 3, 100) == 13')
         self.source("cases", '[[true, 3, 1]]')
         result = self.cli("convert", "cost.go", "Cost", "bad", "--cases", "cases", success=False)
         self.assertIn("case 0", result["error"])

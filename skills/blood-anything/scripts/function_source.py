@@ -98,13 +98,21 @@ class Lower:
         self.ruby = fn.type == "method"
         self.args, self.result = signature(fn, types)
         self.locals = self.args.copy()
+        self.assigned = set()
         self.helpers = {}
         body = field(fn, "body")
         require(body, "missing body")
         lines, returns = self.statements(body, self.ruby)
         require(returns and self.result, "expected a result on every path")
-        params = ", ".join(f"v_{k}: {t}" for k, t in self.args.items())
-        port = f"pub fn port({params}) -> {self.result} " + block(lines)
+        params, copies = [], []
+        for key, ty in self.args.items():
+            # Blood borrows arguments. Reassignments in Ruby and Go update a local copy.
+            if key in self.assigned:
+                params.append(f"arg_{key}: {ty}")
+                copies.append(f"let v_{key}: {ty} = {copied('arg_' + key, ty)}")
+            else:
+                params.append(f"v_{key}: {ty}")
+        port = f"pub fn port({', '.join(params)}) -> {self.result} " + block(copies + lines)
         self.code = "\n\n".join([*self.helpers.values(), port])
 
     def typed(self, node, expected):
@@ -265,6 +273,7 @@ class Lower:
         if kind in ("inc_statement", "dec_statement"):
             name = identifier(single(node))
             require(self.locals.get(name) == "i64", "expected integer local")
+            self.assigned.add(name)
             op = "+" if kind == "inc_statement" else "-"
             return f"v_{name} {op}= 1", False
         if kind in (
@@ -286,6 +295,10 @@ class Lower:
                 line = f"let v_{name}: {ty} = {copied(value, ty)}"
             else:
                 require(self.locals.get(name) == ty, "unknown variable or changed type")
+                self.assigned.add(name)
+                if ty == "str" and op == "+=":
+                    value, ty = binary("+", (f"v_{name}", ty), (value, ty))
+                    op = "="
                 if op not in ("=", "+=", "-=", "*=") or (op != "=" and ty != "i64"):
                     reject(node)
                 line = f"v_{name} {op} {copied(value, ty)}"
