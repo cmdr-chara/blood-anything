@@ -119,8 +119,10 @@ pub struct Function<'tcx> {
     // A single-variant loan with a fieldless state enum is split across
     // the boundary. The owner always stays in the first mutable argument.
     pub state_input: bool,
+    pub state_mut: bool,
     pub state_output: bool,
     pub state_methods: BTreeMap<String, crate::lower::StateMethod>,
+    pub loan_operations: BTreeSet<crate::lower::LoanOperation>,
     pub erased_borrows: bool,
     pub virtual_calls: HashMap<hir::HirId, usize>,
     pub cell_setter: Option<crate::types::views::CellSetter<'tcx>>,
@@ -2927,6 +2929,17 @@ impl<'tcx> Function<'tcx> {
                 self.cell_setter = Some(setter);
                 continue;
             }
+            if index == 0
+                && let ty::Ref(_, inner, hir::Mutability::Mut) = *ty.kind()
+                && let Some((loan, _)) = crate::lower::state_loan(tcx, inner)
+                && sig.inputs()[1..].iter().all(|arg| matches!(arg.kind(), ty::Ref(_, _, hir::Mutability::Not)))
+            {
+                self.params.push((name, types.signature_type(loan)?));
+                self.effects.mutable.insert(0);
+                self.state_input = true;
+                self.state_mut = true;
+                continue;
+            }
             if sig.inputs().len() == 1
                 && let Some((loan, state)) = crate::lower::state_loan(tcx, ty)
             {
@@ -3113,6 +3126,14 @@ impl<'tcx> Function<'tcx> {
                 }
             }
             self.params.push((name, mapped));
+        }
+        if self.state_mut {
+            let (_, state) = crate::lower::state_loan(tcx, sig.inputs()[0].peel_refs())
+                .ok_or("missing state type")?;
+            let mut names = self.params.iter().map(|(name,_)| name.clone()).collect();
+            let state_name = unique_name("baState".into(), &mut names);
+            self.effects.mutable.insert(self.params.len());
+            self.params.push((state_name, types.signature_type(state)?));
         }
         if track_caller(tcx, id) && forwards_location(tcx, id) {
             let trait_impl = tcx
@@ -3807,6 +3828,9 @@ impl<'tcx> Function<'tcx> {
         } else {
             self.generics.clone()
         };
+        for operation in &self.loan_operations {
+            operation.add_bound(&mut generics);
+        }
         if !self.state_methods.is_empty() {
             let bounds = self.state_methods.keys().cloned().collect::<Vec<_>>().join(" + ");
             generics.push(format!("BaDispatch: {bounds}"));
@@ -6504,8 +6528,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             lower.concrete_witnesses,
         );
         let methods = lower.state_methods;
+        let loan_operations = lower.loan_operations;
         let f = program.functions.get_mut(&id).unwrap();
         f.state_methods = methods;
+        f.loan_operations = loan_operations;
         for name in storable {
             for declaration in &mut f.generics {
                 if declaration == &name {

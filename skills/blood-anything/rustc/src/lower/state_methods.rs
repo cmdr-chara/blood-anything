@@ -1,6 +1,35 @@
 use super::*;
 use std::collections::BTreeMap;
 
+// A dependency can accept a generic by-value argument instantiated with
+// either &mut L or an affine wrapper of &mut L. These are distinct Rust
+// operations even though their Blood parameters both borrow the same L.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct LoanOperation {
+    receiver: String,
+    name: String,
+    host: String,
+    error: String,
+}
+
+impl LoanOperation {
+    pub(crate) fn add_bound(&self, generics: &mut [String]) {
+        for declaration in generics {
+            if declaration.split(':').next() == Some(&self.receiver) {
+                let sep = if declaration.contains(':') {
+                    " + "
+                } else {
+                    ": "
+                };
+                declaration.push_str(&format!(
+                    "{sep}{}<{}, {}>",
+                    self.name, self.host, self.error
+                ));
+            }
+        }
+    }
+}
+
 // Blood traits cannot contain generic methods. Give each used method its
 // own trait over the receiver and argument, with a type-only witness so an
 // override can be chosen without wrapping or copying the borrowed places.
@@ -14,6 +43,84 @@ pub(crate) struct StateMethod {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    pub(super) fn loan_operation(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        method: DefId,
+        site: ty::GenericArgsRef<'tcx>,
+        args: &[&'tcx Expr<'tcx>],
+    ) -> Code {
+        let tcx = self.tcx;
+        let [receiver, argument] = args else {
+            return Err("external loan operation arity".into());
+        };
+        let sig = tcx
+            .fn_sig(method)
+            .instantiate_identity()
+            .skip_normalization()
+            .skip_binder();
+        if sig.safety().is_unsafe()
+            || site.len() != 2
+            || site.types().count() != 2
+            || track_caller(tcx, method)
+            || !matches!(sig.inputs(), [r, a] if matches!(r.kind(), ty::Ref(_, t, hir::Mutability::Not) if *t == tcx.types.self_param)
+                && matches!(a.kind(), ty::Param(p) if p.index == 1))
+        {
+            return Err("external loan operation signature".into());
+        }
+        let ty::Param(p) = site.type_at(0).kind() else {
+            return Err("external loan receiver".into());
+        };
+        let Some((ok, error)) = result_parts(tcx, self.check.expr_ty(e)) else {
+            return Err("external loan result".into());
+        };
+        if !ok.is_unit()
+            || error.has_non_region_param()
+            || !matches!(receiver.kind, E::Path(_))
+            || !matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, t, hir::Mutability::Not) if *t == site.type_at(0))
+        {
+            return Err("indirect loan operation".into());
+        }
+        let actual = site.type_at(1);
+        let (host, kind, mut base) = match *actual.kind() {
+            ty::Ref(_, host, hir::Mutability::Mut) => {
+                (host, "Ref".to_string(), argument.peel_borrows())
+            }
+            ty::Adt(def, _)
+                if let Some(host) = crate::types::loan_wrapper_inner(tcx, actual)
+                    && let E::Struct(_, [field], hir::StructTailExpr::None) = argument.kind =>
+            {
+                (host, self.program.types.name(def.did())?, field.expr)
+            }
+            _ => return Err("opaque loan operation argument".into()),
+        };
+        while let E::Unary(UnOp::Deref, inner) = base.kind {
+            if !self.check.expr_ty(inner).is_ref() {
+                return Err("overloaded loan dereference".into());
+            }
+            base = inner;
+        }
+        let f = &self.program.functions[&self.key];
+        if !matches!(base.kind, E::Path(ref path) if matches!(self.check.qpath_res(path,base.hir_id), Res::Local(id)
+            if self.bindings.get(&id) == Some(&f.params[0].0)))
+            || self.ty(host)? != f.params[0].1
+        {
+            return Err("unrelated external loan".into());
+        }
+        let name = format!("BaLoan_{}_{kind}", self.program.types.external_name(method));
+        self.loan_operations.insert(LoanOperation {
+            name: name.clone(),
+            receiver: type_param_name(p.name, p.index),
+            host: self.ty(host)?,
+            error: self.ty(error)?,
+        });
+        Ok(format!(
+            "{name}.run({}, mut {})",
+            self.expr(receiver)?,
+            f.params[0].0
+        ))
+    }
+
     pub(super) fn state_method(
         &mut self,
         owner: DefId,
@@ -75,7 +182,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("computed state loan place".into());
                 }
                 values.push(format!("mut {}", self.expr(arg)?));
-            } else if matches!(arg.kind, E::Lit(_)) {
+            } else if matches!(arg.kind, E::Lit(_))
+                || matches!(arg.kind, E::Binary(op, left, right) if op.node == hir::BinOpKind::Eq
+                    && matches!(left.kind, E::Unary(UnOp::Deref, inner) if self.check.expr_ty(inner).is_ref()
+                        && matches!(inner.kind,E::Path(_)))
+                    && matches!(right.kind,E::Path(_)))
+            {
                 values.push(self.expr(arg)?);
             } else {
                 return Err("computed state method argument".into());
@@ -106,13 +218,16 @@ pub(crate) fn propagate_state_methods<'tcx>(program: &mut Program<'tcx>, ids: &[
                 continue;
             }
             let mut methods = BTreeMap::new();
+            let mut operations = BTreeSet::new();
             for call in &function.calls {
                 methods.extend(program.functions[&call.target].state_methods.clone());
+                operations.extend(program.functions[&call.target].loan_operations.clone());
             }
             let f = program.functions.get_mut(&key).unwrap();
-            let old = f.state_methods.len();
+            let old = f.state_methods.len() + f.loan_operations.len();
+            f.loan_operations.extend(operations);
             f.state_methods.extend(methods);
-            changed |= old != f.state_methods.len();
+            changed |= old != f.state_methods.len() + f.loan_operations.len();
         }
         if !changed {
             break;
@@ -127,11 +242,18 @@ pub(crate) fn emit_state_methods<'tcx>(
 ) {
     let tcx = program.types.tcx;
     let mut emitted = HashSet::new();
+    let mut external = HashSet::new();
     let mut available = HashMap::<DefId, HashSet<String>>::new();
     for key in ids {
         let f = &program.functions[key];
         if f.todo.is_some() {
             continue;
+        }
+        for operation in &f.loan_operations {
+            let name = &operation.name;
+            if external.insert(name) {
+                definitions.push(format!("pub trait {name}<L, E> {{ fn run(value: Self, mut loan: L) -> std.Result<(), E> }}"));
+            }
         }
         for method in f.state_methods.values() {
             if !emitted.insert(method.method) {

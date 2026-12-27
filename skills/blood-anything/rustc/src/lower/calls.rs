@@ -3241,7 +3241,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
         }
-        if function.state_input {
+        if function.state_mut {
+            values.push(format!("mut {}", self.program.functions[&self.key].params[args.len()].0));
+        } else if function.state_input {
             values.push(format!("move {}", self.program.functions[&self.key].params[1].0));
         }
         if !function.state_methods.is_empty() {

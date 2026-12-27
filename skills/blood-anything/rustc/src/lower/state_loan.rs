@@ -57,6 +57,10 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Result<(), String> {
         let caller = &self.program.functions[&self.key];
         if caller.state_input != callee.state_input
+            || caller.state_mut != callee.state_mut
+            || (callee.state_mut
+                && (args.len() + 1 != caller.params.len()
+                    || callee.params.len() != caller.params.len()))
             || caller.state_output != callee.state_output
             || !args.first().is_some_and(|arg| {
                 self.state_owner(arg)
@@ -101,6 +105,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let mut value = tail;
         if let E::Match(head, [arm], MatchSource::Normal) = tail.kind {
+            let head = match head.kind {
+                E::Unary(UnOp::Deref, inner)
+                    if function.state_mut
+                        && self.check.type_dependent_def_id(head.hir_id).is_none() =>
+                {
+                    inner
+                }
+                _ => head,
+            };
             if !self.state_owner(head) || arm.guard.is_some() {
                 return Err("conditional state loan match".into());
             }
@@ -109,7 +122,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             value = arm.body;
             if !fields.is_empty() {
-                if fields.len() != 2 || self.reads_state_owner(value) {
+                if (!function.state_mut && fields.len() != 2) || self.reads_state_owner(value) {
                     return Err("partially consumed state loan".into());
                 }
                 for field in fields {
@@ -118,13 +131,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                         return Err("state loan binding".into());
                     };
                     let index = self.check.field_index(field.hir_id).as_usize();
-                    self.bindings.insert(key, function.params[index].0.clone());
+                    if function.state_mut
+                        && !matches!(
+                            self.check.node_type(key).kind(),
+                            ty::Ref(_, _, hir::Mutability::Mut)
+                        )
+                    {
+                        return Err("unproven mutable state borrow".into());
+                    }
+                    if function.state_mut && index == 0 {
+                        self.check_reborrow_uses(value, key)?;
+                    }
+                    let param = if index == 0 { 0 } else { body.params.len() };
+                    self.bindings.insert(key, function.params[param].0.clone());
                 }
                 let lowered = self.expr(value)?;
                 return Ok(super::block(&[lowered]));
             }
         }
-        if !matches!(value.kind, E::Call(_, [arg]) if self.state_owner(arg)) {
+        if !matches!(value.kind, E::Call(_, [arg, rest @ ..]) if self.state_owner(arg) && rest.iter().all(|a| matches!(a.kind, E::Path(_))))
+        {
             return Err("indirect state loan consumption".into());
         }
         let code = self.expr(value)?;
@@ -152,6 +178,53 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut uses = Uses(self, false);
         intravisit::Visitor::visit_expr(&mut uses, value);
         uses.1
+    }
+
+    // A mutable match borrows the reference slot itself. Blood carries
+    // only its referent. Permit field accesses and reborrows, never an
+    // assignment or swap that would redirect the slot to a new referent.
+    fn check_reborrow_uses(&self, value: &'tcx Expr<'tcx>, key: hir::HirId) -> Result<(), String> {
+        struct Check<'a, 'tcx>(&'a Lower<'a, 'tcx>, hir::HirId, bool);
+        impl<'tcx> intravisit::Visitor<'tcx> for Check<'_, 'tcx> {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                if matches!(e.kind, E::Path(ref path) if self.0.check.qpath_res(path,e.hir_id) == Res::Local(self.1))
+                {
+                    let mut parents = self.0.tcx.hir_parent_iter(e.hir_id);
+                    let mut next = parents.next();
+                    if matches!(
+                        next,
+                        Some((
+                            _,
+                            hir::Node::Expr(Expr {
+                                kind: E::Unary(UnOp::Deref, _),
+                                ..
+                            })
+                        ))
+                    ) {
+                        next = parents.next();
+                    }
+                    if !matches!(
+                        next,
+                        Some((
+                            _,
+                            hir::Node::Expr(Expr {
+                                kind: E::Field(..) | E::Unary(UnOp::Deref, _),
+                                ..
+                            })
+                        )) | Some((_, hir::Node::ExprField(_)))
+                    ) {
+                        self.2 = false;
+                    }
+                }
+                intravisit::walk_expr(self, e);
+            }
+        }
+        let mut check = Check(self, key, true);
+        intravisit::Visitor::visit_expr(&mut check, value);
+        check
+            .2
+            .then_some(())
+            .ok_or_else(|| "mutable reference slot escapes".into())
     }
 
     pub(super) fn state_result(&mut self, e: &'tcx Expr<'tcx>) -> Code {

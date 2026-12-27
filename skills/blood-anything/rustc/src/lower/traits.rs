@@ -1441,6 +1441,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.state_method(tr, method, site, args);
         }
         let mut owner = tr;
+        if capture && !tr.is_local() && method_own_generics && self.program.functions[&self.key].state_mut {
+            return self.loan_operation(e, method, site, args);
+        }
         let mut projection = None;
         let mut projection_parameter = None;
         let mut projection_implementor = None;

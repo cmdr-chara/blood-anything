@@ -85,6 +85,31 @@ fn checkError(e: Error) -> bool {
     }, _ => false }
 }
 
+impl BaTrait_serde_Serialize for bool {
+    fn serialize_value__ser__MapKeySerializer(arg0: Self, move arg1: MapKeySerializer_2) -> std.Result<str, Error> {
+        match (try value__ser__MapKeySerializer_serialize_bool(move arg1, arg0)) { .Ok(v) => .Ok(v), .Err(e) => .Err(e.value) }
+    }
+    fn serialize_value__ser__Serializer(arg0: Self, move arg1: Serializer_2) -> std.Result<Value, Error> {
+        match (try value__ser__Serializer_serialize_bool(move arg1, arg0)) { .Ok(v) => .Ok(v), .Err(e) => .Err(e.value) }
+    }
+}
+
+impl BaLoan_Ext_serde__Serialize__serialize_Ref<Serializer<Sink, CompactFormatter>, Error> for bool {
+    fn run(value: Self, mut loan: Serializer<Sink, CompactFormatter>) -> std.Result<(), Error> {
+        match (try __a_mut_ser__Serializer_W__F__serialize_bool<Sink, CompactFormatter>(mut loan, value)) {
+            .Ok(v) => .Ok(v), .Err(e) => .Err(e.value)
+        }
+    }
+}
+
+impl BaLoan_Ext_serde__Serialize__serialize_MapKeySerializer<Serializer<Sink, CompactFormatter>, Error> for bool {
+    fn run(value: Self, mut loan: Serializer<Sink, CompactFormatter>) -> std.Result<(), Error> {
+        match (try ser__MapKeySerializer__a__W__F__serialize_bool<Sink, CompactFormatter>(mut loan, value)) {
+            .Ok(v) => .Ok(v), .Err(e) => .Err(e.value)
+        }
+    }
+}
+
 test "direct default override and specialized dispatch" {
     let sink = Sink { bytes: [], calls: 0, fail_at: 0 }
     let compact = CompactFormatter {}
@@ -146,6 +171,75 @@ test "{trait} length {length} failure {fail_at}" {{
 """
 
 
+
+def generate_updates(oracle):
+    # Try another element after the failed write. In particular an error
+    # while serializing the value must leave the separator state advanced.
+    for trait, method, args, suffix in CASES[:5]:
+        length = "None" if trait in ("Seq", "Map") else "2"
+        constructor = f"serialize_{method}({args}{length})"
+        op = "serialize_element" if trait in ("Seq", "Tuple") else "serialize_field"
+        if trait == "Map":
+            op = "serialize_key"
+        rust_call = f"serde::ser::Serialize{trait}::{op}(&mut c, &true)"
+        rust_retry = rust_call.replace("&true", "&false")
+        extra = "serde::ser::SerializeMap::serialize_value(&mut c, &true).unwrap();" if trait == "Map" else ""
+        body = f"""
+        let mut c = s.{constructor}.unwrap();
+        let stage = match {rust_call} {{
+            Ok(()) => 0,
+            Err(e) => {{
+                assert_eq!(e.io_error_kind(), Some(io::ErrorKind::BrokenPipe));
+                1
+            }}
+        }};
+        {rust_retry}.unwrap();
+        {extra}
+        serde::ser::Serialize{trait}::end(c).unwrap();
+        """
+        start = ORACLE.index("let stage")
+        end = ORACLE.index("println!")
+        source = (ORACLE[:start] + body + ORACLE[end:]).replace("FORMATTER", "CompactFormatter")
+        # Skip failures in the constructor (covered separately).
+        first = 7 if trait == "TupleVariant" else 2
+        failures = [0, first, first + 1, first + 2] if trait == "Map" else [0, first]
+        source = source.replace("0..=14", str(failures))
+        (oracle / "src/main.rs").write_text(source)
+        rows = subprocess.check_output(["cargo", "run", "--quiet"], cwd=oracle, text=True)
+        types = "Sink, CompactFormatter, BaWitness<CompactFormatter, Sink>"
+        item_types = "Sink, CompactFormatter, bool, BaWitness<CompactFormatter, Sink>"
+        blood_len = "Option<u64>.None" if length == "None" else "2u64"
+        overload = "_2" if trait in ("Tuple", "TupleVariant") else ""
+        call = f"ser__Compound__a__W__F__{op}{overload}<{item_types}>"
+        value = ""
+        if trait == "Map":
+            value = f"assert (try ser__Compound__a__W__F__serialize_value<{item_types}>(mut s, true, mut state)).ok().is_some()"
+        for row in rows.splitlines():
+            fail_at, stage, calls, data = row.split(" ", 3)
+            expected = ", ".join(f"{b}u8" for b in json.loads(data))
+            yield f"""
+test "{trait} retry after failure {fail_at}" {{
+    let s = Serializer<Sink, CompactFormatter> {{
+        writer: Sink {{ bytes: [], calls: 0, fail_at: {fail_at} }},
+        formatter: CompactFormatter {{}}
+    }}
+    let state = (try __a_mut_ser__Serializer_W__F__serialize_{method}<{types}>(mut s, {args}{blood_len})).ok() ?? State.Empty
+    assert match state {{ .First => true, _ => false }}
+    let stage: u64 = match (try {call}(mut s, true, mut state)) {{
+        .Ok(_) => 0u64, .Err(e) => {{ assert checkError(e.value); 1u64 }}
+    }}
+    assert stage == {stage}
+    assert match state {{ .Rest => true, _ => false }}
+    assert (try {call}(mut s, false, mut state)).ok().is_some()
+    {value}
+    assert (try ser__Compound__a__W__F__end{suffix}<{types}>(mut s, move state)).ok().is_some()
+    assert s.writer.calls == {calls}
+    let expected: Vec<u8> = [{expected}]
+    assert s.writer.bytes == expected
+}}
+"""
+
+
 @unittest.skipUnless((JSON_ROOT / "Cargo.toml").exists() and shutil.which("blood"), "requires serde_json and Blood")
 class Compound(unittest.TestCase):
     def test_compound(self):
@@ -161,7 +255,7 @@ class Compound(unittest.TestCase):
                 '[package]\nname = "compound-check"\nversion = "0.1.0"\nedition = "2021"\n'
                 '[dependencies]\nserde = "1"\nserde_json = { path = "' + str(JSON_ROOT) + '" }\n'
             )
-            tests = "".join(generate_tests(oracle))
+            tests = "".join(generate_tests(oracle)) + "".join(generate_updates(oracle))
             (port / "compound.blood").write_text(tests)
             result = subprocess.run(["blood", "--db", str(root / "db"), "test", "--engine", "native", "compound.blood"],
                                     cwd=port, capture_output=True, text=True,
