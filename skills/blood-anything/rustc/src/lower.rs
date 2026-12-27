@@ -3910,6 +3910,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             ty::Param(_) | ty::Tuple(..) if debug => self.fmt_debug_push_typed(buf, ty, value, lines),
             ty::Slice(_) | ty::Array(..) if debug => self.fmt_debug_push_typed(buf, ty, value, lines),
+            ty::Adt(..) if debug && self.program.types.tree_map(ty) => {
+                self.fmt_debug_push_typed(buf, ty, value, lines)
+            }
             ty::Adt(..) if debug => {
                 if self.fmt_debug_sequence_element(ty).is_some()
                     || self.program.types.slice_iter_element(ty).is_some()
@@ -4227,6 +4230,17 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             let text = self.expr(arg)?;
             return self.fmt_debug_push_typed(buf, ty, text, lines);
         }
+        if self.program.types.tree_map(ty) {
+            let text = self.expr(arg)?;
+            let value = if Self::fmt_repeatable(arg) {
+                text
+            } else {
+                let bind = self.unique_local(format!("baFmtMap{}", arg.hir_id.local_id.as_u32()));
+                lines.push(format!("let {bind} = {text}"));
+                bind
+            };
+            return self.fmt_debug_push_typed(buf, ty, value, lines);
+        }
         if let Some(element) = self.fmt_debug_sequence_element(ty) {
             let text = self.expr(arg)?;
             let value = if Self::fmt_repeatable(arg) {
@@ -4385,6 +4399,41 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         if self.program.types.shared_text(ty) {
             self.helper("baFmtDebugText");
             lines.push(format!("{buf}.push(baFmtDebugText({value}, true))"));
+            return Ok(());
+        }
+        if let Some((key, element)) = self.program.types.tree_map_parts(ty) {
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            if !key.is_freeze(self.tcx, env)
+                || !element.is_freeze(self.tcx, env)
+                || !self.program.types.cloneable_data(key)
+                || !self.program.types.cloneable_data(element)
+                || self.handwritten_clone(key)
+                || self.handwritten_clone(element)
+            {
+                return Err("fmt debug tree map element".into());
+            }
+            let at = self.unique_local("baFmtMapAt".into());
+            let pair = self.unique_local("baFmtMapPair".into());
+            let mut key_lines = Vec::new();
+            let mut value_lines = Vec::new();
+            self.fmt_debug_push_typed(buf, key, format!("{pair}.0"), &mut key_lines)?;
+            self.fmt_debug_push_typed(buf, element, format!("{pair}.1"), &mut value_lines)?;
+            lines.push(format!(
+                "{{ let {at}: u64 = 0u64
+{buf}.push(\"{{\")
+while {at} < {value}.len() {{
+if {at} != 0u64 {{ {buf}.push(\", \") }}
+let {pair} = {value}[{at}].clone()
+{}
+{buf}.push(\": \")
+{}
+{at} = {at} + 1u64
+}}
+{buf}.push(\"}}\")
+}}",
+                key_lines.join("\n"),
+                value_lines.join("\n")
+            ));
             return Ok(());
         }
         if let Some(element) = self.fmt_debug_sequence_element(ty) {
@@ -12435,6 +12484,27 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     return Ok(self.raise_stored(code, &wrapper));
                 }
                 Ok(code)
+            }
+            E::Match(head, arms, MatchSource::Normal)
+                if self.fmt_target.is_some()
+                    && arms.len() == 2
+                    && matches!(
+                        result_parts(self.tcx, self.check.expr_ty(head)),
+                        Some((_, error)) if matches!(
+                            error.kind(),
+                            ty::Adt(def, _) if matches!(
+                                self.tcx.def_path_str(def.did()).as_str(),
+                                "core::fmt::Error" | "std::fmt::Error"
+                            )
+                        )
+                    )
+                    && self.plain_propagation_match(arms) =>
+            {
+                // In the append-only formatting model a fmt::Error value is
+                // unreachable, so manual error propagation is exactly the Ok
+                // payload. This is the same infallibility rule used for the
+                // compiler-generated try desugaring above.
+                self.expr(head)
             }
             E::Match(head, arms, MatchSource::Normal)
                 if arms.len() == 2

@@ -6009,6 +6009,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                     "{{ std.text.push_char(mut {buf}, std.text.Char({value})) }}"
                 ));
             }
+            let debug_forward = tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::Debug, tr));
+            if debug_forward {
+                let mut lines = Vec::new();
+                self.fmt_debug_push_typed(&buf, recv_ty, value, &mut lines)?;
+                return Ok(block(&lines));
+            }
             // The structural io::Error representation stores exactly the
             // text used by its Display implementation. Constructors either
             // preserve the custom payload text or use the ErrorKind
@@ -12373,6 +12381,57 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(format!("{{ {buf}.push({value}) }}"));
             }
             return Err("fmt forward".into());
+        }
+        if let Some(buf) = self.fmt_buffer()
+            && name == "fmt"
+            && args.len() == 1
+            && self.fmt_param_use(&args[0])
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::Debug, tr))
+        {
+            let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
+            if target.is_local() {
+                let write = self.invoke(self.call_key(target, types)?, &[receiver], None)?;
+                return Ok(format!("{{ {buf}.push({write}) }}"));
+            }
+            let recv_ty = self.check.expr_ty_adjusted(receiver).peel_refs();
+            let numeric = matches!(recv_ty.kind(), ty::Uint(..) | ty::Int(..))
+                && !matches!(
+                    recv_ty.kind(),
+                    ty::Uint(rustc_middle::ty::UintTy::U128)
+                        | ty::Int(rustc_middle::ty::IntTy::I128)
+                );
+            let value = self.expr(receiver)?;
+            if numeric {
+                let conv = self.fmt_int_conv(recv_ty, value)?;
+                let push = if matches!(recv_ty.kind(), ty::Int(..)) {
+                    "push_i64"
+                } else {
+                    "push_u64"
+                };
+                return Ok(format!("{{ std.text.{push}(mut {buf}, {conv}) }}"));
+            }
+            if matches!(recv_ty.kind(), ty::Bool) {
+                return Ok(format!(
+                    "{{ if {value} {{ {buf}.push(\"true\") }} else {{ {buf}.push(\"false\") }} }}"
+                ));
+            }
+            if matches!(recv_ty.kind(), ty::Char) {
+                self.helper("baFmtDebugText");
+                return Ok(format!(
+                    "{{ {buf}.push(baFmtDebugText(std.text.from_scalar({value}), false)) }}"
+                ));
+            }
+            if recv_ty.is_str()
+                || matches!(recv_ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+            {
+                self.helper("baFmtDebugText");
+                return Ok(format!("{{ {buf}.push(baFmtDebugText({value}, true)) }}"));
+            }
+            let mut lines = Vec::new();
+            self.fmt_debug_push_typed(&buf, recv_ty, value, &mut lines)?;
+            return Ok(block(&lines));
         }
         if name == "to_string" && args.is_empty() && {
             // Exact only for the blanket impl: a manual ToString can differ.

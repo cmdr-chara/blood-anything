@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CLI = [sys.executable, ROOT / "skills/blood-anything/scripts/ba.py", "translate", "--rustc"]
 
 SOURCE = r'''
+use std::collections::BTreeMap;
+
 #[derive(Debug)]
 pub struct Pair {
     pub text: String,
@@ -130,6 +132,70 @@ pub fn debug_map_reassigned() -> String {
     format!("{:?}", ReassignedMap)
 }
 
+pub struct ForwardMap(pub BTreeMap<String, u32>);
+impl core::fmt::Debug for ForwardMap {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+pub struct MethodMap(pub BTreeMap<String, u32>);
+impl core::fmt::Debug for MethodMap {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+fn ordered_input() -> BTreeMap<String, u32> {
+    let mut values = BTreeMap::new();
+    values.insert("z".to_string(), 3);
+    values.insert("a\n".to_string(), 2);
+    values.insert("z".to_string(), 4);
+    values
+}
+
+pub fn debug_tree_map() -> String {
+    format!("{:?}", ordered_input())
+}
+
+pub fn debug_tree_forward() -> String {
+    format!("{:?}", ForwardMap(ordered_input()))
+}
+
+pub fn debug_tree_method() -> String {
+    format!("{:?}", MethodMap(ordered_input()))
+}
+
+pub struct Manual(pub u32);
+impl core::fmt::Debug for Manual {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match f.write_str("Manual(") {
+            core::result::Result::Ok(val) => val,
+            core::result::Result::Err(err) => return core::result::Result::Err(err),
+        };
+        match write!(f, "{}", self.0) {
+            core::result::Result::Ok(val) => val,
+            core::result::Result::Err(err) => return core::result::Result::Err(err),
+        };
+        f.write_str(")")
+    }
+}
+pub fn debug_manual_propagation(x: u32) -> String {
+    format!("{:?}", Manual(x))
+}
+
+pub fn debug_bad_tree_cell() -> String {
+    let mut values = BTreeMap::new();
+    values.insert("x".to_string(), std::cell::Cell::new(1u8));
+    format!("{values:?}")
+}
+
+pub fn debug_bad_tree_clone() -> String {
+    let mut values = BTreeMap::new();
+    values.insert("x".to_string(), CloneEffect(1));
+    format!("{values:?}")
+}
+
 pub fn debug_float(x: f64) -> String {
     format!("{x:?}")
 }
@@ -161,6 +227,10 @@ fn main() {
     println!("{}", sample::debug_seq_record(s.to_string()));
     println!("{}", sample::debug_map_values(5, 7));
     println!("{}", sample::debug_map_empty());
+    println!("{}", sample::debug_tree_map());
+    println!("{}", sample::debug_tree_forward());
+    println!("{}", sample::debug_tree_method());
+    println!("{}", sample::debug_manual_propagation(42));
 }
 '''
 
@@ -264,8 +334,10 @@ test "generic debug and concrete dispatch" {{
             self.assertEqual(blocked.get("debug_float"), "fmt debug text")
             self.assertIsNotNone(blocked.get("debug_bad_clone"))
             self.assertIsNotNone(blocked.get("debug_bad_interior"))
+            self.assertIsNotNone(blocked.get("debug_bad_tree_cell"))
+            self.assertIsNotNone(blocked.get("debug_bad_tree_clone"))
             self.assertEqual(blocked.get("ReassignedMap_fmt_debug"), "fmt debug method")
-            for name in ["debug_values", "debug_record", "debug_option", "debug_result", "debug_result_nested", "debug_result_effect", "debug_literals", "debug_effect", "debug_sequences", "debug_sequence_effect", "debug_sequence_reuse", "debug_seq_record", "debug_map_values", "debug_map_empty"]:
+            for name in ["debug_values", "debug_record", "debug_option", "debug_result", "debug_result_nested", "debug_result_effect", "debug_literals", "debug_effect", "debug_sequences", "debug_sequence_effect", "debug_sequence_reuse", "debug_seq_record", "debug_map_values", "debug_map_empty", "debug_tree_map", "debug_tree_forward", "debug_tree_method", "debug_manual_propagation"]:
                 self.assertIn(name, report["symbols"])
 
             subprocess.run(
@@ -279,7 +351,7 @@ test "generic debug and concrete dispatch" {{
                 check=True,
             )
             oracle = subprocess.check_output([root / "runner"], text=True).splitlines()
-            self.assertEqual(len(oracle), 17)
+            self.assertEqual(len(oracle), 21)
 
             s = "a'\"" + "\\" + "\n\t\r\x00\x07é\u0301\u200d\u200b🦀"
             bs = blood_string(s)
@@ -316,6 +388,10 @@ test "generic debug and concrete dispatch" {{
             lines.insert(-2, f'    assert debug_seq_record(s.clone()) == {blood_string(oracle[14])}')
             lines.insert(-2, f'    assert debug_map_values(5u32, 7u32) == {blood_string(oracle[15])}')
             lines.insert(-2, f'    assert debug_map_empty() == {blood_string(oracle[16])}')
+            lines.insert(-2, f'    assert debug_tree_map() == {blood_string(oracle[17])}')
+            lines.insert(-2, f'    assert debug_tree_forward() == {blood_string(oracle[18])}')
+            lines.insert(-2, f'    assert debug_tree_method() == {blood_string(oracle[19])}')
+            lines.insert(-2, f'    assert debug_manual_propagation(42u32) == {blood_string(oracle[20])}')
             (port / "behavior.blood").write_text("\n".join(lines))
             subprocess.run(["blood", "check"], cwd=port, check=True)
 
