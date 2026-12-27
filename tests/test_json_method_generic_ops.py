@@ -57,6 +57,16 @@ pub fn probe_ser() {
             map.insert("a".into(), Value::Number(1u64.into()));
             map
         }),
+        Value::Number(Number::from_f64(1.5).unwrap()),
+        Value::Number(Number::from_f64(0.0).unwrap()),
+        Value::Array(std::vec![
+            Value::Array(std::vec![Value::Bool(false)]),
+            Value::Object({
+                let mut map = Map::new();
+                map.insert("b".into(), Value::Array(std::vec![Value::Null]));
+                map
+            }),
+        ]),
     ];
     for (index, value) in cases.iter().enumerate() {
         std::println!("ser {} {}", index, crate::to_string(value).unwrap());
@@ -139,7 +149,9 @@ impl BaTrait_serde_Serializer<str, UnitErr, DummySeq, DummyTuple, DummyTupleStru
         .Ok(out)
     }
     fn serialize_bool(move arg0: CopySer, move arg1: bool) -> std.Result<str, UnitErr> { .Ok(if arg1 { "true" } else { "false" }) }
-    fn serialize_f64(move arg0: CopySer, move arg1: f64) -> std.Result<str, UnitErr> { assert false }
+    fn serialize_f64(move arg0: CopySer, move arg1: f64) -> std.Result<str, UnitErr> {
+        if arg1 == 1.5 { .Ok("1.5") } else if arg1 == 0.0 { .Ok("0.0") } else { assert false }
+    }
     fn serialize_i64(move arg0: CopySer, move arg1: i64) -> std.Result<str, UnitErr> { .Ok(i64_text(arg1)) }
     fn serialize_map(move arg0: CopySer, move arg1: Option<u64>) -> std.Result<MapSer, UnitErr> { .Ok(MapSer { out: "{".clone(), first: true }) }
     fn serialize_map_end(move arg0: MapSer) -> std.Result<str, UnitErr> {
@@ -190,6 +202,26 @@ impl BaTrait_serde_Serializer<str, UnitErr, DummySeq, DummyTuple, DummyTupleStru
     fn serialize_u64(move arg0: MarkSer, move arg1: u64) -> std.Result<str, UnitErr> { .Ok(u64_text(arg1)) }
     fn serialize_unit(move arg0: MarkSer) -> std.Result<str, UnitErr> { .Ok("null") }
 }
+
+// Every method fails: serialization of any scalar must propagate the error
+// out of the generic body instead of swallowing or reordering it.
+@derive(Copy)
+struct FailSer {}
+impl BaTrait_serde_Serializer<str, UnitErr, DummySeq, DummyTuple, DummyTupleStruct, DummyTupleVariant, MapSer, DummyStruct, DummyStructVariant> for FailSer {
+    fn collect_seq_Vec_Value_(arg0: FailSer, arg1: Vec<Value>) -> std.Result<str, UnitErr> { .Err(UnitErr {}) }
+    fn serialize_bool(move arg0: FailSer, move arg1: bool) -> std.Result<str, UnitErr> { .Err(UnitErr {}) }
+    fn serialize_f64(move arg0: FailSer, move arg1: f64) -> std.Result<str, UnitErr> { .Err(UnitErr {}) }
+    fn serialize_i64(move arg0: FailSer, move arg1: i64) -> std.Result<str, UnitErr> { .Err(UnitErr {}) }
+    fn serialize_map(move arg0: FailSer, move arg1: Option<u64>) -> std.Result<MapSer, UnitErr> { .Err(UnitErr {}) }
+    fn serialize_map_end(move arg0: MapSer) -> std.Result<str, UnitErr> { .Err(UnitErr {}) }
+    fn serialize_map_serialize_entry_alloc__string__String_value__Value(mut arg0: MapSer, arg1: str, arg2: Value) -> std.Result<(), UnitErr> { .Err(UnitErr {}) }
+    fn serialize_str(move arg0: FailSer, arg1: str) -> std.Result<str, UnitErr> { .Err(UnitErr {}) }
+    fn serialize_u64(move arg0: FailSer, move arg1: u64) -> std.Result<str, UnitErr> { .Err(UnitErr {}) }
+    fn serialize_unit(move arg0: FailSer) -> std.Result<str, UnitErr> { .Err(UnitErr {}) }
+}
+fn ser_value_failing(value: Value) -> std.Result<str, UnitErr> {
+    value__Value_serialize<str, UnitErr, DummySeq, DummyTuple, DummyTupleStruct, DummyTupleVariant, MapSer, DummyStruct, DummyStructVariant, FailSer>(value, move FailSer {})
+}
 """
 
 
@@ -223,7 +255,7 @@ class JsonMethodGenericOps(unittest.TestCase):
             expected = oracle(root)
             ser_rows = [row for row in expected if row.startswith("ser ")]
             enum_rows = [row for row in expected if row.startswith("enum ")]
-            self.assertEqual(len(ser_rows), 7, expected)
+            self.assertEqual(len(ser_rows), 10, expected)
             self.assertEqual(enum_rows, ["enum borrowed 7", "enum owned 7"], expected)
             parts = [SERIALIZER, visitor_witness((port / "port.blood").read_text())]
             values = [
@@ -245,8 +277,24 @@ class JsonMethodGenericOps(unittest.TestCase):
                    "Value.Object { field0: Map { map: pairs } } }")
             values[5] = array
             values[6] = obj
+            nested = ("{ let inner = Vec<Value>.new()\n"
+                      "inner.push(Value.Bool { field0: false })\n"
+                      "let pairs = Vec<(str, Value)>.new()\n"
+                      "let hole = Vec<Value>.new()\n"
+                      "hole.push(Value.Null)\n"
+                      "pairs.push((\"b\", Value.Array { field0: hole }))\n"
+                      "let outer = Vec<Value>.new()\n"
+                      "outer.push(Value.Array { field0: inner })\n"
+                      "outer.push(Value.Object { field0: Map { map: pairs } })\n"
+                      "Value.Array { field0: outer } }")
+            values.extend([
+                "Value.Number { field0: Number { n: N.Float { field0: 1.5f64 } } }",
+                "Value.Number { field0: Number { n: N.Float { field0: 0.0f64 } } }",
+                nested,
+            ])
             for row, value in zip(ser_rows, values, strict=True):
                 _, index, text = row.split(" ", 2)
+                assert value is not None
                 escaped = text.replace("\\", "\\\\").replace('"', '\\"')
                 parts.append(f"""
 test "value serialize {index}" {{
@@ -263,6 +311,20 @@ test "value serialize array dispatch witness override" {
 test "value serialize scalar same across witnesses" {
     assert ser_value_marked(Value.Null) == "null"
     assert ser_value_marked(Value.Number { field0: Number { n: N.PosInt { field0: 5u64 } } }) == "5"
+}
+test "value serialize error propagates bool" {
+    let r: std.Result<str, UnitErr> = ser_value_failing(Value.Bool { field0: true })
+    assert r.is_err()
+}
+test "value serialize error propagates null" {
+    let r: std.Result<str, UnitErr> = ser_value_failing(Value.Null)
+    assert r.is_err()
+}
+test "value serialize error propagates array" {
+    let items = Vec<Value>.new()
+    items.push(Value.Null)
+    let r: std.Result<str, UnitErr> = ser_value_failing(Value.Array { field0: items })
+    assert r.is_err()
 }
 test "mapkey deserialize enum borrowed" {
     let key = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "variant" } }
@@ -283,7 +345,7 @@ test "mapkey deserialize enum owned" {
                 self.assertEqual(run.returncode, 0, output)
                 if command[0] == "check":
                     self.assertTrue(json.loads(run.stdout)["ok"], output)
-            count = 7 + 2 + 2
+            count = 10 + 2 + 2 + 3
             self.assertIn(f"executed={count} passed={count} failed=0", output, output)
 
 
