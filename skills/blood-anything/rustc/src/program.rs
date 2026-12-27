@@ -900,6 +900,9 @@ pub(crate) fn option_ref_copy_param<'tcx>(
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct NestedProjection {
+    // An optional projected implementor. The witness still belongs to the
+    // final pair of associated types, e.g. Target: Source<Item: Component>.
+    pub(crate) prefix: Option<DefId>,
     first: DefId,
     second: DefId,
     owner: Option<DefId>,
@@ -919,11 +922,16 @@ impl NestedProjection {
         }
         let (second, inner) = projection(ty)?;
         let (first, root) = projection(inner)?;
+        let (prefix, root) = match projection(root) {
+            Some((item, param)) => (Some(item), param),
+            None => (None, root),
+        };
         let ty::Param(param) = root.kind() else {
             return None;
         };
         Some((
             Self {
+                prefix,
                 first,
                 second,
                 owner: None,
@@ -946,12 +954,25 @@ impl NestedProjection {
         format!("BaNested_{first}_{second}")
     }
 
+    fn implementor_name(self, tcx: TyCtxt<'_>, param: &ty::GenericParamDef) -> String {
+        let root = projection_owner_name(param.name, param.index);
+        match self.prefix {
+            Some(item) => projection_name(tcx, root, item),
+            None => root,
+        }
+    }
+
     fn first_name(self, tcx: TyCtxt<'_>, param: &ty::GenericParamDef) -> String {
-        projection_name(
-            tcx,
-            projection_owner_name(param.name, param.index),
-            self.first,
-        )
+        projection_name(tcx, self.implementor_name(tcx, param), self.first)
+    }
+
+    fn parent_path(self) -> Option<Self> {
+        Some(Self {
+            prefix: None,
+            first: self.prefix?,
+            second: self.first,
+            owner: None,
+        })
     }
 
     fn resolve<'tcx>(
@@ -960,9 +981,19 @@ impl NestedProjection {
         id: DefId,
         param: &ty::GenericParamDef,
     ) -> Option<Ty<'tcx>> {
-        let first = normalize_param_projection(tcx, id, param, self.first)?;
-        if !same_projection(first, self.first, param)
-            || tcx.generics_of(self.second).count() != 1
+        let first = if let Some(parent) = self.parent_path() {
+            if self.owner.is_some() {
+                return None;
+            }
+            parent.resolve(tcx, id, param)?
+        } else {
+            let term = normalize_param_projection(tcx, id, param, self.first)?;
+            if !same_projection(term, self.first, param) {
+                return None;
+            }
+            term
+        };
+        if tcx.generics_of(self.second).count() != 1
             || !Function::implied_trait(tcx, id, tcx.parent(self.second), first)
             || tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, self.second)
         {
@@ -1048,7 +1079,8 @@ impl<'tcx> TraitUseScan<'_, 'tcx> {
     fn record_nested_projection(&mut self, receiver: Ty<'tcx>, owner: Option<DefId>) {
         if let Some((mut path, index)) = NestedProjection::from_type(receiver) {
             path.owner = owner;
-            self.uses.insert((self.tcx.parent(path.first), index));
+            self.uses
+                .insert((self.tcx.parent(path.prefix.unwrap_or(path.first)), index));
             self.nested_projections.insert((path, index));
         }
     }
@@ -2682,6 +2714,7 @@ impl<'tcx> Function<'tcx> {
             paths.sort_by_key(|(path, index)| {
                 (
                     *index,
+                    path.prefix.map(|item| tcx.def_path_str(item)),
                     tcx.def_path_str(path.first),
                     tcx.def_path_str(path.second),
                     path.owner.is_none(),
@@ -3475,12 +3508,27 @@ impl<'tcx> Function<'tcx> {
             first,
             second,
             owner,
+            ..
         } = path;
         let middle = tcx.parent(second);
         let root = tcx.parent(first);
         let first_name = path.first_name(tcx, param);
         let name = projection_name(tcx, &first_name, second);
         let unsupported = || format!("unsupported nested projection {name}");
+        let declared_parent = if let Some(parent) = path.parent_path() {
+            self.nested_projections
+                .iter()
+                .any(|(&term, (_, declared))| {
+                    declared == &first_name
+                        && NestedProjection::from_type(term) == Some((parent, param.index))
+                })
+        } else {
+            self.projections.contains(&first_name)
+                && self
+                    .projection_sources
+                    .get(&first_name)
+                    .is_some_and(|&(_, index, item)| index == param.index && item == first)
+        };
         if owner.is_some_and(|tr| {
             ![root, middle, tr].iter().all(|&id| id.is_local())
                 || tcx.generics_of(tr).count() != 1
@@ -3488,11 +3536,7 @@ impl<'tcx> Function<'tcx> {
                 || !projection_copy(tcx, second)
         }) || tcx.generics_of(middle).count() != 1
             || associated_types(tcx, middle) != [second]
-            || !self.projections.contains(&first_name)
-            || !self
-                .projection_sources
-                .get(&first_name)
-                .is_some_and(|&(_, index, item)| index == param.index && item == first)
+            || !declared_parent
             || self
                 .generics
                 .iter()
@@ -7061,7 +7105,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             };
             if paths.contains(&(path, index)) {
                 let param = tcx.generics_of(key.id).param_at(index as usize, tcx);
-                let root = type_param_name(param.name, index);
+                let root = if path.prefix.is_some() {
+                    path.implementor_name(tcx, param)
+                } else {
+                    type_param_name(param.name, index)
+                };
                 let first = path.first_name(tcx, param);
                 bounds.insert((root, format!("{}<{first}, {name}>", path.witness(tcx))));
             }

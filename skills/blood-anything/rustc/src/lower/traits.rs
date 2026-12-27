@@ -511,6 +511,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     fn projection_operands(
         &self,
         owner: DefId,
+        implementor: Option<Ty<'tcx>>,
         ty: Ty<'tcx>,
         replacements: &mut Vec<(String, String)>,
         nested: &mut Option<(NestedProjection, u32)>,
@@ -522,7 +523,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let Some((path, index)) = NestedProjection::from_type(ty)
             && path.root(tcx) == owner
-            && function.traits.contains(&(owner, index))
+            && function
+                .traits
+                .contains(&(path.prefix.map_or(owner, |item| tcx.parent(item)), index))
             && let Some((_, caller)) = function.nested_projections.get(&ty)
         {
             if nested.is_some_and(|other| other != (path, index)) {
@@ -531,6 +534,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             *nested = Some((path, index));
             if !replacements.iter().any(|(from, _)| from == caller) {
                 replacements.push((caller.clone(), path.parameter(tcx)));
+            }
+            return true;
+        }
+        // The first associated type of a projected implementor already
+        // has its own parameter in the caller.
+        if let Some((_, caller)) = function.nested_projections.get(&ty)
+            && let ty::Alias(_, alias) = ty.kind()
+            && let ty::AliasTyKind::Projection { def_id } = alias.kind
+            && tcx.parent(def_id) == owner
+            && Some(alias.args.type_at(0)) == implementor
+        {
+            if !replacements.iter().any(|(from, _)| from == caller) {
+                replacements.push((caller.clone(), projection_name(tcx, "Self", def_id)));
             }
             return true;
         }
@@ -575,14 +591,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 true
             }
             ty::Array(inner, _) | ty::Slice(inner) => {
-                self.projection_operands(owner, *inner, replacements, nested)
+                self.projection_operands(owner, implementor, *inner, replacements, nested)
             }
             // A shared slice lowers to a view. Mapping its element projection
             // does not require copying the referent into the operation.
             ty::Ref(_, inner, hir::Mutability::Not)
                 if inner.is_slice() || self.program.types.is_copy(*inner) =>
             {
-                self.projection_operands(owner, *inner, replacements, nested)
+                self.projection_operands(owner, implementor, *inner, replacements, nested)
             }
             ty::Param(param) if function.traits.contains(&(owner, param.index)) => {
                 let caller = if param.name == rustc_span::kw::SelfUpper {
@@ -637,12 +653,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 true
             }
-            ty::Tuple(fields) => fields
-                .iter()
-                .all(|field| self.projection_operands(owner, field, replacements, nested)),
-            ty::Adt(_, args) => args
-                .types()
-                .all(|field| self.projection_operands(owner, field, replacements, nested)),
+            ty::Tuple(fields) => fields.iter().all(|field| {
+                self.projection_operands(owner, implementor, field, replacements, nested)
+            }),
+            ty::Adt(_, args) => args.types().all(|field| {
+                self.projection_operands(owner, implementor, field, replacements, nested)
+            }),
             _ => false,
         }
     }
@@ -693,7 +709,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(mapped);
         }
         let mut replacements = Vec::new();
-        if !self.projection_operands(owner, ty, &mut replacements, nested)
+        if !self.projection_operands(owner, implementor, ty, &mut replacements, nested)
             || replacements.is_empty()
         {
             return Err("generic trait operation".into());
@@ -1390,7 +1406,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     // The method uses a shared autoref of exactly one overloaded deref.
-    // Keep the view internal to this call and only let a Copy result escape.
+    // Keep the view internal to this call and return only owned results.
     pub(super) fn projected_deref_read(&self, e: &'tcx Expr<'tcx>) -> Option<(DefId, Ty<'tcx>)> {
         let E::MethodCall(_, receiver, _, _) = e.kind else {
             return None;
@@ -1415,22 +1431,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         };
         let output = self.check.raw.expr_ty(e);
-        let ty::Alias(_, result) = output.kind() else {
+        if self.program.types.borrowed(output)
+            || !output.walk().filter_map(|arg| arg.as_type()).any(|part| {
+                let ty::Alias(_, result) = part.kind() else {
+                    return false;
+                };
+                let ty::AliasTyKind::Projection { def_id: item } = result.kind else {
+                    return false;
+                };
+                tcx.parent(item) == tr
+                    && result.args.type_at(0) == target
+                    && crate::types::projection_copy(tcx, item)
+                    && NestedProjection::from_type(part).is_some()
+            })
+        {
             return None;
-        };
-        let ty::AliasTyKind::Projection { def_id: item } = result.kind else {
-            return None;
-        };
+        }
         (matches!(deref.kind, Adjust::Deref(DerefAdjustKind::Overloaded(ref op)) if op.mutbl == hir::Mutability::Not)
             && matches!(borrow.kind, Adjust::Borrow(_))
             && deref.target == target
             && tcx.lang_items().deref_trait() == Some(tcx.parent(def_id))
             && alias.args.type_at(0) == self.check.raw.expr_ty(receiver)
             && self.check.raw.node_args(e.hir_id).type_at(0) == target
-            && tcx.parent(item) == tr
-            && result.args.type_at(0) == target
-            && crate::types::projection_copy(tcx, item)
-            && NestedProjection::from_type(output).is_some()
         ).then_some((tr, self.check.instantiate(target)))
     }
 
@@ -2503,8 +2525,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         // dispatches on T just like a method returning that nested type.
         // Only the proven path used to render the operation may contribute
         // a parameter to the witness.
-        if let Some((_, index)) = nested {
-            let root = projection_outer_type.or(implementor);
+        if let Some((path, index)) = nested {
+            let mut root = projection_outer_type.or(implementor);
+            if let Some(prefix) = path.prefix {
+                let Some(ty::Alias(_, alias)) = root.map(|ty| ty.kind()) else {
+                    return Err("unproven projected witness".into());
+                };
+                if !matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if def_id == prefix)
+                {
+                    return Err("unrelated projected witness".into());
+                }
+                root = Some(alias.args.type_at(0));
+            }
             if !owner.is_local()
                 || !method_has_receiver
                 || crate::types::associated_types(tcx, owner).len() != 1

@@ -193,13 +193,20 @@ fn main() {
 
 DEREF = r"""
 use std::ops::Deref;
+pub trait Unit: Copy { type Word: Copy; }
+impl Unit for u16 { type Word = u8; }
+impl Unit for u32 { type Word = u16; }
 pub trait Read {
-    type Item: Copy;
+    type Item: Unit;
+    fn build(&self, x: u32) -> Vec<<Self::Item as Unit>::Word>;
     fn get(&self, x: u32) -> Self::Item;
 }
 pub struct Wrapper<I> { pub inner: I, pub offset: u32 }
 impl<I: Deref> Read for Wrapper<I> where I::Target: Read {
     type Item = <I::Target as Read>::Item;
+    fn build(&self, x: u32) -> Vec<<Self::Item as Unit>::Word> {
+        self.inner.build(x + self.offset)
+    }
     fn get(&self, x: u32) -> Self::Item {
         self.inner.get(x + self.offset)
     }
@@ -210,10 +217,12 @@ pub struct A { pub value: u8 }
 pub struct B { pub value: u16 }
 impl Read for A {
     type Item = u16;
+    fn build(&self, x: u32) -> Vec<u8> { vec![self.value, x as u8] }
     fn get(&self, x: u32) -> u16 { self.value as u16 + x as u16 }
 }
 impl Read for B {
     type Item = u32;
+    fn build(&self, x: u32) -> Vec<u16> { vec![x as u16, self.value] }
     fn get(&self, x: u32) -> u32 { self.value as u32 + 3*x }
 }
 #[derive(Copy, Clone)]
@@ -233,13 +242,17 @@ pub fn read<I: Deref>(p: &Wrapper<I>, x: u32) -> <I::Target as Read>::Item where
 }
 pub fn one(w: &Wrapper<PtrA>, x: u32) -> u16 { read(w, x) }
 pub fn two(w: &Wrapper<PtrB>, x: u32) -> u32 { read(w, x) }
+pub fn build<I: Deref>(w: &Wrapper<I>, x: u32) -> Vec<<<I::Target as Read>::Item as Unit>::Word>
+where I::Target: Read { w.build(x) }
+pub fn pack_a(w: &Wrapper<PtrA>, x: u32) -> Vec<u8> { build(w, x) }
+pub fn pack_b(w: &Wrapper<PtrB>, x: u32) -> Vec<u16> { build(w, x) }
 """
 
 DEREF_ORACLE = r"""
 fn main() {
     println!("namespace baport");
     macro_rules! run {
-        ($ptr:ident, $target:ident, $item:ty, $caller:ident, $n:expr) => {{
+        ($ptr:ident, $target:ident, $item:ty, $word:ty, $caller:ident, $pack:ident, $n:expr) => {{
             let w = Wrapper { inner: $ptr { node: $target { value: $n } }, offset: 11 };
             let p = stringify!($ptr);
             let t = stringify!($target);
@@ -255,12 +268,29 @@ fn main() {
                 println!("    assert read<{args}>(w, {x}) == {value}");
                 println!("    assert read__{p}(w, {x}) == {value}");
                 println!("    assert {}(w, {x}) == {value}", stringify!($caller));
+                let expected = w.build(x);
+                assert_eq!(expected, build(&w, x));
+                assert_eq!(expected, $pack(&w, x));
+                let full = format!("{args}, {}", stringify!($word));
+                for (i, call) in [
+                    format!("Wrapper_I__build<{full}>"),
+                    format!("Wrapper_I__build__{p}"),
+                    format!("build<{full}>"),
+                    format!("build__{p}"),
+                    stringify!($pack).to_string(),
+                ].iter().enumerate() {
+                    println!("    let v{i} = {call}(w, {x})");
+                    println!("    assert v{i}.len() == {}", expected.len());
+                    for (j, word) in expected.iter().enumerate() {
+                        println!("    assert v{i}[{j}] == {word}");
+                    }
+                }
                 println!("}}");
             }
         }}
     }
-    run!(PtrA, A, u16, one, 91);
-    run!(PtrB, B, u32, two, 45919);
+    run!(PtrA, A, u16, u8, one, pack_a, 91);
+    run!(PtrB, B, u32, u16, two, pack_b, 45919);
 }
 """
 
@@ -287,6 +317,17 @@ class NestedProjections(unittest.TestCase):
 
     def test_projected_deref_read(self):
         self.check_native(DEREF, DEREF_ORACLE, 6)
+
+    def test_ambiguous_projected_implementor(self):
+        report = self.translate(DEREF + r"""
+pub trait Other { type Word: Copy; }
+pub fn collide<I: Deref>(
+    _w: &Wrapper<I>,
+    _a: <<I::Target as Read>::Item as Unit>::Word,
+    _b: <<I::Target as Read>::Item as Other>::Word,
+) where I::Target: Read, <I::Target as Read>::Item: Other {}
+""")
+        self.assertEqual([f["name"] for f in report["functions"] if f["todo"]], ["collide"])
 
     def test_mutable_deref_is_not_a_shared_view(self):
         report = self.translate(DEREF + r"""
