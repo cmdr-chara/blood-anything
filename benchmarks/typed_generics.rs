@@ -2560,6 +2560,7 @@ fn generic_merge_sorts() {
 fn integer_formats_and_powers() {
     use the_algorithms_rust::bit_manipulation::binary_coded_decimal;
     use the_algorithms_rust::ciphers::base16_encode;
+    use the_algorithms_rust::conversions::binary_to_hexadecimal;
     use the_algorithms_rust::math::{
         generate_perfect_numbers, get_mersenne_primes, is_mersenne_prime,
     };
@@ -2570,6 +2571,27 @@ fn integer_formats_and_powers() {
     }
     for bytes in [vec![], vec![0], vec![1, 15, 16, 255], (0..=255u8).collect()] {
         println!("    assert base16_encode({bytes:?}) == {:?}", base16_encode(&bytes));
+    }
+    println!("}}");
+    println!("test \"binary text zero padding\" {{");
+    // Lengths that need padding trap in debug Rust: string zero-padding is
+    // ignored, so the inserted spaces reach nibble arithmetic and underflow.
+    for input in [
+        "",
+        "   ",
+        "a",
+        "-",
+        "--1",
+        "00110110",
+        " 1010   ",
+        "0000",
+        "-1010",
+        "10101010",
+    ] {
+        println!(
+            "    assert binary_to_hexadecimal({input:?}) == {:?}",
+            binary_to_hexadecimal(input)
+        );
     }
     println!("}}");
     println!("test \"checked integer powers and perfect numbers\" {{");

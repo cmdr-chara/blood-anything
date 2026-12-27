@@ -368,10 +368,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty::Slice(element) = *inner.kind() else {
             return None;
         };
-        let unit_enum = matches!(element.kind(), ty::Adt(def, _) if def.is_enum()
-            && def.variants().iter().all(|variant| variant.fields.is_empty())
-            && self.program.types.is_copy(element));
-        (element.is_primitive() || crate::types::shared_str(element) || unit_enum).then_some(element)
+        let unit_enum = |ty: Ty<'tcx>| {
+            matches!(ty.kind(), ty::Adt(def, _) if def.is_enum()
+                && def.variants().iter().all(|variant| variant.fields.is_empty())
+                && self.program.types.is_copy(ty))
+        };
+        let leaf = |ty: Ty<'tcx>| {
+            ty.is_primitive()
+                || self.scalar_width(ty).is_some()
+                || crate::types::shared_str(ty)
+                || unit_enum(ty)
+        };
+        match element.kind() {
+            ty::Tuple(fields)
+                if fields.len() > 1 && fields.iter().all(|field| leaf(field)) => {}
+            _ if !leaf(element) => return None,
+            _ => {}
+        }
+        Some(element)
     }
 
     // A unit variant value carries no owned payload even when other variants

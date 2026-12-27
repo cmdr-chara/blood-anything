@@ -3776,9 +3776,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Err("fmt sign type".into());
         }
         let signed = matches!(ty.kind(), ty::Int(..));
-        if spec.zero_pad && !numeric {
+        // rustc's zero flag is numeric-only. The standard str/String, bool
+        // and char Display implementations ignore it and use the ordinary
+        // fill/alignment rules, while an ADT implementation receives the
+        // flag through Formatter and may observe it.
+        if spec.zero_pad && !numeric && !text_kind {
             return Err("fmt zero type".into());
         }
+        let zero_pad = spec.zero_pad && numeric;
         // Center alignment distributes the padding with the odd unit on the
         // right; emit it by hand.
         let width = if spec.width.is_some() {
@@ -3788,12 +3793,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         };
         let fill = format!(
             "std.text.Char({}u32)",
-            if spec.zero_pad { 48 } else { spec.fill }
+            if zero_pad { 48 } else { spec.fill }
         );
 
         // The zero flag overrides fill and alignment. A sign consumes one
         // column if present, even when the requested width is zero.
-        if spec.zero_pad {
+        if zero_pad {
             let width = width.ok_or("fmt zero width")?;
             let conv = self.fmt_int_conv(ty, value)?;
             let negative = format!("({conv}) < 0i64");
@@ -3864,9 +3869,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             lines.push(format!("{buf}.push({part})"));
             return Ok(());
         };
-        // Alignment: the default is right for numbers, left for text. Zero
-        // padding reaches here only for unsigned integers with an explicit
-        // alignment, where fill wins over the zero flag.
+        // Alignment: the default is right for numbers, left for text.
+        // Numeric zero padding was handled above; text ignores the flag.
         let align = if spec.align == 3 {
             if numeric { 1 } else { 0 }
         } else {
@@ -8122,6 +8126,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     {
                         let text = if self.contains_text_view(init) {
                             self.owned_text_expr(init)?
+                        } else if let Some(copy) = self.shared_str_control_copy(init)? {
+                            copy
                         } else {
                             format!("({}).clone()", self.expr(init)?)
                         };
@@ -8269,6 +8275,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         if crate::types::shared_str(ty) {
                             let text = if self.contains_text_view(init) {
                                 self.owned_text_expr(init)?
+                            } else if let Some(copy) = self.shared_str_control_copy(init)? {
+                                copy
                             } else {
                                 format!("({value}).clone()")
                             };
@@ -9165,6 +9173,49 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         Ok(Some(block(&lines)))
     }
 
+    fn simple_shared_str_branch(mut expr: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+        loop {
+            match expr.kind {
+                E::DropTemps(inner) | E::Use(inner, _) => expr = inner,
+                E::Block(block, None)
+                    if block.stmts.is_empty() && block.expr.is_some() =>
+                {
+                    expr = block.expr.unwrap()
+                }
+                E::Block(..) => return None,
+                _ => return Some(expr),
+            }
+        }
+    }
+
+    // Rust copies a shared-string reference through control flow. Blood text
+    // is owned, so cloning only after the join can still keep a view into the
+    // moving branch. Clone each simple branch result instead; conditional
+    // evaluation order and multiplicity are unchanged.
+    fn shared_str_control_copy(&mut self, expr: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let E::If(cond, yes, Some(no)) = expr.kind else {
+            return Ok(None);
+        };
+        if matches!(cond.kind, E::Let(..)) {
+            return Ok(None);
+        }
+        let Some(yes) = Self::simple_shared_str_branch(yes) else {
+            return Ok(None);
+        };
+        let Some(no) = Self::simple_shared_str_branch(no) else {
+            return Ok(None);
+        };
+        if !crate::types::shared_str(self.check.expr_ty_adjusted(yes))
+            || !crate::types::shared_str(self.check.expr_ty_adjusted(no))
+        {
+            return Ok(None);
+        }
+        let cond = self.expr(cond)?;
+        let yes = self.value(yes)?;
+        let no = self.value(no)?;
+        Ok(Some(format!("if {cond} {{ {yes} }} else {{ {no} }}")))
+    }
+
     // A read parameter in Blood is a view. Explicitly copy generic
     // aggregates before storing them or taking ownership of a match payload.
     fn value(&mut self, e: &'tcx Expr<'tcx>) -> Code {
@@ -9174,8 +9225,14 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         if self.contains_text_view(e) {
             return self.owned_text_expr(e);
         }
-        let code = self.expr(e)?;
         let adjusted_ty = self.check.expr_ty_adjusted(e);
+        if self.program.types.snapshot_ref(adjusted_ty)
+            && crate::types::shared_str(adjusted_ty)
+            && let Some(copy) = self.shared_str_control_copy(e)?
+        {
+            return Ok(copy);
+        }
+        let code = self.expr(e)?;
         if self.program.types.snapshot_ref(adjusted_ty) || self.needs_text_copy(e) {
             return Ok(format!("({code}).clone()"));
         }
