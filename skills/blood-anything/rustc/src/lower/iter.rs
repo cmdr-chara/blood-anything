@@ -69,13 +69,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 if let E::Path(ref path) = e.kind
                     && let Res::Local(key) = self.lower.check.qpath_res(path, e.hir_id)
-                    && let Some(&local) = self.lower.local_closures.get(&key)
-                    && let E::Closure(closure) = local.kind
                 {
-                    self.depth += 1;
-                    self.visit_expr(self.tcx.hir_body(closure.body).value);
-                    self.depth -= 1;
-                    return;
+                    if let Some(&init) = self.lower.lazy_iterators.get(&key) {
+                        self.visit_expr(init);
+                        return;
+                    }
+                    if let Some(&local) = self.lower.local_closures.get(&key)
+                        && let E::Closure(closure) = local.kind
+                    {
+                        self.depth += 1;
+                        self.visit_expr(self.tcx.hir_body(closure.body).value);
+                        self.depth -= 1;
+                        return;
+                    }
                 }
                 if let E::Closure(closure) = e.kind {
                     self.depth += 1;
@@ -102,6 +108,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         !operands.is_empty() || nested
     }
 
+    fn resolve_lazy_iterator_alias(&self, mut expr: &'tcx Expr<'tcx>) -> &'tcx Expr<'tcx> {
+        for _ in 0..8 {
+            let E::Path(ref path) = expr.kind else {
+                break;
+            };
+            let Res::Local(key) = self.check.qpath_res(path, expr.hir_id) else {
+                break;
+            };
+            let Some(&init) = self.lazy_iterators.get(&key) else {
+                break;
+            };
+            expr = init;
+        }
+        expr
+    }
+
     // A closure-local `?` may ride the enclosing function's fail channel only
     // when the fallible mapper is the outermost adapter before collect. An
     // intervening skip/filter/map can drop or rewrite the first Err, making
@@ -111,6 +133,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         &self,
         recv: &'tcx Expr<'tcx>,
     ) -> Result<Vec<Option<&'tcx Expr<'tcx>>>, String> {
+        let recv = self.resolve_lazy_iterator_alias(recv);
         if let E::MethodCall(_, inner, [mapper], _) = recv.kind
             && self.iterator_method(recv, "map")
         {
@@ -4625,6 +4648,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.hash_reduce = hash_rule;
         let mut opaque_loop = None;
         let result_collect = name == "collect" && result_parts(self.tcx, out).is_some();
+        // Prove propagation before the pipeline consumes lazy iterator aliases.
+        let result_try_operands = if result_collect {
+            self.direct_result_try_operands(recv)?
+        } else {
+            Vec::new()
+        };
         let previous_cr = self.closure_result_value;
         if result_collect {
             self.closure_result_value = true;
@@ -5131,15 +5160,14 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     if item_error != error_ty {
                         return Err("collect result item".into());
                     }
-                    let try_operands = self.direct_result_try_operands(recv)?;
-                    if !try_operands.is_empty() {
+                    if !result_try_operands.is_empty() {
                         let outer = normalized_signature(self.tcx, self.key)?.output();
                         let outer_error = result_parts(self.tcx, outer).map(|pair| pair.1);
                         let erased_error = self.tcx.erase_and_anonymize_regions(error_ty);
                         let same_error = outer_error
                             .map(|ty| self.tcx.erase_and_anonymize_regions(ty))
                             == Some(erased_error);
-                        let unchanged = try_operands.iter().all(|operand| {
+                        let unchanged = result_try_operands.iter().all(|operand| {
                             operand.is_some_and(|operand| {
                                 result_parts(self.tcx, self.check.expr_ty(operand))
                                     .map(|pair| self.tcx.erase_and_anonymize_regions(pair.1))

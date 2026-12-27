@@ -89,6 +89,25 @@ pub fn upstream_local_filter(parts: &[&str]) -> Result<Vec<u32>, Failure> {
     Ok(collected)
 }
 
+pub fn alias_direct_local(parts: &[&str]) -> Result<Vec<u32>, Failure> {
+    let parse = |part: &&str| -> Result<u32, Failure> {
+        let num: u32 = part.parse().map_err(|_| Failure::BadDigits)?;
+        Ok(num)
+    };
+    let parsed = parts.iter().map(parse);
+    let collected = parsed.collect::<Result<Vec<u32>, Failure>>()?;
+    Ok(collected)
+}
+
+pub fn direct_inline_alias(parts: &[&str]) -> Result<Vec<u32>, Failure> {
+    let parsed = parts.iter().map(|part| -> Result<u32, Failure> {
+        let num: u32 = part.parse().map_err(|_| Failure::BadDigits)?;
+        Ok(num)
+    });
+    let collected = parsed.collect::<Result<Vec<u32>, Failure>>()?;
+    Ok(collected)
+}
+
 pub fn manual_collect(parts: &[&str]) -> u32 {
     let result = parts.iter().map(|part| {
         let num: u32 = part.parse().map_err(|_| Failure::BadDigits)?;
@@ -133,45 +152,6 @@ pub fn filter_can_drop_error(parts: &[&str]) -> Result<Vec<u32>, Failure> {
         let num: u32 = part.parse().map_err(|_| Failure::BadDigits)?;
         Ok(num)
     }).filter(Result::is_ok).collect::<Result<Vec<u32>, Failure>>()?;
-    Ok(collected)
-}
-''',
-    "local_skip_can_drop_error": r'''
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Failure { BadDigits }
-pub fn local_skip_can_drop_error(parts: &[&str]) -> Result<Vec<u32>, Failure> {
-    let parse = |part: &&str| -> Result<u32, Failure> {
-        let num: u32 = part.parse().map_err(|_| Failure::BadDigits)?;
-        Ok(num)
-    };
-    let collected = parts.iter().map(parse).skip(1).collect::<Result<Vec<u32>, Failure>>()?;
-    Ok(collected)
-}
-''',
-    "local_filter_can_drop_error": r'''
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Failure { BadDigits }
-pub fn local_filter_can_drop_error(parts: &[&str]) -> Result<Vec<u32>, Failure> {
-    let parse = |part: &&str| -> Result<u32, Failure> {
-        let num: u32 = part.parse().map_err(|_| Failure::BadDigits)?;
-        Ok(num)
-    };
-    let collected = parts.iter().map(parse).filter(Result::is_ok).collect::<Result<Vec<u32>, Failure>>()?;
-    Ok(collected)
-}
-''',
-    "local_map_can_rewrite_error": r'''
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Failure { BadDigits }
-pub fn local_map_can_rewrite_error(parts: &[&str]) -> Result<Vec<u32>, Failure> {
-    let parse = |part: &&str| -> Result<u32, Failure> {
-        let num: u32 = part.parse().map_err(|_| Failure::BadDigits)?;
-        Ok(num)
-    };
-    let collected = parts.iter().map(parse).map(|item| match item {
-        Ok(num) => Ok(num),
-        Err(_) => Ok(0),
-    }).collect::<Result<Vec<u32>, Failure>>()?;
     Ok(collected)
 }
 ''',
@@ -277,7 +257,7 @@ pub fn complex_guard(parts: &[u64]) -> Result<Vec<u64>, Failure> {
 ''',
 }
 
-LOCAL_CLOSURE_ORACLE = r'''
+LOCAL_CLOSURE_SOURCE = r'''
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Failure { BadDigits }
 
@@ -311,10 +291,66 @@ pub fn local_map_can_rewrite_error(parts: &[&str]) -> Result<Vec<u32>, Failure> 
     Ok(collected)
 }
 
+pub fn alias_local_skip(parts: &[&str]) -> Result<Vec<u32>, Failure> {
+    let parse = |part: &&str| -> Result<u32, Failure> {
+        let num: u32 = part.parse().map_err(|_| Failure::BadDigits)?;
+        Ok(num)
+    };
+    let parsed = parts.iter().map(parse);
+    let collected = parsed.skip(1).collect::<Result<Vec<u32>, Failure>>()?;
+    Ok(collected)
+}
+
+pub fn alias_inline_skip(parts: &[&str]) -> Result<Vec<u32>, Failure> {
+    let parsed = parts.iter().map(|part| -> Result<u32, Failure> {
+        let num: u32 = part.parse().map_err(|_| Failure::BadDigits)?;
+        Ok(num)
+    });
+    let collected = parsed.skip(1).collect::<Result<Vec<u32>, Failure>>()?;
+    Ok(collected)
+}
+
+pub fn alias_inline_filter(parts: &[&str]) -> Result<Vec<u32>, Failure> {
+    let parsed = parts.iter().map(|part| -> Result<u32, Failure> {
+        let num: u32 = part.parse().map_err(|_| Failure::BadDigits)?;
+        Ok(num)
+    });
+    let collected = parsed.filter(Result::is_ok).collect::<Result<Vec<u32>, Failure>>()?;
+    Ok(collected)
+}
+
+pub fn alias_inline_rewrite(parts: &[&str]) -> Result<Vec<u32>, Failure> {
+    let parsed = parts.iter().map(|part| -> Result<u32, Failure> {
+        let num: u32 = part.parse().map_err(|_| Failure::BadDigits)?;
+        Ok(num)
+    });
+    let collected = parsed.map(|item| match item {
+        Ok(num) => Ok(num),
+        Err(_) => Ok(0),
+    }).collect::<Result<Vec<u32>, Failure>>()?;
+    Ok(collected)
+}
+
+pub fn consecutive_adapters(parts: &[&str]) -> Result<Vec<u32>, Failure> {
+    let parsed = parts.iter().map(|part| -> Result<u32, Failure> {
+        let num: u32 = part.parse().map_err(|_| Failure::BadDigits)?;
+        Ok(num)
+    }).skip(1);
+    let collected = parsed.filter(Result::is_ok).collect::<Result<Vec<u32>, Failure>>()?;
+    Ok(collected)
+}
+'''
+
+LOCAL_CLOSURE_ORACLE = LOCAL_CLOSURE_SOURCE + r'''
 fn main() {
     assert_eq!(local_skip_can_drop_error(&["bad", "12"]), Ok(vec![12]));
     assert_eq!(local_filter_can_drop_error(&["bad", "12"]), Ok(vec![12]));
     assert_eq!(local_map_can_rewrite_error(&["bad", "12"]), Ok(vec![0, 12]));
+    assert_eq!(alias_local_skip(&["bad", "12"]), Ok(vec![12]));
+    assert_eq!(alias_inline_skip(&["bad", "12"]), Ok(vec![12]));
+    assert_eq!(alias_inline_filter(&["bad", "12"]), Ok(vec![12]));
+    assert_eq!(alias_inline_rewrite(&["bad", "12"]), Ok(vec![0, 12]));
+    assert_eq!(consecutive_adapters(&["bad", "12", "13"]), Ok(vec![12, 13]));
 }
 '''
 
@@ -338,6 +374,10 @@ fn main() {
     assert_eq!(skip_before_map(&["bad", "2", "3"]), Ok(vec![2, 3]));
     assert_eq!(upstream_local_filter(&["", "12"]), Ok(vec![12]));
     assert_eq!(upstream_local_filter(&["", "bad"]), Err(Failure::BadDigits));
+    assert_eq!(alias_direct_local(&["1", "2"]), Ok(vec![1, 2]));
+    assert_eq!(alias_direct_local(&["bad", "2"]), Err(Failure::BadDigits));
+    assert_eq!(direct_inline_alias(&["3", "4"]), Ok(vec![3, 4]));
+    assert_eq!(direct_inline_alias(&["bad", "4"]), Err(Failure::BadDigits));
     assert_eq!(plain_guard(&[0, 2]), vec![0, 3]);
     assert_eq!(copy_u64_caller(&[3, 4]), Ok(vec![3, 4]));
     assert_eq!(generic_copy::<u64>(&[1, 2]), Ok(vec![1, 2]));
@@ -370,7 +410,7 @@ class ResultVecCollect(unittest.TestCase):
             port = self.translate(root, SOURCE, "input")
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["collect_hex", "first_error_stops", "generic_copy", "plain_guard", "copy_u64_caller", "skip_before_map", "upstream_local_filter"]:
+            for name in ["collect_hex", "first_error_stops", "generic_copy", "plain_guard", "copy_u64_caller", "skip_before_map", "upstream_local_filter", "alias_direct_local", "direct_inline_alias"]:
                 self.assertIsNone(items[name]["todo"], name)
             self.assertIsNotNone(items["manual_collect"]["todo"])
 
@@ -406,6 +446,22 @@ test "result vec collect" {
         .Err(_) => false,
     }
     assert match (try upstream_local_filter(["", "bad"])) {
+        .Ok(_) => false,
+        .Err(e) => match e.value { .BadDigits => true, _ => false },
+    }
+    assert match (try alias_direct_local(["1", "2"])) {
+        .Ok(values) => values.len() == 2 && values[0] == 1u32 && values[1] == 2u32,
+        .Err(_) => false,
+    }
+    assert match (try alias_direct_local(["bad", "2"])) {
+        .Ok(_) => false,
+        .Err(e) => match e.value { .BadDigits => true, _ => false },
+    }
+    assert match (try direct_inline_alias(["3", "4"])) {
+        .Ok(values) => values.len() == 2 && values[0] == 3u32 && values[1] == 4u32,
+        .Err(_) => false,
+    }
+    assert match (try direct_inline_alias(["bad", "4"])) {
         .Ok(_) => false,
         .Err(e) => match e.value { .BadDigits => true, _ => false },
     }
@@ -454,6 +510,20 @@ test "result vec collect" {
                 check=True,
             )
             subprocess.run([root / "local-closure-oracle"], check=True)
+            local_port = self.translate(root, LOCAL_CLOSURE_SOURCE, "local_closures")
+            local_report = json.loads((local_port / "translation.json").read_text())
+            local_items = {item["name"]: item for item in local_report["functions"]}
+            for name in [
+                "local_skip_can_drop_error",
+                "local_filter_can_drop_error",
+                "local_map_can_rewrite_error",
+                "alias_local_skip",
+                "alias_inline_skip",
+                "alias_inline_filter",
+                "alias_inline_rewrite",
+                "consecutive_adapters",
+            ]:
+                self.assertEqual(local_items[name]["todo"], "collect result closure propagation", name)
             for name, source in NEGATIVES.items():
                 port = self.translate(root, source, name)
                 report = json.loads((port / "translation.json").read_text())
