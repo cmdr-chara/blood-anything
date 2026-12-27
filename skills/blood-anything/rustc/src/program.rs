@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod direct_result;
 mod field_slice;
+mod reference_field;
 mod unsafe_bytes;
 pub(crate) mod unsafe_outparams;
 pub(crate) mod unsafe_utf8;
@@ -115,6 +116,8 @@ pub struct LoanProjection<'tcx> {
 pub struct Function<'tcx> {
     pub name: String,
     pub field_slice: Option<field_slice::FieldSlice<'tcx>>,
+    pub reference_field: Option<String>,
+    pub reference_receivers: HashSet<hir::HirId>,
     // A direct constructor can return one fully represented variant even
     // when other variants have opaque owners. This is an output-only ABI.
     pub output_constructor: Option<hir::HirId>,
@@ -2502,6 +2505,29 @@ impl<'tcx> Function<'tcx> {
             Some(ty::TypingEnv::post_analysis(tcx, id))
         });
         let mut sig = normalized_signature(tcx, key)?;
+        if let Some(field) = reference_field::prove(tcx, key.id) {
+            let element = if let Some(args) = key.args {
+                let ty::Ref(_, referent, mode) = *args.type_at(0).kind() else {
+                    return Err("non-reference dereference".into());
+                };
+                if field.mutable && mode != hir::Mutability::Mut {
+                    return Err("immutable field reference".into());
+                }
+                types.blood(referent)?
+            } else {
+                self.generics.push("BaTarget".into());
+                "BaTarget".into()
+            };
+            let owner = types.name(field.owner)?;
+            self.params.push(("this".into(), format!("{owner}<[{element}]>")));
+            if field.mutable {
+                self.effects.mutable.insert(0);
+            }
+            self.output = format!("[{element}]");
+            self.shared_view_input = Some(0);
+            self.reference_field = Some(field.path);
+            return Ok(());
+        }
         self.field_slice = field_slice::prove(types, key);
         if let Some(view) = &self.field_slice {
             sig = normalized_signature(tcx, Key { args: Some(view.args), ..key })?;
@@ -3088,6 +3114,13 @@ impl<'tcx> Function<'tcx> {
                 }
                 _ => match types.input_type(body, index, ty, view_tail) {
                     Ok(mapped) => mapped,
+                    Err(_) if let Some((mapped, sites)) =
+                        reference_field::input(types, body, param, ty) =>
+                    {
+                        self.reference_receivers.extend(sites);
+                        self.erased_borrows = true;
+                        mapped
+                    }
                     Err(_) if key.args.is_none() && !self.copy_relaxed
                         && let Some((signature, sites)) = virtual_input::callback(types, body, index, ty) =>
                     {
@@ -4601,6 +4634,8 @@ impl<'tcx> Program<'tcx> {
         let dispatch_only = self.functions[&key].repeated_bound;
         let mut code = (if dispatch_only {
             Err(REPEATED_BOUND.into())
+        } else if let Some(path) = &self.functions[&key].reference_field {
+            Ok(format!("{{\n    this.{path}[..1]\n}}"))
         } else if self.functions[&key].display_fmt {
             lower.fmt_root(body.value)
         } else if let Some(value) = &self.functions[&key].static_object {

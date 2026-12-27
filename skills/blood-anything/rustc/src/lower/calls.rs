@@ -2436,6 +2436,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
         };
+        if function.reference_field.is_some()
+            && (key.args.is_none() || !matches!(args, [owner]
+                if self.program.functions[&self.key].reference_receivers.contains(&owner.hir_id)))
+        {
+            return Err("unproven reference field".into());
+        }
         // An unresolved call may select an override and a concrete generic
         // impl may lack a Blood witness. Keep the new defaults standalone
         // until we can prove both dispatch and witness availability.
@@ -9189,6 +9195,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         owner
     }
 
+    fn reference_field_call(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let target = self.check.type_dependent_def_id(expr.hir_id).ok_or("reference field")?;
+        let site = self.check.node_args(expr.hir_id);
+        let key = Key {
+            id: target,
+            args: Some(self.tcx.erase_and_anonymize_regions(site)),
+            array_views: 0,
+        };
+        self.invoke_instantiated(key, &[receiver], None, Some(site), None, Some(expr.span))
+    }
+
     pub(super) fn mutable_loan_receiver(
         &mut self,
         receiver: &'tcx Expr<'tcx>,
@@ -9199,6 +9220,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Ref(_, _, hir::Mutability::Mut)
         ) {
             return Ok(None);
+        }
+        if let E::MethodCall(_, base, [], _) = receiver.kind
+            && self.program.functions[&self.key].reference_receivers.contains(&base.hir_id)
+        {
+            let name = self.unique_local(format!("baField{}", receiver.hir_id.local_id.as_u32()));
+            let value = self.reference_field_call(receiver, base)?;
+            return Ok(Some((name, value, String::new(), None)));
         }
         let mut extraction = receiver;
         let mut unwrapped = false;
@@ -9281,6 +9309,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
         let function = &self.program.functions[&self.key];
+        if function.reference_receivers.contains(&receiver.hir_id) {
+            if self.check.expr_ty(e).is_mutable_ptr() {
+                return Err("unclaimed mutable reference field".into());
+            }
+            let value = self.reference_field_call(e, receiver)?;
+            return Ok(format!("{value}[0]"));
+        }
         if function.field_slice.as_ref().is_some_and(|view| view.expects(e.hir_id)) {
             let value = self.unique_local(format!("baValidated{}", e.hir_id.local_id.as_u32()));
             let result = self.expr(receiver)?;

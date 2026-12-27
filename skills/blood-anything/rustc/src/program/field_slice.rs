@@ -368,7 +368,7 @@ fn range_source<'tcx>(
 
 // Every segment must be a direct field, including nested wrappers.
 // An overloaded dereference may run code or redirect to other storage.
-fn field_of<'tcx>(
+pub(super) fn field_of<'tcx>(
     check: &TypeckResults<'tcx>,
     mut place: &'tcx hir::Expr<'tcx>,
     root: hir::HirId,

@@ -89,6 +89,13 @@ use image::{ColorType, FlatSamples, GenericImage, GenericImageView, GrayImage, L
 use image::flat::{Error, SampleLayout, NormalForm::*};
 
 fn main() {
+    let mut buffer = GrayImage::from_raw(2, 1, vec![7, 9]).unwrap();
+    let rect = image::math::Rect::from_xy_ranges(1..2, 0..1);
+    let mut crop = image::SubImage::new(&mut buffer, rect);
+    assert_eq!(crop.inner().width(), 2);
+    crop.inner_mut().as_mut()[0] = 52;
+    assert_eq!(crop.inner().as_raw(), &[52, 9]);
+    assert_eq!(buffer.as_raw(), &[52, 9]);
     let mut src = GrayImage::from_raw(2, 1, vec![7, 9]).unwrap();
     let view = src.as_flat_samples_mut();
     assert_eq!(view.layout.width, 2);
@@ -213,6 +220,28 @@ impl BaTrait_traits_Pixel<u8> for Luma<u8> {
     fn subpixel_DEFAULT_MAX_VALUE() -> u8 { 255u8 }
     fn subpixel_zero() -> u8 { 0u8 }
     fn to_luma_alpha(arg0: Luma<u8>) -> LumaA<u8> { LumaA<u8> { field0: [arg0.field0[0],255u8] } }
+}
+
+priv fn lendImage<T>(mut source: Vec<T>) -> SubImage<[T]> from { source } {
+    SubImage<[T]> { inner: SubImageInner<[T]> {
+        image: source[..1], xoffset: 1, yoffset: 0, xstride: 1, ystride: 1
+    } }
+}
+
+test "subimage reborrows the original image" {
+    let rgb = CicpRgb { primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }
+    let src: Vec<ImageBuffer<Luma<u8>, Vec<u8>>> = [
+        ImageBuffer<Luma<u8>, Vec<u8>> { width: 2, height: 1, _phantom: (), color: rgb, data: [7u8, 9u8] }
+    ]
+    let crop = lendImage<ImageBuffer<Luma<u8>, Vec<u8>>>(mut src)
+    let read = images__sub_image__SubImage_I__inner<ImageBuffer<Luma<u8>, Vec<u8>>>(crop)
+    assert read.len() == 1
+    assert read[0].width == 2
+    let write = images__sub_image__SubImage_I__inner_mut<ImageBuffer<Luma<u8>, Vec<u8>>>(mut crop)
+    write[0].data[0] = 52
+    assert images__sub_image__SubImage_I__inner<ImageBuffer<Luma<u8>, Vec<u8>>>(crop)[0].data[0] == 52
+    assert src[0].data[0] == 52
+    assert src[0].data[1] == 9
 }
 
 test "pixels lend with layout and color" {
@@ -483,7 +512,7 @@ class ImageFieldSliceViews(unittest.TestCase):
             result = subprocess.run(["blood", "test", "--engine", "native", "views_test.blood"],
                                     cwd=port, env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("executed=8 passed=8", result.stdout + result.stderr)
+            self.assertIn("executed=9 passed=9", result.stdout + result.stderr)
             direct.write_text(NATIVE.replace("view.inner.samples[1] = 33u8", """
                 let second = images__flat__FlatSamples_Buffer__as_mut_slice<u8>(mut src)
                 view.inner.samples[1] = second[0]
