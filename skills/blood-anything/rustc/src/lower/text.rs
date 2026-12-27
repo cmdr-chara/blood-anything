@@ -849,6 +849,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                     format!("baSplitOwned({input}, {separator})"),
                 ])));
             }
+            ("lines", []) => {
+                self.helper("baLines");
+                return Ok(Some(format!("baLines({})", self.expr(receiver)?)));
+            }
             ("split_whitespace", []) => {
                 self.helper("baSplitWhitespace");
                 return Ok(Some(format!("baSplitWhitespace({})", self.expr(receiver)?)));
