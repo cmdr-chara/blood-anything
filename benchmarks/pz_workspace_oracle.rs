@@ -3645,6 +3645,7 @@ mod pz_operations;
 mod pz_display;
 mod pz_slice_ends;
 mod pz_clipper_proof;
+mod pz_structural_zero;
 mod pz_fall_proof;
 mod pz_lookup_tables;
 #[path = "pz_worldmap.rs"]
@@ -4202,7 +4203,7 @@ fn main() -> std::io::Result<()> {
     for (name, text) in pz_clipper_proof::tests() {
         std::fs::write(output.join(name), text)?;
     }
-    for (name, text) in pz_fall_proof::tests() {
+    for (name, text) in pz_fall_proof::tests(output) {
         std::fs::write(output.join(name), text)?;
     }
     std::fs::write(output.join("hud_test.blood"), camera())
