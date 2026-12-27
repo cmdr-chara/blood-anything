@@ -316,6 +316,72 @@ test "bytes {fmt} length {length} failure {fail_at}" {{
 """
 
 
+def generate_owned_writers(oracle):
+    source = RUST_SINK + r"""
+struct Payload;
+impl serde::Serialize for Payload {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(&[10, 255])
+    }
+}
+impl Drop for Sink {
+    fn drop(&mut self) {
+        print!("{} {} {:?} ", self.fail_at, self.calls, self.bytes);
+    }
+}
+fn main() {
+    for pretty in [false, true] {
+        for fail_at in 0..=16 {
+            let sink = Sink { bytes: Vec::new(), calls: 0, fail_at };
+            let result = if pretty {
+                serde_json::to_writer_pretty(sink, &Payload)
+            } else {
+                serde_json::to_writer(sink, &Payload)
+            };
+            if let Err(e) = &result {
+                assert_eq!(e.io_error_kind(), Some(io::ErrorKind::BrokenPipe));
+            }
+            println!("{} {}", pretty, result.is_err());
+        }
+    }
+}
+"""
+    (oracle / "src/main.rs").write_text(source)
+    rows = subprocess.check_output(["cargo", "run", "--quiet"], cwd=oracle, text=True)
+    yield "\nstruct Payload { expected: Vec<u8>, calls: u64 }\n"
+    for fmt in ("CompactFormatter", "PrettyFormatter"):
+        yield f"""
+struct {fmt}Provider {{}}
+impl BaLoan_Ext_serde__Serialize__serialize_Ref<Payload, Serializer<Sink, {fmt}>, Error> for {fmt}Provider {{
+    fn run(value: Payload, mut loan: Serializer<Sink, {fmt}>) -> std.Result<(), Error> {{
+        let data: Vec<u8> = [10u8, 255u8]
+        let result = try __a_mut_ser__Serializer_W__F__serialize_bytes<Sink, {fmt}, BaWitness<{fmt}, Sink>>(mut loan, data)
+        assert loan.writer.calls == value.calls
+        assert loan.writer.bytes == value.expected
+        match result {{ .Ok(v) => .Ok(v), .Err(e) => .Err(e.value) }}
+    }}
+}}
+"""
+    for row in rows.splitlines():
+        fail_at, calls, tail = row.split(" ", 2)
+        data, pretty, failed = tail.rsplit(" ", 2)
+        if failed == "false" and fail_at != "0":
+            continue
+        expected = ", ".join(f"{b}u8" for b in json.loads(data))
+        caller = "to_writer_pretty" if pretty == "true" else "to_writer"
+        provider = "PrettyFormatterProvider" if pretty == "true" else "CompactFormatterProvider"
+        yield f"""
+test "owned {caller} failure {fail_at}" {{
+    let sink = Sink {{ bytes: [], calls: 0, fail_at: {fail_at} }}
+    let payload = Payload {{ expected: [{expected}], calls: {calls} }}
+    let failed = match (try {caller}<Sink, Payload, {provider}>(move sink, payload)) {{
+        .Ok(_) => false, .Err(e) => {{ assert checkError(e.value); true }}
+    }}
+    assert failed == {failed}
+}}
+"""
+
+
 def generate_direct_loans(oracle):
     source = RUST_SINK + r"""
 use serde::ser::SerializeMap;
@@ -401,6 +467,9 @@ class Compound(unittest.TestCase):
             with (source / "Cargo.toml").open("a") as manifest:
                 manifest.write('[dependencies]\ndep={path="dep"}\n')
             (dep / "src/lib.rs").write_text(r"""
+pub trait SendValue {
+    fn send<S>(&self, target: S) -> Result<(), u8>;
+}
 pub trait Apply {
     fn update<T>(&mut self, value: &T) -> Result<(), u8>;
     fn observe(&mut self);
@@ -422,6 +491,20 @@ pub trait Apply {
 """)
             (source / "src/lib.rs").write_text(r"""
 use dep::Apply;
+pub struct Holder<W> { pub inner: W }
+pub struct Dropping<W> { pub inner: W }
+impl<W> Drop for Dropping<W> {
+    fn drop(&mut self) { println!("dropping"); }
+}
+pub fn dropping<W, T: dep::SendValue>(writer: W, value: &T) -> Result<(), u8> {
+    let mut out = Dropping { inner: writer };
+    value.send(&mut out)
+}
+pub fn reuse<W, T: dep::SendValue>(writer: W, value: &T) -> Result<(), u8> {
+    let mut out = Holder { inner: writer };
+    value.send(&mut out)?;
+    value.send(&mut out)
+}
 pub struct Counter { pub count: u8 }
 pub enum Step { Start, Next }
 pub enum Loan<'a> { Held { counter: &'a mut Counter, step: Step } }
@@ -475,7 +558,7 @@ pub fn ignored<T>(loan: &mut Loan<'_>, value: &T) -> Result<(), u8> {
                            check=True, stdout=subprocess.DEVNULL)
             text = (port / "port.blood").read_text()
             self.assertIn("pub fn twice<T>", text)
-            for name in ("guarded", "foreign", "effect", "ignored"):
+            for name in ("guarded", "foreign", "effect", "ignored", "dropping", "reuse"):
                 self.assertIn(f"// TODO {name} at", text)
             for name in ("effect", "ignored"):
                 self.assertRegex(text, rf"// TODO {name} at .*unproven fallible state default")
@@ -496,6 +579,7 @@ pub fn ignored<T>(loan: &mut Loan<'_>, value: &T) -> Result<(), u8> {
             tests = "".join(generate_tests(oracle)) + "".join(generate_updates(oracle))
             tests += "".join(generate_direct_loans(oracle))
             tests += "".join(generate_byte_arrays(oracle))
+            tests += "".join(generate_owned_writers(oracle))
             (port / "compound.blood").write_text(tests)
             result = subprocess.run(["blood", "--db", str(root / "db"), "test", "--engine", "native", "compound.blood"],
                                     cwd=port, capture_output=True, text=True,

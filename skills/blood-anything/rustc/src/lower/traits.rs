@@ -1452,8 +1452,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if capture && !tr.is_local() && method_own_generics && self.program.functions[&self.key].state_mut {
             return self.loan_operation(e, method, site, args);
         }
-        if !tr.is_local() && method_own_generics && self.direct_loan_method()
-            && (capture || self.result_exits.contains(&e.hir_id))
+        if !tr.is_local() && method_own_generics
+            && ((self.direct_loan_method() && (capture || self.result_exits.contains(&e.hir_id)))
+                || self.local_loan(e, args))
         {
             let code = self.loan_operation(e, method, site, args)?;
             self.std_results.insert(e.hir_id);
