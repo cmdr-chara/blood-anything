@@ -2549,7 +2549,32 @@ impl<'tcx> Lower<'_, 'tcx> {
                 matches!(arg.kind(), ty::Param(p)
                     if self.program.functions[&self.key].traits.contains(&(tr, p.index)))
                     || projection_has_trait(self.tcx, arg, tr)
-                    || !arg.has_non_region_param()
+                    || (!arg.has_non_region_param() && {
+                        // A concrete actual needs no witness argument, but
+                        // when Rust resolves the requirement to a real impl
+                        // the emitted rows must still come from translatable
+                        // methods: record the need so validation can keep the
+                        // caller a TODO when they do not.
+                        // Only a real local impl can supply the rows; scalar
+                        // and structural witnesses are validated elsewhere.
+                        let local_impl = !tr.is_local() && self.tcx.all_impls(tr).any(|imp| {
+                            imp.is_local()
+                                && self
+                                    .tcx
+                                    .type_of(imp)
+                                    .instantiate_identity()
+                                    .skip_normalization()
+                                    .ty_adt_def()
+                                    .zip(arg.peel_refs().ty_adt_def())
+                                    .is_some_and(|(a, b)| a.did() == b.did())
+                        });
+                        if local_impl {
+                            self.deferred_concrete_witnesses
+                                .borrow_mut()
+                                .push((tr, arg));
+                        }
+                        true
+                    })
                     || (matches!(arg.peel_refs().kind(), ty::Param(_) | ty::Alias(..))
                         && (self.trait_bound_proven(tr, arg)
                             || self.trait_bound_proven_full(target, tr, index, args)))

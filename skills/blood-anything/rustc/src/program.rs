@@ -5373,6 +5373,33 @@ impl<'tcx> Program<'tcx> {
             .map(|(imp, ty, _)| (imp, ty))
     }
 
+    // Validation-only resolution: a conditional local implementor stays
+    // parametric in the witness surface, but its rows forward to the generic
+    // methods. Validate those rows against the impl's own self type rather
+    // than rejecting the witness outright.
+    fn conditional_local_witness(
+        &self,
+        tr: DefId,
+        actual: Ty<'tcx>,
+    ) -> Option<(DefId, Ty<'tcx>)> {
+        let tcx = self.types.tcx;
+        // trait_implementations only tracks local-trait impls; a conditional
+        // impl of a standard trait on a local type is still a local impl.
+        tcx.all_impls(tr)
+            .filter_map(|imp| {
+                let ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+                if !imp.is_local() || !ty.has_non_region_param() {
+                    return None;
+                }
+                let matches = ty
+                    .ty_adt_def()
+                    .zip(actual.peel_refs().ty_adt_def())
+                    .is_some_and(|(a, b)| a.did() == b.did());
+                matches.then_some((imp, ty))
+            })
+            .next()
+    }
+
     // A private trait with only concrete float implementations fixes a finite
     // set of Rust instantiations. Cross-owner projections and repeated trait
     // bounds can then be resolved separately in each concrete body.
@@ -5720,7 +5747,10 @@ impl<'tcx> Program<'tcx> {
                 .filter(|op| op.owner == owner)
                 .all(|op| self.range_iterator_operation_supported(op, item, *reductions));
         }
-        let Some((imp, implementor_ty)) = self.concrete_local_witness(owner, actual) else {
+        let Some((imp, implementor_ty)) = self
+            .concrete_local_witness(owner, actual)
+            .or_else(|| self.conditional_local_witness(owner, actual))
+        else {
             if tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, owner)
                 && self
                     .functions
@@ -5765,12 +5795,15 @@ impl<'tcx> Program<'tcx> {
             // `blood check` verifies the forwarding row against the real
             // signature. Everything else (effects, errors, state) is part of
             // the export and keeps its exact check.
+            // A forwarding row is only as real as the body it targets: an
+            // untranslated or failed method can never support the witness.
             let supported = self.functions.get(&key).is_some_and(|target| {
-                target.supports_operation(operation)
-                    || self.types.imported_functions.contains(&key.id)
-                        && target.params.is_empty()
-                        && operation.projection.is_none()
-                        && target.supports_imported_operation(operation)
+                target.todo.is_none()
+                    && (target.supports_operation(operation)
+                        || self.types.imported_functions.contains(&key.id)
+                            && target.params.is_empty()
+                            && operation.projection.is_none()
+                            && target.supports_imported_operation(operation))
             });
             if !supported {
                 return false;
@@ -8034,12 +8067,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         for (target, args) in propagation_key_edges {
             composite_edge_list.push((id, target, args));
         }
-        let (effects, calls, operations, concrete_witnesses) = (
-            lower.effects,
-            lower.calls,
-            lower.operations,
-            lower.concrete_witnesses,
-        );
+        let mut concrete_witnesses = lower.concrete_witnesses;
+        concrete_witnesses.extend(lower.deferred_concrete_witnesses.into_inner());
+        let (effects, calls, operations) = (lower.effects, lower.calls, lower.operations);
         let methods = lower.state_methods;
         let loan_operations = lower.loan_operations;
         let component_calls = lower.component_calls;
@@ -8625,6 +8655,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let mut calls = initial_lower.calls;
             let mut methods = initial_lower.iterator_methods;
             let mut final_concrete_witnesses = initial_lower.concrete_witnesses;
+            final_concrete_witnesses
+                .extend(initial_lower.deferred_concrete_witnesses.into_inner());
             let mut reductions = initial_lower.default_reductions;
             if lowered.is_err() && program.functions[&id].copy_relaxed && !fatal {
                 let name = program.functions[&id].name.clone();
@@ -8649,6 +8681,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     calls = retried_lower.calls;
                     methods = retried_lower.iterator_methods;
                     final_concrete_witnesses = retried_lower.concrete_witnesses;
+                    final_concrete_witnesses
+                        .extend(retried_lower.deferred_concrete_witnesses.into_inner());
                     reductions = retried_lower.default_reductions;
                 }
             }

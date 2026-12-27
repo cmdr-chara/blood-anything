@@ -185,16 +185,22 @@ class LocalConditionalWitness(unittest.TestCase):
             "impl<R: BaTrait_ErrT> BaTrait_std_iter_Iterator<u64> for Bytes<R> {",
             port,
         )
-        # The concrete instance chain is a known pre-existing gap: the
-        # instance forwards without verifying witness methods. blood check
-        # is the safety net and must reject the port naming the missing
-        # witness rather than accepting unfaithful semantics.
+        instances = {f["name"]: f.get("todo") for f in report.get("instances", [])}
+        bad_instances = {k: v for k, v in instances.items() if "visit_bad" in k}
+        self.assertTrue(bad_instances)
+        for name, todo in bad_instances.items():
+            self.assertIsNotNone(todo, f"instance {name} unexpectedly translated")
+        concrete_caller = todos.get("concrete_bad")
+        self.assertIsNotNone(concrete_caller, "concrete_bad unexpectedly translated")
+        # With the instance and its caller held back as TODOs the port carries
+        # no unfaithful forwarding: blood check must accept what remains.
         check = subprocess.run(
             ["blood", "check", "--db", str(tmp / "checkdb")],
             cwd=out, capture_output=True, text=True, timeout=240, env=env(),
         )
-        self.assertNotEqual(check.returncode, 0)
-        self.assertIn("BadBytes", check.stdout + check.stderr)
+        self.assertEqual(
+            check.returncode, 0, check.stdout[-800:] + check.stderr[-800:]
+        )
 
 
 if __name__ == "__main__":
