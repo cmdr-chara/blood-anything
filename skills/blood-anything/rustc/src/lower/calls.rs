@@ -8484,6 +8484,10 @@ impl<'tcx> Lower<'_, 'tcx> {
     fn structural_heap_order(&self, ty: Ty<'tcx>) -> bool {
         match ty.kind() {
             ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char => !wide_int(ty),
+            ty::Param(param) => {
+                self.program.functions[&self.key].ordered.contains(&param.index)
+                    && self.program.functions[&self.key].copies.contains(&param.index)
+            }
             ty::Tuple(fields) => fields.iter().all(|field| self.structural_heap_order(field)),
             ty::Adt(..) => self.heap_reverse_element(ty)
                 .is_some_and(|inner| self.structural_heap_order(inner)),
@@ -8541,6 +8545,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char if !wide_int(ty) => {
                 Some(format!("{left} == {right}"))
             }
+            ty::Param(_) => Some(format!("{left} == {right}")),
             ty::Tuple(fields) => {
                 let mut tests = Vec::new();
                 for (index, field) in fields.iter().enumerate() {
@@ -8565,6 +8570,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char if !wide_int(ty) => {
                 Some(format!("{left} {} {right}", if inverted { "<" } else { ">" }))
             }
+            ty::Param(_) => Some(format!("{left} {} {right}", if inverted { "<" } else { ">" })),
             ty::Tuple(fields) => {
                 let mut choices = Vec::new();
                 for (index, field) in fields.iter().enumerate() {
@@ -8605,6 +8611,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char if !wide_int(ty) => {
                 Some(value.to_owned())
             }
+            ty::Param(_) => Some(value.to_owned()),
             ty::Tuple(fields) => {
                 if fields.len() == 1 {
                     let copied = self.heap_copy(

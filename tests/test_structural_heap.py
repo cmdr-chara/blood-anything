@@ -82,6 +82,19 @@ pub fn custom_order_probe(n: i32) -> i64 {
 }
 '''
 
+GENERIC_SOURCE = r'''
+use std::collections::BinaryHeap;
+
+pub fn drain_generic<V: Ord + Copy>(values: Vec<V>) -> Vec<V> {
+    let mut heap = BinaryHeap::new();
+    for value in values { heap.push(value); }
+    let mut out = Vec::new();
+    while let Some(value) = heap.pop() { out.push(value); }
+    out
+}
+pub fn drain_u8(values: Vec<u8>) -> Vec<u8> { drain_generic(values) }
+'''
+
 REAL_SOURCE = r'''
 #[path=''' + json.dumps(str(CHECKOUT / "src/greedy/smallest_range.rs")) + r''']
 mod smallest_range;
@@ -134,6 +147,50 @@ class StructuralHeap(unittest.TestCase):
             self.assertIsNone(functions["plain_tuple_probe"]["todo"])
             self.assertIsNone(functions["unary_tuple_probe"]["todo"])
             self.assertIn("BinaryHeap", functions["custom_order_probe"]["todo"])
+
+
+    def test_generic_heap_direct_specialization_and_custom_witness(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = root / "heap_generic.rs"
+            fixture.write_text(GENERIC_SOURCE)
+            port = root / "heap-generic-port"
+            self.translate(fixture, port)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["rust"]: item for item in report["functions"]}
+            self.assertIsNone(functions["drain_generic"]["todo"])
+            self.assertIsNone(functions["drain_u8"]["todo"])
+
+            oracle = root / "oracle.rs"
+            oracle.write_text(GENERIC_SOURCE + r'''
+fn main() {
+    println!("{:?}", drain_generic::<u8>(vec![3, 1, 4, 1, 5, 9, 2, 6, 5]));
+    println!("{:?}", drain_u8(vec![7, 7, 0, 2]));
+}
+''')
+            binary = root / "oracle-bin"
+            build = subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", "--edition", "2021", oracle, "-o", binary],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr)
+            rust = subprocess.run([binary], capture_output=True, text=True)
+            self.assertEqual(rust.returncode, 0, rust.stderr)
+            self.assertEqual(
+                rust.stdout.splitlines(),
+                ["[9, 6, 5, 5, 4, 3, 2, 1, 1]", "[7, 7, 2, 0]"],
+            )
+            self.native(
+                port,
+                "generic_heap_test.blood",
+                '''test "generic heap" {
+    assert baport.drain_generic<u8>([3u8, 1u8, 4u8, 1u8, 5u8, 9u8, 2u8, 6u8, 5u8]) == [9u8, 6u8, 5u8, 5u8, 4u8, 3u8, 2u8, 1u8, 1u8]
+    assert baport.drain_generic__u8([7u8, 7u8, 0u8, 2u8]) == [7u8, 7u8, 2u8, 0u8]
+    assert baport.drain_u8([7u8, 7u8, 0u8, 2u8]) == [7u8, 7u8, 2u8, 0u8]
+}
+''',
+            )
 
     @unittest.skipUnless((CHECKOUT / "Cargo.toml").is_file(), "requires the Rust checkout")
     def test_real_smallest_range_oracle_and_native(self):

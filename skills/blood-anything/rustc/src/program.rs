@@ -1652,6 +1652,21 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                             }
                         }
                     }
+                    if let ty::Adt(def, args) = input.kind()
+                        && !def.did().is_local()
+                        && self.tcx.crate_name(def.did().krate).as_str() == "alloc"
+                        && self.tcx.def_path_str(def.did()) == "std::collections::BinaryHeap"
+                        && self.tcx.trait_of_assoc(method).is_none()
+                        && matches!(self.tcx.item_name(method).as_str(), "push" | "pop")
+                    {
+                        // Heap maintenance uses the element ordering even when
+                        // the source contains no explicit comparison.
+                        for part in args.type_at(0).walk().filter_map(|arg| arg.as_type()) {
+                            if let ty::Param(param) = part.kind() {
+                                self.comparisons.insert(param.index);
+                            }
+                        }
+                    }
                     if (copy_method || clone_method)
                         && let Some(element) = sequence_element
                         && let ty::Param(param) = element.kind()
