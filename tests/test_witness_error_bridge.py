@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -109,6 +110,137 @@ pub fn write_header<W: Write>(w: &mut W, n: u32) -> Result<u32, ImageError> {
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class WitnessErrorBridge(unittest.TestCase):
+    def test_shared_object_forwarded_to_static_operation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dep = root / "auxiliary"
+            dep.mkdir()
+            package = '[package]\nname="{}"\nversion="0.1.0"\nedition="2021"\n[lib]\npath="lib.rs"\n'
+            (dep / "Cargo.toml").write_text(package.format("auxiliary"))
+            manifest = root / "Cargo.toml"
+            manifest.write_text(package.format("fixture") + '[dependencies]\nauxiliary={path="auxiliary"}\n')
+            (dep / "lib.rs").write_text("""
+pub trait Label { fn offset(&self) -> u32; }
+pub trait Code { fn build(value: u32, obj: &dyn Label) -> Self; }
+impl Code for u32 {
+    fn build(value: u32, obj: &dyn Label) -> Self { value + obj.offset() }
+}
+pub trait Sink: Sized {
+    type Output;
+    fn accept(self, n: u32) -> Result<Self::Output, u32>;
+    fn bias(&self) -> u32;
+}
+impl<T: Sink> Label for T {
+    fn offset(&self) -> u32 { self.bias() }
+}
+""")
+            (root / "lib.rs").write_text("""
+use auxiliary::{Code, Label, Sink};
+pub struct Source { pub value: u32 }
+impl Source {
+    fn payload(&self) -> u32 { self.value * 2 }
+    pub fn report<R: Code>(&self, label: &dyn Label) -> R {
+        Code::build(self.payload(), label)
+    }
+}
+pub fn route<S: Sink>(source: &Source, sink: S) -> Result<S::Output, u32> {
+    if source.value > 10 { sink.accept(source.value) }
+    else { Err(source.report(&sink)) }
+}
+pub fn wrap<S: Sink>(source: &Source, sink: S) -> Result<S::Output, u32> {
+    route(source, sink)
+}
+pub fn owned<S: Sink>(source: Source, sink: S) -> Result<S::Output, u32> {
+    Err(source.report(&sink))
+}
+pub fn indirect<S: Sink>(source: &Source, sink: S) -> Result<S::Output, u32> {
+    let other = sink;
+    Err(source.report(&other))
+}
+pub fn effects<R: Code>(source: &Source, label: &dyn Label) -> R {
+    assert!(source.value > 0);
+    Code::build(source.payload(), label)
+}
+pub struct Guard;
+impl Drop for Guard {
+    fn drop(&mut self) { panic!("must not disappear") }
+}
+impl Sink for Guard {
+    type Output = u32;
+    fn bias(&self) -> u32 { 1 }
+    fn accept(self, n: u32) -> Result<u32, u32> { Ok(n) }
+}
+pub fn guarded(source: &Source) -> Result<u32, u32> {
+    route(source, Guard)
+}
+""")
+            port = root / "port"
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+
+            def run(*command, cwd=port):
+                result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                return result.stdout or result.stderr
+
+            run(*CLI, manifest, port, cwd=root)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {f["name"]: f["todo"] for f in report["functions"] + report["instances"]}
+            for name in ("Source_report", "Source_report__u32", "route", "wrap"):
+                self.assertIsNone(functions[name])
+            for name in ("owned", "indirect", "effects", "guarded"):
+                self.assertIsNotNone(functions[name])
+
+            (root / "src").mkdir()
+            (root / "src/main.rs").write_text("""
+use fixture::{Source, route, wrap};
+struct Probe(u32);
+impl auxiliary::Sink for Probe {
+    type Output = u32;
+    fn bias(&self) -> u32 { self.0 }
+    fn accept(self, n: u32) -> Result<u32, u32> { Ok(n + self.0) }
+}
+fn main() {
+    let small = Source { value: 4 };
+    let large = Source { value: 17 };
+    println!("{}", small.report::<u32>(&Probe(7)));
+    println!("{}", route(&small, Probe(9)).unwrap_err());
+    println!("{}", wrap(&large, Probe(13)).unwrap());
+    println!("{}", wrap(&small, Probe(15)).unwrap_err());
+}
+""")
+            direct, error, ok, forwarded = run("cargo", "run", "--quiet", cwd=root).splitlines()
+            with (port / "port.blood").open("a") as f:
+                f.write("""
+pub struct Probe { bias: u32 }
+impl BaTrait_auxiliary_Sink<u32> for Probe {
+    fn accept(move arg0: Self, move arg1: u32) -> std.Result<u32, u32> {
+        .Ok(arg1 + arg0.bias)
+    }
+}
+impl BaShared_auxiliary_Code_build<u32> for Probe {
+    fn invoke(input: u32, object: Self) -> u32 { input + object.bias }
+}
+test "direct generic and specialized calls retain the object" {
+    let p = Probe { bias: 7 }
+    let s = Source { value: 4 }
+    assert Source_report<u32, Probe>(s, p) == %s
+    assert Source_report__u32<Probe>(s, p) == %s
+    assert p.bias == 7
+}
+test "dispatch and forwarding" {
+    let r = (try route<u32, Probe>(Source { value: 4 }, Probe { bias: 9 }))
+    assert match r { .Err(e) => e.value == %s, _ => false }
+    let a = (try wrap<u32, Probe>(Source { value: 17 }, Probe { bias: 13 }))
+    assert match a { .Ok(n) => n == %s, _ => false }
+    let b = (try wrap<u32, Probe>(Source { value: 4 }, Probe { bias: 15 }))
+    assert match b { .Err(e) => e.value == %s, _ => false }
+}
+""" % (direct, direct, error, ok, forwarded))
+            check = json.loads(run("blood", "check", "--json", "--all-errors", "--db", root / "check"))
+            self.assertTrue(check["ok"], check)
+            result = run("blood", "test", "--engine", "native", "--db", root / "native")
+            self.assertIn("picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0", result)
+
     def test_projection_error_normalizes_across_crates(self):
         # A genuine two-crate Cargo fixture: the Visitor trait lives in the
         # dependency, shaped like serde_core with 'de and where clauses.

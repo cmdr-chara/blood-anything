@@ -248,6 +248,95 @@ test "absent opaque cause" {
         subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "native"],
                        cwd=output, check=True)
 
+    def test_concrete_boxed_error_conversion(self):
+        source = self.root / "cause.rs"
+        source.write_text("""
+use std::{error::Error, fmt};
+type Cause = Box<dyn Error + Send + Sync>;
+pub struct Failure { code: u32, cause: Option<Cause> }
+
+#[derive(Debug, Clone, Copy)]
+pub enum Fault { Invalid { offset: u32 } }
+impl fmt::Display for Fault {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result { panic!() }
+}
+impl Error for Fault {}
+pub fn pack(code: u32, err: impl Into<Cause>) -> Failure {
+    Failure { code, cause: Some(err.into()) }
+}
+pub fn wrap(offset: u32) -> Failure { pack(7, Fault::Invalid { offset }) }
+pub fn ordered(n: &mut u32) -> Failure {
+    Failure {
+        code: { *n += 1; *n },
+        cause: Some(From::from({ *n *= 2; Fault::Invalid { offset: *n } })),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Manual;
+impl Into<Cause> for Manual { fn into(self) -> Cause { panic!() } }
+pub fn custom(e: Manual) -> Failure { Failure { code: 1, cause: Some(e.into()) } }
+#[derive(Clone, Copy)]
+pub struct Alter;
+impl From<Alter> for Cause { fn from(_: Alter) -> Cause { panic!() } }
+pub fn delegated(e: Alter) -> Failure { Failure { code: 1, cause: Some(e.into()) } }
+#[derive(Clone, Copy)]
+pub struct Shadow;
+impl Shadow { fn into(self) -> Cause { panic!() } }
+pub fn inherent(e: Shadow) -> Failure { Failure { code: 1, cause: Some(e.into()) } }
+#[derive(Debug)]
+pub struct Resource;
+impl Drop for Resource { fn drop(&mut self) { panic!() } }
+impl fmt::Display for Resource {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result { panic!() }
+}
+impl Error for Resource {}
+pub fn resource(e: Resource) -> Failure { Failure { code: 1, cause: Some(e.into()) } }
+#[derive(Debug, Clone, Copy)]
+pub struct Borrowed(pub &'static u32);
+impl fmt::Display for Borrowed {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result { panic!() }
+}
+impl Error for Borrowed {}
+pub fn borrowed(e: Borrowed) -> Failure { Failure { code: 1, cause: Some(e.into()) } }
+pub fn indirect(n: &mut u32, e: Fault) -> Failure {
+    Failure { code: 1, cause: Some(({ *n += 1; Into::<Cause>::into })(e)) }
+}
+""")
+        output = self.root / "port"
+        report, items = self.translate(source, output)
+        for name in ["wrap", "ordered"]:
+            self.assertIsNone(items[name]["todo"], name)
+        self.assertIn("pack__Fault", [i["name"] for i in report["instances"] if not i["todo"]])
+        for name in ["pack", "custom", "delegated", "inherent", "resource", "borrowed", "indirect"]:
+            self.assertIsNotNone(items[name]["todo"], name)
+        (output / "cause_test.blood").write_text("""namespace baport
+fn offset(move failure: Failure, code: u32) -> u32 {
+    assert failure.code == code
+    match failure.cause {
+        .Some(.AsFault { value: .Invalid { offset: n } }) => n,
+        _ => assert false
+    }
+}
+test "concrete causes preserve the value and operand order" {
+    let n = 5u32
+    assert offset(move ordered(mut n), 6) == 12
+    assert n == 12
+    assert offset(move wrap(35), 7) == 35
+    assert offset(move pack__Fault(4, .Invalid { offset: 42 }), 4) == 42
+}
+""")
+        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+        subprocess.run(["blood", "check", "--json", "--all-errors", "--db", self.root / "check"],
+                       cwd=output, env=env, check=True)
+        native = subprocess.check_output(
+            ["blood", "test", "--json", "--engine", "native", "--db", self.root / "native"],
+            cwd=output, env=env, text=True,
+        )
+        results = json.loads(native)
+        self.assertEqual(results["executed"], 1)
+        self.assertEqual(results["passed"], 1)
+
     def test_io_errors(self):
         source = self.root / "io.rs"
         source.write_text("""

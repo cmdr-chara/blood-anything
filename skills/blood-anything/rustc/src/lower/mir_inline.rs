@@ -1,3 +1,4 @@
+mod array_map;
 mod chunks;
 mod cells;
 mod formatting;
@@ -1505,7 +1506,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             ty::Tuple(fields) => fields
                 .iter()
                 .all(|field| self.machine_erased_copy(field, depth + 1)),
-            ty::Array(inner, _) => self.machine_erased_copy(*inner, depth + 1),
+            // A symbolic length uses Vec even for Copy elements.
+            ty::Array(inner, size) => {
+                !matches!(size.kind(), ty::ConstKind::Param(_))
+                    && self.machine_erased_copy(*inner, depth + 1)
+            }
             ty::Adt(def, args) if self.tcx().is_lang_item(def.did(), LangItem::Option) => {
                 self.machine_erased_copy(args.type_at(0), depth + 1)
             }
@@ -1576,6 +1581,26 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     ) -> Result<MirValue<'tcx>, String> {
         match value {
             mir::Rvalue::Use(operand, _) => self.eval_operand(operand, env),
+            mir::Rvalue::Repeat(operand, _) if self.machine => {
+                let ty::Array(element, size) = *dest_ty.kind() else {
+                    return Err("machine repeat type".into());
+                };
+                if !element.is_primitive() || wide_int(element) {
+                    return Err("machine repeat element".into());
+                }
+                let value = self.eval_operand(operand, env)?;
+                let text = if let ty::ConstKind::Param(length) = size.kind() {
+                    let name = type_param_name(length.name, length.index);
+                    format!("Vec.filled(BaConst_usize.value<{name}>(), {})", value.text)
+                } else {
+                    let count = size
+                        .try_to_target_usize(self.tcx())
+                        .filter(|&n| n <= 64)
+                        .ok_or("machine repeat length")?;
+                    format!("[{}]", vec![value.text; count as usize].join(", "))
+                };
+                Ok(self.value(text, dest_ty))
+            }
             mir::Rvalue::Ref(_, mir::BorrowKind::Shared, place) => {
                 // Blood erases shared references. The erasure copies the
                 // referent in machine mode, where a variable can be read
@@ -1995,17 +2020,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         }
                         Ok(self.value(format!("({}).to_{suffix}()", operand.text), target))
                     }
-                    // Numeric trait defaults can convert integer constants
-                    // through NumCast. Only admit exact widenings here.
+                    // Lower integer-to-float casts at the MIR destination
+                    // precision, including rounding for 32-bit inputs to f32.
                     mir::CastKind::IntToFloat
-                        if target == self.tcx().types.f64
+                        if matches!(target.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64))
                             && operand.ty.is_integral()
                             && self
                                 .lower
                                 .scalar_width(operand.ty)
                                 .is_some_and(|bits| bits <= 32) =>
                     {
-                        Ok(self.value(format!("({}).to_f64()", operand.text), target))
+                        let suffix = self.lower.ty(target)?;
+                        Ok(self.value(format!("({}).to_{suffix}()", operand.text), target))
                     }
                     mir::CastKind::PointerCoercion(
                         ty::adjustment::PointerCoercion::Unsize,
@@ -2163,7 +2189,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     mir::AggregateKind::Tuple => {
                         let mut parts = Vec::new();
                         for value in &values {
-                            parts.push(self.machine_duplicated_text(&value)?);
+                            // Shared byte slices become owned snapshots inside tuples.
+                            if self.machine && self.borrowed_bytes(value.ty) {
+                                parts.push(format!("({}).to_vec()", value.text));
+                            } else {
+                                parts.push(self.machine_duplicated_text(value)?);
+                            }
                         }
                         let text = mir_tuple_text(&parts);
                         Ok(MirValue {
@@ -2372,9 +2403,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             return Ok(None);
         }
         let receiver = self.normalize_ty(inputs[0].ty.peel_refs());
-        let ty::Slice(_) = receiver.kind() else {
+        if !matches!(receiver.kind(), ty::Slice(_) | ty::Str) {
             return Ok(None);
-        };
+        }
         let index_ty = self.normalize_ty(inputs[1].ty.peel_refs());
         let ty::Adt(def, index_args) = index_ty.kind() else {
             return Ok(None);
@@ -2400,11 +2431,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         }
         let slice = format!("baMirSlice{seed}");
         let bounds = format!("baMirRange{seed}");
+        let range = format!("{slice}[{bounds}.0..{bounds}.1]");
+        let snapshot = match receiver.kind() {
+            ty::Str => format!(
+                "assert std.text.is_char_boundary({slice}, {bounds}.0) && std.text.is_char_boundary({slice}, {bounds}.1)\n({range}).clone()"
+            ),
+            _ => range,
+        };
         let text = format!(
             "{{ let {slice} = {}
 let {bounds} = {}
 assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
-{slice}[{bounds}.0..{bounds}.1] }}",
+{snapshot} }}",
             inputs[0].text, inputs[1].text
         );
         Ok(Some(MirValue {
@@ -3876,6 +3914,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                     &inputs,
                     destination.local.as_usize(),
                 )? {
+                    checked_call = true;
                     indexed
                 } else if let Some(operation) = self.mir_trait_operation(
                     id,
@@ -3932,6 +3971,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                         &inputs,
                         destination.local.as_usize(),
                     )? {
+                        checked_call = true;
                         indexed
                     } else {
                     let resolved_name = self.tcx().def_path_str(resolved);
@@ -4020,6 +4060,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     // Zero construction for a machine-initialised local: exact bits with no
     // semantic content, because MIR paths always assign before reading.
     fn machine_zero(&mut self, ty: Ty<'tcx>) -> Result<String, String> {
+        if let Some((inner, _, _)) = self.flatten_option(ty) {
+            return self.machine_zero(inner);
+        }
         if self.lower.program.types.slice_iter_element(ty).is_some() {
             return Ok("([], (0u64, 0u64))".into());
         }
@@ -4099,6 +4142,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             return self.lower.render_scalar(ty, 0, width, &suffix);
         }
         if let ty::Array(elem, count) = ty.kind() {
+            if matches!(count.kind(), ty::ConstKind::Param(_))
+                && self.machine_array_element(*elem)
+            {
+                return Ok("[]".into());
+            }
             let zero = self.machine_zero(*elem)?;
             if let Some(n) = count.try_to_target_usize(self.tcx()) {
                 let mut parts = Vec::new();
@@ -4243,6 +4291,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     }
 
     fn machine_local_type(&mut self, ty: Ty<'tcx>) -> Result<String, String> {
+        if let Some((inner, _, _)) = self.flatten_option(ty) {
+            return self.machine_local_type(inner);
+        }
         if let ty::Adt(def, _) = ty.kind()
             && self.tcx().is_lang_item(def.did(), crate::LangItem::String)
         {
@@ -4690,6 +4741,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             let mut captures = Vec::new();
                             for (index, operand) in operands.iter().enumerate() {
                                 let value = self.eval_operand(operand, &env)?;
+                                if matches!(value.shape, MirShape::MutablePlace)
+                                    && let ty::Ref(_, inner, hir::Mutability::Mut) = *value.ty.kind()
+                                    && self.flatten_option(inner).is_some()
+                                {
+                                    // FnMut borrows the same cursor that previous next()
+                                    // calls advanced. Preserve its stable place, not a copy.
+                                    captures.push(value);
+                                    continue;
+                                }
                                 if !value.ty.is_freeze(self.tcx(), typing_env) {
                                     return Err("machine closure capture interior mutability".into());
                                 }
@@ -4749,6 +4809,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             self.eval_rvalue(rvalue, ty, &env)?
                         };
                         if dest.projection.is_empty() {
+                            if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                                && matches!(value.shape, MirShape::MutablePlace)
+                                && self.flatten_option(ty.peel_refs()).is_some()
+                                && self.assignments(dest.local) == 1
+                            {
+                                self.aliases.borrow_mut().insert(dest.local, value.text);
+                                continue;
+                            }
                             if env.get(&dest.local).is_none() {
                                 if self.assignments(dest.local) != 1 {
                                     return Err("machine reassigned opaque local".into());
@@ -5088,7 +5156,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         }
                     });
                     if let Some((closure_id, closure_args, captures)) = closure_input {
-                        let receiver = self.instantiate_ty(self.place_ty_of(&args[0].node));
+                        let receiver = self.place_ty_of(&args[0].node);
                         let option_method = receiver.ty_adt_def().is_some_and(|def| {
                             self.tcx().is_lang_item(def.did(), crate::LangItem::Option)
                         }) && self.tcx().crate_name(id.krate).as_str() == "core";
@@ -5759,6 +5827,12 @@ if {old} < ({place}).1 {{
             .any(|input| Self::shape_has_address(&input.shape))
         {
             return Err("machine observable address call".into());
+        }
+        if let Some(value) = self.option_cursor_call(id, nested_args, &inputs, dest_ty)? {
+            return Ok(value);
+        }
+        if let Some(value) = self.array_map_call(id, &inputs, dest_ty)? {
+            return Ok(value);
         }
         // Both containers use a Blood Vec. Through the owned slice only
         // length and element data are visible, not the old spare capacity.
@@ -6495,7 +6569,7 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
                 .skip_binder()
                 .safety()
                 .is_unsafe()
-            || self.depth >= 7
+            || self.depth >= 9
         {
             return Err(format!(
                 "machine call {}",
@@ -6506,6 +6580,17 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             return Ok(indexed);
         }
         let body = self.tcx().optimized_mir(resolved);
+        // Permit two extra levels of forwarding through newtypes, without
+        // increasing the expansion fanout of the machine.
+        if self.depth >= 7
+            && body
+                .basic_blocks
+                .iter()
+                .filter(|block| matches!(block.terminator().kind, mir::TerminatorKind::Call { .. }))
+                .count() > 1
+        {
+            return Err("machine call expansion limit".into());
+        }
         let mut nested = MirInline {
             lower: self.lower,
             body,
@@ -6631,6 +6716,116 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.program.types.partial_view_type(target);
         }
         self.ty(ty)
+    }
+
+    // Recover an assignable place only if all the dependency does is
+    // reborrow the receiver's fields, forward a loan or unsize an array.
+    // Follow the provenance of the return local through moves and gotos.
+    pub(super) fn mir_mut_slice_place(
+        &mut self,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        receiver: String,
+    ) -> Code {
+        if !self.tcx.is_mir_available(id)
+            || track_caller(self.tcx, id)
+            || self.tcx.fn_sig(id).skip_binder().safety().is_unsafe()
+            || self.tcx.generics_of(id).count() != args.len()
+        {
+            return Err("unproven mutable slice method".into());
+        }
+        let body = self.tcx.optimized_mir(id);
+        let mut machine = MirInline {
+            lower: self,
+            body,
+            args,
+            depth: 0,
+            aliases: std::cell::RefCell::new(HashMap::new()),
+            closures: std::cell::RefCell::new(HashMap::new()),
+            closure_refs: std::cell::RefCell::new(HashMap::new()),
+            machine: true,
+            has_bounds_check: false,
+            enum_constraints: Vec::new(),
+            fmt_tail: false,
+        };
+        let input = mir::Local::from_usize(1);
+        let mutable_ref = |ty: Ty<'tcx>| matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut));
+        if body.arg_count != 1
+            || !mutable_ref(machine.local_ty(input))
+            || !crate::types::mutable_slice(machine.local_ty(mir::RETURN_PLACE))
+        {
+            return Err("mutable slice signature".into());
+        }
+        machine.aliases.borrow_mut().insert(input, receiver);
+        let mut block = mir::START_BLOCK;
+        let mut seen = HashSet::new();
+        while seen.insert(block) {
+            let data = &body.basic_blocks[block];
+            for statement in &data.statements {
+                let (dest, rhs) = match &statement.kind {
+                    mir::StatementKind::Assign(pair) => &**pair,
+                    mir::StatementKind::StorageLive(local)
+                    | mir::StatementKind::StorageDead(local) => {
+                        machine.aliases.borrow_mut().remove(local);
+                        continue;
+                    }
+                    mir::StatementKind::Nop => continue,
+                    _ => return Err("mutable slice side effect".into()),
+                };
+                if !dest.projection.is_empty() || !mutable_ref(machine.local_ty(dest.local)) {
+                    return Err("mutable slice write".into());
+                }
+                let place = match rhs {
+                    mir::Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place)
+                        if let [mir::PlaceElem::Deref, fields @ ..] =
+                            place.projection.as_slice()
+                            && fields
+                                .iter()
+                                .all(|elem| matches!(elem, mir::PlaceElem::Field(..))) =>
+                    {
+                        machine.machine_place_target(*place, &HashMap::new())?
+                    }
+                    mir::Rvalue::Use(operand, _)
+                    | mir::Rvalue::Cast(
+                        mir::CastKind::PointerCoercion(ty::adjustment::PointerCoercion::Unsize, _),
+                        operand,
+                        _,
+                    ) => {
+                        let local = operand
+                            .place()
+                            .and_then(|p| p.as_local())
+                            .ok_or("slice move")?;
+                        if matches!(rhs, mir::Rvalue::Cast(..))
+                            && !matches!((machine.local_ty(local).peel_refs().kind(),
+                                machine.local_ty(dest.local).peel_refs().kind()),
+                                (ty::Array(a, _), ty::Slice(b)) if a == b)
+                        {
+                            return Err("unsupported slice coercion".into());
+                        }
+                        machine
+                            .aliases
+                            .borrow()
+                            .get(&local)
+                            .cloned()
+                            .ok_or("unknown loan")?
+                    }
+                    _ => return Err("mutable slice provenance".into()),
+                };
+                machine.aliases.borrow_mut().insert(dest.local, place);
+            }
+            match data.terminator().kind {
+                mir::TerminatorKind::Return => {
+                    return machine
+                        .aliases
+                        .borrow_mut()
+                        .remove(&mir::RETURN_PLACE)
+                        .ok_or("missing slice loan".into());
+                }
+                mir::TerminatorKind::Goto { target } => block = target,
+                _ => return Err("mutable slice control flow".into()),
+            }
+        }
+        Err("cyclic slice loan".into())
     }
 
     // Inline a non-local mutable method by making its receiver borrow an

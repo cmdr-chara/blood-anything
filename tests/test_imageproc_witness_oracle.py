@@ -33,7 +33,7 @@ def private_items(src):
         "fn distance_transform_1d_mut<",
     )
     yield from items("hog", "pub struct View3d<", "fn contains_outer<")
-    yield from items("filter/mod", "fn clamp_and_reset<")
+    yield from items("filter/mod", "fn accumulate<", "fn clamp_and_reset<")
     yield from items("binary_descriptors/brief", "fn local_pixel_average(")
     yield from items("corners", "fn intensity_centroid(")
     corners = (src / "corners.rs").read_text()
@@ -81,20 +81,21 @@ num = "0.4"
             oracle = subprocess.run(["cargo", "run", "--quiet"], text=True, capture_output=True, cwd=root)
             self.assertEqual(oracle.returncode, 0, oracle.stderr)
             (port / "witness_test.blood").write_text(oracle.stdout)
-            check = run(["blood", "check", "--json", "--all-errors"], port)
+            check = run(["blood", "check", "--json", "--all-errors", "--db", root / "check-db"], port)
             self.assertTrue(json.loads(check)["ok"], check)
             for name, count in [
                 ("external reads", 85),
                 ("fast and haar", 381),
                 ("column transform", 92),
                 ("convert reset", 360),
+                ("accumulate channels", 180),
                 ("scalar image constructor", 46),
                 ("pixel map", 306),
             ]:
                 with self.subTest(name=name):
                     body = oracle.stdout.split(f'test "{name}"', 1)[1].split('test "', 1)[0]
                     self.assertEqual(body.count("\nassert "), count)
-                    result = run(["blood", "test", name, "--engine", "native", "--db", root / "db"], port)
+                    result = run(["blood", "test", name, "--engine", "native", "--db", root / f"db-{name}"], port)
                     self.assertIn("executed=1 passed=1 failed=0", result)
             trap = subprocess.run(
                 ["blood", "test", "mismatched dimensions", "--engine", "native", "--db", root / "db"],

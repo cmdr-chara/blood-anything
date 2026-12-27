@@ -1,4 +1,5 @@
 use super::*;
+use crate::program::builtin_reborrow;
 
 // Blood cannot declare a method-generic operation on a trait. When a
 // visitor consumes an exclusive loan, bind the input and result types on a
@@ -6,12 +7,101 @@ use super::*;
 #[derive(PartialEq)]
 pub struct VisitorOperation {
     pub site: hir::HirId,
-    pub name: String,
+    // Shared operations already have a declaration on the generic callee.
+    pub name: Option<String>,
     pub receiver: String,
     pub bound: String,
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    pub(super) fn shared_operation_call(
+        &mut self,
+        key: Key<'tcx>,
+        args: &[&'tcx Expr<'tcx>],
+        instantiation: Option<ty::GenericArgsRef<'tcx>>,
+    ) -> Option<String> {
+        let [source, borrow] = *args else { return None };
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, object) = borrow.kind else {
+            return None;
+        };
+        let ty::Param(param) = *self.check.expr_ty(object).kind() else { return None };
+        let [prefix @ .., last] = self.check.expr_adjustments(borrow) else { return None };
+        if !matches!(last.kind, Adjust::Pointer(ty::adjustment::PointerCoercion::Unsize))
+            || !builtin_reborrow(prefix)
+        {
+            return None;
+        }
+        let source_slot = self.parameter_index(source)?;
+        let object_slot = self.parameter_index(object)?;
+        let caller = &self.program.functions[&self.key];
+        let callee = &self.program.functions[&key];
+        let op = callee.shared_operation.as_ref()?;
+        let tcx = self.tcx;
+        let site = instantiation?;
+        let result = site.get(0)?.as_type()?;
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let sig = normalized_signature(tcx, key).ok()?;
+        let erase = |ty| tcx.erase_and_anonymize_regions(ty);
+        // Both places must be the original parameters. In particular, a
+        // deref coercion on the object could invoke arbitrary Rust code.
+        if !self.key.is_original()
+            || !caller.owned.contains(&object_slot)
+            || !caller.traits.iter().any(|&(_, index)| index == param.index)
+            || caller.effects.mutable.contains(&source_slot)
+            || !callee.effects.mutable.is_empty()
+            || !callee.effects.fails.is_empty()
+            || !callee.effects.needs.is_empty()
+            || callee.todo.is_some()
+            || erase(self.check.expr_ty(source)) != sig.inputs()[0]
+            || !builtin_reborrow(self.check.expr_adjustments(source))
+            || !self.check.expr_adjustments(object).is_empty()
+            || erase(self.check.expr_ty_adjusted(borrow)) != sig.inputs()[1]
+            || result.has_non_region_param()
+            || self.program.types.borrowed(result)
+            || !result.is_freeze(tcx, env)
+            || self.program.types.is_partial_view(result)
+            || (!key.is_original() && sig.output() != erase(result))
+        {
+            return None;
+        }
+        let instance = ty::Instance::try_resolve(tcx, env, op.method, site).ok()??;
+        if !matches!(instance.def, ty::InstanceKind::Item(_)) || track_caller(tcx, instance.def_id()) {
+            return None;
+        }
+        let output = self.ty(result).ok()?;
+        let receiver = type_param_name(param.name, param.index);
+        let (source_name, source_ty) = caller.params.get(source_slot)?;
+        let (object_name, object_ty) = caller.params.get(object_slot)?;
+        if source_ty != &callee.params[0].1 || object_ty != &receiver {
+            return None;
+        }
+        // A Blood implementor can supply only one output per witness.
+        let bound = format!("{}<{output}>", op.name);
+        if self.visitor_operations.iter().any(|existing| {
+            existing.name.is_none() && existing.receiver == receiver && existing.bound != bound
+        }) {
+            return None;
+        }
+        let type_args = if key.is_original() {
+            format!("{output}, {receiver}")
+        } else {
+            receiver.clone()
+        };
+        let call = format!("{}<{type_args}>({source_name}, {object_name})", callee.name);
+        self.visitor_operations.push(VisitorOperation {
+            site: borrow.hir_id,
+            name: None,
+            receiver,
+            bound,
+        });
+        self.calls.push(Call {
+            target: key,
+            handles_error: false,
+            origins: vec![Some(source_slot), Some(object_slot)],
+        });
+        Some(call)
+    }
+
     fn parameter_index(&self, expr: &Expr<'tcx>) -> Option<usize> {
         let E::Path(ref path) = expr.kind else {
             return None;
@@ -270,13 +360,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 types.signature_type(value).ok()?,
                 types.signature_type(error).ok()?
             ),
-            name: name.clone(),
+            name: Some(name.clone()),
         };
         if self.unique_local(name.clone()) != name
             || self
                 .visitor_operations
                 .iter()
-                .any(|op| op.name == name && *op != operation)
+                .any(|op| op.name == operation.name && *op != operation)
         {
             return None;
         }

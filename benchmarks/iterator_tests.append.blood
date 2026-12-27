@@ -1151,6 +1151,60 @@ fn group_inner_probe() -> baport.GroupInner<i32, ScalarProbe, UnitF, i32> {
     }
 }
 
+@derive(Copy)
+pub struct PairKey { calls: u32 }
+
+impl baport.BaTrait_groupbylazy_KeyFunction<i32, i32> for PairKey {
+    fn call_mut_ref_A(mut arg0: Self, arg1: i32) -> i32 {
+        arg0.calls += 1
+        arg1 / 2
+    }
+}
+
+test "group constructors start with unborrowed state and a fresh source" {
+    let direct = baport.new_chunks<i32, ScalarProbe, ScalarProbe>(move scalar_probe(10), 3)
+    assert direct.inner.borrow == 0 && direct.inner.value.value.key.size == 3
+    let chunks = baport.chunks<i32, ScalarProbe>(move scalar_probe(10), 2)
+    assert chunks.index == 0 && chunks.inner.value.value.key.size == 2
+    let pairs = baport.chunk_by<i32, ScalarProbe, i32, PairKey>(move scalar_probe(10), move PairKey { calls: 0 })
+    assert pairs.index == 0 && pairs.inner.value.value.iter.at == 0
+    assert pairs.inner.value.value.iter.v0 == 10
+    let legacy = baport.group_by<i32, ScalarProbe, i32, PairKey>(move scalar_probe(10), move PairKey { calls: 0 })
+    assert legacy.inner.value.value.buffer.is_empty()
+}
+
+test "interleaved buffered groups share progress after the source ends" {
+    let groups = baport.new<i32, i32, ScalarProbe, ScalarProbe, PairKey>(move scalar_probe(10), move PairKey { calls: 0 })
+    assert groups.inner.borrow == 0
+    let state = move groups.inner.value.value
+    assert baport.groupbylazy__GroupInner_K__I__F__step<i32, i32, ScalarProbe, PairKey>(mut state, 0) == Option<i32>.Some(10)
+    assert baport.groupbylazy__GroupInner_K__I__F__step(mut state, 1) == Option<i32>.Some(12)
+    assert baport.groupbylazy__GroupInner_K__I__F__step(mut state, 2) == Option<i32>.None
+    assert state.done
+    assert baport.groupbylazy__GroupInner_K__I__F__step(mut state, 1) == Option<i32>.Some(13)
+    assert baport.groupbylazy__GroupInner_K__I__F__step(mut state, 1) == Option<i32>.None
+    assert state.oldest_buffered_group == 0
+    assert baport.groupbylazy__GroupInner_K__I__F__lookup_buffer<i32, i32, ScalarProbe, PairKey>(mut state, 0) == Option<i32>.Some(11)
+    assert baport.groupbylazy__GroupInner_K__I__F__lookup_buffer(mut state, 0) == Option<i32>.None
+    assert state.bottom_group == 2 && state.oldest_buffered_group == 2
+    assert state.buffer.is_empty()
+    assert baport.groupbylazy__GroupInner_K__I__F__step(mut state, 0) == Option<i32>.None
+    assert state.key.calls == 4
+}
+
+test "compact only expired slots and keep their logical indices" {
+    let state = group_inner_probe()
+    state.buffer = [[], [], [20, 21], [], [40]]
+    assert baport.groupbylazy__GroupInner_K__I__F__lookup_buffer(mut state, 0) == Option<i32>.None
+    assert state.bottom_group == 2 && state.oldest_buffered_group == 2
+    assert state.buffer.len() == 3
+    assert baport.groupbylazy__GroupInner_K__I__F__lookup_buffer(mut state, 2) == Option<i32>.Some(20)
+    assert baport.groupbylazy__GroupInner_K__I__F__lookup_buffer(mut state, 4) == Option<i32>.Some(40)
+    assert baport.groupbylazy__GroupInner_K__I__F__lookup_buffer(mut state, 2) == Option<i32>.Some(21)
+    assert baport.groupbylazy__GroupInner_K__I__F__lookup_buffer(mut state, 2) == Option<i32>.None
+    assert state.bottom_group == 5 && state.buffer.is_empty()
+}
+
 test "group inner next element and buffer gaps" {
     let inner = group_inner_probe()
     assert baport.groupbylazy__GroupInner_K__I__F__next_element(mut inner) == Option<i32>.Some(10)

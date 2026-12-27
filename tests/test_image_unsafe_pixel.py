@@ -1,4 +1,4 @@
-"""Direct Rust/Blood comparison for the real ImageBuffer unchecked pixel read."""
+"""Direct Rust/Blood comparisons for ImageBuffer pixel access and mutable storage."""
 
 import json
 import os
@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_image_resize_dimensions import CLI, IMAGE, ROOT, installed
+from test_image_resize_dimensions import CLI, IMAGE, ROOT, TOOLCHAIN, installed
 
 
 @unittest.skipUnless(installed(), "requires Blood, pinned rustc and BA_IMAGE_CHECKOUT")
@@ -23,8 +23,8 @@ class ImageUnsafePixel(unittest.TestCase):
             subprocess.run([*CLI, checkout / "Cargo.toml", port], check=True)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            name = "images__buffer__ImageBuffer_P__Container__unsafe_get_pixel"
-            self.assertIsNone(items[name]["todo"])
+            for method in ("unsafe_get_pixel", "get_pixel_checked", "deref_mut"):
+                self.assertIsNone(items[f"images__buffer__ImageBuffer_P__Container__{method}"]["todo"])
 
             oracle_src = root / "src"
             oracle_src.mkdir()
@@ -62,6 +62,20 @@ fn main() {
     let mut tiny = Tiny { w: 2, h: 2, data: [3, 5, 7, 11] };
     unsafe { tiny.unsafe_put_pixel(1, 1, Luma([13])) };
     println!("{}", tiny.data[3]);
+
+    use std::ops::DerefMut;
+    let mut img = GrayImage::from_raw(2, 1, vec![5, 8, 13]).unwrap();
+    let samples = img.deref_mut();
+    println!("{}", samples.len());
+    samples[1] = 47;
+    samples[2] = 31;
+    println!("{}", img.as_raw()[2]);
+    println!("{}", img.get_pixel_checked(1, 0).unwrap()[0]);
+    println!("{}", img.get_pixel_checked(2, 0).is_some() as u8);
+    println!("{}", img.get_pixel_checked(0, u32::MAX).is_some() as u8);
+    let mut empty = GrayImage::new(0, 0);
+    println!("{}", empty.deref_mut().len());
+    println!("{}", empty.get_pixel_checked(0, 0).is_some() as u8);
 }
 """)
             (root / "Cargo.toml").write_text(f"""
@@ -74,17 +88,19 @@ edition = "2021"
 image = {{ path = {json.dumps(str(checkout))}, default-features = false }}
 """)
             oracle = subprocess.run(
-                ["cargo", "run", "--quiet"], cwd=root, capture_output=True, text=True
+                ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"],
+                cwd=root, capture_output=True, text=True
             )
             self.assertEqual(oracle.returncode, 0, oracle.stderr)
             values = [int(line) for line in oracle.stdout.splitlines()]
-            self.assertEqual(len(values), 9)
+            self.assertEqual(len(values), 16)
 
             cases = [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)]
             lines = [
                 "namespace baport",
                 "",
                 "impl BaTrait_traits_Pixel<u8> for Luma<u8> {",
+                "    fn channels(p: Self) -> [u8] { p.field0[..] }",
                 "    fn CHANNEL_COUNT() -> u8 { 1u8 }",
                 "    fn HAS_ALPHA() -> bool { false }",
                 "    fn apply(mut arg0: Luma<u8>, arg1: (u8) -> u8) -> () { arg0.field0[0] = arg1(arg0.field0[0]) }",
@@ -110,6 +126,26 @@ image = {{ path = {json.dumps(str(checkout))}, default-features = false }}
                     f"(image, {x}u32, {y}u32).field0[0] == {expected}u8"
                 )
             lines.append("}")
+            lend = "images__buffer__ImageBuffer_P__Container__deref_mut<u8, Luma<u8>>"
+            lookup = "images__buffer__ImageBuffer_P__Container__get_pixel_checked<u8, Luma<u8>, Vec<u8>>"
+            lines.extend([
+                'test "whole mutable storage and checked coordinates" {',
+                "    let rgb = CicpRgb { primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }",
+                "    let img = ImageBuffer<Luma<u8>, Vec<u8>> { width: 2, height: 1, _phantom: (), color: rgb, data: [5, 8, 13] }",
+                f"    let samples = {lend}(mut img)",
+                f"    assert samples.len() == {values[9]}",
+                "    samples[1] = 47",
+                "    samples[2] = 31",
+                f"    assert img.data[2] == {values[10]}",
+                f"    let hit = {lookup}(img, 1, 0)",
+                f"    match hit {{ .Some(pixel) => {{ assert pixel.field0[0] == {values[11]} }}, .None => {{ assert false }} }}",
+                f"    assert {lookup}(img, 2, 0).is_some() == {str(bool(values[12])).lower()}",
+                f"    assert {lookup}(img, 0, 4294967295u32).is_some() == {str(bool(values[13])).lower()}",
+                "    let empty = ImageBuffer<Luma<u8>, Vec<u8>> { width: 0, height: 0, _phantom: (), color: rgb, data: [] }",
+                f"    assert {lend}(mut empty).len() == {values[14]}",
+                f"    assert {lookup}(empty, 0, 0).is_some() == {str(bool(values[15])).lower()}",
+                "}",
+            ])
             (port / "unsafe_pixel_test.blood").write_text("\n".join(lines) + "\n")
 
             default_lines = [
@@ -159,7 +195,7 @@ image = {{ path = {json.dumps(str(checkout))}, default-features = false }}
             )
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
             self.assertIn(
-                "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0",
+                "ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0",
                 native.stdout,
             )
             default_native = subprocess.run(

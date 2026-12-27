@@ -1,3 +1,5 @@
+mod spare;
+
 use super::{Lower, block};
 use crate::program::strip_trivial_hir;
 use hir::{Expr, ExprKind as E, Mutability, UnOp};

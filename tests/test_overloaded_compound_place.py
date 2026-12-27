@@ -152,6 +152,85 @@ class OverloadedCompoundPlace(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         return run.stdout.splitlines()
 
+    def test_copied_trait_slice_items_in_mutable_zip(self):
+        source = r'''
+use std::ops::AddAssign;
+
+pub trait Parts: Copy {
+    type Item: Copy;
+    fn parts(&self) -> &[Self::Item];
+    fn checked(&self) -> &[Self::Item];
+}
+#[derive(Copy, Clone)]
+pub struct Pair<T>(pub [T; 2]);
+impl<T: Copy> Parts for Pair<T> {
+    type Item = T;
+    fn parts(&self) -> &[T] { &self.0 }
+    fn checked(&self) -> &[T] { assert!(std::mem::size_of::<T>() != 0); &self.0 }
+}
+
+fn identity<T: Copy>(val: T) -> T { val }
+pub fn accumulate<T: Copy + AddAssign, P: Parts<Item = T>>(dst: &mut [T], src: P) {
+    for (out, &val) in dst.iter_mut().zip(src.parts()) {
+        *out += identity(val);
+    }
+}
+pub fn apply(a: u32, b: u32) -> u32 {
+    let mut dst = [5u32, 10, 15];
+    accumulate(&mut dst, Pair([a, b]));
+    dst[0] + 10 * dst[1] + 100 * dst[2]
+}
+pub fn effect<T: Copy, P: Parts<Item = T>>(p: P) -> usize { p.checked().len() }
+pub fn mutable<T: Copy, P: Parts<Item = T>>(mut p: P) -> usize { p.parts().len() }
+
+pub trait Cast: Copy {
+    fn cast<T: Copy>(val: T) -> Self;
+}
+pub trait Channel: Copy {
+    type Acc: Copy + Cast;
+}
+pub fn widen<T: Channel>(v: T) -> T::Acc { T::Acc::cast(v) }
+pub fn repeat<T: Channel>(v: T::Acc) -> T::Acc { T::Acc::cast(v) }
+'''
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = root / "input.rs"
+            fixture.write_text(source)
+            port = root / "port"
+            self.translate(fixture, port)
+            report = json.loads((port / "translation.json").read_text())
+            todos = {item["name"]: item["todo"] for item in report["functions"]}
+            for name in ("effect", "mutable"):
+                self.assertEqual(todos[name], "unproven trait slice conversion")
+            self.assertEqual(todos["repeat"], "ambiguous projected operation argument")
+            self.assertIsNone(todos["widen"])
+            self.assertIsNone(todos["accumulate"])
+            self.assertIsNone(todos["apply"])
+            self.check_clean(port, root, "check.db")
+            self.assertEqual(self.oracle(root, source, 'fn main() { println!("{}", apply(3, 7)); }'), ["1678"])
+            self.native(port, "parts_test.blood", r'''namespace baport
+
+impl BaTrait_Parts<u32> for Pair<u32> {
+    fn parts(arg0: Self) -> [u32] { Pair_T__parts<u32>(arg0) }
+}
+impl BaTrait_Channel<u32> for u8 {
+    fn acc_cast_Self(move arg0: u8) -> u32 { arg0.to_u32() }
+}
+test "shared items are copied before compound assignment" {
+    assert widen<u32, u8>(move 255u8) == 255u32
+    let dst = [5u32, 10u32, 15u32]
+    let src = Pair<u32> { field0: [3u32, 7u32] }
+    accumulate<u32, Pair<u32>>(mut dst, move src)
+    assert dst[0] == 8 && dst[1] == 17 && dst[2] == 15
+    let short = [1u32]
+    accumulate<u32, Pair<u32>>(mut short, move src)
+    assert short[0] == 4
+    accumulate__u32_Pair_u32_(mut dst, src)
+    assert dst[0] == 11 && dst[1] == 24 && dst[2] == 15
+    assert apply(3, 7) == 1678
+}
+''')
+
     def test_receiver_order_nested_fields_noncopy_and_deref_negative(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -262,6 +262,124 @@ def installed():
 
 @unittest.skipUnless(installed(), "requires rustc and Blood")
 class FormatDebugText(unittest.TestCase):
+    def test_integer_range_debug_uses_current_bounds_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            port = root / "port"
+            source = root / "lib.rs"
+            source.write_text(r'''
+use std::ops::Range;
+
+#[derive(Debug)]
+pub struct Cursor<T> { pub tag: T, pub left: Range<usize> }
+pub fn render<T: core::fmt::Debug>(tag: T, left: Range<usize>) -> String {
+    format!("{:?}", Cursor { tag, left })
+}
+pub fn caller(tag: u8) -> String { render(tag, 3..8) }
+pub struct Label(pub Range<i32>);
+impl core::fmt::Debug for Label {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+pub fn repeated() -> (usize, String) {
+    let mut calls = 0usize;
+    let text = format!("{0:?}|{0:?}", { calls += 1; calls as i32 }..{ calls *= 3; calls as i32 });
+    (calls, text)
+}
+pub fn reversed() -> String { format!("{:?}", 9..3) }
+pub fn nested(r: Option<Range<i16>>) -> String { format!("{r:?}") }
+pub fn limits(r: &Range<u64>, s: Range<i64>) -> String { format!("{r:?}|{s:?}") }
+pub fn indexed(values: &[usize]) -> String { format!("{:?}", values[0]..values[1]) }
+pub fn tuple_pair(r: (usize, usize)) -> String { format!("{r:?}") }
+pub fn wide(r: Range<u128>) -> String { format!("{r:?}") }
+pub fn alternate(r: Range<u32>) -> String { format!("{r:#?}") }
+mod other {
+    pub struct Range { pub start: usize, pub end: usize }
+    impl core::fmt::Debug for Range {
+        fn fmt(&self, _: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { panic!("manual") }
+    }
+}
+pub fn custom(r: other::Range) -> String { format!("{r:?}") }
+''')
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            blocked = {f["name"] for f in report["functions"] if f["todo"]}
+            self.assertTrue({"wide", "alternate", "custom"} <= blocked)
+            runner = root / "main.rs"
+            runner.write_text(source.read_text() + r'''
+fn main() {
+    println!("{}", caller(7));
+    println!("{:?}", Label(-2..0));
+    println!("{}", render(Label(-2..0), 3..8));
+    let (calls, text) = repeated();
+    println!("{calls}");
+    println!("{text}");
+    println!("{}", reversed());
+    println!("{}", nested(Some(i16::MIN..i16::MAX)));
+    println!("{}", limits(&(0..u64::MAX), i64::MIN..i64::MAX));
+    println!("{}", tuple_pair((3, 8)));
+    assert!(std::panic::catch_unwind(|| indexed(&[3])).is_err());
+}
+''')
+            subprocess.run(["rustc", runner, "-o", root / "runner"], check=True)
+            oracle = subprocess.run([root / "runner"], check=True, capture_output=True, text=True)
+            cursor, label, tagged, calls, repeated, reversed_range, nested, limits, pair = oracle.stdout.splitlines()
+            (port / "behavior.blood").write_text(f'''namespace baport
+impl BaTrait_std_fmt_Debug for Label {{
+    fn debug_text(value: Self) -> str {{ Label_fmt_debug(value) }}
+}}
+test "integer range debug preserves type and evaluation order" {{
+    assert repeated() == ({calls}u64, "{repeated}")
+    assert reversed() == "{reversed_range}"
+    let bounds: Option<(i16, i16)> = .Some((-32767i16 - 1i16, 32767i16))
+    assert nested(move bounds) == "{nested}"
+    let signed = (-9223372036854775807i64 - 1i64, 9223372036854775807i64)
+    assert limits((0, 18446744073709551615u64), move signed) == "{limits}"
+    assert tuple_pair((3, 8)) == "{pair}"
+}}
+test "integer range field in generic and specialized debug" {{
+    let entry = Cursor<u8> {{ tag: 7, left: (3, 8) }}
+    assert Cursor_T__fmt_debug<u8>(entry) == "{cursor}"
+    assert Cursor_T__fmt_debug__u8(entry) == "{cursor}"
+    assert render<u8>(move 7u8, move (3, 8)) == "{cursor}"
+    assert render__u8(7, move (3, 8)) == "{cursor}"
+    assert caller(7) == "{cursor}"
+    let label = Label {{ field0: (-2, 0) }}
+    assert Label_fmt_debug(label) == "{label}"
+    assert render<Label>(move label, move (3, 8)) == "{tagged}"
+}}
+''')
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            (port / "panic.blood").write_text('''namespace baport
+test "missing upper bound traps" {
+    assert indexed([3u64]) == "3..3"
+}
+''')
+            checked = subprocess.check_output(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check"],
+                cwd=port, env=env,
+            )
+            self.assertEqual(json.loads(checked)["diagnostics"], [])
+            output = subprocess.check_output(
+                ["blood", "test", "behavior.blood", "--engine", "native", "--json", "--db", root / "native"],
+                cwd=port, env=env,
+            )
+            trap = subprocess.run(
+                ["blood", "test", "panic.blood", "--engine", "native", "--json", "--db", root / "trap"],
+                cwd=port, env=env, capture_output=True,
+            )
+            self.assertNotEqual(trap.returncode, 0)
+            negative = json.loads(trap.stdout)
+            self.assertIn("blood trap: bounds_check", negative["choices"][0]["observation"]["detail"])
+            for result, passed, failed in [(json.loads(output), 2, 0), (negative, 0, 1)]:
+                self.assertEqual(result["passed"], passed)
+                self.assertEqual(result["failed"], failed)
+                for key in ("picked", "executed"):
+                    self.assertEqual(result[key], passed + failed, key)
+                for key in ("listed", "cached", "skipped", "refused", "omitted"):
+                    self.assertEqual(result[key], 0, key)
+
     def test_debug_witness_for_parameters_and_nested_fields(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

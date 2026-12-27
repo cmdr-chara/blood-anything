@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -33,6 +34,133 @@ class TypedBorrowedOptionCallbacks(unittest.TestCase):
         subprocess.run(["blood", "check"], cwd=output, check=True)
         report = json.loads((output / "translation.json").read_text())
         return report, {item["name"]: item for item in report["functions"]}
+
+    def test_lazy_nested_option_map(self):
+        source = self.root / "cache.rs"
+        source.write_text(r"""
+pub struct Token(pub i32);
+impl Clone for Token {
+    fn clone(&self) -> Self { Token(self.0 + 100) }
+}
+pub struct Stream { pub at: i32 }
+impl Iterator for Stream {
+    type Item = Token;
+    fn next(&mut self) -> Option<Token> {
+        self.at += 1;
+        if self.at > 1 { None } else { Some(Token(self.at)) }
+    }
+}
+pub fn pair<U, const N: usize>(
+    slot: &mut Option<Option<Token>>, stream: &mut Stream, other: U, input: [i32; N],
+) -> Option<(Token, U, i32)> {
+    slot.get_or_insert_with(|| {
+        assert!(input[0] >= 0);
+        stream.next()
+    }).as_ref().map(|x| {
+        stream.at += 10;
+        (x.clone(), other, input[1])
+    })
+}
+pub fn via(slot: &mut Option<Option<Token>>, stream: &mut Stream, n: i32) -> Option<(Token, i32, i32)> {
+    pair(slot, stream, n, [n, 7])
+}
+
+pub fn escaping(slot: &mut Option<Option<i32>>) -> Option<&i32> {
+    slot.get_or_insert_with(|| Some(3)).as_ref().map(|x| x)
+}
+pub fn effect(slot: &mut Option<Option<i32>>, calls: &mut i32) -> Option<i32> {
+    { *calls += 1; slot }.get_or_insert_with(|| Some(2)).as_ref().map(|x| *x)
+}
+pub fn owned(slot: &mut Option<Option<Token>>, t: Token) -> Option<i32> {
+    slot.get_or_insert_with(move || Some(t)).as_ref().map(|x| x.0)
+}
+pub fn factory(slot: &mut Option<Option<i32>>, calls: &mut i32) -> Option<i32> {
+    slot.get_or_insert_with(|| None).as_ref().map({ *calls += 1; |x| *x })
+}
+pub struct Other(Option<i32>);
+impl Other {
+    fn get_or_insert_with<F: FnOnce() -> Option<i32>>(&mut self, _: F) -> &mut Option<i32> {
+        &mut self.0
+    }
+}
+pub fn unrelated(slot: &mut Other) -> Option<i32> {
+    slot.get_or_insert_with(|| Some(5)).as_ref().map(|x| *x)
+}
+pub struct Guard(pub i32);
+impl Drop for Guard { fn drop(&mut self) { self.0 += 1; } }
+pub fn discard(slot: &mut Option<Option<i32>>, g: Guard) -> Option<Guard> {
+    slot.get_or_insert_with(|| None).as_ref().map(|_| g)
+}
+""")
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source.read_text() + r"""
+fn main() {
+    for at in [0, 1] {
+        let mut stream = Stream { at };
+        let mut slot = None;
+        println!("test \"ROUTE start {at}\" {{");
+        println!("let stream = Stream {{ at: {at} }}");
+        println!("let slot: Option<Option<Token>> = .None");
+        // Reinitializing a filled slot would panic, even on cached absence.
+        for n in [5, -1] {
+            println!("let n: i32 = {n}");
+            match via(&mut slot, &mut stream, n) {
+                Some((Token(x), y, z)) => println!(
+                    "assert match CALL {{ .Some(v) => v.0.field0 == {x} && v.1 == {y} && v.2 == {z}, _ => false }}"
+                ),
+                None => println!("assert !CALL.is_some()"),
+            }
+            match slot.as_ref().unwrap() {
+                Some(Token(x)) => println!("assert match slot {{ .Some(.Some(t)) => t.field0 == {x}, _ => false }}"),
+                None => println!("assert match slot {{ .Some(.None) => true, _ => false }}"),
+            }
+            println!("assert stream.at == {}", stream.at);
+        }
+        println!("}}");
+    }
+}
+""")
+        binary = self.root / "oracle"
+        subprocess.run(["rustc", "+" + TOOLCHAIN, "--edition=2024", oracle, "-o", binary], check=True)
+        expected = subprocess.check_output([binary], text=True)
+
+        port = self.root / "port"
+        subprocess.run([*CLI, source, port], check=True, capture_output=True)
+        report = json.loads((port / "translation.json").read_text())
+        blocked = {f["name"] for f in report["functions"] if f["todo"]}
+        self.assertEqual(blocked, {
+            "escaping", "effect", "owned", "factory", "Other_get_or_insert_with",
+            "unrelated", "Guard_drop", "discard",
+        })
+        [instance] = report["instances"]
+        self.assertEqual(instance["name"], "pair__i32_2")
+        self.assertIsNone(instance["todo"])
+        calls = {
+            "generic": "pair<i32, Two>(mut slot, mut stream, move n, move [n, 7])",
+            "specialized": "pair__i32_2(mut slot, mut stream, n, [n, 7])",
+            "caller": "via(mut slot, mut stream, n)",
+        }
+        with (port / "port.blood").open("a") as out:
+            print("struct Two {}\nimpl BaConst_usize for Two { fn value() -> u64 { 2 } }", file=out)
+            for label, call in calls.items():
+                out.write(expected.replace("ROUTE", label).replace("CALL", call))
+
+        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+        for command in (["check", "--all-errors"], ["test", "--engine", "native"]):
+            run = subprocess.run(
+                ["blood", *command, "--json", "--db", self.root / command[0]],
+                cwd=port, capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            result = json.loads(run.stdout)
+            if command[0] == "check":
+                self.assertEqual(result["diagnostics"], [])
+            else:
+                for counter in ("picked", "executed", "passed"):
+                    self.assertEqual(result[counter], 6)
+                for counter in ("cached", "failed", "skipped", "refused", "omitted"):
+                    self.assertEqual(result[counter], 0)
+                self.assertEqual(result["listed"], 0)
 
     def test_mixed_and_nested_snapshots(self):
         source = self.root / "callbacks.rs"

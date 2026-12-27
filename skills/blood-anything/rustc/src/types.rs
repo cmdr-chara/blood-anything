@@ -29,6 +29,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub(crate) mod views;
+pub(crate) mod owned_chain;
+mod vector_tree;
+pub(crate) use vector_tree::VectorTree;
 
 pub type Code = Result<String, String>;
 
@@ -520,6 +523,49 @@ pub fn result_parts<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, 
     None
 }
 
+// Resolve public exports from the Iterator lang item's defining module tree.
+// This includes reexports and imports under another name at the call site.
+fn iter_export(tcx: TyCtxt<'_>, name: &str) -> Option<DefId> {
+    let root = tcx.lang_items().iterator_trait()?.krate.as_def_id();
+    if root.is_local() {
+        return None;
+    }
+    let export = |module, name: &str| {
+        tcx.module_children(module)
+            .iter()
+            .find(|child| child.ident.name.as_str() == name)
+            .and_then(|child| child.res.opt_def_id())
+    };
+    export(export(root, "iter")?, name)
+}
+
+pub(crate) fn extend_method(tcx: TyCtxt<'_>, method: DefId) -> bool {
+    let Some(owner) = tcx.trait_of_assoc(method) else { return false };
+    // Extend has a single required method. Its provided methods (including
+    // extend_one) are distinct operations with potentially different effects.
+    !owner.is_local()
+        && !tcx.defaultness(method).has_value()
+        && Some(owner) == iter_export(tcx, "Extend")
+}
+
+// A wrapper returning Once<T> may still run arbitrary code before returning.
+pub(crate) fn extend_once_argument<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &ty::TypeckResults<'tcx>,
+    method: DefId,
+    args: &'tcx [hir::Expr<'tcx>],
+) -> Option<&'tcx hir::Expr<'tcx>> {
+    let [source] = args else { return None };
+    let hir::ExprKind::Call(fun, [item]) = source.kind else { return None };
+    let ty::FnDef(ctor, _) = *check.expr_ty(fun).kind() else { return None };
+    (matches!(fun.kind, hir::ExprKind::Path(_))
+        && check.expr_adjustments(source).is_empty()
+        && check.expr_adjustments(item).is_empty()
+        && extend_method(tcx, method)
+        && iter_export(tcx, "once")? == ctor)
+        .then_some(item)
+}
+
 // Definition paths keep traits that share a name distinct.
 pub fn trait_name(tcx: TyCtxt<'_>, id: DefId) -> String {
     let path = tcx.def_path_str(id).replace("::", "_");
@@ -918,11 +964,13 @@ pub fn erase_bound_regions<'tcx>(tcx: TyCtxt<'tcx>, value: Ty<'tcx>) -> Ty<'tcx>
 }
 
 pub struct Types<'tcx> {
+    pub vector_trees: HashMap<DefId, VectorTree>,
+    pub owned_chains: HashMap<DefId, owned_chain::Chain<'tcx>>,
     pub views: HashMap<DefId, views::View>,
     pub enum_views: HashMap<DefId, String>,
     pub imported_crates: HashSet<hir::def_id::CrateNum>,
     pub imported_functions: HashSet<DefId>,
-    pub opaque_fields: RefCell<BTreeSet<&'static str>>,
+    pub opaque_error_payloads: RefCell<Option<BTreeMap<String, String>>>,
     pub io_error_used: std::cell::Cell<bool>,
     pub cow_str_used: std::cell::Cell<bool>,
     pub cow_bytes_used: std::cell::Cell<bool>,
@@ -1353,6 +1401,7 @@ impl<'tcx> Types<'tcx> {
                 return false;
             };
             def.did().is_local()
+                && !self.vector_trees.contains_key(&def.did())
                 && args.types().next().is_some()
                 && def.all_fields().any(|field| {
                     let field_ty = self
@@ -3508,9 +3557,52 @@ impl<'tcx> Types<'tcx> {
         false
     }
 
-    // A carrier may retain a caller-supplied token without inspecting its
-    // external payload. Keep these types unavailable in ordinary signatures
-    // so constructing or using the underlying resource still yields a TODO.
+    pub fn opaque_error_box(&self, ty: Ty<'tcx>) -> bool {
+        matches!(*ty.kind(), ty::Adt(def, args)
+            if def.is_box() && self.global_allocator(args)
+                && matches!(args.type_at(0).kind(), ty::Dynamic(..))
+                && dynamic(args.type_at(0)).is_some_and(|id|
+                    self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("Error"), id)))
+    }
+
+    // Only store complete, owned local values. Neither a borrowed field nor
+    // a projected subset of the error is a substitute for the boxed payload.
+    pub fn opaque_error_payload(&self, ty: Ty<'tcx>) -> Option<String> {
+        let ty::Adt(def, args) = *ty.kind() else { return None };
+        if !def.did().is_local()
+            || !args.is_empty()
+            || !self.is_copy(ty)
+            || self.structural_snapshot_data(ty, 0, &mut Vec::new()) != Some(false)
+        {
+            return None;
+        }
+        self.names.get(&def.did()).cloned()
+    }
+
+    pub fn register_opaque_error(&self, name: String) -> String {
+        let variant = format!("As{}", name.trim_start_matches("r#"));
+        self.opaque_error_payloads
+            .borrow_mut()
+            .get_or_insert_default()
+            .insert(variant.clone(), name);
+        variant
+    }
+
+    pub fn opaque_error_declaration(&self) -> Option<String> {
+        let payloads = self.opaque_error_payloads.borrow();
+        let payloads = payloads.as_ref()?;
+        if payloads.is_empty() {
+            return Some("pub struct BaOpaqueError { handle: u64 }".into());
+        }
+        let mut variants = vec!["Host { handle: u64 }".to_owned()];
+        for (variant, name) in payloads {
+            variants.push(format!("{variant} {{ value: {name} }}"));
+        }
+        Some(format!("pub enum BaOpaqueError {{ {} }}", variants.join(", ")))
+    }
+
+    // A carrier may retain a caller-supplied token or a proven local error.
+    // Keep the trait object unavailable in ordinary signatures.
     fn field_type(&self, ty: Ty<'tcx>) -> Code {
         let ty::Adt(def, args) = *ty.kind() else {
             return self.blood(ty);
@@ -3519,21 +3611,11 @@ impl<'tcx> Types<'tcx> {
         if tcx.is_lang_item(def.did(), crate::LangItem::Option) {
             return Ok(format!("Option<{}>", self.field_type(args.type_at(0))?));
         }
-        let name = if def.is_box()
-            && self.global_allocator(args)
-            && matches!(args.type_at(0).kind(), ty::Dynamic(..))
-            && let Some(id) = dynamic(args.type_at(0))
-            && !id.is_local()
-            && matches!(
-                tcx.def_path_str(id).as_str(),
-                "std::error::Error" | "core::error::Error"
-            ) {
-            "BaOpaqueError"
-        } else {
-            return self.blood(ty);
-        };
-        self.opaque_fields.borrow_mut().insert(name);
-        Ok(name.into())
+        if self.opaque_error_box(ty) {
+            self.opaque_error_payloads.borrow_mut().get_or_insert_default();
+            return Ok("BaOpaqueError".into());
+        }
+        self.blood(ty)
     }
 
     pub fn declaration(&self, id: DefId) -> Code {
@@ -3595,9 +3677,9 @@ impl<'tcx> Types<'tcx> {
         if def.is_enum() && def.variants().is_empty() {
             return Err(format!("empty enum {name}"));
         }
-        // Rust inserts destructor calls outside the source-level call graph.
-        // Prune the type and its dependents until those calls can be lowered.
-        if def.has_dtor(tcx) {
+        // Implicit destructor calls are outside the source-level call graph.
+        // A proved chain drain is subsumed by dropping its flat storage.
+        if def.has_dtor(tcx) && !self.owned_chains.contains_key(&id) {
             return Err(format!("custom Drop for {name}"));
         }
         let projection_fields = self.adt_projection_fields(id);
@@ -3692,7 +3774,16 @@ impl<'tcx> Types<'tcx> {
                 {
                     return Err(format!("borrowed field {}.{}", name, field.name));
                 }
-                fields.push(format!("{}: {}", ident(field.name), self.field_type(ty)?));
+                let storage = if let Some(chain) = self.owned_chains.get(&id) {
+                    format!("Vec<{}>", self.blood(chain.element)?)
+                } else if let Some(tree) = self.vector_trees.get(&id)
+                    && field.name == tree.children
+                {
+                    VectorTree::storage(&params[0])
+                } else {
+                    self.field_type(ty)?
+                };
+                fields.push(format!("{}: {storage}", ident(field.name)));
             }
             let fields = fields.join(", ");
             if def.is_struct() {

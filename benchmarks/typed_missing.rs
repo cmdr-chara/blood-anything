@@ -1773,6 +1773,30 @@ pub fn itertools() {
     }
     println!("}}");
 
+    for a in 0..=2 {
+        for b in 0..=2 {
+            let left = [11u32, 23].into_iter().skip(a);
+            let right = [37u32, 41].into_iter().skip(b);
+            let mut product = left.cartesian_product(right);
+            println!("test \"cartesian product from offsets {a} and {b}\" {{");
+            println!("    let left = PairIter {{ values: [11u32, 23u32], at: {a} }}");
+            println!("    let right = PairIter {{ values: [37u32, 41u32], at: {b} }}");
+            println!("    let p = cartesian_product<u32, PairIter, PairIter>(move left, move right)");
+            // Include repeated polls after exhaustion and a reset of the right cursor.
+            for _ in 0..6 {
+                let (low, high) = product.size_hint();
+                let high = high.unwrap();
+                println!("    assert adaptors__Product_I__J__size_hint<u32, PairIter, u32, PairIter>(p) == ({low}u64, Option<u64>.Some({high}u64))");
+                let expected = match product.next() {
+                    Some((x, y)) => format!("Some(({x}u32, {y}u32))"),
+                    None => "None".into(),
+                };
+                println!("    assert adaptors__Product_I__J__next<u32, PairIter, u32, PairIter>(mut p) == Option<(u32, u32)>.{expected}");
+            }
+            println!("}}");
+        }
+    }
+
     println!("test \"collect_vec constructor\" {{");
     for case in 0..2 {
         let left = PairIter { values: [10 + case, 20 + case], at: 0 };
@@ -2528,6 +2552,7 @@ pub fn image() {
     ] {
         let name = pixel.split_once('<').unwrap().0;
         println!("impl BaTrait_traits_Pixel<{subpixel}> for {pixel} {{");
+        println!("    fn channels(p: Self) -> [{subpixel}] {{ p.field0[..] }}");
         println!("    fn apply(mut p: Self, f: ({subpixel}) -> {subpixel}) {{ color__{name}_T__apply<{subpixel}>(mut p, f) }}");
         println!("    fn apply2(mut p: Self, b: Self, f: ({subpixel}, {subpixel}) -> {subpixel}) {{ color__{name}_T__apply2<{subpixel}>(mut p, b, f) }}");
         println!("    fn apply_with_alpha(mut p: Self, f: ({subpixel}) -> {subpixel}, g: ({subpixel}) -> {subpixel}) {{ color__{name}_T__apply_with_alpha<{subpixel}>(mut p, f, g) }}");
@@ -2649,6 +2674,8 @@ pub fn image() {
 
     for (ty, max) in [("u8", "255u32"), ("u16", "65535u32")] {
         println!("impl BaTrait_traits_Enlargeable<u32> for {ty} {{");
+        println!("    fn larger_add_assign(mut a: u32, move b: u32) -> () {{ a += b }}");
+        println!("    fn larger_to_f32(a: u32) -> Option<f32> {{ Option<f32>.Some(a.to_f32()) }}");
         println!("    fn clamp_from(move arg0: u32) -> {ty} {{ if arg0 > {max} {{ {max}.to_{ty}() }} else {{ arg0.to_{ty}() }} }}");
         println!("    fn larger_add(move arg0: u32, move arg1: u32) -> u32 {{ arg0 + arg1 }}");
         println!("    fn larger_div(move arg0: u32, move arg1: u32) -> u32 {{ arg0 / arg1 }}");
@@ -2663,6 +2690,8 @@ pub fn image() {
         println!("}}");
     }
     println!("impl BaTrait_traits_Enlargeable<u64> for u32 {{");
+    println!("    fn larger_add_assign(mut a: u64, move b: u64) -> () {{ a += b }}");
+    println!("    fn larger_to_f32(a: u64) -> Option<f32> {{ Option<f32>.Some(a.to_f32()) }}");
     println!("    fn clamp_from(move arg0: u64) -> u32 {{ if arg0 > 4294967295u64 {{ 4294967295u32 }} else {{ arg0.to_u32() }} }}");
     println!("    fn larger_add(move arg0: u64, move arg1: u64) -> u64 {{ arg0 + arg1 }}");
     println!("    fn larger_div(move arg0: u64, move arg1: u64) -> u64 {{ arg0 / arg1 }}");
@@ -2750,6 +2779,7 @@ pub fn image() {
     println!("@derive(Copy)\npub struct DefaultAlphaNoPixel {{ field0: [u8; 2] }}");
     println!("@derive(Copy)\npub struct DefaultAlphaYesPixel {{ field0: [u8; 2] }}");
     println!("impl BaTrait_traits_Pixel<u8> for DefaultAlphaNoPixel {{");
+    println!("    fn channels(p: Self) -> [u8] {{ p.field0[..] }}");
     println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
     println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.field0[0] = f(p.field0[0], b.field0[0]); p.field0[1] = f(p.field0[1], b.field0[1]) }}");
     println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
@@ -2764,6 +2794,7 @@ pub fn image() {
     println!("    fn to_luma_alpha(arg0: Self) -> LumaA<u8> {{ assert false }}");
     println!("}}");
     println!("impl BaTrait_traits_Pixel<u8> for DefaultAlphaYesPixel {{");
+    println!("    fn channels(p: Self) -> [u8] {{ p.field0[..] }}");
     println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
     println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.field0[0] = f(p.field0[0], b.field0[0]); p.field0[1] = f(p.field0[1], b.field0[1]) }}");
     println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = g(p.field0[1]) }}");

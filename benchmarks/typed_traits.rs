@@ -1690,17 +1690,18 @@ pub fn print_pixel_map_with_alpha(pixel: &str, channel: &str) {
 }
 
 pub fn image() {
-    println!("@derive(Copy)\npub struct TestPixel {{ sample: u8 }}");
+    println!("@derive(Copy)\npub struct TestPixel {{ sample: [u8; 1] }}");
     println!("impl BaTrait_traits_Pixel<u8> for TestPixel {{");
-    println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.sample = f(p.sample) }}");
-    println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.sample = f(p.sample, b.sample) }}");
-    println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.sample = f(p.sample) }}");
-    println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {{ p.sample = f(p.sample) }}");
+    println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.sample[0] = f(p.sample[0]) }}");
+    println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.sample[0] = f(p.sample[0], b.sample[0]) }}");
+    println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.sample[0] = f(p.sample[0]) }}");
+    println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {{ p.sample[0] = f(p.sample[0]) }}");
+    println!("    fn channels(p: Self) -> [u8] {{ p.sample[..] }}");
     crate::typed_traits::print_pixel_map_with_alpha("TestPixel", "u8");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 1 }}");
     println!("    fn HAS_ALPHA() -> bool {{ false }}");
-    println!("    fn from_slice(bytes: [u8]) -> Self {{ assert bytes.len() == 1u64; TestPixel {{ sample: bytes[0] }} }}");
-    println!("    fn broadcast(move arg0: u8) -> Self {{ TestPixel {{ sample: arg0 }} }}");
+    println!("    fn from_slice(bytes: [u8]) -> Self {{ assert bytes.len() == 1u64; TestPixel {{ sample: [bytes[0]] }} }}");
+    println!("    fn broadcast(move arg0: u8) -> Self {{ TestPixel {{ sample: [arg0] }} }}");
     println!("    fn subpixel_DEFAULT_MAX_VALUE() -> u8 {{ 255u8 }}");
     println!("    fn subpixel_zero() -> u8 {{ 0u8 }}");
     println!("    fn to_luma_alpha(arg0: Self) -> LumaA<u8> {{ assert false }}");

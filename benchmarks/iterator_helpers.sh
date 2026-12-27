@@ -446,6 +446,59 @@ mod group_inner_private_probe {
     }
 
     #[test]
+    #[allow(deprecated)]
+    fn fresh_group_state() {
+        use crate::Itertools;
+        let direct = super::new_chunks(10..14, 3);
+        assert_eq!(direct.inner.borrow().key.size, 3);
+        let chunks = (10..14).chunks(2);
+        assert_eq!(chunks.index.get(), 0);
+        assert_eq!(chunks.inner.borrow().key.size, 2);
+        assert!(std::panic::catch_unwind(|| (10..14).chunks(0)).is_err());
+        let pairs = (10..14).chunk_by(key);
+        assert_eq!(pairs.index.get(), 0);
+        assert_eq!(pairs.inner.borrow().iter.start, 10);
+        let legacy = (10..14).group_by(key);
+        assert!(legacy.inner.borrow().buffer.is_empty());
+    }
+
+    #[test]
+    fn interleaved_buffered_groups() {
+        let mut calls = 0;
+        let groups = super::new(10..14, |x: &i32| { calls += 1; *x / 2 });
+        let mut state = groups.inner.into_inner();
+        assert_eq!(state.step(0), Some(10));
+        assert_eq!(state.step(1), Some(12));
+        assert_eq!(state.step(2), None);
+        assert!(state.done);
+        assert_eq!(state.step(1), Some(13));
+        assert_eq!(state.step(1), None);
+        assert_eq!(state.oldest_buffered_group, 0);
+        assert_eq!(state.lookup_buffer(0), Some(11));
+        assert_eq!(state.lookup_buffer(0), None);
+        assert_eq!((state.bottom_group, state.oldest_buffered_group), (2, 2));
+        assert!(state.buffer.is_empty());
+        assert_eq!(state.step(0), None);
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn compact_only_expired_slots() {
+        let mut state = make();
+        state.buffer = [vec![], vec![], vec![20, 21], vec![], vec![40]]
+            .into_iter().map(Vec::into_iter).collect();
+        assert_eq!(state.lookup_buffer(0), None);
+        assert_eq!((state.bottom_group, state.oldest_buffered_group), (2, 2));
+        assert_eq!(state.buffer.len(), 3);
+        assert_eq!(state.lookup_buffer(2), Some(20));
+        assert_eq!(state.lookup_buffer(4), Some(40));
+        assert_eq!(state.lookup_buffer(2), Some(21));
+        assert_eq!(state.lookup_buffer(2), None);
+        assert_eq!(state.bottom_group, 5);
+        assert!(state.buffer.is_empty());
+    }
+
+    #[test]
     fn push_next_group_fills_gaps() {
         let mut inner = make();
         inner.push_next_group(vec![1, 2]);

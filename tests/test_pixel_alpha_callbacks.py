@@ -32,6 +32,7 @@ ALPHA_TEST = """
 namespace baport
 
 impl BaTrait_traits_Pixel<u8> for LumaA<u8> {
+    fn channels(p: Self) -> [u8] { p.field0[..] }
     fn CHANNEL_COUNT() -> u8 { 2u8 }
     fn HAS_ALPHA() -> bool { true }
     fn apply(mut p: Self, f: (u8) -> u8) { color__LumaA_T__apply<u8>(mut p, f) }
@@ -51,6 +52,7 @@ impl BaTrait_traits_Pixel<u8> for LumaA<u8> {
 }
 
 impl BaTrait_traits_Pixel<u8> for Rgba<u8> {
+    fn channels(p: Self) -> [u8] { p.field0[..] }
     fn CHANNEL_COUNT() -> u8 { 4u8 }
     fn HAS_ALPHA() -> bool { true }
     fn apply(mut p: Self, f: (u8) -> u8) { color__Rgba_T__apply<u8>(mut p, f) }

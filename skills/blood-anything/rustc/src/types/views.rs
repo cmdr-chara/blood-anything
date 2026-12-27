@@ -40,6 +40,7 @@ pub struct View {
     params: Vec<usize>,
     // A nested view is still partial. Only a complete field ends the check.
     pub(crate) fields: HashMap<Symbol, Option<DefId>>,
+    exclusive: Option<Symbol>,
     // Available only to checked field reads and writes. Never expose the RefCell
     // itself as a projected place or pass a guard across a call boundary.
     cells: HashMap<Symbol, DefId>,
@@ -112,6 +113,7 @@ impl View {
             params: view.params,
             declaration: String::new(),
             fields,
+            exclusive: None,
             cells: HashMap::new(),
             summaries: view.summaries.iter().map(|name| Symbol::intern(name)).collect(),
         }
@@ -249,12 +251,15 @@ impl<'tcx> Types<'tcx> {
         let mut rendered = Vec::new();
         let mut partial = false;
         let mut has_direct_field = false;
-        let exclusive = self.exclusive_view_field(id);
+        let exclusive = self.exclusive_view_loan(id, env);
         for field in tcx.adt_def(id).all_fields() {
-            let ty = tcx
-                .type_of(field.did)
-                .instantiate_identity()
-                .skip_normalization();
+            let ty = match exclusive {
+                Some((name, loan)) if name == field.name => loan,
+                _ => tcx
+                    .type_of(field.did)
+                    .instantiate_identity()
+                    .skip_normalization(),
+            };
             // An array length may still name a const at this point. Use
             // the same rustc evaluation as the full declaration.
             if ty.has_aliases()
@@ -314,7 +319,7 @@ impl<'tcx> Types<'tcx> {
                         name
                     }
                 })
-            } else if exclusive == Some(field.name) {
+            } else if exclusive.is_some_and(|(name, _)| name == field.name) {
                 partial = true;
                 self.blood(ty.peel_refs()).ok()
             } else if self.shared_record_field(ty, env) {
@@ -443,6 +448,7 @@ impl<'tcx> Types<'tcx> {
                 params,
                 declaration,
                 fields,
+                exclusive: exclusive.map(|(name, _)| name),
                 cells,
                 summaries,
             },
@@ -453,6 +459,14 @@ impl<'tcx> Types<'tcx> {
     // boundary as one record. Its owner supplies the referent in place,
     // so neither construction nor returning the record by value is valid.
     pub(crate) fn exclusive_view_field(&self, id: DefId) -> Option<Symbol> {
+        self.views.get(&id)?.exclusive
+    }
+
+    fn exclusive_view_loan(
+        &self,
+        id: DefId,
+        env: ty::TypingEnv<'tcx>,
+    ) -> Option<(Symbol, Ty<'tcx>)> {
         let tcx = self.tcx;
         let def = tcx.adt_def(id);
         if !id.is_local()
@@ -471,21 +485,43 @@ impl<'tcx> Types<'tcx> {
             if ty.is_bool() || ty.is_char() || ty.is_integral() {
                 continue;
             }
+            if loan.is_some() || !matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+                return None;
+            }
+            // Resolve concrete associated types in the declaring environment.
+            // The view and the use-site reborrow must agree on the referent.
+            let ty = if ty.has_aliases() && !ty.has_non_region_param() {
+                tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(ty))
+                    .ok()?
+            } else {
+                ty
+            };
             let ty::Ref(_, inner, hir::Mutability::Mut) = *ty.kind() else {
                 return None;
             };
             let record = inner.ty_adt_def()?;
-            if loan.is_some()
-                || !record.did().is_local()
-                || !record.is_struct()
+            if !record.is_struct()
                 || record.has_dtor(tcx)
-                || !self.names.contains_key(&record.did())
                 || inner.has_aliases()
                 || self.borrowed(inner)
             {
                 return None;
             }
-            loan = Some(field.name);
+            if record.did().is_local() {
+                self.names.get(&record.did())?;
+            } else {
+                // An external record has no local loan protocol. Only expose
+                // a complete inert value for shared method reborrows.
+                if inner.has_non_region_param()
+                    || !inner.is_freeze(tcx, env)
+                    || !self.snapshot_cloneable_data(inner)
+                {
+                    return None;
+                }
+                self.external_type(record.did()).ok()?;
+                self.blood(inner).ok()?;
+            }
+            loan = Some((field.name, ty));
         }
         loan
     }
@@ -1518,10 +1554,20 @@ impl<'tcx> Uses<'_, 'tcx> {
                             && self.types.exclusive_view_field(current) == Some(field.name)
                         {
                             self.check_adjustments(parent)?;
-                            if matches!(base.kind, E::Path(_))
-                                && matches!(check.expr_ty(base).kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                            if !matches!(base.kind, E::Path(_)) {
+                                break;
+                            }
+                            if matches!(
+                                check.expr_ty(base).kind(),
+                                ty::Ref(_, _, hir::Mutability::Mut)
+                            ) && target.ty_adt_def().is_some_and(|def| def.did().is_local())
                                 && self.reborrows_exclusive(parent, target)
                             {
+                                return Ok(());
+                            }
+                            if check.expr_ty(base).is_ref() && self.reads_exclusive(parent, target)
+                            {
+                                self.shared_projection = true;
                                 return Ok(());
                             }
                             break;
@@ -1589,6 +1635,34 @@ impl<'tcx> Uses<'_, 'tcx> {
             "whole use of partial struct {}",
             tcx.def_path_str(current)
         ))
+    }
+
+    // A shared borrow of the holder can only lend its &mut field as &T.
+    // Keep the actual call for normal local dispatch or checked external MIR.
+    fn reads_exclusive(&self, field: &'tcx hir::Expr<'tcx>, target: Ty<'tcx>) -> bool {
+        let tcx = self.types.tcx;
+        let check = self.check;
+        let hir::Node::Expr(call) = tcx.parent_hir_node(field.hir_id) else {
+            return false;
+        };
+        if !matches!(call.kind, E::MethodCall(_, receiver, _, _) if receiver.hir_id == field.hir_id)
+            || !matches!(check.expr_ty_adjusted(field).kind(),
+                ty::Ref(_, inner, hir::Mutability::Not) if *inner == target)
+            || self.types.borrowed(check.expr_ty(call))
+            || target.has_non_region_param()
+            || !target.is_freeze(tcx, self.env)
+            || !self.types.snapshot_cloneable_data(target)
+        {
+            return false;
+        }
+        let Some(method) = check.type_dependent_def_id(call.hir_id) else {
+            return false;
+        };
+        let sig = tcx.fn_sig(method).instantiate_identity().skip_binder();
+        !sig.safety().is_unsafe()
+            && matches!(sig.inputs(), [receiver, ..]
+                if matches!(receiver.kind(), ty::Ref(_, _, hir::Mutability::Not)))
+            && (method.is_local() || tcx.is_mir_available(method))
     }
 
     // Keep the reference itself fixed. The referent can be borrowed by
