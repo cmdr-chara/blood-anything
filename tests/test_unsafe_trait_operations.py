@@ -150,6 +150,72 @@ fn main() {
                 native.stdout,
             )
 
+    def test_cross_crate_unsafe_trait_method_and_inherent_negative(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dep = root / "dep"
+            app = root / "app"
+            (dep / "src").mkdir(parents=True)
+            (app / "src").mkdir(parents=True)
+            (dep / "Cargo.toml").write_text('''[package]
+name = "depunsafe"
+version = "0.1.0"
+edition = "2021"
+[workspace]
+''')
+            (dep / "src/lib.rs").write_text('''pub struct Counter { pub n: u32 }
+impl Counter {
+    pub unsafe fn inherent_bump(&mut self) { self.n += 1; }
+}
+pub trait UnsafeBump { unsafe fn trait_bump(&mut self); }
+impl UnsafeBump for Counter {
+    unsafe fn trait_bump(&mut self) { self.n += 1; }
+}
+''')
+            (app / "Cargo.toml").write_text('''[package]
+name = "appunsafe"
+version = "0.1.0"
+edition = "2021"
+[workspace]
+[dependencies]
+depunsafe = { path = "../dep" }
+''')
+            (app / "src/lib.rs").write_text('''use depunsafe::{Counter, UnsafeBump};
+pub fn inherent_user() -> u32 {
+    let mut counter = Counter { n: 1 };
+    unsafe { counter.inherent_bump() };
+    counter.n
+}
+pub fn trait_user() -> u32 {
+    let mut counter = Counter { n: 1 };
+    unsafe { counter.trait_bump() };
+    counter.n
+}
+''')
+            port = root / "port"
+            subprocess.run([*CLI, app / "Cargo.toml", port], check=True)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertEqual(items["inherent_user"]["todo"], "method depunsafe::Counter::inherent_bump")
+            self.assertIsNone(items["trait_user"]["todo"])
+            (port / "cross_crate_test.blood").write_text('''namespace baport
+
+test "cross crate unsafe trait method" {
+    assert trait_user() == 2u32
+}
+''')
+            env = dict(os.environ)
+            env["BLOOD_NO_VERDICT_CACHE"] = "1"
+            native = subprocess.run(
+                ["blood", "test", "cross_crate_test.blood", "--engine", "native", "--db", root / "native.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn(
+                "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0",
+                native.stdout,
+            )
+
     def test_real_local_binary_pattern_matches_rust(self):
         checkout = IMAGEPROC.resolve()
         pinned = json.loads((ROOT / "benchmarks/sources.json").read_text())
@@ -249,6 +315,7 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
                 "    fn height(arg0: TinyLbp) -> u32 { arg0.height }",
                 "    fn pixel_black() -> Ext_image__Luma<u8> { Ext_image__Luma<u8> { field0: [0u8] } }",
                 "    fn pixel_blend(mut arg0: Ext_image__Luma<u8>, arg1: Ext_image__Luma<u8>) -> () { () }",
+                "    fn pixel_eq(arg0: Ext_image__Luma<u8>, arg1: Ext_image__Luma<u8>) -> bool { arg0.field0[0] == arg1.field0[0] }",
                 "    fn pixel_white() -> Ext_image__Luma<u8> { Ext_image__Luma<u8> { field0: [255u8] } }",
                 "    fn unsafe_get_pixel(arg0: TinyLbp, move arg1: u32, move arg2: u32) -> Ext_image__Luma<u8> {",
                 "        BaTrait_image_GenericImageView.get_pixel(arg0, move arg1, move arg2)",

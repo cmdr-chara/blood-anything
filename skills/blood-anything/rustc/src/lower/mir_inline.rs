@@ -6989,10 +6989,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         site: &'tcx Expr<'tcx>,
         hir_args: &[&'tcx Expr<'tcx>],
     ) -> Result<Option<String>, String> {
+        // An unsafe trait-method contract is a caller precondition, not an
+        // effect. Inputs satisfying it must be exact; violations are already
+        // Rust UB and may become traps in the checked representation below.
+        // Unsafe operations in the body itself still fail the MIR scan unless
+        // proven. Inherent unsafe methods remain outside this increment.
+        let unsafe_trait_method = self.tcx.fn_sig(id).skip_binder().safety().is_unsafe() && {
+            let owner = self.tcx.trait_of_assoc(id).or_else(|| {
+                let imp = self.tcx.impl_of_assoc(id)?;
+                matches!(self.tcx.def_kind(imp), hir::def::DefKind::Impl { of_trait: true })
+                    .then(|| self.tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization().def_id)
+            });
+            owner.is_some()
+        };
         if id.is_local()
             || !self.tcx.is_mir_available(id)
             || self.tcx.intrinsic(id).is_some()
-            || self.tcx.fn_sig(id).skip_binder().safety().is_unsafe()
+            || (self.tcx.fn_sig(id).skip_binder().safety().is_unsafe() && !unsafe_trait_method)
             || args.len() != self.tcx.generics_of(id).count()
         {
             return Ok(None);
