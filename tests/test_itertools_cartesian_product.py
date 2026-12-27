@@ -47,8 +47,57 @@ pub fn inclusive() -> Vec<(u8, u8)> {
     (1u8..=2).cartesian_product(1u8..3).collect()
 }
 
+pub fn inclusive_edges(start: u8) -> Vec<(u8, u8)> {
+    (start..=255).cartesian_product(7u8..=7).collect()
+}
+
+pub fn signed_inclusive(radius: i16) -> Vec<(i16, i16)> {
+    (-radius..=radius).cartesian_product((-1i16)..=1).collect()
+}
+
+pub fn stored_inclusive(radius: i16) -> Vec<(i16, i16)> {
+    let range = -radius..=radius;
+    range.clone().cartesian_product(range).collect()
+}
+
+pub fn stored_edges(start: i16, end: i16) -> Vec<(i16, i16)> {
+    let range = start..=end;
+    range.clone().cartesian_product(3i16..=4).collect()
+}
+
+pub fn partially_advanced() -> Vec<(u8, u8)> {
+    let mut left = 1u8..=3;
+    let mut right = 5u8..=7;
+    let _ = left.next();
+    let _ = right.next();
+    let _ = right.next();
+    left.cartesian_product(right).collect()
+}
+
+pub fn exhausted_right() -> Vec<(u8, u8)> {
+    let left = 1u8..=2;
+    let mut right = 7u8..=7;
+    let _ = right.next();
+    left.cartesian_product(right).collect()
+}
+
+pub fn inclusive_wide() -> Vec<(u32, u32)> {
+    (1u32..=2).cartesian_product(1u32..=2).collect()
+}
+
 pub fn wide() -> Vec<(u64, u64)> {
     (1u64..3).cartesian_product(1u64..3).collect()
+}
+
+pub struct Single;
+
+impl Iterator for Single {
+    type Item = u8;
+    fn next(&mut self) -> Option<u8> { None }
+}
+
+pub fn custom() -> Vec<(u8, u8)> {
+    Single.cartesian_product(1u8..3).collect()
 }
 '''
 
@@ -102,6 +151,61 @@ fn main() {
             println!("    assert m{case}[{index}].1 == {right}u16");
         }
     }
+    let inclusive = productprobe::inclusive();
+    println!("    let inclusive = inclusive()");
+    println!("    assert inclusive.len() == {}", inclusive.len());
+    for (index, (left, right)) in inclusive.iter().enumerate() {
+        println!("    assert inclusive[{}].0 == {}u8", index, left);
+        println!("    assert inclusive[{}].1 == {}u8", index, right);
+    }
+    for start in [250u8, 255, 0] {
+        let values = productprobe::inclusive_edges(start);
+        println!("    let edges_{start} = inclusive_edges({start}u8)");
+        println!("    assert edges_{start}.len() == {}", values.len());
+        for (index, (left, right)) in values.iter().enumerate() {
+            println!("    assert edges_{start}[{}].0 == {}u8", index, left);
+            println!("    assert edges_{start}[{}].1 == {}u8", index, right);
+        }
+    }
+    for radius in [0i16, 1, 3] {
+        let values = productprobe::signed_inclusive(radius);
+        println!("    let signed_{radius} = signed_inclusive({}i16)", radius);
+        println!("    assert signed_{radius}.len() == {}", values.len());
+        for (index, (left, right)) in values.iter().enumerate() {
+            println!("    assert signed_{radius}[{}].0 == {}i16", index, left);
+            println!("    assert signed_{radius}[{}].1 == {}i16", index, right);
+        }
+        let stored = productprobe::stored_inclusive(radius);
+        println!("    let stored_{radius} = stored_inclusive({}i16)", radius);
+        println!("    assert stored_{radius}.len() == {}", stored.len());
+        for (index, (left, right)) in stored.iter().enumerate() {
+            println!("    assert stored_{radius}[{}].0 == {}i16", index, left);
+            println!("    assert stored_{radius}[{}].1 == {}i16", index, right);
+        }
+    }
+    for (case, start, end) in [(0i16, 2i16, 1i16), (1, 1, 1), (2, -1, 1)] {
+        let values = productprobe::stored_edges(start, end);
+        println!("    let storededge_{case} = stored_edges({}i16, {}i16)", start, end);
+        println!("    assert storededge_{case}.len() == {}", values.len());
+        for (index, (left, right)) in values.iter().enumerate() {
+            println!("    assert storededge_{case}[{}].0 == {}i16", index, left);
+            println!("    assert storededge_{case}[{}].1 == {}i16", index, right);
+        }
+    }
+    let partial = productprobe::partially_advanced();
+    println!("    let partial = partially_advanced()");
+    println!("    assert partial.len() == {}", partial.len());
+    for (index, (left, right)) in partial.iter().enumerate() {
+        println!("    assert partial[{}].0 == {}u8", index, left);
+        println!("    assert partial[{}].1 == {}u8", index, right);
+    }
+    let exhausted = productprobe::exhausted_right();
+    println!("    let exhausted = exhausted_right()");
+    println!("    assert exhausted.len() == {}", exhausted.len());
+    for (index, (left, right)) in exhausted.iter().enumerate() {
+        println!("    assert exhausted[{}].0 == {}u8", index, left);
+        println!("    assert exhausted[{}].1 == {}u8", index, right);
+    }
     let order = productprobe::bound_order();
     println!("    let order = bound_order()");
     println!("    assert order.len() == {}", order.len());
@@ -129,8 +233,11 @@ fn main() {
             self.assertIsNone(items["pairs"]["todo"])
             self.assertIsNone(items["mixed"]["todo"])
             self.assertIsNone(items["bound_order"]["todo"])
-            self.assertEqual(items["inclusive"]["todo"], "cartesian product range")
+            for name in ["inclusive", "inclusive_edges", "signed_inclusive", "stored_inclusive", "stored_edges", "partially_advanced", "exhausted_right"]:
+                self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
+            self.assertEqual(items["inclusive_wide"]["todo"], "cartesian product inclusive range")
             self.assertEqual(items["wide"]["todo"], "cartesian product range")
+            self.assertEqual(items["custom"]["todo"], "cartesian product range")
 
             (port / "product_test.blood").write_text(oracle.stdout)
             env = dict(os.environ)

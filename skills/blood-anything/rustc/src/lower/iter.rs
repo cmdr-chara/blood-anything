@@ -2349,9 +2349,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok((source, false))
     }
 
-    // Peel only compiler-resolved standard adapters. Preserve their order and
-    // evaluate each map once, including when the following filter rejects it.
-    // With two half-open ranges of at most 32 bits the entire product
+    // With fewer than 2^32 values in each range the entire product
     // fits in u64. Map each ordinal back to its pair without constructing
     // a vector. The loop is empty when either range is empty, so division
     // by the width of an empty row cannot execute.
@@ -2375,19 +2373,38 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut bounds = Vec::new();
         for (input, field) in inputs.into_iter().zip(fields.iter()) {
             let ty = self.check.expr_ty(input);
-            if !matches!(field.kind(), ty::Uint(ty::UintTy::U8 | ty::UintTy::U16 | ty::UintTy::U32))
-                || !matches!(ty.kind(), ty::Adt(def, args)
-                    if self.tcx.is_lang_item(def.did(), crate::LangItem::Range)
-                        && args.type_at(0) == field)
-            {
-                return Err("cartesian product range".into());
-            }
-            let Some((start, end, false)) = self.range_bounds(input, setup)? else {
+            let ty::Adt(def, args) = ty.kind() else {
                 return Err("cartesian product range".into());
             };
-            let length = self.unique_local(format!("baRangeSize{}", input.hir_id.local_id.as_u32()));
+            let inclusive = self.tcx.is_lang_item(def.did(), crate::LangItem::RangeInclusiveStruct);
+            if !(inclusive || self.program.types.integer_range(ty)) || args.type_at(0) != field {
+                return Err("cartesian product range".into());
+            }
+            match field.kind() {
+                ty::Uint(ty::UintTy::U8 | ty::UintTy::U16)
+                | ty::Int(ty::IntTy::I8 | ty::IntTy::I16) => {}
+                ty::Uint(ty::UintTy::U32) | ty::Int(ty::IntTy::I32) if inclusive => {
+                    return Err("cartesian product inclusive range".into());
+                }
+                ty::Uint(ty::UintTy::U32) | ty::Int(ty::IntTy::I32) => {}
+                _ => return Err("cartesian product range".into()),
+            }
+            let serial = input.hir_id.local_id.as_u32();
+            let (start, end, guard) = match self.range_bounds(input, setup)? {
+                Some((start, end, _)) => (start, end, String::new()),
+                None if inclusive && !self.check.expr_ty_adjusted(input).is_ref() => {
+                    let range = self.unique_local(format!("baInclusiveRange{serial}"));
+                    setup.push(format!("let {range}: {} = {}", self.ty(ty)?, self.expr(input)?));
+                    (format!("{range}.start"), format!("{range}.end"), format!("!{range}.exhausted && "))
+                }
+                None => return Err("cartesian product range".into()),
+            };
+            let length = self.unique_local(format!("baRangeSize{serial}"));
+            let (cmp, extra) = if inclusive { ("<=", " + 1") } else { ("<", "") };
+            // Widen both bounds before subtraction, including signed intervals
+            // which cross zero. The offset within either dimension fits i64.
             setup.push(format!(
-                "let {length}: u64 = if {start} < {end} {{ ({end} - {start}).to_u64() }} else {{ 0 }}"
+                "let {length}: u64 = if {guard}{start} {cmp} {end} {{ ({end}.to_i64() - {start}.to_i64(){extra}).to_u64() }} else {{ 0 }}"
             ));
             bounds.push((start, length, self.ty(field)?));
         }
@@ -2398,7 +2415,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let pair = self.unique_local(format!("baProductItem{serial}"));
         setup.push(format!("let {total}: u64 = {rows} * {width}"));
         steps.push(format!(
-            "let {pair} = ({left} + ({item} / {width}).to_{a}(), {right} + ({item} % {width}).to_{b}())"
+            "let {pair} = (({left}.to_i64() + ({item} / {width}).to_i64()).to_{a}(), ({right}.to_i64() + ({item} % {width}).to_i64()).to_{b}())"
         ));
         *item = pair;
         Ok((format!("0..{total}"), false))
@@ -2497,6 +2514,51 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ok_or("iterator method")?;
             let op = self.tcx.item_name(id);
             let ty = self.check.expr_ty(recv).peel_refs();
+            if op.as_str() == "tuple_windows" && args.is_empty() && self.itertools_default(x, id) {
+                let Some(pair) = self.program.types.immutable_iterator_item(self.check.expr_ty(x)) else {
+                    return Err("tuple windows item".into());
+                };
+                let ty::Tuple(parts) = pair.kind() else {
+                    return Err("tuple windows item".into());
+                };
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                let element = match parts.as_slice() {
+                    [a, b] if a == b => match a.kind() {
+                        ty::Ref(_, inner, hir::Mutability::Not)
+                            if !inner.is_ref() && !inner.has_non_region_param()
+                                && self.tcx.type_is_copy_modulo_regions(env, *inner) => *inner,
+                        _ => return Err("tuple windows item".into()),
+                    },
+                    _ => return Err("tuple windows item".into()),
+                };
+                let E::MethodCall(_, collection, [], _) = recv.kind else {
+                    return Err("tuple windows receiver".into());
+                };
+                // Only built-in dereferences and Vec's standard slice view
+                // preserve the receiver when we emit an indexed read.
+                let source_element = match self.check.expr_ty(collection).peel_refs().kind() {
+                    ty::Slice(t) | ty::Array(t, _) => *t,
+                    ty::Adt(def, args)
+                        if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                            && self.program.types.global_allocator(args) => args.type_at(0),
+                    _ => return Err("tuple windows receiver".into()),
+                };
+                if source_element != element
+                    || !self.check.type_dependent_def_id(recv.hir_id)
+                        .is_some_and(|id| self.inherent_slice_method(id, &["iter"]))
+                {
+                    return Err("tuple windows receiver".into());
+                }
+                let n = x.hir_id.local_id.as_u32();
+                let source = self.unique_local(format!("baWindowSource{n}"));
+                let len = self.unique_local(format!("baWindowLen{n}"));
+                let pair = self.unique_local(format!("baWindowPair{n}"));
+                setup.push(format!("let {source}: [{}] = {}[..]", self.ty(element)?, self.expr(collection)?));
+                setup.push(format!("let {len}: u64 = if {source}.len() < 2 {{ 0 }} else {{ {source}.len() - 1 }}"));
+                steps.push(format!("let {pair} = ({source}[{item}], {source}[{item} + 1])"));
+                *item = pair;
+                return Ok((format!("0..{len}"), false));
+            }
             if op.as_str() == "cartesian_product"
                 && let [other] = args
                 && self.itertools_default(x, id)
