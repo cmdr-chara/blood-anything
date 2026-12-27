@@ -133,10 +133,16 @@ fn main() {
     let mut outer = src.as_view_with_mut_samples::<Luma<u8>>().unwrap();
     assert_eq!(outer.samples().len(), 2);
     assert_eq!(outer.image_mut_slice().len(), 1);
+    *outer.get_mut_sample(0, 0, 0).unwrap() = 15;
+    assert_eq!(outer.samples()[0], 15);
+    assert!(outer.get_mut_sample(0, 1, 0).is_none());
     outer.image_mut_slice()[0] = 17;
     assert_eq!(src.samples, [17, 13]);
     src.samples = vec![21, 23];
     let mut modified = src.as_view_mut::<Luma<u8>>().unwrap();
+    *modified.get_mut_sample(0, 0, 0).unwrap() = 27;
+    assert_eq!(modified.image_slice(), &[27]);
+    assert!(modified.get_mut_sample(1, 0, 0).is_none());
     modified.image_mut_slice()[0] = 29;
     assert_eq!(modified.image_slice(), &[29]);
     assert_eq!(src.samples[1], 23);
@@ -287,6 +293,13 @@ test "subranges" {
     let layout = SampleLayout { channels: 1, channel_stride: 1, width: 1, width_stride: 1, height: 1, height_stride: 2 }
     let src = FlatSamples_2<Vec<u8>> { samples: [11u8, 13u8], layout: layout, color_hint: .Some(.L8) }
     let outer = View<Vec<u8>, Luma<u8>> { inner: src, phantom: () }
+    if images__flat__View_Buffer__P__get_mut_sample<u8, Luma<u8>>(mut outer, 0, 0, 0) is .Some(slot) {
+        slot[0] = 15
+    } else { assert false }
+    assert outer.inner.samples[0] == 15
+    if images__flat__View_Buffer__P__get_mut_sample<u8, Luma<u8>>(mut outer, 0, 1, 0) is .Some(bad) {
+        assert false
+    }
     let sub = images__flat__View_Buffer__P__image_mut_slice<u8, Luma<u8>>(mut outer)
     assert sub.len() == 1
     sub[0] = 17
@@ -294,6 +307,13 @@ test "subranges" {
     assert outer.inner.samples[1] == 13
     let data = FlatSamples_2<Vec<u8>> { samples: [21u8, 23u8], layout: layout, color_hint: .None }
     let modified = ViewMut<Vec<u8>, Luma<u8>> { inner: data, phantom: () }
+    if images__flat__ViewMut_Buffer__P__get_mut_sample<u8, Luma<u8>>(mut modified, 0, 0, 0) is .Some(slot) {
+        slot[0] = 27
+    } else { assert false }
+    assert modified.inner.samples[0] == 27
+    if images__flat__ViewMut_Buffer__P__get_mut_sample<u8, Luma<u8>>(mut modified, 1, 0, 0) is .Some(bad) {
+        assert false
+    }
     let crop = images__flat__ViewMut_Buffer__P__image_mut_slice<u8, Luma<u8>>(mut modified)
     crop[0] = 29
     let read = images__flat__ViewMut_Buffer__P__image_slice<u8, Luma<u8>>(modified)

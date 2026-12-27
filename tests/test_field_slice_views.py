@@ -109,6 +109,11 @@ impl Unit for u32 { type Elem = u8; const LIMIT: u32 = 10; }
 pub struct Layer<B, P> { inner: Rows<B>, marker: std::marker::PhantomData<P> }
 impl<B, P: Unit> Layer<B, P> {
     pub fn size(&self) -> usize { self.inner.length as usize }
+    pub fn at(&mut self, pos: usize) -> Option<&mut P::Elem> where B: AsMut<[P::Elem]> {
+        if pos >= self.size() { return None; }
+        let index = pos + 1;
+        self.inner.data.as_mut().get_mut(index)
+    }
     pub fn cut(&mut self) -> &mut [P::Elem] where B: AsMut<[P::Elem]> {
         let len = self.size();
         &mut self.inner.data.as_mut()[..len]
@@ -116,6 +121,15 @@ impl<B, P: Unit> Layer<B, P> {
     pub fn scan(&self) -> &[P::Elem] where B: AsRef<[P::Elem]> {
         &self.inner.data.as_ref()[..self.size()]
     }
+}
+pub fn patch(layer: &mut Layer<Vec<u8>, u32>, x: u8, pos: usize) -> u8 {
+    if let Some(slot) = layer.at(pos) { *slot = x; }
+    layer.inner.data[1]
+}
+pub fn indexed(x: u8, pos: u8) -> u8 {
+    let inner = Rows { data: vec![11u8, 23], length: 2 };
+    let mut layer = Layer { inner, marker: std::marker::PhantomData };
+    patch(&mut layer, x, pos as usize)
 }
 pub fn trim(layer: &mut Layer<Vec<u8>, u32>, x: u8) -> usize {
     let part = layer.cut();
@@ -348,6 +362,18 @@ test "views keep the original storage" {
     assert trim(mut outer, 17) == 1
     assert outer.inner.data[0] == 17
     assert outer.inner.data[1] == 8
+    if Layer_B__P__at<u8, u32>(mut outer, 0) is .Some(slot) {
+        slot[0] = 29
+    } else { assert false }
+    assert outer.inner.data[1] == 29
+    if Layer_B__P__at__std__vec__Vec_u8__u32(mut outer, 0) is .Some(slot) {
+        slot[0] = 31
+    } else { assert false }
+    assert outer.inner.data[1] == 31
+    assert patch(mut outer, 37, 0) == 37
+    assert indexed(41, 0) == 41
+    assert indexed(41, 1) == 23
+    assert indexed(41, 2) == 23
 }
 """
 
@@ -410,7 +436,7 @@ class FieldSliceViews(unittest.TestCase):
             subprocess.run([*CLI, source, port, "--verify", "--edges", "--count", "128"],
                            check=True, env=env, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
-            self.assertEqual({"compare", "update", "bounded", "nested", "cropped", "reading"},
+            self.assertEqual({"compare", "update", "bounded", "nested", "cropped", "reading", "indexed"},
                              set(report["verified_symbols"]))
             blocked = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
             self.assertEqual(blocked, {

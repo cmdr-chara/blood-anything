@@ -648,6 +648,19 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
                 ViewResult::Slice,
             )
         }
+        ty::Adt(def, args)
+            if tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                && matches!(args.type_at(0).kind(), ty::Ref(_, _, hir::Mutability::Mut)) =>
+        {
+            // Bounds checks and the index calculation stay in source order.
+            // Only the final lookup can return a loan, including when the
+            // element is an associated type of the other parameter.
+            if !valid_exits(tcx, check, block, false) {
+                return None;
+            }
+            let source = lookup_source(tcx, check, tail)?;
+            (args.type_at(0), source, ViewResult::Indexed(binding))
+        }
         _ if !block.stmts.iter().all(metadata) => return None,
         ty::Ref(..) => {
             use hir::intravisit::Visitor;
@@ -657,13 +670,6 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
                 return None;
             }
             (sig.output(), range.unwrap_or(tail), ViewResult::Slice)
-        }
-        ty::Adt(def, args)
-            if tcx.is_lang_item(def.did(), crate::LangItem::Option)
-                && crate::types::mutable_unit(args.type_at(0)) =>
-        {
-            let source = lookup_source(tcx, check, tail)?;
-            (args.type_at(0), source, ViewResult::Indexed(binding))
         }
         ty::Adt(def, args)
             if def.is_struct() && def.did().is_local() && !def.has_dtor(tcx) && args.len() == 1 =>
