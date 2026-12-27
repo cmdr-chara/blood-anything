@@ -13558,7 +13558,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let [value] = args
         {
             let output = self.check.expr_ty(e);
-            if !self.program.types.snapshot_output(output) && !self.plain_then_output(output) {
+            // Owned payloads can be moved into the prebuilt Option and dropped
+            // with it on the false arm. Borrowed payloads still need the
+            // snapshot/copy forms below so views cannot escape improperly.
+            if !self.program.types.snapshot_output(output)
+                && !self.plain_then_output(output)
+                && self.program.types.borrowed(output)
+            {
                 return Err("then_some payload".into());
             }
             // Rust evaluates the payload even when the condition is false.
