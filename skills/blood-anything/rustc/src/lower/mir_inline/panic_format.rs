@@ -1,10 +1,29 @@
 //! Check that building a panic payload and formatting its arguments can be
-//! replaced by the machine's normal panic trap. The first block's statements
-//! are still evaluated. Follow only fresh formatting temporaries from there.
+//! replaced by the machine's normal panic trap. Keep effects preceding the
+//! first formatted argument and follow only fresh formatting temporaries.
 use super::*;
 use mir::{Operand, Rvalue, StatementKind, TerminatorKind};
 
 impl<'tcx> MirInline<'_, '_, 'tcx> {
+    pub(super) fn format_temporary(&self, statement: &mir::Statement<'tcx>) -> bool {
+        match &statement.kind {
+            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {
+                true
+            }
+            StatementKind::Assign(assign) if assign.0.as_local().is_some() => match &assign.1 {
+                Rvalue::Use(Operand::Constant(_) | Operand::Copy(_), _) => {
+                    self.place_ty(assign.0).is_ref()
+                }
+                Rvalue::Aggregate(kind, ops) => {
+                    matches!(**kind, mir::AggregateKind::Tuple)
+                        && ops.iter().all(|op| self.place_ty_of(op).is_ref())
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     pub(super) fn formatted_panic(&self, bb: mir::BasicBlock) -> bool {
         let TerminatorKind::Call { destination, .. } =
             &self.body.basic_blocks[bb].terminator().kind

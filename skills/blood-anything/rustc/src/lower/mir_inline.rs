@@ -3084,6 +3084,8 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                         &inputs[1],
                         destination.local.as_usize(),
                     )?
+                } else if self.tcx().is_intrinsic(id, sym::saturating_sub) {
+                    self.machine_call(id, nested_args, inputs, self.local_ty(destination.local))?
                 } else if self.tcx().intrinsic(id).is_some() {
                     if self
                         .tcx()
@@ -3399,7 +3401,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             }
             return Ok(mir_tuple_text(&parts));
         }
-        if self.lower.program.types.shared_handle_slice(ty) {
+        if self.lower.program.types.shared_handle_slice(ty) || self.boxed_slice(ty).is_some() {
             return Ok("[]".into());
         }
         if let Some(target) = self.lower.program.types.shared_handle_target(ty)
@@ -3742,7 +3744,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             let name = format!("baMa{}x{}", self.depth, local.as_usize());
             // Blood requires an owned initial value when a machine result
             // containing a slice is reassigned inside the dispatch loop.
-            let zero = if let ty::Adt(def, args) = ty.kind()
+            let zero = if let ty::Adt(def, args) = ty.peel_refs().kind()
                 && def.is_struct()
                 && def.all_fields().any(|f| {
                     crate::types::shared_slice(f.ty(self.tcx(), args).skip_normalization())
@@ -3853,7 +3855,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 }
                 _ => false,
             };
-            for statement in &data.statements {
+            let mut statements = data.statements.as_slice();
+            if traps.contains(&bb) {
+                // A promoted integer may only be representable as a reference
+                // in MIR. Discard the trailing pure formatting temporaries
+                // together, retaining every preceding write or effect.
+                while let Some((last, prefix)) = statements.split_last()
+                    && self.format_temporary(last)
+                {
+                    statements = prefix;
+                }
+            }
+            for statement in statements {
                 match &statement.kind {
                     mir::StatementKind::StorageLive(_) | mir::StatementKind::StorageDead(_) => (),
                     mir::StatementKind::Nop | mir::StatementKind::FakeRead(_) => (),
@@ -4897,6 +4910,20 @@ if {old} < ({place}).1 {{
         {
             return Err("machine observable box address call".into());
         }
+        // Both containers use a Blood Vec. Through the owned slice only
+        // length and element data are visible, not the old spare capacity.
+        if let [vector] = inputs.as_slice()
+            && let ty::Adt(def, args) = vector.ty.kind()
+            && self.tcx().is_diagnostic_item(sym::Vec, def.did())
+            && id.krate == def.did().krate
+            && self.tcx().trait_of_assoc(id).is_none()
+            && self.tcx().item_name(id).as_str() == "into_boxed_slice"
+            && self.lower.program.types.global_allocator(args)
+            && let Some(slice) = self.boxed_slice(dest_ty)
+            && matches!(slice.kind(), ty::Slice(element) if *element == args.type_at(0))
+        {
+            return Ok(self.value(vector.text.clone(), dest_ty));
+        }
         if inputs.len() == 1
             && self
                 .tcx()
@@ -4956,6 +4983,20 @@ if {old} < ({place}).1 {{
             // Pure arithmetic intrinsics the optimiser substitutes for the
             // generic std wrappers: render the operation directly.
             let name = intrinsic.name.as_str();
+            if name == "saturating_sub"
+                && let [left, right] = inputs.as_slice()
+                && left.ty == dest_ty
+                && right.ty == dest_ty
+                && matches!(dest_ty.kind(), ty::Uint(_))
+                && !wide_int(dest_ty)
+            {
+                let suffix = self.lower.ty(dest_ty)?;
+                let text = format!(
+                    "(try ({}).checked_sub({})).ok().unwrap_or(0{suffix})",
+                    left.text, right.text
+                );
+                return Ok(self.value(text, dest_ty));
+            }
             if matches!(name, "integer_max" | "integer_min") && inputs.len() == 2 {
                 let (x, y) = (&inputs[0], &inputs[1]);
                 let comparison = if name == "integer_max" { ">" } else { "<" };
