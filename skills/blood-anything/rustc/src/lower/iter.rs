@@ -6006,15 +6006,21 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         // element with its index. The index is the blood loop variable, so
         // continue cannot repeat or skip an element, and len is read once
         // before the loop, exactly the borrow Rust holds for the iteration.
-        if let E::MethodCall(enumerate, inner, [], _) = source.kind
-            && enumerate.ident.name.as_str() == "enumerate"
-            && let E::MethodCall(iter, place, [], _) = inner.kind
-            && iter.ident.name.as_str() == "iter_mut"
-            && [source, inner].iter().all(|x| {
-                self.check
-                    .type_dependent_def_id(x.hir_id)
-                    .is_some_and(|id| self.tcx.crate_name(id.krate).as_str() == "core")
-            })
+        let mut enumerated = source;
+        let mut limits = Vec::new();
+        while let E::MethodCall(_, inner, [count], _) = enumerated.kind {
+            let skip = self.iterator_method(enumerated, "skip");
+            if !skip && !self.iterator_method(enumerated, "take") {
+                break;
+            }
+            limits.push((skip, count));
+            enumerated = inner;
+        }
+        if let E::MethodCall(_, inner, [], _) = enumerated.kind
+            && self.iterator_method(enumerated, "enumerate")
+            && let E::MethodCall(_, place, [], _) = inner.kind
+            && let Some(id) = self.check.type_dependent_def_id(inner.hir_id)
+            && self.inherent_slice_method(id, &["iter_mut"])
             && let ty = self.check.expr_ty(place).peel_refs()
             && (ty.is_array()
                 || ty.is_slice()
@@ -6029,10 +6035,30 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         {
             let len = self.unique_local(format!("baEnumLen{}", source.hir_id.local_id.as_u32()));
             setup.push(format!("let {len}: u64 = {place}.len()"));
+            // Enumerate precedes every adapter, so indices remain absolute.
+            // Evaluate counts once in receiver order, even on an empty slice.
+            // Clamp before adding to avoid overflow at usize::MAX.
+            let mut start = "0".to_owned();
+            for (skip, count) in limits.into_iter().rev() {
+                let n = count.hir_id.local_id.as_u32();
+                let limit = self.unique_local(format!("baEnumLimit{n}"));
+                setup.push(format!("let {limit}: u64 = {}", self.expr(count)?));
+                if skip {
+                    let next = self.unique_local(format!("baEnumStart{n}"));
+                    setup.push(format!(
+                        "let {next}: u64 = if {limit} < {len} - {start} {{ {start} + {limit} }} else {{ {len} }}"
+                    ));
+                    start = next;
+                } else {
+                    setup.push(format!(
+                        "if {limit} < {len} - {start} {{ {len} = {start} + {limit} }}"
+                    ));
+                }
+            }
             self.bindings.insert(index_key, binder.clone());
             self.bindings.insert(key, format!("{place}[{binder}]"));
             steps.push(self.expr(some.body)?);
-            setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
+            setup.push(format!("for {binder} in {start}..{len} {}", block(&steps)));
             return Ok(block(&setup));
         }
         // zip with one mutable fixed-size-chunk side. The mutable target is
