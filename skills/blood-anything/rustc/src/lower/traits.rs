@@ -3287,6 +3287,24 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("_{text}").replace(|c: char| !c.is_ascii_alphanumeric(), "_")
             })
             .collect();
+        let slice_conversion_suffix = (|| {
+            let [input] = declaration_sig.inputs() else { return String::new() };
+            let ty::Ref(region, source, hir::Mutability::Not) = *input.kind() else {
+                return String::new();
+            };
+            let ty::Ref(out, target, hir::Mutability::Not) = *declaration_sig.output().kind() else {
+                return String::new();
+            };
+            if region != out || target == source || !target.is_slice() {
+                return String::new();
+            }
+            let converted = result
+                .replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+                .trim_matches('_')
+                .to_owned();
+            if converted.is_empty() { String::new() } else { format!("_{converted}") }
+        })();
+        let suffix = format!("{suffix}{slice_conversion_suffix}");
         let method_name = tcx.item_name(method);
         let original_clone = tcx.is_lang_item(tr, crate::LangItem::Clone);
         if method_name.as_str() == "clone" && !original_clone {
@@ -3387,10 +3405,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             let ty::Ref(region, source, hir::Mutability::Not) = *input.kind() else {
                 return Err("expected shared trait view input".into());
             };
-            // Reinterpreting a slice of T as bytes needs a representation
-            // guarantee which an unconstrained Blood witness cannot provide.
+            // The output lifetime is the input lifetime, so Blood provenance
+            // is exact even when the borrowed view has another element type.
+            // Keep that conversion closed at this use: an uninstantiated
+            // projection cannot share one concrete witness row soundly.
             if !matches!(*declared.output().kind(), ty::Ref(out, target, hir::Mutability::Not)
-                if region == out && (deref_view || target == source)) {
+                if region == out
+                    && (deref_view || target == source || !normalized_output.has_non_region_param()))
+            {
                 return Err("unproven trait slice conversion".into());
             }
             " from { arg0 }"

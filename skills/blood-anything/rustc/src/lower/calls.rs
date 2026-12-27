@@ -3433,28 +3433,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                         self.concrete_witnesses.push((owner, actual));
                         continue;
                     }
-                    // A trait and implementor that both come from dependency
-                    // crates still have a real impl there: register it so the
-                    // witness can be emitted from the impl's actual bodies.
-                    // External enum implementors (Cow and similar) erase to
-                    // representations whose inner standard witnesses Blood
-                    // cannot provide, so their emitted bodies would not pass
-                    // the checker: keep them TODO conservatively.
-                    let actual_is_external_enum = matches!(
-                        actual.peel_refs().kind(),
-                        ty::Adt(def, _) if def.is_enum() && !def.did().is_local()
-                    );
-                    if !owner.is_local()
-                        && !actual_is_external_enum
-                        && let Some(imp) = self.resolve_cross_impl(owner, actual)
-                    {
-                        let mut impls = self.program.cross_impls.borrow_mut();
-                        let key = (owner, imp, format!("{actual}"));
-                        if !impls.contains(&key) {
-                            impls.push(key);
-                        }
-                        continue;
-                    }
+                    // Cross-crate impl bodies are not emitted as standalone
+                    // Blood witness rows. Until that representation exists,
+                    // a concrete external instantiation cannot promise the
+                    // all-or-nothing trait witness required by the package.
                     return Err("standard trait witness".into());
                 }
             }

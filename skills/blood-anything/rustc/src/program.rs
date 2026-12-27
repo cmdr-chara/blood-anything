@@ -4803,10 +4803,6 @@ pub struct Program<'tcx> {
     // half-open tuple representation: (trait, implementor, item, default reductions).
     pub std_range_iterator_impls:
         std::cell::RefCell<Vec<(DefId, String, String, bool)>>,
-    // Dependency-crate impls required by concrete instantiations:
-    // (trait, impl block, self type).
-    pub cross_impls:
-        std::cell::RefCell<Vec<(rustc_span::def_id::DefId, rustc_span::def_id::DefId, String)>>,
 }
 
 const REPEATED_BOUND: &str = "two instances of one parameterized trait";
@@ -7287,7 +7283,6 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         std_deref_impls: std::cell::RefCell::new(Vec::new()),
         std_to_string_impls: std::cell::RefCell::new(Vec::new()),
         std_range_iterator_impls: std::cell::RefCell::new(Vec::new()),
-        cross_impls: std::cell::RefCell::new(Vec::new()),
         global_names: used,
     };
     for &key in &ids {

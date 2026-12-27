@@ -24,7 +24,7 @@ pub(super) fn shared_range_reader<'tcx>(
             .iter()
             .all(|t| matches!(t.kind(), ty::Uint(_)) && !wide_int(*t))
         || !types.is_copy(output)
-        || super::transparent::transparent_array(tcx, output).is_none()
+        || types.borrowed(output)
     {
         return false;
     }
