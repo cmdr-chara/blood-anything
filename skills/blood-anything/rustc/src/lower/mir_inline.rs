@@ -696,6 +696,16 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             let constant = self.scalar_const_value(*inner, bits)?;
             return Ok(self.value(constant.text, ty));
         }
+        if wide_int(ty) {
+            let bits = value
+                .try_to_bits(Size::from_bits(128))
+                .ok_or_else(|| format!("mir scalar constant {ty}"))?;
+            return Ok(MirValue {
+                text: format!("({}u64, {}u64)", bits as u64, bits >> 64),
+                ty,
+                shape: MirShape::ScalarConst(bits),
+            });
+        }
         if let Some(width) = self.lower.scalar_width(ty) {
             let bits = value
                 .try_to_bits(Size::from_bits(width))
@@ -1820,7 +1830,22 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     });
                 }
                 if wide_int(left.ty) || wide_int(right.ty) {
-                    return Err("mir 128-bit operator".into());
+                    if left.ty != right.ty {
+                        return Err("mir mixed 128-bit operator".into());
+                    }
+                    let text = match op {
+                        mir::BinOp::Eq => format!("({} == {})", left.text, right.text),
+                        mir::BinOp::Ne => format!("({} != {})", left.text, right.text),
+                        mir::BinOp::Lt => Lower::wide_compare_parts(&left.text, &right.text, "<", left.ty.is_signed()),
+                        mir::BinOp::Le => Lower::wide_compare_parts(&left.text, &right.text, "<=", left.ty.is_signed()),
+                        mir::BinOp::Gt => Lower::wide_compare_parts(&left.text, &right.text, ">", left.ty.is_signed()),
+                        mir::BinOp::Ge => Lower::wide_compare_parts(&left.text, &right.text, ">=", left.ty.is_signed()),
+                        mir::BinOp::BitAnd => format!("(({}).0 & ({}).0, ({}).1 & ({}).1)", left.text, right.text, left.text, right.text),
+                        mir::BinOp::BitOr => format!("(({}).0 | ({}).0, ({}).1 | ({}).1)", left.text, right.text, left.text, right.text),
+                        mir::BinOp::BitXor => format!("(({}).0 ^ ({}).0, ({}).1 ^ ({}).1)", left.text, right.text, left.text, right.text),
+                        _ => return Err("mir 128-bit operator".into()),
+                    };
+                    return Ok(self.value(text, dest_ty));
                 }
                 // Operands are pure values, so short-circuiting is exact.
                 let logical = left.ty.is_bool();
@@ -1978,7 +2003,37 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             return Ok(self.value(operand.text, target));
                         }
                         if wide_int(operand.ty) || wide_int(target) {
-                            return Err("mir 128-bit cast".into());
+                            if operand.ty == target {
+                                return Ok(self.value(operand.text, target));
+                            }
+                            let text = if wide_int(operand.ty) && wide_int(target) {
+                                operand.text
+                            } else if wide_int(operand.ty) {
+                                let low = format!("({}).0", operand.text);
+                                match target.kind() {
+                                    ty::Uint(ty::UintTy::U64) | ty::Uint(ty::UintTy::Usize) => low,
+                                    ty::Int(ty::IntTy::I64) | ty::Int(ty::IntTy::Isize) => format!("{low}.to_i64()"),
+                                    _ => {
+                                        let suffix = self.lower.ty(target)?;
+                                        format!("{low}.to_{suffix}()")
+                                    }
+                                }
+                            } else {
+                                let low = match operand.ty.kind() {
+                                    ty::Uint(ty::UintTy::U64) | ty::Uint(ty::UintTy::Usize) => operand.text.clone(),
+                                    ty::Int(ty::IntTy::I64) | ty::Int(ty::IntTy::Isize) => format!("({}).to_u64()", operand.text),
+                                    ty::Bool => format!("(if {} {{ 1u64 }} else {{ 0u64 }})", operand.text),
+                                    _ if operand.ty.is_integral() => format!("({}).to_u64()", operand.text),
+                                    _ => return Err("mir 128-bit cast".into()),
+                                };
+                                let high = if operand.ty.is_signed() {
+                                    format!("if {} < 0 {{ {}u64 }} else {{ 0u64 }}", operand.text, u64::MAX)
+                                } else {
+                                    "0u64".into()
+                                };
+                                format!("({low}, {high})")
+                            };
+                            return Ok(self.value(text, target));
                         }
                         let suffix = self.lower.ty(target)?;
                         if operand.ty.is_bool() {
