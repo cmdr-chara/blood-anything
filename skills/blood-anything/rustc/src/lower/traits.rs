@@ -1662,6 +1662,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         let identity_sig = tcx.instantiate_bound_regions_with_erased(
             tcx.fn_sig(method).instantiate_identity().skip_normalization(),
         );
+        // A formal by-value T instantiated with &'a I::Item is a shared
+        // read of the item. Keep it distinct from the owned operation.
+        let shared_input = if tr == owner
+            && let Some(receiver) = implementor
+            && let Some(input) = site.get(1).and_then(|arg| arg.as_type())
+            && let ty::Ref(_, item, hir::Mutability::Not) = *input.kind()
+            && let Some(output) =
+                crate::program::shared_item_argument(tcx, self.id, tr, receiver, item)
+        {
+            if !matches!(receiver.kind(), ty::Param(param)
+                if self.program.functions[&self.key].traits.contains(&(tr, param.index)))
+                || !encodes_trait_type_parameters(tcx, tr)
+                || !method_has_receiver
+                || method_own_generics
+                || !matches!(identity_sig.inputs(), [_, arg] if *arg == identity.type_at(1))
+                || !matches!(identity_sig.output().kind(), ty::Alias(_, alias)
+                    if alias.kind == (ty::AliasTyKind::Projection { def_id: output }))
+            {
+                return Err("unsupported shared item operation".into());
+            }
+            true
+        } else {
+            false
+        };
         let formal_callback_input = |index: usize| {
             identity
                 .get(index)
@@ -2068,6 +2092,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
             let mode = match ty.kind() {
+                _ if shared_input && index == 1 => "",
                 ty::Ref(_, _, hir::Mutability::Mut) if place => "mut ",
                 ty::Ref(_, _, hir::Mutability::Mut) => {
                     return Err("trait operation receiver".into());
@@ -2411,7 +2436,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 method_name.as_str()
             };
-        let name = if let Some(assoc) = projection {
+        let name = if shared_input {
+            format!("{method_name}_ref{suffix}")
+        } else if let Some(assoc) = projection {
             format!(
                 "{}_{method_name}{suffix}",
                 snake_case(tcx.item_name(assoc).as_str())

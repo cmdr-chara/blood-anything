@@ -272,3 +272,104 @@ test "caller projected iterator" {{
 }}
 """)
             self.check_native(root, port, 3)
+
+    def test_higher_ranked_shared_input_then_move_the_noncopy_item(self):
+        source_text = r"""
+pub trait Inspect<T> {
+    type Key;
+    fn inspect(&mut self, input: T) -> Self::Key;
+}
+pub struct Data { pub n: i32 }
+#[derive(Copy, Clone)]
+pub struct Reader { pub n: i32 }
+impl Iterator for Reader {
+    type Item = Data;
+    fn next(&mut self) -> Option<Data> {
+        if self.n == 0 { return None; }
+        self.n -= 1;
+        Some(Data { n: self.n })
+    }
+}
+#[derive(Copy, Clone)]
+pub struct Recorder { pub seen: i32 }
+impl<'a> Inspect<&'a Data> for Recorder {
+    type Key = i32;
+    fn inspect(&mut self, input: &'a Data) -> i32 {
+        self.seen = self.seen * 10 + input.n;
+        self.seen
+    }
+}
+pub fn watch<I, F, K>(iter: &mut I, action: &mut F) -> Option<(K, I::Item)>
+where I: Iterator, F: for<'a> Inspect<&'a I::Item, Key = K> {
+    let x = iter.next()?;
+    let key = action.inspect(&x);
+    Some((key, x))
+}
+pub fn run(r: &mut Reader, c: &mut Recorder) -> Option<(i32, Data)> {
+    watch(r, c)
+}
+pub fn escaping<'a, I, F, K>(x: &'a I::Item, action: &mut F) -> K
+where I: Iterator, F: Inspect<&'a I::Item, Key = K> {
+    action.inspect(x)
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "inspect.rs"
+            port = root / "port"
+            source.write_text(source_text)
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            self.assertEqual(
+                [f["name"] for f in report["functions"] if f["todo"]], ["escaping"]
+            )
+            oracle = root / "oracle.rs"
+            oracle.write_text(source_text + r"""
+fn main() {
+    let mut r = Reader { n: 3 };
+    let mut c = Recorder { seen: 5 };
+    while let Some((key, item)) = run(&mut r, &mut c) {
+        println!("{} {}", key, item.n);
+    }
+    println!("{} {}", r.n, c.seen);
+}
+""")
+            subprocess.run(
+                ["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", root / "oracle"],
+                check=True,
+            )
+            rows = subprocess.check_output([root / "oracle"], text=True).splitlines()
+            remaining, trace = rows.pop().split()
+            with (port / "port.blood").open("a") as out:
+                out.write(r"""
+impl BaTrait_Inspect<Data, i32> for Recorder {
+    fn inspect_ref_T(mut arg0: Self, arg1: Data) -> i32 {
+        Recorder_inspect(mut arg0, arg1)
+    }
+}
+""")
+                for label, function in [
+                    ("generic", "watch<Data, Reader, Recorder, i32>"),
+                    ("specialized", "watch__Reader_Recorder_i32"),
+                    ("caller", "run"),
+                ]:
+                    out.write(f"""
+test "{label} read then move" {{
+    let r = Reader {{ n: 3 }}
+    let c = Recorder {{ seen: 5 }}
+""")
+                    for row in rows:
+                        key, value = row.split()
+                        out.write(f"""
+    match {function}(mut r, mut c) {{
+        .Some(v) => {{ assert v.0 == {key}; assert v.1.n == {value} }},
+        .None => assert false
+    }}
+""")
+                    out.write(f"""
+    assert {function}(mut r, mut c).is_none()
+    assert r.n == {remaining}
+    assert c.seen == {trace}
+}}
+""")
+            self.check_native(root, port, 3)

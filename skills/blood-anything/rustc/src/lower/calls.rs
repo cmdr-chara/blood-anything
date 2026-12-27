@@ -1499,6 +1499,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             let trait_ref = ty::EarlyBinder::bind(self.tcx, bound.trait_ref)
                 .instantiate(self.tcx, args)
                 .skip_normalization();
+            // A higher-ranked reference cannot be submitted as a bare
+            // obligation or propagated without its lifetime binder.
+            if trait_ref.has_escaping_bound_vars() {
+                return false;
+            }
             let infcx = self.tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
             let obligation = Obligation::new(
                 self.tcx,

@@ -1770,6 +1770,48 @@ fn projection_item_bounds<'tcx>(
     result
 }
 
+// A higher-ranked input can be borrowed for just the operation. Require
+// an associated output fixed independently of that loan, so no reference
+// into the item can escape through the result.
+pub(crate) fn shared_item_argument<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: DefId,
+    owner: DefId,
+    receiver: Ty<'tcx>,
+    item: Ty<'tcx>,
+) -> Option<DefId> {
+    if !owner.is_local() || tcx.generics_of(owner).count() != 2 {
+        return None;
+    }
+    let ty::Alias(_, alias) = item.kind() else {
+        return None;
+    };
+    let ty::AliasTyKind::Projection { def_id } = alias.kind else {
+        return None;
+    };
+    if !tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id) {
+        return None;
+    }
+    tcx.param_env(id).caller_bounds().find_map(|clause| {
+        let bound = clause.as_projection_clause()?.skip_binder();
+        if tcx.parent(bound.def_id()) != owner
+            || bound.projection_term.self_ty() != receiver
+            || !matches!(bound.term.as_type()?.kind(), ty::Param(_))
+        {
+            return None;
+        }
+        let input = bound.projection_term.args.get(1)?.as_type()?;
+        match *input.kind() {
+            ty::Ref(region, inner, hir::Mutability::Not)
+                if matches!(region.kind(), ty::ReBound(..)) && inner == item =>
+            {
+                Some(bound.def_id())
+            }
+            _ => None,
+        }
+    })
+}
+
 fn uses_trait_projection<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: ty::Ty<'tcx>,
@@ -3530,6 +3572,12 @@ impl<'tcx> Function<'tcx> {
                 } else if matches!(actual.kind(), ty::Alias(..)) {
                     self.blood_with_current_projections(types, actual)
                         .unwrap_or_else(|_| ident(formal.name))
+                } else if let ty::Ref(_, item, hir::Mutability::Not) = *actual.kind()
+                    && let Some(bound) = explicit_trait
+                    && shared_item_argument(tcx, id, owner, bound.self_ty(), item).is_some()
+                {
+                    self.blood_with_current_projections(types, item)
+                        .unwrap_or_else(|_| ident(formal.name))
                 } else {
                     types
                         .signature_type(actual)
@@ -3703,6 +3751,15 @@ impl<'tcx> Function<'tcx> {
             // argument of an already declared iterator witness. Check its
             // source as well as its spelling: other traits can also have Item.
             let iterator_item = |ty: ty::Ty<'tcx>| {
+                let ty = match *ty.kind() {
+                    ty::Ref(region, inner, hir::Mutability::Not)
+                        if matches!(region.kind(), ty::ReBound(..))
+                            && shared_item_argument(tcx, id, owner, tr.self_ty(), inner).is_some() =>
+                    {
+                        inner
+                    }
+                    _ => ty,
+                };
                 let ty::Alias(_, alias) = ty.kind() else {
                     return false;
                 };
