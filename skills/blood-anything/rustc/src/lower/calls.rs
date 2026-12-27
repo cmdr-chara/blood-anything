@@ -1905,12 +1905,30 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.closure_literal(closure, expected_moves);
         }
         if let ty::Param(param) = self.check.expr_ty(value).peel_refs().kind()
-            && matches!(value.kind, E::Path(_))
             && self.program.functions[&self.key]
                 .callables
                 .contains_key(&param.index)
         {
-            return self.expr(value);
+            if matches!(value.kind, E::Path(_)) {
+                return self.expr(value);
+            }
+            // `&mut f` where `f: F` and `F: FnMut` uses the blanket FnMut
+            // implementation for a mutable reborrow. Forwarding the same
+            // callable value preserves the captured state; only a direct
+            // parameter place proves that no temporary or reordering intervened.
+            if let E::AddrOf(_, hir::Mutability::Mut, inner) = value.kind
+                && matches!(inner.kind, E::Path(_))
+                && let E::Path(ref path) = inner.kind
+                && let Res::Local(binding) = self.check.qpath_res(path, inner.hir_id)
+                && self
+                    .tcx
+                    .hir_body_owned_by(self.id.expect_local())
+                    .params
+                    .iter()
+                    .any(|param| matches!(param.pat.kind, hir::PatKind::Binding(_, bound, _, _) if bound == binding))
+            {
+                return self.expr(inner);
+            }
         }
         if let ty::FnDef(id, generic_args) = *self.check.expr_ty(value).kind() {
             if id.is_local()
