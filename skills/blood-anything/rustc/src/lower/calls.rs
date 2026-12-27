@@ -1147,6 +1147,94 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    // Given Wrapper<T>: Read<Item = T>, rustc can select the caller
+    // predicate instead of the dependency impl. The predicate proves the
+    // trait but does not separately expose every bound on that impl. For
+    // a shared projected slice require a unique possible impl even before
+    // testing its bounds, and check the equality against the impl itself.
+    fn unique_slice_provider(
+        &self,
+        tr: DefId,
+        method: DefId,
+        actual: Ty<'tcx>,
+        imp: DefId,
+        impl_args: ty::GenericArgsRef<'tcx>,
+    ) -> bool {
+        let tcx = self.tcx;
+        if !matches!(tcx.def_kind(method), DefKind::AssocFn)
+            || tcx.generics_of(method).count() != 1
+            || impl_args.is_empty()
+            // Fundamental wrappers permit new impls in downstream crates.
+            || actual.ty_adt_def().is_none_or(|def| def.is_fundamental())
+        {
+            return false;
+        }
+        let sig = tcx
+            .fn_sig(method)
+            .instantiate_identity()
+            .skip_normalization()
+            .skip_binder();
+        let [input] = sig.inputs() else { return false };
+        let ty::Ref(_, receiver, hir::Mutability::Not) = *input.kind() else {
+            return false;
+        };
+        let ty::Ref(_, output, hir::Mutability::Not) = *sig.output().kind() else {
+            return false;
+        };
+        let ty::Slice(element) = *output.kind() else {
+            return false;
+        };
+        let ty::Alias(_, projection) = element.kind() else {
+            return false;
+        };
+        let ty::AliasTyKind::Projection { def_id: item } = projection.kind else {
+            return false;
+        };
+        if tcx.parent(item) != tr
+            || projection.args.len() != 1
+            || !matches!(receiver.kind(), ty::Param(param) if param.index == 0)
+            || projection.args.type_at(0) != receiver
+        {
+            return false;
+        }
+        let Some(&value) = tcx.impl_item_implementor_ids(imp).get(&item) else {
+            return false;
+        };
+        if tcx.generics_of(value).count() != impl_args.len() {
+            return false;
+        }
+        let element = tcx
+            .type_of(value)
+            .instantiate(tcx, impl_args)
+            .skip_normalization();
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        if !tcx.type_is_copy_modulo_regions(env, element)
+            || !env.param_env.caller_bounds().any(|clause| {
+                let Some(predicate) = clause.as_projection_clause() else {
+                    return false;
+                };
+                let predicate = predicate.skip_binder();
+                predicate.def_id() == item
+                    && predicate.projection_term.self_ty() == actual
+                    && predicate.term.as_type() == Some(element)
+            })
+        {
+            return false;
+        }
+        // Blanket, specialized and more specific impls could change the
+        // dispatch at monomorphization time. Only unrelated nominal types
+        // are trivially disjoint.
+        tcx.all_impls(tr).all(|other| {
+            other == imp
+                || tcx
+                    .type_of(other)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .ty_adt_def()
+                    .is_some_and(|def| Some(def) != actual.ty_adt_def())
+        })
+    }
+
     // A dependency trait implemented for a dependency type is closed by the
     // orphan rule: downstream crates cannot add another impl for that pair.
     // Typechecking sometimes selects a redundant caller where-clause instead
@@ -1232,7 +1320,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 );
                 let holds = infcx.predicate_must_hold_modulo_regions(&obligation);
                 !holds
-            }) {
+            }) && !self.unique_slice_provider(tr, id, actual, imp, impl_args) {
                 continue;
             }
             found.push((imp, impl_args));
