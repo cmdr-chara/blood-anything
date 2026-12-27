@@ -66,6 +66,16 @@ fn projection_has_trait<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, tr: DefId) -> boo
         })
 }
 
+fn implemented_trait(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
+    tcx.trait_of_assoc(id).or_else(|| {
+        let imp = tcx.impl_of_assoc(id)?;
+        if !matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: true }) {
+            return None;
+        }
+        Some(tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization().def_id)
+    })
+}
+
 fn param_substitution<'tcx>(pattern: Ty<'tcx>, actual: Ty<'tcx>, index: u32) -> Option<Ty<'tcx>> {
     if let ty::Param(param) = pattern.kind() {
         return (param.index == index).then_some(actual);
@@ -3201,6 +3211,85 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         None
+    }
+
+    fn unit_data_literal(&self, ty: Ty<'tcx>) -> Option<String> {
+        match ty.kind() {
+            ty::Tuple(fields) if fields.is_empty() => Some("()".into()),
+            ty::Adt(def, args) if def.is_struct() && !def.has_dtor(self.tcx) => {
+                if args.has_non_region_param() {
+                    return None;
+                }
+                let fields = def
+                    .all_fields()
+                    .map(|field| {
+                        let value = self.unit_data_literal(
+                            field.ty(self.tcx, args).skip_normalization(),
+                        )?;
+                        let name = field.name.as_str();
+                        Some(if name.starts_with(|c: char| c.is_ascii_digit()) {
+                            format!("field{name}: {value}")
+                        } else {
+                            format!("{}: {value}", ident(field.name))
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some(format!("{} {{ {} }}", self.ty(ty).ok()?, fields.join(", ")))
+            }
+            _ => None,
+        }
+    }
+
+    // A shared-slice-to-array conversion copies exactly N scalar elements
+    // when the lengths match. The standard conversion cannot be overridden
+    // for the foreign array type, and its error payload is zero-sized data.
+    // Build the Result in the value world so if-let/match observe the same
+    // success or failure as Rust.
+    fn array_copy_result(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        source: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let tcx = self.tcx;
+        let Some((payload, error)) = result_parts(tcx, self.check.expr_ty(e)) else {
+            return Ok(None);
+        };
+        let ty::Array(elem, len) = payload.kind() else {
+            return Ok(None);
+        };
+        if !(elem.is_numeric() && !wide_int(*elem) || elem.is_bool() || elem.is_char()) {
+            return Err("try array conversion element".into());
+        }
+        let Some(count) = crate::types::array_len(tcx, *len) else {
+            return Err("try array conversion length".into());
+        };
+        if count > 64 {
+            return Err("try array conversion length".into());
+        }
+        let source_ty = self.check.expr_ty(source).peel_refs();
+        if !matches!(source_ty.kind(), ty::Slice(inner) | ty::Array(inner, _) if inner == elem) {
+            return Err("try array conversion source".into());
+        }
+        let Some(error_value) = self.unit_data_literal(error) else {
+            return Err("try array conversion error".into());
+        };
+        let source_code = match self.slice_source(source)? {
+            Some(source) => source,
+            None => self.expr(source)?,
+        };
+        let suffix = e.hir_id.local_id.as_u32();
+        let held = self.unique_local(format!("baTryArray{suffix}"));
+        let result_ty = self.ty(self.check.expr_ty(e))?;
+        let elements: Vec<String> =
+            (0..count).map(|i| format!("{held}[{i}].clone()")).collect();
+        self.std_results.insert(e.hir_id);
+        Ok(Some(block(&[
+            format!("let {held} = {source_code}"),
+            format!(
+                "if {held}.len() == {count} {{ {result_ty}.Ok([{}]) }} else {{ {result_ty}.Err({error_value}) }}",
+                elements.join(", ")
+            ),
+        ])))
     }
 
     // `<&mut [T; N] as TryFrom<&mut [T]>>::try_into(...).unwrap()` is an
@@ -7211,10 +7300,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok("[]".into());
         }
+        if let [value] = args
+            && tcx.item_name(id).as_str() == "try_from"
+            && implemented_trait(tcx, id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::TryFrom, tr))
+            && let Some(converted) = self.array_copy_result(e, value)?
+        {
+            return Ok(converted);
+        }
         // Widening integer try_from always succeeds, so only `.Ok` is built.
         if let [value] = args
-            && tcx
-                .trait_of_assoc(id)
+            && implemented_trait(tcx, id)
                 .is_some_and(|tr| tcx.is_diagnostic_item(sym::TryFrom, tr))
             && let Some((dest, error)) = result_parts(tcx, self.check.expr_ty(e))
         {
@@ -11391,6 +11487,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(count);
         }
+        if args.is_empty()
+            && self
+                .check
+                .type_dependent_def_id(e.hir_id)
+                .filter(|method| self.tcx.item_name(*method).as_str() == "try_into")
+                .and_then(|method| implemented_trait(self.tcx, method))
+                .is_some_and(|tr| self.tcx.is_diagnostic_item(sym::TryInto, tr))
+            && let Some(converted) = self.array_copy_result(e, receiver)?
+        {
+            return Ok(converted);
+        }
         if self
             .check
             .type_dependent_def_id(e.hir_id)
@@ -13409,7 +13516,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             && count <= 64
         {
             let source_ty = self.check.expr_ty(conv_receiver).peel_refs();
-            if !matches!(source_ty.kind(), ty::Slice(inner) | ty::Array(inner, _) if inner == elem) {
+            let vec_source = matches!(source_ty.kind(), ty::Adt(def, params)
+                if tcx.is_diagnostic_item(sym::Vec, def.did())
+                    && params.type_at(0) == *elem
+                    && self.program.types.global_allocator(params));
+            if !vec_source
+                && !matches!(source_ty.kind(), ty::Slice(inner) | ty::Array(inner, _) if inner == elem)
+            {
                 return Err("try_into array source".into());
             }
             let source = match self.slice_source(conv_receiver)? {
