@@ -1675,6 +1675,40 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty::Adt(_, fields) = receiver.kind() else {
             return None;
         };
+        // A snapshot of the concrete receiver can satisfy the operations
+        // that required Copy in the generic body. Other type parameters
+        // (e.g. a visitor) stay in the callee's own parameter space.
+        if let Some(function) = self.program.functions.get(&Key::original(target)) {
+            let mut mixed = identity.to_vec();
+            let valid = args.iter().enumerate().all(|(index, actual)| {
+                if actual == identity[index] || actual.as_region().is_some() {
+                    return true;
+                }
+                let Some(ty) = actual.as_type() else {
+                    return false;
+                };
+                if matches!(ty.kind(), ty::Param(_)) {
+                    return true;
+                }
+                if !fields.contains(&identity[index])
+                    || ty.has_non_region_param()
+                    || !(function.copies.contains(&(index as u32)) || function.copy_relaxed)
+                    || self.program.types.is_copy(ty)
+                    || !self.program.types.snapshot_cloneable_data(ty)
+                {
+                    return false;
+                }
+                mixed[index] = actual;
+                true
+            });
+            if valid && mixed.as_slice() != identity.as_slice() {
+                return Some(Key {
+                    id: target,
+                    args: Some(tcx.erase_and_anonymize_regions(tcx.mk_args(&mixed))),
+                    array_views: 0,
+                });
+            }
+        }
         let mut concrete = None;
         for (index, actual) in args.iter().enumerate() {
             if !fields.iter().any(|arg| arg == identity[index]) {
