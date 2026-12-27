@@ -1,71 +1,53 @@
-//! Rust/Blood probe for the private basement overlap scan. The small mirror
-//! types and `check` body are copied from the pinned basements.rs because
-//! both `Overlap` and the scan are private there.
+//! Rust/Blood probe for the private basement overlap scan. `Overlap` is
+//! extracted from the pinned basements.rs by extract_pz_private_probes.sh at
+//! oracle build time and uses the real public pzby geometry types.
+use pz_world::GameRand;
+use pz_worldgen::pzby::{PzbyBuilding, PzbyHeader, PzbyRoom};
 use std::fmt::Write;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
-#[derive(Clone)]
-struct Room {
-    level: i32,
-}
-#[derive(Clone)]
-struct Building {
-    rooms: Vec<usize>,
-    x: i32,
-    y: i32,
-    x2: i32,
-    y2: i32,
-}
-impl Building {
-    fn w(&self) -> i32 {
-        self.x2.wrapping_sub(self.x)
-    }
-    fn h(&self) -> i32 {
-        self.y2.wrapping_sub(self.y)
-    }
-    fn max_level(&self, rooms: &[Room]) -> i32 {
-        self.rooms
-            .iter()
-            .map(|&r| rooms[r].level)
-            .fold(-100, i32::max)
-    }
-}
-#[derive(Clone)]
-struct Header {
-    rooms: Vec<Room>,
-    buildings: Vec<Building>,
-}
-#[derive(Default)]
-struct Overlap {
-    placed: Vec<(Rc<Header>, i32, i32, i32)>,
-}
-impl Overlap {
-    fn check(&self, h: &Header, x: i32, y: i32, z: i32) -> bool {
-        let b = &h.buildings[0];
-        self.placed.iter().any(|(ph, px, py, pz)| {
-            let pb = &ph.buildings[0];
-            let (z_min1, z_max1) = (*pz, pz + pb.max_level(&ph.rooms));
-            let (z_min2, z_max2) = (z, z + b.max_level(&h.rooms));
-            if z_min2 > z_max1 || z_max2 < z_min1 {
-                return false;
-            }
-            if x >= px + pb.w() || x + b.w() <= *px {
-                return false;
-            }
-            !(y >= py + pb.h() || y + b.h() <= *py)
-        })
+include!("overlap_extracted.rs");
+
+struct Count(i32);
+impl GameRand for Count {
+    fn next(&mut self, _max: i32) -> i32 {
+        self.0 += 1;
+        0
     }
 }
 
-fn room(level: i32) -> Room {
-    Room { level }
+fn base_header() -> PzbyHeader {
+    static BASE: OnceLock<PzbyHeader> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("pzby-overlap-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rand = Count(0);
+        let loaded = PzbyHeader::load(&sample(&dir), &mut rand).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        loaded
+    })
+    .clone()
 }
 
-fn building(x: i32, y: i32, x2: i32, y2: i32, rooms: Vec<usize>) -> Building {
-    Building {
+fn room(level: i32) -> PzbyRoom {
+    PzbyRoom {
+        name: "room".into(),
+        level,
+        rects: vec![],
+        x: 0,
+        y: 0,
+        x2: 0,
+        y2: 0,
+    }
+}
+
+fn building(x: i32, y: i32, x2: i32, y2: i32, rooms: Vec<usize>) -> PzbyBuilding {
+    PzbyBuilding {
         rooms,
+        emptyoutside: vec![],
         x,
         y,
         x2,
@@ -73,39 +55,60 @@ fn building(x: i32, y: i32, x2: i32, y2: i32, rooms: Vec<usize>) -> Building {
     }
 }
 
-fn header(levels: &[i32], buildings: Vec<Building>) -> Header {
-    Header {
-        rooms: levels.iter().map(|&level| room(level)).collect(),
-        buildings,
-    }
+fn header(levels: &[i32], buildings: Vec<PzbyBuilding>) -> PzbyHeader {
+    let mut header = base_header();
+    header.path = PathBuf::new();
+    header.version = 1;
+    header.used_tile_names.clear();
+    header.width = 1;
+    header.height = 1;
+    header.levels = levels.len() as i32;
+    header.rooms = levels.iter().map(|&level| room(level)).collect();
+    header.buildings = buildings;
+    header
 }
 
-fn normal_header(width: i32, height: i32, level: i32) -> Header {
+fn normal_header(width: i32, height: i32, level: i32) -> PzbyHeader {
     header(&[level], vec![building(0, 0, width, height, vec![0])])
 }
 
-fn blood_room(level: i32) -> String {
-    format!("PzbyRoom {{ name: \"\", level: {level}, rects: [], x: 0, y: 0, x2: 0, y2: 0 }}")
+fn blood_room(room: &PzbyRoom) -> String {
+    let rects = room
+        .rects
+        .iter()
+        .map(|(x, y, w, h)| format!("({x}, {y}, {w}, {h})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "PzbyRoom {{ name: {:?}, level: {}, rects: [{}], x: {}, y: {}, x2: {}, y2: {} }}",
+        room.name, room.level, rects, room.x, room.y, room.x2, room.y2
+    )
 }
 
-fn blood_building(building: &Building) -> String {
+fn blood_building(building: &PzbyBuilding) -> String {
     let rooms = building
         .rooms
         .iter()
         .map(|room| format!("{room}u64"))
         .collect::<Vec<_>>()
         .join(", ");
+    let emptyoutside = building
+        .emptyoutside
+        .iter()
+        .map(|room| format!("{room}u64"))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "PzbyBuilding {{ rooms: [{rooms}], emptyoutside: [], x: {}, y: {}, x2: {}, y2: {} }}",
+        "PzbyBuilding {{ rooms: [{rooms}], emptyoutside: [{emptyoutside}], x: {}, y: {}, x2: {}, y2: {} }}",
         building.x, building.y, building.x2, building.y2
     )
 }
 
-fn blood_header(header: &Header) -> String {
+fn blood_header(header: &PzbyHeader) -> String {
     let rooms = header
         .rooms
         .iter()
-        .map(|room| blood_room(room.level))
+        .map(blood_room)
         .collect::<Vec<_>>()
         .join(", ");
     let buildings = header
@@ -115,7 +118,8 @@ fn blood_header(header: &Header) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "PzbyHeader {{ path: Ext_std__path__PathBuf {{ encoded: [] }}, version: 0, used_tile_names: [], width: 0, height: 0, levels: 0, rooms: [{rooms}], buildings: [{buildings}], chunk_table_position: 0u64 }}"
+        "PzbyHeader {{ path: Ext_std__path__PathBuf {{ encoded: [] }}, version: {}, used_tile_names: [], width: {}, height: {}, levels: {}, rooms: [{rooms}], buildings: [{buildings}], chunk_table_position: 0u64 }}",
+        header.version, header.width, header.height, header.levels
     )
 }
 
@@ -133,7 +137,7 @@ fn call_assert(
     test: &mut String,
     label: &str,
     overlap: &Overlap,
-    candidate: &Header,
+    candidate: &PzbyHeader,
     x: i32,
     y: i32,
     z: i32,

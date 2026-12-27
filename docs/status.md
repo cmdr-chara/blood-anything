@@ -77,6 +77,7 @@ sh benchmarks/pz_slice_ends.sh "$pz_crates" "$oracle_dir/src"
 sh benchmarks/pz_lookup_tables.sh "$pz_crates" "$oracle_dir/src"
 sh benchmarks/pz_core_defaults.sh "$pz_crates" "$oracle_dir/src"
 sh benchmarks/pz_text_placeholders.sh "$pz_crates" "$oracle_dir/src"
+sh benchmarks/extract_pz_private_probes.sh "$(dirname "$pz_crates")" "$oracle_dir/src"
 for f in bytes util pool path request; do
     sed '/^\/\/!/d' "$pz_crates/pz-pathfind/src/$f.rs" > "$oracle_dir/src/pathfind_$f.rs"
 done

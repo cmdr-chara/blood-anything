@@ -1,10 +1,13 @@
 //! Rust/Blood probes for ordered vehicle id sets, pending render rebuilds and
-//! the StateLighting constructor. PendingRender's private fields are copied
-//! from the pinned invalidate.rs so Rust can exercise the real invariants.
+//! the StateLighting constructor. PendingRender is extracted from the pinned
+//! invalidate.rs by extract_pz_private_probes.sh at oracle build time.
+use pz_world::square_mutation::SquarePos;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::io;
 use std::path::Path;
+
+include!("pending_render_extracted.rs");
 
 fn ints(values: &BTreeSet<i32>) -> String {
     format!(
@@ -71,29 +74,9 @@ fn vehicle_ids() -> String {
     test
 }
 
-// The private state and the two methods below are the exact definitions in
-// crates/pz-world-render/src/invalidate.rs at the pinned revision. Keeping
-// them in this module lets Rust mutate private state without weakening the
-// comparison to public-only construction.
-type SquarePos = (i32, i32, i32);
-#[derive(Clone, Debug, Default)]
-struct PendingProbe {
-    squares: BTreeSet<SquarePos>,
-    chunks: BTreeSet<(i32, i32)>,
-    buildings: bool,
-    vispoly: BTreeSet<(i32, i32, i32)>,
-    puddles: BTreeSet<SquarePos>,
-    cutaways_changed: bool,
-    grid_occlusion_epoch: i32,
-}
-impl PendingProbe {
-    fn new() -> Self {
-        Self::default()
-    }
-    fn has_rebuilds(&self) -> bool {
-        !self.squares.is_empty() || !self.chunks.is_empty() || self.buildings
-    }
-}
+// The extraction is included in this module deliberately: private fields stay
+// private outside the probe, while the oracle can construct the exact states.
+type PendingProbe = PendingRender;
 
 fn blood_pending(p: &PendingProbe) -> String {
     let triples = |values: &BTreeSet<SquarePos>| {
