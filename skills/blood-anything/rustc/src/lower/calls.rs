@@ -15365,6 +15365,39 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .trait_of_assoc(id)
                 .is_some_and(|tr| tcx.def_path_str(tr).ends_with("string::ToString"))
         {
+            // Display for char's case-mapping iterators writes every scalar
+            // produced by the mapping. A char has no word context, so the
+            // generated unconditional Unicode tables are the complete result.
+            // Coherence prevents a user Display or ToString override for the
+            // standard iterator type.
+            if let E::MethodCall(_, case_receiver, [], _) = receiver.kind
+                && let Some(case_id) = self.check.type_dependent_def_id(receiver.hir_id)
+                && matches!(
+                    tcx.item_name(case_id).as_str(),
+                    "to_uppercase" | "to_lowercase"
+                )
+                && self.inherent_char_method(case_id)
+                && self.check.expr_ty(case_receiver).peel_refs().is_char()
+            {
+                let upper = tcx.item_name(case_id).as_str() == "to_uppercase";
+                let suffix = e.hir_id.local_id.as_u32();
+                let input = self.unique_local(format!("baCaseInput{suffix}"));
+                let scalars = self.unique_local(format!("baCaseScalars{suffix}"));
+                let out = self.unique_local(format!("baCaseOut{suffix}"));
+                return Ok(block(&[
+                    format!("let {input}: u32 = {}", self.expr(case_receiver)?),
+                    format!("let {scalars}: [u32; 3] = baCaseMapping({input}, {upper})"),
+                    format!("let {out} = std.bytes.Bytes.new()"),
+                    format!("baPushChar(mut {out}, {scalars}[0])"),
+                    format!(
+                        "if {scalars}[1] != 0u32 {{ baPushChar(mut {out}, {scalars}[1]) }}"
+                    ),
+                    format!(
+                        "if {scalars}[2] != 0u32 {{ baPushChar(mut {out}, {scalars}[2]) }}"
+                    ),
+                    format!("{out}.to_str() ?? \"\""),
+                ]));
+            }
             let value = self.expr(receiver)?;
             if ty.is_bool() {
                 return Ok(format!("if {value} {{ \"true\" }} else {{ \"false\" }}"));
