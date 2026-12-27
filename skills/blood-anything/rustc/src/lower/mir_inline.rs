@@ -2863,6 +2863,51 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         }
     }
 
+    // Update the snapshot of this owner, never a reference into another
+    // value. EmptyPartial proves all omitted fields are None and none of
+    // the represented fields have a destructor. Keep that proof only for
+    // direct stores of Copy data to a represented field.
+    fn update_partial_field(
+        &mut self,
+        dest: mir::Place<'tcx>,
+        rhs: &mir::Rvalue<'tcx>,
+        env: &mut HashMap<mir::Local, MirValue<'tcx>>,
+    ) -> Result<(), String> {
+        let [mir::PlaceElem::Field(field, _)] = dest.projection.as_slice() else {
+            return Err("mir place write".into());
+        };
+        let ty = self.local_ty(dest.local);
+        let field_ty = self.place_ty(dest);
+        let Some(owner) = env.get(&dest.local) else {
+            return Err("mir uninitialized partial write".into());
+        };
+        if self.machine
+            || owner.ty != ty
+            || !matches!(owner.shape, MirShape::EmptyPartial)
+            || self.assignments(dest.local) != 1
+            || !self.machine_erased_copy(field_ty, 0)
+            || !matches!(rhs, mir::Rvalue::Use(op, _) if op.place().is_some_and(|p| p.as_local().is_some()))
+            || !self.partial_view_field_inclusion(ty, rustc_abi::VariantIdx::ZERO)
+                .is_some_and(|included| included[field.as_usize()])
+        {
+            return Err("mir place write".into());
+        }
+        let def = ty.ty_adt_def().ok_or("mir partial field owner")?;
+        let name = ident(def.non_enum_variant().fields[*field].name);
+        let value = self.eval_rvalue(rhs, field_ty, env)?;
+        if value.ty != field_ty {
+            return Err("mir partial field type".into());
+        }
+        let temp = self.lower.unique_local(format!("baPartial{}", dest.local.as_u32()));
+        let text = block(&[
+            format!("let {temp} = {}", owner.text),
+            format!("{temp}.{name} = {}", value.text),
+            temp,
+        ]);
+        env.insert(dest.local, MirValue { text, ty, shape: MirShape::EmptyPartial });
+        Ok(())
+    }
+
     fn eval_block(
         &mut self,
         start: mir::BasicBlock,
@@ -2888,7 +2933,8 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                 mir::StatementKind::Assign(assign) => {
                     let (dest, rvalue) = &**assign;
                     if !dest.projection.is_empty() {
-                        return Err("mir place write".into());
+                        self.update_partial_field(*dest, rvalue, &mut env)?;
+                        continue;
                     }
                     let ty = self.local_ty(dest.local);
                     let typing_env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);

@@ -43,8 +43,8 @@ impl<'tcx> Partial<'tcx> {
         })
     }
 
-    // Follow an acyclic constructor or update. Only direct local assignments
-    // are allowed, so no alias can populate an empty option. A transfer must
+    // Follow an acyclic constructor or update. Direct writes to represented
+    // fields leave omitted options intact. A transfer must
     // use the same field of the single proven input, never a sibling argument.
     fn produces_empty(&self, id: DefId, input_empty: bool, depth: usize) -> bool {
         let tcx = self.tcx;
@@ -80,6 +80,15 @@ impl<'tcx> Partial<'tcx> {
                 };
                 let (dest, rhs) = &**assign;
                 let Some(local) = dest.as_local() else {
+                    if let [mir::PlaceElem::Field(field, _)] = dest.projection.as_slice()
+                        && body.local_decls[dest.local].ty == self.value
+                        && empty.contains(&dest.local)
+                        && !self.omitted.contains(field)
+                        && let mir::Rvalue::Use(operand, _) = rhs
+                        && operand.place().is_some_and(|p| p.as_local().is_some())
+                    {
+                        continue;
+                    }
                     return false;
                 };
                 let known = match rhs {
