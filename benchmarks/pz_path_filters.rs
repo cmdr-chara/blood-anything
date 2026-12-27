@@ -2,10 +2,43 @@
 use std::fmt::Write;
 use std::path::Path;
 
-include!("path_filters_extracted.rs");
+use pz_fs::ModInfo;
+use pz_lua_api::savefile::save_name;
+
+include!("grandparent_extracted.rs");
 
 fn q(text: &str) -> String {
     format!("{text:?}").replace('$', "$$")
+}
+
+fn debug_flag(debug: &str, field: &str) -> bool {
+    let needle = format!(", {field}: ");
+    let at = debug
+        .rfind(&needle)
+        .unwrap_or_else(|| panic!("missing {field} in {debug}"));
+    let rest = &debug[at + needle.len()..];
+    if rest.starts_with("true") {
+        true
+    } else if rest.starts_with("false") {
+        false
+    } else {
+        panic!("non-boolean {field} in {debug}")
+    }
+}
+
+fn debug_option_bool_is_none(debug: &str, field: &str) -> bool {
+    let needle = format!(", {field}: ");
+    let at = debug
+        .rfind(&needle)
+        .unwrap_or_else(|| panic!("missing {field} in {debug}"));
+    let rest = &debug[at + needle.len()..];
+    if rest.starts_with("None") {
+        true
+    } else if rest.starts_with("Some(") {
+        false
+    } else {
+        panic!("non-option {field} in {debug}")
+    }
 }
 
 fn option_assert(function: &str, input: &str, expected: Option<String>) -> String {
@@ -20,6 +53,62 @@ fn option_assert(function: &str, input: &str, expected: Option<String>) -> Strin
             q(input)
         ),
     }
+}
+
+fn mod_info_assert(input: &str, info: &ModInfo) -> String {
+    let debug = format!("{info:?}");
+    let available_is_none = debug_option_bool_is_none(&debug, "available");
+    let read = debug_flag(&debug, "read");
+    let valid = debug_flag(&debug, "valid");
+    let checks = [
+        format!("info.dir == {}", q(&info.dir)),
+        format!("info.common_dir == {}", q(&info.common_dir)),
+        format!("info.version_dir == {}", q(&info.version_dir)),
+        format!("info.posters.len() == {}", info.posters.len()),
+        format!("info.require.is_none() == {}", info.require.is_none()),
+        format!(
+            "info.incompatible.is_none() == {}",
+            info.incompatible.is_none()
+        ),
+        format!("info.load_after.is_none() == {}", info.load_after.is_none()),
+        format!(
+            "info.load_before.is_none() == {}",
+            info.load_before.is_none()
+        ),
+        format!("info.name == {}", q(&info.name)),
+        format!("info.description == {}", q(&info.description)),
+        format!("info.id == {}", q(&info.id)),
+        format!("info.url.is_none() == {}", info.url.is_none()),
+        format!("info.author.is_none() == {}", info.author.is_none()),
+        format!(
+            "info.mod_version.is_none() == {}",
+            info.mod_version.is_none()
+        ),
+        format!("info.icon.is_none() == {}", info.icon.is_none()),
+        format!("info.category.is_none() == {}", info.category.is_none()),
+        format!("info.workshop_id == {}", q(&info.workshop_id)),
+        format!("info.source == {}", q(&info.source)),
+        format!(
+            "info.version_min.is_none() == {}",
+            info.version_min.is_none()
+        ),
+        format!(
+            "info.version_max.is_none() == {}",
+            info.version_max.is_none()
+        ),
+        format!("info.packs.len() == {}", info.packs.len()),
+        format!("info.tile_defs.len() == {}", info.tile_defs.len()),
+        format!("info.available.is_none() == {available_is_none}"),
+        format!("info.read == {read}"),
+        format!("info.valid == {valid}"),
+    ];
+    format!(
+        "    assert match mods__ModInfo_new({}, {}, {}) {{ info => {} }}",
+        q(input),
+        q(&info.common_dir),
+        q(&info.version_dir),
+        checks.join(" && ")
+    )
 }
 
 pub(super) fn generate(output: &Path) -> std::io::Result<()> {
@@ -55,15 +144,7 @@ pub(super) fn generate(output: &Path) -> std::io::Result<()> {
         "a",
     ] {
         let info = ModInfo::new(input, "common".into(), "version".into());
-        writeln!(
-            fs_tests,
-            "    assert match mods__ModInfo_new({}, \"common\", \"version\") {{ info => info.source == {} && info.workshop_id == {} && info.dir == {} && info.common_dir == \"common\" && info.version_dir == \"version\" && info.name == \"Unnamed Mod\" && info.id == \"undefined_id\" && info.read == false && info.valid == false }}",
-            q(input),
-            q(&info.source),
-            q(&info.workshop_id),
-            q(&info.dir)
-        )
-        .unwrap();
+        writeln!(fs_tests, "{}", mod_info_assert(input, &info)).unwrap();
     }
     fs_tests.push_str("}\n");
     std::fs::write(output.join("path_filters_test.blood"), fs_tests)?;
