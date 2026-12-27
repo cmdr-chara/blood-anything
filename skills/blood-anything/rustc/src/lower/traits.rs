@@ -1476,10 +1476,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             // nested inside the receiver's implementor (for example inside
             // ImageBuffer<P, Vec<P::Subpixel>>). Static operations still scan
             // the implementing type because they have no exact receiver.
-            let site_types = site
-                .iter()
-                .skip(usize::from(method_has_receiver))
-                .filter_map(|arg| arg.as_type());
+            // An encoded trait argument (e.g. Map<I::Item>) is already
+            // part of the bound on the implementing parameter. Dispatch
+            // through that witness, not through the trait defining Item.
+            let skip = if tr.is_local()
+                && let Some(receiver) = site.first().and_then(|arg| arg.as_type())
+                && let ty::Param(param) = receiver.kind()
+                && function.traits.contains(&(tr, param.index))
+                && encodes_trait_type_parameters(tcx, tr)
+            {
+                tcx.generics_of(tr).count()
+            } else {
+                usize::from(method_has_receiver)
+            };
+            let site_types = site.iter().skip(skip).filter_map(|arg| arg.as_type());
             'site_args: for arg in site_types {
                 if matches!(arg.peel_refs().kind(), ty::Closure(..)) {
                     continue;

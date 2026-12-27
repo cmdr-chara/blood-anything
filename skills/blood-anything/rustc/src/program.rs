@@ -3527,6 +3527,9 @@ impl<'tcx> Function<'tcx> {
             let rendered = if let Some(actual) = actual {
                 if matches!(actual.peel_refs().kind(), ty::Param(p) if p.index == param.index) {
                     implementor_name.clone()
+                } else if matches!(actual.kind(), ty::Alias(..)) {
+                    self.blood_with_current_projections(types, actual)
+                        .unwrap_or_else(|_| ident(formal.name))
                 } else {
                     types
                         .signature_type(actual)
@@ -3696,6 +3699,25 @@ impl<'tcx> Function<'tcx> {
                 }) || uses_trait_projection(tcx, ty, owner, param.index)
             });
             let needed = needed_traits.contains(&(owner, param.index));
+            // A local bound such as M: Map<I::Item> can reuse the item
+            // argument of an already declared iterator witness. Check its
+            // source as well as its spelling: other traits can also have Item.
+            let iterator_item = |ty: ty::Ty<'tcx>| {
+                let ty::Alias(_, alias) = ty.kind() else {
+                    return false;
+                };
+                let ty::AliasTyKind::Projection { def_id } = alias.kind else {
+                    return false;
+                };
+                let ty::Param(iter) = alias.args.type_at(0).kind() else {
+                    return false;
+                };
+                owner.is_local()
+                    && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)
+                    && self.traits.contains(&(tcx.parent(def_id), iter.index))
+                    && encodes_trait_type_parameters(tcx, owner)
+                    && self.blood_with_current_projections(types, ty).is_ok()
+            };
 
             if !(used || needed)
                 || !is_param(tr.self_ty())
@@ -3705,7 +3727,11 @@ impl<'tcx> Function<'tcx> {
                     .iter()
                     .skip(1)
                     .any(|arg| match arg.as_type() {
-                        Some(ty) => ty.has_non_region_param() && !matches!(ty.kind(), ty::Param(_)),
+                        Some(ty) => {
+                            ty.has_non_region_param()
+                                && !matches!(ty.kind(), ty::Param(_))
+                                && !iterator_item(ty)
+                        }
                         None => arg.as_region().is_none(),
                     })
                 || tcx.fn_trait_kind_from_def_id(owner).is_some()
