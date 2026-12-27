@@ -6904,6 +6904,63 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         }
     }
 
+    fn has_mutable_pattern_binding(pat: &Pat<'tcx>) -> bool {
+        let mut found = false;
+        pat.walk(|part| {
+            found |= matches!(part.kind, PatKind::Binding(hir::BindingMode::MUT, _, _, _));
+            true
+        });
+        found
+    }
+
+    // Rust's `mut` in a by-value pattern only changes the ownership of the
+    // bound local. Blood pattern bindings are copies in a plain match, so
+    // rebind them before the arm: moving the copy is the same bit-for-bit
+    // transfer as Rust's move, while the unmatched scrutinee remains available
+    // to other arms. cloneable_data excludes destructors, mutable references
+    // and interior mutability, so the inaccessible duplicate cannot be observed.
+    // Or-patterns are kept conservative because their structurally distinct
+    // bindings may not all be in scope in the generated alternative.
+    fn mutable_pattern_rebinds(&self, pat: &'tcx Pat<'tcx>) -> Result<Vec<String>, String> {
+        let mut names = Vec::new();
+        let mut has_or = false;
+        let mut invalid = false;
+        pat.walk(|part| {
+            has_or |= matches!(part.kind, PatKind::Or(_));
+            if matches!(part.kind, PatKind::Binding(hir::BindingMode::MUT, _, _, _)) {
+                if let PatKind::Binding(_, key, _, None) = part.kind {
+                    let binding_ty = self.check.instantiate(self.check.node_type(key));
+                    if !self.program.types.cloneable_data(binding_ty) {
+                        invalid = true;
+                    }
+                    names.push(self.local_name(key));
+                }
+            }
+            true
+        });
+        if has_or && !names.is_empty() {
+            return Err("mutable alternative pattern binding".into());
+        }
+        if invalid {
+            return Err("mutable pattern data".into());
+        }
+        names.sort();
+        names.dedup();
+        Ok(names
+            .into_iter()
+            .map(|name| format!("let {name} = move {name}"))
+            .collect())
+    }
+
+    fn rebind_mutable_pattern(&self, pat: &'tcx Pat<'tcx>, body: String) -> Result<String, String> {
+        let prologue = self.mutable_pattern_rebinds(pat)?;
+        Ok(if prologue.is_empty() {
+            body
+        } else {
+            Self::prepend_prologue(prologue, body)
+        })
+    }
+
     fn pattern_moves_value(&self, pat: &'tcx Pat<'tcx>) -> bool {
         let ty = self.check.pat_ty(pat);
         match pat.kind {
@@ -7277,10 +7334,21 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
 
     fn pattern(&mut self, pat: &'tcx Pat<'tcx>) -> Code {
         match pat.kind {
-            PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::REF, key, _, None) => {
+            PatKind::Binding(
+                hir::BindingMode::NONE | hir::BindingMode::MUT | hir::BindingMode::REF,
+                key,
+                _,
+                None,
+            ) => {
                 // Match ergonomics can bind a reference even without an
                 // explicit ref modifier. Blood captures a separate value.
                 let binding_ty = self.check.instantiate(self.check.node_type(key));
+                let by_value_mutable = matches!(pat.kind, PatKind::Binding(hir::BindingMode::MUT, _, _, _));
+                if by_value_mutable
+                    && matches!(binding_ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                {
+                    return Err("mutable reference pattern".into());
+                }
                 if let ty::Ref(_, inner, mutability) = binding_ty.kind()
                     && !crate::types::mutable_view(self.tcx, binding_ty)
                     && !self.unit_view_locals.contains(&key)
@@ -11489,6 +11557,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     format!("{pattern} if ({})", implicit.join(" && "))
                 };
                 let yes = self.expr(yes)?;
+                let yes = self.rebind_mutable_pattern(local.pat, yes)?;
                 let no = no
                     .map(|e| self.expr(e))
                     .transpose()?
@@ -11524,6 +11593,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 let subject = self.value(local.init)?;
                 let name = self.local_name(key);
                 let yes = self.expr(yes)?;
+                let yes = self.rebind_mutable_pattern(local.pat, yes)?;
                 let no = no
                     .map(|e| self.expr(e))
                     .transpose()?
@@ -11552,6 +11622,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     format!("{pattern} if ({})", implicit.join(" && "))
                 };
                 let yes = self.expr(yes)?;
+                let yes = self.rebind_mutable_pattern(local.pat, yes)?;
                 let no = no
                     .map(|e| self.expr(e))
                     .transpose()?
@@ -11579,6 +11650,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     pattern = format!("{pattern} if ({})", guards.join(" && "));
                 }
                 let yes = self.expr(yes)?;
+                let yes = self.rebind_mutable_pattern(local.pat, yes)?;
                 let no = no
                     .map(|e| self.expr(e))
                     .transpose()?
@@ -11600,6 +11672,26 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             E::If(cond, yes, no)
                 if let Some(code) = self.conditional_writeback(cond, yes, no)? =>
             {
+                Ok(code)
+            }
+            E::If(cond, yes, no)
+                if let E::Let(local) = cond.kind
+                    && Self::has_mutable_pattern_binding(local.pat) =>
+            {
+                if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                    return Err("conditional Result binding".into());
+                }
+                let subject = self.value(local.init)?;
+                let pattern = self.pattern(local.pat)?;
+                if !self.take_pattern_guards().is_empty() {
+                    return Err("conditional constant pattern".into());
+                }
+                let yes = self.expr(yes)?;
+                let yes = self.rebind_mutable_pattern(local.pat, yes)?;
+                let mut code = format!("if {subject} is {pattern} {yes}");
+                if let Some(no) = no {
+                    code.push_str(&format!(" else {}", self.expr(no)?));
+                }
                 Ok(code)
             }
             E::If(cond, yes, no) => {
@@ -11648,6 +11740,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         format!("{pattern} if ({})", implicit.join(" && "))
                     };
                     let body = self.loop_body(e.hir_id, label.is_some(), body)?;
+                    let body = self.rebind_mutable_pattern(local.pat, body)?;
                     return Ok(format!(
                         "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
                     ));
@@ -11669,6 +11762,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         format!("{pattern} if ({})", implicit.join(" && "))
                     };
                     let body = self.loop_body(e.hir_id, label.is_some(), body)?;
+                    let body = self.rebind_mutable_pattern(local.pat, body)?;
                     return Ok(format!(
                         "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
                     ));
@@ -11688,6 +11782,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         format!("{pattern} if ({})", implicit.join(" && "))
                     };
                     let body = self.loop_body(e.hir_id, label.is_some(), body)?;
+                    let body = self.rebind_mutable_pattern(local.pat, body)?;
                     return Ok(format!(
                         "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
                     ));
@@ -11703,7 +11798,25 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         return Err("slice pattern".into());
                     };
                     let body = self.loop_body(e.hir_id, label.is_some(), body)?;
+                    let body = self.rebind_mutable_pattern(local.pat, body)?;
                     let body = Self::prepend_prologue(prologue, body);
+                    return Ok(format!(
+                        "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
+                    ));
+                }
+                if let E::Let(local) = cond.kind
+                    && Self::has_mutable_pattern_binding(local.pat)
+                {
+                    if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                        return Err("conditional Result binding".into());
+                    }
+                    let subject = self.value(local.init)?;
+                    let pattern = self.pattern(local.pat)?;
+                    if !self.take_pattern_guards().is_empty() {
+                        return Err("conditional constant pattern".into());
+                    }
+                    let body = self.loop_body(e.hir_id, label.is_some(), body)?;
+                    let body = self.rebind_mutable_pattern(local.pat, body)?;
                     return Ok(format!(
                         "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
                     ));
@@ -12991,6 +13104,10 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             }
                         },
                     };
+                    let mutable_rebinds = self.mutable_pattern_rebinds(arm.pat)?;
+                    if arm.guard.is_some() && !mutable_rebinds.is_empty() {
+                        return Err("mutable pattern guard".into());
+                    }
                     let at_prologues = self.at_prologues.take();
                     let implicit_guards = self.take_pattern_guards();
                     // Generated names mark patterns that already have a guard.
@@ -13137,6 +13254,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         body
                     } else {
                         Self::prepend_prologue(at_prologues, body)
+                    };
+                    let body = if mutable_rebinds.is_empty() {
+                        body
+                    } else {
+                        Self::prepend_prologue(mutable_rebinds, body)
                     };
                     if let Some((condition, optional)) = arm_condition {
                         guarded_arm = Some((condition, body, optional));
