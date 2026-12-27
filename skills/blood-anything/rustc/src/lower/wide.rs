@@ -167,6 +167,44 @@ impl<'tcx> Lower<'_, 'tcx> {
                     format!("(~{x}.0, ~{x}.1)"),
                 ]))
             }
+            // Core's primitive operator implementations forward every
+            // reference combination to the same bit operation on the Copy
+            // values. Orphan rules prevent another implementation for these
+            // primitive operands, and operands are evaluated exactly once.
+            E::Binary(op, lhs, rhs)
+                if matches!(op.node.as_str(), "&" | "|" | "^")
+                    && wide_int(dest)
+                    && self.check.expr_ty(lhs).peel_refs() == dest
+                    && self.check.expr_ty(rhs).peel_refs() == dest
+                    && self.check.type_dependent_def_id(expr.hir_id).is_some_and(|id| {
+                        let tr = self.tcx.trait_of_assoc(id).or_else(|| {
+                            self.tcx.trait_impl_of_assoc(id).map(|imp| {
+                                self.tcx
+                                    .impl_trait_ref(imp)
+                                    .instantiate_identity()
+                                    .skip_normalization()
+                                    .def_id
+                            })
+                        });
+                        let item = match op.node.as_str() {
+                            "&" => crate::LangItem::BitAnd,
+                            "|" => crate::LangItem::BitOr,
+                            _ => crate::LangItem::BitXor,
+                        };
+                        tr.is_some_and(|tr| self.tcx.is_lang_item(tr, item))
+                    }) =>
+            {
+                let left = self.wide_value(lhs)?;
+                let right = self.wide_value(rhs)?;
+                let x = self.unique_local(format!("baLhs{}", lhs.hir_id.local_id.as_u32()));
+                let y = self.unique_local(format!("baRhs{}", rhs.hir_id.local_id.as_u32()));
+                let op = op.node.as_str();
+                Ok(block(&[
+                    format!("let {x}: (u64, u64) = {left}"),
+                    format!("let {y}: (u64, u64) = {right}"),
+                    format!("({x}.0 {op} {y}.0, {x}.1 {op} {y}.1)"),
+                ]))
+            }
             E::Binary(op, lhs, rhs)
                 if matches!(op.node.as_str(), "&" | "|" | "^")
                     && self.check.expr_ty(lhs) == dest
@@ -255,6 +293,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         || self.check.expr_ty(arg).peel_refs().ty_adt_def()
                             .is_some_and(|def| crate::types::is_duration(self.tcx, def.did()))
                         || self.integer_impl(id).is_some_and(wide_int)
+                        || self.iterator_method(expr, "fold")
                         || self.primitive_conversion(id, arg, dest)
                         || (matches!(self.tcx.item_name(id).as_str(), "unwrap" | "expect")
                             && self.tcx.trait_of_assoc(id).is_none()
@@ -828,6 +867,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.push(format!(
                     "if {x}.1 >> 63 == 1 {{ (low, if low == 0 {{ high }} else {{ high.wrapping_sub(1) }}) }} else {{ ({x}.0, {x}.1) }}"
                 ));
+            }
+            ("count_ones", []) => {
+                let low = self.unique_local(format!("baLowBits{suffix}"));
+                let high = self.unique_local(format!("baHighBits{suffix}"));
+                let count = self.unique_local(format!("baCount{suffix}"));
+                lines.push(format!("let {low}: u64 = {x}.0"));
+                lines.push(format!("let {high}: u64 = {x}.1"));
+                lines.push(format!("let {count}: u32 = 0u32"));
+                lines.push(format!(
+                    "while {low} != 0 {{ {low} = {low} & ({low} - 1)\n{count} += 1 }}"
+                ));
+                lines.push(format!(
+                    "while {high} != 0 {{ {high} = {high} & ({high} - 1)\n{count} += 1 }}"
+                ));
+                lines.push(count);
             }
             ("trailing_zeros", []) => {
                 let bits = self.unique_local(format!("baBits{suffix}"));

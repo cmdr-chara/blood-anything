@@ -9903,7 +9903,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     .value
                     .hir_id
         {
-            return Err(format!("unsupported width {ty} in expression"));
+            // Wide integers have a pair representation rather than the
+            // primitive expression representation. Delegate unsupported
+            // compound forms to the explicit wide lowering; it either proves
+            // the operation on both limbs or remains a conservative error.
+            return self.wide_value(e);
         }
         if crate::types::shared_str(self.check.expr_ty_adjusted(e))
             && !ty.is_never()
