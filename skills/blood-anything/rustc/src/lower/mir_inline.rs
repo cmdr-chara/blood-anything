@@ -26,7 +26,9 @@ enum MirShape<'tcx> {
     FixedSlice(u64),
     SliceAddress {
         element: Ty<'tcx>,
-        width: u64,
+        // None means that the slice length was not statically proven; the
+        // wrapper layout checked at the dereference supplies the read width.
+        width: Option<u64>,
         align: u64,
     },
     // The unrepresented fields of this particular owner are all None.
@@ -1129,7 +1131,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         return Err("mir shared slice address".into());
                     };
                     let layout = super::transparent::transparent_array(self.tcx(), wrapper)
-                        .filter(|layout| layout.element == element && layout.width == width)
+                        .filter(|layout| {
+                            layout.element == element
+                                && width.is_none_or(|width| layout.width == width)
+                        })
                         .filter(|_| self.lower.program.types.is_copy(wrapper))
                         .ok_or("mir shared slice wrapper layout")?;
                     let text = self.lower.transparent_array_value(layout, value.text)?;
@@ -1981,10 +1986,13 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         }
                     }
                     mir::CastKind::PtrToPtr
-                        if let MirShape::SliceAddress { element, .. } = operand.shape
-                            && matches!(operand.ty.kind(), ty::RawPtr(src, hir::Mutability::Not) if *src == element)
+                        if let MirShape::SliceAddress { .. } = operand.shape
                             && matches!(target.kind(), ty::RawPtr(_, hir::Mutability::Not)) =>
                     {
+                        // Pointer-to-pointer casts preserve the address and
+                        // provenance. The element metadata from the original
+                        // slice remains the only layout proof; any wrapper
+                        // dereference is checked against it later.
                         Ok(MirValue { ty: target, ..operand })
                     }
                     mir::CastKind::Transmute
@@ -2820,24 +2828,26 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             let else_env = env.clone();
             let then = self.eval_block(target, then_env, gas, path)?;
             let otherwise = self.eval_block(otherwise, else_env, gas, path)?;
+            let result_ty = if then.ty.is_never() { otherwise.ty } else { then.ty };
             return Ok(self.value(
                 format!(
                     "(if {} == {} {{ {} }} else {{ {} }})",
                     discr.text, literals[0], then.text, otherwise.text
                 ),
-                then.ty,
+                result_ty,
             ));
         }
         let mut expr = self.eval_block(otherwise, env.clone(), gas, path)?;
         for ((_, target), literal) in cases.iter().zip(&literals).rev() {
             let arm_env = env.clone();
             let arm = self.eval_block(*target, arm_env, gas, path)?;
+            let result_ty = if arm.ty.is_never() { expr.ty } else { arm.ty };
             expr = self.value(
                 format!(
                     "(if {} == {literal} {{ {} }} else {{ {} }})",
                     discr.text, arm.text, expr.text
                 ),
-                arm.ty,
+                result_ty,
             );
         }
         return Ok(expr);
@@ -3308,13 +3318,25 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                 };
                 let nested_args = nested_args.skip_binder();
                 if target.is_none() {
-                    // Only primitive length formatting and a constant message:
-                    // user Debug impls or dynamic formatting could run code.
+                    // Only primitive length assertions without a dynamic
+                    // formatting payload: user Debug impls could run code.
+                    let inert_assert_message = match args.as_ref() {
+                        [_, _, _, message]
+                            if matches!(message.node, mir::Operand::Constant(_)) =>
+                        {
+                            true
+                        }
+                        [_, _, _, message] => self
+                            .eval_operand(&message.node, &env)
+                            .ok()
+                            .is_some_and(|value| self.representation_empty_mir_value(&value)),
+                        _ => false,
+                    };
                     let length_assertion = !id.is_local()
                         && self.tcx().def_path_str(id) == "core::panicking::assert_failed"
                         && nested_args.types().eq([self.tcx().types.usize; 2])
-                        && matches!(args.as_ref(), [_, _, _, message]
-                            if matches!(message.node, mir::Operand::Constant(_)));
+                        && matches!(args.as_ref(), [_, _, _, _])
+                        && inert_assert_message;
                     if !length_assertion && !self.terminal_panic_entry(id, nested_args) {
                         return Err("mir diverging dependency call".into());
                     }
@@ -3472,7 +3494,6 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                 }
                 let mut checked_call = false;
                 let mut result = if let [input] = inputs.as_slice()
-                    && let MirShape::FixedSlice(width) = input.shape
                     && self.lower.inherent_slice_method(id, &["as_ptr"])
                     && let ty::Slice(element) = *input.ty.peel_refs().kind()
                     && element.is_primitive()
@@ -3486,6 +3507,15 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                         .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(element))
                         .map_err(|_| "mir slice element layout")?;
                     let align = layout.align.abi.bytes();
+                    let width = if let MirShape::FixedSlice(width) = input.shape {
+                        Some(width)
+                    } else {
+                        // The pointer use checked at the dereference determines
+                        // how many elements must be readable. A shorter input is
+                        // already Rust UB there, so the generated indexed read may
+                        // trap; a longer input is read only through the wrapper width.
+                        None
+                    };
                     MirValue {
                         ty: self.local_ty(destination.local),
                         text: input.text.clone(),
