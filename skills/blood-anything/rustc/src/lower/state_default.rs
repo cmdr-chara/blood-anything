@@ -182,6 +182,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         if body.arg_count != args.len() || args.len() + 1 != f.params.len() {
             return Err("default arity".into());
         }
+        // MIR may reuse or ignore an input. Only substitute direct shared
+        // parameters: evaluating one again cannot drop a temporary, panic,
+        // move the value or invoke a user-provided Deref.
+        for (index, arg) in args.iter().enumerate().skip(1) {
+            if self.origin(arg) != Some(index)
+                || !matches!(
+                    self.check.expr_ty(arg).kind(),
+                    ty::Ref(_, _, hir::Mutability::Not)
+                )
+                || self.check.expr_adjustments(arg).iter().any(|a| {
+                    !matches!(
+                        a.kind,
+                        Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+                    )
+                })
+            {
+                return Err("computed default argument".into());
+            }
+        }
         let locals = body
             .args_iter()
             .enumerate()
@@ -225,18 +244,26 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("unsupported default operation".into());
             }
-            let mut types = instance
-                .args
-                .types()
-                .map(|t| self.ty(t))
-                .collect::<Result<Vec<_>, _>>()?;
-            if types.len() != callee.generics.len()
-                || !types.iter().zip(&callee.generics).all(|(ty, param)| {
-                    param.split(':').next() == Some(ty.as_str())
-                        || ty == "str" && param.starts_with(&format!("{}:", callee.params[1].1))
-                })
-            {
+            // Forward the owner's type parameters identically. The sole
+            // operation input may also be instantiated with Rust str, whose
+            // shared reference is already a Blood text view.
+            if instance.args.types().count() != callee.generics.len() {
                 return Err("unproven default type substitution".into());
+            }
+            let mut types = Vec::new();
+            for (actual, declaration) in instance.args.types().zip(&callee.generics) {
+                let name = declaration.split(':').next().unwrap();
+                match actual.kind() {
+                    ty::Param(p) if type_param_name(p.name, p.index) == name => (),
+                    ty::Str
+                        if name == callee.params[1].1
+                            && self.check.expr_ty(arg).peel_refs().is_str() =>
+                    {
+                        ()
+                    }
+                    _ => return Err("unproven default type substitution".into()),
+                }
+                types.push(self.ty(actual)?);
             }
             if !callee.state_methods.is_empty() {
                 types.push("BaDispatch".into());

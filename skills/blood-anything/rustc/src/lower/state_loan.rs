@@ -140,6 +140,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                         return Err("unproven mutable state borrow".into());
                     }
                     if function.state_mut && index == 0 {
+                        if !matches!(self.check.node_type(key).kind(), ty::Ref(_, slot, _) if matches!(slot.kind(),ty::Ref(_,_,hir::Mutability::Mut)))
+                        {
+                            return Err("missing reference slot".into());
+                        }
                         self.check_reborrow_uses(value, key)?;
                     }
                     let param = if index == 0 { 0 } else { body.params.len() };

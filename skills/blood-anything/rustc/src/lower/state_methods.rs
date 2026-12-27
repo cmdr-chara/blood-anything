@@ -224,14 +224,12 @@ pub(crate) fn propagate_state_methods<'tcx>(program: &mut Program<'tcx>, ids: &[
             let mut operations = BTreeSet::new();
             let mut required = Vec::new();
             for call in &function.calls {
-                methods.extend(program.functions[&call.target].state_methods.clone());
                 let callee = &program.functions[&call.target];
+                methods.extend(callee.state_methods.clone());
                 if callee.state_mut {
                     for declaration in &callee.generics {
-                        if function
-                            .generics
-                            .iter()
-                            .any(|g| g == declaration.split(':').next().unwrap())
+                        if let Some((name, _)) = declaration.split_once(':')
+                            && function.generics.iter().any(|g| g == name)
                         {
                             required.push(declaration.clone());
                         }
@@ -243,7 +241,9 @@ pub(crate) fn propagate_state_methods<'tcx>(program: &mut Program<'tcx>, ids: &[
                             .position(|(_, ty)| ty == &operation.receiver)
                             && let Some(&Some(index)) = call.origins.get(i)
                         {
-                            operation.receiver.clone_from(&function.params[index].1);
+                            if let Some((_, ty)) = function.params.get(index) {
+                                operation.receiver.clone_from(ty);
+                            }
                         }
                         operations.insert(operation);
                     }

@@ -250,6 +250,98 @@ test "{trait} retry after failure {fail_at}" {{
 
 @unittest.skipUnless((JSON_ROOT / "Cargo.toml").exists() and shutil.which("blood"), "requires serde_json and Blood")
 class Compound(unittest.TestCase):
+    def test_split_loan_guards(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "control"
+            dep = source / "dep"
+            for crate in (source, dep):
+                (crate / "src").mkdir(parents=True)
+                (crate / "Cargo.toml").write_text(
+                    f'[package]\nname="{crate.name}"\nversion="0.1.0"\nedition="2021"\n'
+                )
+            with (source / "Cargo.toml").open("a") as manifest:
+                manifest.write('[dependencies]\ndep={path="dep"}\n')
+            (dep / "src/lib.rs").write_text(r"""
+pub trait Apply {
+    fn update<T>(&mut self, value: &T) -> Result<(), u8>;
+    fn observe(&mut self);
+    fn repeat<T>(&mut self, value: &T) -> Result<(), u8> {
+        match self.update(value) {
+            Ok(()) => self.update(value),
+            Err(e) => Err(e),
+        }
+    }
+    fn extra<T>(&mut self, value: &T) -> Result<(), u8> {
+        self.observe();
+        self.update(value)
+    }
+    fn swallow<T>(&mut self, value: &T) -> Result<(), u8> {
+        let _ = self.update(value);
+        self.update(value)
+    }
+}
+""")
+            (source / "src/lib.rs").write_text(r"""
+use dep::Apply;
+pub struct Counter { pub count: u8 }
+pub enum Step { Start, Next }
+pub enum Loan<'a> { Held { counter: &'a mut Counter, step: Step } }
+pub enum Guard<'a> { Held { counter: &'a mut Counter, step: Step } }
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        let Guard::Held { counter, .. } = self;
+        counter.count = 99;
+    }
+}
+
+pub fn guarded(c: &mut Counter) -> Result<Guard<'_>, u8> {
+    Ok(Guard::Held { counter: c, step: Step::Start })
+}
+
+pub fn foreign<'a>(_c: &'a mut Counter, other: &'a mut Counter) -> Result<Loan<'a>, u8> {
+    Ok(Loan::Held { counter: other, step: Step::Start })
+}
+
+impl Apply for Loan<'_> {
+    fn observe(&mut self) {
+        match self { Loan::Held { counter, .. } => counter.count = 9 }
+    }
+    fn update<T>(&mut self, _value: &T) -> Result<(), u8> {
+        match self {
+            Loan::Held { counter, step } => {
+                *step = Step::Next;
+                counter.count = 3;
+                Ok(())
+            }
+        }
+    }
+}
+
+pub fn twice<T>(loan: &mut Loan<'_>, value: &T) -> Result<(), u8> {
+    Apply::repeat(loan, value)
+}
+
+pub fn effect<T>(loan: &mut Loan<'_>, value: &T) -> Result<(), u8> {
+    Apply::extra(loan, value)
+}
+
+pub fn ignored<T>(loan: &mut Loan<'_>, value: &T) -> Result<(), u8> {
+    Apply::swallow(loan, value)
+}
+""")
+            port = root / "port"
+            subprocess.run([sys.executable, ROOT / "skills/blood-anything/scripts/ba.py",
+                            "translate", "--rustc", source / "Cargo.toml", port],
+                           check=True, stdout=subprocess.DEVNULL)
+            text = (port / "port.blood").read_text()
+            self.assertIn("pub fn twice<T>", text)
+            for name in ("guarded", "foreign", "effect", "ignored"):
+                self.assertIn(f"// TODO {name} at", text)
+            for name in ("effect", "ignored"):
+                self.assertRegex(text, rf"// TODO {name} at .*unproven fallible state default")
+
     def test_compound(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
