@@ -3886,6 +3886,21 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 ));
                 Ok(())
             }
+            ty::Float(width)
+                if !debug && matches!(width, ty::FloatTy::F32 | ty::FloatTy::F64) =>
+            {
+                self.helper("baFmtFloatDisplay");
+                let bits = match width {
+                    ty::FloatTy::F32 => format!("({value}).to_bits().to_u64()"),
+                    ty::FloatTy::F64 => format!("({value}).to_bits()"),
+                    _ => unreachable!("float display width"),
+                };
+                let small = matches!(width, ty::FloatTy::F32);
+                lines.push(format!(
+                    "baFmtFloatDisplay(mut {buf}, {bits}, {small})"
+                ));
+                Ok(())
+            }
             ty::Adt(..) if !debug => {
                 // A local type with a translated Display: the format hole
                 // produces exactly its Display text.

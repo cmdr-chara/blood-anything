@@ -351,6 +351,67 @@ const FMT_EXP32: &str = r#"fn baFmtExp32(mut out: str, x: f32, upper: bool) {
     baFmtExpDigits(mut out, shortest, marker, significand.to_u64(), exponent)
 }"#;
 
+
+// Rust Display for floats uses the shortest round-trip digits, always in
+// fixed decimal notation. zmij deliberately rounds an exact decimal half to
+// even; Rust chooses the decimal farther from zero. The correction is the
+// same proof used by exponential formatting: write x = odd * 2^binary and
+// the candidate as digits * 10^scale. A half step is exact only when
+// binary = scale - 1 and, for positive scale, 5^scale divides odd.
+const FLOAT_DISPLAY: &str = r#"fn baFmtFloatDisplay(mut out: str, bits: u64, small: bool) {
+    let width = if small { 23u32 } else { 52u32 }
+    let mask = if small { 255u64 } else { 2047u64 }
+    let sign = if small { 31u32 } else { 63u32 }
+    let hidden = 1u64 << width
+    let raw = (bits >> width) & mask
+    let tail = bits & (hidden - 1)
+    if raw == mask {
+        if tail != 0 {
+            out.push("NaN")
+        } else {
+            if bits >> sign != 0 { out.push("-") }
+            out.push("inf")
+        }
+        return
+    }
+    if bits >> sign != 0 { out.push("-") }
+    if raw == 0 && tail == 0 { out.push("0"); return }
+
+    let binary = (if raw == 0 { 1i64 } else { raw.to_i64() }) - (mask >> 1).to_i64() - width.to_i64()
+    let sig = if raw == 0 { tail } else { hidden | tail }
+    let decimal = baDecimalSignificand(sig, binary, raw == 0 || tail != 0, small)
+    let digits = decimal.0
+    let scale = decimal.1
+    while digits % 10 == 0 { digits /= 10; scale += 1 }
+
+    let zeros = sig.trailing_zeros()
+    let odd = sig >> zeros
+    let binary_power = binary + zeros.to_i64()
+    if binary_power == scale - 1 && odd % 4 == 1 && digits % 2 == 0 {
+        let fives = scale
+        while fives > 0 && odd % 5 == 0 { odd /= 5; fives -= 1 }
+        if fives <= 0 { digits += 1 }
+    }
+
+    let mantissa = "".clone()
+    std.text.push_u64(mut mantissa, digits)
+    let exp = scale + mantissa.len().to_i64() - 1
+    if exp < 0 {
+        out.push("0.")
+        let i = -1i64
+        while i > exp { out.push("0"); i -= 1 }
+        out.push(mantissa)
+    } else if scale >= 0 {
+        out.push(mantissa)
+        while scale > 0 { out.push("0"); scale -= 1 }
+    } else {
+        let point = (exp + 1).to_u64()
+        out.push(mantissa[0..point])
+        out.push(".")
+        out.push(mantissa[point..])
+    }
+}"#;
+
 // Blood 0.0.19 canonicalizes -NaN to positive NaN. Rust preserves the sign.
 const PARSE_F32: &str = "fn baParseF32(s: str) -> Option<f32> {
     let x = (try std.num.parse_f32(s)).ok()?
@@ -1330,6 +1391,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baParseF64" => &[PARSE_F64],
         "baFmtExp" => &[FMT_EXP_DIGITS, FMT_EXP],
         "baFmtExp32" => &[FMT_EXP_DIGITS, FMT_EXP32],
+        "baFmtFloatDisplay" => &[WIDE_MUL_U128, include_str!("helpers/float_decimal.blood"), FLOAT_DISPLAY],
         "baDecimal128" => &[WIDE_NEG128, DECIMAL_DIGITS, DECIMAL_128],
         "baFloatDecimal" => &[WIDE_MUL_U128, include_str!("helpers/float_decimal.blood")],
         "baParseF32" => &[PARSE_F32],
