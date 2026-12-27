@@ -6730,6 +6730,30 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 if let Some(key) = key {
                     bindings.push((key, place, access));
                 }
+            } else if matches!(item_ty.kind(), ty::Ref(_, _, hir::Mutability::Not))
+                && self.check.expr_ty_adjusted(item) == item_ty
+                && self.builtin_projection(item)
+                && !item_ty.has_non_region_param()
+                && self.program.types.snapshot_ref(item_ty)
+            {
+                // Copying an already-shared reference out of a projection does
+                // not pin a new place. The referent cannot change while that
+                // shared reference is live, so a structural snapshot preserves
+                // the same value. Restricting the item to a builtin
+                // projection makes its evaluation infallible and free
+                // of observable effects, so tuple-order setup is irrelevant.
+                let name = match key {
+                    Some(key) => self.local_name(key),
+                    None => self.unique_local(format!(
+                        "baDiscard{}",
+                        field.hir_id.local_id.as_u32()
+                    )),
+                };
+                setup.push(format!(
+                    "let {name}: {} = ({}).clone()",
+                    self.ty(item_ty)?,
+                    self.expr(item)?
+                ));
             } else if matches!(item.kind, E::Call(..) | E::MethodCall(..))
                 && let ty::Ref(_, inner, hir::Mutability::Not) = item_ty.kind()
                 && self.check.expr_ty_adjusted(item) == item_ty

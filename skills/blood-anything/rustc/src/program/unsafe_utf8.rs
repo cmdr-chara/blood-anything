@@ -138,20 +138,24 @@ pub(super) fn proven(tcx: TyCtxt<'_>, id: DefId) -> bool {
             let tcx = self.tcx;
             match expr.kind {
                 E::Call(fun, args) => {
-                    let ty::FnDef(callee, _) = *self.check.expr_ty(fun).kind() else {
-                        self.valid = false;
-                        return;
-                    };
-                    if tcx.fn_sig(callee).skip_binder().safety().is_unsafe() {
-                        if tcx.is_diagnostic_item(sym::str_from_utf8_unchecked, callee)
-                            && matches!(fun.kind, E::Path(_))
-                            && let [bytes] = args
-                            && let Some(source) = byte_source(tcx, self.check, bytes)
-                        {
-                            self.visit_expr(source);
-                        } else {
-                            self.valid = false;
+                    let callee_ty = self.check.expr_ty(fun);
+                    if let ty::FnDef(callee, _) = *callee_ty.kind() {
+                        if tcx.fn_sig(callee).skip_binder().safety().is_unsafe() {
+                            if tcx.is_diagnostic_item(sym::str_from_utf8_unchecked, callee)
+                                && matches!(fun.kind, E::Path(_))
+                                && let [bytes] = args
+                                && let Some(source) = byte_source(tcx, self.check, bytes)
+                            {
+                                self.visit_expr(source);
+                            } else {
+                                self.valid = false;
+                            }
+                            return;
                         }
+                    } else if matches!(callee_ty.kind(),
+                        ty::FnPtr(_, header) if header.safety().is_unsafe())
+                    {
+                        self.valid = false;
                         return;
                     }
                 }
@@ -159,9 +163,14 @@ pub(super) fn proven(tcx: TyCtxt<'_>, id: DefId) -> bool {
                     if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
                         && tcx.fn_sig(method).skip_binder().safety().is_unsafe() =>
                 {
+                    // Trait operations carry their unsafe contract in the
+                    // virtual call ABI. The lowerer still rejects raw or
+                    // otherwise unrepresentable arguments and results.
                     if unchecked_range(tcx, self.check, expr).is_none()
                         && unchecked_element(tcx, self.check, expr).is_none()
                         && unchecked_mut_element(tcx, self.check, expr).is_none()
+                        && tcx.trait_of_assoc(method).is_none()
+                        && tcx.trait_impl_of_assoc(method).is_none()
                     {
                         self.valid = false;
                     }

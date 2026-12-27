@@ -71,6 +71,10 @@ pub unsafe fn pure_unsafe() -> u8 {
     1
 }
 
+pub unsafe fn safe_indirect(f: fn(u8) -> u8, x: u8) -> u8 {
+    f(x)
+}
+
 pub unsafe fn closure_conversion(buf: &[MaybeUninit<u8>], offset: usize) -> &str {
     let written = unsafe { buf.get_unchecked(offset..) };
     let copy = |byte: u8| byte;
@@ -136,6 +140,10 @@ fn main() {
     println!(
         "    assert pure_unsafe() == {}u8",
         unsafe { probe::pure_unsafe() }
+    );
+    println!(
+        "    assert safe_indirect({{ (x: u8) -> u8 => {{ x + 1 }} }}, 4u8) == {}u8",
+        unsafe { probe::safe_indirect(|x| x + 1, 4) }
     );
     for (bytes, offset) in [
         (&b"xhello"[..], 2usize),
@@ -251,7 +259,7 @@ class UninitUtf8Slice(unittest.TestCase):
             )
             report = json.loads((port / "translation.json").read_text())
             functions = {item["name"]: item for item in report["functions"]}
-            for name in ["slice_tail", "slice_whole", "checked_tail", "unchecked_len", "pure_unsafe", "write_unchecked", "mutable_unchecked_read"]:
+            for name in ["slice_tail", "slice_whole", "checked_tail", "unchecked_len", "pure_unsafe", "safe_indirect", "write_unchecked", "mutable_unchecked_read"]:
                 self.assertIsNone(functions[name]["todo"], functions[name])
             for name in [
                 "raw_read",
