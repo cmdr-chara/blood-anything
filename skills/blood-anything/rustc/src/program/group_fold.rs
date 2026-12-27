@@ -5,6 +5,7 @@ use super::entry_fold::{by_value, declare_entry_key};
 use super::*;
 use hir::ExprKind as E;
 use rustc_span::sym;
+mod extrema;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Step {
@@ -13,11 +14,18 @@ enum Step {
     FoldWith,
     Fold,
     Compare { take_greater: bool },
+    Extrema(extrema::Variants),
 }
 
 impl Step {
     fn retains_item(self) -> bool {
         matches!(self, Self::Reduce | Self::Compare { .. })
+    }
+    fn independent_result(self) -> bool {
+        matches!(self, Self::Aggregate | Self::Fold | Self::FoldWith)
+    }
+    fn compares(self) -> bool {
+        matches!(self, Self::Compare { .. } | Self::Extrema(_))
     }
 }
 
@@ -49,7 +57,7 @@ impl GroupFold {
             if self.step == Step::Fold {
                 // Copy alone would not prove a side-effect-free Rust Clone.
                 f.generics.push("R: Copy + BaEntryKey".into());
-            } else if !self.step.retains_item() {
+            } else if self.step.independent_result() {
                 f.generics.push("R: Copy".into());
             }
             if self.step == Step::Fold {
@@ -116,6 +124,7 @@ impl GroupFold {
         }}
         result.insert(move key, move next)"
             ),
+            Step::Extrema(variants) => variants.render(&self.output, self.generic),
             Step::Compare { take_greater } => {
                 let compare = if self.generic {
                     "BaGroupCompare.compare(mut operation, "
@@ -233,7 +242,10 @@ pub(super) fn prove<'tcx>(
     if step.retains_item() && v != r {
         return None;
     }
-    let ordering = if matches!(step, Step::Compare { .. }) {
+    if let Step::Extrema(variants) = step {
+        variants.validate(tcx, r, v)?;
+    }
+    let ordering = if step.compares() {
         Some(types.name(tcx.lang_items().ordering_enum()?).ok()?)
     } else {
         None
@@ -246,7 +258,7 @@ pub(super) fn prove<'tcx>(
         .skip_normalization();
     let (key_name, value, output, receiver) = if generic {
         let mut inputs = vec![stream, state, k, v];
-        if !step.retains_item() {
+        if step.independent_result() {
             inputs.push(r);
         }
         if step == Step::Fold {
@@ -273,6 +285,14 @@ pub(super) fn prove<'tcx>(
             types.name(owner.did()).ok()?
         );
         declare_entry_key(types);
+        let generic_result = if let Step::Extrema(variants) = step {
+            types.blood(r).ok()?;
+            format!("{}<V>", types.name(variants.owner).ok()?)
+        } else if step.retains_item() {
+            "V".into()
+        } else {
+            "R".into()
+        };
         let mut decls = types.witness_declarations.borrow_mut();
         if let Some(ordering) = &ordering {
             decls.entry("BaGroupCompare".into()).or_insert_with(|| {
@@ -297,16 +317,7 @@ pub(super) fn prove<'tcx>(
                 .into()
             });
         }
-        (
-            "K".into(),
-            "V".into(),
-            if step.retains_item() {
-                "V".into()
-            } else {
-                "R".into()
-            },
-            receiver,
-        )
+        ("K".into(), "V".into(), generic_result, receiver)
     } else {
         let scalar =
             |t: Ty<'tcx>| t.is_primitive() && !t.is_str() && !wide_int(t) && types.is_copy(t);
@@ -317,7 +328,9 @@ pub(super) fn prove<'tcx>(
             || !matches!(k.kind(), ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_))
             || !scalar(k)
             || !scalar(v)
-            || !(scalar(r) || result_parts(tcx, r).is_some_and(|(a, b)| scalar(a) && scalar(b)))
+            || !(matches!(step, Step::Extrema(_))
+                || scalar(r)
+                || result_parts(tcx, r).is_some_and(|(a, b)| scalar(a) && scalar(b)))
             || !checked_pointers(tcx, step, callbacks, k, v, r)
         {
             return None;
@@ -385,7 +398,7 @@ fn checked_pointers<'tcx>(
     let &[acc, k, v] = sig.inputs() else {
         return false;
     };
-    if matches!(step, Step::Compare { .. }) {
+    if step.compares() {
         return shared(acc, key)
             && shared(k, value)
             && shared(v, value)
@@ -665,6 +678,14 @@ impl<'tcx> Proof<'tcx> {
             return None;
         }
         let local = |e| local_path_binding(check, e);
+        if init.is_empty()
+            && block.stmts.is_empty()
+            && let E::Match(input, arms, hir::MatchSource::Normal) = arg.kind
+            && arms.len() == 4
+            && local(input) == Some(acc)
+        {
+            return extrema::prove(self, check, arms, op, key, value).map(Step::Extrema);
+        }
         let (call, old, step) = match (init, block.stmts) {
             ([], []) => {
                 let E::Match(input, [present, absent], hir::MatchSource::Normal) = arg.kind else {

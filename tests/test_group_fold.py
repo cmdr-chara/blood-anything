@@ -37,6 +37,40 @@ where I: Iterator<Item=(K, V)>, S: BuildHasher, K: Hash + Eq {
             Some(match a { Some(x) => f(x,k,v), None => v })
         })
     }
+    pub fn bounds<F>(self, mut cmp: F) -> HashMap<K, Ends<V>, S>
+    where F: FnMut(&K, &V, &V) -> std::cmp::Ordering {
+        self.accumulate(|old, k, v| {
+            Some(match old {
+                Some(Ends::First(x)) => {
+                    if cmp(k, &v, &x) == std::cmp::Ordering::Less { Ends::Both(v, x) } else { Ends::Both(x, v) }
+                }
+                Some(Ends::Both(a, b)) => {
+                    if cmp(k, &v, &a) == std::cmp::Ordering::Less { Ends::Both(v, b) }
+                    else if cmp(k, &v, &b) != std::cmp::Ordering::Less { Ends::Both(a, v) }
+                    else { Ends::Both(a, b) }
+                }
+                None => Ends::First(v),
+                Some(Ends::Empty) => unreachable!(),
+            })
+        })
+    }
+    pub fn swapped<F>(self, mut cmp: F) -> HashMap<K, Ends<V>, S>
+    where F: FnMut(&K, &V, &V) -> std::cmp::Ordering {
+        self.accumulate(|old, k, v| {
+            Some(match old {
+                Some(Ends::First(x)) => {
+                    if cmp(k, &v, &x) == std::cmp::Ordering::Less { Ends::Both(v, x) } else { Ends::Both(x, v) }
+                }
+                Some(Ends::Both(a, b)) => {
+                    if cmp(k, &v, &a) == std::cmp::Ordering::Less { Ends::Both(v, b) }
+                    else if cmp(k, &b, &v) != std::cmp::Ordering::Less { Ends::Both(a, v) }
+                    else { Ends::Both(a, b) }
+                }
+                None => Ends::First(v),
+                Some(Ends::Empty) => unreachable!(),
+            })
+        })
+    }
     pub fn alias<F>(self, f: F) -> HashMap<K, V, S>
     where F: FnMut(V, &K, V) -> V {
         self.combine(f)
@@ -82,6 +116,9 @@ pub fn error(b: Input, f: fn(Option<Answer>, &i32, i32) -> Option<Answer>) -> Ha
 pub fn combine_call(b: Input, f: Merge) -> HashMap<i32,i32> { b.combine(f) }
 pub fn alias_call(b: Input, f: Merge) -> HashMap<i32,i32> { b.alias(f) }
 pub fn init_call(b: Input, i: fn(&i32,&i32) -> i32, f: Merge) -> HashMap<i32,i32> { b.initialize(i,f) }
+#[derive(Debug, PartialEq)]
+pub enum Ends<T> { Empty, First(T), Both(T,T) }
+pub fn bounds_call(b: Input, cmp: Compare) -> HashMap<i32,Ends<i32>> { b.bounds(cmp) }
 type Compare = fn(&i32,&i32,&i32) -> std::cmp::Ordering;
 pub fn large_call(b: Input, f: Compare) -> HashMap<i32,i32> { b.larger(f) }
 pub fn small_call(b: Input, f: Compare) -> HashMap<i32,i32> { b.smaller(f) }
@@ -140,6 +177,27 @@ fn main() {
     report(combine_call(input(),add));
     report(alias_call(input(),add));
     report(init_call(input(),start,add));
+    let records = || Batch {
+        data: vec![(1,15),(2,35),(3,12),(1,25),(1,13),(2,22),(1,14),(1,45),(1,33),(2,42),(4,7),(4,9)].into_iter(),
+        seed: RandomState::new(),
+    };
+    let mut trace = vec![];
+    let order: Compare = |_,a,b| (a%10).cmp(&(b%10));
+    let ends = records().bounds(|k,a,b| {trace.push((*k,*a,*b)); order(k,a,b)});
+    assert_eq!(trace, [(1,25,15),(1,13,15),(2,22,35),(1,14,13),(1,14,25),(1,45,13),
+                       (1,45,25),(1,33,13),(1,33,45),(2,42,22),(2,42,35),(4,9,7)]);
+    assert_eq!(ends, bounds_call(records(),order));
+    assert_eq!(ends, HashMap::from([(1,Ends::Both(13,45)),(2,Ends::Both(22,35)),
+                                    (3,Ends::First(12)),(4,Ends::Both(7,9))]));
+    trace.clear();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        records().bounds(|k,a,b| {
+            trace.push((*k,*a,*b));
+            assert!(!(*a==14 && *b==25));
+            order(k,a,b)
+        })
+    })).is_err());
+    assert_eq!(trace.len(),5);
     let compare: Compare = |_,a,b| (a%3).cmp(&(b%3));
     report(large_call(input(),compare));
     report(small_call(input(),compare));
@@ -177,6 +235,25 @@ fn main() {
 """
 
 WITNESSES = """
+pub fn modTen(key: i32, a: i32, b: i32) -> Ext_std__cmp__Ordering {
+    if a % 10 < b % 10 { .Less } else if a % 10 == b % 10 { .Equal } else { .Greater }
+}
+@derive(Copy)
+pub struct Trace { n: u64, stop: bool }
+impl BaGroupCompare<i32,i32> for Trace {
+    fn compare(mut operation: Self, key: i32, left: i32, right: i32) -> Ext_std__cmp__Ordering {
+        operation.n = operation.n + 1
+        let expected: Vec<(i32,i32,i32)> = [(1,25,15),(1,13,15),(2,22,35),(1,14,13),(1,14,25),(1,45,13),(1,45,25),(1,33,13),(1,33,45),(2,42,22),(2,42,35),(4,9,7)]
+        let args = expected[operation.n - 1]
+        assert key == args.0 && left == args.1 && right == args.2
+        if key == 4 { assert operation.n == 12 }
+        if operation.stop && operation.n == 5 { upperTrap(left, right) }
+        modTen(key,left,right)
+    }
+}
+pub fn upperTrap(left: i32, right: i32) {
+    assert !(left == 14 && right == 25)
+}
 pub fn compareMod(key: i32, a: i32, b: i32) -> Ext_std__cmp__Ordering {
     if a % 3 < b % 3 { .Less } else if a % 3 > b % 3 { .Greater } else { .Equal }
 }
@@ -250,6 +327,32 @@ BATCH = """
     }
 """
 
+BOUNDS = """
+    let xs: Vec<(i32,i32)> = [(1,15),(2,35),(3,12),(1,25),(1,13),(2,22),(1,14),(1,45),(1,33),(2,42),(4,7),(4,9)]
+    let b = Batch<Vec<(i32,i32)>,Ext_std__hash__RandomState> { data: move xs, seed: Ext_std__hash__RandomState { k0: 7, k1: 8 } }
+"""
+
+EXTREMA = """
+    assert m.len() == 4
+    match move m.remove(1i32) {
+        .Some(.Both { field0: a, field1: b1 }) => { assert a == 13 && b1 == 45 },
+        _ => { assert false }
+    }
+    match move m.remove(2i32) {
+        .Some(.Both { field0: a, field1: b1 }) => { assert a == 22 && b1 == 35 },
+        _ => { assert false }
+    }
+    match move m.remove(3i32) {
+        .Some(.First { field0: a }) => { assert a == 12 },
+        _ => { assert false }
+    }
+    match move m.remove(4i32) {
+        .Some(.Both { field0: a, field1: b1 }) => { assert a == 7 && b1 == 9 },
+        _ => { assert false }
+    }
+}
+"""
+
 ANSWERS = """
     assert m.len() == 2
     let a = (try m.get(1i32)).ok().unwrap_or(.Err(0))
@@ -285,6 +388,7 @@ class GroupFoldTest(unittest.TestCase):
             for name in ("noisy", "captured", "other_key", "other_builder", "unknown", "other_iter", "guarded"):
                 self.assertIn(f"// TODO {name} at", text)
             self.assertIn("// TODO Batch::<I, S>::twice at", text)
+            self.assertIn("// TODO Batch::<I, S>::swapped at", text)
             text += WITNESSES
 
             def case(label, fun, args, assertions):
@@ -317,6 +421,16 @@ class GroupFoldTest(unittest.TestCase):
                 "Stopper { n: 0 }", "    assert m.len() > 0\n}\n",
             )
             text += case("panic", "direct", "stopHere", "    assert m.len() > 0\n}\n")
+            instance = re.search(r"pub fn bounds_call\(.*\n    (Batch_I__S__bounds__\w+)\(", text)
+            self.assertIsNotNone(instance)
+            for label, fun, callback in [
+                ("generic", "Batch_I__S__bounds<i32,i32,Trace>", "Trace { n: 0, stop: false }"),
+                ("panic", "Batch_I__S__bounds<i32,i32,Trace>", "Trace { n: 0, stop: true }"),
+                ("instance", instance[1], "modTen"),
+                ("caller", "bounds_call", "modTen"),
+            ]:
+                text += f'test "bounds {label}" {{' + BOUNDS
+                text += f"    let m = {fun}(move b, {callback})\n" + EXTREMA
             port.write_text(text)
             subprocess.run(["blood", "check", "--json", "--all-errors"], cwd=out, check=True)
             run = subprocess.run(
@@ -324,5 +438,6 @@ class GroupFoldTest(unittest.TestCase):
                 env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"), text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             )
-            self.assertIn("executed=26 passed=24 failed=2 skipped=0 refused=0", run.stdout)
+            self.assertIn("executed=30 passed=27 failed=3 skipped=0 refused=0", run.stdout)
+            self.assertIn("blood trap: assertion_failed in baport:baport.upperTrap at", run.stdout)
             self.assertEqual(run.stdout.count("blood trap: assertion_failed in baport:baport.stopHere at"), 2, run.stdout)
