@@ -1107,6 +1107,27 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.program.types.global_allocator(source_args)
     }
 
+    // On Unix the standard conversion from str/String (owned or shared) to
+    // PathBuf stores exactly the same bytes. Custom AsRef<OsStr> impls can
+    // run arbitrary code and are rejected by the type check.
+    fn path_text_conversion(&self, id: DefId, arg: &Expr<'tcx>, dest: Ty<'tcx>) -> bool {
+        let tcx = self.tcx;
+        let conversion = tcx.trait_of_assoc(id).is_some_and(|tr| {
+            tcx.is_diagnostic_item(sym::From, tr) || tcx.is_diagnostic_item(sym::Into, tr)
+        });
+        let source = self.check.expr_ty(arg).peel_refs();
+        conversion
+            && tcx.sess.target.options.families.iter().any(|family| family == "unix")
+            && dest
+                .peel_refs()
+                .ty_adt_def()
+                .is_some_and(|def| crate::types::is_std_path_buf(tcx, def.did()))
+            && (source.is_str()
+                || source
+                    .ty_adt_def()
+                    .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String)))
+    }
+
     // Every text type is an owned copy in Blood, so these only differ in Rust.
     fn text_conversion(&self, id: DefId, arg: &Expr<'tcx>, dest: Ty<'tcx>) -> bool {
         let tcx = self.tcx;
@@ -6345,6 +6366,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.text_conversion(id, arg, self.check.expr_ty(e))
         {
             return Ok(format!("({}).clone()", self.expr(arg)?));
+        }
+        if let [arg] = args
+            && self.path_text_conversion(id, arg, self.check.expr_ty(e))
+        {
+            return self.path_from_text(e, arg);
         }
         if let [arg] = args
             && let Some(value) = self.shared_slice_conversion(id, arg, self.check.expr_ty(e))?
@@ -12114,6 +12140,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if args.is_empty() && self.text_conversion(id, receiver, self.check.expr_ty(e)) {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
+        }
+        if args.is_empty() && self.path_text_conversion(id, receiver, self.check.expr_ty(e)) {
+            return self.path_from_text(e, receiver);
         }
         if args.is_empty()
             && let Some(value) = self.shared_slice_conversion(id, receiver, self.check.expr_ty(e))?
