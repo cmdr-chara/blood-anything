@@ -2428,6 +2428,86 @@ fn loan_path_local<'tcx>(
     }
 }
 
+// A match that only lends a field can be eliminated at an immediate use of
+// the loan. Keep the mapping in arm order and prove that every variant is
+// covered by an unguarded constructor, without running any user deref.
+pub(crate) fn selected_loan_fields(
+    tcx: TyCtxt<'_>,
+    method: DefId,
+) -> Option<Vec<(String, String)>> {
+    let body = tcx.hir_maybe_body_owned_by(method.as_local()?)?;
+    let [owner, selector] = body.params else {
+        return None;
+    };
+    let PatKind::Binding(hir::BindingMode::NONE, root, _, None) = owner.pat.kind else {
+        return None;
+    };
+    let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = selector.pat.kind else {
+        return None;
+    };
+    let check = tcx.typeck_body(body.id());
+    let tail = direct_tail(body.value)?;
+    let ExprKind::Match(source, arms, hir::MatchSource::Normal) = tail.kind else {
+        return None;
+    };
+    let choice = check.expr_ty(source).ty_adt_def()?;
+    if !choice.is_enum()
+        || !choice.did().is_local()
+        || choice.has_dtor(tcx)
+        || loan_path_local(check, source) != Some(key)
+        || !check.expr_adjustments(source).is_empty()
+        || choice.variants().len() != arms.len()
+        || arms.is_empty()
+    {
+        return None;
+    }
+    let mut fields = Vec::new();
+    let mut seen = HashSet::new();
+    for arm in arms {
+        let PatKind::Expr(pattern) = arm.pat.kind else {
+            return None;
+        };
+        let hir::PatExprKind::Path(ref path) = pattern.kind else {
+            return None;
+        };
+        let Res::Def(DefKind::Ctor(..), ctor) = check.qpath_res(path, pattern.hir_id) else {
+            return None;
+        };
+        let variant = tcx.parent(ctor);
+        let ExprKind::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = arm.body.kind
+        else {
+            return None;
+        };
+        let ExprKind::Field(base, field) = place.kind else {
+            return None;
+        };
+        if arm.guard.is_some()
+            || tcx.parent(variant) != choice.did()
+            || !seen.insert(variant)
+            || loan_path_local(check, base) != Some(root)
+            || !matches!(
+                check.expr_ty(base).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            )
+            || !matches!(check.expr_adjustments(base), [adjustment]
+                if matches!(adjustment.kind, ty::adjustment::Adjust::Deref(ty::adjustment::DerefAdjustKind::Builtin)))
+            || check.expr_adjustments(arm.body).iter().any(|adj| {
+                !matches!(
+                    adj.kind,
+                    ty::adjustment::Adjust::Deref(ty::adjustment::DerefAdjustKind::Builtin)
+                        | ty::adjustment::Adjust::Borrow(_)
+                )
+            })
+            || !check.expr_adjustments(place).is_empty()
+            || field.as_str().starts_with(|c: char| c.is_ascii_digit())
+        {
+            return None;
+        }
+        fields.push((ident(tcx.item_name(variant)), ident(field)));
+    }
+    Some(fields)
+}
+
 fn loan_field_path<'tcx>(
     check: &TypeckResults<'tcx>,
     expr: &hir::Expr<'tcx>,

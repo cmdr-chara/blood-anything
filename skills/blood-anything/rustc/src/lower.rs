@@ -15,6 +15,7 @@ mod derived_debug;
 mod integer;
 mod iter;
 mod loan_operation;
+mod selected_loan;
 mod state_loan;
 mod state_default;
 pub(crate) use state_loan::state_loan;
@@ -272,6 +273,24 @@ pub struct IteratorMethod {
     pub owner: String,
     pub name: String,
     pub arguments: Vec<String>,
+}
+
+// Close a projected loan immediately after its last use. A trait slice
+// uses a callback, while a temporarily extracted field uses block defers.
+struct ProjectionScope {
+    end: usize,
+    start: usize,
+    call: Option<String>,
+}
+
+impl ProjectionScope {
+    fn finish(self, lines: &mut Vec<String>) {
+        let body = block(&lines.split_off(self.start));
+        lines.push(match self.call {
+            Some(call) => format!("{call}{body} }})"),
+            None => body,
+        });
+    }
 }
 
 pub struct Lower<'a, 'tcx> {
@@ -8244,7 +8263,7 @@ let {pair} = {value}[{at}].clone()
                 }
             }
         }
-        let mut scope: Option<projected_slice::SliceScope> = None;
+        let mut scope: Option<ProjectionScope> = None;
         for (statement_index, stmt) in b.stmts.iter().enumerate() {
             if scope.as_ref().is_some_and(|s| s.end == statement_index) {
                 scope.take().unwrap().finish(&mut lines);
@@ -8264,9 +8283,24 @@ let {pair} = {value}[{at}].clone()
                         && let Some(init) = local.init
                         && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
                             local.pat.kind
-                        && self.let_unwrapped_payload(b, key, init, &mut lines)?
                     {
-                        continue;
+                        if let Some((end, setup)) =
+                            self.selected_box_scope(b, statement_index, key, init)?
+                        {
+                            if scope.is_some() {
+                                return Err("overlapping projected loans".into());
+                            }
+                            scope = Some(ProjectionScope {
+                                end,
+                                start: lines.len(),
+                                call: None,
+                            });
+                            lines.extend(setup);
+                            continue;
+                        }
+                        if self.let_unwrapped_payload(b, key, init, &mut lines)? {
+                            continue;
+                        }
                     }
                     if let (Some(init), Some(fallback)) = (local.init, local.els)
                         && let Some(line) = self.let_mut_payload(b, local.pat, init, fallback)?
@@ -11463,6 +11497,12 @@ let {pair} = {value}[{at}].clone()
                 }
                 if let Some(code) = self.mutable_array_whole_assignment(x, y)? {
                     return Ok(code);
+                }
+                if let E::Unary(UnOp::Deref, loan) = x.kind
+                    && let Some(lines) =
+                        self.selected_box_field(loan, selected_loan::Operation::Assign(y))?
+                {
+                    return Ok(block(&lines));
                 }
                 if let Some(code) = self.loan_field_assignment(x, "=", y)? {
                     return Ok(code);

@@ -6540,6 +6540,34 @@ impl<'tcx> Lower<'_, 'tcx> {
             let Some(lplace) = self.exclusive_place(left, &mut lines)? else {
                 return Err("swap of a non-place".into());
             };
+            // AsMut<T> for Box<T> borrows the unique pointee. Move it out
+            // only after the left place has been evaluated and checked.
+            if let E::MethodCall(_, owner, [], _) = right.kind
+                && let Some(method) = self.check.type_dependent_def_id(right.hir_id)
+                && tcx.trait_of_assoc(method)
+                    .is_some_and(|tr| tcx.is_diagnostic_item(sym::AsMut, tr))
+                && self.check.node_args(right.hir_id).type_at(0) == self.check.expr_ty(owner)
+                && self.check.expr_ty_adjusted(left) == self.check.expr_ty(left)
+                && self.check.expr_ty_adjusted(right) == self.check.expr_ty(right)
+                && let Some(inner) = self.program.types.boxed_value(self.check.expr_ty(owner))
+                && matches!(self.check.expr_ty(right).kind(), ty::Ref(_, value, hir::Mutability::Mut) if *value == inner)
+                && matches!(self.check.expr_ty(left).kind(), ty::Ref(_, value, hir::Mutability::Mut) if *value == inner)
+                && matches!(left.kind, E::Path(_))
+                && matches!(owner.kind, E::Path(_))
+                && self.local_field_place(owner)
+                && self.place_root(left) != self.place_root(owner)
+                && !self.program.types.borrowed(inner)
+                && !self.program.types.is_partial_view(inner)
+            {
+                self.require_storable(inner)?;
+                let place = self.expr(owner)?;
+                let old = self.unique_local(format!("baSwapped{}", e.hir_id.local_id.as_u32()));
+                lines.push(format!(
+                    "let {old} = std.mem.replace(mut {lplace}, move {place}.take())"
+                ));
+                lines.push(format!("{place}.set(move {old})"));
+                return Ok(block(&lines));
+            }
             let Some(rplace) = self.exclusive_place(right, &mut lines)? else {
                 return Err("swap of a non-place".into());
             };
@@ -10148,7 +10176,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    fn require_storable(&mut self, ty: Ty<'tcx>) -> Result<(), String> {
+    pub(super) fn require_storable(&mut self, ty: Ty<'tcx>) -> Result<(), String> {
         for arg in ty.walk() {
             if let Some(ty) = arg.as_type()
                 && matches!(ty.kind(), ty::Param(_) | ty::Alias(..))
@@ -10787,34 +10815,34 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
 
+        let mut lines = Vec::new();
+        let value = self.open_box(receiver, inner, e.hir_id, &mut lines)?;
+        let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
+        lines.push(self.invoke_instantiated(key, &all, None, Some(types), Some(&[&value]), None)?);
+        Ok(block(&lines))
+    }
+
+    // A mutable Box projection needs the same stable place at extraction
+    // and restoration, including on early exit from the enclosing block.
+    pub(super) fn open_box(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        inner: Ty<'tcx>,
+        id: hir::HirId,
+        lines: &mut Vec<String>,
+    ) -> Code {
         let mut setup = Vec::new();
-        self.suppress_box_copy = true;
+        let previous = std::mem::replace(&mut self.suppress_box_copy, true);
         let place = self.exclusive_place(receiver, &mut setup);
-        self.suppress_box_copy = false;
-        let Some(place) = place? else {
-            return Err("mutable Box place".into());
-        };
+        self.suppress_box_copy = previous;
+        let place = place?.ok_or("mutable Box place")?;
         if !setup.is_empty() {
             return Err("computed mutable Box place".into());
         }
-
-        let serial = e.hir_id.local_id.as_u32();
-        let value = self.unique_local(format!("baBoxMut{serial}"));
-        let inner_ty = self.ty(inner)?;
-        let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
-        let call = self.invoke_instantiated(key, &all, None, Some(types), Some(&[&value]), None)?;
-        let scope = block(&[
-            format!("let {value}: {inner_ty} = {place}.take()"),
-            format!("defer {place}.set(move {value})"),
-            call,
-        ]);
-        if setup.is_empty() {
-            Ok(scope)
-        } else {
-            let mut lines = setup;
-            lines.push(scope);
-            Ok(block(&lines))
-        }
+        let value = self.unique_local(format!("baBoxMut{}", id.local_id.as_u32()));
+        lines.push(format!("let {value}: {} = {place}.take()", self.ty(inner)?));
+        lines.push(format!("defer {place}.set(move {value})"));
+        Ok(value)
     }
 
     // The conversion `?` inserts before propagating a mismatched error:
@@ -12163,6 +12191,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         let name = name.as_str();
         if let Some(code) = self.clock_method(e, id, receiver, args)? {
             return Ok(code);
+        }
+        if args.is_empty()
+            && name == "take"
+            && self.is_option_method(id)
+            && let Some(lines) = self.selected_box_field(receiver, selected_loan::Operation::Take)?
+        {
+            return Ok(block(&lines));
         }
         if tcx.trait_of_assoc(id).is_some_and(|tr| tcx.is_diagnostic_item(sym::BorrowMut, tr))
             && let ty::Adt(def, args) = self.check.expr_ty(receiver).peel_refs().kind()

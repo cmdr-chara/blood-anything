@@ -3,21 +3,6 @@ use crate::program::{NestedProjection, NestedWitness, projected_slice_field};
 use crate::types::{associated_types, projection_name};
 use hir::intravisit::Visitor;
 
-// Blood cannot write through a slice returned by a trait operation. Pass
-// the lexical uses to the operation so they run on the original field.
-pub(super) struct SliceScope {
-    pub end: usize,
-    start: usize,
-    call: String,
-}
-
-impl SliceScope {
-    pub fn finish(self, lines: &mut Vec<String>) {
-        let body = block(&lines.split_off(self.start));
-        lines.push(format!("{}{body} }})", self.call));
-    }
-}
-
 #[derive(Default)]
 struct Uses {
     keys: HashSet<hir::HirId>,
@@ -53,7 +38,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         key: hir::HirId,
         init: &'tcx Expr<'tcx>,
         start: usize,
-    ) -> Result<Option<SliceScope>, String> {
+    ) -> Result<Option<ProjectionScope>, String> {
         let E::MethodCall(_, receiver, [], _) = init.kind else {
             return Ok(None);
         };
@@ -203,6 +188,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             byte_buffer_args: Vec::new(),
             nested_witness: Some(witness),
         });
-        Ok(Some(SliceScope { end, start, call }))
+        Ok(Some(ProjectionScope {
+            end,
+            start,
+            call: Some(call),
+        }))
     }
 }
