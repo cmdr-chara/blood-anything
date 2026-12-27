@@ -96,6 +96,7 @@ fn main() {
     println!("ref={:?}", ref_assign(&41, &10, &mut rcalls));
     assert_eq!(rcalls, 1);
     println!("custom={}", custom_ops());
+    println!("indexed={}", computed_assign([W(u32::MAX), W(4)], W(3)));
     assert!(std::panic::catch_unwind(|| rem_zero(0)).is_err());
     assert!(std::panic::catch_unwind(|| add_overflow(&1)).is_err());
 }
@@ -117,7 +118,7 @@ fn main() {
             items = {item["name"]: item for item in report["functions"]}
             for name in ["wrap_mix", "wrap_literal", "binary_effects", "ref_assign", "rem_zero", "add_overflow", "custom_ops"]:
                 self.assertIsNone(items[name]["todo"], name)
-            self.assertEqual(items["computed_assign"]["todo"], "overloaded compound assignment")
+            self.assertIsNone(items["computed_assign"]["todo"])
 
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors"], cwd=port,
@@ -143,6 +144,10 @@ test "std operator mir semantics" {{
     assert pair.1 == 3u32
     assert rc == 1u64
     assert custom_ops() == {values["custom"]}u32
+    let max = Ext_std__num__Wrapping<u32> {{ field0: 4294967295u32 }}
+    let four = Ext_std__num__Wrapping<u32> {{ field0: 4u32 }}
+    let three = Ext_std__num__Wrapping<u32> {{ field0: 3u32 }}
+    assert computed_assign([max, four], three) == {values["indexed"]}u32
 }}
 
 test "remainder zero traps" {{

@@ -2748,15 +2748,32 @@ pub fn choose(n: i32) -> i32 {
 fn text(p: Point<String>) -> String { p.x }
 fn borrowed(p: Point<&i32>) -> i32 { *p.x }
 fn add<T: std::ops::AddAssign>(p: &mut Point<T>, x: T) { p.x += x; }
+pub fn updated(n: i16) -> i32 {
+    let mut p = Point { x: n as i32, y: 4 };
+    add(&mut p, 3);
+    p.x + p.y
+}
 """)
         report, items = self.translate(source, self.root / "port", "--verify")
-        self.assertCountEqual(report["verified_symbols"], ["points", "choose"])
-        self.assertEqual(report["verified_samples"], 64)
+        self.assertCountEqual(report["verified_symbols"], ["points", "choose", "updated"])
+        self.assertEqual(report["verified_samples"], 96)
         self.assertIsNone(items["text"]["todo"])
         # A shared reference to immutable data without Drop is represented as
         # a deep snapshot; the affine move remains exact here.
         self.assertIsNone(items["borrowed"]["todo"])
-        self.assertIn("overloaded compound assignment", items["add"]["todo"])
+        self.assertIsNone(items["add"]["todo"])
+        port = self.root / "port"
+        (port / "field_test.blood").write_text("""namespace baport
+test "field assignment" {
+    let p = Point<i32> { x: 7, y: 4 }
+    add<i32>(mut p, 3)
+    assert p.x == 10 && p.y == 4
+    add__i32(mut p, 3)
+    assert p.x == 13 && p.y == 4
+    assert updated(10) == 17
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "native"], cwd=port, check=True)
 
     def test_float_bits_preserve_payloads(self):
         source = self.root / "bits.rs"
@@ -5426,14 +5443,28 @@ pub fn words(x: u64) -> u64 { toggle(x, 1u64 << 63) }
 fn indexed<T: Copy + std::ops::BitXorAssign>(xs: &mut [T], y: T) {
     xs[0] ^= y;
 }
-pub fn blocked(xs: &mut [u8]) { indexed(xs, 10) }
+pub fn flip(x: u8) -> u8 {
+    let mut xs = [x, 42];
+    indexed(&mut xs, 10);
+    xs[0]
+}
 """)
         report, items = self.translate(source, self.root / "port", "--verify", "--edges")
-        self.assertCountEqual(report["verified_symbols"], ["flags", "words"])
-        self.assertEqual(report["verified_samples"], 64)
-        self.assertEqual(items["blocked"]["todo"], "blocked by indexed__u8")
-        instances = {f["name"]: f for f in report["instances"]}
-        self.assertEqual(instances["indexed__u8"]["todo"], "overloaded compound assignment")
+        self.assertCountEqual(report["verified_symbols"], ["flags", "words", "flip"])
+        self.assertEqual(report["verified_samples"], 96)
+        self.assertIsNone(items["indexed"]["todo"])
+        port = self.root / "port"
+        (port / "indexed_test.blood").write_text("""namespace baport
+test "indexed xor" {
+    let xs = [7u8, 42u8]
+    indexed<u8>(mut xs, 10)
+    assert xs[0] == 13 && xs[1] == 42
+    indexed__u8(mut xs, 10)
+    assert xs[0] == 7 && xs[1] == 42
+    assert flip(7) == 13
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "native"], cwd=port, check=True)
 
     def test_nested_enum_struct_constants(self):
         source = self.root / "aggregate_constants.rs"

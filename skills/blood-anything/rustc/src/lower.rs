@@ -10607,7 +10607,19 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         && place.is_numeric()
                         && (place == operand || shift && operand.is_integral()))
                 {
-                    if matches!(x.kind, E::Path(_)) {
+                    // Overloaded assignment evaluates the receiver before the
+                    // operand, just like an explicit AddAssign::add_assign call.
+                    // Materialize computed indices at that point; the witness
+                    // call itself then evaluates only the RHS before dispatch.
+                    let mut setup = Vec::new();
+                    let indexed = matches!(x.kind, E::Index(..) | E::Field(..))
+                        && !self.local_field_place(x);
+                    if indexed {
+                        let stable = self.stable_compound_place(x, &mut setup, true)
+                            .map_err(|_| "overloaded compound place".to_owned())?;
+                        self.loan_receivers.insert(x.hir_id, stable);
+                    }
+                    let lowered = (|| {
                         if let Some(owner) = self.bound_trait(id, place) {
                             return self.call_operation(e, owner, id, &[x, y], false);
                         }
@@ -10616,19 +10628,29 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         {
                             return self.call_operation(e, owner, id, &[x, y], false);
                         }
+                        let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
+                        if target.is_local() {
+                            return self.invoke_instantiated(
+                                self.call_key(target, types)?,
+                                &[x, y],
+                                None,
+                                Some(types),
+                                None,
+                                None,
+                            );
+                        }
+                        if let Some(code) = self.external_mir_mut_call(target, types, e, &[x, y])?
+                        {
+                            return Ok(code);
+                        }
+                        Err("overloaded compound assignment".into())
+                    })();
+                    if indexed {
+                        self.loan_receivers.remove(&x.hir_id);
+                        setup.push(lowered?);
+                        return Ok(block(&setup));
                     }
-                    // Overloaded assignment evaluates the receiver before the
-                    // operand, just like an explicit AddAssign::add_assign call.
-                    let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
-                    if target.is_local() {
-                        return self.invoke(self.call_key(target, types)?, &[x, y], None);
-                    }
-                    if matches!(x.kind, E::Path(_))
-                        && let Some(code) = self.external_mir_mut_call(target, types, e, &[x, y])?
-                    {
-                        return Ok(code);
-                    }
-                    return Err("overloaded compound assignment".into());
+                    return lowered;
                 }
                 if wide_int(place) {
                     if matches!(x.kind, E::Index(..)) {

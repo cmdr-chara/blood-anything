@@ -572,7 +572,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.path(place, path)
             }
             E::Field(base, field)
-                if self.local_field_place(place) && !self.box_write_place(place) =>
+                if !self.check.expr_ty(place).is_ref()
+                    && !self.box_write_place(place)
+                    && !self.check.expr_adjustments(base).iter().any(|adjustment| {
+                        matches!(adjustment.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_)))
+                    }) =>
             {
                 let base_ty = self.check.expr_ty_adjusted(base);
                 let base = self.stable_compound_place(base, lines, allow_mut_input)?;
