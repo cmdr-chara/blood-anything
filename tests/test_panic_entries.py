@@ -47,6 +47,58 @@ fn main() {
 }
 '''
 
+
+EFFECT_SOURCE = r"""
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static DISPLAYS: AtomicU64 = AtomicU64::new(0);
+static DROPS: AtomicU64 = AtomicU64::new(0);
+
+pub fn effectful(calls: &mut u64) -> u8 {
+    panic!("{}", { *calls += 1; 42 })
+}
+
+pub struct Custom;
+impl fmt::Display for Custom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        DISPLAYS.fetch_add(1, Ordering::SeqCst);
+        write!(f, "custom")
+    }
+}
+pub fn custom_display() -> u8 { panic!("{}", Custom) }
+
+pub struct Droppable;
+impl fmt::Display for Droppable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "drop") }
+}
+impl Drop for Droppable {
+    fn drop(&mut self) { DROPS.fetch_add(1, Ordering::SeqCst); }
+}
+pub fn drop_payload() -> u8 {
+    let payload = Droppable;
+    panic!("{}", payload)
+}
+
+#[inline(never)]
+pub fn inner_effect(calls: &mut u64) -> u8 { *calls += 1; panic!("inner") }
+pub fn nested_effect(calls: &mut u64) -> u8 { panic!("{}", inner_effect(calls)) }
+"""
+
+EFFECT_ORACLE_MAIN = r"""
+fn main() {
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut calls = 0;
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| effectful(&mut calls))).is_err();
+    println!("effectful {} {}", panicked, calls);
+    println!("custom {} {}", std::panic::catch_unwind(|| custom_display()).is_err(), DISPLAYS.load(Ordering::SeqCst));
+    println!("drop {} {}", std::panic::catch_unwind(|| drop_payload()).is_err(), DROPS.load(Ordering::SeqCst));
+    let mut nested_calls = 0;
+    let nested_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nested_effect(&mut nested_calls))).is_err();
+    println!("nested {} {}", nested_panicked, nested_calls);
+}
+"""
+
 RECT_WITNESS = r'''
 pub struct TinyImage { w: u32, h: u32 }
 
@@ -153,6 +205,38 @@ test "panic generic" { let _ = generic_checked<u8>(7u8, false) }
             self.assertNotEqual(negative.returncode, 0)
             self.assertIn("listed=0 picked=3 executed=3 passed=0 failed=3 skipped=0 refused=0", negative.stdout + negative.stderr)
             self.assertEqual((negative.stdout + negative.stderr).count("blood trap: assertion_failed"), 3)
+
+
+    def test_effectful_or_custom_panic_payloads_stay_todo(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "panic_effects.rs"
+            source.write_text(EFFECT_SOURCE)
+            oracle_source = root / "oracle.rs"
+            oracle_source.write_text(EFFECT_SOURCE + EFFECT_ORACLE_MAIN)
+            binary = root / "oracle"
+            built = subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", "--edition", "2024", oracle_source, "-O", "-o", binary],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            rows = dict(line.split(maxsplit=1) for line in subprocess.check_output([binary], text=True).splitlines())
+            self.assertEqual(rows["effectful"], "true 1")
+            self.assertEqual(rows["custom"], "true 1")
+            self.assertEqual(rows["drop"], "true 1")
+            self.assertEqual(rows["nested"], "true 1")
+
+            port = root / "port"
+            translated = subprocess.run([*CLI, source, port], capture_output=True, text=True)
+            self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["rust"]: item for item in report["functions"]}
+            for rust in ["effectful", "custom_display", "drop_payload", "nested_effect"]:
+                self.assertIsNotNone(items[rust]["todo"], rust)
+            self.assertEqual(items["effectful"]["todo"], "panic display payload")
+            self.assertEqual(items["custom_display"]["todo"], "panic display payload")
+            self.assertEqual(items["nested_effect"]["todo"], "panic display payload")
 
     @unittest.skipUnless((IMAGE / "Cargo.toml").is_file(), "requires pinned image checkout")
     def test_real_image_rect_assert_and_panic(self):

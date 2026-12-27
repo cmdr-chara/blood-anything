@@ -5153,25 +5153,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.bound_callback(index, args);
         }
         if let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() {
-            let panic_entry = [
-                rustc_span::sym::panic_fmt,
-                rustc_span::sym::panic_impl,
-                rustc_span::sym::panic_display,
-                rustc_span::sym::panic_bounds_check,
-                rustc_span::sym::panic_nounwind,
-                rustc_span::sym::panic_cannot_unwind,
-                rustc_span::sym::panic_misaligned_pointer_dereference,
-                rustc_span::sym::panic_null_pointer_dereference,
-                rustc_span::sym::panic_null_reference_constructed,
-            ]
-            .iter()
-            .any(|sym| self.tcx.is_diagnostic_item(*sym, id));
-            let lang_entry = self.tcx.is_lang_item(id, LangItem::PanicFmt)
+            let panic_entry = self.tcx.is_lang_item(id, LangItem::PanicDisplay)
+                || self.tcx.is_lang_item(id, LangItem::PanicFmt)
                 || self.tcx.is_lang_item(id, LangItem::ConstPanicFmt);
-            if (panic_entry || lang_entry) && self.check.expr_ty(e).is_never() {
-                // These entries never return. The formatting payload is used
-                // only for the panic message, while Blood exposes the same
-                // failure as a trap.
+            if panic_entry
+                && self.check.expr_ty(e).is_never()
+                && mir_inline::strict_hir_panics_proven(self)
+            {
+                // These entries never return. Only formatting payloads whose
+                // construction and implementations rustc proves inert may be
+                // discarded with the panic message.
                 return Ok("assert false".into());
             }
         }

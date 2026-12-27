@@ -789,7 +789,7 @@ fn valid_substitution<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, args: ty::GenericArgsR
 
 // Result::expect invokes Debug on failure. An assertion can model the
 // panic only if formatting the discarded error cannot run user code.
-fn inert_debug<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, ty: Ty<'tcx>) -> Option<()> {
+pub(crate) fn inert_debug<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, ty: Ty<'tcx>) -> Option<()> {
     if ty.is_primitive() {
         return Some(());
     }
