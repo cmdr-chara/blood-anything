@@ -1748,6 +1748,75 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
+    // A static trait method used as a function value has the same virtual
+    // meaning as calling it once on the closure input. Restrict this to an
+    // exact caller-visible bound so the generated witness is the one Rust
+    // selected; concrete or inferred-only implementations stay conservative.
+    pub(super) fn static_trait_function_value(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        method: DefId,
+        site: ty::GenericArgsRef<'tcx>,
+        expected_moves: Option<&[bool]>,
+    ) -> Option<Code> {
+        let tcx = self.tcx;
+        let tr = tcx.trait_of_assoc(method)?;
+        if tcx
+            .opt_associated_item(method)
+            .is_none_or(|item| item.is_method())
+            || tcx.generics_of(method).own_params.iter().any(|param| {
+                matches!(
+                    param.kind,
+                    ty::GenericParamDefKind::Type { .. } | ty::GenericParamDefKind::Const { .. }
+                )
+            })
+            || track_caller(tcx, method)
+        {
+            return None;
+        }
+        let implementor = site.first().and_then(|arg| arg.as_type())?;
+        let ty::Param(param) = implementor.kind() else {
+            return None;
+        };
+        let exact_bound = tcx.param_env(self.id).caller_bounds().any(|clause| {
+            clause.as_trait_clause().is_some_and(|bound| {
+                let no_vars = bound.no_bound_vars();
+                no_vars.is_some_and(|bound| {
+                    bound.polarity == ty::ClausePolarity::Positive
+                        && bound.def_id() == tr
+                        && bound.trait_ref.args == site
+                })
+            })
+        });
+        if !exact_bound || !self.program.functions[&self.key].traits.contains(&(tr, param.index)) {
+            return None;
+        }
+        let sig = tcx.instantiate_bound_regions_with_erased(
+            tcx.fn_sig(method).instantiate(tcx, site).skip_normalization(),
+        );
+        if sig.safety().is_unsafe()
+            || sig.inputs().len() != 1
+            || sig.inputs()[0].is_ref()
+            || sig.output().is_ref()
+        {
+            return None;
+        }
+        let consume_input = !sig.inputs()[0].is_ref()
+            && !self.program.types.is_copy(sig.inputs()[0].peel_refs());
+        if expected_moves.is_some_and(|moves| moves != [consume_input]) {
+            return None;
+        }
+        let input = self.ty(sig.inputs()[0]).ok()?;
+        let output = self.ty(sig.output()).ok()?;
+        let mode = if consume_input { "move " } else { "" };
+        Some((|| {
+            let call = self.lower_operation(e, tr, method, &[], false, Some(site), Some("baCallback0"))?;
+            Ok(format!(
+                "{{ ({mode}baCallback0: {input}) -> {output} => {call} }}"
+            ))
+        })())
+    }
+
     pub(super) fn call_operation(
         &mut self,
         e: &'tcx Expr<'tcx>,

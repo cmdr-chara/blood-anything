@@ -2408,9 +2408,33 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.expr(value);
         }
         if let ty::FnDef(id, generic_args) = *self.check.expr_ty(value).kind() {
+            if self.tcx.trait_of_assoc(id).is_some()
+                && let Some(result) = self.static_trait_function_value(
+                    value,
+                    id,
+                    generic_args.skip_binder(),
+                    expected_moves,
+                )
+            {
+                return result;
+            }
+            let mut id = id;
+            let mut fn_args = generic_args.skip_binder();
+            if self.tcx.trait_of_assoc(id).is_some() {
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                if let Ok(Some(instance)) = ty::Instance::try_resolve(self.tcx, env, id, fn_args)
+                    && instance.def_id() != id
+                    && self.tcx.generics_of(instance.def_id()).count() == 0
+                    && !instance.args.has_non_region_param()
+                    && !instance.args.has_escaping_bound_vars()
+                {
+                    id = instance.def_id();
+                    fn_args = instance.args;
+                }
+            }
             if id.is_local()
                 && matches!(self.tcx.def_kind(id), DefKind::Ctor(..))
-                && generic_args.skip_binder().is_empty()
+                && fn_args.is_empty()
                 && matches!(value.kind, E::Path(_))
             {
                 let sig = normalized_signature(self.tcx, Key::original(id))?;
@@ -2434,7 +2458,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let sig = self
                     .tcx
                     .fn_sig(id)
-                    .instantiate(self.tcx, generic_args.skip_binder())
+                    .instantiate(self.tcx, fn_args)
                     .skip_binder();
                 if let [input] = sig.inputs() {
                     let input = self.ty(*input)?;
@@ -2454,7 +2478,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let sig = self
                     .tcx
                     .fn_sig(id)
-                    .instantiate(self.tcx, generic_args.skip_binder())
+                    .instantiate(self.tcx, fn_args)
                     .skip_binder();
                 let [left_ty, right_ty] = sig.inputs() else {
                     return Err("unsupported function callback".into());
@@ -2479,8 +2503,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ok_or("unsupported function callback")?;
             if !id.is_local()
                 || function.todo.is_some()
-                || generic_args
-                    .skip_binder()
+                || fn_args
                     .iter()
                     .any(|arg| arg.as_region().is_none())
                 || !function.effects.mutable.is_empty()
