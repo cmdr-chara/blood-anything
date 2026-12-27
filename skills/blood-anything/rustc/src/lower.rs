@@ -3739,15 +3739,21 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         bound: &[(ty::Ty<'tcx>, String, &'tcx Expr<'tcx>)],
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
-        if matches!(ctor, FmtCtor::LowerExp | FmtCtor::UpperExp) {
+        if matches!(ctor, FmtCtor::LowerExp | FmtCtor::UpperExp)
+            || (ctor == FmtCtor::Display && spec.is_none() && matches!(ty.kind(), ty::Float(..)))
+        {
             let helper = match ty.kind() {
-                ty::Float(ty::FloatTy::F64) if spec.is_none() => "baFmtExp",
-                ty::Float(ty::FloatTy::F32) if spec.is_none() => "baFmtExp32",
+                ty::Float(ty::FloatTy::F64) if spec.is_none() => "baFmtFloat",
+                ty::Float(ty::FloatTy::F32) if spec.is_none() => "baFmtFloat32",
                 _ => return Err("fmt exponential type or spec".into()),
             };
             self.helper(helper);
-            let upper = ctor == FmtCtor::UpperExp;
-            lines.push(format!("{helper}(mut {buf}, {value}, {upper})"));
+            let marker = match ctor {
+                FmtCtor::LowerExp => "e",
+                FmtCtor::UpperExp => "E",
+                _ => "",
+            };
+            lines.push(format!("{helper}(mut {buf}, {value}, {marker:?})"));
             return Ok(());
         }
         let radix = match ctor {

@@ -56,6 +56,11 @@ pub fn generate(output: &Path) -> std::io::Result<()> {
             pz_erosion::java::float_to_string,
         ),
         (
+            "input",
+            "pz_java_float(x)",
+            pz_input::controller::pz_java_float,
+        ),
+        (
             "lua_api",
             "clean_string(x)",
             pz_lua_api::item_tooltip::clean_string,

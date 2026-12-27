@@ -352,11 +352,16 @@ fn generic_operator_snapshots() {
             a + 1000, a + 1001, a + 1002, a + 1003, b, b + 1, b + 2, b + 3,
             <Rgba<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002, a + 1003], ab.0)[0], <Rgba<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002, a + 1003], ab.0)[1], <Rgba<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002, a + 1003], ab.0)[2], <Rgba<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002, a + 1003], ab.0)[3]
         );
-        println!(
-            "    let po{a}_{b} = point__Point_T__add<i32>(Point<i32> {{ x: {}, y: {} }}, Point<i32> {{ x: {}, y: {} }})",
-            pa.x, pa.y, pb.x, pb.y
-        );
-        println!("    assert po{a}_{b}.x == {} && po{a}_{b}.y == {}", add.x, add.y);
+        for (prefix, function) in [
+            ("po", "point__Point_T__add<i32>"),
+            ("special", "point__Point_T__add__i32"),
+        ] {
+            println!(
+                "    let {prefix}{a}_{b} = {function}(Point<i32> {{ x: {}, y: {} }}, Point<i32> {{ x: {}, y: {} }})",
+                pa.x, pa.y, pb.x, pb.y
+            );
+            println!("    assert {prefix}{a}_{b}.x == {} && {prefix}{a}_{b}.y == {}", add.x, add.y);
+        }
         println!(
             "    let ps{a}_{b} = point__Point_T__sub<i32>(Point<i32> {{ x: {}, y: {} }}, Point<i32> {{ x: {}, y: {} }})",
             pa.x, pa.y, pb.x, pb.y
@@ -1795,6 +1800,94 @@ fn text_and_bytes() {
         for (j, byte) in bytes.iter().enumerate() {
             println!("    assert bytes{i}[{j}] == {byte}");
         }
+    }
+    println!("}}");
+}
+
+fn float_display_callers() {
+    use the_algorithms_rust::conversions::ColorError;
+    use the_algorithms_rust::financial::{
+        diminishing_balance_depreciation, units_of_production_depreciation,
+    };
+    use the_algorithms_rust::signal_analysis::Yin;
+
+    println!("test \"ColorError Display\" {{");
+    for value in [
+        -0.0,
+        f64::from_bits(1),
+        0.25,
+        f64::MAX,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ] {
+        for (variant, error) in [
+            ("InvalidHue", ColorError::InvalidHue(value)),
+            ("InvalidSaturation", ColorError::InvalidSaturation(value)),
+            ("InvalidValue", ColorError::InvalidValue(value)),
+        ] {
+            println!(
+                "    assert conversions__rgb_hsv_conversion__ColorError_fmt(ColorError.{variant} {{ field0: f64.from_bits({}) }}) == {:?}",
+                value.to_bits(),
+                error.to_string()
+            );
+        }
+    }
+    println!("}}");
+
+    println!("test \"Diminishing balance and DepreciationError Display\" {{");
+    let mismatch = units_of_production_depreciation(120.0, 5.0, 10.25, &[1.25, 3.5]).unwrap_err();
+    println!(
+        "    assert financial__depreciation__DepreciationError_fmt(DepreciationError.UnitsMismatch {{ expected: 10.25, got: 4.75 }}) == {:?}",
+        mismatch.to_string()
+    );
+    for (years, cost, residual, rate) in [
+        (0, 120.0, 5.0, 0.2),
+        (1, -1.0, 5.0, 0.2),
+        (2, 4.0, 5.0, 0.2),
+        (3, 120.0, 5.0, -0.0),
+        (3, 120.0, 5.0, 1.0f64.next_up()),
+        (4, 120.0, 5.0, 0.2),
+        (4, 120.0, 5.0, 1.0),
+        (1, 120.0, 5.0, 0.4),
+    ] {
+        println!(
+            "    match (try diminishing_balance_depreciation({years}, {cost:?}, {residual:?}, f64.from_bits({}))) {{",
+            rate.to_bits()
+        );
+        match diminishing_balance_depreciation(years, cost, residual, rate) {
+            Ok(values) => {
+                println!("        .Ok(v) => {{");
+                println!("            assert v.len() == {}", values.len());
+                for (i, value) in values.iter().enumerate() {
+                    println!("            assert v[{i}].to_bits() == {}", value.to_bits());
+                }
+                println!("        }},");
+            }
+            Err(error) => println!(
+                "        .Err(e) => {{ assert financial__depreciation__DepreciationError_fmt(e.value) == {:?} }},",
+                error.to_string()
+            ),
+        }
+        println!("        _ => {{ assert false }}\n    }}");
+    }
+    println!("}}");
+
+    println!("test \"YIN frequency and threshold errors\" {{");
+    let samples = [1.0, 0.0, -1.0, 0.0, 1.0, 0.0, -1.0, 0.0];
+    for threshold in [0.1, -0.0, -1.0e-12, f64::NAN] {
+        let yin = Yin::init(threshold, 1.0, 4.0, 8.0);
+        println!(
+            "    assert match (try signal_analysis__yin__Yin_yin(signal_analysis__yin__Yin_init(f64.from_bits({}), 1.0, 4.0, 8.0), {samples:?})) {{",
+            threshold.to_bits()
+        );
+        match yin.yin(&samples) {
+            Ok(result) => println!(
+                "        .Ok(v) => signal_analysis__yin__YinResult_get_frequency(v).to_bits() == {},",
+                result.get_frequency().to_bits()
+            ),
+            Err(error) => println!("        .Err(e) => e.value == {error:?},"),
+        }
+        println!("        _ => false\n    }}");
     }
     println!("}}");
 }
@@ -9204,6 +9297,7 @@ fn main() {
             text_and_bytes();
             typed_vectors::compare();
             schedules();
+            float_display_callers();
             text_byte_views();
             rust_borrow_snapshots();
             println!("test \"rounded double to wide int\" {{");

@@ -3679,6 +3679,7 @@ mod pz_core_float_calls;
 mod pz_lua_float_calls;
 mod pz_tooltip_air;
 mod pz_float_text;
+mod pz_input_callers;
 mod pz_bullet_cone;
 mod pz_bullet_impulses;
 mod pz_bullet_vehicle;
@@ -4712,6 +4713,7 @@ fn main() -> std::io::Result<()> {
     pz_lua_float_calls::generate(output)?;
     pz_tooltip_air::generate(output)?;
     pz_float_text::generate(output)?;
+    pz_input_callers::generate(output)?;
     pz_bullet_cone::generate(output)?;
     pz_bullet_impulses::generate(output)?;
     pz_bullet_vehicle::generate(output)?;

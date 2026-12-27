@@ -165,12 +165,11 @@ pub fn debug_str(n: i32) -> u32 { hash(&format!("{:?}", "ab")) }
                     "width_right", "width_left", "width_center", "width_str",
                     "zero_pad", "sign_width", "zero_sign", "reuse", "reorder",
                     "dyn_width", "long_lit", "nested", "debug_int", "debug_bool",
-                    "debug_struct", "debug_tuple", "debug_enum", "signed_zero",
+                    "debug_struct", "debug_tuple", "debug_enum", "float_fmt", "signed_zero",
                     "signed_plus", "unsigned_plus", "debug_str",
                 ],
             )
-            for name in ("float_fmt", "prec_str"):
-                self.assertIsNotNone(todos[name], name)
+            self.assertIsNotNone(todos["prec_str"])
 
     def test_formatted_panic_evaluates_arguments(self):
         with tempfile.TemporaryDirectory() as temporary:

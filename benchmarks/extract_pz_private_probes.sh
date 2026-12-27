@@ -94,3 +94,6 @@ data=$crates/pz-radio/src/data.rs
 } > "$out/air_timer_extracted.rs"
 grep -q 'fn find_time_field(s: &str)' "$out/air_timer_extracted.rs"
 grep -q 'fn check_for_custom_air_timer(line: &str, radio_line: &mut RadioLine)' "$out/air_timer_extracted.rs"
+
+sed -n '/^fn java_float(v: f32) -> String {$/,/^}$/p' "$crates/pz-input/src/controller.rs" > "$out/input_java_float_extracted.rs"
+grep -q 'pz_java_float(v)' "$out/input_java_float_extracted.rs"
