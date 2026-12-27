@@ -54,6 +54,22 @@ pub fn payload_static(n: u32) -> u32 {
     match &PAYLOAD { Payload::Empty => n, Payload::N(x) => *x }
 }
 
+pub struct MaskField { shift: u32, len: u32, pair: (u32, u32) }
+pub struct MaskFields { a: MaskField, b: MaskField }
+static MASK_FIELDS: MaskFields = MaskFields {
+    a: MaskField { shift: 10, len: 5, pair: (3, 4) },
+    b: MaskField { shift: 0, len: 8, pair: (5, 6) },
+};
+
+pub fn nested_static(n: u32) -> u32 {
+    if n % 2 == 0 {
+        MASK_FIELDS.a.shift + MASK_FIELDS.b.len + n
+    } else {
+        let mask = &MASK_FIELDS;
+        mask.a.pair.0 + mask.b.pair.1 + n
+    }
+}
+
 pub enum Dropping { Empty, S(String) }
 impl Drop for Dropping {
     fn drop(&mut self) { panic!("observable destructor"); }
@@ -62,16 +78,23 @@ static DROPPING: Dropping = Dropping::Empty;
 pub fn dropping_static(n: u32) -> u32 {
     match &DROPPING { Dropping::Empty => n, Dropping::S(_) => 1 }
 }
+
+pub struct Interior { cell: std::cell::Cell<u32> }
+unsafe impl Sync for Interior {}
+static INTERIOR: Interior = Interior { cell: std::cell::Cell::new(3) };
+pub fn interior_static() -> u32 {
+    INTERIOR.cell.get()
+}
 """)
             port = root / "port"
             subprocess.run([*CLI, source, port, "--verify"], check=True)
             report = json.loads((port / "translation.json").read_text())
-            self.assertEqual(report["verified_samples"], 96)
+            self.assertEqual(report["verified_samples"], 160)
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["static_null", "const_null", "unit_caller"]:
+            for name in ["static_null", "const_null", "unit_caller", "payload_static", "nested_static"]:
                 self.assertIsNone(items[name]["todo"], name)
-            self.assertEqual(items["payload_static"]["todo"], "constant type Payload")
             self.assertIsNotNone(items["dropping_static"]["todo"])
+            self.assertIsNotNone(items["interior_static"]["todo"])
 
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             (port / "unit_constants_test.blood").write_text("""namespace baport
@@ -82,6 +105,10 @@ test "unit constants literals" {
     assert const_null(4) == 6
     assert unit_caller(0) == 3
     assert unit_caller(7) == 7
+    assert payload_static(0) == 4
+    assert payload_static(9) == 4
+    assert nested_static(0) == 18
+    assert nested_static(3) == 12
 }
 """)
             runtime = subprocess.run(

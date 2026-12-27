@@ -828,7 +828,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if let Some(unit) = self.unit_variant_constant(ty, value) {
                     return Ok(unit);
                 }
-                if !self.program.types.is_copy(ty) {
+                let env = ty::TypingEnv::fully_monomorphized();
+                if !ty.is_freeze(self.tcx, env) {
                     return Err(format!("constant type {ty}"));
                 }
                 return self.render_constant(ty, value);
