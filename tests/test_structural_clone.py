@@ -113,6 +113,13 @@ fn main() {
     println!("before:{:?}", it);
     let cl = it.clone();
     println!("clone:{:?}", cl);
+    for end in 0..=8u64 {
+        let mut stream = (0..end).coalesce(|a, b| Err((a, b)));
+        for step in 0..=end + 1 {
+            println!("state:{end}:{step}:{stream:?}");
+            stream.next();
+        }
+    }
 }
 '''
 
@@ -358,15 +365,49 @@ class StructuralClone(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             items = {item["rust"]: item for item in report["functions"]}
             self.assertIsNone(items["<adaptors::coalesce::CoalesceBy<I, F, C> as std::clone::Clone>::clone"]["todo"])
+            self.assertIsNone(items["<adaptors::coalesce::CoalesceBy<I, F, C> as std::fmt::Debug>::fmt"]["todo"])
             self.assertIsNone(items["<flatten_ok::FlattenOk<I, T, E> as std::clone::Clone>::clone"]["todo"])
 
+            debug_cases = []
+            for row in oracle.stdout.splitlines():
+                if not row.startswith("state:"):
+                    continue
+                _, end, step, expected = row.split(":", 3)
+                end, step = int(end), int(step)
+                index = 0 if step == 0 else min(step + 1, end)
+                if step == 0:
+                    last = "Option<Option<u64>>.None"
+                elif step < end:
+                    last = f"Option<Option<u64>>.Some(Option<u64>.Some({step}))"
+                else:
+                    last = "Option<Option<u64>>.Some(Option<u64>.None)"
+                debug_cases.append(
+                    f'    let s{end}_{step} = CoalesceBy<Nums, u64, NoCount, u64, u64> {{ '
+                    f'iter: Nums {{ index: {index}, end: {end} }}, last: {last}, f: 0 }}\n'
+                    f'    assert adaptors__coalesce__CoalesceBy_I__F__C__fmt_debug'
+                    f'<u64, Nums, u64, u64, NoCount>(s{end}_{step}) == {json.dumps(expected)}\n'
+                )
+            self.assertEqual(len(debug_cases), 54)
             test = port / "coalesce_clone_test.blood"
             test.write_text(
                 "namespace baport\n"
                 + NUMS_WITNESS
+                + '''
+impl BaTrait_std_fmt_Debug for Nums {
+    fn debug_text(value: Self) -> str {
+        let text = "".clone()
+        std.text.push_u64(mut text, value.index)
+        text.push("..")
+        std.text.push_u64(mut text, value.end)
+        text
+    }
+}
+'''
                 + '\nimpl BaTrait_adaptors_coalesce_CountItem<u64, u64> for NoCount {\n}\n'
                 + INTOITER_WITNESS + '\n'
                 + 'test "coalesce clone preserves the real state shape" {\n'
+                + "".join(debug_cases)
+                +
                 "    let original = CoalesceBy<Nums, u64, NoCount, u64, u64> { iter: Nums { index: 3, end: 3 }, last: Option<Option<u64>>.Some(Option<u64>.Some(3)), f: 9 }\n"
                 "    let cloned = adaptors__coalesce__CoalesceBy_I__F__C__clone<u64, Nums, u64, u64, NoCount>(original)\n"
                 "    assert cloned.iter.index == 3\n"

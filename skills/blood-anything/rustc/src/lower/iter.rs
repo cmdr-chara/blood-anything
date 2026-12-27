@@ -2351,6 +2351,59 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // Peel only compiler-resolved standard adapters. Preserve their order and
     // evaluate each map once, including when the following filter rejects it.
+    // With two half-open ranges of at most 32 bits the entire product
+    // fits in u64. Map each ordinal back to its pair without constructing
+    // a vector. The loop is empty when either range is empty, so division
+    // by the width of an empty row cannot execute.
+    fn range_product(
+        &mut self,
+        call: &'tcx Expr<'tcx>,
+        inputs: [&'tcx Expr<'tcx>; 2],
+        setup: &mut Vec<String>,
+        steps: &mut Vec<String>,
+        item: &mut String,
+    ) -> Result<(String, bool), String> {
+        let Some(pair) = self.program.types.immutable_iterator_item(self.check.expr_ty(call)) else {
+            return Err("cartesian product item".into());
+        };
+        let ty::Tuple(fields) = pair.kind() else {
+            return Err("cartesian product item".into());
+        };
+        if fields.len() != 2 {
+            return Err("cartesian product item".into());
+        }
+        let mut bounds = Vec::new();
+        for (input, field) in inputs.into_iter().zip(fields.iter()) {
+            let ty = self.check.expr_ty(input);
+            if !matches!(field.kind(), ty::Uint(ty::UintTy::U8 | ty::UintTy::U16 | ty::UintTy::U32))
+                || !matches!(ty.kind(), ty::Adt(def, args)
+                    if self.tcx.is_lang_item(def.did(), crate::LangItem::Range)
+                        && args.type_at(0) == field)
+            {
+                return Err("cartesian product range".into());
+            }
+            let Some((start, end, false)) = self.range_bounds(input, setup)? else {
+                return Err("cartesian product range".into());
+            };
+            let length = self.unique_local(format!("baRangeSize{}", input.hir_id.local_id.as_u32()));
+            setup.push(format!(
+                "let {length}: u64 = if {start} < {end} {{ ({end} - {start}).to_u64() }} else {{ 0 }}"
+            ));
+            bounds.push((start, length, self.ty(field)?));
+        }
+        let (left, rows, a) = &bounds[0];
+        let (right, width, b) = &bounds[1];
+        let serial = call.hir_id.local_id.as_u32();
+        let total = self.unique_local(format!("baProductSize{serial}"));
+        let pair = self.unique_local(format!("baProductItem{serial}"));
+        setup.push(format!("let {total}: u64 = {rows} * {width}"));
+        steps.push(format!(
+            "let {pair} = ({left} + ({item} / {width}).to_{a}(), {right} + ({item} % {width}).to_{b}())"
+        ));
+        *item = pair;
+        Ok((format!("0..{total}"), false))
+    }
+
     pub(super) fn pipeline(
         &mut self,
         x: &'tcx Expr<'tcx>,
@@ -2444,6 +2497,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ok_or("iterator method")?;
             let op = self.tcx.item_name(id);
             let ty = self.check.expr_ty(recv).peel_refs();
+            if op.as_str() == "cartesian_product"
+                && let [other] = args
+                && self.itertools_default(x, id)
+            {
+                return self.range_product(x, [recv, other], setup, steps, item);
+            }
             // Vec::into_iter().rev() pulls each owned element from the back.
             // Unlike the immutable-source reversal below, do not materialize
             // it with clones: pop moves every element exactly once, preserving
@@ -5510,6 +5569,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(block(&setup)))
     }
 
+    // Joining consults size_hint after the first element. Only elide this
+    // allocation hint for standard adapters forwarding an inert slice length.
+    pub(super) fn inert_slice_size_hint(&self, ty: Ty<'tcx>) -> bool {
+        if self.program.types.slice_iter_element(ty).is_some() {
+            return true;
+        }
+        let ty::Adt(def, args) = ty.kind() else {
+            return false;
+        };
+        self.tcx.crate_name(def.did().krate).as_str() == "core"
+            && matches!(
+                self.tcx.def_path_str(def.did()).as_str(),
+                "core::iter::adapters::map::Map" | "std::iter::Map"
+                    | "core::iter::adapters::take::Take" | "std::iter::Take"
+            )
+            && self.inert_slice_size_hint(args.type_at(0))
+    }
+
     pub(super) fn reduce(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -5841,7 +5918,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(value);
         }
         let before_args =
-            matches!(name, "fold" | "rposition" | "nth") || self.captures_by_value(args);
+            matches!(name, "fold" | "rposition" | "nth" | "join") || self.captures_by_value(args);
         // Hash container iteration is only exact when the consuming terminal
         // cannot depend on iteration order (or when a manual loop was proved
         // order-free before reaching this pipeline). The rule number is
@@ -6105,6 +6182,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             ("product", []) => ("1".into(), format!("{acc} *= {item}")),
             ("count", []) => ("0".into(), format!("{acc} += 1")),
+            ("join", [separator]) => {
+                let first = self.unique_local(format!("baJoinFirst{n}"));
+                let sep = self.unique_local(format!("baJoinSep{n}"));
+                let separator = self.expr(separator)?;
+                setup.push(format!("let {sep}: str = {separator}"));
+                setup.push(format!("let {first}: bool = true"));
+                (
+                    "\"\".clone()".into(),
+                    format!(
+                        "if {first} {{ {first} = false }} else {{ {acc}.push({sep}) }}\n{acc}.push({item})"
+                    ),
+                )
+            }
             ("fold", [init, f]) => (
                 self.expr(init)?,
                 format!(

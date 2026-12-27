@@ -4240,7 +4240,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             ty::Adt(..) if debug && result_parts(self.tcx, ty).is_some() => {
                 self.fmt_debug_push_typed(buf, ty, value, lines)
             }
-            ty::Param(_) | ty::Tuple(..) if debug => self.fmt_debug_push_typed(buf, ty, value, lines),
+            ty::Param(_) | ty::Alias(..) | ty::Tuple(..) if debug => {
+                self.fmt_debug_push_typed(buf, ty, value, lines)
+            }
             ty::Slice(_) | ty::Array(..) if debug => self.fmt_debug_push_typed(buf, ty, value, lines),
             ty::Adt(..) if debug && self.program.types.tree_map(ty) => {
                 self.fmt_debug_push_typed(buf, ty, value, lines)
@@ -4739,9 +4741,13 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
     ) -> Result<(), String> {
         // Debug for every reference type forwards to its referent.
         let ty = ty.peel_refs();
-        if let ty::Param(param) = ty.kind() {
+        if matches!(ty.kind(), ty::Param(_) | ty::Alias(..)) {
             let debug = self.tcx.get_diagnostic_item(sym::Debug).ok_or("no Debug")?;
-            if !self.caller_param_has_trait(param.index, debug) {
+            let proven = match ty.kind() {
+                ty::Param(param) => self.caller_param_has_trait(param.index, debug),
+                _ => self.trait_bound_proven(debug, ty),
+            };
+            if !proven {
                 return Err("missing Debug bound".into());
             }
             self.propagated_refs.borrow_mut().push(ty::TraitRef::new(self.tcx, debug, [ty]));

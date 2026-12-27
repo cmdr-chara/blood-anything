@@ -750,6 +750,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    // Require the default method itself, not an implementation override,
+    // an inherent method, or an unresolved trait call.
+    pub(super) fn itertools_default(&self, call: &Expr<'tcx>, method: DefId) -> bool {
+        let tcx = self.tcx;
+        !method.is_local()
+            && tcx.trait_of_assoc(method)
+                .is_some_and(|owner| tcx.def_path_str(owner) == "itertools::Itertools")
+            && matches!(
+                ty::Instance::try_resolve(
+                    tcx,
+                    ty::TypingEnv::post_analysis(tcx, self.id),
+                    method,
+                    self.check.node_args(call.hir_id),
+                ),
+                Ok(Some(instance)) if instance.def_id() == method
+            )
+    }
+
     fn join_text_type(&self, ty: Ty<'tcx>) -> bool {
         match ty.kind() {
             ty::Str => true,
@@ -13892,6 +13910,34 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return self.reduce(e, receiver, name, args);
             }
         }
+        if name == "join"
+            && let [separator] = args
+            && self.itertools_default(e, id)
+            && crate::types::shared_str(self.check.expr_ty(separator))
+            && self.check.expr_ty(e).ty_adt_def()
+                .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String))
+        {
+            let iterator = self.check.expr_ty(receiver);
+            // join takes &mut self. Only consume a fresh adapter whose state
+            // cannot be inspected through a reborrow after the call.
+            if !matches!(receiver.kind, E::MethodCall(..))
+                || iterator.is_ref()
+                || iterator.walk().filter_map(|arg| arg.as_type()).any(|part| {
+                    matches!(part.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                })
+            {
+                return Err("itertools join iterator state".into());
+            }
+            if !self.inert_slice_size_hint(iterator) {
+                return Err("itertools join size hint".into());
+            }
+            if !self.program.types.immutable_iterator_item(iterator)
+                .is_some_and(|item| self.join_text_type(item.peel_refs()))
+            {
+                return Err("itertools join item".into());
+            }
+            return self.reduce(e, receiver, name, args);
+        }
         if let Some(value) = self.split_terminal(e, id, receiver, args)? {
             return Ok(value);
         }
@@ -14612,7 +14658,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.check.expr_ty(buffer_place).ty_adt_def()
                 .is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::String))
             && let Some((tokens, ctors, values)) = self.fmt_parse_write(template)
-            && values.values.iter().all(|v| self.check.expr_ty(v).peel_refs().is_integral())
+            && values.values.iter().all(|v| {
+                let ty = self.check.expr_ty(v).peel_refs();
+                ty.is_integral() || self.join_text_type(ty)
+            })
         {
             let buf = self.expr(buffer_place)?;
             let mut lines = Vec::new();
