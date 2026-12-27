@@ -233,8 +233,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 {
                     let input = self.value(chunk.into(), self.local_ty(arg));
                     let value = if matches!(output.peel_refs().kind(), ty::Param(_)) {
-                        self.mir_trait_operation(method, site, &[input], output)?
-                            .ok_or("chunk map witness")?
+                        if self.lower.component_ops.is_some() {
+                            let read = self.lower.component_arg(
+                                method,
+                                site.type_at(0),
+                                ComponentKind::Read,
+                            )?;
+                            self.value(format!("{read}({chunk})"), output)
+                        } else {
+                            self.mir_trait_operation(method, site, &[input], output)?
+                                .ok_or("chunk map witness")?
+                        }
                     } else {
                         self.machine_call(method, site, vec![input], output)?
                     };

@@ -41,3 +41,29 @@ impl BaOwned_BaTrait_image_Pixel_channels<u8> for Ext_image__Rgb<u8> {
 impl BaOwned_BaTrait_image_Pixel_channels<u8> for Ext_image__Luma<u8> {
     fn snapshot(p: Self) -> Vec<u8> { [p.field0[0]] }
 }
+
+impl BaTrait_num_Zero for u8 {
+    fn zero() -> u8 { 0 }
+}
+impl BaComponent_BaTrait_image_Pixel_Ext_image__Rgb_CHANNEL_COUNT for u8 {
+    fn get() -> u8 { BaTrait_image_Pixel.CHANNEL_COUNT<Ext_image__Rgb<u8>>() }
+}
+impl BaComponent_BaTrait_image_Pixel_Ext_image__Luma_CHANNEL_COUNT for u8 {
+    fn get() -> u8 { BaTrait_image_Pixel.CHANNEL_COUNT<Ext_image__Luma<u8>>() }
+}
+impl BaComponent_BaTrait_image_Pixel_Ext_image__Rgb_from_slice for u8 {
+    fn read(data: [u8]) -> Ext_image__Rgb<u8> {
+        BaTrait_image_Pixel.from_slice<Ext_image__Rgb<u8>>(data)
+    }
+}
+impl BaComponent_BaTrait_image_Pixel_Ext_image__Luma_from_slice for u8 {
+    fn read(data: [u8]) -> Ext_image__Luma<u8> {
+        BaTrait_image_Pixel.from_slice<Ext_image__Luma<u8>>(data)
+    }
+}
+impl BaComponent_BaTrait_image_Pixel_Ext_image__Rgb_channels for u8 {
+    fn snapshot(p: Ext_image__Rgb<u8>) -> Vec<u8> { BaOwned_BaTrait_image_Pixel_channels.snapshot(p) }
+}
+impl BaComponent_BaTrait_image_Pixel_Ext_image__Luma_channels for u8 {
+    fn snapshot(p: Ext_image__Luma<u8>) -> Vec<u8> { BaOwned_BaTrait_image_Pixel_channels.snapshot(p) }
+}

@@ -172,6 +172,10 @@ pub struct Function<'tcx> {
     pub operations: Vec<Operation<'tcx>>,
     // Concrete local trait witnesses required by generic instantiations in
     // this body. Validation waits until every candidate method body exists.
+    pub component_ops: Vec<crate::lower::ComponentOp>,
+    pub component_name: String,
+    pub component_body: String,
+    pub component_calls: HashSet<usize>,
     pub concrete_witnesses: Vec<(DefId, Ty<'tcx>)>,
     // rustc's track_caller context is explicit at the Blood boundary. This is
     // the appended parameter carrying the caller location, when required.
@@ -4527,7 +4531,90 @@ impl<'tcx> Program<'tcx> {
         }
     }
 
+    // A compound trait bound cannot be written in Blood. Re-lower only
+    // closed, effect-free call graphs whose trait operations all become
+    // explicit parameters. Keep the public generic ABI for direct callers.
+    fn component_variant(&mut self, key: Key<'tcx>) {
+        let f = &self.functions[&key];
+        if f.todo.is_some()
+            || f.callables.len() != 1
+            || f.projection_sources.len() != 2
+            || f.traits.len() != f.projection_sources.len()
+            || !f.owned.is_empty()
+            || f.shared_view_input.is_some()
+            || f.error.is_some()
+            || !f.generics.iter().all(|g| g.contains(": Copy"))
+        {
+            return;
+        }
+        let (result, lower) = self.lower_body(key, true);
+        let Ok(body) = result else { return };
+        if lower.request.is_some()
+            || !lower.operations.is_empty()
+            || !lower.calls.is_empty()
+            || !lower.effects.mutable.is_empty()
+            || !lower.effects.needs.is_empty()
+            || !lower.effects.fails.is_empty()
+        {
+            return;
+        }
+        let Some(ops) = lower.component_ops else {
+            return;
+        };
+        // A unary callback can take ownership of the materialized item.
+        // In particular its output can contain a field of that item.
+        let [read] = ops
+            .iter()
+            .filter(|op| op.kind == crate::lower::ComponentKind::Read)
+            .collect::<Vec<_>>()[..]
+        else {
+            return;
+        };
+        let [snapshot] = ops
+            .iter()
+            .filter(|op| op.kind == crate::lower::ComponentKind::Snapshot)
+            .collect::<Vec<_>>()[..]
+        else {
+            return;
+        };
+        let generics = self.types.tcx.generics_of(key.id);
+        let parameter = |op: &crate::lower::ComponentOp| {
+            crate::types::type_param_name(
+                generics.param_at(op.index as usize, self.types.tcx).name,
+                op.index,
+            )
+        };
+        let input = parameter(read);
+        let output = parameter(snapshot);
+        let callback = format!("({input}) -> {output}");
+        let mut params = f.params.clone();
+        let Some((_, ty)) = params.iter_mut().find(|(_, ty)| *ty == callback) else {
+            return;
+        };
+        *ty = format!("(move {input}) -> {output}");
+        params.extend(ops.iter().map(|op| op.parameter.clone()));
+        let variant = Function {
+            name: unique_name(format!("baComponents_{}", f.name), &mut self.global_names),
+            generics: f
+                .generics
+                .iter()
+                .map(|g| g.split(" + ").next().unwrap().to_owned())
+                .collect(),
+            params,
+            output: f.output.clone(),
+            ..Function::default()
+        };
+        let f = self.functions.get_mut(&key).unwrap();
+        f.component_body = variant.code(&body, false, true, None, false);
+        f.component_name = variant.name;
+        f.component_ops = ops;
+    }
+
     fn body(&self, key: Key<'tcx>) -> (Code, Lower<'_, 'tcx>) {
+        self.lower_body(key, false)
+    }
+
+    fn lower_body(&self, key: Key<'tcx>, components: bool) -> (Code, Lower<'_, 'tcx>) {
         self.types
             .projections
             .replace(self.functions[&key].projections.clone());
@@ -4551,6 +4638,9 @@ impl<'tcx> Program<'tcx> {
                 Some(ty::TypingEnv::post_analysis(self.types.tcx, key.id))
             });
         let mut lower = Lower::new(self, key);
+        if components {
+            lower.component_ops = Some(Vec::new());
+        }
         let body = self.types.tcx.hir_body_owned_by(key.id.expect_local());
         let dispatch_only = self.functions[&key].repeated_bound;
         let mut code = (if dispatch_only {
@@ -6357,6 +6447,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         program.functions.insert(key, f);
     }
+    for &id in &ids {
+        program.component_variant(id);
+    }
     // A concrete body may request further instances. Insert signatures
     // before visiting their bodies so recursion reuses the same node.
     // Limit chains of newly requested instances, never the number of
@@ -6472,8 +6565,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             lower.operations,
             lower.concrete_witnesses,
         );
+        let component_calls = lower.component_calls;
         let owned_slice_bounds = lower.owned_slice_bounds;
         let f = program.functions.get_mut(&id).unwrap();
+        f.component_calls = component_calls;
         for (owner, bound) in owned_slice_bounds {
             ensure_generic_bound(&mut f.generics, &owner, &bound);
             owned_slice_users.insert(id);
@@ -6792,7 +6887,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     // A caller needs its own proven implementation before forwarding it.
     for function in program.functions.values_mut() {
         if function.todo.is_none()
-            && function.calls.iter().any(|call| owned_slice_users.contains(&call.target))
+            && function.calls.iter().enumerate().any(|(i, call)| {
+                owned_slice_users.contains(&call.target) && !function.component_calls.contains(&i)
+            })
         {
             function.todo = Some("unresolved owned slice witness".into());
         }

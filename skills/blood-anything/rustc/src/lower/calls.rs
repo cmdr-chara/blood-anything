@@ -1500,7 +1500,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{name}.As{concrete}({value})"))
     }
 
-    fn trait_bound_proven(&self, tr: DefId, actual: Ty<'tcx>) -> bool {
+    pub(super) fn trait_bound_proven(&self, tr: DefId, actual: Ty<'tcx>) -> bool {
         use rustc_infer::infer::TyCtxtInferExt;
         use rustc_infer::traits::Obligation;
         use rustc_middle::traits::ObligationCause;
@@ -1720,6 +1720,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || (matches!(arg.peel_refs().kind(), ty::Param(_) | ty::Alias(..))
                         && (self.trait_bound_proven(tr, arg)
                             || self.trait_bound_proven_full(target, tr, index, args)))
+                    || (!function.component_ops.is_empty() && self.component_type(tr, arg).is_some())
                     || structural_trait_implementation(self.tcx, tr, arg)
                     || self.structural_fuse_forwarded(tr, arg)
                     || matches!(arg.kind(), ty::Param(param)
@@ -2488,6 +2489,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
         };
+        let component_site = instantiation.filter(|site| {
+            !function.component_ops.is_empty()
+                && function.traits.iter().any(|&(_, index)| matches!(site.type_at(index as usize).kind(), ty::Adt(..)))
+        });
         // An unresolved call may select an override and a concrete generic
         // impl may lack a Blood witness. Keep the new defaults standalone
         // until we can prove both dispatch and witness availability.
@@ -2953,7 +2958,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                     function
                         .callables
                         .get(&param)
-                        .map(|callable| callable.moves.clone())
+                        .map(|callable| match component_site {
+                            Some(_) => vec![true],
+                            None => callable.moves.clone(),
+                        })
                 });
                 self.function_value(arg, moves.as_deref())?
             } else if key.array_view(index) && self.byte_buffer_cast_key(arg).is_some() {
@@ -3065,12 +3073,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Ok("{ assert false }".into());
         }
+        let call_index = self.calls.len();
         self.calls.push(Call {
             target: key,
             handles_error: false,
             origins: args.iter().map(|x| self.origin(x)).collect(),
         });
-        let name = read_name.as_ref().unwrap_or(&function.name);
+        let mut name = read_name.as_ref().unwrap_or(&function.name);
         let mut generic_suffix = String::new();
         if key.args.is_none()
             && !function.generics.is_empty()
@@ -3309,6 +3318,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             "?"
         };
+        if let Some(site) = component_site {
+            self.component_arguments(site, &function.component_ops, &mut values)?;
+            self.component_calls.insert(call_index);
+            name = &function.component_name;
+            self.program.types.witness_declarations.borrow_mut()
+                .insert(name.clone(), function.component_body.clone());
+        }
         let invocation = format!("{name}{generic_suffix}({}){suffix}", values.join(", "));
         if !uninit_writebacks.is_empty() {
             let result = self.unique_local(format!("baOutResult{}", values.len()));
@@ -4139,7 +4155,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .enumerate()
                 .map(|(index, arg)| {
                     self.expr(arg).map(|arg| {
-                        if moves.get(index) == Some(&true) {
+                        if self.component_ops.is_some() || moves.get(index) == Some(&true) {
                             format!("move {arg}")
                         } else {
                             arg
@@ -9280,15 +9296,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         let place = self.exclusive_place(receiver, &mut lines)?.ok_or("owned slice destination")?;
         let rendered = self.ty(element)?;
         let value = self.expr(value)?;
-        let name = format!("BaOwned_{}_{}", crate::types::trait_name(tcx, tr), ident(tcx.item_name(method)));
-        let parameter = crate::types::type_param_name(param.name, param.index);
-        self.owned_slice_bounds.insert((parameter, format!("{name}<{rendered}>")));
-        self.program.types.witness_declarations.borrow_mut().insert(
-            name.clone(), format!("pub trait {name}<T> {{ fn snapshot(arg0: Self) -> Vec<T> }}")
-        );
+        let snapshot = if self.component_ops.is_some() {
+            self.component_arg(method, owner, ComponentKind::Snapshot)?
+        } else {
+            let name = format!("BaOwned_{}_{}", crate::types::trait_name(tcx, tr), ident(tcx.item_name(method)));
+            let parameter = crate::types::type_param_name(param.name, param.index);
+            self.owned_slice_bounds.insert((parameter, format!("{name}<{rendered}>")));
+            self.program.types.witness_declarations.borrow_mut().insert(
+                name.clone(), format!("pub trait {name}<T> {{ fn snapshot(arg0: Self) -> Vec<T> }}")
+            );
+            format!("{name}.snapshot")
+        };
         let copy = self.unique_local("baSnapshot".into());
         let index = self.unique_local("baSnapshotIndex".into());
-        lines.push(format!("let {copy}: Vec<{rendered}> = {name}.snapshot({value})"));
+        lines.push(format!("let {copy}: Vec<{rendered}> = {snapshot}({value})"));
         lines.push(format!("for {index} in 0..{copy}.len() {{ {place}.push(move {copy}[{index}].clone()) }}"));
         lines.push("()".into());
         Ok(block(&lines))

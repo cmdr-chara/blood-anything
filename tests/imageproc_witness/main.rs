@@ -331,6 +331,29 @@ fn pixel_map() {
                 }}
             )"
         );
+        use imageproc::map::*;
+        for (channel, plane, restore) in [
+            (
+                "red",
+                into_red_channel(&src),
+                from_red_channel::<u8> as fn(&GrayImage) -> image::RgbImage,
+            ),
+            ("green", into_green_channel(&src), from_green_channel::<u8>),
+            ("blue", into_blue_channel(&src), from_blue_channel::<u8>),
+        ] {
+            let restored = restore(&plane);
+            println!("let {channel}{i} = into_{channel}_channel<u8>(img{i})");
+            println!("let restored{channel}{i} = from_{channel}_channel<u8>({channel}{i})");
+            for (prefix, values) in [("", plane.as_raw()), ("restored", restored.as_raw())] {
+                let name = format!("{prefix}{channel}{i}");
+                println!("assert {name}.width == {width}");
+                println!("assert {name}.height == {height}");
+                println!("assert {name}.data.len() == {}", values.len());
+                for (j, v) in values.iter().enumerate() {
+                    println!("assert {name}.data[{j}] == {v}u8");
+                }
+            }
+        }
         for (name, values) in [
             ("gray", gray.as_raw()),
             ("color", color.as_raw()),

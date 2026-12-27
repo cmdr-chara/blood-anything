@@ -836,6 +836,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let function = &self.program.functions[&self.key];
         let type_param = |param: ty::ParamTy| type_param_name(param.name, param.index);
         let raw_ty = tcx.type_of(id).instantiate(tcx, args).skip_normalization();
+        if self.component_ops.is_some() {
+            return self.component_arg(id, self_ty, ComponentKind::Constant);
+        }
         let implementor_index = match self_ty.kind() {
             ty::Param(param) => Some(param.index),
             ty::Alias(_, alias)

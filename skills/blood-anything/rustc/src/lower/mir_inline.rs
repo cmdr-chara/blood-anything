@@ -867,6 +867,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             .iter()
             .find_map(|arg| arg.as_type())
             .ok_or_else(|| format!("generic constant {}", tcx.def_path_str(id)))?;
+        if self.lower.component_ops.is_some() {
+            let value = self.lower.component_arg(id, self_ty, ComponentKind::Constant)?;
+            return Ok(self.value(value, ty));
+        }
         let function = &self.lower.program.functions[&self.lower.key];
         let type_param = |param: ty::ParamTy| {
             if param.name == rustc_span::kw::SelfUpper {

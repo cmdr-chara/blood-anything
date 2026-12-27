@@ -2,6 +2,8 @@ mod atomic;
 mod byte_cursor;
 pub(crate) use atomic::atomic_store_wrapper;
 mod calls;
+mod component;
+pub(crate) use component::{ComponentKind, ComponentOp};
 mod clock;
 mod constants;
 mod global_objects;
@@ -261,6 +263,8 @@ pub struct Lower<'a, 'tcx> {
     pub request: Option<Key<'tcx>>,
     pub fatal: bool,
     pub storable: std::collections::BTreeSet<String>,
+    pub component_ops: Option<Vec<ComponentOp>>,
+    pub component_calls: HashSet<usize>,
     pub owned_slice_bounds: BTreeSet<(String, String)>,
     pub fused_iterator_params: RefCell<BTreeSet<u32>>,
     pub propagated_refs: RefCell<Vec<ty::TraitRef<'tcx>>>,
@@ -662,6 +666,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             request: None,
             fatal: false,
             storable: Default::default(),
+            component_ops: None,
+            component_calls: Default::default(),
             owned_slice_bounds: Default::default(),
             fused_iterator_params: RefCell::new(BTreeSet::new()),
             propagated_refs: RefCell::new(Vec::new()),
@@ -11259,7 +11265,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
                     if !target.is_local() {
                         if self.check.expr_ty(index) == self.tcx.types.usize
-                            && ty.is_primitive() && !wide_int(ty)
+                            && (ty.is_primitive() || matches!(ty.kind(), ty::Param(_))
+                                && self.tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(self.tcx, self.id), ty))
+                            && !wide_int(ty)
                             && let Some(layout) = transparent::transparent_array(self.tcx, container)
                             && layout.element == ty
                             && self.program.types.is_copy(container)
