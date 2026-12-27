@@ -14055,6 +14055,43 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             return Ok(block(&lines));
         }
+        // Vector capacity is outside Blood's observable sequence model, so a
+        // successful reserve lowers to no content mutation. Capacity overflow
+        // is observable: alloc rejects a request above isize::MAX bytes before
+        // attempting allocation. Keep the same evaluation order as the string
+        // reserve lowering: receiver, saved length, then additional once.
+        if is(sym::Vec)
+            && matches!(name, "reserve" | "reserve_exact")
+            && adt.is_some_and(|def| def.krate == id.krate)
+            && tcx.trait_of_assoc(id).is_none()
+            && let [additional] = args
+            && let ty::Adt(_, params) = ty.kind()
+            && self.program.types.global_allocator(params)
+        {
+            let element = params.type_at(0);
+            let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            let Ok(layout) = tcx.layout_of(env.as_query_input(element)) else {
+                return Err("vector element layout".into());
+            };
+            let usize_max = u64::MAX >> (64 - tcx.data_layout.pointer_size().bits());
+            let size = layout.size.bytes();
+            let max_len = if size == 0 { usize_max } else { (usize_max / 2) / size };
+            let mut lines = Vec::new();
+            let place = self.vector_edit_place(receiver, &mut lines)?;
+            let len = self.unique_local(format!(
+                "baVecReserveLen{}",
+                additional.hir_id.local_id.as_u32()
+            ));
+            let amount = self.unique_local(format!(
+                "baVecReserve{}",
+                additional.hir_id.local_id.as_u32()
+            ));
+            lines.push(format!("let {len}: u64 = {place}.len()"));
+            lines.push(format!("let {amount}: u64 = {}", self.expr(additional)?));
+            lines.push(format!("assert {amount} <= {max_len}u64 - {len}"));
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
         if string
             && matches!(name, "reserve" | "reserve_exact")
             && self.inherent_string_method(id)
