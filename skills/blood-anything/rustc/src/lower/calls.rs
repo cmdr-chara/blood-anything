@@ -14892,29 +14892,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.push("()".into());
                 return Ok(block(&lines));
             }
-            // Arrays and slices need an ordered copy and scalar writeback.
-            let (ty::Slice(elem) | ty::Array(elem, _)) = *receiver_ty.kind() else {
+            if !matches!(receiver_ty.kind(), ty::Slice(_) | ty::Array(..)) {
                 return Err("reverse of a non-slice".into());
-            };
-            let scalar = elem.is_numeric() && !wide_int(elem)
-                || elem.is_bool()
-                || elem.is_char()
-                || elem.peel_refs().is_str();
-            if !scalar {
-                return Err("reverse of a non-scalar element".into());
             }
             let suffix = e.hir_id.local_id.as_u32();
-            let tmp = self.unique_local(format!("baRevTmp{suffix}"));
-            let at = self.unique_local(format!("baRevAt{suffix}"));
+            let [width, at] = ["baRevWidth", "baRevAt"]
+                .map(|name| self.unique_local(format!("{name}{suffix}")));
             if let Some((base, start, end)) = self.subslice_dest(receiver, &mut lines)? {
-                lines.push(format!(
-                    "let {tmp}: Vec<{}> = {base}[{start}..{end}].to_vec()",
-                    self.ty(elem)?
-                ));
-                lines.push(format!("{tmp}.reverse()"));
+                // slice::reverse is pairwise in-place exchange. Unlike a
+                // temporary copy, swapping needs no Clone/Copy capability and
+                // preserves affine and generic elements exactly.
+                lines.push(format!("let {width}: u64 = {end} - {start}"));
                 lines.push(format!("let {at}: u64 = 0"));
                 lines.push(format!(
-                    "while {at} < {tmp}.len() {{ {base}[{start} + {at}] = {tmp}[{at}].clone(); {at} = {at} + 1 }}"
+                    "while {at} < {width} / 2u64 {{ {base}.swap({start} + {at}, ({start} + {width} - 1u64) - {at}); {at} += 1 }}"
                 ));
                 lines.push("()".into());
                 return Ok(block(&lines));
@@ -14922,29 +14913,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
                 return Err("reverse of a non-place".into());
             };
-            if matches!(receiver_ty.kind(), ty::Slice(_)) {
-                // A bare slice cannot be copied wholesale back onto itself;
-                // reverse through the ordered temporary like a subslice.
-                lines.push(format!(
-                    "let {tmp}: Vec<{}> = {place}.to_vec()",
-                    self.ty(elem)?
-                ));
-                lines.push(format!("{tmp}.reverse()"));
-                lines.push(format!("let {at}: u64 = 0"));
-                lines.push(format!(
-                    "while {at} < {tmp}.len() {{ {place}[{at}] = {tmp}[{at}].clone(); {at} = {at} + 1 }}"
-                ));
-                lines.push("()".into());
-                return Ok(block(&lines));
-            }
-            lines.push(format!(
-                "let {tmp}: Vec<{}> = {place}.to_vec()",
-                self.ty(elem)?
-            ));
-            lines.push(format!("{tmp}.reverse()"));
+            lines.push(format!("let {width}: u64 = {place}.len()"));
             lines.push(format!("let {at}: u64 = 0"));
             lines.push(format!(
-                "while {at} < {tmp}.len() {{ {place}[{at}] = {tmp}[{at}].clone(); {at} = {at} + 1 }}"
+                "while {at} < {width} / 2u64 {{ {place}.swap({at}, ({width} - 1u64) - {at}); {at} += 1 }}"
             ));
             lines.push("()".into());
             return Ok(block(&lines));
