@@ -1,6 +1,8 @@
 // Lower borrowed chunk iterators at the for-loop boundary. The cursor itself
-// never becomes a Blood value. Its only state is the next complete chunk.
+// never becomes a Blood value. A scalar wrapper can carry coordinates
+// across calls to next, including the final poll that returns None.
 use super::*;
+mod coordinates;
 use mir::{Operand, PlaceElem, Rvalue, StatementKind, TerminatorKind};
 
 enum Step<'tcx> {
@@ -369,8 +371,9 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             let ordinal = item.clone();
             let mut right_item = ordinal.clone();
             let mut right_steps = Vec::new();
-            let left_len = self.chunk_loop(left, setup, steps, item)?;
-            let right_len = self.chunk_loop(right, setup, &mut right_steps, &mut right_item)?;
+            let left_len = self.chunk_loop(left, setup, steps, item, false)?;
+            let right_len =
+                self.chunk_loop(right, setup, &mut right_steps, &mut right_item, false)?;
             steps.push(format!("if {ordinal} >= {right_len} {{ break }}"));
             steps.extend(right_steps);
             let pair = self.chunk_local("baChunkPair");
@@ -378,8 +381,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             *item = pair;
             return Ok(format!("0..{left_len}"));
         }
-        let len = self.chunk_loop(source, setup, steps, item)?;
-        Ok(format!("0..{len}"))
+        self.chunk_loop(source, setup, steps, item, true)
     }
 
     fn chunk_loop(
@@ -388,6 +390,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         setup: &mut Vec<String>,
         steps: &mut Vec<String>,
         item: &mut String,
+        standalone: bool,
     ) -> Code {
         let E::MethodCall(_, owner, [], _) = source.kind else {
             return Err("chunk method".into());
@@ -400,7 +403,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         if !def.is_struct()
             || def.did().is_local()
             || def.has_dtor(tcx)
-            || def.non_enum_variant().fields.len() != 1
+            || def.non_enum_variant().fields.is_empty()
             || !matches!(owner.kind, E::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, Res::Local(_)))
             || self.check.expr_ty(owner).peel_refs()
                 != self.check.expr_ty_adjusted(owner).peel_refs()
@@ -411,8 +414,29 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         {
             return Err("chunk iterator receiver".into());
         }
-        let cursor = def.non_enum_variant().fields[rustc_abi::FieldIdx::ZERO]
-            .ty(tcx, args)
+        let stateful = def.non_enum_variant().fields.len() > 1;
+        if stateful && !standalone {
+            return Err("nested zip cursor state".into());
+        }
+        let inner = if stateful {
+            def.non_enum_variant().fields[rustc_abi::FieldIdx::ZERO]
+                .ty(tcx, args)
+                .skip_normalization()
+        } else {
+            iterator
+        };
+        let ty::Adt(wrapper, params) = *inner.kind() else {
+            return Err("cursor wrapper".into());
+        };
+        if !wrapper.is_struct()
+            || wrapper.did().is_local()
+            || wrapper.has_dtor(tcx)
+            || wrapper.non_enum_variant().fields.len() != 1
+        {
+            return Err("unproven inner cursor".into());
+        }
+        let cursor = wrapper.non_enum_variant().fields[rustc_abi::FieldIdx::ZERO]
+            .ty(tcx, params)
             .skip_normalization();
         let method = self
             .check
@@ -423,7 +447,11 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let mut factory = MirInline::chunk_body(self, target, site, 0)?;
         let cursor = factory.normalize_ty(cursor);
         let input = factory.value(receiver, factory.local_ty(mir::Local::from_usize(1)));
-        let value = factory.chunk_source(input, setup, cursor)?;
+        let (value, state) = if stateful {
+            factory.state_factory(input, setup, inner, cursor)?
+        } else {
+            (factory.chunk_source(input, setup, cursor)?, Vec::new())
+        };
         let MirShape::Tuple(values) = value.shape else {
             return Err("chunk storage".into());
         };
@@ -431,7 +459,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             .lang_items()
             .get(LangItem::IteratorNext)
             .ok_or("iterator next")?;
-        let (target, site) = self.resolved(next, tcx.mk_args(&[iterator.into()]));
+        let (target, site) = self.resolved(next, tcx.mk_args(&[inner.into()]));
         let chunk = self.chunk_local("baChunk");
         let mut body = MirInline::chunk_body(self, target, site, 0)?;
         let mapped = body.chunk_item(cursor, &chunk)?;
@@ -440,10 +468,33 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         };
         let base = &base.text;
         let size = &value.text;
+        let len = format!("(({base}).len() / {size})");
+        let coordinates = if stateful {
+            let (target, site) = self.resolved(next, tcx.mk_args(&[iterator.into()]));
+            let mut body = MirInline::chunk_body(self, target, site, 0)?;
+            let update = body.state_step(state)?;
+            let pair = self.chunk_local("baCoordinates");
+            // The final next can trap before it observes None. Include
+            // this poll, but never construct a chunk or call the map for it.
+            steps.push(format!("let {pair} = {update}"));
+            steps.push(format!("if {item} == {len} {{ break }}"));
+            Some(pair)
+        } else {
+            None
+        };
         let start = format!("{item} * {size}");
         steps.push(format!("let {chunk} = ({base})[{start}..{start} + {size}]"));
         *item = self.chunk_local("baMappedChunk");
         steps.push(format!("let {item} = {mapped}"));
-        Ok(format!("(({base}).len() / {size})"))
+        if let Some(pair) = coordinates {
+            let output = self.chunk_local("baLocated");
+            steps.push(format!("let {output} = ({pair}.0, {pair}.1, {item})"));
+            *item = output;
+            Ok(format!("0..={len}"))
+        } else if standalone {
+            Ok(format!("0..{len}"))
+        } else {
+            Ok(len)
+        }
     }
 }

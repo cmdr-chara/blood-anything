@@ -307,6 +307,8 @@ fn pixel_map() {
         let src = image::RgbImage::from_vec(width, height, data.clone()).unwrap();
         let gray = imageproc::map::map_pixels(&src, |p| Luma([p[2]]));
         let color = imageproc::map::map_pixels(&gray, |p| Rgb([p[0], 17, 42]));
+        let located =
+            imageproc::map::map_enumerated_pixels(&src, |x, y, p| Rgb([x as u8, y as u8, p[1]]));
         let mixed = imageproc::map::map_pixels2(&src, &gray, |p, q| Rgb([p[1], q[0], p[0]]));
         println!(
             "let img{i} = Ext_image__ImageBuffer<Ext_image__Rgb<u8>, Vec<u8>> {{
@@ -323,6 +325,11 @@ fn pixel_map() {
             let color{i} = map_pixels<u8, Ext_image__Luma<u8>, u8, Ext_image__Rgb<u8>>(
                 gray{i}, {{ (x: Ext_image__Luma<u8>) -> Ext_image__Rgb<u8> =>
                     Ext_image__Rgb<u8> {{ field0: [x.field0[0], 17, 42] }}
+                }}
+            )
+            let located{i} = map_enumerated_pixels<u8, Ext_image__Rgb<u8>, u8, Ext_image__Rgb<u8>>(
+                img{i}, {{ (x: u32, y: u32, p: Ext_image__Rgb<u8>) -> Ext_image__Rgb<u8> =>
+                    Ext_image__Rgb<u8> {{ field0: [x.to_u8(), y.to_u8(), p.field0[1]] }}
                 }}
             )
             let mixed{i} = map_pixels2<u8, Ext_image__Rgb<u8>, u8, Ext_image__Luma<u8>, u8, Ext_image__Rgb<u8>>(
@@ -358,6 +365,7 @@ fn pixel_map() {
             ("gray", gray.as_raw()),
             ("color", color.as_raw()),
             ("mixed", mixed.as_raw()),
+            ("located", located.as_raw()),
         ] {
             println!("assert {name}{i}.width == {width}");
             println!("assert {name}{i}.height == {height}");

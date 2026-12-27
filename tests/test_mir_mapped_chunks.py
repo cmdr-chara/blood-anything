@@ -43,6 +43,46 @@ impl<T: Copy> Storage<T> {
         Records(self.0.chunks_exact(R::WIDTH as usize))
     }
 }
+pub struct Grid<'a, R: Read> {
+    inner: Records<'a, R>,
+    x: u32,
+    y: u32,
+    width: u32,
+}
+impl<'a, R: Read + 'a> Iterator for Grid<'a, R> {
+    type Item = (u32, u32, &'a R);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.x >= self.width {
+            self.x = 0;
+            self.y += 1;
+        }
+        let (column, row) = (self.x, self.y);
+        self.x += 1;
+        self.inner.next().map(|r| (column, row, r))
+    }
+}
+impl<T: Copy> Storage<T> {
+    pub fn grid<R: Read<Unit=T>>(&self) -> Grid<'_, R> {
+        Grid { inner: self.records(), x: 0, y: 4, width: 2 }
+    }
+    pub fn final_row<R: Read<Unit=T>>(&self) -> Grid<'_, R> {
+        Grid { inner: self.records(), x: 0, y: u32::MAX, width: 1 }
+    }
+}
+pub struct After<'a, R: Read>(Records<'a, R>, u32);
+impl<'a, R: Read + 'a> Iterator for After<'a, R> {
+    type Item = (u32, u32, &'a R);
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.0.next();
+        self.1 += 1;
+        item.map(|r| (self.1, 0, r))
+    }
+}
+impl<T: Copy> Storage<T> {
+    pub fn after<R: Read<Unit=T>>(&self) -> After<'_, R> {
+        After(self.records(), u32::MAX)
+    }
+}
 impl Read for u8 {
     type Unit = u8;
     const WIDTH: u8 = 1;
@@ -92,6 +132,25 @@ pub fn count<R: Read>(data: &Storage<R::Unit>) -> usize {
     for _item in data.records::<R>() { n += 1; }
     n
 }
+pub fn update_after_poll<R: Read>(data: &Storage<R::Unit>) -> u32 {
+    let mut count = 0;
+    for _item in data.after::<R>() { count += 1; }
+    count
+}
+pub fn positions<R: Read>(data: &Storage<R::Unit>) -> u32 {
+    let mut sum = 0;
+    for (x, y, _item) in data.grid::<R>() { sum = sum * 5 + 2 * y + x; }
+    sum
+}
+pub fn locate(data: &Storage<u8>) -> u32 { positions::<u8>(data) }
+pub fn finish<R: Read>(data: &Storage<R::Unit>, stop: bool) -> u32 {
+    let mut count = 0;
+    for (_x, _y, _item) in data.final_row::<R>() {
+        count += 1;
+        if stop { break; }
+    }
+    count
+}
 pub fn run(data: &Storage<u8>) -> usize { count::<u8>(data) }
 pub fn packed<R: Read>(data: &Storage<R::Unit>) -> Vec<R::Unit> {
     let mut out = Vec::new();
@@ -127,9 +186,13 @@ fn main() {
         let right = Storage(vec![1, 2, 3, 4]);
         let singles = app::paired(&data, &right);
         let pairs = app::zipped::<Pair>(&data, &right);
-        println!("{n} {} {} {singles} {pairs} {packed:?}", app::run(&data), app::count::<Pair>(&data));
+        println!("{n} {} {} {singles} {pairs} {} {} {packed:?}",
+            app::run(&data), app::count::<Pair>(&data), app::locate(&data), app::positions::<Pair>(&data));
     }
     let short = Storage(vec![1, 2]);
+    assert_eq!(app::finish::<Pair>(&short, true), 1);
+    assert_eq!(app::finish::<Pair>(&Storage(vec![]), false), 0);
+    assert!(std::panic::catch_unwind(|| app::finish::<Pair>(&short, false)).is_err());
     let longer = Storage(vec![1, 2, 99, 6]);
     assert_eq!(app::zipped::<Pair>(&short, &longer), 1);
     assert!(std::panic::catch_unwind(|| app::zipped::<Pair>(&longer, &short)).is_err());
@@ -171,7 +234,12 @@ test "left conversion" {
     let n = zipped<u8, Pair>(Ext_dep__Storage<u8> { field0: [1, 2, 99, 6] },
                             Ext_dep__Storage<u8> { field0: [1, 2] })
 }
+test "overflow on exhaustion" {
+    let n = finish<u8, Pair>(Ext_dep__Storage<u8> { field0: [1, 2] }, false)
+}
 test "chunks" {
+    assert finish<u8, Pair>(Ext_dep__Storage<u8> { field0: [1, 2] }, true) == 1
+    assert finish<u8, Pair>(Ext_dep__Storage<u8> { field0: [] }, false) == 0
     let right = Ext_dep__Storage<u8> { field0: [1, 2, 3, 4] }
     assert zipped<u8, Pair>(Ext_dep__Storage<u8> { field0: [1, 2] },
                             Ext_dep__Storage<u8> { field0: [1, 2, 99, 6] }) == 1
@@ -199,16 +267,19 @@ class MirMappedChunks(unittest.TestCase):
             port = root / "port"
             subprocess.run([*CLI, app / "Cargo.toml", port], check=True, capture_output=True)
             text = (port / "port.blood").read_text()
-            for name in ["skipping", "dropping"]:
+            for name in ["skipping", "dropping", "update_after_poll"]:
                 self.assertIn(f"// TODO {name} at", text)
             samples = rust.stdout.splitlines()
             self.assertEqual(len(samples), 8)
             with (port / "chunks_test.blood").open("w") as out:
                 out.write(BLOOD)
                 for sample in samples:
-                    size, single, pairs, zs, zp, packed = sample.split(maxsplit=5)
+                    size, single, pairs, zs, zp, pos, pair_pos, packed = sample.split(maxsplit=7)
                     data = [1, 8, 3, 6, 5, 4, 7][:int(size)]
                     out.write(f"let d{size} = Ext_dep__Storage<u8> {{ field0: {data} }}\n")
+                    for call in ["positions<u8, u8>", "positions__u8", "locate"]:
+                        out.write(f"assert {call}(d{size}) == {pos}u32\n")
+                    out.write(f"assert positions<u8, Pair>(d{size}) == {pair_pos}u32\n")
                     for call in ["count<u8, u8>", "count__u8", "run"]:
                         out.write(f"assert {call}(d{size}) == {single}\n")
                     for call in ["zipped<u8, u8>", "zipped__u8", "paired"]:
@@ -223,7 +294,13 @@ class MirMappedChunks(unittest.TestCase):
                 out.write("}\n")
             result = subprocess.run(["blood", "check", "--json", "--all-errors"], cwd=port, capture_output=True).stdout
             self.assertTrue(json.loads(result)["ok"], result)
-            for name, success in [("chunks", True), ("zero width", False), ("second conversion", False), ("left conversion", False)]:
+            for name, success in [
+                ("chunks", True),
+                ("zero width", False),
+                ("second conversion", False),
+                ("left conversion", False),
+                ("overflow on exhaustion", False),
+            ]:
                 result = subprocess.run(
                     ["blood", "test", name, "--engine", "native", "--db", root / "db"], cwd=port,
                     env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
