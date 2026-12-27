@@ -2896,6 +2896,50 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                 let tail = destination.local == mir::RETURN_PLACE
                     && destination.projection.is_empty()
                     && target.is_some_and(|next| self.tail_returns(self.body, next));
+                // A concrete dependency implementation can delegate to a
+                // local trait override. Call that exact override when the
+                // receiver is an owned unit struct and the input a text view.
+                // The dependency returns the Result unmodified.
+                if tail
+                    && self.depth == 0
+                    && let [receiver, text] = inputs.as_slice()
+                    && self.tcx().trait_of_assoc(id).is_some()
+                    && matches!(text.ty.kind(), ty::Ref(_, t, hir::Mutability::Not) if t.is_str())
+                    && let ty::Adt(def, params) = *receiver.ty.kind()
+                    && params.is_empty()
+                    && def.did().is_local()
+                    && def.is_struct()
+                    && def.non_enum_variant().fields.is_empty()
+                    && !def.has_dtor(self.tcx())
+                    && let (target, site) = self.lower.resolved(id, nested_args)
+                    && target.is_local()
+                    && site.is_empty()
+                    && let key = Key::original(target)
+                    && let Some(f) = self.lower.program.functions.get(&key)
+                    && f.todo.is_none()
+                    && f.error.is_some()
+                    && !f.error_value
+                    && f.generics.is_empty()
+                    && f.params.len() == 2
+                    && f.owned.contains(&0)
+                    && !f.owned.contains(&1)
+                    && f.effects.mutable.is_empty()
+                    && f.caller_context.is_none()
+                    && !track_caller(self.tcx(), target)
+                    && let Ok(sig) = normalized_signature(self.tcx(), key)
+                    && sig.safety().is_safe()
+                    && sig.inputs() == [receiver.ty, text.ty]
+                    && sig.output() == self.local_ty(destination.local)
+                {
+                    let result = self.lower.ty(sig.output())?;
+                    let call = format!("(try {}(move {}, {}))", f.name, receiver.text, text.text);
+                    path.remove(&start);
+                    return Ok(MirValue {
+                        text: self.lower.normalize_capture(call, result)?,
+                        ty: sig.output(),
+                        shape: MirShape::LocalTail(key),
+                    });
+                }
                 if let [input] = inputs.as_slice()
                     && matches!(input.shape, MirShape::FormattedText)
                     && input.ty.ty_adt_def().is_some_and(|def| {
@@ -6001,10 +6045,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         if let MirShape::LocalTail(target) = result.shape {
+            let function = &self.program.functions[&target];
             self.calls.push(crate::program::Call {
                 target,
-                handles_error: false,
-                origins: vec![None],
+                handles_error: function.error.is_some(),
+                origins: vec![None; function.params.len()],
             });
         }
         lines.push(result.text);

@@ -5920,6 +5920,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         let (target, types) = self.resolved(id, generic_args.skip_binder());
+        if target == id
+            && !id.is_local()
+            && !self.program.functions.contains_key(&Key::original(target))
+            && tcx.trait_of_assoc(id).is_some()
+            && tcx.defaultness(id).has_value()
+            && self.result_exits.contains(&e.hir_id)
+            && self.key.is_original()
+            && self.program.functions[&self.key].params.len() == args.len()
+            && let [owner, ..] = args
+            && matches!(self.check.expr_ty(owner).kind(), ty::Ref(_, t, hir::Mutability::Mut)
+                if t.ty_adt_def().is_some_and(|def| def.did().is_local()))
+            && self.state_owner(owner)
+        {
+            return self.state_default(e, id, types, args);
+        }
         if !target.is_local()
             && !self.program.functions.contains_key(&Key::original(target))
             && let Some(code) =

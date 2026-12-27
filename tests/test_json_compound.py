@@ -478,6 +478,88 @@ test "borrowed {caller} length {length}" {{
 """
 
 
+def map_fields(oracle):
+    (oracle / "src/main.rs").write_text(r"""
+use serde::ser::{SerializeMap, SerializeStruct};
+use serde::Serializer;
+struct Bad;
+impl serde::Serialize for Bad {
+    fn serialize<S: Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("bad field"))
+    }
+}
+fn main() {
+    let mut map = serde_json::value::Serializer.serialize_struct("Example", 3).unwrap();
+    map.serialize_key("key").unwrap();
+    map.serialize_value(&"old").unwrap();
+    map.serialize_key("key").unwrap();
+    map.serialize_value("old").unwrap();
+    map.serialize_field("key", "new").unwrap();
+    assert_eq!(map.serialize_field("absent", &Bad).unwrap_err().to_string(), "bad field");
+    map.serialize_field("last", "done").unwrap();
+    let value = SerializeStruct::end(map).unwrap();
+    assert_eq!(value.as_object().unwrap().len(), 2);
+    assert_eq!(value["key"], "new");
+    assert_eq!(value["last"], "done");
+}
+""")
+    subprocess.run(["cargo", "run", "--quiet"], cwd=oracle, check=True)
+    return r"""
+impl BaTrait_serde_Serialize for str {
+    fn serialize_value__ser__MapKeySerializer(value: str, move s: MapKeySerializer_2) -> std.Result<str, Error> {
+        match (try value__ser__MapKeySerializer_serialize_str(move s, value)) {
+            .Ok(v) => .Ok(v), .Err(e) => .Err(e.value)
+        }
+    }
+    fn serialize_value__ser__Serializer(value: str, move s: Serializer_2) -> std.Result<Value, Error> {
+        match (try value__ser__Serializer_serialize_str(move s, value)) {
+            .Ok(v) => .Ok(v), .Err(e) => .Err(e.value)
+        }
+    }
+}
+
+struct Bad {}
+impl BaTrait_serde_Serialize for Bad {
+    fn serialize_value__ser__MapKeySerializer(value: Bad, move s: MapKeySerializer_2) -> std.Result<str, Error> {
+        .Err(Error { err: ErrorImpl { code: ErrorCode.Message { field0: "bad field" }, line: 0, column: 0 } })
+    }
+    fn serialize_value__ser__Serializer(value: Bad, move s: Serializer_2) -> std.Result<Value, Error> {
+        .Err(Error { err: ErrorImpl { code: ErrorCode.Message { field0: "bad field" }, line: 0, column: 0 } })
+    }
+}
+
+test "map default generic key concrete text and retry" {
+    let m = SerializeMap.Map { map: map__Map_alloc__string__String__value__Value__new(), next_key: Option<str>.None }
+    assert (try value__ser__SerializeMap_serialize_key<str>(mut m, "key")).ok().is_some()
+    assert (try value__ser__SerializeMap_serialize_value<str>(mut m, "old")).ok().is_some()
+    assert (try value__ser__SerializeMap_serialize_key__str(mut m, "key")).ok().is_some()
+    assert (try value__ser__SerializeMap_serialize_value<str>(mut m, "old")).ok().is_some()
+    assert (try value__ser__SerializeMap_serialize_field<str>(mut m, "key", "new")).ok().is_some()
+    let failure = try value__ser__SerializeMap_serialize_field<Bad>(mut m, "absent", Bad {})
+    assert match failure {
+        .Err(e) => match e.value.err.code { .Message { field0: msg } => msg == "bad field", _ => false },
+        .Ok(_) => false
+    }
+    assert match m { .Map { next_key: pending, .. } => pending.is_none() }
+    assert (try value__ser__SerializeMap_serialize_field<str>(mut m, "last", "done")).ok().is_some()
+    let result = try value__ser__SerializeMap_end_2(move m)
+    assert match result {
+        .Ok(v) => match v {
+            .Object { field0: obj } => {
+                assert map__Map_alloc__string__String__value__Value__len(obj) == 2
+                let first = map__Map_alloc__string__String__value__Value__get(obj, "key")
+                let last = map__Map_alloc__string__String__value__Value__get(obj, "last")
+                assert match first { .Some(a) => match a { .String { field0: s } => s == "new", _ => false }, _ => false }
+                match last { .Some(b) => match b { .String { field0: s } => s == "done", _ => false }, _ => false }
+            },
+            _ => false
+        },
+        .Err(_) => false
+    }
+}
+"""
+
+
 def generate_direct_loans(oracle):
     source = RUST_SINK + r"""
 use serde::ser::SerializeMap;
@@ -625,6 +707,19 @@ pub fn reuse<W, T: dep::SendValue>(writer: W, value: &T) -> Result<(), u8> {
     value.send(&mut out)
 }
 pub struct Counter { pub count: u8 }
+impl Apply for Counter {
+    fn observe(&mut self) { self.count = 9; }
+    fn update<T>(&mut self, _: &T) -> Result<(), u8> {
+        self.count = 3;
+        Ok(())
+    }
+}
+pub fn side_effect<T>(counter: &mut Counter, value: &T) -> Result<(), u8> {
+    Apply::extra(counter, value)
+}
+pub fn computed(counter: &mut Counter, value: &[&u8]) -> Result<(), u8> {
+    Apply::repeat(counter, value[0])
+}
 pub enum Step { Start, Next }
 pub enum Loan<'a> { Held { counter: &'a mut Counter, step: Step } }
 pub enum Guard<'a> { Held { counter: &'a mut Counter, step: Step } }
@@ -680,7 +775,8 @@ pub fn ignored<T>(loan: &mut Loan<'_>, value: &T) -> Result<(), u8> {
             self.assertIn("pub fn preserve<T,", text)
             for name in ("guarded", "foreign", "effect", "ignored", "dropping", "reuse", "type_dependent"):
                 self.assertIn(f"// TODO {name} at", text)
-            for name in ("effect", "ignored"):
+            self.assertRegex(text, r"// TODO computed at .*computed default argument")
+            for name in ("effect", "ignored", "side_effect"):
                 self.assertRegex(text, rf"// TODO {name} at .*unproven fallible state default")
 
     def test_compound(self):
@@ -701,6 +797,7 @@ pub fn ignored<T>(loan: &mut Loan<'_>, value: &T) -> Result<(), u8> {
             tests += "".join(generate_byte_arrays(oracle))
             tests += "".join(generate_owned_writers(oracle))
             tests += "".join(generate_vector_writers(oracle))
+            tests += map_fields(oracle)
             (port / "compound.blood").write_text(tests)
             result = subprocess.run(["blood", "--db", str(root / "db"), "test", "--engine", "native", "compound.blood"],
                                     cwd=port, capture_output=True, text=True,
