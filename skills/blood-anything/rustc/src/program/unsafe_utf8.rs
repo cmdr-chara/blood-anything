@@ -142,6 +142,9 @@ pub(super) fn proven(tcx: TyCtxt<'_>, id: DefId) -> bool {
                         self.valid = false;
                     }
                 }
+                E::Cast(source, _)
+                    if self.check.expr_ty(source).is_numeric()
+                        && self.check.expr_ty(expr).is_numeric() => {}
                 E::Closure(_) | E::Cast(..) | E::InlineAsm(_) => self.valid = false,
                 E::Unary(UnOp::Deref, ptr) if self.check.expr_ty(ptr).is_raw_ptr() => {
                     self.valid = false

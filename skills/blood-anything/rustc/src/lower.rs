@@ -10547,6 +10547,15 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             let source = self.expr(table)?;
             return self.slice_range_expr(table, index, source);
         }
+        if let Some((table, index)) = self.unchecked_slice_method(e, false)
+            && let ty::Ref(_, element, hir::Mutability::Not) = self.check.expr_ty(e).kind()
+            && self.plain_copy_data(*element)
+            && !self.program.types.borrowed(*element)
+        {
+            let source = self.expr(table)?;
+            let index = self.slice_bound(index)?;
+            return Ok(format!("({source})[{index}]"));
+        }
         if let Some((table, index)) = self.checked_slice_read(e) {
             let source = match self.static_table_field(table) {
                 Some(data) => data,
