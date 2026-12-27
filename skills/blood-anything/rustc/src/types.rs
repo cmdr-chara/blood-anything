@@ -1235,6 +1235,12 @@ impl<'tcx> Types<'tcx> {
         })
     }
 
+    fn is_copy_in_env(&self, value: Ty<'tcx>) -> bool {
+        (*self.typing_env.borrow())
+            .map(|env| tcx_type_is_copy(self.tcx, env, value))
+            .unwrap_or_else(|| self.is_copy(value))
+    }
+
     // Outside a function body there is no real typing environment. Ask rustc
     // whether the aggregate is Copy under the legacy parameter assumptions;
     // inside a body the affine environment below takes precedence.
@@ -1334,7 +1340,12 @@ impl<'tcx> Types<'tcx> {
                 if declared == ty {
                     continue;
                 }
-                let saved = self.typing_env.replace(None);
+                let mut guard = match self.typing_env.try_borrow_mut() {
+                    Ok(guard) => guard,
+                    Err(_) => return false,
+                };
+                let saved = guard.take();
+                drop(guard);
                 let copy = self.is_copy(declared);
                 self.typing_env.replace(saved);
                 if !copy {
@@ -1682,9 +1693,7 @@ impl<'tcx> Types<'tcx> {
             // Blood generic declarations constrain type parameters to Copy
             // unless the container owns them, so a parameter is cloneable in
             // exactly the same generic subset is_copy admits.
-            ty::Param(_) | ty::Alias(..) => self
-                .typing_env
-                .borrow()
+            ty::Param(_) | ty::Alias(..) => (*self.typing_env.borrow())
                 .map(|env| tcx_type_is_copy(self.tcx, env, ty))
                 .unwrap_or_else(|| self.is_copy(ty)),
             _ => false,
@@ -2661,11 +2670,20 @@ impl<'tcx> Types<'tcx> {
                                 params.push(self.blood(arg)?);
                                 continue;
                             }
-                            if arg.is_ref()
-                                && self.snapshot_borrowed_data(arg)
-                                && (self.owns_params(id) || self.tree_wrapper(id))
+                            let copy = self.is_copy_in_env(arg);
+                            if self.snapshot_borrowed_data(arg)
+                                && (arg.is_ref() && (self.owns_params(id) || self.tree_wrapper(id))
+                                    || copy)
                             {
-                                params.push(self.snapshot_type(arg)?);
+                                // A Copy aggregate cannot hide a destructor or
+                                // unique ownership. Once every shared referent
+                                // is immutable snapshot data, erasing the loan
+                                // is the same value semantics as copying it.
+                                params.push(if copy {
+                                    self.blood(arg)?
+                                } else {
+                                    self.snapshot_type(arg)?
+                                });
                                 continue;
                             }
                             return Err(format!("borrowed generic argument {arg}"));

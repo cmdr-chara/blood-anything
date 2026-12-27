@@ -101,6 +101,17 @@ pub fn observed_len(map: &BTreeMap<u8, Observed>) -> u64 {
     for (_, v) in map.iter() { out += v.0; }
     out
 }
+
+pub struct CopyObserved(pub u64);
+impl Clone for CopyObserved {
+    fn clone(&self) -> Self { CopyObserved(self.0 + 1) }
+}
+impl Copy for CopyObserved {}
+pub fn copy_observed_len<V: Ord + Copy>(map: &BTreeMap<V, CopyObserved>) -> u64 {
+    let mut out = 0;
+    for (_, v) in map.iter() { out += v.0; }
+    out
+}
 '''
 
 ORACLE_MAIN = r'''
@@ -166,6 +177,7 @@ class BTreeOrderedIter(unittest.TestCase):
             ]:
                 self.assertIsNone(items[name]["todo"], name)
             self.assertEqual(items["observed_len"]["todo"], "ordered map iterator data")
+            self.assertEqual(items["copy_observed_len"]["todo"], "ordered map iterator data")
             self.assertEqual(items["guarded_add"]["todo"], "match guard")
 
             test = port / "tree_iter_test.blood"

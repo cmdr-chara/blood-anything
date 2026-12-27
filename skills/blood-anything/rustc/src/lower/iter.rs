@@ -2227,7 +2227,28 @@ impl<'tcx> Lower<'_, 'tcx> {
         let value_ty = self.ty(value)?;
         let source = self.collection(recv, before_args, setup)?;
         let n = recv.hir_id.local_id.as_u32();
-        let current = item.clone();
+        let mut current = item.clone();
+        if key.has_param() || value.has_param() {
+            // Blood keeps generic vector elements as views unless the loop
+            // first takes an owned snapshot. Cloning the pair is exact here:
+            // shared ordered iteration only exposes immutable data, and the
+            // clone must be structural rather than a user implementation.
+            let clone_method = self
+                .tcx
+                .lang_items()
+                .clone_fn()
+                .ok_or("Clone::clone")?;
+            if self.handwritten_clone_in_tree(key, clone_method, 0, &mut HashSet::new())
+                || self.handwritten_clone_in_tree(value, clone_method, 0, &mut HashSet::new())
+            {
+                return Err("ordered map iterator data".into());
+            }
+            let owner = self.unique_local(format!("baTreeOwner{n}"));
+            steps.push(format!(
+                "let {owner}: ({key_ty}, {value_ty}) = ({current}).clone()"
+            ));
+            current = owner;
+        }
         if op == "keys" {
             let out = self.unique_local(format!("baTreeKey{n}"));
             let part = self.ordered_snapshot_part(key, format!("{current}.0"))?;

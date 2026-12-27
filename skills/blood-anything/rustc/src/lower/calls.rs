@@ -8537,6 +8537,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.program.functions[&self.key].ordered.contains(&param.index)
                     && self.program.functions[&self.key].copies.contains(&param.index)
             }
+            ty::Ref(_, inner, hir::Mutability::Not)
+                if self.program.types.snapshot_cloneable_data(*inner) =>
+            {
+                self.structural_heap_order(*inner)
+            }
             ty::Tuple(fields) => fields.iter().all(|field| self.structural_heap_order(field)),
             ty::Adt(..) => self.heap_reverse_element(ty)
                 .is_some_and(|inner| self.structural_heap_order(inner)),
@@ -8595,6 +8600,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Some(format!("{left} == {right}"))
             }
             ty::Param(_) => Some(format!("{left} == {right}")),
+            ty::Ref(_, inner, hir::Mutability::Not)
+                if self.program.types.snapshot_cloneable_data(*inner) =>
+            {
+                self.heap_eq(&left, *inner, &right, inverted)
+            }
             ty::Tuple(fields) => {
                 let mut tests = Vec::new();
                 for (index, field) in fields.iter().enumerate() {
@@ -8620,6 +8630,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Some(format!("{left} {} {right}", if inverted { "<" } else { ">" }))
             }
             ty::Param(_) => Some(format!("{left} {} {right}", if inverted { "<" } else { ">" })),
+            ty::Ref(_, inner, hir::Mutability::Not)
+                if self.program.types.snapshot_cloneable_data(*inner) =>
+            {
+                self.heap_gt(&left, *inner, &right, inverted)
+            }
             ty::Tuple(fields) => {
                 let mut choices = Vec::new();
                 for (index, field) in fields.iter().enumerate() {
@@ -8661,6 +8676,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Some(value.to_owned())
             }
             ty::Param(_) => Some(value.to_owned()),
+            ty::Ref(_, inner, hir::Mutability::Not)
+                if self.program.types.snapshot_cloneable_data(*inner) =>
+            {
+                self.heap_copy(value, *inner)
+            }
             ty::Tuple(fields) => {
                 if fields.len() == 1 {
                     let copied = self.heap_copy(
