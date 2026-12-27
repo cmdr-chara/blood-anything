@@ -2409,7 +2409,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // A custom Rust Ord implementation can reverse the natural ordering.
     // Only forward parameters with the same bound or use built-in scalar order.
     // Types whose `<` in Blood is the `Ord` Rust uses.
-    fn blood_ordered(&self, ty: Ty<'tcx>) -> bool {
+    pub(super) fn blood_ordered(&self, ty: Ty<'tcx>) -> bool {
         matches!(ty.kind(), ty::Param(p)
             if self.program.functions[&self.key].ordered.contains(&p.index))
             || ty.is_integral()
@@ -13337,17 +13337,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.range_contains(receiver, value);
         }
-        if name == "partition_point"
-            && let [predicate] = args
-            && let Some(imp) = tcx.impl_of_assoc(id)
-            && tcx.crate_name(imp.krate).as_str() == "core"
-            && tcx
-                .type_of(imp)
-                .instantiate_identity()
-                .skip_normalization()
-                .is_slice()
+        if self.inherent_slice_method(id, &["partition_point", "binary_search"])
+            && let [argument] = args
         {
-            return self.partition_point(e, receiver, predicate);
+            return if name == "partition_point" {
+                self.partition_point(e, receiver, argument)
+            } else {
+                self.binary_search(e, receiver, argument)
+            };
         }
         if let ty::Array(element, _) = *ty.kind()
             && name == "map"

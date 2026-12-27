@@ -334,6 +334,104 @@ test "generic debug and concrete dispatch" {{
             )
             self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", output)
 
+    def test_generic_sequence_debug_uses_element_views(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            port = root / "port"
+            source = root / "lib.rs"
+            source.write_text(r'''
+#[derive(Debug)]
+pub struct Color<T>(pub [T; 3]);
+pub fn array<T: core::fmt::Debug>(x: &[T; 3]) -> String { format!("{x:?}") }
+pub fn slice<T: core::fmt::Debug>(x: &[T]) -> String { format!("{x:?}") }
+pub fn vector<T: core::fmt::Debug>(x: &Vec<T>) -> String { format!("{x:?}") }
+pub fn forward<T: core::fmt::Debug>(x: &[T; 3]) -> String { array(x) }
+pub fn concrete(x: &[i32; 3]) -> String { forward(x) }
+pub fn parts(x: &[i32]) -> String { slice(x) }
+pub fn owned(x: &Vec<i32>) -> String { vector(x) }
+pub fn color(x: &Color<i32>) -> String { format!("{x:?}") }
+pub fn float_color(x: &Color<f32>) -> String { format!("{x:?}") }
+pub fn float_sequence(x: &[f32; 3]) -> String { forward(x) }
+pub fn doubles(x: &[f64]) -> String { slice(x) }
+#[derive(Debug)]
+pub struct Grid(pub [[f32; 3]; 2]);
+pub fn grid(x: &Grid) -> String { format!("{x:?}") }
+''')
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            runner = root / "main.rs"
+            runner.write_text(source.read_text() + r'''
+fn main() {
+    let values = [i32::MIN, 0, i32::MAX];
+    println!("{}", concrete(&values));
+    println!("{}", parts(&values[1..]));
+    println!("{}", owned(&values.to_vec()));
+    println!("{}", color(&Color(values)));
+    println!("{}", slice::<i32>(&[]));
+    let floats = [-0.0f32, 1.25, 1e-12];
+    println!("{}", float_color(&Color(floats)));
+    println!("{}", float_sequence(&floats));
+    println!("{}", doubles(&[f64::NEG_INFINITY, f64::NAN, 0.0]));
+    println!("{}", grid(&Grid([floats, [f32::NAN, -4.0, 0.0]])));
+}
+''')
+            subprocess.run(["rustc", runner, "-o", root / "runner"], check=True)
+            array, tail, vector, color, empty, pixel_text, floats, doubles, grid = map(
+                blood_string, subprocess.check_output([root / "runner"], text=True).splitlines()
+            )
+            (port / "sequence_test.blood").write_text(f'''namespace baport
+test "read generic sequences through Debug" {{
+    let values: [i32; 3] = [-2147483647i32 - 1i32, 0i32, 2147483647i32]
+    assert array<i32>(values) == {array}
+    assert array__i32(values) == {array}
+    assert forward<i32>(values) == {array}
+    assert forward__i32(values) == {array}
+    assert concrete(values) == {array}
+    let last: Vec<i32> = [0i32, 2147483647i32]
+    assert slice<i32>(last) == {tail}
+    assert slice__i32(last) == {tail}
+    assert parts(last) == {tail}
+    assert slice<i32>([]) == {empty}
+    let all_values: Vec<i32> = [-2147483647i32 - 1i32, 0i32, 2147483647i32]
+    assert vector<i32>(all_values) == {vector}
+    assert vector__i32(all_values) == {vector}
+    assert owned(all_values) == {vector}
+    let pixel = Color<i32> {{ field0: values }}
+    assert Color_T__fmt_debug<i32>(pixel) == {color}
+    assert Color_T__fmt_debug__i32(pixel) == {color}
+    assert color(pixel) == {color}
+    let numbers: [f32; 3] = [-0.0f32, 1.25f32, 1.0e-12f32]
+    let rgb = Color<f32> {{ field0: numbers }}
+    assert Color_T__fmt_debug<f32>(rgb) == {pixel_text}
+    assert Color_T__fmt_debug__f32(rgb) == {pixel_text}
+    assert float_color(rgb) == {pixel_text}
+    assert array<f32>(numbers) == {floats}
+    assert array__f32(numbers) == {floats}
+    assert forward<f32>(numbers) == {floats}
+    assert forward__f32(numbers) == {floats}
+    assert float_sequence(numbers) == {floats}
+    let special: Vec<f64> = [f64.from_bits(18442240474082181120u64), f64.from_bits(9221120237041090560u64), 0.0f64]
+    assert slice<f64>(special) == {doubles}
+    assert slice__f64(special) == {doubles}
+    assert doubles(special) == {doubles}
+    let matrix = Grid {{ field0: [numbers, [f32.from_bits(2143289344u32), -4.0f32, 0.0f32]] }}
+    assert Grid_fmt_debug(matrix) == {grid}
+    assert grid(matrix) == {grid}
+}}
+''')
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            checked = subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+            self.assertEqual(json.loads(checked.stdout)["diagnostics"], [])
+            output = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "native.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(output.returncode, 0, output.stdout + output.stderr)
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", output.stdout)
+
     def test_unicode_debug_text_matches_rust(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

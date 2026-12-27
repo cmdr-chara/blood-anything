@@ -32,6 +32,7 @@ pub fn bound<T>(x: E<T>) -> u64 {
         E::B => 0,
     }
 }
+pub fn bound_vec(x: E<Vec<u8>>) -> u64 { bound(x) }
 '''
 
 STANDALONE_MAIN = r'''
@@ -92,7 +93,8 @@ class ArrayWildcardPatterns(unittest.TestCase):
             items = {item["rust"]: item for item in report["functions"]}
             for name in ["wildcard", "wildcard_noncopy", "wildcard_caller"]:
                 self.assertIsNone(items[name]["todo"], name)
-            self.assertEqual(items["bound"]["todo"], "pattern")
+            self.assertIsNone(items["bound"]["todo"])
+            self.assertEqual(items["bound_vec"]["todo"], "blocked by bound__std__vec__Vec_u8_")
 
             test = port / "array_wildcard_test.blood"
             test.write_text(
@@ -105,6 +107,8 @@ class ArrayWildcardPatterns(unittest.TestCase):
                 f"    assert wildcard<u64>(move E<u64>.A {{ field0: [3, 4] }}) == {expected['gena']}\n"
                 f"    assert wildcard<u64>(move E<u64>.B) == {expected['genb']}\n"
                 f"    assert wildcard_caller() == {expected['caller']}\n"
+                "    assert bound<u64>(move E<u64>.A { field0: [8, 9] }) == 1\n"
+                "    assert bound<u64>(move E<u64>.B) == 0\n"
                 "}\n"
             )
             env = blood_env()

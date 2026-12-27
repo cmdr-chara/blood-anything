@@ -357,7 +357,7 @@ pub struct Lower<'a, 'tcx> {
     suppress_box_copy: bool,
     in_closure: bool,
     closure_output: Option<Ty<'tcx>>,
-    scalar_text_conversions: usize,
+    guard_effects: usize,
     option_snapshot: bool,
     tail_option_closure: bool,
     closure_result_value: bool,
@@ -732,7 +732,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             or_pattern_depth: std::cell::Cell::new(0),
             in_closure: false,
             closure_output: None,
-            scalar_text_conversions: 0,
+            guard_effects: 0,
             option_snapshot: false,
             tail_option_closure: false,
             closure_result_value: false,
@@ -3775,6 +3775,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         ))
     }
 
+    fn fmt_float_call(&mut self, buf: &str, ty: Ty<'tcx>, value: &str, marker: &str) -> Code {
+        let helper = match ty.kind() {
+            ty::Float(ty::FloatTy::F64) => "baFmtFloat",
+            ty::Float(ty::FloatTy::F32) => "baFmtFloat32",
+            _ => return Err("fmt exponential type or spec".into()),
+        };
+        self.helper(helper);
+        Ok(format!("{helper}(mut {buf}, {value}, {marker:?})"))
+    }
+
     fn fmt_push_typed(
         &mut self,
         buf: &str,
@@ -3792,19 +3802,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 && spec.is_none()
                 && matches!(ty.kind(), ty::Float(..)))
         {
-            let helper = match ty.kind() {
-                ty::Float(ty::FloatTy::F64) if spec.is_none() => "baFmtFloat",
-                ty::Float(ty::FloatTy::F32) if spec.is_none() => "baFmtFloat32",
-                _ => return Err("fmt exponential type or spec".into()),
-            };
-            self.helper(helper);
+            if spec.is_some() {
+                return Err("fmt exponential type or spec".into());
+            }
             let marker = match ctor {
                 FmtCtor::LowerExp => "e",
                 FmtCtor::UpperExp => "E",
                 FmtCtor::Debug => "?",
                 _ => "",
             };
-            lines.push(format!("{helper}(mut {buf}, {value}, {marker:?})"));
+            lines.push(self.fmt_float_call(buf, ty, &value, marker)?);
             return Ok(());
         }
         let radix = match ctor {
@@ -4220,10 +4227,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
-    // Sequence Debug is a read-only scan. Blood has no borrowed element
-    // iterator for every representable element type, so clone each structural
-    // element out of the immutable sequence. That copy is unobservable for the
-    // same data types admitted by cloneable_data; handwritten Clone stays out.
+    // The Debug witness takes a read-only view and returns independent text.
+    // Structural formatting may instead destructure its input and needs an
+    // unobservable copy of each element.
     fn fmt_debug_push_sequence(
         &mut self,
         buf: &str,
@@ -4232,15 +4238,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-        if !element.is_freeze(self.tcx, env)
-            || !self.program.types.cloneable_data(element)
-            || self.handwritten_clone(element)
+        let by_view = matches!(element.kind(), ty::Param(_));
+        if !by_view
+            && (!element.is_freeze(self.tcx, env)
+                || !self.program.types.cloneable_data(element)
+                || self.handwritten_clone(element))
         {
             return Err("fmt debug sequence element".into());
         }
-        // Nested symbolic arrays share the Vec embedding, but the recursive
-        // sequence printer reuses one loop cursor name. Keep them out until
-        // the printer tracks nesting depth explicitly.
+        // Nested symbolic arrays require a separate proof for the Vec embedding.
         if element.walk().any(|arg| {
             arg.as_type().is_some_and(|ty| {
                 matches!(ty.kind(), ty::Array(_, size) if matches!(size.kind(), ty::ConstKind::Param(_)))
@@ -4250,7 +4256,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         let at = self.unique_local("baFmtSeqAt".into());
         let mut inner = Vec::new();
-        self.fmt_debug_push_typed(buf, element, format!("{value}[{at}].clone()"), &mut inner)?;
+        let mut item = format!("{value}[{at}]");
+        if !by_view {
+            item.push_str(".clone()");
+        }
+        // The element expression still refers to this cursor inside nested
+        // formatters. Reserve its name until the recursive expansion finishes.
+        self.local_names.borrow_mut().used.insert(at.clone());
+        let result = self.fmt_debug_push_typed(buf, element, item, &mut inner);
+        self.local_names.borrow_mut().used.remove(&at);
+        result?;
         lines.push(format!(
             "{{ let {at}: u64 = 0u64
 {buf}.push(\"[\")
@@ -4496,6 +4511,10 @@ let {pair} = {value}[{at}].clone()
         }
         if let Some(element) = self.fmt_debug_sequence_element(ty) {
             return self.fmt_debug_push_sequence(buf, element, value, lines);
+        }
+        if matches!(ty.kind(), ty::Float(..)) {
+            lines.push(self.fmt_float_call(buf, ty, &value, "?")?);
+            return Ok(());
         }
         if ty.is_bool() {
             lines.push(format!(
@@ -7488,13 +7507,31 @@ let {pair} = {value}[{at}].clone()
                 Ok("_".into())
             }
             // An array of plain bindings always matches. Bind it whole and
-            // read the elements from that copy.
+            // read the elements from that copy. Generic elements are copied
+            // bitwise through the Copy witness: destructuring a Copy array is
+            // a move in Rust, never a user-defined Clone dispatch.
             PatKind::Slice(parts, None, [])
-                if let ty::Array(element, _) = self.check.pat_ty(pat).kind()
-                    && scalar_default(*element).is_some()
-                    && !wide_int(*element) =>
+                if let ty::Array(element, _) = self.check.pat_ty(pat).kind() =>
             {
                 let name = self.unique_local(format!("baParts{}", pat.hir_id.local_id.as_u32()));
+                if parts.is_empty() {
+                    return Ok(name);
+                }
+                let generic_copy = matches!(element.kind(), ty::Param(_) | ty::Alias(..));
+                let concrete_copy = scalar_default(*element).is_some()
+                    || (self.program.types.is_copy(*element) && self.plain_copy_data(*element));
+                if !generic_copy && (!concrete_copy || wide_int(*element)) {
+                    return Err("pattern".into());
+                }
+                let copy_witness = if generic_copy {
+                    let owner = self.tcx.lang_items().copy_trait().ok_or("Copy trait")?;
+                    self.propagated_refs
+                        .borrow_mut()
+                        .push(ty::TraitRef::new(self.tcx, owner, [*element]));
+                    Some(crate::types::trait_name(self.tcx, owner))
+                } else {
+                    None
+                };
                 for (index, part) in parts.iter().enumerate() {
                     match part.kind {
                         PatKind::Wild => (),
@@ -7508,7 +7545,13 @@ let {pair} = {value}[{at}].clone()
                             ty::Ref(_, _, hir::Mutability::Mut)
                         ) =>
                         {
-                            self.bindings.insert(key, format!("{name}[{index}]"));
+                            let access = format!("{name}[{index}]");
+                            let value = if let Some(witness) = &copy_witness {
+                                format!("{witness}.copy_value({access})")
+                            } else {
+                                access
+                            };
+                            self.bindings.insert(key, value);
                         }
                         _ => return Err("pattern".into()),
                     }
@@ -13436,7 +13479,7 @@ let {pair} = {value}[{at}].clone()
                             }
                         }
                         let joint = if has_guard { "&&" } else { "if" };
-                        let conversions = self.scalar_text_conversions;
+                        let effects_before = self.guard_effects;
                         let guard = self.expr(guard)?;
                         let guard = match &slice_plan {
                             Some((_, prologue)) if !prologue.is_empty() => {
@@ -13481,7 +13524,7 @@ let {pair} = {value}[{at}].clone()
                         } else {
                             // Blood guards permit pure reads only. The cases above
                             // evaluate the guard as an ordinary if expression.
-                            if self.scalar_text_conversions != conversions {
+                            if self.guard_effects != effects_before {
                                 return Err("match guard".into());
                             }
                             pattern = format!("{pattern} {joint} ({guard})");

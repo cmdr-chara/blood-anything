@@ -1601,7 +1601,8 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         ) && owner.is_none() && matches!(name.as_str(), "insert" | "remove");
                         let map_cursor = self.tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did())
                             && match name.as_str() {
-                                "iter" | "keys" | "values" | "into_values" => owner.is_none(),
+                                "iter" | "keys" | "values" | "into_values" | "insert" | "remove"
+                                | "get" | "contains_key" | "get_key_value" | "remove_entry" => owner.is_none(),
                                 "into_iter" => owner.is_some_and(|tr| {
                                     self.tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tr)
                                 }),
@@ -1625,6 +1626,15 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     let clone_method = self.tcx.trait_of_assoc(method).is_some_and(|tr| {
                         self.tcx.is_lang_item(tr, crate::LangItem::Clone)
                     }) && self.tcx.item_name(method).as_str() == "clone";
+                    if inherent_slice_method(self.tcx, method, &["binary_search"])
+                        && let ty::Slice(element) = self.check.expr_ty_adjusted(receiver).peel_refs().kind()
+                        && let ty::Param(param) = element.kind()
+                    {
+                        // The slice implementation compares the needle with
+                        // elements even though no ordering syntax appears in
+                        // the caller.
+                        self.comparisons.insert(param.index);
+                    }
                     if (copy_method || clone_method)
                         && let Some(element) = sequence_element
                         && let ty::Param(param) = element.kind()
@@ -1697,6 +1707,23 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
             }
             hir::ExprKind::Call(fun, call_args) => {
                 if let ty::FnDef(method, args) = *self.check.expr_ty(fun).kind() {
+                    // The desugared head of a for loop calls
+                    // IntoIterator::into_iter without method syntax. Shared
+                    // ordered-map iteration still has ascending-key semantics,
+                    // so record that hidden use of Ord.
+                    if self.tcx.item_name(method).as_str() == "into_iter"
+                        && self.tcx.trait_of_assoc(method).is_some_and(|tr| {
+                            self.tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tr)
+                        })
+                        && let [input] = call_args
+                        && let input_ty = self.check.expr_ty_adjusted(input).peel_refs()
+                        && let ty::Adt(def, input_args) = input_ty.kind()
+                        && self.tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did())
+                        && let Some(key) = input_args.types().next()
+                        && let ty::Param(param) = key.kind()
+                    {
+                        self.comparisons.insert(param.index);
+                    }
                     if let Some(element) = repeated_vec_element(self.tcx, method, self.check.expr_ty(expr))
                         && let ty::Param(param) = element.kind()
                         && let Some(clone) = self.tcx.lang_items().clone_trait()
@@ -9840,10 +9867,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
     }
     if let Some(copy) = tcx.lang_items().copy_trait()
-        && used_external.contains(&format!("{}.copy_", trait_name(tcx, copy)))
+        && used_external.contains(&trait_name(tcx, copy))
     {
         // Only concrete owned values can satisfy this borrow contract.
         // A Rust Copy does not dispatch through a user Clone implementation.
+        // The bare trait can also appear as a witness bound even when a
+        // destructured element is never read again, so emit it independently
+        // of the copy_value/copy_result methods.
         let name = trait_name(tcx, copy);
         let mut methods = Vec::new();
         let mut implementations = Vec::new();

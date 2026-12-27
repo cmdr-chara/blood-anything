@@ -2848,6 +2848,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // exact results of the Rust consumption either way.
                 _ => "move ",
             };
+            // A witness can consume even a Copy operand. Blood rejects
+            // move and mut arguments in a backtracking match guard.
+            if !mode.is_empty() {
+                self.guard_effects += 1;
+            }
             let call_mode = mode;
             params.push(format!("{mode}arg{index}: {mapped}"));
             let site_ty = self.check.expr_ty(arg);
