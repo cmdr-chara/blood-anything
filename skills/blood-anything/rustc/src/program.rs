@@ -161,6 +161,9 @@ pub struct Function<'tcx> {
     pub(crate) repeated_bound: bool,
     pub generics: Vec<String>,
     pub ordered: BTreeSet<u32>,
+    pub map_keys: BTreeSet<u32>,
+    pub map_views: BTreeSet<usize>,
+    pub map_view_getter: Option<String>,
     // Type parameters for which the generated Blood signature requires Copy.
     // This includes both Rust Copy bounds and the conservative legacy fallback.
     pub copies: BTreeSet<u32>,
@@ -3098,6 +3101,27 @@ impl<'tcx> Function<'tcx> {
             return Ok(());
         }
         let needed_traits = &uses.direct;
+        for (index, ty) in sig.inputs_and_output.iter().enumerate() {
+            if index < sig.inputs().len()
+                && let ty::Ref(_, record, _) = ty.kind()
+                && let Some(def) = record.ty_adt_def()
+                && types.map_records.contains(&def.did())
+                && types.views.contains_key(&def.did())
+                && tcx.visibility(id).is_public()
+                && types.input_type(body, index, ty, None, true).is_ok()
+            {
+                self.map_views.insert(index);
+                continue;
+            }
+            self.map_keys.extend(
+                ty.walk()
+                    .filter_map(|a| a.as_type())
+                    .filter_map(|ty| types.map_record_param(ty)),
+            );
+        }
+        if !self.map_views.is_empty() {
+            self.map_view_getter = types.map_view_getter(body, sig);
+        }
         let generics = tcx.generics_of(id);
         self.repeated_bound =
             key.args.is_none() && crate::types::repeated_parameterized_bound(tcx, id);
@@ -3215,7 +3239,8 @@ impl<'tcx> Function<'tcx> {
                             && Some(tr.def_id()) == tcx.lang_items().copy_trait()
                     });
                     let mut bounds = String::new();
-                    if copy_bound || self.legacy_copy {
+                    let map_key = self.map_keys.contains(&param.index);
+                    if copy_bound || self.legacy_copy || map_key {
                         self.copies.insert(param.index);
                         bounds.push_str("Copy");
                     } else {
@@ -3227,6 +3252,13 @@ impl<'tcx> Function<'tcx> {
                             bounds.push_str(" + ");
                         }
                         bounds.push_str("Ord + Eq");
+                    }
+                    if map_key {
+                        entry_fold::declare_entry_key(types);
+                        if !ordered {
+                            bounds.push_str(" + Eq");
+                        }
+                        bounds.push_str(" + Hash + BaEntryKey");
                     }
                     let mut traits = if self.repeated_bound {
                         // Only the dispatch witness is needed in the wrapper.
@@ -3312,6 +3344,10 @@ impl<'tcx> Function<'tcx> {
                     self.generics.push(format!("{name}: {bound}"));
                 }
             }
+        }
+        // Callable and stream parameters have a separate signature ABI.
+        if !self.map_keys.is_subset(&self.copies) {
+            return Err("missing map key bound".into());
         }
         for (path, index) in nested {
             self.declare_nested_projection(tcx, generics.param_at(index as usize, tcx), path)?;
@@ -3685,7 +3721,8 @@ impl<'tcx> Function<'tcx> {
                         .push((name, format!("[{}]", types.blood(item)?)));
                     continue;
                 }
-                _ => match types.input_type(body, index, ty, view_tail) {
+                _ if self.map_views.contains(&index) => types.partial_view_type(ty.peel_refs())?,
+                _ => match types.input_type(body, index, ty, view_tail, false) {
                     Err(_) if let Some((mapped, sites)) =
                         reference_field::input(types, body, param, ty) =>
                     {
@@ -7243,6 +7280,7 @@ fn libm_service() -> String {
 
 pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace>) -> Value {
     let mut types = Types {
+        map_records: HashSet::new(),
         tcx,
         views: HashMap::new(),
         enum_views: HashMap::new(),
@@ -7430,6 +7468,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut diagnostics = Vec::new();
     let mut definitions = Vec::new();
     let mut pruned_structs = Vec::new();
+    types.map_records = data
+        .iter()
+        .copied()
+        .filter(|&id| types.map_record(id))
+        .collect();
     // Remove unavailable field types transitively before lowering any signatures.
     loop {
         let size = data.len();
@@ -7454,10 +7497,15 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             break;
         }
     }
+    types.map_records.retain(|id| types.names.contains_key(id));
     for name in types.opaque_fields.borrow().iter() {
         definitions.push(format!("pub struct {name} {{ handle: u64 }}"));
     }
     for id in data {
+        if types.map_records.contains(&id) {
+            // Retain the existing projected ABI for scalar readers.
+            pruned_structs.push((id, types.name(id).unwrap()));
+        }
         let text = types.declaration(id).unwrap();
         if !text.is_empty() {
             definitions.push(text);

@@ -918,6 +918,7 @@ pub fn erase_bound_regions<'tcx>(tcx: TyCtxt<'tcx>, value: Ty<'tcx>) -> Ty<'tcx>
 }
 
 pub struct Types<'tcx> {
+    pub map_records: HashSet<DefId>,
     pub views: HashMap<DefId, views::View>,
     pub enum_views: HashMap<DefId, String>,
     pub imported_crates: HashSet<hir::def_id::CrateNum>,
@@ -2583,11 +2584,7 @@ impl<'tcx> Types<'tcx> {
                     if !self.hash_key(args.type_at(0)) {
                         return Err("hash container key".into());
                     }
-                    return Ok(format!(
-                        "Map<{}, {}>",
-                        self.blood(args.type_at(0))?,
-                        self.blood(args.type_at(1))?
-                    ));
+                    return self.map_type(ty);
                 }
                 if self.hash_set(ty) {
                     if !self.hash_key(args.type_at(0)) {
@@ -2605,6 +2602,12 @@ impl<'tcx> Types<'tcx> {
                 if is_io_error_kind(tcx, id) {
                     self.io_error_used.set(true);
                     return Ok("BaIoErrorKind".into());
+                }
+                if self.map_records.contains(&id) {
+                    let key = args.type_at(0);
+                    if !matches!(key.kind(), ty::Param(_)) && !Self::entry_key(key) {
+                        return Err("unsupported map record key".into());
+                    }
                 }
                 let name = if id.is_local() {
                     self.name(id)?
@@ -3237,6 +3240,100 @@ impl<'tcx> Types<'tcx> {
         self.hash_container(ty, sym::HashMap, 2)
     }
 
+    // The exact set for which the translator supplies BaEntryKey. Neither
+    // equality nor hashing can invoke user code or observe a drop here.
+    pub fn entry_key(key: Ty<'tcx>) -> bool {
+        matches!(key.kind(), ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_)) && !wide_int(key)
+    }
+
+    // Call only after proving a concrete key or binding the parameter to BaEntryKey.
+    pub fn map_type(&self, ty: Ty<'tcx>) -> Code {
+        let ty::Adt(_, args) = ty.kind() else {
+            return Err("expected map".into());
+        };
+        Ok(format!(
+            "Map<{}, {}>",
+            self.blood(args.type_at(0))?,
+            self.blood(args.type_at(1))?
+        ))
+    }
+
+    pub fn default_map_hasher(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if !self.tcx.is_diagnostic_item(sym::HashMap, def.did()) || !self.global_allocator(args) {
+            return None;
+        }
+        let default = self.tcx.generics_of(def.did()).param_at(2, self.tcx);
+        Some(
+            self.tcx
+                .type_of(default.def_id)
+                .instantiate(self.tcx, args)
+                .skip_normalization(),
+        )
+    }
+
+    pub fn param_map_key(&self, ty: Ty<'tcx>) -> Option<ty::ParamTy> {
+        let ty::Adt(_, args) = ty.kind() else {
+            return None;
+        };
+        let random = self.default_map_hasher(ty)?;
+        let ty::Param(key) = *args.type_at(0).kind() else {
+            return None;
+        };
+        let value = args.type_at(1);
+        (args.type_at(2) == random && value.is_primitive() && !value.is_str() && !wide_int(value))
+            .then_some(key)
+    }
+
+    pub fn map_record_param(&self, ty: Ty<'tcx>) -> Option<u32> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if self.map_records.contains(&def.did())
+            && let ty::Param(key) = args.type_at(0).kind()
+        {
+            return Some(key.index);
+        }
+        None
+    }
+
+    // Keep the key parameter confined to standard maps.
+    pub fn map_record(&self, id: DefId) -> bool {
+        let tcx = self.tcx;
+        if !id.is_local()
+            || tcx.def_kind(id) != hir::def::DefKind::Struct
+            || tcx.generics_of(id).count() != 1
+        {
+            return false;
+        }
+        let mut has_map = false;
+        for field in tcx.adt_def(id).all_fields() {
+            let ty = tcx
+                .type_of(field.did)
+                .instantiate_identity()
+                .skip_normalization();
+            if ty.has_non_region_param() {
+                if self.param_map_key(ty).is_none() {
+                    return false;
+                }
+                has_map = true;
+            }
+        }
+        has_map
+            && [sym::Eq, sym::Hash].into_iter().all(|item| {
+                tcx.param_env(id).caller_bounds().any(|clause| {
+                    let Some(bound) = clause.as_trait_clause() else {
+                        return false;
+                    };
+                    let bound = bound.skip_binder();
+                    matches!(bound.self_ty().kind(), ty::Param(_))
+                        && tcx.is_diagnostic_item(item, bound.def_id())
+                })
+            })
+    }
+
     pub fn hash_set(&self, ty: Ty<'tcx>) -> bool {
         self.hash_container(ty, sym::HashSet, 1)
     }
@@ -3692,7 +3789,22 @@ impl<'tcx> Types<'tcx> {
                 {
                     return Err(format!("borrowed field {}.{}", name, field.name));
                 }
-                fields.push(format!("{}: {}", ident(field.name), self.field_type(ty)?));
+                // An enclosing generic record would hide the key parameter
+                // from the signature and substitution checks.
+                if ty.has_non_region_param()
+                    && ty
+                        .walk()
+                        .filter_map(|arg| arg.as_type())
+                        .any(|t| self.map_record_param(t).is_some())
+                {
+                    return Err("nested generic map record".into());
+                }
+                let mapped = if self.map_records.contains(&id) && self.param_map_key(ty).is_some() {
+                    self.map_type(ty)?
+                } else {
+                    self.field_type(ty)?
+                };
+                fields.push(format!("{}: {mapped}", ident(field.name)));
             }
             let fields = fields.join(", ");
             if def.is_struct() {

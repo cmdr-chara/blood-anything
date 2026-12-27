@@ -99,18 +99,11 @@ pub(super) fn prove<'tcx>(
     let ty::Adt(map, args) = sig.output().kind() else {
         return None;
     };
-    if !tcx.is_diagnostic_item(sym::HashMap, map.did())
-        || args.type_at(2) != state
-        || !types.global_allocator(args)
-    {
+    let random = types.default_map_hasher(sig.output())?;
+    if args.type_at(2) != state {
         return None;
     }
     let update = reduction(tcx, key.id, map.did(), true)?;
-    let default = tcx.generics_of(map.did()).param_at(2, tcx);
-    let random = tcx
-        .type_of(default.def_id)
-        .instantiate(tcx, args)
-        .skip_normalization();
     let iterator_item = tcx.get_diagnostic_item(sym::IteratorItem)?;
     let item = tcx
         .try_normalize_erasing_regions(
@@ -147,7 +140,7 @@ pub(super) fn prove<'tcx>(
         }
         generics.push("K: Copy + Eq + Hash + BaEntryKey".into());
         "K".into()
-    } else if matches!(k.kind(), ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_)) && !wide_int(k) {
+    } else if Types::entry_key(k) {
         types.blood(k).ok()?
     } else {
         return None;

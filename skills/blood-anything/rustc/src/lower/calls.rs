@@ -2502,6 +2502,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("unresolved copy argument".into());
             }
         }
+        for &index in &function.map_keys {
+            let key = args
+                .get(index as usize)
+                .and_then(|a| a.as_type())
+                .ok_or("missing map key")?;
+            if !crate::types::Types::entry_key(key)
+                && !matches!(key.kind(), ty::Param(p)
+                    if self.program.functions[&self.key].map_keys.contains(&p.index))
+            {
+                return Err("unsupported map record key".into());
+            }
+        }
         for &index in &function.ordered {
             let Some(arg) = args.get(index as usize).and_then(|a| a.as_type()) else {
                 return Err("unresolved ordering argument".into());
@@ -3579,6 +3591,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
         };
+        if let Some(field) = &function.map_view_getter {
+            let [owner] = args else {
+                return Err("map view receiver".into());
+            };
+            if payload.is_some() || bound_args.is_some() || !Self::builtin_read(&self.check, owner)
+            {
+                return Err("map view receiver".into());
+            }
+            return Ok(format!("({}).{field}", self.expr(owner)?));
+        }
+        if !function.map_views.is_empty() {
+            // Passing a complete record as a partial value would require
+            // projecting owned fields and writing mutations back on exit.
+            return Err("unproven map view conversion".into());
+        }
         for &(method, site) in function.shared_methods.keys() {
             let args = instantiation.ok_or("missing shared method arguments")?;
             let actual = self.tcx.try_normalize_erasing_regions(
@@ -3664,6 +3691,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Only the parameters marked Copy in the generated signature need
         // copyable substitutions. In particular, Self::Item: Copy says
         // nothing about Self. Use rustc's indices, which include lifetimes.
+        let caller = &self.program.functions[&self.key];
+        let copy_argument = |ty: Ty<'tcx>| {
+            matches!(ty.kind(), ty::Param(p) if caller.map_keys.contains(&p.index))
+                || (caller.legacy_copy && ty.has_non_region_param())
+                || self.program.types.is_copy(ty)
+        };
         if key.args.is_none()
             && let Some(args) = instantiation
         {
@@ -3672,12 +3705,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .get(index as usize)
                     .and_then(|arg| arg.as_type())
                     .ok_or("unresolved copy argument")?;
-                let copy = if self.program.functions[&self.key].legacy_copy {
-                    actual.has_non_region_param() || self.program.types.is_copy(actual)
-                } else {
-                    self.program.types.is_copy(actual)
-                };
-                if !copy {
+                if !copy_argument(actual) {
                     return Err("generic argument that moves".into());
                 }
             }
@@ -3713,11 +3741,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .generics
                         .iter()
                         .any(|generic| generic.starts_with(&format!("{name}: Copy")))
-                    && !(if self.program.functions[&self.key].legacy_copy {
-                        actual.has_non_region_param() || self.program.types.is_copy(actual)
-                    } else {
-                        self.program.types.is_copy(actual)
-                    })
+                    && !copy_argument(actual)
                 {
                     return Err("generic argument that moves".into());
                 }
@@ -16260,7 +16284,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Adt(_, targs) => targs.type_at(0),
             _ => return Err("hash container shape".into()),
         };
-        if !self.program.types.cloneable_data(key_ty) {
+        let scalar_key = self.program.types.param_map_key(ty).is_some_and(|param| {
+            self.program.functions[&self.key]
+                .map_keys
+                .contains(&param.index)
+        });
+        if scalar_key {
+            // Borrow<Q> can select a different implementation for a lookup.
+            // Only allow the identity query and built-in adjustments.
+            if let [query] = args
+                && (!matches!(self.check.expr_ty_adjusted(query).kind(),
+                    ty::Ref(_, target, hir::Mutability::Not) if *target == key_ty)
+                    || !Self::builtin_read(&self.check, query))
+            {
+                return Err("unsupported map query".into());
+            }
+        } else if !self.program.types.cloneable_data(key_ty) {
             return Err("hash container key".into());
         }
         let n = e.hir_id.local_id.as_u32();
@@ -16296,11 +16335,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let vt = self.ty(value_ty)?;
                 let key = self.direct_value(key)?;
                 let value = self.direct_value(value)?;
+                let transfer = if scalar_key { "move " } else { "" };
                 lines.extend([
-                    format!("let {k}: {kt} = {key}"),
+                    format!("let {k}: {kt} = {transfer}{key}"),
                     format!("let {v}: {vt} = {value}"),
                     format!("let {old} = {recv}.remove({k})"),
-                    format!("{recv}.insert({k}, {v})"),
+                    format!("{recv}.insert({transfer}{k}, {v})"),
                     old,
                 ]);
                 return Ok(block(&lines));

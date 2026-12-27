@@ -995,6 +995,38 @@ impl<'tcx> Types<'tcx> {
         })
     }
 
+    // A shared scalar projection can keep its original view even when the
+    // complete record is now available. Calls on a full record read the
+    // same field in place, without cloning or moving the rest of the data.
+    pub fn map_view_getter(
+        &self,
+        body: &'tcx hir::Body<'tcx>,
+        sig: ty::FnSig<'tcx>,
+    ) -> Option<String> {
+        let [input] = sig.inputs() else { return None };
+        let ty::Ref(_, record, hir::Mutability::Not) = *input.kind() else {
+            return None;
+        };
+        let id = record.ty_adt_def()?.did();
+        if !self.map_records.contains(&id) || !sig.output().is_primitive() || sig.output().is_str()
+        {
+            return None;
+        }
+        let (binding, tail) = getter_tail(body)?;
+        let E::Field(owner, field) = tail.kind else {
+            return None;
+        };
+        let check = self.tcx.typeck_body(body.id());
+        if !local_path(owner, binding)
+            || !matches!(check.expr_adjustments(owner), [a] if matches!(a.kind, Adjust::Deref(DerefAdjustKind::Builtin)))
+            || !check.expr_adjustments(tail).is_empty()
+            || !self.views.get(&id)?.fields.contains_key(&field.name)
+        {
+            return None;
+        }
+        Some(ident(field))
+    }
+
     // Only a direct, represented subobject can be projected by a getter.
     // Reject implicit conversions, custom derefs and pointer-backed fields.
     pub fn nested_view_getter(
@@ -1130,6 +1162,7 @@ impl<'tcx> Types<'tcx> {
         index: usize,
         ty: Ty<'tcx>,
         view_tail: Option<hir::HirId>,
+        project_map: bool,
     ) -> Code {
         let ty::Ref(_, inner, mutability) = *ty.kind() else {
             if self.rc_target(ty).is_some()
@@ -1202,7 +1235,7 @@ impl<'tcx> Types<'tcx> {
         let view = self
             .views
             .get(&root)
-            .filter(|view| !self.names.contains_key(&root)
+            .filter(|view| project_map || !self.names.contains_key(&root)
                 || (mutability == hir::Mutability::Not && (!view.cells.is_empty() || !view.summaries.is_empty())));
         let env = ty::TypingEnv::post_analysis(self.tcx, body.value.hir_id.owner.def_id);
         if rc.is_some() {
@@ -1441,6 +1474,7 @@ impl<'tcx> Uses<'_, 'tcx> {
             match parent.kind {
                 E::Assign(place, rhs, _)
                     if place.hir_id == child
+                        && !self.types.map_records.contains(&current)
                         && check.expr_ty_adjusted(place).peel_refs().ty_adt_def().map(|d| d.did())
                             == Some(current)
                         && check.expr_ty_adjusted(rhs).peel_refs().ty_adt_def().map(|d| d.did())

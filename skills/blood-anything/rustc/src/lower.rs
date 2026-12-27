@@ -752,6 +752,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     fn ty(&self, ty: Ty<'tcx>) -> Code {
+        if let Some(key) = self.program.types.param_map_key(ty)
+            && self.program.functions[&self.key]
+                .map_keys
+                .contains(&key.index)
+        {
+            return self.program.types.map_type(ty);
+        }
         if let ty::Param(param) = ty.kind()
             && self.program.functions[&self.key]
                 .text_queries
