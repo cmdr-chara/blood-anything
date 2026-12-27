@@ -466,6 +466,85 @@ impl<'tcx> Lower<'_, 'tcx> {
         found.then_some(site)
     }
 
+    // A concrete `Into::into` item selected through the standard blanket
+    // implementation is exactly the unique matching local `From::from`.
+    // Coherence rules out a competing manual Into implementation. The
+    // callback payload is consumed by that conversion, so move it.
+    fn concrete_into_callback(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        names: &[&str],
+    ) -> Result<Option<String>, String> {
+        let [item] = names else {
+            return Ok(None);
+        };
+        let ty::FnDef(id, into_args) = *self.check.expr_ty(expr).kind() else {
+            return Ok(None);
+        };
+        if !matches!(expr.kind, E::Path(_))
+            || !self
+                .tcx
+                .trait_of_assoc(id)
+                .is_some_and(|owner| self.tcx.is_diagnostic_item(sym::Into, owner))
+        {
+            return Ok(None);
+        }
+        let into_args = into_args.skip_binder();
+        if into_args.len() != 2 {
+            return Ok(None);
+        }
+        let tcx = self.tcx;
+        let source = tcx.erase_and_anonymize_regions(into_args.type_at(0));
+        let target = tcx.erase_and_anonymize_regions(into_args.type_at(1));
+        if source == target || source.is_ref() || target.is_ref() {
+            return Ok(None);
+        }
+        let Some(from_trait) = tcx.get_diagnostic_item(sym::From) else {
+            return Ok(None);
+        };
+        let mut matches = Vec::new();
+        for imp in tcx.all_impls(from_trait) {
+            let tref = tcx
+                .impl_trait_ref(imp)
+                .instantiate_identity()
+                .skip_normalization();
+            let pair: Vec<_> = tref.args.types().collect();
+            if tref.has_non_region_param() || pair.len() != 2 {
+                continue;
+            }
+            if tcx.erase_and_anonymize_regions(pair[0]) == target
+                && tcx.erase_and_anonymize_regions(pair[1]) == source
+            {
+                matches.push(imp);
+            }
+        }
+        let [imp] = matches.as_slice() else {
+            return Ok(None);
+        };
+        let Some(method) = tcx
+            .associated_items(*imp)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "from")
+        else {
+            return Ok(None);
+        };
+        if !method.def_id.is_local() {
+            return Ok(None);
+        }
+        let key = Key::original(method.def_id);
+        let function = self
+            .program
+            .functions
+            .get(&key)
+            .ok_or("conversion function callback")?;
+        self.calls.push(Call {
+            target: key,
+            handles_error: false,
+            origins: vec![None],
+        });
+        Ok(Some(format!("{}(move {item})", function.name)))
+    }
+
     pub(super) fn iterator_callback(
         &mut self,
         expr: &'tcx Expr<'tcx>,
@@ -574,6 +653,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.integer_text(ty, item.to_string(), expr.hir_id.local_id.as_u32());
         }
         let tcx = self.tcx;
+        if let Some(result) = self.concrete_into_callback(expr, names)? {
+            return Ok(result);
+        }
         if let [item] = names
             && let Some((tr, method, source, target)) = self.into_callback_site(expr)
         {
@@ -674,6 +756,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("effectful function callback expression".into());
             }
             return self.callback(id, args.skip_binder(), names, true);
+        }
+        if let Some(result) = self.concrete_into_callback(expr, names)? {
+            return Ok(result);
         }
         if let [item] = names
             && let Some(callback) = self.text_callback(expr)
