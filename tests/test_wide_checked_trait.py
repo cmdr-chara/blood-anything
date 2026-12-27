@@ -27,6 +27,7 @@ pub fn checked_u128_mul(a: u128, b: u128) -> Option<u128> { CheckedMul::checked_
 pub fn checked_i128_mul(a: i128, b: i128) -> Option<i128> { CheckedMul::checked_mul(&a, &b) }
 pub fn product_vec_i(values: Vec<i128>) -> i128 { values.into_iter().product() }
 pub fn product_vec_u(values: Vec<u128>) -> u128 { values.into_iter().product() }
+pub fn product_range_i(n: i128) -> i128 { (1..=n).product() }
 
 pub fn binary_to_decimal(binary: &str) -> Option<u128> {
     if binary.len() > 128 { return None; }
@@ -135,6 +136,7 @@ class WideCheckedTrait(unittest.TestCase):
             ]
             for name in positive:
                 self.assertIsNone(items[name]["todo"], name)
+            self.assertEqual(items["product_range_i"]["todo"], "wide range iterator")
             lines = ['test "wide checked trait arithmetic and binary conversion" {']
             cursor = 0
             case_number = 0
