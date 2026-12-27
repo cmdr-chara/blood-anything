@@ -16376,7 +16376,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
-    // Unroll short arrays. Each call then keeps Rust's element order and effects.
+    // Iterate symbolic lengths and unroll short fixed arrays in Rust order.
     fn array_map(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -16387,13 +16387,57 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty::Array(output, len) = *self.check.expr_ty(e).kind() else {
             return Err("array map result".into());
         };
-        let len = crate::types::array_len(self.tcx, len).ok_or("array map length")?;
         if matches!(self.check.expr_ty(callback).kind(), ty::FnDef(..))
             && !matches!(callback.kind, E::Path(_))
         {
             // Even an empty array evaluates the callback expression.
             return Err("effectful array callback".into());
         }
+        if let ty::ConstKind::Param(length) = len.kind() {
+            let length = type_param_name(length.name, length.index);
+            if self.program.types.borrowed(element) || self.program.types.borrowed(output) {
+                return Err("array map element".into());
+            }
+            let suffix = e.hir_id.local_id.as_u32();
+            let source = self.unique_local(format!("baArray{suffix}"));
+            let input = self.ty(element)?;
+            let output_text = self.ty(output)?;
+            let mut lines = Vec::new();
+            if let Some(receiver) = receiver {
+                let receiver_value = if self.check.expr_ty(receiver).is_ref() {
+                    format!("({}).to_vec()", self.expr(receiver)?)
+                } else {
+                    // Explicit dereferences and Copy places follow the same
+                    // ownership rules as ordinary by-value arguments.
+                    self.value(receiver)?
+                };
+                lines.push(format!(
+                    "let {source}: Vec<{input}> = move {receiver_value}"
+                ));
+                lines.push(format!(
+                    "assert {source}.len() == BaConst_usize.value<{length}>()"
+                ));
+            }
+            let item = self.unique_local(format!("baItem{suffix}"));
+            let value = self.iterator_callback(callback, &[item.as_str()], &mut lines)?;
+            let out = self.unique_local(format!("baArrayOut{suffix}"));
+            let mapped = self.unique_local(format!("baMapped{suffix}"));
+            lines.push(format!("let {out}: Vec<{output_text}> = []"));
+            let iteration = if receiver.is_some() {
+                format!("move {source}")
+            } else {
+                format!("0..BaConst_usize.value<{length}>()")
+            };
+            lines.push(format!(
+                "for {item} in {iteration} {{
+let {mapped}: {output_text} = {value}
+{out}.push(move {mapped})
+}}"
+            ));
+            lines.push(out);
+            return Ok(block(&lines));
+        }
+        let len = crate::types::array_len(self.tcx, len).ok_or("array map length")?;
         if len > 16 || !self.plain_copy_data(element) || self.program.types.borrowed(output) {
             return Err("array map element".into());
         }

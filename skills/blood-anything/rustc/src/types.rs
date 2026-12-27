@@ -2053,6 +2053,9 @@ impl<'tcx> Types<'tcx> {
             ty::Ref(..) => Err(format!("mutable reference in snapshot {ty}")),
             ty::Slice(inner) => Ok(format!("Vec<{}>", self.snapshot_type(inner)?)),
             ty::Array(inner, size) => {
+                if matches!(size.kind(), ty::ConstKind::Param(_)) {
+                    return Ok(format!("Vec<{}>", self.snapshot_type(inner)?));
+                }
                 let n = array_len(tcx, size).ok_or("unevaluated array length")?;
                 Ok(format!("[{}; {n}]", self.snapshot_type(inner)?))
             }
@@ -2444,6 +2447,13 @@ impl<'tcx> Types<'tcx> {
             ty::Ref(_, inner, _) => self.blood(inner),
             ty::Slice(inner) => Ok(format!("[{}]", self.blood(inner)?)),
             ty::Array(inner, size) => {
+                // Blood has no const-generic array type. Owned symbolic
+                // arrays use a Vec embedding whose length is witnessed by
+                // the matching BaConst_usize parameter at construction or
+                // function entry.
+                if matches!(size.kind(), ty::ConstKind::Param(_)) {
+                    return Ok(format!("Vec<{}>", self.blood(inner)?));
+                }
                 let n = array_len(tcx, size).ok_or("unevaluated array length")?;
                 Ok(format!("[{}; {n}]", self.blood(inner)?))
             }

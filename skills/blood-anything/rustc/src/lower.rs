@@ -4235,6 +4235,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         {
             return Err("fmt debug sequence element".into());
         }
+        // Nested symbolic arrays share the Vec embedding, but the recursive
+        // sequence printer reuses one loop cursor name. Keep them out until
+        // the printer tracks nesting depth explicitly.
+        if element.walk().any(|arg| {
+            arg.as_type().is_some_and(|ty| {
+                matches!(ty.kind(), ty::Array(_, size) if matches!(size.kind(), ty::ConstKind::Param(_)))
+            })
+        }) {
+            return Err("nested symbolic array debug".into());
+        }
         let at = self.unique_local("baFmtSeqAt".into());
         let mut inner = Vec::new();
         self.fmt_debug_push_typed(buf, element, format!("{value}[{at}].clone()"), &mut inner)?;
@@ -9613,22 +9623,35 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         }
     }
 
-    // Rust copies a place containing static strings, but the Blood aggregate
-    // owns its text. Clone only at value boundaries, never on a write target.
-    fn needs_text_copy(&self, expr: &'tcx Expr<'tcx>) -> bool {
-        self.reads_storage(expr)
-            && self
-                .program
-                .types
-                .copies_static_text(self.check.expr_ty_adjusted(expr))
+    // Static strings and symbolic arrays have owning Blood representations.
+    // Copy reads of places at value boundaries, never on a write target.
+    fn needs_owned_copy(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        if !self.reads_storage(expr) {
+            return false;
+        }
+        let ty = self.check.expr_ty_adjusted(expr);
+        if self.program.types.copies_static_text(ty) {
+            return true;
+        }
+        let symbolic_array = matches!(ty.kind(), ty::Array(_, len)
+            if matches!(len.kind(), ty::ConstKind::Param(_)));
+        let symbolic_element = matches!(ty.kind(), ty::Param(_))
+            && matches!(expr.kind, E::Index(base, ..)
+                if matches!(self.check.expr_ty(base).kind(), ty::Array(_, len)
+                    if matches!(len.kind(), ty::ConstKind::Param(_))));
+        (symbolic_array || symbolic_element)
+            && self.tcx.type_is_copy_modulo_regions(
+                ty::TypingEnv::post_analysis(self.tcx, self.id),
+                ty,
+            )
     }
 
     fn text_copy_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
-        if let Some(copy) = self.mutable_array_read_copy(expr)? {
+        if let Some(copy) = self.array_read_copy(expr)? {
             return Ok(copy);
         }
         let code = self.expr(expr)?;
-        if self.needs_text_copy(expr) {
+        if self.needs_owned_copy(expr) {
             return Ok(format!("({code}).clone()"));
         }
         Ok(code)
@@ -9719,7 +9742,24 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         Ok(Some(count))
     }
 
-    fn mutable_array_read_copy(&mut self, e: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+    fn array_read_copy(&mut self, e: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        // Materialize a slice only when Rust reads the entire array by value.
+        // Indexing and reborrowing must still address the original storage.
+        if let E::Unary(UnOp::Deref, source) = e.kind
+            && self.check.expr_ty(source).is_ref()
+            && let ty::Array(element, size) = *self.check.expr_ty_adjusted(e).kind()
+            && matches!(size.kind(), ty::ConstKind::Param(_))
+        {
+            if self.program.types.borrowed(element)
+                || !self.tcx.type_is_copy_modulo_regions(
+                    ty::TypingEnv::post_analysis(self.tcx, self.id),
+                    self.check.expr_ty(e),
+                )
+            {
+                return Err("symbolic array dereference".into());
+            }
+            return Ok(Some(format!("({}).to_vec()", self.expr(source)?)));
+        }
         let Some((reference, _, count)) = self.whole_array_view(e)? else {
             return Ok(None);
         };
@@ -9745,6 +9785,33 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         place: &'tcx Expr<'tcx>,
         value: &'tcx Expr<'tcx>,
     ) -> Result<Option<String>, String> {
+        if let E::Unary(UnOp::Deref, reference) = place.kind
+            && self.check.expr_ty(reference).is_mutable_ptr()
+            && let ty::Array(element, size) = *self.check.expr_ty(place).kind()
+            && let ty::ConstKind::Param(length) = size.kind()
+        {
+            // A slice assignment would rebind the view. Overwrite the
+            // caller's elements from a fully evaluated, independent RHS.
+            if self.expr_local(reference).is_none()
+                || !self.program.types.is_copy(element)
+                || self.program.types.borrowed(element)
+            {
+                return Err("symbolic array assignment".into());
+            }
+            let suffix = place.hir_id.local_id.as_u32();
+            let source = self.unique_local(format!("baArrayAssigned{suffix}"));
+            let index = self.unique_local(format!("baArrayIndex{suffix}"));
+            let length = type_param_name(length.name, length.index);
+            let array = self.ty(self.check.expr_ty(place))?;
+            let rhs = self.value(value)?;
+            let dest = self.expr(reference)?;
+            return Ok(Some(block(&[
+                format!("let {source}: {array} = {rhs}"),
+                format!("assert {dest}.len() == BaConst_usize.value<{length}>()"),
+                format!("assert {source}.len() == {dest}.len()"),
+                format!("for {index} in 0..{source}.len() {{ {dest}[{index}] = {source}[{index}] }}"),
+            ])));
+        }
         let Some((reference, array, count)) = self.whole_array_view(place)? else {
             return Ok(None);
         };
@@ -9768,7 +9835,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
     // A read parameter in Blood is a view. Explicitly copy generic
     // aggregates before storing them or taking ownership of a match payload.
     fn value(&mut self, e: &'tcx Expr<'tcx>) -> Code {
-        if let Some(copy) = self.mutable_array_read_copy(e)? {
+        if let Some(copy) = self.array_read_copy(e)? {
             return Ok(copy);
         }
         if self.contains_text_view(e) {
@@ -9776,7 +9843,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         }
         let code = self.expr(e)?;
         let adjusted_ty = self.check.expr_ty_adjusted(e);
-        if self.program.types.snapshot_ref(adjusted_ty) || self.needs_text_copy(e) {
+        if self.program.types.snapshot_ref(adjusted_ty) || self.needs_owned_copy(e) {
             return Ok(format!("({code}).clone()"));
         }
         let ty = self.check.expr_ty(e);
@@ -12143,41 +12210,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             {
                 self.scalar_conversion(x, ty)
             }
-            E::Repeat(value, _) => {
-                let ty::Array(item, len) = *ty.kind() else {
-                    return Err("array repeat type".into());
-                };
-                let len = crate::types::array_len(self.tcx, len).ok_or("array repeat length")?;
-                let local_copy = item.ty_adt_def().is_some_and(|def| def.did().is_local())
-                    && self.program.types.is_copy(item);
-                if !(((self.plain_copy_data(item) || local_copy)
-                    && !self.program.types.borrowed(item))
-                    || item.ty_adt_def().is_some_and(|def| {
-                        self.tcx
-                            .is_lang_item(def.did(), crate::LangItem::MaybeUninit)
-                    }))
-                {
-                    return Err("array repeat element".into());
-                }
-                let name = self.unique_local(format!("baElement{}", e.hir_id.local_id.as_u32()));
-                let init = format!("let {name}: {} = {}", self.ty(item)?, self.expr(value)?);
-                // Blood requires a positive count for repeat syntax. Rust
-                // still evaluates the operand once for a zero-length array.
-                let array = if len == 0 {
-                    "[]".into()
-                } else if self.program.types.contains_static_text(item) {
-                    // Blood repeat syntax requires Copy. As in plain_default,
-                    // bound the number of explicit array elements we generate.
-                    if len > 64 {
-                        return Err("large text array repeat".into());
-                    }
-                    let copies = vec![format!("{name}.clone()"); len as usize];
-                    format!("[{}]", copies.join(", "))
-                } else {
-                    format!("[{name}; {len}]")
-                };
-                Ok(block(&[init, array]))
-            }
+            E::Repeat(value, _) => self.array_repeat(e, value),
             E::Array(xs) | E::Tup(xs) => {
                 // Storing an exclusive borrow would copy its referent and lose
                 // every later write through it.
@@ -12408,6 +12441,53 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     .span_to_diagnostic_string(e.span.source_callsite())
             )),
         }
+    }
+
+    fn array_repeat(&mut self, e: &'tcx Expr<'tcx>, value: &'tcx Expr<'tcx>) -> Code {
+        let ty::Array(item, len) = *self.check.expr_ty(e).kind() else {
+            return Err("array repeat type".into());
+        };
+        let symbolic_len = if let ty::ConstKind::Param(length) = len.kind() {
+            Some(type_param_name(length.name, length.index))
+        } else {
+            None
+        };
+        let len = crate::types::array_len(self.tcx, len);
+        if len.is_none() && symbolic_len.is_none() {
+            return Err("array repeat length".into());
+        }
+        let local_copy = item.ty_adt_def().is_some_and(|def| def.did().is_local())
+            && self.program.types.is_copy(item);
+        if !(((self.plain_copy_data(item) || local_copy)
+            && !self.program.types.borrowed(item))
+            || item.ty_adt_def().is_some_and(|def| {
+                self.tcx
+                    .is_lang_item(def.did(), crate::LangItem::MaybeUninit)
+            }))
+        {
+            return Err("array repeat element".into());
+        }
+        let name = self.unique_local(format!("baElement{}", e.hir_id.local_id.as_u32()));
+        let init = format!("let {name}: {} = {}", self.ty(item)?, self.expr(value)?);
+        // Blood requires a positive count for repeat syntax. Rust
+        // still evaluates the operand once for a zero-length array.
+        let array = if let Some(length) = symbolic_len {
+            format!("Vec.filled(BaConst_usize.value<{length}>(), {name})")
+        } else if len == Some(0) {
+            "[]".into()
+        } else if self.program.types.contains_static_text(item) {
+            // Blood repeat syntax requires Copy. As in plain_default,
+            // bound the number of explicit array elements we generate.
+            let len = len.expect("concrete array length");
+            if len > 64 {
+                return Err("large text array repeat".into());
+            }
+            let copies = vec![format!("{name}.clone()"); len as usize];
+            format!("[{}]", copies.join(", "))
+        } else {
+            format!("[{name}; {}]", len.expect("concrete array length"))
+        };
+        Ok(block(&[init, array]))
     }
 
     // Keep the match lowering temporaries off the recursive expression

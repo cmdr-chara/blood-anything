@@ -3598,34 +3598,33 @@ impl<'tcx> Function<'tcx> {
                 continue;
             }
             let mapped = match ty.peel_refs().kind() {
-                // A symbolic array can be viewed as a slice on entry. An
-                // immutable Copy input can share that view too: Rust cannot
-                // write its private copy. Keep storage and returned arrays
-                // on the fixed-length specialization path.
+                // A borrowed symbolic array can be viewed as a slice on
+                // entry. Owned arrays instead use the Vec embedding below so
+                // storage and returned values preserve ownership; concrete
+                // monomorphizations still use fixed-length arrays.
                 ty::Array(element, size) if matches!(size.kind(), ty::ConstKind::Param(_)) => {
-                    let can_borrow = match ty.kind() {
-                        ty::Ref(_, inner, _) => {
-                            !inner.is_ref() || crate::types::nested_array_view(tcx, body, index, ty)
-                        }
-                        _ => {
-                            !matches!(param.pat.kind, PatKind::Binding(hir::BindingMode::MUT, ..))
-                                && tcx.type_is_copy_modulo_regions(
-                                    ty::TypingEnv::post_analysis(tcx, id),
-                                    ty,
-                                )
-                        }
-                    };
-                    if !can_borrow
-                        && let ty::Array(_, _) = ty.kind()
-                        && let ty::Param(_) = element.kind()
-                        && let PatKind::Binding(hir::BindingMode::NONE, _, _, None) = param.pat.kind
+                    // An owned symbolic array arrives as its Vec embedding.
+                    // The move mode is deliberately stricter than Rust Copy:
+                    // it never observes a shared sequence as owned data, and
+                    // the length guard restores the erased array invariant.
+                    if let ty::Array(_, _) = ty.kind()
+                        && let PatKind::Binding(_, _, _, None) = param.pat.kind
                         && let ty::ConstKind::Param(length) = size.kind()
                     {
+                        if types.borrowed(*element) {
+                            return Err("borrowed symbolic array element".into());
+                        }
                         self.owned.insert(index);
                         self.array_len_guards.insert(index, type_param_name(length.name, length.index));
                         self.params.push((name, format!("Vec<{}>", types.blood(*element)?)));
                         continue;
                     }
+                    let can_borrow = match ty.kind() {
+                        ty::Ref(_, inner, _) => {
+                            !inner.is_ref() || crate::types::nested_array_view(tcx, body, index, ty)
+                        }
+                        _ => false,
+                    };
                     if !can_borrow
                         || element
                             .walk()
