@@ -11604,8 +11604,17 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     return Ok(block(&lines));
                 }
                 let computed = self.computed_mutable_slice_index(x)?;
+                let method_place = matches!(x.kind, E::Unary(UnOp::Deref, inner) if matches!(inner.kind, E::MethodCall(..)));
                 let assignment = if let Some((view, _, _, index)) = &computed {
                     format!("{view}[{index}] {op} {rhs}")
+                } else if method_place {
+                    // The right operand is already bound above. Only now may
+                    // the lookup evaluate its receiver and key, matching the
+                    // builtin compound-assignment order.
+                    let Some(target) = self.exclusive_place(x, &mut lines)? else {
+                        return Err("mutable slice access shape".into());
+                    };
+                    format!("{target} {op} {rhs}")
                 } else {
                     format!("{} {op} {rhs}", self.expr(x)?)
                 };

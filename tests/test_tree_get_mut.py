@@ -38,6 +38,9 @@ pub fn key_effect(map: &mut BTreeMap<u8, u64>, log: &mut u64, key: u8) -> u64 {
 pub fn dec_direct(map: &mut BTreeMap<u8, u64>, key: u8) {
     *map.get_mut(&key).unwrap() -= 1;
 }
+pub fn direct_effect(map: &mut BTreeMap<u8, u64>, log: &mut u64, key: u8, rhs: u64) {
+    *map.get_mut({ *log = *log * 10 + key as u64; &key }).unwrap() += { *log = *log * 10 + 3; rhs };
+}
 pub fn dec_cell(map: &mut BTreeMap<u8, Cell<u64>>, key: u8) {
     let cnt = map.get_mut(&key).unwrap();
     cnt.set(cnt.get() - 1);
@@ -74,6 +77,13 @@ fn main() {
     let mut log = 2u64;
     let value = key_effect(&mut effect, &mut log, 7);
     println!("effect {value} {log} {}", effect[&7]);
+    let mut direct = BTreeMap::from([(1u8, 3u64), (2, 4)]);
+    dec_direct(&mut direct, 2);
+    println!("direct {}", direct[&2]);
+    let mut direct_effect_map = BTreeMap::from([(1u8, 3u64), (7, 8)]);
+    let mut log = 2u64;
+    direct_effect(&mut direct_effect_map, &mut log, 7, 5);
+    println!("directeffect {} {}", direct_effect_map[&7], log);
 }
 '''
 
@@ -134,14 +144,15 @@ class TreeGetMut(unittest.TestCase):
             self.assertEqual(rows["generic"][0], "5")
             self.assertEqual(rows["twice"][0], "9")
             self.assertEqual(rows["effect"], ["7", "27", "7"])
+            self.assertEqual(rows["direct"], ["3"])
+            self.assertEqual(rows["directeffect"], ["13", "237"])
 
             port = root / "port"
             self.translate(source, port)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["dec", "dec_generic", "dec_caller", "dec_twice", "key_effect"]:
+            for name in ["dec", "dec_generic", "dec_caller", "dec_twice", "key_effect", "dec_direct", "direct_effect"]:
                 self.assertIsNone(items[name]["todo"], name)
-            self.assertEqual(items["dec_direct"]["todo"], "mutable slice access shape")
             self.assertEqual(items["dec_cell"]["todo"], "mutable map lookup requires ordered snapshot data")
             self.assertEqual(items["dec_manual"]["todo"], "mutable map lookup requires ordered snapshot data")
 
@@ -169,6 +180,14 @@ test "ordered get_mut alias" {
     assert key_effect(mut effect, mut log, 7u8) == 7u64
     assert log == 27u64
     assert effect[1].1 == 7u64
+    let direct: Vec<(u8, u64)> = [(1u8, 3u64), (2u8, 4u64)]
+    dec_direct(mut direct, 2u8)
+    assert direct[1].1 == 3u64
+    let direct_effect_map: Vec<(u8, u64)> = [(1u8, 3u64), (7u8, 8u64)]
+    let direct_log: u64 = 2
+    direct_effect(mut direct_effect_map, mut direct_log, 7u8, 5u64)
+    assert direct_effect_map[1].1 == 13u64
+    assert direct_log == 237u64
 }
 ''')
             self.check_and_native(root, port, test)
@@ -183,7 +202,7 @@ test "missing mutable key panics" {
 ''')
             self.check_and_native(root, port, panic_test, panic=True)
 
-    def test_real_prufer_decode_direct_generic(self):
+    def test_real_prufer_encode_and_decode_direct_generic(self):
         real = CHECKOUT / "src/graph/prufer_code.rs"
         if not real.exists():
             self.skipTest("TheAlgorithms checkout unavailable")
@@ -212,6 +231,21 @@ test "real prufer decode" {
     assert b.len() == 2u64
     assert b[0].1 == [2u8]
     assert b[1].1 == [1u8]
+    let tree: Vec<(u8, Vec<u8>)> = [
+        (1u8, [2u8, 3u8]),
+        (2u8, [1u8, 4u8, 5u8]),
+        (3u8, [1u8, 6u8, 7u8]),
+        (4u8, [2u8]),
+        (5u8, [2u8]),
+        (6u8, [3u8]),
+        (7u8, [3u8]),
+    ]
+    assert prufer_encode<u8>(tree) == [3u8, 3u8, 2u8, 2u8, 1u8]
+    let path: Vec<(u8, Vec<u8>)> = [
+        (1u8, [2u8]), (2u8, [1u8, 3u8]), (3u8, [2u8, 4u8]), (4u8, [3u8, 5u8]), (5u8, [4u8, 6u8]),
+        (6u8, [5u8, 7u8]), (7u8, [6u8, 8u8]), (8u8, [7u8, 9u8]), (9u8, [8u8, 10u8]), (10u8, [9u8]),
+    ]
+    assert prufer_encode<u8>(path) == [9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8]
 }
 ''')
             self.check_and_native(root, port, test)
