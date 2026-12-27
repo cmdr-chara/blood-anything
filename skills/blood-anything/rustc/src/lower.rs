@@ -353,6 +353,7 @@ pub struct Lower<'a, 'tcx> {
     loan_claimed: bool,
     suppress_box_copy: bool,
     in_closure: bool,
+    guard_depth: u32,
     option_snapshot: bool,
     tail_option_closure: bool,
     closure_result_value: bool,
@@ -724,6 +725,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             pattern_guards: RefCell::new(Vec::new()),
             or_pattern_depth: std::cell::Cell::new(0),
             in_closure: false,
+            guard_depth: 0,
             option_snapshot: false,
             tail_option_closure: false,
             closure_result_value: false,
@@ -5341,11 +5343,15 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             return Err("mutable match binding escape".into());
         }
         self.bindings.insert(key, target);
-        let guard = some.guard.map(|g| self.expr(g)).transpose();
+        let guard = if let Some(guard) = some.guard {
+            Some(self.guard_expr(guard)?)
+        } else {
+            None
+        };
         let yes = self.expr(some.body);
         self.bindings.remove(&key);
         let mut condition = format!("{base}.len() > 0");
-        if let Some(test) = guard? {
+        if let Some(test) = guard {
             condition = format!("(if {condition} {{ {test} }} else {{ false }})");
         }
         let no = self.expr(fallback.body)?;
@@ -10181,6 +10187,17 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         self.param_deref_witness_inner(e, receiver)
     }
 
+    fn guard_expr(&mut self, guard: &'tcx Expr<'tcx>) -> Code {
+        self.guard_depth += 1;
+        let result = self.expr(guard);
+        self.guard_depth -= 1;
+        result
+    }
+
+    pub(super) fn in_match_guard(&self) -> bool {
+        self.guard_depth != 0
+    }
+
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         if self.program.types.format_arguments(self.check.expr_ty(e))
             && let Some((tokens, ctors, _)) = self.fmt_parse_write(e)
@@ -12572,7 +12589,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     let subject_ty = self.ty(self.check.expr_ty(head))?;
                     let saved = self.bindings.insert(key, subject_name.clone());
                     let lowered = (|| {
-                        let guard_value = self.expr(guard)?;
+                        let guard_value = self.guard_expr(guard)?;
                         let yes = self.direct_value(guarded.body)?;
                         let no = self.direct_value(fallback.body)?;
                         Ok::<_, String>(block(&[
@@ -12846,7 +12863,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             return Err("match guard".into());
                         }
                         let joint = if has_guard { "&&" } else { "if" };
-                        let guard = self.expr(guard)?;
+                        let guard = self.guard_expr(guard)?;
                         let guard = match &slice_plan {
                             Some((_, prologue)) if !prologue.is_empty() => {
                                 Self::prepend_prologue(prologue.clone(), guard)
