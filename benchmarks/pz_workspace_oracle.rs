@@ -3648,6 +3648,7 @@ mod pz_slice_ends;
 mod pz_lookup_tables;
 mod pz_anim_events;
 mod pz_clipper_proof;
+mod pz_fall_proof;
 mod pz_core_defaults;
 mod pz_translator_credits;
 mod pz_text_placeholders;
@@ -3655,6 +3656,7 @@ mod pz_zones;
 mod pz_constructors;
 mod pz_text_case;
 mod pz_client_spawn;
+mod pz_audio_guid;
 #[path = "pz_worldmap.rs"]
 mod worldmap_probe;
 
@@ -4588,6 +4590,7 @@ fn main() -> std::io::Result<()> {
     pz_lookup_tables::generate(output)?;
     pz_anim_events::generate(output)?;
     pz_clipper_proof::generate(output)?;
+    pz_fall_proof::generate(output)?;
     pz_core_defaults::generate(output)?;
     pz_translator_credits::generate(output)?;
     pz_text_placeholders::generate(output)?;
@@ -4595,6 +4598,7 @@ fn main() -> std::io::Result<()> {
     pz_constructors::generate(output)?;
     pz_text_case::generate(output)?;
     pz_client_spawn::generate(output)?;
+    pz_audio_guid::generate(output)?;
     worldmap_probe::generate(output)?;
     optional_vectors(output)?;
     cached_revision(output)?;
