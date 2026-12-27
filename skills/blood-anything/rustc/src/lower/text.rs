@@ -740,6 +740,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             _ => return Ok(None),
         };
+        // A collect terminal consumes every filtered split field exactly
+        // once, in order. The split scan itself is pure and total for the
+        // patterns accepted below, so materializing it before running the
+        // filter callbacks does not reorder observable effects.
+        let mut filter = None;
+        let iter = if op == "collect"
+            && let E::MethodCall(_, source, [predicate], _) = iter.kind
+            && self.iterator_method(iter, "filter")
+        {
+            filter = Some(predicate);
+            source
+        } else {
+            iter
+        };
         let (source, receiver, split_args) = match iter.kind {
             E::MethodCall(_, receiver, args, _)
                 if let Some(id) = self.check.type_dependent_def_id(iter.hir_id) =>
@@ -774,7 +788,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         };
         if op == "collect" {
-            return Ok(Some(pieces));
+            let Some(predicate) = filter else {
+                return Ok(Some(pieces));
+            };
+            let parts = self.unique_local(format!("baFilteredParts{n}"));
+            let filtered = self.unique_local(format!("baFiltered{n}"));
+            let item = self.unique_local(format!("baFilterItem{n}"));
+            let mut lines = Vec::new();
+            let keep = self.closure(predicate, &[&item], &mut lines)?;
+            lines.push(format!("let {parts}: Vec<str> = {pieces}"));
+            lines.push(format!("let {filtered}: Vec<str> = []"));
+            lines.push(format!("for {item} in move {parts} {{"));
+            lines.push(format!("    if !({keep}) {{ continue }}"));
+            lines.push(format!("    {filtered}.push(move {item})"));
+            lines.push("}".into());
+            lines.push(filtered);
+            return Ok(Some(block(&lines)));
         }
         let parts = self.unique_local(format!("baPieces{n}"));
         let mut lines = vec![format!("let {parts}: Vec<str> = {pieces}")];
