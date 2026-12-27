@@ -11,6 +11,94 @@ enum TextCallback {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // A one-level nonlocal break out of a for loop can be represented with a
+    // flag when the inner loop is the whole outer body: after the inner loop
+    // there is no user code whose execution would depend on the missing jump.
+    // The scanner still requires the labeled break to be exactly one loop
+    // deep; deeper propagation is a different control-flow problem.
+    fn sole_loop_labeled_breaks(&self, body: &'tcx Expr<'tcx>, target: hir::HirId) -> bool {
+        struct Scan {
+            target: hir::HirId,
+            depth: usize,
+            valid: bool,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for Scan {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                if let E::Loop(..) = e.kind {
+                    self.depth += 1;
+                    intravisit::walk_expr(self, e);
+                    self.depth -= 1;
+                    return;
+                }
+                if let E::Break(dest, _) = e.kind
+                    && dest.label.is_some()
+                    && dest.target_id.is_ok_and(|id| id == self.target)
+                    && self.depth != 1
+                {
+                    self.valid = false;
+                }
+                intravisit::walk_expr(self, e);
+            }
+        }
+        fn loop_expression(e: &Expr<'_>) -> bool {
+            matches!(e.kind, E::Loop(..) | E::Match(_, _, MatchSource::ForLoopDesugar))
+        }
+        fn strip<'a>(mut e: &'a Expr<'a>) -> &'a Expr<'a> {
+            while let E::DropTemps(inner) | E::Use(inner, _) = e.kind {
+                e = inner;
+            }
+            e
+        }
+        fn tail_loop(e: &Expr<'_>) -> bool {
+            let e = strip(e);
+            if loop_expression(e) {
+                return true;
+            }
+            let E::Block(block, None) = e.kind else {
+                return false;
+            };
+            if block.stmts.is_empty()
+                && let Some(tail) = block.expr
+            {
+                return tail_loop(tail);
+            }
+            if block.expr.is_none() && block.stmts.len() == 1 {
+                return match block.stmts[0].kind {
+                    StmtKind::Expr(e) | StmtKind::Semi(e) => tail_loop(e),
+                    _ => false,
+                };
+            }
+            let [stmt] = block.stmts else {
+                return false;
+            };
+            let StmtKind::Let(local) = stmt.kind else {
+                return false;
+            };
+            let Some(init) = local.init else {
+                return false;
+            };
+            let Some(tail) = block.expr.map(strip) else {
+                return false;
+            };
+            if !tail_loop(init) {
+                return false;
+            }
+            let PatKind::Binding(_, key, _, None) = local.pat.kind else {
+                return false;
+            };
+            let E::Path(hir::QPath::Resolved(_, path)) = tail.kind else {
+                return false;
+            };
+            matches!(path.res, Res::Local(id) if id == key)
+        }
+        if !tail_loop(body) {
+            return false;
+        }
+        let mut scan = Scan { target, depth: 0, valid: true };
+        intravisit::Visitor::visit_expr(&mut scan, body);
+        scan.valid
+    }
+
     fn repeatable_clone_element(&self, element_ty: Ty<'tcx>) -> bool {
         if element_ty.is_primitive() && !wide_int(element_ty) {
             return true;
@@ -6223,8 +6311,8 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         let [outer] = arms else {
             return Err("for iterator".into());
         };
-        let E::Loop(b, None, LoopSource::ForLoop, _) = outer.body.kind else {
-            return Err("labeled for loop".into());
+        let E::Loop(b, for_label, LoopSource::ForLoop, _) = outer.body.kind else {
+            return Err("for loop".into());
         };
         let [stmt] = b.stmts else {
             return Err("for statements".into());
@@ -6238,6 +6326,38 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         let PatKind::Struct(_, [field], _) = some.pat.kind else {
             return Err("for pattern".into());
         };
+        if for_label.is_some() {
+            // This path bypasses the write-back logic for mutable iterators.
+            let ty::Ref(_, data, hir::Mutability::Not) = self.check.expr_ty(source).kind() else {
+                return Err("labeled for loop".into());
+            };
+            if !matches!(data.kind(), ty::Array(elem, _) | ty::Slice(elem) if elem.is_primitive())
+                || !self.sole_loop_labeled_breaks(some.body, outer.body.hir_id)
+            {
+                return Err("labeled for loop".into());
+            }
+            let binder = self.unique_local(format!("baItem{}", head.hir_id.local_id.as_u32()));
+            let mut item = binder.clone();
+            let mut steps = Vec::new();
+            let mut setup = Vec::new();
+            let (source, _) = self.pipeline(source, false, &mut setup, &mut steps, &mut item)?;
+            self.seal_positions(&source, &mut steps);
+            self.bind_pattern(field.pat, &item, &mut steps)?;
+            let previous = self.while_exit.replace((self.loop_depth + 2, None));
+            let lowered = self.labeled(outer.body.hir_id, true, |this| this.expr(some.body));
+            let exit = std::mem::replace(&mut self.while_exit, previous);
+            let mut body = lowered?;
+            if !steps.is_empty() {
+                steps.push(body);
+                body = block(&steps);
+            }
+            if let Some((_, Some(flag))) = exit {
+                setup.push(format!("let {flag}: bool = false"));
+                body = block(&[body, format!("if {flag} {{ break }}")]);
+            }
+            setup.push(format!("for {binder} in {source} {body}"));
+            return Ok(block(&setup));
+        }
         let binder = self.unique_local(format!("baItem{}", head.hir_id.local_id.as_u32()));
         let mut item = binder.clone();
         let mut steps = Vec::new();
@@ -6724,8 +6844,10 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && index.as_str() == "0"
             && let E::MethodCall(_, base, [], _) = as_chunks.kind
             && let Some(id) = self.check.type_dependent_def_id(as_chunks.hir_id)
-            && self.tcx.item_name(id).as_str() == "as_chunks"
-            && self.tcx.crate_name(id.krate).as_str() == "core"
+            && self.inherent_slice_method(id, &["as_chunks"])
+            && let base_ty = self.check.expr_ty(base).peel_refs()
+            && (matches!(base_ty.kind(), ty::Slice(_) | ty::Array(..))
+                || base_ty.ty_adt_def().is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did())))
             && let ty::Slice(item) = self.check.expr_ty(source).peel_refs().kind()
             && let ty::Array(elem, len) = item.kind()
             && !wide_int(*elem)
@@ -6734,23 +6856,34 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 || elem.is_char()
                 || self.closed_copy(*elem))
             && let Some(count) = crate::types::array_len(self.tcx, *len)
-            && count <= 64
+            && count > 0
+            && (count <= 64 || (!elem.is_char() && scalar_default(*elem).is_some()))
         {
             let suffix = head.hir_id.local_id.as_u32();
             let src = self.unique_local(format!("baChunksSrc{suffix}"));
             let total = self.unique_local(format!("baChunksLen{suffix}"));
             let at = self.unique_local(format!("baChunksAt{suffix}"));
             let array_ty = self.ty(*item)?;
-            let elements: Vec<String> = (0..count)
-                .map(|i| format!("{src}[{at} * {count} + {i}].clone()"))
-                .collect();
             setup.push(format!("let {src} = {}", self.expr(base)?));
             setup.push(format!("let {total}: u64 = {src}.len() / {count}"));
             setup.push(format!("let {at}: u64 = 0"));
-            steps.push(format!(
-                "let {binder}: {array_ty} = [{}]",
-                elements.join(", ")
-            ));
+            if count > 64
+                && let Some(default) = scalar_default(*elem)
+            {
+                let copy = self.unique_local(format!("baChunkCopy{suffix}"));
+                steps.push(format!("let {binder}: {array_ty} = [{default}; {count}]"));
+                steps.push(format!(
+                    "for {copy} in 0u64..{count}u64 {{ {binder}[{copy}] = {src}[{at} * {count} + {copy}].clone() }}"
+                ));
+            } else {
+                let elements: Vec<String> = (0..count)
+                    .map(|i| format!("{src}[{at} * {count} + {i}].clone()"))
+                    .collect();
+                steps.push(format!(
+                    "let {binder}: {array_ty} = [{}]",
+                    elements.join(", ")
+                ));
+            }
             // Advance before the body so continue cannot skip the update.
             steps.push(format!("{at} = {at} + 1"));
             self.bind_pattern(field.pat, &binder, &mut steps)?;
