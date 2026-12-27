@@ -336,7 +336,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 && function.display_fmt
                 && function.todo.is_none()
                 && function.generics.is_empty()
-                && function.params.len() == 1
+                && function.params.len() == 2
                 && function.output == "str"
             {
                 self.lower.calls.push(crate::program::Call {

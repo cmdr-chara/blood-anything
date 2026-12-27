@@ -26,6 +26,20 @@ impl fmt::Display for U {
         }
     }
 }
+
+pub trait Expected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
+}
+impl Expected for &str {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self) }
+}
+impl fmt::Display for dyn Expected + '_ {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { Expected::fmt(self, f) }
+}
+pub trait MakeErr: Sized {
+    fn custom<T: fmt::Display>(msg: T) -> Self;
+    fn invalid(unexp: U, exp: &dyn Expected) -> Self;
+}
 '''
 
 LIB = r'''
@@ -53,6 +67,42 @@ pub fn render_bool(x: bool) -> String { format!("{}", L(dynruledep::U::B(x))) }
 pub fn render_num(x: u64) -> String { format!("{}", L(dynruledep::U::N(x))) }
 pub fn render_other() -> String { format!("{}", L(dynruledep::U::Other("fixed"))) }
 pub fn render_guarded(e: dynruledep::U) -> String { format!("{}", H(e)) }
+
+pub struct M(pub dynruledep::U);
+impl fmt::Display for M {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            dynruledep::U::Unit => f.write_str("null"),
+            dynruledep::U::F(x) => write!(f, "float{}", zmij::Buffer::new().format(x)),
+            unexp => fmt::Display::fmt(&unexp, f),
+        }
+    }
+}
+pub struct E(pub String);
+fn make_error(msg: String) -> E { E(msg) }
+impl dynruledep::MakeErr for E {
+    fn custom<T: fmt::Display>(msg: T) -> E { make_error(msg.to_string()) }
+    fn invalid(unexp: dynruledep::U, exp: &dyn dynruledep::Expected) -> E {
+        <E as dynruledep::MakeErr>::custom(format_args!(
+            "invalid type: {}, expected {}", M(unexp), exp,
+        ))
+    }
+}
+pub fn render_invalid_bool(x: bool) -> String {
+    <E as dynruledep::MakeErr>::invalid(dynruledep::U::B(x), &"tuple variant").0
+}
+pub fn render_invalid_num(x: u64) -> String {
+    <E as dynruledep::MakeErr>::invalid(dynruledep::U::N(x), &"tuple variant").0
+}
+pub fn render_invalid_float(x: f64) -> String {
+    <E as dynruledep::MakeErr>::invalid(dynruledep::U::F(x), &"tuple variant").0
+}
+pub fn render_invalid_other() -> String {
+    <E as dynruledep::MakeErr>::invalid(dynruledep::U::Other("fixed"), &"tuple variant").0
+}
+pub fn invalid_dynamic(unexp: dynruledep::U, exp: &dyn dynruledep::Expected) -> String {
+    <E as dynruledep::MakeErr>::invalid(unexp, exp).0
+}
 '''
 
 MAIN = r'''
@@ -66,6 +116,10 @@ fn main() {
     println!("{}", dynprobe::render_bool(true));
     println!("{}", dynprobe::render_num(u64::MAX));
     println!("{}", dynprobe::render_other());
+    println!("{}", dynprobe::render_invalid_bool(true));
+    println!("{}", dynprobe::render_invalid_num(42));
+    println!("{}", dynprobe::render_invalid_float(2.5));
+    println!("{}", dynprobe::render_invalid_other());
 }
 '''
 
@@ -87,7 +141,7 @@ class FormatDynamicDisplay(unittest.TestCase):
             (dep / "src/lib.rs").write_text(DEP)
             (crate / "Cargo.toml").write_text(
                 '[package]\nname="dynprobe"\nversion="0.1.0"\nedition="2024"\n'
-                '[dependencies]\ndynruledep={path="../dep"}\n'
+                '[dependencies]\ndynruledep={path="../dep"}\nzmij="1.0.23"\n'
             )
             (crate / "src/lib.rs").write_text(LIB)
             (crate / "src/main.rs").write_text(MAIN)
@@ -95,7 +149,7 @@ class FormatDynamicDisplay(unittest.TestCase):
             oracle = subprocess.check_output(
                 ["cargo", "+nightly-2026-10-01", "run", "--quiet"], cwd=crate, text=True
             ).splitlines()
-            self.assertEqual(len(oracle), 9)
+            self.assertEqual(len(oracle), 13)
             self.assertEqual(oracle[0], "booltrue")
             self.assertEqual(oracle[3], "captured float")
             self.assertEqual(oracle[4], "null")
@@ -108,6 +162,11 @@ class FormatDynamicDisplay(unittest.TestCase):
             self.assertIn("render_bool", report["symbols"])
             self.assertIn("render_num", report["symbols"])
             self.assertIn("render_other", report["symbols"])
+            self.assertIn("render_invalid_bool", report["symbols"])
+            self.assertIn("render_invalid_num", report["symbols"])
+            self.assertIn("render_invalid_float", report["symbols"])
+            self.assertIn("render_invalid_other", report["symbols"])
+            self.assertIsNotNone(todos.get("invalid_dynamic"))
             # The guarded F arm does not prove exclusion: the delegated impl can
             # still receive F, whose standard float formatting is not yet proven.
             self.assertIsNotNone(todos.get("H_fmt"))
@@ -130,6 +189,10 @@ class FormatDynamicDisplay(unittest.TestCase):
                 "    assert render_bool(true) == " + blood_string(oracle[6]),
                 "    assert render_num(18446744073709551615u64) == " + blood_string(oracle[7]),
                 "    assert render_other() == " + blood_string(oracle[8]),
+                "    assert render_invalid_bool(true) == " + blood_string(oracle[9]),
+                "    assert render_invalid_num(42u64) == " + blood_string(oracle[10]),
+                "    assert render_invalid_float(2.5) == " + blood_string(oracle[11]),
+                "    assert render_invalid_other() == " + blood_string(oracle[12]),
                 "}",
             ])
             (port / "behavior.blood").write_text("\n".join(lines) + "\n")

@@ -7058,14 +7058,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Only return an actual translated consumer of the resulting text.
         let local_variant = if id.is_local() {
             let [variant, description] = hir_args else { return Ok(None) };
-            let Some(index) = self.unit_constructor(variant) else { return Ok(None) };
             if recovered_inputs[1].1.is_none()
                 || !matches!(description.kind, E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, text)
                      if matches!(text.kind, E::Lit(lit) if matches!(lit.node, LitKind::Str(..))))
             {
                 return Ok(None);
             }
-            Some(index)
+            self.unit_constructor(variant)
         } else {
             None
         };
