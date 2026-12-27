@@ -6132,6 +6132,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("{}.from_bits({value})", self.ty(dest)?)
             });
         }
+        if let Some(code) = self.clock_constructor(e, id, args)? {
+            return Ok(code);
+        }
         if args.is_empty()
             && Self::inherent_lang_method(tcx, id, LangItem::MaybeUninit, &["uninit"])
         {
@@ -7612,7 +7615,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // the error payload is either dropped or proven unread. The malformed
     // case is still observable as failure, unlike the replacement text of
     // from_utf8_lossy.
-    fn utf8_text(&mut self, call: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+    pub(super) fn utf8_text(&mut self, call: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
         let E::Call(fun, [bytes]) = call.kind else {
             return Ok(None);
         };

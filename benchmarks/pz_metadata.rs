@@ -8,6 +8,12 @@ use pz_fs::jfile;
 use pz_lua_api::savefile;
 use pz_lua_api::savefile::exists;
 use pz_render::tile_depth::TilesetDepthTexture;
+use pz_world::{LotHeader, MapFiles};
+
+// Run the private method on the real MapFiles without reading a directory.
+trait HeaderParser {
+    fn create_lot_header(&mut self, fixed2x: bool, file_name: &str) -> Option<LotHeader>;
+}
 
 include!("path_layouts.rs");
 
@@ -121,7 +127,82 @@ fn lot_headers(tests: &mut String) {
     }
 }
 
+fn parsed_headers(output: &Path) -> std::io::Result<()> {
+    let root = PathBuf::from("maps/猫");
+    let mut files = MapFiles::new("map", root.clone(), 3, 7);
+    let mut tests =
+        String::from("namespace ba_pz_world\ntest \"lot header bounds after each filename\" {\n");
+    writeln!(
+        tests,
+        "    let root = Ext_std__path__PathBuf {{ encoded: {:?} }}",
+        bytes(&root)
+    )
+    .unwrap();
+    tests.push_str("    let files = map_files__MapFiles_new(\"map\", move root, 3, 7)\n");
+    for (i, name) in [
+        "invalid",
+        "7",
+        "1_x.lotheader",
+        "-3_7.lotheader",
+        " 5 _ -8.lotheader",
+        "99_2147483648.lotheader",
+        "0_0_extra",
+        "-12_23.lotheader",
+        "1_2.lotheader",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let fixed = i % 2 == 0;
+        let result = files.create_lot_header(fixed, name);
+        writeln!(tests, "    let parsed{i} = map_files__MapFiles_create_lot_header(mut files, {fixed}, {name:?})").unwrap();
+        if let Some(h) = result {
+            writeln!(
+                tests,
+                "    assert match parsed{i} {{ .None => false, .Some(h{i}) => {{"
+            )
+            .unwrap();
+            writeln!(
+                tests,
+                "    assert h{i}.cell_x == {} && h{i}.cell_y == {}",
+                h.cell_x, h.cell_y
+            )
+            .unwrap();
+            writeln!(
+                tests,
+                "    assert h{i}.fixed2x == {} && h{i}.map_files == {}",
+                h.fixed2x, h.map_files
+            )
+            .unwrap();
+            writeln!(tests, "    assert h{i}.file_name == {:?}", h.file_name).unwrap();
+            super::pz_bytes::check_items(
+                &mut tests,
+                &format!("h{i}.absolute_file_path.encoded"),
+                bytes(&h.absolute_file_path),
+            );
+            tests.push_str("    true\n    } }\n");
+        } else {
+            writeln!(tests, "    assert parsed{i}.is_none()").unwrap();
+        }
+        writeln!(
+            tests,
+            "    assert files.min_x == {} && files.max_x == {}",
+            files.min_x, files.max_x
+        )
+        .unwrap();
+        writeln!(
+            tests,
+            "    assert files.min_y == {} && files.max_y == {}",
+            files.min_y, files.max_y
+        )
+        .unwrap();
+    }
+    tests.push_str("}\n");
+    fs::write(output.join("parsed_headers_test.blood"), tests)
+}
+
 fn examples(output: &Path) -> std::io::Result<()> {
+    parsed_headers(output)?;
     let mut audio = String::from("namespace ba_pz_audio\n");
     let mut world = String::from("namespace ba_pz_world\n");
     let mut render = String::from("namespace ba_pz_render\n");

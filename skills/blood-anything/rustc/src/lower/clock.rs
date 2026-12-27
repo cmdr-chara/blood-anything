@@ -2,6 +2,51 @@ use super::*;
 use crate::types::{is_duration, is_time_error};
 
 impl<'tcx> Lower<'_, 'tcx> {
+    pub(super) fn clock_constructor(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        method: DefId,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
+        let tcx = self.tcx;
+        let name = tcx.item_name(method);
+        let (scale, nanos) = match name.as_str() {
+            "from_secs" => (1u64, 0u32),
+            "from_millis" => (1_000u64, 1_000_000u32),
+            "from_micros" => (1_000_000u64, 1_000u32),
+            "from_nanos" => (1_000_000_000u64, 1u32),
+            _ => return Ok(None),
+        };
+        if method.is_local() || tcx.trait_of_assoc(method).is_some() {
+            return Ok(None);
+        }
+        let Some(owner) = tcx
+            .impl_of_assoc(method)
+            .and_then(|imp| tcx.type_of(imp).skip_binder().ty_adt_def())
+        else {
+            return Ok(None);
+        };
+        if !is_duration(tcx, owner.did()) {
+            return Ok(None);
+        }
+        let [value] = args else {
+            return Ok(None);
+        };
+        if !matches!(self.check.expr_ty(value).kind(), ty::Uint(ty::UintTy::U64)) {
+            return Ok(None);
+        }
+        if self.check.expr_ty(expr).ty_adt_def() != Some(owner) {
+            return Ok(None);
+        }
+        let input = self.unique_local(format!("baDurationInput{}", expr.hir_id.local_id.as_u32()));
+        Ok(Some(block(&[
+            format!("let {input}: u64 = {}", self.expr(value)?),
+            format!(
+                "BaDuration {{ secs: {input} / {scale}u64, nanos: (({input} % {scale}u64).to_u32()) * {nanos}u32 }}"
+            ),
+        ])))
+    }
+
     pub(super) fn clock_method(
         &mut self,
         expr: &'tcx Expr<'tcx>,

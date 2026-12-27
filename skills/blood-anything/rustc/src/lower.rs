@@ -12512,7 +12512,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         _ => false,
                     });
                 let parsed_result = if error_payload_unused {
-                    self.parse_number(head)?.or(self.parse_radix(head)?)
+                    self.parse_number(head)?
+                        .or(self.parse_radix(head)?)
+                        .or(self.utf8_text(head)?)
                 } else {
                     None
                 };
@@ -13542,15 +13544,20 @@ impl<'tcx> intravisit::Visitor<'tcx> for WriteScan<'_, '_, 'tcx> {
 
 impl<'tcx> intravisit::Visitor<'tcx> for KeyUseScan<'_, 'tcx> {
     fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
-        if let E::Path(ref path) = e.kind
-            && matches!(
-                self.check.qpath_res(path, e.hir_id),
-                Res::Local(id) if id == self.key
-            )
-        {
-            self.found = true;
+        // The default HIR walk skips nested bodies. A captured binding is
+        // still used even when it has no path in the enclosing expression.
+        self.found |= match e.kind {
+            E::Closure(closure) => self
+                .check
+                .tcx
+                .upvars_mentioned(closure.def_id)
+                .is_some_and(|captures| captures.contains_key(&self.key)),
+            E::Path(ref path) => self.check.qpath_res(path, e.hir_id) == Res::Local(self.key),
+            _ => false,
+        };
+        if !self.found {
+            intravisit::walk_expr(self, e);
         }
-        intravisit::walk_expr(self, e);
     }
 }
 

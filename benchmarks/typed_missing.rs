@@ -5059,12 +5059,9 @@ pub fn rust_batch86_bodies() {
         for part in ["HEL", "LOX", "ABC"] {
             let golden = batch86_trifid::decrypt_part(part, &reverse);
             println!("    let dp{case}m: Map<u32, str> = Map.new()");
-            let mut mc = 0usize;
-            for (c, trig) in reverse.iter() {
-                println!("    dp{case}m.insert({}, {:?})", *c as u32, trig);
-                mc += 1;
+            for c in alphabet.chars() {
+                println!("    dp{case}m.insert({}, {:?})", c as u32, reverse[&c]);
             }
-            let _ = mc;
             println!("    let dp{case}r = decrypt_part({part:?}, dp{case}m)");
             println!("    assert dp{case}r == ({:?}, {:?}, {:?})", golden.0, golden.1, golden.2);
             case += 1;
