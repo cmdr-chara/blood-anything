@@ -611,7 +611,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("{helper}({input}, {})", self.expr(set)?));
         }
         let by = if pat.is_char() {
-            format!("std.text.from_scalar({})", self.expr(pattern)?)
+            if let Some(text) = self.text_pattern(pattern)? {
+                text
+            } else {
+                format!("std.text.from_scalar({})", self.expr(pattern)?)
+            }
         } else if pat.is_str()
             || pat
                 .ty_adt_def()
