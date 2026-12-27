@@ -466,6 +466,54 @@ impl<'tcx> Lower<'_, 'tcx> {
         found.then_some(site)
     }
 
+    // A concrete `Into::into` item selected through the standard blanket
+    // implementation is exactly the unique matching local `From::from`.
+    // Coherence rules out a competing manual Into implementation. The
+    // callback payload is consumed by that conversion, so move it.
+    fn concrete_into_callback(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        names: &[&str],
+    ) -> Result<Option<String>, String> {
+        let [item] = names else {
+            return Ok(None);
+        };
+        let ty::FnDef(id, into_args) = *self.check.expr_ty(expr).kind() else {
+            return Ok(None);
+        };
+        if !matches!(expr.kind, E::Path(_))
+            || !self
+                .tcx
+                .trait_of_assoc(id)
+                .is_some_and(|owner| self.tcx.is_diagnostic_item(sym::Into, owner))
+        {
+            return Ok(None);
+        }
+        let into_args = into_args.skip_binder();
+        if into_args.len() != 2 {
+            return Ok(None);
+        }
+        let source = into_args.type_at(0);
+        let target = into_args.type_at(1);
+        if source == target
+            || into_args.has_non_region_param()
+            || [source, target].iter().any(|&ty| {
+                self.program.types.borrowed(ty) || !self.program.types.snapshot_cloneable_data(ty)
+            })
+        {
+            return Ok(None);
+        }
+        let Some((key, name)) = self.find_error_conversion(source, target) else {
+            return Ok(None);
+        };
+        self.calls.push(Call {
+            target: key,
+            handles_error: false,
+            origins: vec![None],
+        });
+        Ok(Some(format!("{name}(move {item})")))
+    }
+
     pub(super) fn iterator_callback(
         &mut self,
         expr: &'tcx Expr<'tcx>,
@@ -574,6 +622,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.integer_text(ty, item.to_string(), expr.hir_id.local_id.as_u32());
         }
         let tcx = self.tcx;
+        if let Some(result) = self.concrete_into_callback(expr, names)? {
+            return Ok(result);
+        }
         if let [item] = names
             && let Some((tr, method, source, target)) = self.into_callback_site(expr)
         {
@@ -674,6 +725,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("effectful function callback expression".into());
             }
             return self.callback(id, args.skip_binder(), names, true);
+        }
+        if let Some(result) = self.concrete_into_callback(expr, names)? {
+            return Ok(result);
         }
         if let [item] = names
             && let Some(callback) = self.text_callback(expr)

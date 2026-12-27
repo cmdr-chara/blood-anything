@@ -83,8 +83,33 @@ pub(crate) fn unchecked_range<'tcx>(
     .then_some((table, range))
 }
 
+// A read-only unchecked slice element access is a checked access in Blood.
+// Out-of-range input is already UB at the Rust unsafe operation, so the
+// bounds trap is a sound refinement while every in-range access is exact.
+pub(crate) fn unchecked_element<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    expr: &'tcx Expr<'tcx>,
+) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)> {
+    let E::MethodCall(_, table, [index], _) = expr.kind else {
+        return None;
+    };
+    let method = check.type_dependent_def_id(expr.hir_id)?;
+    if !crate::program::inherent_slice_method(tcx, method, &["get_unchecked"])
+        || check.expr_ty(index) != tcx.types.usize
+        || !matches!(
+            check.expr_ty(table).peel_refs().kind(),
+            ty::Slice(_) | ty::Array(..)
+        )
+        || !matches!(check.expr_ty(expr).kind(), ty::Ref(_, _, Not))
+    {
+        return None;
+    }
+    Some((table, index))
+}
+
 // An unsafe function can use the checked conversion and checked slice
-// ranges. Inspect the source of each conversion recursively, skipping only
+// ranges or elements. Inspect the source of each conversion recursively, skipping only
 // the casts and dereference that byte_source has already proved.
 pub(super) fn proven(tcx: TyCtxt<'_>, id: DefId) -> bool {
     let Some(local) = id.as_local() else {
@@ -94,7 +119,7 @@ pub(super) fn proven(tcx: TyCtxt<'_>, id: DefId) -> bool {
         tcx: TyCtxt<'tcx>,
         check: &'tcx TypeckResults<'tcx>,
         valid: bool,
-        converted: bool,
+        approved: bool,
     }
     impl<'tcx> Visitor<'tcx> for Scan<'tcx> {
         fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
@@ -114,7 +139,7 @@ pub(super) fn proven(tcx: TyCtxt<'_>, id: DefId) -> bool {
                             && let [bytes] = args
                             && let Some(source) = byte_source(tcx, self.check, bytes)
                         {
-                            self.converted = true;
+                            self.approved = true;
                             self.visit_expr(source);
                         } else {
                             self.valid = false;
@@ -124,10 +149,15 @@ pub(super) fn proven(tcx: TyCtxt<'_>, id: DefId) -> bool {
                 }
                 E::MethodCall(..)
                     if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
-                        && tcx.fn_sig(method).skip_binder().safety().is_unsafe()
-                        && unchecked_range(tcx, self.check, expr).is_none() =>
+                        && tcx.fn_sig(method).skip_binder().safety().is_unsafe() =>
                 {
-                    self.valid = false;
+                    if unchecked_range(tcx, self.check, expr).is_some()
+                        || unchecked_element(tcx, self.check, expr).is_some()
+                    {
+                        self.approved = true;
+                    } else {
+                        self.valid = false;
+                    }
                 }
                 E::Closure(_) | E::Cast(..) | E::InlineAsm(_) => self.valid = false,
                 E::Unary(UnOp::Deref, ptr) if self.check.expr_ty(ptr).is_raw_ptr() => {
@@ -160,8 +190,8 @@ pub(super) fn proven(tcx: TyCtxt<'_>, id: DefId) -> bool {
         tcx,
         check: tcx.typeck(local),
         valid: true,
-        converted: false,
+        approved: false,
     };
     scan.visit_expr(tcx.hir_body_owned_by(local).value);
-    scan.valid && scan.converted
+    scan.valid && scan.approved
 }

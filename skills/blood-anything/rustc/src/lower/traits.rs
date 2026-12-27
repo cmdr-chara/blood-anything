@@ -2080,7 +2080,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(code);
             }
             let captured = self.capture_invocation(start, code)?;
-            if !captured.starts_with("(try ") {
+            if !self.channel_capture(start) {
                 return Ok(captured);
             }
             let result_ty = self.ty(self.check.expr_ty(e))?;
