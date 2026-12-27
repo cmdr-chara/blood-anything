@@ -1601,6 +1601,9 @@ impl<'tcx> Types<'tcx> {
                         shared_cycle,
                     );
                 }
+                if let Some(element) = self.tree_set_parts(ty) {
+                    return self.cloneable_data_at(element, depth + 1, visiting, shared_cycle);
+                }
                 if self.hash_map(ty) {
                     return self.cloneable_data_at(
                         args.type_at(0),
@@ -2071,7 +2074,7 @@ impl<'tcx> Types<'tcx> {
                     self.snapshot_type(args.type_at(0))?
                 ))
             }
-            ty::Adt(..) if self.hash_map(ty) || self.hash_set(ty) => self.blood(ty),
+            ty::Adt(..) if self.hash_map(ty) || self.hash_set(ty) || self.tree_set(ty) => self.blood(ty),
             // A phantom type argument is never stored. Keep the layout marker
             // chosen by blood() for recursive declarations such as Id<Node>.
             ty::Adt(def, args) if self.needs_phantom_marker(def, args) => self.blood(ty),
@@ -2563,6 +2566,9 @@ impl<'tcx> Types<'tcx> {
                         self.blood(args.type_at(1))?
                     ));
                 }
+                if let Some(element) = self.tree_set_parts(ty) {
+                    return Ok(format!("Vec<{}>", self.blood(element)?));
+                }
                 if self.hash_map(ty) {
                     if !self.hash_key(args.type_at(0)) {
                         return Err("hash container key".into());
@@ -2873,6 +2879,7 @@ impl<'tcx> Types<'tcx> {
                     || self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
                     || self.tcx.is_diagnostic_item(sym::Vec, def.did())
                     || self.tree_map(value)
+                    || self.tree_set(value)
                     || self.shared_handle_target(value).is_some();
                 if library_container {
                     return args
@@ -3046,6 +3053,27 @@ impl<'tcx> Types<'tcx> {
         self.tree_map_parts(ty).is_some()
     }
 
+    // A BTreeSet has the same value semantics as its sorted unique element
+    // sequence for the value operations lowered here. The standard allocator
+    // check mirrors BTreeMap; replacement allocators can have allocation or
+    // deallocation effects that this representation does not model.
+    pub fn tree_set_parts(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        let path = self.tcx.def_path_str(def.did());
+        (matches!(self.tcx.crate_name(def.did().krate).as_str(), "alloc" | "std")
+            && (path == "std::collections::BTreeSet"
+                || path.ends_with("collections::btree::set::BTreeSet")
+                || path.ends_with("collections::btree_set::BTreeSet"))
+            && self.global_allocator(args))
+        .then(|| args.type_at(0))
+    }
+
+    pub fn tree_set(&self, ty: Ty<'tcx>) -> bool {
+        self.tree_set_parts(ty).is_some()
+    }
+
     // `vec::IntoIter<T>` is represented as its backing Vec. That is exact
     // for construction and whole-collection ownership; cursor operations
     // consume the remaining Vec in place. rustc may canonicalize the facade
@@ -3054,13 +3082,16 @@ impl<'tcx> Types<'tcx> {
         let ty::Adt(def, args) = ty.kind() else {
             return None;
         };
+        let path = self.tcx.def_path_str(def.did());
         (matches!(
             self.tcx.crate_name(def.did().krate).as_str(),
             "alloc" | "std"
-        ) && matches!(
-            self.tcx.def_path_str(def.did()).as_str(),
+        ) && (matches!(
+            path.as_str(),
             "alloc::vec::IntoIter" | "std::vec::IntoIter"
-        ) && self.global_allocator(args))
+        ) || path.ends_with("collections::btree::set::IntoIter")
+            || path.ends_with("collections::btree_set::IntoIter"))
+            && self.global_allocator(args))
         .then(|| args.type_at(0))
     }
 

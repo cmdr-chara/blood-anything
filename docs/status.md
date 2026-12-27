@@ -171,13 +171,13 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 70.46% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,977 bodies (29.54%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 70.49% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,975 bodies (29.51%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
 All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,583 native Blood tests with Clang 19. Separate fixtures passed 115 tests covering iterators (60), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding (2), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
 | Library | Active bodies | Generated | Blocked | Generated share | Native tests passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 1,006 | 331 | 75.24% | 479 |
+| Rust | 1,337 | 1,008 | 329 | 75.39% | 479 |
 | imageproc | 504 | 259 | 245 | 51.39% | 92 |
 | itertools | 914 | 525 | 389 | 57.44% | 52 |
 | itoa | 26 | 26 | 0 | 100% | 304 |
@@ -187,11 +187,13 @@ All ten packages passed `blood check`. The checker ignores TODO comments. The ma
 | json | 1,009 | 799 | 210 | 79.19% | 621 |
 | image | 1,441 | 744 | 697 | 51.63% | 228 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **4,715** | **1,977** | **70.46%** | **2,583** |
+| **Total** | **6,692** | **4,717** | **1,975** | **70.49%** | **2,583** |
 
-The ten translations took 30.58 seconds in sequence. Native tests took 28.06 seconds with fresh databases. The Python suite overlapped part of the run. Compared with `ae78f72`, the driver added 18 library bodies. It retained all 4,697 previous bodies and signatures, 1,016 implementation declarations and 521 specializations.
+The ten translations took 29.74 seconds in sequence. Native tests took 28.06 seconds with fresh databases. The Python suite overlapped part of the run. Compared with `ae78f72`, the driver added 18 library bodies. It retained all 4,697 previous bodies and signatures, 1,016 implementation declarations and 521 specializations.
 
 The driver translates integer durations in seconds, milliseconds, microseconds and nanoseconds. The [duration tests](../tests/test_duration_constructors.py) compare the generic body, its concrete specialization, a caller and a side effect with Rust. Eight inputs exercise the conversion from `image::Delay` to `Duration` and the driver now emits `Into<BaDuration>` for `Delay`.
+
+The driver represents standard `BTreeSet` values as sorted unique vectors for scalar or proven native ordering. It translates construction, insertion, removal, clearing, length queries and consuming iteration, including mutation of a cursor constructed only for one `next` call. The scan also propagates the ordering witness required when std performs hidden ordered-map or ordered-set comparisons on a generic key. [Ordered set comparisons](../tests/test_tree_sets.py) call generic bodies directly, cover duplicate insertion, removal order, the real `mex_using_set` body and a deterministic rustc oracle for the real tournament-selection body. Custom reversed ordering and tuple keys remain blocked rather than using native ordering.
 
 The driver translates 13 more bodies in `image` by resolving the built-in `Default` derive on enums. It forwards mutable comparator parameters in `itertools::heapify`. In TheAlgorithms/Rust, it translates the palindrome check with a double-ended cursor over pure character transformations and both Karatsuba functions using 128-bit decimal conversion. Rust comparisons also cover unsigned saturating powers, rounding up with overflow checks enabled and disabled, and derived defaults containing standard hash maps and sets.
 

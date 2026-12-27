@@ -1574,6 +1574,30 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                 if let Some(method) = self.check.type_dependent_def_id(expr.hir_id) {
                     let input = self.check.expr_ty(receiver).peel_refs();
                     let output = self.check.expr_ty(expr);
+                    // Ordered maps keep their sequence by applying the key's
+                    // Ord implementation inside std. That comparison is not
+                    // syntactically visible in the caller, but a generic key
+                    // still needs the same native ordering witness when the
+                    // translated body reproduces insertion or iteration.
+                    if let ty::Adt(def, map_args) = input.kind()
+                        && (self.tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did())
+                            || (matches!(self.tcx.crate_name(def.did().krate).as_str(), "alloc" | "std")
+                                && (self.tcx.def_path_str(def.did()) == "std::collections::BTreeSet"
+                                    || self.tcx.def_path_str(def.did()).ends_with("collections::btree::set::BTreeSet")
+                                    || self.tcx.def_path_str(def.did()).ends_with("collections::btree_set::BTreeSet"))))
+                        && matches!(
+                            self.tcx.item_name(method).as_str(),
+                            "iter" | "iter_mut" | "keys" | "values" | "values_mut"
+                                | "into_iter" | "into_values" | "insert" | "get" | "get_mut"
+                                | "get_key_value" | "remove" | "remove_entry" | "contains_key"
+                                | "entry" | "append" | "range" | "range_mut" | "split_off"
+                                | "pop_first" | "pop_last" | "first_entry" | "last_entry"
+                                | "first_key_value" | "last_key_value" | "retain"
+                        )
+                        && let ty::Param(param) = map_args.type_at(0).kind()
+                    {
+                        self.comparisons.insert(param.index);
+                    }
                     self.option_default(method, output);
                     let sequence_element = match input.kind() {
                         ty::Slice(element) => Some(*element),

@@ -1,5 +1,5 @@
 use super::{Lower, block, with_setup};
-use hir::Expr;
+use hir::{Expr, ExprKind};
 use rustc_middle::ty::{self, Ty};
 
 fn shared_ref_to<'tcx>(part: Ty<'tcx>, target: Ty<'tcx>) -> bool {
@@ -46,10 +46,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Ok(None);
         }
         let cursor_ty = self.check.expr_ty(e);
+        let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+        if name == "into_iter"
+            && let Some(element) = self.program.types.tree_set_parts(receiver_ty)
+            && self
+                .program
+                .types
+                .vec_into_iter_item(cursor_ty)
+                .is_some_and(|item| item == element)
+        {
+            // The consuming set cursor owns the same remaining sorted Vec as
+            // the set representation. Moving it cannot alias the source.
+            return Ok(Some(format!("move {}", self.expr(receiver)?)));
+        }
         let Some(item) = self.program.types.sequence_cursor_item(cursor_ty) else {
             return Ok(None);
         };
-        let receiver_ty = self.check.expr_ty(receiver).peel_refs();
         let Some((key, value)) = self.program.types.tree_map_parts(receiver_ty) else {
             return Ok(None);
         };
@@ -169,10 +181,28 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let item_ty = self.program.types.blood(item)?;
         let mut lines = Vec::new();
         let place = if matches!(name, "next" | "next_back") {
-            let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
-                return Err("ordered cursor receiver place".into());
-            };
-            place
+            match self.exclusive_place(receiver, &mut lines)? {
+                Some(place) => place,
+                // A cursor created only for this call is a temporary value in
+                // Rust, so mutable `next` may consume it in place. Materialize
+                // that temporary once; places behind references still require
+                // write-through and are rejected above.
+                None if matches!(receiver.kind, ExprKind::Call(..) | ExprKind::MethodCall(..))
+                    && !self.check.expr_ty(receiver).is_ref() =>
+                {
+                    let temporary = self.unique_local(format!(
+                        "baSeqTemporary{}",
+                        e.hir_id.local_id.as_u32()
+                    ));
+                    lines.push(format!(
+                        "let {temporary}: {} = {}",
+                        self.ty(cursor_ty)?,
+                        self.expr(receiver)?
+                    ));
+                    temporary
+                }
+                None => return Err("ordered cursor receiver place".into()),
+            }
         } else {
             self.expr(receiver)?
         };

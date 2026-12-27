@@ -6773,7 +6773,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         if args.is_empty()
-            && self.program.types.tree_map(self.check.expr_ty(e))
+            && (self.program.types.tree_map(self.check.expr_ty(e))
+                || self.program.types.tree_set(self.check.expr_ty(e)))
             && ((tcx.item_name(id).as_str() == "new"
                 && tcx.crate_name(id.krate).as_str() == "alloc"
                 && tcx.trait_of_assoc(id).is_none())
@@ -14545,6 +14546,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
 
+        if self.program.types.tree_set(ty) {
+            let inherent = tcx.trait_of_assoc(id).is_none() && tcx.impl_of_assoc(id).is_some_and(|imp| {
+                let base = tcx.type_of(imp).skip_binder();
+                base.ty_adt_def() == ty.ty_adt_def()
+            });
+            if inherent && matches!(name, "insert" | "remove") && args.len() == 1 {
+                return self.edit_tree_set(receiver, ty, name, args);
+            }
+        }
+
         if (self.program.types.hash_map(ty) || self.program.types.hash_set(ty))
             && tcx.trait_of_assoc(id).is_none()
             && matches!(tcx.crate_name(id.krate).as_str(), "std" | "alloc" | "core")
@@ -14578,15 +14589,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return self.expr(receiver);
             }
         }
-        let map = self.program.types.tree_map(ty)
+        let ordered = (self.program.types.tree_map(ty) || self.program.types.tree_set(ty))
             && args.is_empty()
             && tcx.crate_name(id.krate).as_str() == "alloc"
             && tcx.trait_of_assoc(id).is_none();
-        let sequence = vector || text || ty.is_slice() || ty.is_array() || map;
+        let sequence = vector || text || ty.is_slice() || ty.is_array() || ordered;
         let supported = match name {
             "len" | "is_empty" => sequence,
             "push" => vector,
-            "clear" => vector || map,
+            "clear" => vector || ordered,
             "swap" => {
                 ty.is_slice()
                     && args.len() == 2
@@ -15644,6 +15655,55 @@ impl<'tcx> Lower<'_, 'tcx> {
             ),
             format!("{left} = move {merged}"),
         ]))
+    }
+
+    pub(super) fn edit_tree_set(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        ty: Ty<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        let Some(element) = self.program.types.tree_set_parts(ty) else {
+            return Err("ordered set receiver".into());
+        };
+        if !self.blood_ordered(element) {
+            return Err(format!("unsupported ordering for {element}"));
+        }
+        let mut lines = Vec::new();
+        let Some(recv) = self.exclusive_place(receiver, &mut lines)? else {
+            return Err("ordered set edit receiver".into());
+        };
+        let n = args[0].hir_id.local_id.as_u32();
+        let key = self.unique_local(format!("baSetKey{n}"));
+        let key_ty = self.ty(element)?;
+        lines.push(format!("let {key}: {key_ty} = {}", self.expr(&args[0])?));
+        let at = self.unique_local(format!("baSetAt{n}"));
+        lines.push(format!("let {at}: u64 = 0u64"));
+        lines.push(format!(
+            "while {at} < {recv}.len() && {recv}[{at}] < {key} {{ {at} += 1u64 }}"
+        ));
+        let missing = format!("{at} == {recv}.len() || {recv}[{at}] != {key}");
+        match name {
+            "insert" => {
+                lines.push(format!(
+                    "if {missing} {{
+    match (try {recv}.insert({at}, {key})) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}
+    true
+}} else {{ false }}"
+                ));
+            }
+            "remove" => {
+                lines.push(format!(
+                    "if {missing} {{ false }} else {{
+    match (try {recv}.remove({at})) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}
+    true
+}}"
+                ));
+            }
+            _ => unreachable!(),
+        }
+        Ok(block(&lines))
     }
 
     // Keep pairs in ascending key order, as BTreeMap iteration requires.
