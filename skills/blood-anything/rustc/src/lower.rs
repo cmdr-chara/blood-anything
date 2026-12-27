@@ -246,6 +246,7 @@ pub(super) struct RawByteSlice<'tcx> {
     pub len: String,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct IteratorMethod {
     pub owner: String,
     pub name: String,
@@ -6651,6 +6652,25 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         Ok(Self::prepend_prologue(prologue, value))
     }
 
+    // A by-value whole @ Some(_) tests only the discriminant. Bind the
+    // option itself so the arm can consume it without a second move.
+    fn owned_some_binding(&self, pat: &Pat<'tcx>, head: &Expr<'tcx>) -> Option<hir::HirId> {
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, Some(sub)) = pat.kind else {
+            return None;
+        };
+        let PatKind::TupleStruct(ref path, fields, dots) = sub.kind else {
+            return None;
+        };
+        let ctor = self.check.qpath_res(path, sub.hir_id).opt_def_id()?;
+        ((fields.is_empty() && dots.as_opt_usize() == Some(0)
+            || matches!(fields, [field] if matches!(field.kind, PatKind::Wild)))
+            && self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionSome)
+            && matches!(head.kind, E::Call(..) | E::MethodCall(..))
+            && matches!(self.check.expr_ty(head).kind(), ty::Adt(def, _)
+                if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)))
+            .then_some(key)
+    }
+
     // Only a whole-arm binding names the hoisted subject; nested ones name a part.
     fn has_structural_at(pat: &hir::Pat<'_>) -> bool {
         let structural = |part: &hir::Pat<'_>| {
@@ -10837,21 +10857,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
                 ))
             }
-            // A by-value `whole @ Some(..)` only tests the discriminant.
-            // Bind the call result once and inspect it by reference, so a
-            // non-Copy payload stays inside the owned option on success.
             E::If(cond, yes, no)
                 if let E::Let(local) = cond.kind
-                    && let PatKind::Binding(hir::BindingMode::NONE, key, _, Some(sub)) =
-                        local.pat.kind
-                    && let PatKind::TupleStruct(ref path, fields, dots) = sub.kind
-                    && ((fields.is_empty() && dots.as_opt_usize() == Some(0))
-                        || matches!(fields, [field] if matches!(field.kind, PatKind::Wild)))
-                    && let Some(ctor) = self.check.qpath_res(path, sub.hir_id).opt_def_id()
-                    && self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionSome)
-                    && matches!(local.init.kind, E::Call(..) | E::MethodCall(..))
-                    && matches!(self.check.expr_ty(local.init).kind(), ty::Adt(def, _)
-                        if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)) =>
+                    && let Some(key) = self.owned_some_binding(local.pat, local.init) =>
             {
                 let subject = self.value(local.init)?;
                 let name = self.local_name(key);
@@ -11977,7 +11985,17 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     }
                     return lowered;
                 }
-                let hoist_at = !result && arms.iter().any(|arm| Self::has_structural_at(arm.pat));
+                let owned_some = match arms {
+                    [first, fallback] if first.guard.is_none()
+                        && fallback.guard.is_none()
+                        && matches!(fallback.pat.kind, PatKind::Wild) =>
+                    {
+                        self.owned_some_binding(first.pat, head)
+                    }
+                    _ => None,
+                };
+                let hoist_at = !result && owned_some.is_none()
+                    && arms.iter().any(|arm| Self::has_structural_at(arm.pat));
                 let hoisted = if hoist_at {
                     let name =
                         self.unique_local(format!("baAtSubj{}", head.hir_id.local_id.as_u32()));
@@ -12191,6 +12209,10 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     let slice_plan = self.slice_pattern_plan(arm.pat)?;
                     let mut pattern = match destructured_error {
                         Some(pattern) => pattern,
+                        None if index == 0 && owned_some.is_some() => {
+                            let name = self.local_name(owned_some.unwrap());
+                            format!("{name} if {name}.is_some()")
+                        }
                         None => match slice_plan.as_ref() {
                             Some((pattern, _)) => pattern.clone(),
                             None => {

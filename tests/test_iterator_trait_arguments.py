@@ -473,6 +473,24 @@ pub fn run(i: &mut Cursor) -> Option<Duo> {
 pub fn run_save(i: &mut Cursor, buf: &mut Option<i32>) -> Option<Duo> {
     save(i, buf)
 }
+pub trait Extension: Iterator {
+    fn gather<T: Group>(&mut self) -> Option<T>
+    where Self: Sized + Iterator<Item = T::Elem> {
+        T::pull(self)
+    }
+    fn exact<T: Group>(mut self) -> Option<T>
+    where Self: Sized + Iterator<Item = T::Elem> {
+        match self.gather() {
+            one @ Some(_) => match self.next() {
+                Some(_) => None,
+                None => one,
+            },
+            _ => None,
+        }
+    }
+}
+impl<I: Iterator + ?Sized> Extension for I {}
+pub fn wrapped(i: Cursor) -> Option<Duo> { i.exact() }
 
 pub fn ambiguous<I, J, T>(i: &mut I, j: &mut J) -> (Option<T>, Option<T>)
 where
@@ -504,6 +522,10 @@ fn main() {
             println!("{} {} {} {}", a, b, c.x, buf.unwrap_or(-1));
         }
     }
+    for x in 0..=3 {
+        let (a, b) = wrapped(Cursor { x }).map(|d| (d.a, d.b)).unwrap_or((-1, -1));
+        println!("{a} {b}");
+    }
 }
 """)
             subprocess.run(
@@ -511,9 +533,10 @@ fn main() {
                 check=True,
             )
             rows = subprocess.check_output([root / "oracle"], text=True).splitlines()
-            self.assertEqual(len(rows), 6)
+            self.assertEqual(len(rows), 10)
             with (port / "port.blood").open("a") as out:
                 out.write(r"""
+impl BaTrait_Extension for Cursor {}
 impl BaIterMethod_Group_pull<Cursor> for Duo {
     fn apply(mut source: Cursor) -> Option<Self> { Duo_pull___mut_Cursor(mut source) }
 }
@@ -531,7 +554,7 @@ impl BaIterMethod_Group_pull_save<Cursor, Option<i32>> for Duo {
                 ]:
                     for function, args, results in [
                         (plain, "mut c", rows[:3]),
-                        (saved, "mut c, mut buf", rows[3:]),
+                        (saved, "mut c, mut buf", rows[3:6]),
                     ]:
                         out.write(f'test "{label} {function}" {{\n')
                         out.write("    let c = Cursor { x: 0 }\n")
@@ -550,7 +573,21 @@ impl BaIterMethod_Group_pull_save<Cursor, Option<i32>> for Duo {
                             out.write(f"    assert c.x == {cursor}\n")
                             out.write(f"    assert buf.unwrap_or(-1) == {buffer}\n")
                         out.write("}\n")
-            self.check_native(root, port, 6)
+                for function in ["exact" + params, "exact__Cursor_Duo", "wrapped"]:
+                    out.write(f'test "forward {function}" {{\n')
+                    for index, row in enumerate(rows[6:]):
+                        a, b = row.split()
+                        out.write(f"    let r{index} = {function}(Cursor {{ x: {index} }})\n")
+                        if a == "-1":
+                            out.write(f"    assert r{index}.is_none()\n")
+                        else:
+                            out.write(f"""
+    let d{index} = r{index}.unwrap_or(Duo {{ a: -1, b: -1 }})
+    assert d{index}.a == {a}
+    assert d{index}.b == {b}
+""")
+                    out.write("}\n")
+            self.check_native(root, port, 9)
 
     def test_into_iter_bound_survives_generic_forwarding(self):
         source_text = r"""

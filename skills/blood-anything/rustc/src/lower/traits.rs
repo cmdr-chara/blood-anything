@@ -2564,7 +2564,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             let projected = owner == tr
                 && has_owner_projection(tcx, owner, implementor, sig.output());
-            if projected
+            if projected && tcx.is_lang_item(method, crate::LangItem::IteratorNext) {
+                // A caller can equate Item with an unrelated trait projection.
+                // Keep next's Option<Self::Item> in the iterator declaration.
+                self.program
+                    .types
+                    .in_trait(owner, |types| types.signature_type(declaration_sig.output()))?
+            } else if projected
                 && owner.is_local()
                 && !method_own_generics
                 && encodes_trait_type_parameters(tcx, owner)

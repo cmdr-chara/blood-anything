@@ -6936,6 +6936,44 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
         }
     }
+    // A direct forwarding call can reuse the method bound when both
+    // signatures have the very same parameters in the same order.
+    let mut forwarded = HashSet::new();
+    let mut pending: Vec<_> = ids.iter().copied()
+        .filter(|id| iterator_methods.contains_key(id))
+        .collect();
+    while let Some(target) = pending.pop() {
+        for &(caller, callee, args) in &edge_list {
+            if callee != target
+                || !caller.is_original()
+                || program.functions[&caller].todo.is_some()
+                || !program.functions[&caller].calls.iter().any(|call| call.target == target)
+            {
+                continue;
+            }
+            let identity = ty::GenericArgs::identity_for_item(tcx, target.id);
+            if args != identity || args != ty::GenericArgs::identity_for_item(tcx, caller.id) {
+                program.functions.get_mut(&caller).unwrap().todo =
+                    Some("forwarded iterator method substitution".into());
+                continue;
+            }
+            forwarded.insert((caller, target));
+            for method in iterator_methods[&target].clone() {
+                let methods = iterator_methods.entry(caller).or_default();
+                if methods.iter().any(|other| other.name == method.name
+                    && other.owner == method.owner && other.arguments != method.arguments)
+                {
+                    program.functions.get_mut(&caller).unwrap().todo =
+                        Some("conflicting iterator method witnesses".into());
+                    break;
+                }
+                if !methods.contains(&method) {
+                    methods.push(method);
+                    pending.push(caller);
+                }
+            }
+        }
+    }
     let mut method_traits = BTreeSet::new();
     for (&key, methods) in &iterator_methods {
         let f = program.functions.get_mut(&key).unwrap();
@@ -6954,11 +6992,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
     }
     definitions.extend(method_traits);
-    // A call to a concrete specialization resolves the method in rustc.
-    // A generic caller still needs its own witness substitutions.
-    for f in program.functions.values_mut() {
-        if f.todo.is_none()
-            && f.calls.iter().any(|call| iterator_methods.contains_key(&call.target))
+    for (key, f) in &mut program.functions {
+        if f.todo.is_none() && f.calls.iter().any(|call| {
+            iterator_methods.contains_key(&call.target)
+                && !forwarded.contains(&(*key, call.target))
+        })
         {
             f.todo = Some("forwarded iterator method witness".into());
         }
