@@ -3252,6 +3252,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .map(|param| param.split(':').next().unwrap())
                     .collect::<Vec<_>>().join(", ")
             } else if let Some(site) = instantiation
+                && key.is_original() && self.key.is_original()
+                && site.len() == 1 && function.generics.len() == 1
+                && let Some(ty) = site[0].as_type()
+                && let ty::Param(param) = ty.kind()
+                && param.index == 0
+                && function.state_methods.is_empty()
+                && function.loan_operations.iter().all(|op| {
+                    op.writeback_for(&type_param_name(param.name, param.index))
+                })
+            {
+                // Only T varies at a writeback call. An identical T leaves
+                // its provider's concrete carrier and error types intact.
+                self.loan_operations.extend(function.loan_operations.iter().cloned());
+                type_param_name(param.name, param.index)
+            } else if let Some(site) = instantiation
                 && self.propagation_edges.borrow().contains(&(key.id, site))
             {
                 state_methods::dispatch_arguments(self.program, key, site)
@@ -5463,6 +5478,42 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!(
                     "match (try std.text.from_utf8_slice({input})) {{ .Ok(baUtf8Text) => {result_ty}.Ok(baUtf8Text), .Err(_) => {{ let {info} = baUtf8ErrorInfo({input}); if {info}[0] == 0 {{ assert false }}; let {error_len}: Option<u8> = if {info}[2] == 255 {{ Option<u8>.None }} else {{ Option<u8>.Some(({info}[2]).to_u8()) }}; {result_ty}.Err({error_ty} {{ valid_up_to: {info}[1], error_len: {error_len} }}) }} }}"
                 ),
+            ]));
+        }
+        if let [bytes] = args
+            && !id.is_local()
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "alloc::string::String::from_utf8_unchecked" | "std::string::String::from_utf8_unchecked"
+            )
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.impl_of_assoc(id).is_some_and(|imp| {
+                tcx.type_of(imp).instantiate_identity().skip_normalization() == self.check.expr_ty(e)
+            })
+            && self.check.expr_ty(e).ty_adt_def().is_some_and(|def| {
+                tcx.is_lang_item(def.did(), LangItem::String) && id.krate == def.did().krate
+            })
+        {
+            let ty::Adt(def, params) = *self.check.expr_ty(bytes).kind() else {
+                return Err("unchecked UTF-8 storage".into());
+            };
+            if !tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                || params.type_at(0) != tcx.types.u8
+                || !self.program.types.global_allocator(params)
+                || !self.expr_local(bytes).is_some_and(|local| !self.bindings.contains_key(&local))
+                || !self.check.expr_adjustments(bytes).is_empty()
+                || self.origin(bytes).is_some_and(|index| {
+                    !self.program.functions[&self.key].owned.contains(&index)
+                })
+            {
+                return Err("unchecked UTF-8 ownership".into());
+            }
+            // As with str::from_utf8_unchecked, valid UTF-8 is required
+            // by Rust. Consume the Vec once and validate in Blood.
+            let input = self.unique_local("baUtf8Owned".into());
+            return Ok(block(&[
+                format!("let {input}: Vec<u8> = move {}", self.expr(bytes)?),
+                format!("match (try std.text.from_utf8_slice({input}[..])) {{ .Ok(text) => text, .Err(_) => {{ assert false }} }}"),
             ]));
         }
         if let [bytes] = args

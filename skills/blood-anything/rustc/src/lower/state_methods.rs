@@ -23,6 +23,10 @@ pub(crate) struct LoanOperation {
 }
 
 impl LoanOperation {
+    pub(super) fn writeback_for(&self, receiver: &str) -> bool {
+        self.storage == Storage::Writeback && self.receiver == receiver
+    }
+
     pub(crate) fn dispatch_bound(&self) -> String {
         format!(
             "{}<{}, {}, {}>",

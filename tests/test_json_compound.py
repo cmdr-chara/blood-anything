@@ -396,12 +396,18 @@ fn main() {
         for length in [0, 2, 50] {
             let mut data = Bytes(vec![255; length], false);
             let encode = if pretty { serde_json::to_vec_pretty } else { serde_json::to_vec };
+            let encode_text = if pretty { serde_json::to_string_pretty } else { serde_json::to_string };
             let bytes = encode(&data).unwrap();
+            assert_eq!(encode_text(&data).unwrap().as_bytes(), &bytes);
             println!("{pretty} {length} {bytes:?}");
             data.1 = true;
             assert_eq!(encode(&data).unwrap_err().to_string(), "stop");
+            assert_eq!(encode_text(&data).unwrap_err().to_string(), "stop");
         }
     }
+    let text = "漢字 café 𝄞";
+    assert_eq!(serde_json::to_string(text).unwrap(), format!("\"{text}\""));
+    assert_eq!(serde_json::to_string_pretty(text).unwrap(), format!("\"{text}\""));
 }
 """)
     rows = subprocess.check_output(["cargo", "run", "--quiet"], cwd=oracle, text=True)
@@ -415,7 +421,20 @@ impl BaTrait_core_io_Write for Vec<u8> {
 }
 """
     for fmt in ("CompactFormatter", "PrettyFormatter"):
+        text_fn = "to_string_pretty" if fmt == "PrettyFormatter" else "to_string"
         yield f"""
+struct {fmt}Text {{}}
+impl BaLoan_Ext_serde__Serialize__serialize_Ref_borrowed<str, Serializer<Vec<u8>, {fmt}>, Error> for {fmt}Text {{
+    fn run(value: str, mut loan: Serializer<Vec<u8>, {fmt}>) -> std.Result<(), Error> {{
+        match (try __a_mut_ser__Serializer_W__F__serialize_str<Vec<u8>, {fmt}>(mut loan, value)) {{
+            .Ok(v) => .Ok(v), .Err(e) => .Err(e.value)
+        }}
+    }}
+}}
+test "UTF-8 {text_fn}" {{
+    let text = try {text_fn}<str, {fmt}Text>("漢字 café 𝄞")
+    assert match text {{ .Ok(s) => s == "\\"漢字 café 𝄞\\"", .Err(_) => false }}
+}}
 impl BaLoan_Ext_serde__Serialize__serialize_Ref_borrowed<Bytes, Serializer<Vec<u8>, {fmt}>, Error> for {fmt}Provider {{
     fn run(value: Bytes, mut loan: Serializer<Vec<u8>, {fmt}>) -> std.Result<(), Error> {{
         let result = try __a_mut_ser__Serializer_W__F__serialize_bytes<Vec<u8>, {fmt}, BaWitness<{fmt}, Vec<u8>>>(mut loan, value.data)
@@ -433,6 +452,8 @@ impl BaLoan_Ext_serde__Serialize__serialize_Ref_borrowed<Bytes, Serializer<Vec<u
         expected = ", ".join(f"{b}u8" for b in json.loads(data))
         source = ", ".join(["255u8"] * int(length))
         caller = "to_vec_pretty" if pretty == "true" else "to_vec"
+        text_fn = "to_string_pretty" if pretty == "true" else "to_string"
+        expected_text = json.dumps(bytes(json.loads(data)).decode())
         fmt = "PrettyFormatter" if pretty == "true" else "CompactFormatter"
         yield f"""
 test "borrowed {caller} length {length}" {{
@@ -440,9 +461,16 @@ test "borrowed {caller} length {length}" {{
     let expected: Vec<u8> = [{expected}]
     let actual = try {caller}<Bytes, {fmt}Provider>(input)
     assert match actual {{ .Ok(bytes) => bytes == expected, .Err(_) => false }}
+    let text = try {text_fn}<Bytes, {fmt}Provider>(input)
+    assert match text {{ .Ok(s) => s == {expected_text}, .Err(_) => false }}
     input.failAfter = true
     let failed = try {caller}<Bytes, {fmt}Provider>(input)
     assert match failed {{
+        .Ok(_) => false,
+        .Err(e) => match e.value.err.code {{ .Message {{ field0: m }} => m == "stop", _ => false }}
+    }}
+    let textFailed = try {text_fn}<Bytes, {fmt}Provider>(input)
+    assert match textFailed {{
         .Ok(_) => false,
         .Err(e) => match e.value.err.code {{ .Message {{ field0: m }} => m == "stop", _ => false }}
     }}
