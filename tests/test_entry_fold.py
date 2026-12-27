@@ -1,0 +1,189 @@
+"""Owned Iterator::Item and (K, V) reductions through std HashMap::entry."""
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SKILL = Path(__file__).resolve().parents[1] / "skills/blood-anything"
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+SOURCE = """
+use std::collections::HashMap;
+use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub fn gather<I, K, V, S>(items: I, state: S) -> HashMap<K, Vec<V>, S>
+where I: Iterator<Item = (K, V)>, K: Hash + Eq, S: BuildHasher {
+    let mut result = HashMap::<K, Vec<V>, S>::with_hasher(state);
+    items.for_each(|(k, v)| { result.entry(k).or_default().push(v); });
+    result
+}
+pub fn forward<I, K, V, S>(items: I, state: S) -> HashMap<K, Vec<V>, S>
+where I: Iterator<Item = (K, V)>, K: Hash + Eq, S: BuildHasher {
+    gather(items, state)
+}
+pub fn tally<I, S>(items: I, state: S) -> HashMap<I::Item, usize, S>
+where I: Iterator, I::Item: Eq + Hash, S: BuildHasher {
+    let mut result = HashMap::with_hasher(state);
+    items.for_each(|k| *result.entry(k).or_default() += 1);
+    result
+}
+pub fn grouped(items: Vec<(u32, i32)>, state: RandomState) -> HashMap<u32, Vec<i32>> {
+    gather(items.into_iter(), state)
+}
+pub fn counted(items: Vec<i16>, state: RandomState) -> HashMap<i16, usize> {
+    tally(items.into_iter(), state)
+}
+
+static EVENTS: AtomicUsize = AtomicUsize::new(0);
+#[derive(Copy, Clone, Eq)]
+pub struct Parity(pub u32);
+impl PartialEq for Parity {
+    fn eq(&self, other: &Self) -> bool { self.0 % 2 == other.0 % 2 }
+}
+impl Hash for Parity {
+    fn hash<H: Hasher>(&self, h: &mut H) { (self.0 % 2).hash(h) }
+}
+pub fn special(xs: Vec<Parity>, state: RandomState) -> HashMap<Parity, usize> {
+    tally(xs.into_iter(), state)
+}
+pub struct Builder;
+impl BuildHasher for Builder {
+    type Hasher = DefaultHasher;
+    fn build_hasher(&self) -> Self::Hasher {
+        EVENTS.fetch_add(1, Ordering::SeqCst);
+        DefaultHasher::new()
+    }
+}
+pub fn custom(xs: Vec<u32>, state: Builder) -> HashMap<u32, usize, Builder> {
+    tally(xs.into_iter(), state)
+}
+pub struct Guard;
+impl Drop for Guard {
+    fn drop(&mut self) { EVENTS.fetch_add(1, Ordering::SeqCst); }
+}
+pub fn guarded(xs: Vec<(u32, Guard)>, state: RandomState) -> HashMap<u32, Vec<Guard>> {
+    gather(xs.into_iter(), state)
+}
+pub fn observed(xs: Vec<i16>, state: RandomState) -> HashMap<i16, usize> {
+    tally(xs.into_iter().inspect(|_| { EVENTS.fetch_add(1, Ordering::SeqCst); }), state)
+}
+pub fn effect<I, S>(items: I, state: S) -> HashMap<I::Item, usize, S>
+where I: Iterator, I::Item: Eq + Hash, S: BuildHasher {
+    let mut result = HashMap::with_hasher(state);
+    items.for_each(|k| {
+        EVENTS.fetch_add(1, Ordering::SeqCst);
+        *result.entry(k).or_default() += 1;
+    });
+    result
+}
+"""
+
+ORACLE = """
+fn main() {
+    let state = RandomState::new;
+    let pairs = vec![(0, 3), (1, 2), (0, -7), (0, 9)];
+    let a = gather(pairs.clone().into_iter(), state());
+    assert_eq!(a, forward(pairs.clone().into_iter(), state()));
+    assert_eq!(a, grouped(pairs, state()));
+    assert_eq!(a.len(), 2);
+    assert_eq!(a[&0], [3, -7, 9]);
+    assert_eq!(a[&1], [2]);
+    let data = vec![-1, 0, -1, 3, -1];
+    let b = tally(data.clone().into_iter(), state());
+    assert_eq!(b, counted(data, state()));
+    assert_eq!(b.len(), 3);
+    assert_eq!(b[&-1], 3);
+    assert_eq!(b[&0], 1);
+    assert_eq!(b[&3], 1);
+    assert!(counted(vec![], state()).is_empty());
+    assert_eq!(special(vec![Parity(1), Parity(3)], state())[&Parity(5)], 2);
+    drop(custom(vec![4, 4], Builder));
+    assert!(EVENTS.swap(0, Ordering::SeqCst) > 0);
+    let map = guarded(vec![(0, Guard), (0, Guard)], state());
+    assert_eq!(EVENTS.load(Ordering::SeqCst), 0);
+    drop(map);
+    assert_eq!(EVENTS.swap(0, Ordering::SeqCst), 2);
+    drop(observed(vec![0, 1], state()));
+    assert_eq!(EVENTS.swap(0, Ordering::SeqCst), 2);
+    drop(effect(vec![1].into_iter(), state()));
+    assert_eq!(EVENTS.load(Ordering::SeqCst), 1);
+}
+"""
+
+GROUP = """
+test "group LABEL" {
+    let data: Vec<(u32, i32)> = [(0, 3), (1, 2), (0, -7), (0, 9)]
+    let result = FUNCTION(move data, Ext_std__hash__RandomState { k0: 7, k1: 8 })
+    assert result.len() == 2
+    let a = (try result.get(0u32)).ok().unwrap_or([])
+    let b = (try result.get(1u32)).ok().unwrap_or([])
+    assert a.len() == 3
+    assert a[0] == 3 && a[1] == -7 && a[2] == 9
+    assert b.len() == 1 && b[0] == 2
+}
+"""
+
+COUNT = """
+test "count LABEL" {
+    let data: Vec<i16> = [-1, 0, -1, 3, -1]
+    let result = FUNCTION(move data, Ext_std__hash__RandomState { k0: 1, k1: 2 })
+    assert result.len() == 3
+    assert (try result.get(-1i16)).ok().unwrap_or(0) == 3
+    assert (try result.get(0i16)).ok().unwrap_or(0) == 1
+    assert (try result.get(3i16)).ok().unwrap_or(0) == 1
+    let empty: Vec<i16> = []
+    assert FUNCTION(move empty, Ext_std__hash__RandomState { k0: 2, k1: 3 }).len() == 0
+}
+"""
+
+
+@unittest.skipUnless(shutil.which("blood"), "requires Blood")
+class EntryFoldTest(unittest.TestCase):
+    def test_primitive_entries_and_rejected_effects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            manifest = root / "Cargo.toml"
+            manifest.write_text('[package]\nname="entry_probe"\nversion="0.1.0"\nedition="2021"\n')
+            (root / "src/lib.rs").write_text(SOURCE)
+            (root / "src/main.rs").write_text(SOURCE + ORACLE)
+            subprocess.run(["cargo", f"+{TOOLCHAIN}", "run", "--quiet"], cwd=root, check=True)
+            out = root / "port"
+            subprocess.run(
+                [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc", manifest, out],
+                check=True, stdout=subprocess.PIPE,
+            )
+            report = json.loads((out / "translation.json").read_text())
+            todos = {f["name"]: f["todo"] for f in report["functions"]}
+            for name in ("special", "guarded", "custom", "observed", "effect"):
+                self.assertTrue(todos[name], name)
+            for name in ("gather", "forward", "tally", "grouped", "counted"):
+                self.assertIsNone(todos[name], todos)
+            port = out / "port.blood"
+            text = port.read_text()
+            for generic, case, names in [
+                ("gather", GROUP, ["gather", "forward", "grouped"]),
+                ("tally", COUNT, ["tally", "counted"]),
+            ]:
+                instances = re.findall(rf"^pub fn ({generic}__\w+)\(", text, re.MULTILINE)
+                self.assertEqual(len(instances), 1, instances)
+                for index, name in enumerate(names + instances):
+                    text += case.replace("LABEL", str(index)).replace("FUNCTION", name)
+            port.write_text(text)
+            subprocess.run(["blood", "check", "--json", "--all-errors"], cwd=out, check=True)
+            run = subprocess.run(
+                ["blood", "test", "--engine", "native", "port.blood"], cwd=out,
+                env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertIn("executed=7 passed=7 failed=0 skipped=0 refused=0", run.stdout)

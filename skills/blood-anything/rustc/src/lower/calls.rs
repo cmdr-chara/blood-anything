@@ -1319,6 +1319,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !target.is_local() || args.iter().all(|a| a.as_region().is_some()) {
             return Ok(Key::original(target));
         }
+        if self.program.functions.get(&Key::original(target))
+            .is_some_and(|f| f.entry_fold.is_some())
+        {
+            // This ABI represents only the remaining items of a Vec cursor.
+            // Re-prove the iterator, key and builder on the concrete instance.
+            if args.has_non_region_param() || args.has_escaping_bound_vars() {
+                return Err("unproven entry fold substitution".into());
+            }
+            return Ok(Key {
+                id: target,
+                args: Some(self.tcx.erase_and_anonymize_regions(args)),
+                array_views: 0,
+            });
+        }
         // Rust never specializes a generic body. When that body hands back a
         // mutable view, keep the generic Blood function instead of producing
         // a concrete copy: Blood correctly propagates mutable access through
@@ -2435,6 +2449,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.output_constructor.is_some() {
             return Err("output-only enum variant".into());
         }
+        if function.entry_fold.is_some() && key.args.is_none() && self.tcx.generics_of(key.id).count() > 0 {
+            return Err("entry fold requires a verified instance".into());
+        }
         if function.any_type_id.is_some() {
             return Err("Any projection requires a borrowed host handle".into());
         }
@@ -2988,7 +3005,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     self.fatal = true;
                     return Err("generic argument that moves".into());
                 }
-                value = format!("move {value}");
+                if !value.starts_with("move ") {
+                    value = format!("move {value}");
+                }
             } else if function.owned.contains(&index)
                 && matches!(arg.kind, E::Match(..))
                 && !self.program.types.is_copy(actual)
