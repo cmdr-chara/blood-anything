@@ -1461,7 +1461,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if self.key.args.is_some()
             || !(self.local_field_place(receiver) || into_iter)
             || !matches!(iterator.kind(), ty::Param(_) | ty::Alias(..))
-            || !matches!(accumulator.kind(), ty::Param(_))
+            || !matches!(accumulator.kind(), ty::Param(_) | ty::Alias(..))
             || site.type_at(0) != iterator
             || site.type_at(1) != accumulator
             || site.type_at(2) != self.check.expr_ty(callback)

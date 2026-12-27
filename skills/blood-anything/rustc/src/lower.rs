@@ -370,6 +370,7 @@ pub struct Lower<'a, 'tcx> {
     fmt_target: Option<(hir::HirId, String)>,
     fmt_lets: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     fmt_debug_maps: HashMap<hir::HirId, String>,
+    fmt_enum_constraints: HashMap<hir::HirId, Vec<u128>>,
     terminated_blocks: HashSet<hir::HirId>,
     // Expressions whose Result leaves the function: only these ride the fail
     // channel, every other Result is a std.Result value.
@@ -746,6 +747,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             fmt_target: None,
             fmt_lets: Default::default(),
             fmt_debug_maps: Default::default(),
+            fmt_enum_constraints: Default::default(),
             terminated_blocks: HashSet::new(),
             result_exits: result_exits(tcx.hir_body_owned_by(id.expect_local()).value),
             raw_results: HashSet::new(),
@@ -3135,6 +3137,101 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Ok(())
     }
 
+    fn enum_pattern_variant(
+        &self,
+        pat: &hir::Pat<'tcx>,
+        def: ty::AdtDef<'tcx>,
+    ) -> Option<(rustc_abi::VariantIdx, bool)> {
+        let (id, payload_covered) = match pat.kind {
+            PatKind::Expr(value) if matches!(value.kind, PatExprKind::Path(_)) => {
+                let PatExprKind::Path(ref path) = value.kind else {
+                    unreachable!()
+                };
+                (
+                    self.check.qpath_res(path, pat.hir_id).opt_def_id()?,
+                    true,
+                )
+            }
+            PatKind::TupleStruct(ref path, parts, _) => (
+                self.check.qpath_res(path, pat.hir_id).opt_def_id()?,
+                parts.iter().all(|part| self.irrefutable_tuple_pattern(part)),
+            ),
+            PatKind::Struct(ref path, fields, _) => (
+                self.check.qpath_res(path, pat.hir_id).opt_def_id()?,
+                fields.iter().all(|field| self.irrefutable_tuple_pattern(field.pat)),
+            ),
+            _ => return None,
+        };
+        def.variants().iter_enumerated().find_map(|(index, variant)| {
+            let same = variant.def_id == id
+                || variant.ctor.is_some_and(|(_, ctor)| ctor == id);
+            if !same {
+                return None;
+            }
+            let covered = payload_covered
+                && match pat.kind {
+                    PatKind::TupleStruct(_, parts, dots) => {
+                        dots.as_opt_usize().is_some() || parts.len() == variant.fields.len()
+                    }
+                    PatKind::Struct(_, fields, rest) => {
+                        rest.is_some() || fields.len() == variant.fields.len()
+                    }
+                    _ => variant.fields.is_empty(),
+                };
+            Some((index, covered))
+        })
+    }
+
+    // In an append-only fmt match, an unconditional whole-value fallback
+    // binding cannot carry any variant already covered by an unguarded,
+    // irrefutable arm. Record the complement for dynamic Display evaluation
+    // of that exact binding; guarded or refutable arms prove no exclusion.
+    fn fmt_match_binding_constraint(
+        &self,
+        head: &Expr<'tcx>,
+        arms: &[hir::Arm<'tcx>],
+        index: usize,
+    ) -> Option<(hir::HirId, Vec<u128>)> {
+        if self.fmt_target.is_none() {
+            return None;
+        }
+        let arm = arms.get(index)?;
+        let PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::REF, key, _, None) =
+            arm.pat.kind
+        else {
+            return None;
+        };
+        if arm.guard.is_some() {
+            return None;
+        }
+        let ty::Adt(def, _) = self.check.expr_ty(head).peel_refs().kind() else {
+            return None;
+        };
+        if !def.is_enum() {
+            return None;
+        }
+        let mut excluded = Vec::new();
+        for prior in &arms[..index] {
+            if prior.guard.is_some() {
+                continue;
+            }
+            if let Some((variant, covered)) = self.enum_pattern_variant(prior.pat, *def)
+                && covered
+            {
+                excluded.push(def.discriminant_for_variant(self.tcx, variant).val);
+            }
+        }
+        if excluded.is_empty() {
+            return None;
+        }
+        let allowed = def
+            .discriminants(self.tcx)
+            .map(|(_, discr)| discr.val)
+            .filter(|value| !excluded.contains(value))
+            .collect::<Vec<_>>();
+        Some((key, allowed))
+    }
+
     fn fmt_ok_unit(&self, e: &Expr<'tcx>) -> bool {
         let E::Call(fun, [value]) = e.kind else {
             return false;
@@ -3686,6 +3783,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::Path(_) => true,
             E::Field(base, _) => matches!(base.kind, E::Path(_)),
             _ => false,
+        }
+    }
+
+    fn fmt_repeatable_through_refs(mut e: &Expr<'_>) -> bool {
+        loop {
+            match e.kind {
+                E::DropTemps(inner) | E::Use(inner, _) | E::AddrOf(_, _, inner) => e = inner,
+                _ => return Self::fmt_repeatable(e),
+            }
         }
     }
 
@@ -6696,7 +6802,7 @@ let {pair} = {value}[{at}].clone()
                         .all(|field| self.irrefutable_tuple_pattern(field))
             }
             PatKind::Ref(inner, ..) => self.irrefutable_tuple_pattern(inner),
-            PatKind::Binding(..) | PatKind::Wild => true,
+            PatKind::Binding(_, _, _, None) | PatKind::Wild => true,
             _ => false,
         }
     }
@@ -13584,6 +13690,10 @@ let {pair} = {value}[{at}].clone()
                     } else {
                         None
                     };
+                    let fmt_constraint = self.fmt_match_binding_constraint(head, arms, index);
+                    if let Some((key, allowed)) = &fmt_constraint {
+                        self.fmt_enum_constraints.insert(*key, allowed.clone());
+                    }
                     let body = match slice_plan {
                         Some((_, prologue)) => {
                             let mut value = self.direct_value(arm.body)?;
@@ -13600,6 +13710,9 @@ let {pair} = {value}[{at}].clone()
                             value
                         }
                     };
+                    if let Some((key, _)) = fmt_constraint {
+                        self.fmt_enum_constraints.remove(&key);
+                    }
                     // A constructor keeps its payload. A generic indexed arm
                     // must own its Copy value before joining an owned arm.
                     let copy_index = matches!(match_ty.kind(), ty::Param(..))

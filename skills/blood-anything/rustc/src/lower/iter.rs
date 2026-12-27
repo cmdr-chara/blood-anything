@@ -1069,10 +1069,33 @@ impl<'tcx> Lower<'_, 'tcx> {
                 continue;
             }
             // FnMut parameters have a callable signature in Blood, not a
-            // named type. Capturing one by value also transfers its state.
+            // named type. An immutable non-Copy parameter cannot be copied or
+            // reinitialized after the move capture, so the inlined callback
+            // can use it directly with the same state.
             if let ty::Param(param) = ty.kind()
                 && self.program.functions[&self.key].callables.contains_key(&param.index)
             {
+                let root = capture.get_root_variable();
+                let immutable_parameter = self
+                    .tcx
+                    .hir_body_owned_by(self.id.expect_local())
+                    .params
+                    .iter()
+                    .any(|param| {
+                        param.pat.hir_id == root
+                            && matches!(
+                                param.pat.kind,
+                                PatKind::Binding(hir::BindingMode::NONE, _, _, None)
+                            )
+                    });
+                if immutable_parameter
+                    && !self.tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                        ty,
+                    )
+                {
+                    continue;
+                }
                 return Err("owned iterator callback capture".into());
             }
             if !capture.place.projections.is_empty() {
@@ -6387,6 +6410,17 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             return None;
         }
         Self::single_pattern_binding(key)
+    }
+
+    pub(super) fn expr_local_through_refs(&self, e: &Expr<'tcx>) -> Option<hir::HirId> {
+        let mut inner = e;
+        loop {
+            match inner.kind {
+                E::DropTemps(next) | E::Use(next, _) | E::AddrOf(_, _, next) => inner = next,
+                _ => break,
+            }
+        }
+        self.expr_local(inner)
     }
 
     pub(super) fn expr_local(&self, e: &Expr<'tcx>) -> Option<hir::HirId> {

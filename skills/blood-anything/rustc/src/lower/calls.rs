@@ -6416,6 +6416,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             if is_text {
                 return Ok(format!("{{ {buf}.push({value}) }}"));
             }
+            if let Some(text) = self.mir_display_text(target, types, value, receiver)? {
+                return Ok(format!("{{ {buf}.push({text}) }}"));
+            }
             return Err("fmt forward".into());
         }
         // The derive emits the debug record helpers as plain calls with the
@@ -11501,11 +11504,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return offset;
         }
         if let [value] = args
-            && self.decimal_format(e, receiver)
+            && let Some(finite) = self.decimal_format_kind(e, receiver)
             && (self.decimal_new(receiver)
                 || self.expr_local(receiver).is_some_and(|key| self.decimal_buffers.contains(&key)))
         {
-            return self.decimal_text(value);
+            return self.decimal_text(value, finite);
         }
         let function = &self.program.functions[&self.key];
         if let Some((base, field)) = self.shared_getter(e) {
@@ -12800,6 +12803,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 || matches!(recv_ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
             {
                 return Ok(format!("{{ {buf}.push({value}) }}"));
+            }
+            if let Some(text) = self.mir_display_text(target, types, value, receiver)? {
+                return Ok(format!("{{ {buf}.push({text}) }}"));
             }
             return Err("fmt forward".into());
         }

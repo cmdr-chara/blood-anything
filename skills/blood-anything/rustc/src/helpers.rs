@@ -1360,7 +1360,9 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baFmtFloat" => &[FMT_FLOAT_DIGITS, FMT_FLOAT],
         "baFmtFloat32" => &[FMT_FLOAT_DIGITS, FMT_FLOAT32],
         "baDecimal128" => &[WIDE_NEG128, DECIMAL_DIGITS, DECIMAL_128],
-        "baFloatDecimal" => &[WIDE_MUL_U128, include_str!("helpers/float_decimal.blood")],
+        "baFloatDecimal" | "baFloatFormat" => {
+            &[WIDE_MUL_U128, include_str!("helpers/float_decimal.blood")]
+        }
         "baParseF32" => &[PARSE_F32],
         "baParseUnsigned" => &[PARSE_UNSIGNED],
         "baParseWide" => &[PARSE_WIDE],
