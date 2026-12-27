@@ -1,0 +1,201 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from test_typed import CLI, TOOLCHAIN, installed
+
+CHECKOUT = Path(os.environ.get("BA_ALGORITHMS_CHECKOUT", "/tmp/ba-clones/Rust"))
+
+SOURCE = r'''
+pub fn max_ref<T: Ord + Clone>(xs: &[T]) -> Option<usize> {
+    xs.iter().enumerate().max_by_key(|&(_, elem)| elem).map(|(idx, _)| idx)
+}
+pub fn min_ref<T: Ord + Clone>(xs: &[T]) -> Option<usize> {
+    xs.iter().enumerate().min_by_key(|&(_, elem)| elem).map(|(idx, _)| idx)
+}
+pub fn max_u8(xs: &[u8]) -> Option<usize> { max_ref(xs) }
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub struct Key(pub u8);
+pub fn max_struct(xs: &[(u8, Key)]) -> Option<usize> {
+    xs.iter().enumerate().max_by_key(|&(_, (_, key))| key).map(|(idx, _)| idx)
+}
+'''
+
+ORACLE_MAIN = r'''
+fn emit(name: &str, value: Option<usize>) {
+    match value {
+        Some(index) => println!("{name} some {index}"),
+        None => println!("{name} none"),
+    }
+}
+fn main() {
+    let keys = [2u8, 1, 3, 3, 1];
+    emit("max", max_ref(&keys));
+    emit("min", min_ref(&keys));
+    emit("maxempty", max_ref::<u8>(&[]));
+    emit("minempty", min_ref::<u8>(&[]));
+    let single = [7u8];
+    emit("singlemax", max_ref(&single));
+    emit("singlemin", min_ref(&single));
+}
+'''
+
+PANCAKE_CASES = [
+    [],
+    [3],
+    [1, 2, 3],
+    [6, 5, -8, 3, 2, 3],
+    [5, 4, 3, 2, 1],
+    [2, 2, 1, 1, 3, 3],
+]
+
+
+def option_assert(call, row):
+    if row[0] == "none":
+        return f"assert {call} == .None"
+    return f"assert {call} == .Some({row[1]}u64)"
+
+
+def blood_i32_list(values):
+    if not values:
+        return "[]"
+    return "[" + ", ".join(f"{value}i32" for value in values) + "]"
+
+
+@unittest.skipUnless(installed(), "requires Blood, cargo and the pinned rustc-dev nightly")
+class ReferenceKeyExtrema(unittest.TestCase):
+    def translate(self, source, port):
+        result = subprocess.run([*CLI, source, port], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def check_and_native(self, root, port, test):
+        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+        check = subprocess.run(
+            ["blood", "--db", str(root / (test.stem + "-check-db")), "check", "--json", "--all-errors"],
+            cwd=port,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertEqual(json.loads(check.stdout).get("diagnostics"), [])
+        native = subprocess.run(
+            ["blood", "--db", str(root / (test.stem + "-test-db")), "test", "--engine", "native", test.name],
+            cwd=port,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+        output = native.stdout + native.stderr
+        self.assertIn("executed=1 passed=1 failed=0", output)
+        self.assertIn("refused=0", output)
+
+    def test_reference_keys_match_rust(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "reference_keys.rs"
+            source.write_text(SOURCE)
+            oracle_source = root / "oracle.rs"
+            oracle_source.write_text(SOURCE + ORACLE_MAIN)
+            binary = root / "oracle"
+            built = subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", "--edition", "2024", oracle_source, "-O", "-o", binary],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            rows = {}
+            for row in subprocess.check_output([binary], text=True).splitlines():
+                rows[row.split()[0]] = row.split()[1:]
+
+            port = root / "port"
+            self.translate(source, port)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            for name in ["max_ref", "min_ref", "max_u8"]:
+                self.assertIsNone(items[name]["todo"], name)
+            self.assertEqual(items["max_struct"]["todo"], "iterator key")
+
+            keys = "[2u8, 1u8, 3u8, 3u8, 1u8]"
+            assertions = [
+                option_assert(f"max_ref<u8>({keys})", rows["max"]),
+                option_assert(f"min_ref<u8>({keys})", rows["min"]),
+                option_assert(f"max_ref__u8({keys})", rows["max"]),
+                option_assert(f"max_u8({keys})", rows["max"]),
+                option_assert("max_ref<u8>([])", rows["maxempty"]),
+                option_assert("min_ref<u8>([])", rows["minempty"]),
+                option_assert("max_ref<u8>([7u8])", rows["singlemax"]),
+                option_assert("min_ref<u8>([7u8])", rows["singlemin"]),
+            ]
+            test = port / "reference_key_test.blood"
+            test.write_text("namespace baport\n\ntest \"reference keys\" {\n    " + "\n    ".join(assertions) + "\n}\n")
+            self.check_and_native(root, port, test)
+
+    def test_real_pancake_sort_matches_rust(self):
+        real = CHECKOUT / "src/sorting/pancake_sort.rs"
+        if not real.exists():
+            self.skipTest("TheAlgorithms checkout unavailable")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            rust_source = real.read_text()
+            emitter = r'''
+fn emit(name: &str, input: &mut [i32]) {
+    let out = pancake_sort(input);
+    print!("{name} arr");
+    for x in input.iter() { print!(" {x}"); }
+    print!(" out");
+    for x in out.iter() { print!(" {x}"); }
+    println!();
+}
+fn main() {
+'''
+            for index, case in enumerate(PANCAKE_CASES):
+                emitter += f"    let mut case{index}: [i32; {len(case)}] = {case!r};\n".replace("'", "")
+                emitter += f"    emit(\"case{index}\", &mut case{index});\n"
+            emitter += "}\n"
+            oracle_source = root / "oracle.rs"
+            oracle_source.write_text(rust_source + emitter)
+            binary = root / "oracle"
+            built = subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", "--edition", "2024", oracle_source, "-O", "-o", binary],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            rows = {}
+            for row in subprocess.check_output([binary], text=True).splitlines():
+                rows[row.split()[0]] = row.split()[1:]
+
+            source = root / "pancake_sort.rs"
+            source.write_text(rust_source)
+            port = root / "port"
+            self.translate(source, port)
+            report = json.loads((port / "translation.json").read_text())
+            self.assertEqual(len(report["functions"]), 1)
+            self.assertIsNone(report["functions"][0]["todo"])
+
+            assertions = []
+            for index, case in enumerate(PANCAKE_CASES):
+                row = rows[f"case{index}"]
+                split = row.index("out")
+                arr = [int(x) for x in row[1:split]]
+                out = [int(x) for x in row[split + 1:]]
+                local = f"case{index}"
+                literal = blood_i32_list(case)
+                assertions.extend([
+                    f"let {local}: Vec<i32> = {literal}",
+                    f"let out{index}: Vec<i32> = pancake_sort<i32>(mut {local})",
+                    f"assert {local} == {blood_i32_list(arr)}",
+                    f"assert out{index} == {blood_i32_list(out)}",
+                ])
+            test = port / "pancake_test.blood"
+            test.write_text("namespace baport\n\ntest \"real pancake sort\" {\n    " + "\n    ".join(assertions) + "\n}\n")
+            self.check_and_native(root, port, test)
+
+
+if __name__ == "__main__":
+    unittest.main()
