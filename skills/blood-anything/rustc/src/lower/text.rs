@@ -7,6 +7,7 @@ pub(super) enum CharCursor {
     Utf16 { units: String, index: String },
     Bytes { text: String, index: String },
     Case { scalars: String, index: String },
+    Split { parts: String, index: String },
 }
 
 // The suffix scan and eager split may visit additional scalars, in a different
@@ -118,6 +119,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             lines.push(format!("let {}: Vec<str> = {value}", self.local_name(key)));
             self.text_splits.insert(key);
+            return Ok(true);
+        }
+        if mode == hir::BindingMode::MUT
+            && let [_] = args
+            && self.str_method(id, "split")
+            && let Some(value) = self.split_parts(receiver, "split", args)?
+        {
+            // A split cursor is lazy but total over immutable text for the
+            // pure patterns accepted by split_parts. Materializing the fields
+            // once and advancing an independent cursor is therefore exact.
+            let parts = self.local_name(key);
+            let index = self.unique_local(format!("baSplitCursor{}", key.local_id.as_u32()));
+            lines.push(format!("let {parts}: Vec<str> = {value}"));
+            lines.push(format!("let {index}: u64 = 0"));
+            self.char_cursors
+                .insert(key, CharCursor::Split { parts, index });
             return Ok(true);
         }
         if mode != hir::BindingMode::MUT || !args.is_empty() {
@@ -235,6 +252,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.helper("baReadUtf16");
                 Ok(Some(format!("baReadUtf16({units}, mut {index})")))
             }
+            CharCursor::Split { parts, index } if next => Ok(Some(block(&[
+                format!("if {index} >= {parts}.len() {{ Option<str>.None }} else {{"),
+                format!("    let baSplitValue: str = {parts}[{index}].clone()"),
+                format!("    {index} += 1"),
+                "    Option<str>.Some(baSplitValue)".into(),
+                "}".into(),
+            ]))),
             CharCursor::CharIndices { text, index }
                 if next
                     || (name == "peek"
@@ -246,6 +270,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             CharCursor::Case { .. } => Err("unsupported case iterator operation".into()),
             CharCursor::Utf16 { .. } => Err("unsupported UTF-16 cursor operation".into()),
+            CharCursor::Split { .. } => Err("unsupported split cursor operation".into()),
             CharCursor::CharIndices { .. } => {
                 Err("unsupported peekable char indices operation".into())
             }
