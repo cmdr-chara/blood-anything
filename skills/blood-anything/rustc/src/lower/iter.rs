@@ -5521,7 +5521,9 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     // Result::from_iter short-circuits on the first Err and
                     // does not consume later items. The tuple accumulator keeps
                     // the text and the first affine error apart until the end.
-                    if self.program.types.borrowed(error_ty) {
+                    if self.program.types.borrowed(error_ty)
+                        && !crate::types::shared_str(error_ty)
+                    {
                         return Err("collect result error".into());
                     }
                     let id = self

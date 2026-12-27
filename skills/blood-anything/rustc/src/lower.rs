@@ -3769,7 +3769,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
         if matches!(ctor, FmtCtor::LowerExp | FmtCtor::UpperExp)
-            || (ctor == FmtCtor::Display && spec.is_none() && matches!(ty.kind(), ty::Float(..)))
+            || (matches!(ctor, FmtCtor::Display | FmtCtor::Debug)
+                && spec.is_none()
+                && matches!(ty.kind(), ty::Float(..)))
         {
             let helper = match ty.kind() {
                 ty::Float(ty::FloatTy::F64) if spec.is_none() => "baFmtFloat",
@@ -3780,6 +3782,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             let marker = match ctor {
                 FmtCtor::LowerExp => "e",
                 FmtCtor::UpperExp => "E",
+                FmtCtor::Debug => "?",
                 _ => "",
             };
             lines.push(format!("{helper}(mut {buf}, {value}, {marker:?})"));
@@ -3858,8 +3861,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         if debug {
             // Debug text for integers and bool is the Display text, byte for
-            // byte. Strings and chars quote and escape exactly; floats use a
-            // different shortest-roundtrip format and stay out.
+            // byte. Strings and chars quote and escape exactly.
             if ty.is_str()
                 || matches!(ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
             {
@@ -3873,9 +3875,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     "{buf}.push(baFmtDebugText(std.text.from_scalar({value}), false))"
                 ));
                 return Ok(());
-            }
-            if matches!(ty.kind(), ty::Float(..)) {
-                return Err("fmt debug text".into());
             }
         }
         if ty.is_str()
@@ -10454,7 +10453,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 {
                     return Ok(format!("{}.{}({value})", function.output, if ok { "Ok" } else { "Err" }));
                 }
-                if self.program.types.text_snapshot(arg_ty)
+                if crate::types::shared_str(arg_ty)
+                    || self.program.types.text_snapshot(arg_ty)
                     || (!arg_ty.has_param() && !self.program.types.is_copy(arg_ty))
                 {
                     value = format!("({value}).clone()");

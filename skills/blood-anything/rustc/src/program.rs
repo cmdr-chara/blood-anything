@@ -7713,6 +7713,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     // every pass (I, &mut I, &mut &mut I, ...). Keep the existing budget
     // for cycles, and reject only callers still acquiring new requirements.
     let mut unwritable: HashSet<Key> = HashSet::new();
+    let mut debug_floats = HashSet::new();
     let limit = edge_list.len().max(64);
     for round in 0..=limit {
         let mut changed = false;
@@ -7730,16 +7731,19 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 if let Witness::Trait(tr) = kind
                     && !instantiated.type_at(0).has_non_region_param()
                 {
-                    // The shared Debug witness covers integer and boolean
-                    // inputs. Other types need their own specialized body.
+                    // Only emit float formatting helpers for precisions
+                    // requested by a concrete Debug instantiation.
                     let input = instantiated.type_at(0);
-                    if tcx.is_diagnostic_item(rustc_span::sym::Debug, tr)
-                        && !input.is_bool()
-                        && (!input.is_integral() || crate::types::wide_int(input))
-                        && program.functions[caller].calls.iter().any(|call| call.target == *callee)
-                    {
-                        program.functions.get_mut(caller).unwrap().todo
-                            .get_or_insert_with(|| "unsupported Debug witness".into());
+                    if tcx.is_diagnostic_item(rustc_span::sym::Debug, tr) {
+                        if let ty::Float(width @ (ty::FloatTy::F32 | ty::FloatTy::F64)) = *input.kind() {
+                            debug_floats.insert(width);
+                        } else if !input.is_bool()
+                            && (!input.is_integral() || crate::types::wide_int(input))
+                            && program.functions[caller].calls.iter().any(|call| call.target == *callee)
+                        {
+                            program.functions.get_mut(caller).unwrap().todo
+                                .get_or_insert_with(|| "unsupported Debug witness".into());
+                        }
                     }
                     // Only scalar implementations are emitted for Freeze.
                     // A specialized call has its own concrete body and checks.
@@ -9800,6 +9804,26 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 "impl {name} for {scalar} {{ fn debug_text(value: Self) -> str {{
     let text = \"\".clone()
     std.text.push_{target}(mut text, {value})
+    text
+}} }}"
+            ));
+        }
+        for (width, scalar, helper) in [
+            (ty::FloatTy::F32, "f32", "baFmtFloat32"),
+            (ty::FloatTy::F64, "f64", "baFmtFloat"),
+        ] {
+            if !debug_floats.contains(&width) {
+                continue;
+            }
+            for source in crate::helpers::sources(helper) {
+                if emitted.insert(source.clone()) {
+                    definitions.push(source);
+                }
+            }
+            definitions.push(format!(
+                "impl {name} for {scalar} {{ fn debug_text(value: Self) -> str {{
+    let text = \"\".clone()
+    {helper}(mut text, value, \"?\")
     text
 }} }}"
             ));

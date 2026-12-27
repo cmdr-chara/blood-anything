@@ -206,6 +206,7 @@ pub fn number(x: i32) -> String { forward(&x) }
 pub fn boolean(x: bool) -> String { forward(&x) }
 pub fn record(x: i32) -> String { format!("{:?}", Record {item: x, previous: Some(7)}) }
 pub fn float(x: f32) -> String { forward(&x) }
+pub fn double(x: f64) -> String { forward(&x) }
 ''')
             subprocess.run([*CLI, source, port], check=True, capture_output=True)
             runner = root / "main.rs"
@@ -215,13 +216,14 @@ fn main() {
     println!("{}", boolean(false));
     println!("{}", record(-23));
     println!("{}", show(&u64::MAX));
+    println!("{}", float(2.0));
+    println!("{}", double(1e16));
 }
 ''')
             subprocess.run(["rustc", runner, "-o", root / "runner"], check=True)
-            integer, boolean, record, unsigned = map(
+            integer, boolean, record, unsigned, floating, exponent = map(
                 blood_string, subprocess.check_output([root / "runner"], text=True).splitlines()
             )
-            self.assertIn("// TODO float ", (port / "port.blood").read_text())
             (port / "behavior.blood").write_text(f'''namespace baport
 test "generic debug and concrete dispatch" {{
     let low = -2147483647i32 - 1i32
@@ -234,6 +236,16 @@ test "generic debug and concrete dispatch" {{
     assert show<bool>(false) == {boolean}
     assert show__bool(false) == {boolean}
     assert boolean(false) == {boolean}
+    assert show<f32>(2.0f32) == {floating}
+    assert forward<f32>(2.0f32) == {floating}
+    assert show__f32(2.0f32) == {floating}
+    assert forward__f32(2.0f32) == {floating}
+    assert float(2.0f32) == {floating}
+    assert show<f64>(1e16f64) == {exponent}
+    assert forward<f64>(1e16f64) == {exponent}
+    assert show__f64(1e16f64) == {exponent}
+    assert forward__f64(1e16f64) == {exponent}
+    assert double(1e16f64) == {exponent}
     let entry = Record<i32> {{ item: -23i32, previous: Option<i32>.Some(7i32) }}
     assert Record_T__fmt_debug<i32>(entry) == {record}
     assert Record_T__fmt_debug__i32(entry) == {record}
@@ -261,7 +273,7 @@ test "generic debug and concrete dispatch" {{
             subprocess.run([*CLI, source, port], check=True)
             report = json.loads((port / "translation.json").read_text())
             blocked = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
-            self.assertEqual(blocked.get("debug_float"), "fmt debug text")
+            self.assertIn("debug_float", report["symbols"])
             self.assertIsNotNone(blocked.get("debug_bad_clone"))
             self.assertIsNotNone(blocked.get("debug_bad_interior"))
             self.assertEqual(blocked.get("ReassignedMap_fmt_debug"), "fmt debug method")
@@ -288,6 +300,7 @@ test "generic debug and concrete dispatch" {{
                 "",
                 'test "debug text unicode oracle" {',
                 f"    let s = {bs}",
+                '    assert debug_float(-0.0f64) == "-0.0"',
                 f"    assert debug_values(s.clone(), 0u32, 42u32) == {blood_string(oracle[0])}",
                 f"    assert debug_record(s.clone(), 0u32, 42u32) == {blood_string(oracle[1])}",
                 f"    assert debug_option(.Some(s.clone()), .Some(0u32)) == {blood_string(oracle[2])}",

@@ -82,11 +82,6 @@ pub fn pieces() -> Result<String, ()> {
 }
 '''
 
-BORROWED_ERROR = r'''
-pub fn borrowed<'a>(error: &'a str) -> Result<String, &'a str> {
-    ['a'].iter().map(|c| if c.is_ascii_alphabetic() { Ok(*c) } else { Err(error) }).collect()
-}
-'''
 
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
@@ -157,7 +152,7 @@ test "result collect short circuit" {
     def test_unsupported_result_collect_shapes_stay_todo(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            for name, source in [("pieces", PIECES), ("borrowed", BORROWED_ERROR)]:
+            for name, source in [("pieces", PIECES)]:
                 port = self.translate(root, source, name)
                 report = json.loads((port / "translation.json").read_text())
                 item = report["functions"][0]

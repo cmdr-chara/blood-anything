@@ -85,7 +85,7 @@ pub fn path(p: &std::path::Path) -> std::path::PathBuf { p.join("map.info") }
 pub fn bytes(parts: &[Vec<u8>]) -> Vec<u8> { parts.join(&1) }
 """, ["sliced", "views", "effects", "temporary"])
         self.assertEqual(todos["path"], None if os.name == "posix" else "join receiver")
-        self.assertIn("join element", todos["bytes"])
+        self.assertIsNone(todos["bytes"])
 
     def test_concat_borrowed_and_owned_text(self):
         todos = self.verify(r"""
@@ -120,7 +120,7 @@ pub fn array(n: u32) -> u32 {
 pub fn byte_slices(parts: &[&[u8]]) -> Vec<u8> { parts.concat() }
 pub fn nested(parts: &[Vec<String>]) -> Vec<String> { parts.concat() }
 """, ["radio", "mods", "move_after", "array"])
-        self.assertIn("join element", todos["byte_slices"])
+        self.assertIsNone(todos["byte_slices"])
         self.assertIn("join element", todos["nested"])
 
     def test_qualified_calls_and_explicit_borrows(self):
@@ -145,7 +145,7 @@ pub fn shared(n: u32) -> u32 {
 pub fn bytes(parts: &[Vec<u8>]) -> Vec<u8> { <[Vec<u8>]>::concat(parts) }
 pub fn path(p: &std::path::Path) -> std::path::PathBuf { std::path::Path::join(p, "x") }
 """, ["qualified", "shared"])
-        self.assertIn("join element", todos["bytes"])
+        self.assertIsNone(todos["bytes"])
         self.assertEqual(todos["path"], None if os.name == "posix" else "join receiver")
 
     def test_boxed_and_nested_views(self):
@@ -172,7 +172,7 @@ pub fn boxed_text(parts: &[Box<str>]) -> String { parts.join("!") }
 pub fn boxed_bytes(parts: Box<[Vec<u8>]>) -> Vec<u8> { parts.join(&0) }
 """, ["box_case", "vec_slice", "borrowed"])
         self.assertIsNone(todos["boxed_text"])
-        self.assertIn("join element", todos["boxed_bytes"])
+        self.assertIsNone(todos["boxed_bytes"])
 
     def test_borrowed_and_owned_cow(self):
         todos = self.verify(r"""
@@ -213,7 +213,7 @@ pub fn borrowed(n: u32) -> u32 {
 }
 pub fn bytes(v: &[&[u8]]) -> Vec<u8> { v[0..=1].concat() }
 """, ["bounds", "borrowed"])
-        self.assertIn("join element", todos["bytes"])
+        self.assertIsNone(todos["bytes"])
 
     def test_stored_string_views(self):
         todos = self.verify(r"""
@@ -337,5 +337,5 @@ impl std::ops::Deref for Wrapper {
 }
 pub fn custom(parts: Box<Wrapper>) -> String { parts.join(",") }
 """, ["array", "vector", "temporary_box"])
-        self.assertIn("join element", todos["bytes"])
+        self.assertIsNone(todos["bytes"])
         self.assertIn("join receiver", todos["custom"])

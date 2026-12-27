@@ -376,7 +376,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !owner.is_slice() {
             return Some(Err("join receiver".into()));
         }
-        Some(self.join_text(receiver, sep))
+        Some(self.join_text(call, receiver, sep))
     }
 
     // The standard AsRef<OsStr> for str and String preserves UTF-8 bytes.
@@ -745,8 +745,166 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    fn join_text(&mut self, receiver: &'tcx Expr<'tcx>, sep: Option<&'tcx Expr<'tcx>>) -> Code {
+    fn scalar_sequence_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty = ty.peel_refs();
+        let element = match ty.kind() {
+            ty::Slice(element) | ty::Array(element, _) => *element,
+            ty::Adt(def, args)
+                if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    && self.program.types.global_allocator(args) =>
+            {
+                args.type_at(0)
+            }
+            _ => return None,
+        };
+        (element.is_numeric() && !wide_int(element) || element.is_bool() || element.is_char())
+            .then_some(element)
+    }
+
+    // join/concat over sequences of scalar Copy elements clones each element
+    // exactly once, in receiver order, with the separator between parts.
+    // Indexing keeps the input sequences shared, so no container is moved.
+    fn join_sequence(
+        &mut self,
+        call: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        sep: Option<&'tcx Expr<'tcx>>,
+        item: Ty<'tcx>,
+        element: Ty<'tcx>,
+    ) -> Code {
+        let ty::Adt(out_def, out_args) = self.check.expr_ty(call).kind() else {
+            return Err("join output".into());
+        };
+        if !self.tcx.is_diagnostic_item(sym::Vec, out_def.did())
+            || !self.program.types.global_allocator(out_args)
+            || out_args.type_at(0) != element
+        {
+            return Err("join output".into());
+        }
+        let scalar_separator = sep.is_some_and(|sep| {
+            self.check.expr_ty(sep).peel_refs() == element
+        });
+        if let Some(sep) = sep
+            && !scalar_separator
+            && self.scalar_sequence_element(self.check.expr_ty(sep)) != Some(element)
+        {
+            return Err("join separator".into());
+        }
+        let suffix = call.hir_id.local_id.as_u32();
+        let parts = self.unique_local(format!("baJoinParts{suffix}"));
+        let separator = self.unique_local(format!("baJoinSeparator{suffix}"));
+        let out = self.unique_local(format!("baJoinOut{suffix}"));
+        let at = self.unique_local(format!("baJoinAt{suffix}"));
+        let part_at = self.unique_local(format!("baJoinPartAt{suffix}"));
+        let sep_at = self.unique_local(format!("baJoinSepAt{suffix}"));
+        let total = self.unique_local(format!("baJoinTotal{suffix}"));
+        let total_at = self.unique_local(format!("baJoinTotalAt{suffix}"));
+        let element_ty = self.ty(element)?;
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let Ok(layout) = self.tcx.layout_of(env.as_query_input(element)) else {
+            return Err("join element layout".into());
+        };
+        let pointer_bits = self.tcx.data_layout.pointer_size().bits();
+        let isize_max = u64::MAX >> (65 - pointer_bits);
+        let size = layout.size.bytes();
+        if size == 0 {
+            return Err("join element layout".into());
+        }
+        let max_len = isize_max / size;
+        let mut lines = vec![format!("let {parts} = {}", self.join_parts(receiver, item)?)];
+        if let Some(sep) = sep {
+            if scalar_separator {
+                lines.push(format!(
+                    "let {separator}: {element_ty} = {}",
+                    self.expr(sep)?
+                ));
+            } else {
+                lines.push(format!("let {separator} = {}", self.expr(sep)?));
+            }
+        }
+        // Capacity overflow is part of the observable vector contract. The
+        // scalar data itself is inert, so this cheap length pass preserves the
+        // panic without cloning or allocating huge inputs.
+        lines.push(format!("let {total}: u64 = 0"));
+        lines.push(format!("let {total_at}: u64 = 0"));
+        let mut total_steps = vec![
+            format!("assert {parts}[{total_at}].len() <= {max_len}u64 - {total}"),
+            format!("{total} += {parts}[{total_at}].len()"),
+        ];
+        if sep.is_some() {
+            let separator_steps = if scalar_separator {
+                vec![
+                    format!("assert 1u64 <= {max_len}u64 - {total}"),
+                    format!("{total} += 1u64"),
+                ]
+            } else {
+                vec![
+                    format!("assert {separator}.len() <= {max_len}u64 - {total}"),
+                    format!("{total} += {separator}.len()"),
+                ]
+            };
+            total_steps.push(format!(
+                "if {total_at} != 0 {}",
+                block(&separator_steps)
+            ));
+        }
+        total_steps.push(format!("{total_at} += 1"));
+        lines.push(format!(
+            "while {total_at} < {parts}.len() {}",
+            block(&total_steps)
+        ));
+        lines.push(format!("let {out}: Vec<{element_ty}> = []"));
+        lines.push(format!("let {at}: u64 = 0"));
+        let mut steps = Vec::new();
+        if sep.is_some() {
+            let separator_copy = if scalar_separator {
+                vec![format!("{out}.push({separator}.clone())")]
+            } else {
+                vec![
+                    format!("let {sep_at}: u64 = 0"),
+                    format!(
+                        "while {sep_at} < {separator}.len() {}",
+                        block(&[
+                            format!("{out}.push({separator}[{sep_at}].clone())"),
+                            format!("{sep_at} += 1"),
+                        ])
+                    ),
+                ]
+            };
+            steps.push(format!(
+                "if {at} != 0 {}",
+                block(&separator_copy)
+            ));
+        }
+        steps.extend([
+            format!("let {part_at}: u64 = 0"),
+            format!(
+                "while {part_at} < {parts}[{at}].len() {}",
+                block(&[
+                    format!("{out}.push({parts}[{at}][{part_at}].clone())"),
+                    format!("{part_at} += 1"),
+                ])
+            ),
+            format!("{at} += 1"),
+        ]);
+        lines.push(format!("while {at} < {parts}.len() {}", block(&steps)));
+        lines.push(out);
+        Ok(block(&lines))
+    }
+
+    fn join_text(
+        &mut self,
+        call: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        sep: Option<&'tcx Expr<'tcx>>,
+    ) -> Code {
         let item = self.join_element(receiver).ok_or("join receiver")?;
+        if !self.join_text_type(item.peel_refs())
+            && !crate::types::cow_str(self.tcx, item)
+            && let Some(element) = self.scalar_sequence_element(item)
+        {
+            return self.join_sequence(call, receiver, sep, item, element);
+        }
         let cow_items = crate::types::cow_str(self.tcx, item);
         let helper = if cow_items {
             "baJoinCowText"
@@ -6118,8 +6276,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             let Some((tokens, ctors, values)) = self.fmt_parse_write(template) else {
                 return Err("fmt format shape".into());
             };
-            if stream.is_some() && values.values.iter().any(|arg| {
+            if stream.is_some() && values.values.iter().enumerate().any(|(index, arg)| {
                 let ty = self.check.expr_ty_adjusted(arg).peel_refs();
+                if matches!(ty.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) {
+                    return ctors.iter().zip(&values.field_by_ctor).any(|(ctor, &field)| {
+                        field == index && !matches!(ctor, FmtCtor::Debug | FmtCtor::LowerExp | FmtCtor::UpperExp)
+                    });
+                }
                 !(ty.is_integral() || ty.is_bool() || ty.is_char() || ty.is_str()
                     || ty.ty_adt_def().is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::String)))
             }) {
