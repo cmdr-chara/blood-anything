@@ -3970,6 +3970,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             ty::Adt(..) if debug => {
                 if self.fmt_debug_sequence_element(ty).is_some()
                     || self.program.types.slice_iter_element(ty).is_some()
+                    || self.program.types.integer_range(ty)
                     || self.program.types.shared_text(ty)
                 {
                     return self.fmt_debug_push_typed(buf, ty, value, lines);
@@ -4288,6 +4289,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         if !matches!(ty.kind(), ty::Bool | ty::Char | ty::Str | ty::Int(_) | ty::Uint(_))
             && !matches!(ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
             && !self.program.types.tree_map(ty)
+            && !self.program.types.integer_range(ty)
             && self.fmt_debug_sequence_element(ty).is_none()
         {
             return Err("fmt forward".into());
@@ -4309,6 +4311,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         let ty = self.check.expr_ty(arg).peel_refs();
         if matches!(ty.kind(), ty::Param(_))
             || self.program.types.slice_iter_element(ty).is_some()
+            || self.program.types.integer_range(ty)
             || self.program.types.shared_text(ty)
         {
             let text = self.expr(arg)?;
@@ -4552,6 +4555,17 @@ let {pair} = {value}[{at}].clone()
                 };
                 lines.push(format!("std.text.{push}(mut {buf}, {conv})"));
                 return Ok(());
+            }
+            ty::Adt(_, args) if self.program.types.integer_range(ty) => {
+                // Range Debug prints both current bounds even after exhaustion.
+                // Bind the pair once before projecting the two integer fields.
+                let range = self.unique_local(format!("baFmtRange{}", lines.len()));
+                let pair = self.ty(ty)?;
+                lines.push(format!("let {range}: {pair} = {value}"));
+                let bound = args.type_at(0);
+                self.fmt_debug_push_typed(buf, bound, format!("{range}.0"), lines)?;
+                lines.push(format!("{buf}.push(\"..\")"));
+                self.fmt_debug_push_typed(buf, bound, format!("{range}.1"), lines)
             }
             ty::Adt(def, args) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option) => {
                 let inner_ty = args.type_at(0);
