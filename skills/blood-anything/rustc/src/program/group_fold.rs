@@ -11,6 +11,14 @@ enum Step {
     Aggregate,
     Reduce,
     FoldWith,
+    Fold,
+    Compare { take_greater: bool },
+}
+
+impl Step {
+    fn retains_item(self) -> bool {
+        matches!(self, Self::Reduce | Self::Compare { .. })
+    }
 }
 
 pub(crate) struct GroupFold {
@@ -20,6 +28,7 @@ pub(crate) struct GroupFold {
     key: String,
     value: String,
     output: String,
+    ordering: Option<String>,
     generic: bool,
 }
 
@@ -37,18 +46,40 @@ impl GroupFold {
         if self.generic {
             f.generics
                 .extend(["K: Copy + Eq + Hash + BaEntryKey".into(), "V: Copy".into()]);
-            if self.step != Step::Reduce {
+            if self.step == Step::Fold {
+                // Copy alone would not prove a side-effect-free Rust Clone.
+                f.generics.push("R: Copy + BaEntryKey".into());
+            } else if !self.step.retains_item() {
                 f.generics.push("R: Copy".into());
+            }
+            if self.step == Step::Fold {
+                f.owned.insert(1);
+                f.params.push(("init".into(), r.clone()));
             }
             if self.step == Step::FoldWith {
                 f.generics.push("I: Copy + BaGroupInit<K, V, R>".into());
                 f.owned.insert(1);
                 f.params.push(("init".into(), "I".into()));
             }
-            f.generics.push(format!("F: Copy + BaGroupOp<{acc}, K, V>"));
+            if self.ordering.is_some() {
+                f.generics.push("F: Copy + BaGroupCompare<K, V>".into());
+            } else {
+                f.generics.push(format!("F: Copy + BaGroupOp<{acc}, K, V>"));
+            }
             f.owned.insert(f.params.len());
             f.params.push(("operation".into(), "F".into()));
         } else {
+            if let Some(ordering) = &self.ordering {
+                f.params.push((
+                    "operation".into(),
+                    format!("fn({k}, {v}, {v}) -> {ordering}"),
+                ));
+                return;
+            }
+            if self.step == Step::Fold {
+                f.owned.insert(1);
+                f.params.push(("init".into(), r.clone()));
+            }
             if self.step == Step::FoldWith {
                 f.params
                     .push(("init".into(), format!("fn({k}, {v}) -> {r}")));
@@ -64,7 +95,9 @@ impl GroupFold {
         } else {
             "operation("
         };
-        let init = if self.generic {
+        let init = if self.step == Step::Fold {
+            "init"
+        } else if self.generic {
             "BaGroupInit.start(mut init, key, value)"
         } else {
             "init(key, value)"
@@ -83,7 +116,30 @@ impl GroupFold {
         }}
         result.insert(move key, move next)"
             ),
-            Step::FoldWith => format!(
+            Step::Compare { take_greater } => {
+                let compare = if self.generic {
+                    "BaGroupCompare.compare(mut operation, "
+                } else {
+                    "operation("
+                };
+                let (greater, other) = if take_greater {
+                    ("old", "value")
+                } else {
+                    ("value", "old")
+                };
+                format!(
+                    "let next = match acc {{
+            .Some(old) => match {compare}key, old, value) {{
+                .Less => {other},
+                .Equal => {other},
+                .Greater => {greater}
+            }},
+            .None => value
+        }}
+        result.insert(move key, move next)"
+                )
+            }
+            Step::FoldWith | Step::Fold => format!(
                 "let old = match acc {{
             .Some(previous) => previous,
             .None => {init}
@@ -174,9 +230,14 @@ pub(super) fn prove<'tcx>(
         return None;
     }
     let (k, v, r) = (pair[0], pair[1], args.type_at(1));
-    if step == Step::Reduce && v != r {
+    if step.retains_item() && v != r {
         return None;
     }
+    let ordering = if matches!(step, Step::Compare { .. }) {
+        Some(types.name(tcx.lang_items().ordering_enum()?).ok()?)
+    } else {
+        None
+    };
     let generic = key.args.is_none();
     let default = tcx.generics_of(map.did()).param_at(2, tcx);
     let random = tcx
@@ -185,10 +246,20 @@ pub(super) fn prove<'tcx>(
         .skip_normalization();
     let (key_name, value, output, receiver) = if generic {
         let mut inputs = vec![stream, state, k, v];
-        if step != Step::Reduce {
+        if !step.retains_item() {
             inputs.push(r);
         }
-        inputs.extend_from_slice(callbacks);
+        if step == Step::Fold {
+            let &[initial, op] = callbacks else {
+                return None;
+            };
+            if initial != r {
+                return None;
+            }
+            inputs.push(op);
+        } else {
+            inputs.extend_from_slice(callbacks);
+        }
         if inputs.iter().any(|t| !matches!(t.kind(), ty::Param(_)))
             || inputs.iter().collect::<HashSet<_>>().len() != inputs.len()
             || inputs.len() != tcx.generics_of(key.id).count()
@@ -203,6 +274,15 @@ pub(super) fn prove<'tcx>(
         );
         declare_entry_key(types);
         let mut decls = types.witness_declarations.borrow_mut();
+        if let Some(ordering) = &ordering {
+            decls.entry("BaGroupCompare".into()).or_insert_with(|| {
+                format!(
+                    "pub trait BaGroupCompare<K, V> {{
+    fn compare(mut operation: Self, key: K, left: V, right: V) -> {ordering}
+}}"
+                )
+            });
+        }
         decls.entry("BaGroupOp".into()).or_insert_with(|| {
             "pub trait BaGroupOp<A, K, V> {
     fn apply(mut operation: Self, acc: A, key: K, value: V) -> A
@@ -220,7 +300,7 @@ pub(super) fn prove<'tcx>(
         (
             "K".into(),
             "V".into(),
-            if step == Step::Reduce {
+            if step.retains_item() {
                 "V".into()
             } else {
                 "R".into()
@@ -256,6 +336,7 @@ pub(super) fn prove<'tcx>(
         key: key_name,
         value,
         output,
+        ordering,
         generic,
     })
 }
@@ -274,7 +355,16 @@ fn checked_pointers<'tcx>(
         return false;
     };
     let shared = |arg: Ty<'tcx>, t| matches!(arg.kind(), ty::Ref(_, inner, hir::Mutability::Not) if *inner == t);
-    if step == Step::FoldWith {
+    if step == Step::Fold {
+        if init != [result]
+            || !matches!(
+                result.kind(),
+                ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_)
+            )
+        {
+            return false;
+        }
+    } else if step == Step::FoldWith {
         let &[f] = init else { return false };
         if !matches!(f.kind(), ty::FnPtr(..)) {
             return false;
@@ -295,6 +385,15 @@ fn checked_pointers<'tcx>(
     let &[acc, k, v] = sig.inputs() else {
         return false;
     };
+    if matches!(step, Step::Compare { .. }) {
+        return shared(acc, key)
+            && shared(k, value)
+            && shared(v, value)
+            && sig
+                .output()
+                .ty_adt_def()
+                .is_some_and(|a| Some(a.did()) == tcx.lang_items().ordering_enum());
+    }
     if sig.output() != acc || !shared(k, key) || v != value {
         return false;
     }
@@ -324,7 +423,7 @@ impl<'tcx> Proof<'tcx> {
         let op = by_value(operation.pat)?;
         let local = |e| local_path_binding(check, e);
         if let Some(tail) = direct_tail(body.value) {
-            let E::MethodCall(_, recv, [action], _) = tail.kind else {
+            let E::MethodCall(_, recv, args, _) = tail.kind else {
                 return None;
             };
             let target = check.type_dependent_def_id(tail.hir_id)?;
@@ -336,9 +435,32 @@ impl<'tcx> Proof<'tcx> {
             {
                 return None;
             }
-            return match self.method(target, depth - 1)? {
-                Step::Reduce if init.is_empty() && local(action) == Some(op) => Some(Step::Reduce),
-                Step::Aggregate => self.adapter(check, action, op, init),
+            return match (self.method(target, depth - 1)?, args) {
+                (Step::Reduce, [action]) if init.is_empty() && local(action) == Some(op) => {
+                    Some(Step::Reduce)
+                }
+                (Step::Reduce, [action]) if init.is_empty() => self.compare(check, action, op),
+                (Step::FoldWith, [create, action]) if local(action) == Some(op) => {
+                    let [initial] = init else { return None };
+                    let E::Closure(c) = create.kind else {
+                        return None;
+                    };
+                    let body = tcx.hir_body(c.body);
+                    let E::MethodCall(_, value, [], _) = body.value.kind else {
+                        return None;
+                    };
+                    let method = check.type_dependent_def_id(body.value.hir_id)?;
+                    (body.params.len() == 2
+                        && body
+                            .params
+                            .iter()
+                            .all(|p| matches!(p.pat.kind, PatKind::Wild))
+                        && local(value) == Some(by_value(initial.pat)?)
+                        && tcx.is_lang_item(tcx.trait_of_assoc(method)?, crate::LangItem::Clone)
+                        && tcx.item_name(method).as_str() == "clone")
+                        .then_some(Step::Fold)
+                }
+                (Step::Aggregate, [action]) => self.adapter(check, action, op, init),
                 _ => None,
             };
         }
@@ -449,6 +571,66 @@ impl<'tcx> Proof<'tcx> {
             .and_then(|method| self.tcx.trait_of_assoc(method))
             .and_then(|tr| self.tcx.fn_trait_kind_from_def_id(tr))
             .is_some_and(|kind| matches!(kind, ty::ClosureKind::Fn | ty::ClosureKind::FnMut))
+    }
+
+    fn compare(
+        &self,
+        check: &TypeckResults<'tcx>,
+        action: &Expr<'tcx>,
+        op: hir::HirId,
+    ) -> Option<Step> {
+        let E::Closure(c) = action.kind else {
+            return None;
+        };
+        let body = self.tcx.hir_body(c.body);
+        let [old, key, value] = body.params else {
+            return None;
+        };
+        let (old, key, value) = (by_value(old.pat)?, by_value(key.pat)?, by_value(value.pat)?);
+        let E::Match(input, [other, greater], hir::MatchSource::Normal) = body.value.kind else {
+            return None;
+        };
+        let E::Call(fun, [k, left, right]) = input.kind else {
+            return None;
+        };
+        let local = |e| local_path_binding(check, e);
+        if !self.callback(check, input)
+            || local(fun) != Some(op)
+            || local(k) != Some(key)
+            || borrowed(check, left) != Some(old)
+            || borrowed(check, right) != Some(value)
+            || other.guard.is_some()
+            || greater.guard.is_some()
+        {
+            return None;
+        }
+        let PatKind::Or([less, equal]) = other.pat.kind else {
+            return None;
+        };
+        let ordering = self.tcx.lang_items().ordering_enum()?;
+        for (pat, name) in [(less, "Less"), (equal, "Equal"), (greater.pat, "Greater")] {
+            let PatKind::Expr(e) = pat.kind else {
+                return None;
+            };
+            let hir::PatExprKind::Path(ref path) = e.kind else {
+                return None;
+            };
+            let Res::Def(DefKind::Ctor(..), ctor) = check.qpath_res(path, e.hir_id) else {
+                return None;
+            };
+            let variant = self.tcx.parent(ctor);
+            if self.tcx.parent(variant) != ordering || self.tcx.item_name(variant).as_str() != name
+            {
+                return None;
+            }
+        }
+        let pair = (local(greater.body)?, local(other.body)?);
+        if pair != (old, value) && pair != (value, old) {
+            return None;
+        }
+        Some(Step::Compare {
+            take_greater: pair.0 == old,
+        })
     }
 
     fn adapter(

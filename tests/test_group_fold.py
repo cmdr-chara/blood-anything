@@ -41,6 +41,24 @@ where I: Iterator<Item=(K, V)>, S: BuildHasher, K: Hash + Eq {
     where F: FnMut(V, &K, V) -> V {
         self.combine(f)
     }
+    pub fn seeded<F, R: Clone>(self, seed: R, f: F) -> HashMap<K, R, S>
+    where F: FnMut(R, &K, V) -> R {
+        self.initialize(|_, _| seed.clone(), f)
+    }
+    pub fn larger<F>(self, mut cmp: F) -> HashMap<K, V, S>
+    where F: FnMut(&K, &V, &V) -> std::cmp::Ordering {
+        self.combine(|a, k, v| match cmp(k, &a, &v) {
+            std::cmp::Ordering::Less | std::cmp::Ordering::Equal => v,
+            std::cmp::Ordering::Greater => a,
+        })
+    }
+    pub fn smaller<F>(self, mut cmp: F) -> HashMap<K, V, S>
+    where F: FnMut(&K, &V, &V) -> std::cmp::Ordering {
+        self.combine(|a, k, v| match cmp(k, &a, &v) {
+            std::cmp::Ordering::Less | std::cmp::Ordering::Equal => a,
+            std::cmp::Ordering::Greater => v,
+        })
+    }
     pub fn initialize<J, F, R>(self, mut init: J, mut op: F) -> HashMap<K, R, S>
     where J: FnMut(&K, &V) -> R, F: FnMut(R, &K, V) -> R {
         self.accumulate(|a,k,v| {
@@ -64,6 +82,18 @@ pub fn error(b: Input, f: fn(Option<Answer>, &i32, i32) -> Option<Answer>) -> Ha
 pub fn combine_call(b: Input, f: Merge) -> HashMap<i32,i32> { b.combine(f) }
 pub fn alias_call(b: Input, f: Merge) -> HashMap<i32,i32> { b.alias(f) }
 pub fn init_call(b: Input, i: fn(&i32,&i32) -> i32, f: Merge) -> HashMap<i32,i32> { b.initialize(i,f) }
+type Compare = fn(&i32,&i32,&i32) -> std::cmp::Ordering;
+pub fn large_call(b: Input, f: Compare) -> HashMap<i32,i32> { b.larger(f) }
+pub fn small_call(b: Input, f: Compare) -> HashMap<i32,i32> { b.smaller(f) }
+pub fn seed_call(b: Input, init: i32, f: Merge) -> HashMap<i32,i32> { b.seeded(init,f) }
+#[derive(Copy)]
+pub struct Loud(pub i32);
+impl Clone for Loud {
+    fn clone(&self) -> Self { panic!("clone") }
+}
+pub fn noisy(b: Input, init: Loud, f: fn(Loud,&i32,i32)->Loud) -> HashMap<i32,Loud> {
+    b.seeded(init,f)
+}
 pub fn captured(b: Input, mut n: i32) -> HashMap<i32,i32> {
     b.accumulate(|a,k,v| { n += 1; update(a,k,v).map(|x| x+n) })
 }
@@ -110,6 +140,10 @@ fn main() {
     report(combine_call(input(),add));
     report(alias_call(input(),add));
     report(init_call(input(),start,add));
+    let compare: Compare = |_,a,b| (a%3).cmp(&(b%3));
+    report(large_call(input(),compare));
+    report(small_call(input(),compare));
+    report(seed_call(input(),10,add));
     report(captured(input(),0));
     let mut n = 0;
     report(input().combine(|a,k,v| { n+=1; add(a,k,v)+n }));
@@ -117,6 +151,13 @@ fn main() {
     report(input().alias(|a,k,v| { n+=1; add(a,k,v)+n }));
     let (mut i,mut n) = (0,0);
     report(input().initialize(|k,v| {i+=1; start(k,v)+i},|a,k,v| {n+=1; add(a,k,v)+n}));
+    let mut n = 0;
+    report(input().larger(|k,a,b| { n+=1; if n==2 { compare(k,b,a) } else { compare(k,a,b) } }));
+    let mut n = 0;
+    report(input().smaller(|k,a,b| { n+=1; if n==2 { compare(k,b,a) } else { compare(k,a,b) } }));
+    let mut n = 0;
+    report(input().seeded(10,|a,k,v| {n+=1; add(a,k,v)+n}));
+    assert!(std::panic::catch_unwind(|| noisy(input(), Loud(1), |x,_,_| x)).is_err());
     let answers = error(input(), |a,k,v| match v {
         0 => None,
         v if v < 0 => Some(Err(v)),
@@ -136,6 +177,17 @@ fn main() {
 """
 
 WITNESSES = """
+pub fn compareMod(key: i32, a: i32, b: i32) -> Ext_std__cmp__Ordering {
+    if a % 3 < b % 3 { .Less } else if a % 3 > b % 3 { .Greater } else { .Equal }
+}
+@derive(Copy)
+pub struct Comparator { n: i32 }
+impl BaGroupCompare<i32, i32> for Comparator {
+    fn compare(mut operation: Self, key: i32, left: i32, right: i32) -> Ext_std__cmp__Ordering {
+        operation.n = operation.n + 1
+        if operation.n == 2 { compareMod(key, right, left) } else { compareMod(key, left, right) }
+    }
+}
 @derive(Copy)
 pub struct Counter { n: i32 }
 
@@ -222,7 +274,7 @@ class GroupFoldTest(unittest.TestCase):
                 ["cargo", f"+{TOOLCHAIN}", "run", "--quiet"], cwd=root, check=True,
                 text=True, capture_output=True,
             ).stdout.split("}\n")
-            self.assertEqual(len(oracle), 9)
+            self.assertEqual(len(oracle), 15)
             out = root / "port"
             subprocess.run(
                 [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc", manifest, out],
@@ -230,7 +282,7 @@ class GroupFoldTest(unittest.TestCase):
             )
             port = out / "port.blood"
             text = port.read_text()
-            for name in ("captured", "other_key", "other_builder", "unknown", "other_iter", "guarded"):
+            for name in ("noisy", "captured", "other_key", "other_builder", "unknown", "other_iter", "guarded"):
                 self.assertIn(f"// TODO {name} at", text)
             self.assertIn("// TODO Batch::<I, S>::twice at", text)
             text += WITNESSES
@@ -243,6 +295,9 @@ class GroupFoldTest(unittest.TestCase):
                 ("combine", "combine_call", "add", "Adder", "Adder { n: 0 }"),
                 ("alias", "alias_call", "add", "Adder", "Adder { n: 0 }"),
                 ("initialize", "init_call", "start, add", "i32,Counter,Adder", "Counter { n: 0 }, Adder { n: 0 }"),
+                ("larger", "large_call", "compareMod", "Comparator", "Comparator { n: 0 }"),
+                ("smaller", "small_call", "compareMod", "Comparator", "Comparator { n: 0 }"),
+                ("seeded", "seed_call", "10i32, add", "i32,Adder", "10i32, Adder { n: 0 }"),
                 ("accumulate", "error", "checkedUpdate", None, None),
             ]):
                 generic = f"Batch_I__S__{method}"
@@ -252,7 +307,7 @@ class GroupFoldTest(unittest.TestCase):
                 text += case(caller, caller, args, expected)
                 text += case(caller + " instance", instance[1], args, expected)
                 if params:
-                    text += case(method, f"{generic}<i32,i32,{params}>", witnesses, oracle[index+4] + "}\n")
+                    text += case(method, f"{generic}<i32,i32,{params}>", witnesses, oracle[index+7] + "}\n")
             text += case(
                 "generic error", "Batch_I__S__accumulate<i32,i32,std.Result<i32,i32>,Fallible>",
                 "Fallible { n: 0 }", ANSWERS,
@@ -269,5 +324,5 @@ class GroupFoldTest(unittest.TestCase):
                 env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"), text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             )
-            self.assertIn("executed=17 passed=15 failed=2 skipped=0 refused=0", run.stdout)
+            self.assertIn("executed=26 passed=24 failed=2 skipped=0 refused=0", run.stdout)
             self.assertEqual(run.stdout.count("blood trap: assertion_failed in baport:baport.stopHere at"), 2, run.stdout)
