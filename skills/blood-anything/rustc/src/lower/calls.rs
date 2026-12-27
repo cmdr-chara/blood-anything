@@ -10093,6 +10093,36 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("{len} == 0")
             });
         }
+        if args.is_empty()
+            && matches!(name, "len" | "is_empty")
+            && self.inherent_slice_method(id, &[name])
+        {
+            let owner = self.check.expr_ty(receiver).peel_refs();
+            let direct = owner.is_array()
+                || owner.is_slice()
+                || owner
+                    .ty_adt_def()
+                    .is_some_and(|def| tcx.is_diagnostic_item(sym::Vec, def.did()));
+            if !direct && let Some(field) = self.deref_vec_field(owner, false) {
+                // The overloaded deref is proven by rustc MIR to borrow one
+                // whole Vec field, so length/emptiness of the coerced slice
+                // are exactly length/emptiness of that field.
+                let suppress = self.suppress_deref_adjust_error;
+                self.suppress_deref_adjust_error = true;
+                let base = self.exclusive_place(receiver, &mut Vec::new());
+                self.suppress_deref_adjust_error = suppress;
+                if let Ok(Some(base)) = base
+                    && self.local_field_place(receiver)
+                {
+                    let len = format!("{base}.{field}.len()");
+                    return Ok(if name == "len" {
+                        len
+                    } else {
+                        format!("{len} == 0")
+                    });
+                }
+            }
+        }
         if args.is_empty() && matches!(name, "len" | "is_empty") {
             if let Some(chunk) = self.mutable_slice_chunk(receiver) {
                 return Ok(if name == "len" {

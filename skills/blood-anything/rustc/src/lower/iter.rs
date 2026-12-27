@@ -1229,7 +1229,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Follow reference provenance through the resolved implementation. A
     // computed slice, a branch, a store or an arbitrary call can change the
     // selected elements or have effects, so none can be bypassed.
-    fn deref_vec_field(&self, owner: Ty<'tcx>, mutable: bool) -> Option<String> {
+    pub(super) fn deref_vec_field(&self, owner: Ty<'tcx>, mutable: bool) -> Option<String> {
         use rustc_middle::mir::{self, Operand, PlaceElem, Rvalue, StatementKind, TerminatorKind};
 
         let tcx = self.tcx;

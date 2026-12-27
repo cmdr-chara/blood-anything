@@ -27,6 +27,11 @@ pub fn zip_generic<T: Copy>(xs: &[T], b: &mut B<T>) {
     for (x, y) in xs.iter().zip(b.iter_mut()) { *y = *x }
 }
 
+pub fn len_generic<T>(b: &B<T>) -> usize { b.len() }
+pub fn empty_generic<T>(b: &B<T>) -> bool { b.is_empty() }
+pub fn len_u8(b: &B<u8>) -> usize { len_generic(b) }
+pub fn empty_u8(b: &B<u8>) -> bool { empty_generic(b) }
+
 pub fn zip_u8(xs: &[u8], b: &mut B<u8>) { zip_generic(xs, b) }
 
 pub fn zip_reverse<T: Copy>(xs: &[T], b: &mut B<T>) {
@@ -64,11 +69,23 @@ impl DerefMut for Effect {
 pub fn negative_effect(xs: &[u8], b: &mut Effect) {
     for (x, y) in xs.iter().zip(b.iter_mut()) { *y = *x }
 }
+pub struct SharedEffect { pub data: Vec<u8>, pub left: bool }
+impl Deref for SharedEffect {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        if self.left { &self.data[..] } else { panic!("effect") }
+    }
+}
+pub fn negative_effect_len(b: &SharedEffect) -> usize { b.len() }
 '''
 
 MAIN = r'''
 use probe::*;
 fn main() {
+    println!("len={}", len_generic(&B { data: vec![1u8, 2, 3] }));
+    println!("len_through={}", len_u8(&B { data: vec![1u8, 2, 3] }));
+    println!("empty={}", empty_generic(&B::<u8> { data: vec![] }));
+    println!("empty_through={}", empty_u8(&B::<u8> { data: vec![1u8] }));
     let mut b = B { data: vec![9u8, 9] };
     zip_generic::<u8>(&[3, 7, 11], &mut b);
     println!("normal={:?}", b.data);
@@ -114,6 +131,10 @@ class OverloadedDerefZip(unittest.TestCase):
             for line in oracle.stdout.splitlines():
                 key, value = line.split("=", 1)
                 values[key] = value.strip()
+            self.assertEqual(values["len"], "3")
+            self.assertEqual(values["len_through"], "3")
+            self.assertEqual(values["empty"], "true")
+            self.assertEqual(values["empty_through"], "false")
             self.assertEqual(values["normal"], "[3, 7]")
             self.assertEqual(values["through"], "[3, 7]")
             self.assertEqual(values["reverse"], "[4, 8]")
@@ -128,16 +149,24 @@ class OverloadedDerefZip(unittest.TestCase):
             items = {item["name"]: item for item in report["functions"]}
             for name in [
                 "zip_generic", "zip_u8", "zip_reverse", "zip_short", "copy_pix", "copy_array",
+                "len_generic", "empty_generic", "len_u8", "empty_u8",
             ]:
                 self.assertIsNone(items[name]["todo"], name)
             self.assertEqual(items["negative_manual_copy"]["todo"], "copy_from_slice element")
             self.assertEqual(items["negative_generic_copy"]["todo"], "copy_from_slice element")
             self.assertIsNotNone(items["negative_effect"]["todo"])
+            self.assertIsNotNone(items["negative_effect_len"]["todo"])
 
             (port / "overloaded_zip_oracle.blood").write_text('''
 namespace baport
 
 test "overloaded deref zip and trivial copy slices" {
+    assert len_generic<u8>(B<u8> { data: [1u8, 2u8, 3u8] }) == 3
+    assert len_u8(B<u8> { data: [1u8, 2u8, 3u8] }) == 3
+    assert len_generic__u8(B<u8> { data: [1u8, 2u8, 3u8] }) == 3
+    assert !empty_generic<u8>(B<u8> { data: [1u8] })
+    assert empty_u8(B<u8> { data: [1u8] }) == false
+    assert empty_generic__u8(B<u8> { data: [] })
     let normal = B<u8> { data: [9u8, 9u8] }
     zip_generic<u8>([3u8, 7u8, 11u8], mut normal)
     assert normal.data == [3u8, 7u8]
