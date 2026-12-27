@@ -72,3 +72,22 @@ builder=$crates/pz-bullet/src/pz/ragdoll_builder.rs
 } > "$out/pose_extracted.rs"
 grep -q 'pub struct ExtractedRagdollBuilder' "$out/pose_extracted.rs"
 grep -q 'fn create_default_skeleton(&mut self, n: usize)' "$out/pose_extracted.rs"
+
+# Extract the private radio air-time scanner and rewriter byte-for-byte. The
+# public Java-like trim/parse/format helpers stay imported from pz-radio.
+data=$crates/pz-radio/src/data.rs
+{
+    awk '
+        /^fn find_time_field\(s: &str\) -> Option<\(usize, usize, &str\)> \{/ { copy = 1 }
+        copy { print }
+        copy && /^}/ { exit }
+    ' "$data"
+    echo
+    awk '
+        /^fn check_for_custom_air_timer\(line: &str, radio_line: &mut RadioLine\) -> String \{/ { copy = 1 }
+        copy { print }
+        copy && /^}/ { exit }
+    ' "$data"
+} > "$out/air_timer_extracted.rs"
+grep -q 'fn find_time_field(s: &str)' "$out/air_timer_extracted.rs"
+grep -q 'fn check_for_custom_air_timer(line: &str, radio_line: &mut RadioLine)' "$out/air_timer_extracted.rs"
