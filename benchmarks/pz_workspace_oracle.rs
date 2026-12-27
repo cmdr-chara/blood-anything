@@ -3658,6 +3658,7 @@ mod pz_text_case;
 mod pz_client_spawn;
 mod pz_audio_guid;
 mod pz_path_filters;
+mod pz_char_patterns;
 #[path = "pz_worldmap.rs"]
 mod worldmap_probe;
 
@@ -4601,6 +4602,7 @@ fn main() -> std::io::Result<()> {
     pz_client_spawn::generate(output)?;
     pz_audio_guid::generate(output)?;
     pz_path_filters::generate(output)?;
+    pz_char_patterns::generate(output)?;
     worldmap_probe::generate(output)?;
     optional_vectors(output)?;
     cached_revision(output)?;

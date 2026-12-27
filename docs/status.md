@@ -93,6 +93,7 @@ sh benchmarks/pz_text_case.sh "$pz_crates" "$oracle_dir/src"
 sh benchmarks/pz_client_spawn.sh "$pz_crates" "$oracle_dir/src"
 sh benchmarks/pz_audio_guid.sh "$pz_crates" "$oracle_dir/src"
 sh benchmarks/pz_gamepads_lines.sh "$pz_crates" "$oracle_dir/src"
+sh benchmarks/pz_char_patterns.sh "$pz_crates" "$oracle_dir/src"
 for f in bytes util pool path request; do
     sed '/^\/\/!/d' "$pz_crates/pz-pathfind/src/$f.rs" > "$oracle_dir/src/pathfind_$f.rs"
 done
