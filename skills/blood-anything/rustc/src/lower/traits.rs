@@ -2521,6 +2521,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("argument changed by a later argument".into());
         }
         let mut lowered: Vec<Option<String>> = vec![None; args.len()];
+        let mut copied_elements = HashSet::new();
         let mut view_binding = None;
         if site_override.is_none()
             && let Some((reader, target)) = self.projected_deref_read(e)
@@ -2551,7 +2552,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 while let E::Use(inner, _) | E::DropTemps(inner) = function_arg.kind {
                     function_arg = inner;
                 }
-                lowered[index] = Some(if raw_writer && index == 1 {
+                lowered[index] = Some(if payload.is_none()
+                    && !sig.inputs()[index].is_ref()
+                    && let Some(value) = self.projected_slice_index(arg, None)?
+                {
+                    // The index witness already returned an owned copy.
+                    // Dispatching Clone here would add observable Rust effects.
+                    copied_elements.insert(index);
+                    value
+                } else if raw_writer && index == 1 {
                     let source = self
                         .byte_raw_pointer_source(arg, hir::Mutability::Mut)
                         .ok_or("raw byte buffer provenance")?;
@@ -2903,7 +2912,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .is_some_and(|id| self.slice_owners.contains(&id));
             let dereferenced = matches!(arg.kind, E::Unary(UnOp::Deref, inner)
                 if self.check.expr_ty(inner).is_ref());
-            let copy_place = dereferenced || (!temporary_operand && !owned_root && !slice_owner);
+            let copy_place = !copied_elements.contains(&index)
+                && (dereferenced || (!temporary_operand && !owned_root && !slice_owner));
             if call_mode == "move "
                 && copy_place
                 && matches!(site_ty.kind(), ty::Param(_))

@@ -46,6 +46,183 @@ impl<'tcx> Visitor<'tcx> for Uses {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // Concrete callers must resolve the dependency method themselves.
+    // The associated element may occur only inside the body, not in
+    // the signature. Scan the typed subscripts independently of worklist order.
+    pub(super) fn indexed_slice_owner(
+        &self,
+        target: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        actual: Ty<'tcx>,
+    ) -> bool {
+        let Some(body) = self.tcx.hir_maybe_body_owned_by(target.expect_local()) else {
+            return false;
+        };
+        let check = self.tcx.typeck_body(body.id());
+        check.node_types().items().any(|(local_id, ty)| {
+            let ty::Alias(_, item) = ty.kind() else {
+                return false;
+            };
+            let ty::AliasTyKind::Projection { def_id } = item.kind else {
+                return false;
+            };
+            if def_id.is_local()
+                || item.args.len() != 1
+                || !matches!(item.args.type_at(0).kind(), ty::Param(p)
+                    if args.get(p.index as usize).and_then(|arg| arg.as_type()) == Some(actual))
+            {
+                return false;
+            }
+            let id = hir::HirId {
+                owner: check.hir_owner,
+                local_id,
+            };
+            let hir::Node::Expr(Expr {
+                kind: E::Index(base, index, _),
+                ..
+            }) = self.tcx.hir_node(id)
+            else {
+                return false;
+            };
+            matches!(base.kind, E::MethodCall(_, _, [], _))
+                && check.expr_ty(index) == self.tcx.types.usize
+                && check.type_dependent_def_id(id).is_none()
+                && matches!(check.expr_ty(base).kind(), ty::Ref(_, slice, _)
+                    if matches!(slice.kind(), ty::Slice(element) if element == ty))
+                && check
+                    .type_dependent_def_id(base.hir_id)
+                    .and_then(|method| self.tcx.trait_of_assoc(method))
+                    == Some(self.tcx.parent(def_id))
+        })
+    }
+
+    // Fuse a dependency's slice borrow with a single builtin subscript.
+    // The witness copies one element out or writes it in place, so neither
+    // a generic view nor a mutable loan crosses the operation boundary.
+    pub(super) fn projected_slice_index(
+        &mut self,
+        place: &'tcx Expr<'tcx>,
+        rhs: Option<&'tcx Expr<'tcx>>,
+    ) -> Result<Option<String>, String> {
+        let E::Index(base, index, _) = place.kind else {
+            return Ok(None);
+        };
+        let E::MethodCall(_, receiver, [], _) = base.kind else {
+            return Ok(None);
+        };
+        let Some(method) = self.check.type_dependent_def_id(base.hir_id) else {
+            return Ok(None);
+        };
+        let tcx = self.tcx;
+        let Some(owner) = tcx.trait_of_assoc(method) else {
+            return Ok(None);
+        };
+        let element = self.check.raw.expr_ty(place);
+        let ty::Alias(_, item) = element.kind() else {
+            return Ok(None);
+        };
+        let ty::AliasTyKind::Projection { def_id } = item.kind else {
+            return Ok(None);
+        };
+        let source = item.args.type_at(0);
+        let ty::Param(param) = *source.kind() else {
+            return Ok(None);
+        };
+        let mode = if rhs.is_some() {
+            hir::Mutability::Mut
+        } else {
+            hir::Mutability::Not
+        };
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        if owner.is_local()
+            || self.check.type_dependent_def_id(place.hir_id).is_some()
+            || !self.check.expr_adjustments(place).is_empty()
+            || tcx.parent(def_id) != owner
+            || item.args.len() != 1
+            || tcx.generics_of(method).count() != 1
+            || self.check.raw.node_args(base.hir_id).type_at(0) != source
+            || !self.trait_bound_proven(owner, source)
+            || track_caller(tcx, method)
+            || !tcx.type_is_copy_modulo_regions(env, source)
+            || !tcx.type_is_copy_modulo_regions(env, element)
+            || !self.builtin_index(base, index)
+            || self.expr_local(receiver).is_none()
+            || self.check.raw.expr_ty(receiver).peel_refs() != source
+            || !matches!(self.check.raw.expr_ty(base).kind(), ty::Ref(_, slice, m)
+                if *m == mode && matches!(slice.kind(), ty::Slice(t) if *t == element))
+        {
+            return Ok(None);
+        }
+        let sig = tcx
+            .fn_sig(method)
+            .instantiate_identity()
+            .skip_normalization()
+            .skip_binder();
+        if sig.safety().is_unsafe()
+            || !matches!((sig.inputs(), sig.output().kind()),
+                ([input], ty::Ref(out, _, _)) if matches!(input.kind(),
+                    ty::Ref(region, t, m) if *m == mode && t.is_param(0) && region == out))
+        {
+            return Ok(None);
+        }
+        // The slice method precedes the index in Rust. Only an inert
+        // subscript may move across the dispatch into the witness.
+        if !(self.fixed_local(index) || matches!(index.kind, E::Lit(_))) {
+            return Err("effectful projected slice index".into());
+        }
+        // Concrete reads already go through the regular MIR call lowering.
+        if self.key.args.is_some() && rhs.is_none() {
+            return Ok(None);
+        }
+        let name = format!(
+            "BaIndex_{}_{}",
+            crate::types::trait_name(tcx, owner),
+            ident(tcx.item_name(method))
+        );
+        let parameter = type_param_name(param.name, param.index);
+        let actual = self.check.expr_ty(place);
+        let rendered = self.ty(actual)?;
+        let at = self.expr(index)?;
+        let (operation, code) = if let Some(rhs) = rhs {
+            // Rust evaluates the RHS before borrowing the assignment target.
+            let value = self.unique_local(format!("baAssigned{}", place.hir_id.local_id.as_u32()));
+            let mut lines = vec![format!("let {value}: {rendered} = {}", self.value(rhs)?)];
+            let target = self
+                .exclusive_place(receiver, &mut lines)?
+                .ok_or("projected slice owner")?;
+            if self.key.args.is_some() {
+                let (implementation, args) =
+                    self.resolved(method, self.check.node_args(base.hir_id));
+                if implementation == method || !actual.is_primitive() || wide_int(actual) {
+                    return Err("unproven specialized slice operation".into());
+                }
+                let field = self.mir_mut_slice_place(implementation, args, target)?;
+                lines.push(format!("{field}[{at}] = {value}"));
+                return Ok(Some(block(&lines)));
+            }
+            self.guard_effects += 1;
+            self.storable.insert(parameter.clone());
+            lines.push(format!("{name}.put(mut {target}, {at}, move {value})"));
+            (
+                "fn put(mut arg0: Self, at: u64, move value: T) -> ()",
+                block(&lines),
+            )
+        } else {
+            let source = self.expr(receiver)?;
+            (
+                "fn get(arg0: Self, at: u64) -> T from {}",
+                format!("{name}.get({source}, {at})"),
+            )
+        };
+        self.owned_slice_bounds
+            .insert((parameter, format!("{name}<{rendered}>")));
+        self.program.types.witness_declarations.borrow_mut().insert(
+            name.clone(),
+            format!("pub trait {name}<T> {{ {operation} }}"),
+        );
+        Ok(Some(code))
+    }
+
     pub(super) fn projected_slice_scope(
         &mut self,
         b: &'tcx hir::Block<'tcx>,

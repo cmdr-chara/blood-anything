@@ -11448,6 +11448,9 @@ let {pair} = {value}[{at}].clone()
                 Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
             }
             E::Assign(x, y, _) => {
+                if let Some(code) = self.projected_slice_index(x, Some(y))? {
+                    return Ok(code);
+                }
                 if let Some(code) = self.byte_cursor_assignment(x, y)? {
                     return Ok(code);
                 }

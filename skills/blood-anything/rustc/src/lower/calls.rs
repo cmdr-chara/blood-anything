@@ -2021,7 +2021,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 !params.is_empty()
                     && params.iter().all(|p| p.as_type().is_some_and(scalar))
                     && self.program.types.is_copy(t)
-                    && projected_output.is_some_and(|output| {
+                    && (projected_output.is_some_and(|output| {
                         output.walk().filter_map(|part| part.as_type()).any(|part| {
                             let ty::Alias(_, alias) = part.kind() else { return false };
                             let ty::AliasTyKind::Projection { def_id } = alias.kind else { return false };
@@ -2029,7 +2029,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 && matches!(alias.args.type_at(0).kind(), ty::Param(param)
                                     if args.get(param.index as usize).and_then(|a| a.as_type()) == Some(t))
                         })
-                    })
+                    }) || self.indexed_slice_owner(target, args, t))
             }
             ty::Adt(def, params) if def.did().is_local() && !params.is_empty() => {
                 (params.iter().all(|p| p.as_type().is_some_and(scalar))

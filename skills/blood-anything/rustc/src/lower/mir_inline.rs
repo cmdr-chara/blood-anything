@@ -6402,6 +6402,115 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.ty(ty)
     }
 
+    // Recover an assignable place only if all the dependency does is
+    // reborrow the receiver's fields, forward a loan or unsize an array.
+    // Follow the provenance of the return local through moves and gotos.
+    pub(super) fn mir_mut_slice_place(
+        &mut self,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        receiver: String,
+    ) -> Code {
+        if !self.tcx.is_mir_available(id)
+            || track_caller(self.tcx, id)
+            || self.tcx.fn_sig(id).skip_binder().safety().is_unsafe()
+            || self.tcx.generics_of(id).count() != args.len()
+        {
+            return Err("unproven mutable slice method".into());
+        }
+        let body = self.tcx.optimized_mir(id);
+        let mut machine = MirInline {
+            lower: self,
+            body,
+            args,
+            depth: 0,
+            aliases: std::cell::RefCell::new(HashMap::new()),
+            closures: std::cell::RefCell::new(HashMap::new()),
+            closure_refs: std::cell::RefCell::new(HashMap::new()),
+            machine: true,
+            has_bounds_check: false,
+            fmt_tail: false,
+        };
+        let input = mir::Local::from_usize(1);
+        let mutable_ref = |ty: Ty<'tcx>| matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut));
+        if body.arg_count != 1
+            || !mutable_ref(machine.local_ty(input))
+            || !crate::types::mutable_slice(machine.local_ty(mir::RETURN_PLACE))
+        {
+            return Err("mutable slice signature".into());
+        }
+        machine.aliases.borrow_mut().insert(input, receiver);
+        let mut block = mir::START_BLOCK;
+        let mut seen = HashSet::new();
+        while seen.insert(block) {
+            let data = &body.basic_blocks[block];
+            for statement in &data.statements {
+                let (dest, rhs) = match &statement.kind {
+                    mir::StatementKind::Assign(pair) => &**pair,
+                    mir::StatementKind::StorageLive(local)
+                    | mir::StatementKind::StorageDead(local) => {
+                        machine.aliases.borrow_mut().remove(local);
+                        continue;
+                    }
+                    mir::StatementKind::Nop => continue,
+                    _ => return Err("mutable slice side effect".into()),
+                };
+                if !dest.projection.is_empty() || !mutable_ref(machine.local_ty(dest.local)) {
+                    return Err("mutable slice write".into());
+                }
+                let place = match rhs {
+                    mir::Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place)
+                        if let [mir::PlaceElem::Deref, fields @ ..] =
+                            place.projection.as_slice()
+                            && fields
+                                .iter()
+                                .all(|elem| matches!(elem, mir::PlaceElem::Field(..))) =>
+                    {
+                        machine.machine_place_target(*place, &HashMap::new())?
+                    }
+                    mir::Rvalue::Use(operand, _)
+                    | mir::Rvalue::Cast(
+                        mir::CastKind::PointerCoercion(ty::adjustment::PointerCoercion::Unsize, _),
+                        operand,
+                        _,
+                    ) => {
+                        let local = operand
+                            .place()
+                            .and_then(|p| p.as_local())
+                            .ok_or("slice move")?;
+                        if matches!(rhs, mir::Rvalue::Cast(..))
+                            && !matches!((machine.local_ty(local).peel_refs().kind(),
+                                machine.local_ty(dest.local).peel_refs().kind()),
+                                (ty::Array(a, _), ty::Slice(b)) if a == b)
+                        {
+                            return Err("unsupported slice coercion".into());
+                        }
+                        machine
+                            .aliases
+                            .borrow()
+                            .get(&local)
+                            .cloned()
+                            .ok_or("unknown loan")?
+                    }
+                    _ => return Err("mutable slice provenance".into()),
+                };
+                machine.aliases.borrow_mut().insert(dest.local, place);
+            }
+            match data.terminator().kind {
+                mir::TerminatorKind::Return => {
+                    return machine
+                        .aliases
+                        .borrow_mut()
+                        .remove(&mir::RETURN_PLACE)
+                        .ok_or("missing slice loan".into());
+                }
+                mir::TerminatorKind::Goto { target } => block = target,
+                _ => return Err("mutable slice control flow".into()),
+            }
+        }
+        Err("cyclic slice loan".into())
+    }
+
     // Inline a non-local mutable method by making its receiver borrow an
     // alias of the exclusive HIR place. This is the MIR-level form of the
     // mutable-loan rule: no reference value is materialised, and every write
