@@ -206,7 +206,7 @@ def rust_vec(data):
             out.append(chr(byte))
         else:
             out.append("\\x%02x" % byte)
-    return 'b"' + "".join(out) + '"' 
+    return 'b"' + "".join(out) + '"'
 
 
 @unittest.skipUnless(

@@ -216,6 +216,12 @@ pub(super) struct MutableRangeAlias {
     pub end: String,
 }
 
+impl MutableRangeAlias {
+    fn length(&self) -> String {
+        format!("({} - {})", self.end, self.start)
+    }
+}
+
 // Patterns, macro expansions and inlined closures can bind the same spelling.
 // Keep the allocation for each binding even while its value is temporarily
 // substituted in Lower::bindings.
@@ -317,6 +323,7 @@ pub struct Lower<'a, 'tcx> {
     aliases: HashMap<hir::HirId, hir::HirId>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     local_fn_closures: HashSet<hir::HirId>,
+    pub default_reductions: HashSet<(DefId, u32)>,
     byte_buffer_casts: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     byte_cursors: HashMap<hir::HirId, ByteCursor>,
     byte_const_sources: HashMap<hir::HirId, (String, String)>,
@@ -684,6 +691,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             aliases: HashMap::new(),
             local_closures: HashMap::new(),
             local_fn_closures: HashSet::new(),
+            default_reductions: HashSet::new(),
             byte_buffer_casts: HashMap::new(),
             byte_cursors,
             byte_const_sources: HashMap::new(),
@@ -1729,6 +1737,105 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let view = MutableChunkedView { source, width };
         self.mutable_array_views.insert(keys[0], view.clone());
         self.mutable_tail_views.insert(keys[1], view);
+        Ok(true)
+    }
+
+    // Destructuring split_at_mut creates two disjoint symbolic windows over
+    // the original storage. The split itself is a checked division, not a
+    // copy: writes through either part must remain writes to the owner.
+    fn mutable_split_at_binding(
+        &mut self,
+        pat: &'tcx Pat<'tcx>,
+        init: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let E::MethodCall(_, receiver, [index], _) = init.kind else {
+            return Ok(false);
+        };
+        let Some(id) = self.check.type_dependent_def_id(init.hir_id) else {
+            return Ok(false);
+        };
+        if !self.inherent_slice_method(id, &["split_at_mut"]) {
+            return Ok(false);
+        }
+        if self.check.expr_ty(index) != self.tcx.types.usize {
+            return Err("mutable split index".into());
+        }
+        let PatKind::Tuple([left, right], dots) = pat.kind else {
+            return Err("mutable split tuple".into());
+        };
+        if dots.as_opt_usize().is_some() {
+            return Err("mutable split tuple".into());
+        }
+        let mut keys = Vec::new();
+        for part in [left, right] {
+            match part.kind {
+                PatKind::Wild => keys.push(None),
+                PatKind::Binding(hir::BindingMode::NONE, key, _, None)
+                    if match self.check.instantiate(self.check.node_type(key)).kind() {
+                        ty::Ref(_, inner, hir::Mutability::Mut) => {
+                            matches!(inner.kind(), ty::Slice(_))
+                        }
+                        _ => false,
+                    } =>
+                {
+                    keys.push(Some(key));
+                }
+                _ => return Err("mutable split tuple binding".into()),
+            }
+        }
+        if keys.iter().all(Option::is_none) {
+            return Err("mutable split tuple binding".into());
+        }
+        // A symbolic window can only be rebuilt from a stable owner place.
+        // Computed receivers may have effects or borrow a temporary, so keep
+        // them conservative rather than evaluating them again at every use.
+        if !matches!(receiver.kind, E::Path(_)) {
+            return Err("computed mutable split owner".into());
+        }
+        let window = if let Some(alias) = self.mutable_range_alias(receiver) {
+            alias
+        } else {
+            let mut setup = Vec::new();
+            let Some(base) = self.exclusive_place(receiver, &mut setup)? else {
+                return Err("mutable split owner".into());
+            };
+            if !setup.is_empty() || self.contains_partial_slice(receiver) {
+                return Err("computed mutable split owner".into());
+            }
+            MutableRangeAlias { end: format!("{base}.len()"), base, start: "0u64".into() }
+        };
+        let len = window.length();
+        let MutableRangeAlias { base, start, end } = window;
+        let n = init.hir_id.local_id.as_u32();
+        let mid = self.unique_local(format!("baSplitMid{n}"));
+        lines.push(format!("let {mid}: u64 = {}", self.expr(index)?));
+        lines.push(format!("assert {mid} <= {len}"));
+        let split = if start == "0u64" {
+            mid.clone()
+        } else {
+            format!("({start} + {mid})")
+        };
+        if let Some(key) = keys[0] {
+            self.mutable_range_aliases.insert(
+                key,
+                MutableRangeAlias {
+                    base: base.clone(),
+                    start: start.clone(),
+                    end: split.clone(),
+                },
+            );
+        }
+        if let Some(key) = keys[1] {
+            self.mutable_range_aliases.insert(
+                key,
+                MutableRangeAlias {
+                    base,
+                    start: split,
+                    end,
+                },
+            );
+        }
         Ok(true)
     }
 
@@ -6960,6 +7067,104 @@ let {pair} = {value}[{at}].clone()
         Ok(tests)
     }
 
+    // Test guards only after the pattern matches. A flag keeps the emitted
+    // code linear in the number of arms and leaves break and continue bound
+    // to the enclosing Rust loop.
+    fn guarded_unit_match(
+        &mut self,
+        head: &'tcx Expr<'tcx>,
+        arms: &'tcx [hir::Arm<'tcx>],
+        subject: &str,
+    ) -> Result<Option<String>, String> {
+        fn simple_pattern(pat: &hir::Pat<'_>) -> bool {
+            match pat.kind {
+                PatKind::Wild | PatKind::Expr(_) => true,
+                PatKind::Binding(
+                    hir::BindingMode::NONE | hir::BindingMode::REF,
+                    _,
+                    _,
+                    None,
+                ) => true,
+                PatKind::Ref(inner, ..) => simple_pattern(inner),
+                PatKind::Tuple(parts, rest)
+                    if rest.as_opt_usize().is_none() =>
+                {
+                    parts.iter().all(simple_pattern)
+                }
+                PatKind::TupleStruct(_, parts, rest)
+                    if rest.as_opt_usize().is_none() =>
+                {
+                    parts.iter().all(simple_pattern)
+                }
+                _ => false,
+            }
+        }
+
+        let Some((last, earlier)) = arms.split_last() else {
+            return Ok(None);
+        };
+        if last.guard.is_some()
+            || !self.irrefutable_tuple_pattern(last.pat)
+            || earlier.iter().any(|arm| self.irrefutable_tuple_pattern(arm.pat))
+        {
+            return Ok(None);
+        }
+        let effectful_guard = arms.iter().any(|arm| {
+            arm.guard.is_some_and(|guard| {
+                let mut scan = GuardBodyScan::new(&self.check);
+                <GuardBodyScan as intravisit::Visitor>::visit_expr(&mut scan, guard);
+                scan.effect
+            })
+        });
+        let head_ty = self.check.expr_ty(head);
+        if !effectful_guard
+            || !self.program.types.snapshot_cloneable_data(head_ty)
+            || !self.tcx.lang_items().clone_fn().is_some_and(|method| {
+                !self.handwritten_clone_in_tree(head_ty, method, 0, &mut HashSet::new())
+            })
+        {
+            return Ok(None);
+        }
+        for arm in arms {
+            if !simple_pattern(arm.pat)
+                || matches!(arm.guard.map(|g| g.kind), Some(E::Let(_)))
+                || self.slice_pattern_plan(arm.pat)?.is_some()
+                || !self.mutable_pattern_rebinds(arm.pat)?.is_empty()
+            {
+                return Ok(None);
+            }
+        }
+        let serial = head.hir_id.local_id.as_u32();
+        let value = self.unique_local(format!("baGuardedSubject{serial}"));
+        let done = self.unique_local(format!("baMatched{serial}"));
+        let ty = self.ty(head_ty)?;
+        let mut lines = vec![
+            format!("let {value}: {ty} = {subject}"),
+            format!("let {done}: bool = false"),
+        ];
+        for arm in arms {
+            let mut pattern = self.arm_pattern(arm.pat)?;
+            let implicit = self.take_pattern_guards();
+            if !implicit.is_empty() {
+                pattern = format!("{pattern} if ({})", implicit.join(" && "));
+            }
+            let guard = arm.guard.map(|g| self.expr(g)).transpose()?;
+            let body = self.direct_value(arm.body)?;
+            let action = if self.irrefutable_tuple_pattern(arm.pat) {
+                format!("match {value} {{ {pattern} => {body} }}")
+            } else {
+                let selected = block(&[format!("{done} = true"), body]);
+                let guarded = match guard {
+                    Some(test) => format!("if ({test}) {selected}"),
+                    None => selected,
+                };
+                format!("match ({value}).clone() {{ {pattern} => {guarded}, _ => () }}")
+            };
+            lines.push(format!("if !{done} {{ {action} }}"));
+        }
+        Ok(Some(block(&lines)))
+    }
+
     fn irrefutable_tuple_pattern(&self, pat: &'tcx Pat<'tcx>) -> bool {
         match pat.kind {
             PatKind::Tuple(fields, rest) => {
@@ -8760,6 +8965,12 @@ let {pair} = {value}[{at}].clone()
                     if let Some(init) = local.init
                         && local.els.is_none()
                         && self.mutable_as_chunks_binding(local.pat, init)?
+                    {
+                        continue;
+                    }
+                    if let Some(init) = local.init
+                        && local.els.is_none()
+                        && self.mutable_split_at_binding(local.pat, init, &mut lines)?
                     {
                         continue;
                     }
@@ -13599,6 +13810,11 @@ let {pair} = {value}[{at}].clone()
                     }
                     return lowered;
                 }
+                if !result && loan_match.is_none() && self.check.expr_ty(e).is_unit()
+                    && let Some(code) = self.guarded_unit_match(head, arms, &subject)?
+                {
+                    return Ok(code);
+                }
                 let owned_some = match arms {
                     [first, fallback] if first.guard.is_none()
                         && fallback.guard.is_none()
@@ -14666,6 +14882,47 @@ impl<'tcx> intravisit::Visitor<'tcx> for KeyUseScan<'_, 'tcx> {
         if !self.found {
             intravisit::walk_expr(self, e);
         }
+    }
+}
+
+// Guards that call user code or an overloaded operator cannot live in a
+// pure Blood pattern guard. Type parameters are conservative: the witness
+// selected for them is not a primitive built-in.
+struct GuardBodyScan<'a, 'tcx> {
+    check: &'a Checked<'tcx>,
+    effect: bool,
+}
+
+impl<'a, 'tcx> GuardBodyScan<'a, 'tcx> {
+    fn new(check: &'a Checked<'tcx>) -> Self {
+        Self { check, effect: false }
+    }
+}
+
+impl<'tcx> intravisit::Visitor<'tcx> for GuardBodyScan<'_, 'tcx> {
+    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        match e.kind {
+            E::Call(..) | E::MethodCall(..) | E::Assign(..) | E::AssignOp(..) => {
+                self.effect = true;
+            }
+            E::Binary(_, left, right) => {
+                let generic_operand = [left, right].iter().any(|operand| {
+                    matches!(
+                        self.check.expr_ty(operand).peel_refs().kind(),
+                        ty::Param(_) | ty::Alias(..)
+                    )
+                });
+                self.effect |= generic_operand || self.check.type_dependent_def_id(e.hir_id).is_some();
+            }
+            E::Unary(_, inner) | E::Index(inner, _, _) => {
+                self.effect |= matches!(
+                    self.check.expr_ty(inner).peel_refs().kind(),
+                    ty::Param(_) | ty::Alias(..)
+                ) || self.check.type_dependent_def_id(e.hir_id).is_some();
+            }
+            _ => {}
+        }
+        intravisit::walk_expr(self, e);
     }
 }
 

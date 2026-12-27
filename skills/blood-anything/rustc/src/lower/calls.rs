@@ -2138,6 +2138,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         && def.non_enum_variant().fields.is_empty()
                         && !def.has_dtor(self.tcx))
             }
+            _ if snapshot == Some(t) && t.is_str() => true,
             _ => scalar(t),
         };
         // i128 and u128 both map to (u64, u64). A generic default method
@@ -2534,12 +2535,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || (matches!(arg.peel_refs().kind(), ty::Param(_) | ty::Alias(..))
                         && (self.trait_bound_proven(tr, arg)
                             || self.trait_bound_proven_full(target, tr, index, args)))
-                    || (arg.has_non_region_param()
-                        && !matches!(arg.peel_refs().kind(), ty::Param(_) | ty::Alias(..))
-                        && !self.program.types.imported_crates.is_empty()
-                        && (self.trait_bound_proven(tr, arg)
-                            || self.trait_bound_proven_full(target, tr, index, args))
-                        && self.register_conditional_cross_impl(tr, arg))
                     || (!function.component_ops.is_empty() && self.component_type(tr, arg).is_some())
                     || structural_trait_implementation(self.tcx, tr, arg)
                     || self.structural_fuse_forwarded(tr, arg)
@@ -4110,7 +4105,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         && let Some(imp) = self.resolve_cross_impl(owner, actual)
                     {
                         let mut impls = self.program.cross_impls.borrow_mut();
-                        let key = (owner, imp, actual);
+                        let key = (owner, imp, format!("{actual}"));
                         if !impls.contains(&key) {
                             impls.push(key);
                         }
@@ -6937,6 +6932,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             )];
             lines.push("assert false".into());
             return Ok(block(&lines));
+        }
+        // A literal-only Arguments::from_str has no lazy inputs at all. The
+        // owner type is rustc's format Arguments lang item; user functions
+        // with the same name do not satisfy that identity.
+        if tcx.is_lang_item(id, LangItem::PanicFmt)
+            && let [message] = args
+            && let E::Call(fun, [text]) = message.kind
+            && matches!(text.kind, E::Lit(lit) if matches!(lit.node, LitKind::Str(..)))
+            && let ty::FnDef(format_id, _) = *self.check.expr_ty(fun).kind()
+            && self.tcx.item_name(format_id).as_str() == "from_str"
+            && self.tcx.inherent_impl_of_assoc(format_id).is_some_and(|owner| {
+                self.tcx.type_of(owner).skip_binder().ty_adt_def().is_some_and(|def| {
+                    self.tcx.is_lang_item(def.did(), LangItem::FormatArguments)
+                })
+            })
+        {
+            return Ok("assert false".into());
         }
         // Formatting primitive scalars or text reads has no observable
         // effect; the panic payload itself is outside the supported ABI.
@@ -10991,6 +11003,56 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
+    // A zero-argument getter whose optimized MIR is exactly a copy of one
+    // field out of the receiver has no effect beyond that read. This proof is
+    // intentionally narrower than general inlining: it is only used to decide
+    // that a lazily formatted panic argument is inert.
+    fn pure_field_read_method(&self, call: &Expr<'tcx>) -> bool {
+        use rustc_middle::mir::{Operand, PlaceElem, Rvalue, StatementKind, TerminatorKind};
+
+        let Some(id) = self.check.type_dependent_def_id(call.hir_id) else {
+            return false;
+        };
+        if self.tcx.trait_of_assoc(id).is_some() {
+            return false;
+        }
+        let (target, _) = self.resolved(id, self.check.node_args(call.hir_id));
+        if !self.tcx.is_mir_available(target) {
+            return false;
+        }
+        let body = self.tcx.optimized_mir(target);
+        if body.arg_count != 1 || body.basic_blocks.len() != 1 {
+            return false;
+        }
+        let block = body.basic_blocks.iter().next().unwrap();
+        let mut field_read = false;
+        for statement in &block.statements {
+            match &statement.kind {
+                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
+                StatementKind::Assign(assign) => {
+                    let (dest, value) = &**assign;
+                    if dest.as_local() != Some(rustc_middle::mir::RETURN_PLACE) || field_read {
+                        return false;
+                    }
+                    let Rvalue::Use(Operand::Copy(place), _) = value else {
+                        return false;
+                    };
+                    if place.local.as_usize() != 1 {
+                        return false;
+                    }
+                    match place.projection.as_slice() {
+                        [PlaceElem::Deref, PlaceElem::Field(..)] | [PlaceElem::Field(..)] => {
+                            field_read = true;
+                        }
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+        field_read && matches!(block.terminator().kind, TerminatorKind::Return)
+    }
+
     // The trap cannot stand in for a call, a mutation or an earlier panic.
     // Check adjustments on every projection to exclude user-defined Deref.
     fn inert_panic_input(&self, value: &Expr<'tcx>) -> bool {
@@ -11038,12 +11100,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && self.inert_panic_input(rhs)
             }
             E::MethodCall(_, receiver, [], _) => {
-                matches!(self.check.expr_ty(receiver).peel_refs().kind(), ty::Slice(_))
+                let standard_len = matches!(self.check.expr_ty(receiver).peel_refs().kind(), ty::Slice(_))
                     && self.check.type_dependent_def_id(value.hir_id).is_some_and(|id| {
                         self.tcx.crate_name(id.krate).as_str() == "core"
                             && self.tcx.inherent_impl_of_assoc(id).is_some()
                             && self.tcx.item_name(id).as_str() == "len"
-                    })
+                    });
+                (standard_len || self.pure_field_read_method(value))
                     && self.inert_panic_input(receiver)
             }
             _ => false,
@@ -12211,21 +12274,10 @@ impl<'tcx> Lower<'_, 'tcx> {
     // The impl of `owner` for a concrete dependency type, when exactly one
     // impl in the dependency graph has that self type.
     fn resolve_cross_impl(
-        &self,
+        &mut self,
         owner: rustc_span::def_id::DefId,
         actual: rustc_middle::ty::Ty<'tcx>,
     ) -> Option<rustc_span::def_id::DefId> {
-        self.resolve_cross_impl_mapped(owner, actual).map(|(imp, _)| imp)
-    }
-
-    // The same resolution together with the substitution of the impl's own
-    // type parameters in terms of the caller's types, needed to propagate
-    // the impl's bounds into a conditional caller signature.
-    fn resolve_cross_impl_mapped(
-        &self,
-        owner: rustc_span::def_id::DefId,
-        actual: rustc_middle::ty::Ty<'tcx>,
-    ) -> Option<(rustc_span::def_id::DefId, HashMap<u32, rustc_middle::ty::Ty<'tcx>>)> {
         let erased = self.tcx.erase_and_anonymize_regions(actual);
         // This lookup has only Self, unlike external_coherent_impl_method
         // which checks the whole trait reference. A blanket impl such as
@@ -12233,9 +12285,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let candidates: Vec<_> = self
             .tcx
             .all_impls(owner)
-            .filter_map(|imp| {
+            .filter(|&imp| {
                 if imp.is_local() || self.tcx.impl_polarity(imp) != ty::ImplPolarity::Positive {
-                    return None;
+                    return false;
                 }
                 let self_ty = self.tcx.erase_and_anonymize_regions(
                     self.tcx
@@ -12243,78 +12295,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .instantiate_identity()
                         .skip_normalization(),
                 );
-                let mut map = HashMap::new();
                 if !self_ty.has_non_region_param() {
-                    return (self_ty == erased).then_some((imp, map));
+                    return self_ty == erased;
                 }
-                (matches!(self_ty.kind(), ty::Adt(..))
+                let mut map = HashMap::new();
+                matches!(self_ty.kind(), ty::Adt(..))
                     && Self::match_impl_type(self_ty, erased, &mut map)
                     && self.tcx.generics_of(imp).own_params.iter().all(|param| {
                         matches!(param.kind, ty::GenericParamDefKind::Lifetime)
                             || map.contains_key(&param.index)
-                    }))
-                .then_some((imp, map))
+                    })
             })
             .collect();
         match candidates[..] {
-            [ref only] => Some((only.0, only.1.clone())),
+            [only] => Some(only),
             _ => None,
         }
-    }
-
-
-    // A conditional implementor behind a caller type parameter cannot name a
-    // concrete witness, but rustc proves the bound holds for every caller
-    // instantiation. When the unique positive impl lives in a dependency
-    // crate the workspace interface carries its methods, so the consumer can
-    // emit the conditional witness itself. Registration fails closed: any
-    // ambiguity or local impl keeps the instantiation TODO.
-    fn register_conditional_cross_impl(
-        &self,
-        owner: rustc_span::def_id::DefId,
-        actual: rustc_middle::ty::Ty<'tcx>,
-    ) -> bool {
-        let Some((imp, map)) = self.resolve_cross_impl_mapped(owner, actual) else {
-            return false;
-        };
-        // The impl's own bounds become witness requirements of the caller:
-        // without them in the caller signature the conditional witness cannot
-        // be satisfied for a caller type parameter.
-        for clause in self.tcx.param_env(imp).caller_bounds() {
-            let Some(bound) = clause.as_trait_clause() else {
-                continue;
-            };
-            let bound = bound.skip_binder();
-            let path = self.tcx.def_path_str(bound.def_id());
-            if matches!(
-                path.as_str(),
-                "core::marker::Sized"
-                    | "std::marker::Sized"
-                    | "core::marker::MetaSized"
-                    | "std::marker::MetaSized"
-                    | "core::marker::PointeeSized"
-                    | "std::marker::PointeeSized"
-            ) {
-                continue;
-            }
-            let ty::Param(param) = bound.trait_ref.self_ty().kind() else {
-                continue;
-            };
-            if bound.trait_ref.args.len() != 1 {
-                continue;
-            }
-            if let Some(&caller_ty) = map.get(&param.index) {
-                self.propagated_refs
-                    .borrow_mut()
-                    .push(ty::TraitRef::new(self.tcx, bound.def_id(), [caller_ty]));
-            }
-        }
-        let mut impls = self.program.cross_impls.borrow_mut();
-        let key = (owner, imp, actual);
-        if !impls.contains(&key) {
-            impls.push(key);
-        }
-        true
     }
 
     fn register_std_range_iterator_impl(
@@ -12445,7 +12441,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             .map(|item| item.def_id)
     }
 
-
+    // A coercion through one immutable user Deref can use the actual resolved
+    // implementation when both the reference and the returned text are erased
+    // to owned Blood values. Only a direct shared borrow is accepted: longer
+    // coercion chains may clone or otherwise observe a different value.
     pub(super) fn overloaded_text_deref(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -13405,6 +13404,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             });
         }
         if args.is_empty() && matches!(name, "len" | "is_empty") {
+            if let Some(alias) = self.mutable_range_alias(receiver)
+                && matches!(receiver.kind, E::Path(_))
+            {
+                let len = if alias.start == "0u64" {
+                    alias.end
+                } else {
+                    format!("({} - {})", alias.end, alias.start)
+                };
+                return Ok(if name == "len" {
+                    len
+                } else {
+                    format!("{len} == 0")
+                });
+            }
             if let Some(chunk) = self.mutable_slice_chunk(receiver) {
                 return Ok(if name == "len" {
                     chunk.width
@@ -16511,6 +16524,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let base = tcx.type_of(imp).skip_binder();
                 base.ty_adt_def() == ty.ty_adt_def()
             });
+            if inherent && name == "pop_first" && args.is_empty() {
+                return self.pop_tree_set_first(receiver, ty);
+            }
             if inherent && matches!(name, "insert" | "remove" | "contains") && args.len() == 1 {
                 return self.edit_tree_set(receiver, ty, name, args);
             }
@@ -17698,6 +17714,45 @@ let {mapped}: {output_text} = {value}
             ),
             format!("{left} = move {merged}"),
         ]))
+    }
+
+    // BTreeSet::pop_first removes and returns the least element. The sorted
+    // vector stores that element at index zero; removal moves it out without
+    // cloning, so affine elements keep exactly one owner.
+    fn pop_tree_set_first(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        ty: Ty<'tcx>,
+    ) -> Code {
+        let Some(element) = self.program.types.tree_set_parts(ty) else {
+            return Err("ordered set receiver".into());
+        };
+        if !self.blood_ordered(element) || wide_int(element) {
+            return Err(format!("unsupported ordering for {element}"));
+        }
+        let mut lines = Vec::new();
+        let Some(recv) = self.exclusive_place(receiver, &mut lines)? else {
+            return Err("ordered set pop receiver".into());
+        };
+        let n = receiver.hir_id.local_id.as_u32();
+        let result = self.unique_local(format!("baSetPop{n}"));
+        let first = self.unique_local(format!("baSetFirst{n}"));
+        let element_ty = self.ty(element)?;
+        let remove_first = format!(
+            "match (try {recv}.remove(0)) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
+        );
+        lines.extend([
+            format!("let {result}: Option<{element_ty}> = .None"),
+            format!(
+                "if {recv}.len() > 0 {}",
+                block(&[
+                    format!("let {first}: {element_ty} = {remove_first}"),
+                    format!("{result} = .Some({first})"),
+                ])
+            ),
+            result,
+        ]);
+        Ok(block(&lines))
     }
 
     fn edit_tree_set(

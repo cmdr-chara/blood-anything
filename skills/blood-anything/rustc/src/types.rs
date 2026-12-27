@@ -3319,8 +3319,9 @@ impl<'tcx> Types<'tcx> {
             })
     }
 
-    // A non-Copy container storing generic fields directly can own a Vec.
-    // Nested generic declarations may themselves require Copy.
+    // An affine record can own a snapshot directly or in an optional slot.
+    // Option adds no Copy requirement to its payload. Other nested generic
+    // declarations may themselves require Copy.
     fn owns_params(&self, id: DefId) -> bool {
         let tcx = self.tcx;
         !tcx.generics_of(id)
@@ -3335,6 +3336,9 @@ impl<'tcx> Types<'tcx> {
                     .skip_normalization();
                 !ty.has_non_region_param()
                     || matches!(ty.kind(), ty::Param(_))
+                    || matches!(ty.kind(), ty::Adt(def, args)
+                        if tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                            && matches!(args.type_at(0).kind(), ty::Param(_)))
                     || matches!(
                         ty.kind(),
                         ty::Alias(_, alias)
