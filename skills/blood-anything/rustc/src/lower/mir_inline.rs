@@ -3255,10 +3255,18 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             }
             mir::TerminatorKind::Return => {
                 path.remove(&start);
-                env.get(&mir::RETURN_PLACE)
+                if let Some(result) = env
+                    .get(&mir::RETURN_PLACE)
                     .filter(|result| !Self::shape_has_address(&result.shape))
                     .cloned()
-                    .ok_or_else(|| "mir return value".into())
+                {
+                    return Ok(result);
+                }
+                let ty = self.instantiate(self.body.return_ty());
+                if ty.is_unit() {
+                    return Ok(self.value("()".into(), ty));
+                }
+                Err("mir return value".into())
             }
             mir::TerminatorKind::Unreachable => {
                 path.remove(&start);
