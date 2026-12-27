@@ -483,6 +483,25 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         }
     }
 
+    // The erased text of a trait object is only valid while the concrete
+    // implementor is being consumed by a resolved dispatch. If it reaches the
+    // inline boundary, later calls could select a different implementation.
+    fn shape_has_erased_dyn(shape: &MirShape<'tcx>) -> bool {
+        match shape {
+            MirShape::DynConcrete { .. } => true,
+            MirShape::Tuple(fields) | MirShape::Adt { fields, .. } => {
+                fields.iter().any(|field| Self::shape_has_erased_dyn(&field.shape))
+            }
+            MirShape::Closure(_, _, captures) => {
+                captures.iter().any(|capture| Self::shape_has_erased_dyn(&capture.shape))
+            }
+            MirShape::FormatArgument(value) | MirShape::FormatArgumentDebug(value) => {
+                Self::shape_has_erased_dyn(&value.shape)
+            }
+            _ => false,
+        }
+    }
+
     fn diverging(&mut self, ty: Ty<'tcx>) -> MirValue<'tcx> {
         MirValue {
             text: "assert false".into(),
@@ -2072,20 +2091,28 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         let ty::Ref(_, source_inner, hir::Mutability::Not) = operand.ty.kind() else {
                             return Err("mir unsize source".into());
                         };
-                        let ty::Slice(target_element) = target_inner.kind() else {
-                            return Err("mir unsize target".into());
-                        };
-                        match source_inner.kind() {
-                            // Shared array-to-slice unsizing is a whole-array
-                            // view. Both sides erase the shared reference in
-                            // Blood. Slice-to-slice unsizing is the identity.
-                            ty::Array(source_element, _) if source_element == target_element => {
-                                Ok(self.value(format!("(({})[..])", operand.text), target))
+                        match target_inner.kind() {
+                            ty::Slice(target_element) => match source_inner.kind() {
+                                // Shared array-to-slice unsizing is a whole-array
+                                // view. Both sides erase the shared reference in
+                                // Blood. Slice-to-slice unsizing is the identity.
+                                ty::Array(source_element, _) if source_element == target_element => {
+                                    Ok(self.value(format!("(({})[..])", operand.text), target))
+                                }
+                                ty::Slice(source_element) if source_element == target_element => {
+                                    Ok(self.value(operand.text, target))
+                                }
+                                _ => Err("mir unsupported unsize".into()),
+                            },
+                            ty::Dynamic(..) if !source_inner.has_non_region_param() => {
+                                let mut value = self.value(operand.text, target);
+                                value.shape = MirShape::DynConcrete {
+                                    object: *target_inner,
+                                    implementor: *source_inner,
+                                };
+                                Ok(value)
                             }
-                            ty::Slice(source_element) if source_element == target_element => {
-                                Ok(self.value(operand.text, target))
-                            }
-                            _ => Err("mir unsupported unsize".into()),
+                            _ => Err("mir unsize target".into()),
                         }
                     }
                     mir::CastKind::PtrToPtr
@@ -3531,8 +3558,9 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     if ty.needs_drop(self.tcx(), typing_env)
                         && !inert_init
                         && !(dest.local == mir::RETURN_PLACE
-                            && env.values().any(|v| matches!(v.shape, MirShape::FormattedText))
-                            && self.lower.program.types.cloneable_data(ty))
+                            && ((env.values().any(|v| matches!(v.shape, MirShape::FormattedText))
+                                && self.lower.program.types.cloneable_data(ty))
+                                || !env.contains_key(&dest.local)))
                         && !((self.boxed_slice(ty).is_some() || self.lower.program.types.boxed_value(ty).is_some())
                             && matches!(rvalue, mir::Rvalue::Use(mir::Operand::Copy(_), _)))
                     {
@@ -3606,9 +3634,11 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             mir::TerminatorKind::Drop { place, target, .. } => {
                 let ty = self.place_ty(*place);
                 let typing_env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
-                if ty.needs_drop(self.tcx(), typing_env) {
+                if ty.needs_drop(self.tcx(), typing_env)
+                    && self.machine_user_drop(ty, 0)
+                {
                     path.remove(&start);
-                    return Err("mir observable drop".into());
+                    return Err(format!("mir observable drop {ty}"));
                 }
                 let out = self.eval_block(*target, env, gas, path);
                 path.remove(&start);
@@ -4090,6 +4120,10 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                     } else {
                     let resolved_name = self.tcx().def_path_str(resolved);
                     let body = self.tcx().optimized_mir(resolved);
+                    let nested_fmt_tail = self.fmt_tail
+                        && inputs.len() == 2
+                        && inputs[1].text == "()"
+                        && self.fmt_protocol_shape(resolved);
                     let mut nested = MirInline {
                         lower: self.lower,
                         body,
@@ -4101,7 +4135,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                         machine: false,
                         has_bounds_check: false,
                         enum_constraints: Vec::new(),
-                        fmt_tail: false,
+                        fmt_tail: nested_fmt_tail,
                     };
                     let mut nested_env = HashMap::new();
                     for (index, input) in inputs.into_iter().enumerate() {
@@ -4109,7 +4143,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                     }
                     let mut nested_gas = 160;
                     let mut nested_path = HashSet::new();
-                    let value = nested.eval_block(
+                    let mut value = nested.eval_block(
                         mir::BasicBlock::ZERO,
                         nested_env,
                         &mut nested_gas,
@@ -4117,14 +4151,33 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                     ).map_err(|error| {
                         format!("{} in {}", error, resolved_name)
                     })?;
-                    if matches!(value.shape, MirShape::LocalTail(_)) {
-                        if !tail {
+                    let nested_checked_call = nested.has_bounds_check;
+                    drop(nested);
+                    if let MirShape::LocalTail(key) = value.shape {
+                        if tail {
+                            path.remove(&start);
+                            return Ok(value);
+                        }
+                        // A pure consumer is exact at its single MIR use: move
+                        // checking prevents duplication, and there are no effects
+                        // whose order would be erased. Fallible or effectful
+                        // consumers still have to remain the tail value.
+                        let function = &self.lower.program.functions[&key];
+                        if function.error.is_some()
+                            || !function.effects.mutable.is_empty()
+                            || !function.effects.needs.is_empty()
+                            || !function.effects.fails.is_empty()
+                        {
                             return Err("mir non-tail local consumer".into());
                         }
-                        path.remove(&start);
-                        return Ok(value);
+                        self.lower.calls.push(crate::program::Call {
+                            target: key,
+                            handles_error: false,
+                            origins: vec![None; function.params.len()],
+                        });
+                        value.shape = MirShape::Plain;
                     }
-                    checked_call = nested.has_bounds_check;
+                    checked_call = nested_checked_call;
                     value
                     }
                 };
@@ -5472,15 +5525,27 @@ else "
     }
 
     // True when dropping this type runs any user-written Drop impl. Trivial
-    // glue (Vec storage, arrays, options of plain data) is not observable.
+    // glue (owned standard containers, arrays, options of plain data) only
+    // releases memory, which Blood does not expose as an effect. Recursive
+    // types revisit themselves through those containers; the repeated type
+    // adds no new destructor beyond the occurrence already being inspected.
     fn machine_user_drop(&self, ty: Ty<'tcx>, depth: usize) -> bool {
+        self.machine_user_drop_seen(ty, depth, &[])
+    }
+
+    fn machine_user_drop_seen(&self, ty: Ty<'tcx>, depth: usize, seen: &[Ty<'tcx>]) -> bool {
         let tcx = self.tcx();
         if !ty.needs_drop(tcx, ty::TypingEnv::post_analysis(tcx, self.lower.id)) {
             return false;
         }
-        if depth > 6 {
+        if seen.contains(&ty) {
+            return false;
+        }
+        if depth > 8 {
             return true;
         }
+        let mut nested_seen = seen.to_vec();
+        nested_seen.push(ty);
         match ty.kind() {
             ty::Adt(def, args) => {
                 // Only ordinary owned allocations have an inert release.
@@ -5490,17 +5555,41 @@ else "
                 }
                 if def.is_box() || tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) {
                     return !self.lower.program.types.global_allocator(args)
-                        || self.machine_user_drop(args.type_at(0), depth + 1);
+                        || self.machine_user_drop_seen(args.type_at(0), depth + 1, &nested_seen);
+                }
+                let standard_owned_map = matches!(tcx.crate_name(def.did().krate).as_str(), "alloc" | "std")
+                    && matches!(
+                        tcx.def_path_str(def.did()).as_str(),
+                        "alloc::collections::BTreeMap"
+                            | "alloc::collections::BTreeSet"
+                            | "std::collections::BTreeMap"
+                            | "std::collections::BTreeSet"
+                    );
+                if standard_owned_map {
+                    if !self.lower.program.types.global_allocator(args) {
+                        return true;
+                    }
+                    let contents = args.types().count().saturating_sub(1);
+                    return args
+                        .types()
+                        .take(contents)
+                        .any(|element| self.machine_user_drop_seen(element, depth + 1, &nested_seen));
                 }
                 // A non-generic struct can have drop-bearing fields too.
                 def.has_dtor(tcx) || def.all_fields().any(|field| {
-                    self.machine_user_drop(field.ty(tcx, args).skip_normalization(), depth + 1)
+                    self.machine_user_drop_seen(
+                        field.ty(tcx, args).skip_normalization(),
+                        depth + 1,
+                        &nested_seen,
+                    )
                 })
             }
             ty::Tuple(elems) => elems
                 .iter()
-                .any(|elem| self.machine_user_drop(elem, depth + 1)),
-            ty::Array(elem, _) | ty::Slice(elem) => self.machine_user_drop(*elem, depth + 1),
+                .any(|elem| self.machine_user_drop_seen(elem, depth + 1, &nested_seen)),
+            ty::Array(elem, _) | ty::Slice(elem) => {
+                self.machine_user_drop_seen(*elem, depth + 1, &nested_seen)
+            }
             _ => true,
         }
     }
@@ -7423,7 +7512,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                 }
             };
-        if MirInline::shape_has_address(&result.shape) {
+        if MirInline::shape_has_address(&result.shape)
+            || MirInline::shape_has_erased_dyn(&result.shape)
+        {
             return Ok(None);
         }
         let output = self.check.expr_ty(e);

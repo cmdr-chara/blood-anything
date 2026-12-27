@@ -40,6 +40,14 @@ pub fn ba_probe_key_bool(key: &'static str) -> Result<bool, Error> {
     let de = MapKeyDeserializer { key: Cow::Borrowed(key) };
     de.deserialize_bool(BaProbeBoolVisitor)
 }
+/// Probe.
+pub fn ba_probe_unit_owned(value: Option<Value>) -> Result<(), Error> {
+    VariantAccess::unit_variant(VariantDeserializer { value })
+}
+/// Probe.
+pub fn ba_probe_unit_ref(value: Option<Value>) -> Result<(), Error> {
+    VariantAccess::unit_variant(VariantRefDeserializer { value: value.as_ref() })
+}
 
 /// Probe.
 pub struct BaProbeBoolVisitor;
@@ -84,11 +92,11 @@ impl<'de> Visitor<'de> for BaProbeStringVisitor {
 }
 '''
 
-REEXPORT = "\npub use self::de::{ba_probe_bool_owned, ba_probe_bool_ref, ba_probe_i8_ref, ba_probe_key_bool, ba_probe_string_owned};\n"
+REEXPORT = "\npub use self::de::{ba_probe_bool_owned, ba_probe_bool_ref, ba_probe_i8_ref, ba_probe_key_bool, ba_probe_string_owned, ba_probe_unit_owned, ba_probe_unit_ref};\n"
 
 ORACLE = r'''
 use serde_json::Value;
-use serde_json::value::{ba_probe_bool_owned, ba_probe_bool_ref, ba_probe_i8_ref, ba_probe_key_bool, ba_probe_string_owned};
+use serde_json::value::{ba_probe_bool_owned, ba_probe_bool_ref, ba_probe_i8_ref, ba_probe_key_bool, ba_probe_string_owned, ba_probe_unit_owned, ba_probe_unit_ref};
 fn show<T: std::fmt::Debug>(label: &str, r: Result<T, serde_json::Error>) {
     match r {
         Ok(v) => println!("{label}: ok {v:?}"),
@@ -107,6 +115,12 @@ fn main() {
     show("key_bool_true", ba_probe_key_bool("true"));
     show("key_bool_false", ba_probe_key_bool("false"));
     show("key_bool_x", ba_probe_key_bool("x"));
+    show("unit_owned_none", ba_probe_unit_owned(None));
+    show("unit_owned_null", ba_probe_unit_owned(Some(Value::Null)));
+    show("unit_owned_bool", ba_probe_unit_owned(Some(Value::Bool(true))));
+    show("unit_ref_null", ba_probe_unit_ref(Some(Value::Null)));
+    show("unit_ref_str", ba_probe_unit_ref(Some(Value::String("x".into()))));
+    show("unit_ref_seq", ba_probe_unit_ref(Some(Value::Array(Vec::new()))));
 }
 '''
 
@@ -147,7 +161,7 @@ class JsonExpectedDynamic(unittest.TestCase):
             oracle_output = subprocess.check_output(
                 ["cargo", f"+{TOOLCHAIN}", "run", "--quiet"], cwd=oracle_crate, text=True
             ).splitlines()
-            self.assertEqual(len(oracle_output), 11)
+            self.assertEqual(len(oracle_output), 17)
             oracle = {}
             for line in oracle_output:
                 label, result = line.split(": ", 1)
@@ -172,8 +186,16 @@ class JsonExpectedDynamic(unittest.TestCase):
                 "ba_probe_i8_ref",
                 "ba_probe_string_owned",
                 "ba_probe_key_bool",
+                "ba_probe_unit_owned",
+                "ba_probe_unit_ref",
+                "value__de__VariantDeserializer_unit_variant",
+                "value__de__VariantRefDeserializer__de__unit_variant",
             ]:
                 self.assertIsNone(functions[name]["todo"], name)
+            self.assertEqual(
+                functions["de__VariantAccess__a__R__unit_variant"]["todo"],
+                "call to serde::de::impls::<impl serde::Deserialize<'de> for ()>::deserialize",
+            )
             instances = {f["name"]: f for f in report["instances"]}
             for name in [
                 "__de_value__Value_deserialize_bool__value__de__BaProbeBoolVisitor",
@@ -207,6 +229,12 @@ class JsonExpectedDynamic(unittest.TestCase):
                 '    assert (value__Value_deserialize_string__value__de__BaProbeStringVisitor(move Value.String { field0: "abc" }, move BaProbeStringVisitor {}))? == "abc"',
                 '    let keyde = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "true" } }',
                 "    assert (value__de__MapKeyDeserializer__de__deserialize_bool__value__de__BaProbeBoolVisitor(move keyde, move BaProbeBoolVisitor {}))? == true",
+                "    assert (ba_probe_unit_owned(Option<Value>.None))? == ()",
+                "    assert (ba_probe_unit_owned(Option<Value>.Some(Value.Null)))? == ()",
+                "    assert (ba_probe_unit_ref(Option<Value>.Some(Value.Null)))? == ()",
+                "    assert (value__de__VariantDeserializer_unit_variant(move VariantDeserializer { value: Option<Value>.None }))? == ()",
+                "    assert (value__de__VariantDeserializer_unit_variant(move VariantDeserializer { value: Option<Value>.Some(Value.Null) }))? == ()",
+                "    assert (value__de__VariantRefDeserializer__de__unit_variant(move VariantRefDeserializer { value: Option<Value>.Some(Value.Null) }))? == ()",
             ]
             errors = [
                 ("ba_probe_bool_ref(Value.Null)", oracle["bool_ref_null"]),
@@ -214,6 +242,10 @@ class JsonExpectedDynamic(unittest.TestCase):
                 ("ba_probe_i8_ref(Value.Bool { field0: true })", oracle["i8_ref_bool"]),
                 ("ba_probe_string_owned(move Value.Bool { field0: false })", oracle["string_owned_bool"]),
                 ('ba_probe_key_bool("x")', oracle["key_bool_x"]),
+                ('ba_probe_unit_owned(Option<Value>.Some(Value.Bool { field0: true }))', oracle["unit_owned_bool"]),
+                ('ba_probe_unit_ref(Option<Value>.Some(Value.String { field0: "x" }))', oracle["unit_ref_str"]),
+                ('value__de__VariantDeserializer_unit_variant(move VariantDeserializer { value: Option<Value>.Some(Value.Bool { field0: true }) })', oracle["unit_owned_bool"]),
+                ('value__de__VariantRefDeserializer__de__unit_variant(move VariantRefDeserializer { value: Option<Value>.Some(Value.Array { field0: [] }) })', oracle["unit_ref_seq"]),
             ]
             for call, result in errors:
                 prefix = "err "

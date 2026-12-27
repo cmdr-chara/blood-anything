@@ -1,6 +1,38 @@
 use super::*;
 
 impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
+
+    // Structural form of an infallible formatting-protocol method, whether it
+    // is the trait declaration or the concrete implementation selected by
+    // dispatch. Region parameters are erased here; only the value ABI matters.
+    pub(super) fn fmt_protocol_shape(&self, method: DefId) -> bool {
+        let tcx = self.tcx();
+        if tcx.def_kind(method) != hir::def::DefKind::AssocFn {
+            return false;
+        }
+        let sig = tcx.instantiate_bound_regions_with_erased(
+            tcx.fn_sig(method)
+                .instantiate_identity()
+                .skip_normalization(),
+        );
+        let inputs = sig.inputs();
+        if inputs.len() != 2
+            || !matches!(inputs[0].kind(), ty::Ref(_, _, hir::Mutability::Not))
+            || !matches!(inputs[1].kind(), ty::Ref(_, formatter, hir::Mutability::Mut)
+                if matches!(formatter.kind(), ty::Adt(def, _)
+                    if matches!(tcx.def_path_str(def.did()).as_str(),
+                        "core::fmt::Formatter" | "std::fmt::Formatter")))
+        {
+            return false;
+        }
+        let Some((ok, error)) = crate::types::result_parts(tcx, sig.output()) else {
+            return false;
+        };
+        ok.is_unit()
+            && matches!(error.kind(), ty::Adt(def, _)
+                if matches!(tcx.def_path_str(def.did()).as_str(),
+                    "core::fmt::Error" | "std::fmt::Error"))
+    }
     // Choose a unique method by the formatting protocol. The subsequent
     // dataflow check verifies the exact method selected by Display.
     fn fmt_protocol_method(&self, trait_id: DefId) -> Option<DefId> {

@@ -42,6 +42,13 @@ pub fn wide_low(x: u128) -> u64 { x as u64 }
 pub fn wide_extend_matches(x: i32, expected: i128) -> bool { (x as i128) == expected }
 pub fn wide_roundtrip(x: i64) -> i64 { (x as i128) as i64 }
 pub fn wide_shift_matches(x: u128, y: u128, expected: u128) -> bool { (x << (y as u32)) == expected }
+pub fn drop_vec(_value: Vec<String>) -> u32 { 7 }
+pub struct Guard;
+impl Drop for Guard { fn drop(&mut self) {} }
+pub fn make_guard_drop() -> u32 {
+    let _guard = Guard;
+    7
+}
 '''
 
 APP = r'''
@@ -70,6 +77,8 @@ pub fn wide_low_of(x: u128) -> u64 { wide_low(x) }
 pub fn wide_extend_matches_of(x: i32, expected: i128) -> bool { wide_extend_matches(x, expected) }
 pub fn wide_roundtrip_of(x: i64) -> i64 { wide_roundtrip(x) }
 pub fn wide_shift_matches_of(x: u128, y: u128, expected: u128) -> bool { wide_shift_matches(x, y, expected) }
+pub fn vec_drop_of(value: Vec<String>) -> u32 { drop_vec(value) }
+pub fn make_guard_drop_of() -> u32 { make_guard_drop() }
 pub fn stored_tuple(x: &mut i32, y: &mut i32) { let t = (x, y); *t.0 += 1; *t.1 += 1; }
 pub fn stored_vec(x: &mut Vec<i32>) { let mut v = Vec::new(); v.push(x); v[0].push(1); }
 '''
@@ -160,6 +169,7 @@ fn main() {
     let mut p = (1, (2, 3));
     split(&mut p);
     println!("    let p: (i32, (i32, i32)) = (1, (2, 3))\n    split(mut p)\n    assert p == ({}, ({}, {}))", p.0, p.1.0, p.1.1);
+    println!("    assert vec_drop_of([]) == {}", vec_drop_of(Vec::new()));
     println!("}}");
 }
 '''
@@ -187,7 +197,7 @@ class DependencyBodies(unittest.TestCase):
             todos = [line.split()[2] for line in blood.splitlines() if line.startswith("// TODO")]
             self.assertEqual(
                 sorted(todos),
-                ["stored_tuple", "stored_vec", "wide_shift_matches_of"],
+                ["make_guard_drop_of", "stored_tuple", "stored_vec", "wide_shift_matches_of"],
             )
             oracle = subprocess.run(
                 ["cargo", "run", "--quiet"],
