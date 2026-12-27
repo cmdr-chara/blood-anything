@@ -2820,8 +2820,7 @@ impl<'tcx> Types<'tcx> {
     pub(crate) fn derived_clone(&self, imp: DefId, clone_fn: DefId) -> bool {
         use rustc_span::hygiene::{ExpnKind, MacroKind};
         let expansion = self.tcx.def_span(imp).ctxt().outer_expn_data();
-        self.tcx.is_automatically_derived(imp)
-            && matches!(expansion.kind, ExpnKind::Macro(MacroKind::Derive, sym::Clone))
+        matches!(expansion.kind, ExpnKind::Macro(MacroKind::Derive, sym::Clone))
             && expansion.macro_def_id.is_some_and(|id| id.krate == clone_fn.krate)
     }
 

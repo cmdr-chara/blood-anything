@@ -19,6 +19,8 @@ struct MirValue<'tcx> {
 #[derive(Clone)]
 enum MirShape<'tcx> {
     Plain,
+    // The unrepresented fields of this particular owner are all None.
+    EmptyPartial,
     BoxStorage(Ty<'tcx>),
     BoxDeref,
     BoxAddress {
@@ -940,6 +942,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         operand: &mir::Operand<'tcx>,
         owner_ty: Ty<'tcx>,
         field_index: usize,
+        env: &HashMap<mir::Local, MirValue<'tcx>>,
     ) -> bool {
         let (mir::Operand::Move(place) | mir::Operand::Copy(place)) = operand else {
             return false;
@@ -953,7 +956,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         ) {
             return false;
         }
-        self.instantiate_ty(self.body.local_decls[place.local].ty) == owner_ty
+        if self.local_ty(place.local) != owner_ty || self.assignments(place.local) != 1 {
+            return false;
+        }
+        let typing_env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
+        !owner_ty.needs_drop(self.tcx(), typing_env)
+            || env.get(&place.local).is_some_and(|owner| {
+                owner.ty == owner_ty && matches!(owner.shape, MirShape::EmptyPartial)
+            })
     }
 
     fn representation_empty_mir_value(&self, value: &MirValue<'tcx>) -> bool {
@@ -965,9 +975,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 self.tcx().is_lang_item(def.did(), LangItem::Option)
                     && self.tcx().is_lang_item(def.variant(*variant).def_id, LangItem::OptionNone)
             }
-            MirShape::Tuple(parts) => parts
-                .iter()
-                .all(|part| self.representation_empty_mir_value(part)),
+            MirShape::Tuple(parts) => {
+                matches!(value.ty.kind(), ty::Tuple(types) if types.len() == parts.len())
+                    && parts.iter().all(|part| self.representation_empty_mir_value(part))
+            }
             MirShape::Plain => value.ty.is_unit(),
             _ => false,
         }
@@ -1198,6 +1209,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     MirShape::ScalarConst(_)
                     | MirShape::ScalarRange { .. }
                     | MirShape::Plain
+                    | MirShape::EmptyPartial
                     | MirShape::MutablePlace => {
                         let access = if self.lower.program.types.integer_range(value.ty) {
                             format!("({}).{}", value.text, field.as_usize())
@@ -1917,12 +1929,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         .as_ref()
                         .is_some_and(|fields| !fields[operand_index])
                     {
-                        // A struct update may carry an omitted field forward
-                        // from another value of the same partial view. That is
-                        // representationally invisible. Constructing a new
-                        // omitted value is not: its drop or presence could be
-                        // observable outside the represented subset.
-                        if !self.partial_update_operand(operand, dest_ty, operand_index)
+                        // For drop-bearing owners, even a fieldwise move
+                        // requires evidence about the source's omitted state.
+                        if !self.partial_update_operand(operand, dest_ty, operand_index, env)
                             && !self.representation_empty_mir_operand(operand, &env)
                         {
                             return Err("mir construction of omitted partial field".into());
@@ -2097,6 +2106,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             ty: dest_ty,
                             shape: if tuple_struct {
                                 MirShape::Tuple(values)
+                            } else if partial_inclusion.is_some()
+                                && dest_ty.needs_drop(self.tcx(), ty::TypingEnv::post_analysis(self.tcx(), self.lower.id))
+                                && self.lower.empty_partial_is_inert(dest_ty)
+                            {
+                                MirShape::EmptyPartial
                             } else {
                                 MirShape::Adt {
                                     variant: *variant,
@@ -2878,8 +2892,15 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     }
                     let ty = self.local_ty(dest.local);
                     let typing_env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
+                    let value = self.eval_rvalue(rvalue, ty, &env)?;
+                    // First assignment rules out replacing a live value, but
+                    // the assigned value itself must also be safe to discard.
+                    let inert_init = value.ty == ty
+                        && (self.representation_empty_mir_value(&value)
+                            || matches!(value.shape, MirShape::EmptyPartial))
+                        && self.assignments(dest.local) == 1;
                     if ty.needs_drop(self.tcx(), typing_env)
-                        && env.contains_key(&dest.local)
+                        && !inert_init
                         && !(dest.local == mir::RETURN_PLACE
                             && env.values().any(|v| matches!(v.shape, MirShape::FormattedText))
                             && self.lower.program.types.cloneable_data(ty))
@@ -2888,7 +2909,6 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     {
                         return Err("mir drop-bearing assignment".into());
                     }
-                    let value = self.eval_rvalue(rvalue, ty, &env)?;
                     env.insert(dest.local, value);
                 }
                 mir::StatementKind::Nop | mir::StatementKind::FakeRead(_) => (),
@@ -3774,6 +3794,13 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             ty::Ref(_, inner, hir::Mutability::Not) => *inner,
             _ => machine_return,
         };
+        // Machine locals model repeated writes. They do not carry the
+        // structured evaluator's proof for an individual partial owner.
+        if self.lower.program.types.is_partial_view(machine_return)
+            && machine_return.needs_drop(self.tcx(), ty::TypingEnv::post_analysis(self.tcx(), self.lower.id))
+        {
+            return Err("machine partial return with unknown drop state".into());
+        }
         if self.machine_zero(machine_return).is_err()
             || self.machine_local_type(machine_return).is_err()
             || (!self.lower.program.types.is_copy(machine_return_data)
@@ -4530,33 +4557,35 @@ else "
 
     // True when dropping this type runs any user-written Drop impl. Trivial
     // glue (Vec storage, arrays, options of plain data) is not observable.
-    fn machine_user_drop(&mut self, ty: Ty<'tcx>, depth: usize) -> bool {
+    fn machine_user_drop(&self, ty: Ty<'tcx>, depth: usize) -> bool {
+        let tcx = self.tcx();
+        if !ty.needs_drop(tcx, ty::TypingEnv::post_analysis(tcx, self.lower.id)) {
+            return false;
+        }
         if depth > 6 {
             return true;
         }
         match ty.kind() {
             ty::Adt(def, args) => {
-                if let Some(destructor) = self.tcx().adt_destructor(def.did()) {
-                    // A user-written Drop runs semantics; std container drops
-                    // only release memory, which Blood manages itself.
-                    let std = matches!(
-                        self.tcx().crate_name(destructor.did.krate).as_str(),
-                        "alloc" | "core" | "std"
-                    );
-                    if !std {
-                        return true;
-                    }
+                // Only ordinary owned allocations have an inert release.
+                // Shared handles can run callbacks or expose a count change.
+                if tcx.is_lang_item(def.did(), LangItem::String) {
+                    return false;
                 }
-                args.iter().any(|arg| {
-                    arg.as_type()
-                        .is_some_and(|inner| self.machine_user_drop(inner, depth + 1))
+                if def.is_box() || tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) {
+                    return !self.lower.program.types.global_allocator(args)
+                        || self.machine_user_drop(args.type_at(0), depth + 1);
+                }
+                // A non-generic struct can have drop-bearing fields too.
+                def.has_dtor(tcx) || def.all_fields().any(|field| {
+                    self.machine_user_drop(field.ty(tcx, args).skip_normalization(), depth + 1)
                 })
             }
             ty::Tuple(elems) => elems
                 .iter()
                 .any(|elem| self.machine_user_drop(elem, depth + 1)),
             ty::Array(elem, _) | ty::Slice(elem) => self.machine_user_drop(*elem, depth + 1),
-            _ => false,
+            _ => true,
         }
     }
 
@@ -6041,7 +6070,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 (
                     name.clone(),
-                    if let Some((closure_id, closure_args)) = closure_inputs[index] {
+                    if self.program.types.is_partial_view(input_ty)
+                        && input_ty.needs_drop(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
+                    {
+                        if !self.empty_partial_input(arg, input_ty) {
+                            // Preserve a more specific failure in the producer,
+                            // such as an unproven Clone before the update.
+                            self.expr(arg)?;
+                            return Err("mir partial input with unknown drop state".into());
+                        }
+                        MirShape::EmptyPartial
+                    } else if let Some((closure_id, closure_args)) = closure_inputs[index] {
                         MirShape::Closure(closure_id, closure_args, Vec::new())
                     } else {
                         recovered_inputs[index]

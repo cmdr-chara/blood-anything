@@ -12,6 +12,7 @@ mod integer;
 mod iter;
 mod mir_inline;
 mod num_cast;
+mod partial;
 mod text;
 mod thread_local;
 mod traits;
@@ -10507,6 +10508,13 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     self.expr(x)?
                 };
                 let value = self.value(y)?;
+                let replaced = self.check.expr_ty(x);
+                if self.program.types.is_partial_view(replaced)
+                    && replaced.needs_drop(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
+                    && !self.private_empty_slot(x)
+                {
+                    return Err("replacement of partial value with unknown drop state".into());
+                }
                 let writebacks = self.assignment_writebacks(x);
                 let mut lines = if let Some((view, view_ty, base, index)) = computed {
                     let first =

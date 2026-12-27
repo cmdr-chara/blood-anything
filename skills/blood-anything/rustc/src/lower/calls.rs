@@ -10769,6 +10769,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .flatten();
             if let Some(instance) = instance
                 && instance.def_id().is_local()
+                && !self.program.types.is_partial_view(ty)
                 && tcx
                     .impl_of_assoc(instance.def_id())
                     .is_some_and(|imp| !tcx.is_automatically_derived(imp))
@@ -10782,11 +10783,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                     None,
                 );
             }
-            if self.program.types.cloneable_data(ty)
-                && !self.handwritten_clone_in_tree(ty, id, 0, &mut HashSet::new())
-            {
-                return Ok(format!("({}).clone()", self.expr(receiver)?));
-            }
             // A partial view omits part of the Rust value. Cloning only the
             // represented view is exact only when the selected Clone instance
             // is a fieldwise structural clone and every field clone, including
@@ -10794,9 +10790,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             // The representationally empty constructor domain alone is not a
             // proof: views may arrive from elsewhere and a handwritten impl
             // can carry the automatically_derived attribute.
-            if self.program.types.is_partial_view(ty)
-                && self.partial_view_clone_exact(ty, id, 0, &mut HashSet::new())
-            {
+            let exact = if self.program.types.is_partial_view(ty) {
+                self.partial_view_clone_exact(ty, id, 0, &mut HashSet::new(), false)
+                    || self.private_empty_slot(receiver)
+            } else {
+                self.program.types.cloneable_data(ty)
+                    && !self.handwritten_clone_in_tree(ty, id, 0, &mut HashSet::new())
+            };
+            if exact {
                 return Ok(format!("({}).clone()", self.expr(receiver)?));
             }
 
@@ -14065,12 +14066,13 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Require the compiler's built-in derive expansion for each user type.
     // A partial view can hide fields, so even a hidden field must be safe to
     // clone without invoking user code.
-    fn partial_view_clone_exact(
+    pub(super) fn partial_view_clone_exact(
         &self,
         value: Ty<'tcx>,
         clone_method: DefId,
         depth: u32,
         seen: &mut HashSet<Ty<'tcx>>,
+        empty_omitted: bool,
     ) -> bool {
         if depth > 64 {
             return false;
@@ -14079,7 +14081,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return true;
         }
         let tcx = self.tcx;
-        let mut exact = |ty| self.partial_view_clone_exact(ty, clone_method, depth + 1, seen);
+        let mut exact = |ty| self.partial_view_clone_exact(ty, clone_method, depth + 1, seen, false);
         match *value.kind() {
             ty::Ref(_, _, hir::Mutability::Not) | ty::RawPtr(..) => true,
             ty::Tuple(fields) => fields.iter().all(exact),
@@ -14095,7 +14097,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 };
                 tcx.impl_of_assoc(instance.def_id())
                     .is_some_and(|imp| self.program.types.derived_clone(imp, clone_method))
+                    && !def.has_dtor(tcx)
                     && def.all_fields().all(|field| {
+                        // The private slot proof establishes outer None. Its
+                        // Clone and Drop never enter the payload, even for
+                        // nested options containing a shared handle.
+                        if empty_omitted
+                            && !self.program.types.views[&def.did()].fields.contains_key(&field.name)
+                        {
+                            return true;
+                        }
                         exact(tcx.type_of(field.did).instantiate(tcx, args).skip_normalization())
                     })
             }
