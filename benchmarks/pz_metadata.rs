@@ -364,7 +364,8 @@ pub fn generate(output: &Path) -> std::io::Result<()> {
     let result = examples(&output)
         .and_then(|()| directories(&output))
         .and_then(|()| super::pz_reads::generate(&output))
-        .and_then(|()| super::pz_writes::generate(&output));
+        .and_then(|()| super::pz_writes::generate(&output))
+        .and_then(|()| super::pz_operations::generate(&output));
     std::env::set_current_dir(cwd)?;
     fs::remove_dir_all(sandbox)?;
     result

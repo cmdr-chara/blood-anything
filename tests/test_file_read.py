@@ -265,6 +265,112 @@ fn main() {
 """
 
 
+PATH_OPS = r"""
+use std::{fs, io, path::Path};
+
+pub fn duplicate<T>(a: &Path, b: &str, _: T) -> io::Result<u64> { fs::copy(a, b) }
+pub fn wrapper(a: &Path, b: &str) -> io::Result<u64> { duplicate(a, b, 0u8) }
+pub fn change(a: &Path, b: &str, n: &mut u32) -> io::Result<()> {
+    ({ *n += 1; fs::rename })({ *n *= 2; a }, { *n += 3; b })
+}
+pub fn remove(a: &Path) -> io::Result<()> { fs::remove_file(a) }
+pub fn directory(a: &Path) -> io::Result<()> { fs::remove_dir(a) }
+pub fn early(a: &Path, b: &str, n: &mut u32) -> bool {
+    fs::copy({ *n += 1; a }, { if *n > 0 { return false; } b }).is_ok()
+}
+pub struct Custom;
+impl AsRef<Path> for Custom { fn as_ref(&self) -> &Path { panic!() } }
+pub fn custom() -> io::Result<u64> { fs::copy("a", Custom) }
+"""
+
+PATH_OPS_ORACLE = r"""
+fn method<T: std::fmt::Debug>(name: &str, a: &str, b: Option<&str>, ty: &str, result: &io::Result<T>) {
+    let dest = if b.is_some() { ", destination: [u8]" } else { "" };
+    println!("    fn {name}(source: [u8]{dest}) -> std.Result<{ty}, BaIoError> {{");
+    println!("        let step = seen.fetch_add(1u64, std.sync.Ordering.AcqRel)");
+    let condition = match name {
+        "copy" => "step < 3",
+        "rename" => "step == 3",
+        "remove_file" => "step == 4",
+        _ => "step == 5",
+    };
+    println!("        assert {condition}");
+    for (arg, value) in [("source", Some(a)), ("destination", b)] {
+        if let Some(path) = value {
+            println!("        assert {arg}.len() == {}", path.len());
+            for (j, byte) in path.bytes().enumerate() {
+                println!("        assert {arg}[{j}] == {byte}");
+            }
+        }
+    }
+    match result {
+        Ok(v) => println!("        .Ok({v:?})"),
+        Err(e) => println!("        .Err(BaIoError {{ kind: BaIoErrorKind.{:?}, message: \"{}\" }})",
+                          e.kind(), e.to_string().escape_unicode()),
+    }
+    println!("    }}");
+}
+
+fn check(i: usize, call: &str, result: Result<Option<u64>, &io::Error>) {
+    match result {
+        Ok(None) => println!("        {call}?"),
+        Ok(Some(v)) => println!("        assert ({call}?) == {v}"),
+        Err(e) => {
+            println!("        let err{i} = match (try {call}) {{ .Ok(_) => {{ assert false }}, .Err(e) => e.value }}");
+            println!("        assert err{i}.kind == BaIoErrorKind.{:?}", e.kind());
+            println!("        assert err{i}.message == \"{}\"", e.to_string().escape_unicode());
+        }
+    }
+}
+
+fn main() {
+    for (i, (a,b)) in [
+        ("猫", "copy"), ("empty", "missing/x"), ("missing", "file"),
+        ("a\0b", "copy"), ("dir", "moved"), ("file", "dir"), ("file", "b\0c"),
+    ].into_iter().enumerate() {
+        fs::create_dir(i.to_string()).unwrap();
+        std::env::set_current_dir(i.to_string()).unwrap();
+        fs::create_dir("dir").unwrap();
+        fs::write("file", [0,128,255]).unwrap();
+        fs::write("猫", [0,128,255]).unwrap();
+        fs::write("empty", []).unwrap();
+        let path = Path::new(a);
+        let copied = wrapper(path, b);
+        if copied.is_ok() { assert_eq!(fs::read(path).unwrap(), fs::read(b).unwrap()); }
+        let mut n = 1;
+        let moved = change(path, b, &mut n);
+        let removed = remove(Path::new(b));
+        let dir = directory(Path::new(b));
+        let skip = early(path, b, &mut n);
+        println!("service Count{i} {{ fn calls() -> u64; }}");
+        println!("layer Ops{i}: BaFileCopy, BaPathRename, BaPathRemove, Count{i} {{");
+        println!("    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)");
+        println!("    fn calls() -> u64 {{ seen.load(std.sync.Ordering.Acquire) }}");
+        method("copy", a, Some(b), "u64", &copied);
+        method("rename", a, Some(b), "()", &moved);
+        method("remove_file", b, None, "()", &removed);
+        method("remove_dir", b, None, "()", &dir);
+        println!("}}\ntest \"path operations {i}\" {{\n    provide {{ Ops{i} }} {{");
+        println!("        let a = Ext_std__path__Path {{ encoded: {:?} }}", a.as_bytes());
+        println!("        let b = \"{}\"", b.escape_unicode());
+        println!("        let p = Ext_std__path__Path {{ encoded: {:?} }}", b.as_bytes());
+        println!("        let n: u32 = 1");
+        let expected = copied.as_ref().copied().map(Some);
+        check(0, "duplicate<u8>(a, b, 0u8)", expected);
+        check(1, "duplicate__u8(a, b, 0u8)", expected);
+        check(2, "wrapper(a, b)", expected);
+        check(3, "change(a, b, mut n)", moved.as_ref().map(|_| None));
+        check(4, "remove(p)", removed.as_ref().map(|_| None));
+        check(5, "directory(p)", dir.as_ref().map(|_| None));
+        println!("        assert early(a, b, mut n) == {skip}");
+        println!("        assert n == {n}");
+        println!("        assert Count{i}.calls() == 6\n    }}\n}}");
+        std::env::set_current_dir("..").unwrap();
+    }
+}
+"""
+
+
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class FilesystemCalls(unittest.TestCase):
     def test_bytes_text_and_errors(self):
@@ -279,7 +385,18 @@ class FilesystemCalls(unittest.TestCase):
         names = ("save", "save__u8", "wrapper", "selected", "text", "array", "early")
         self.check_service(WRITE_SOURCE, WRITE_ORACLE, "BaFileWrite", names)
 
+    def test_path_operations(self):
+        expected = {
+            "BaFileCopy": ("duplicate", "duplicate__u8", "wrapper", "early"),
+            "BaPathRename": ("change",),
+            "BaPathRemove": ("remove", "directory"),
+        }
+        self.check_services(PATH_OPS, PATH_OPS_ORACLE, expected)
+
     def check_service(self, functions, oracle, service, names):
+        self.check_services(functions, oracle, {service: names})
+
+    def check_services(self, functions, oracle, expected):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "files.rs"
@@ -289,16 +406,17 @@ class FilesystemCalls(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             items = {f["name"]: f for f in report["functions"] + report["instances"]}
             self.assertTrue(items["custom"]["todo"])
-            for name in names:
-                self.assertIsNone(items[name]["todo"])
-                self.assertEqual(items[name]["needs"], [service])
+            for service, names in expected.items():
+                for name in names:
+                    self.assertIsNone(items[name]["todo"], name)
+                    self.assertEqual(items[name]["needs"], [service])
             source.write_text(functions + oracle)
             exe = root / "oracle"
             subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024",
                             source, "-o", exe], check=True)
             cases = subprocess.check_output([exe], cwd=root, text=True)
             self.assertIn("BaIoErrorKind.NotFound", cases)
-            if service == "BaFileRead":
+            if "BaFileRead" in expected:
                 self.assertIn("BaIoErrorKind.InvalidData", cases)
             if (root / "denied").exists() and not os.access(root / "denied", os.R_OK):
                 self.assertIn("BaIoErrorKind.PermissionDenied", cases)

@@ -400,12 +400,10 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // AsRef<Path> for the standard path and string types forwards the
     // original bytes. A user implementation can run arbitrary code.
-    fn filesystem_call(
+    fn file_path_bytes(
         &mut self,
-        e: &'tcx Expr<'tcx>,
-        id: DefId,
         path: &'tcx Expr<'tcx>,
-        contents: Option<&'tcx Expr<'tcx>>,
+        lines: &mut Vec<String>,
     ) -> Code {
         let tcx = self.tcx;
         let ty = self.check.expr_ty(path).peel_refs();
@@ -418,9 +416,39 @@ impl<'tcx> Lower<'_, 'tcx> {
         }) {
             return Err("custom file path conversion".into());
         }
+        let index = path.hir_id.local_id.as_u32();
+        let held = self.unique_local(format!("baFilePath{index}"));
+        let bytes = self.unique_local(format!("baFileBytes{index}"));
+        let source = self.expr(path)?;
+        let suffix = if text { "" } else { ".encoded" };
+        lines.push(format!("let {held} = {source}"));
+        lines.push(format!("let {bytes}: [u8] = {held}{suffix}"));
+        Ok(bytes)
+    }
+
+    fn filesystem_call(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        id: DefId,
+        path: &'tcx Expr<'tcx>,
+        second: Option<&'tcx Expr<'tcx>>,
+    ) -> Code {
+        let tcx = self.tcx;
         self.ty(self.check.expr_ty(e))?;
         let method = tcx.item_name(id);
         let (service, declaration) = match method.as_str() {
+            "remove_dir" | "remove_file" => (
+                "BaPathRemove",
+                "pub service BaPathRemove {\n    fn remove_file(path: [u8]) -> std.Result<(), BaIoError>;\n    fn remove_dir(path: [u8]) -> std.Result<(), BaIoError>;\n}",
+            ),
+            "rename" => (
+                "BaPathRename",
+                "pub service BaPathRename {\n    fn rename(source: [u8], destination: [u8]) -> std.Result<(), BaIoError>;\n}",
+            ),
+            "copy" => (
+                "BaFileCopy",
+                "pub service BaFileCopy {\n    fn copy(source: [u8], destination: [u8]) -> std.Result<u64, BaIoError>;\n}",
+            ),
             "write" => (
                 "BaFileWrite",
                 "pub service BaFileWrite {\n    fn write(path: [u8], contents: [u8]) -> std.Result<(), BaIoError>;\n}",
@@ -437,16 +465,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.program.types.witness_declarations.borrow_mut().insert(service.into(), declaration.into());
         self.effects.needs.insert(service.into());
         self.std_results.insert(e.hir_id);
-        let held = self.unique_local("baFilePath".into());
-        let bytes = self.unique_local("baFileBytes".into());
-        let source = self.expr(path)?;
-        let suffix = if text { "" } else { ".encoded" };
-        let mut lines = vec![
-            format!("let {held} = {source}"),
-            format!("let {bytes}: [u8] = {held}{suffix}"),
-        ];
-        let mut args = bytes;
-        if let Some(contents) = contents {
+        let mut lines = vec![];
+        let mut args = self.file_path_bytes(path, &mut lines)?;
+        if let Some(destination) = second && matches!(method.as_str(), "rename" | "copy") {
+            let dest = self.file_path_bytes(destination, &mut lines)?;
+            args = format!("{args}, {dest}");
+        } else if let Some(contents) = second {
             let ty = self.check.expr_ty(contents).peel_refs();
             let supported = match ty.kind() {
                 ty::Str => true,
@@ -4375,10 +4399,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && tcx.def_path_str(tcx.parent(id)) == "std::fs"
             {
                 match (tcx.item_name(id).as_str(), args) {
-                    ("read" | "read_to_string" | "create_dir" | "create_dir_all", [path]) => {
+                    ("read" | "read_to_string" | "create_dir" | "create_dir_all" | "remove_file" | "remove_dir", [path]) => {
                         return self.filesystem_call(e, id, path, None);
                     }
-                    ("write", [path, data]) => return self.filesystem_call(e, id, path, Some(data)),
+                    ("write" | "rename" | "copy", [path, data]) => return self.filesystem_call(e, id, path, Some(data)),
                     _ => {}
                 }
             }

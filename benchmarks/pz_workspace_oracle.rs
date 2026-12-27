@@ -3641,6 +3641,7 @@ mod pz_bytes;
 mod pz_metadata;
 mod pz_reads;
 mod pz_writes;
+mod pz_operations;
 mod pz_slice_ends;
 
 // Extract the private functions from the same checkout as the translation.

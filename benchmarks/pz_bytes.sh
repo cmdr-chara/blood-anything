@@ -45,3 +45,12 @@ sed '/^\/\/!/d' "$audio/riff.rs" > "$out/riff.rs"
     sed -n '/^    fn save_to_file(/,/^    }/p' "$crates/pz-lua-api/src/bind_monitors.rs"
     echo '}'
 } > "$out/save_writers.rs"
+# Record calls made by the private Rust routines while running real operations.
+{
+    echo 'struct SaveFolders { cache_dir: Option<PathBuf> }'
+    echo 'impl SaveFolders {'
+    sed -n '/^    fn handle_new_save_folder_format(/,/^    }/p' "$crates/pz-core/src/core.rs"
+    echo '}'
+    sed -n '/^fn backup_blam(/,/^}/p' "$crates/pz-world/src/streamer.rs"
+    sed -n '/^fn finish_journal(/,/^}/p' "$crates/pz-sqlite/src/pager.rs"
+} | sed 's/std::fs::/trace::/g; s/previous.exists()/trace::exists(\&previous)/; s/src.exists()/trace::exists(\&src)/' > "$out/file_operations.rs"

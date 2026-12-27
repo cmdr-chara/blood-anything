@@ -12,7 +12,7 @@ use std::path::Path;
 
 include!("save_writers.rs");
 
-fn outcome(error: Option<&io::Error>) -> String {
+pub(super) fn outcome(error: Option<&io::Error>) -> String {
     match error {
         None => ".Ok(())".into(),
         Some(e) => format!(

@@ -5754,6 +5754,15 @@ fn operator_impl<'tcx>(tcx: TyCtxt<'tcx>, tr: DefId, ty: ty::Ty<'tcx>) -> Option
     })
 }
 
+fn is_builtin_service(name: &str) -> bool {
+    matches!(
+        name,
+        "BaClock" | "BaStdout" | "BaStderr" | "BaPathMetadata" | "BaFileRead"
+            | "BaDirectoryCreate" | "BaFileWrite" | "BaPathRemove" | "BaPathRename"
+            | "BaFileCopy"
+    )
+}
+
 fn unique_name(base: String, used: &mut HashSet<String>) -> String {
     // Blood identifiers are limited to 128 bytes. Keep a readable prefix and
     // a stable FNV-1a fingerprint of the complete Rust-derived name.
@@ -6260,7 +6269,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             base
         };
         // Reserve the prefixes used by generated declarations.
-        let base = if matches!(base.as_str(), "BaClock" | "BaDuration" | "BaDurationError" | "BaStdout" | "BaStderr" | "BaPathMetadata" | "BaFileRead" | "BaDirectoryCreate" | "BaFileWrite")
+        let base = if is_builtin_service(&base)
+            || matches!(base.as_str(), "BaDuration" | "BaDurationError")
             || ["BaError", "BaOpaque", "BaTrait_", "BaConst_", "BaMarker_", "BaVariant_"]
             .iter()
             .any(|prefix| base.starts_with(prefix))
@@ -6778,9 +6788,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     for &key in &ids {
         let f = program.functions.get_mut(&key).unwrap();
         if f.name == "main" && f.todo.is_none()
-            && f.effects.needs.iter().any(|service| matches!(
-                service.as_str(), "BaStdout" | "BaStderr" | "BaClock" | "BaPathMetadata" | "BaFileRead" | "BaDirectoryCreate" | "BaFileWrite"
-            ))
+            && f.effects.needs.iter().any(|service| is_builtin_service(service))
         {
             f.name = unique_name("rust_main".into(), &mut program.global_names);
             program.types.names.insert(key.id, f.name.clone());
