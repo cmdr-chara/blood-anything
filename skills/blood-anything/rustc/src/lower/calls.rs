@@ -2124,6 +2124,150 @@ impl<'tcx> Lower<'_, 'tcx> {
         )
     }
 
+    fn builtin_read(check: &Checked<'tcx>, expr: &Expr<'tcx>) -> bool {
+        check.expr_adjustments(expr).iter().all(|adjustment| {
+            matches!(
+                adjustment.kind,
+                Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+            )
+        })
+    }
+
+    // Self alone cannot distinguish Borrow<[T]> from Borrow<Vec<T>>.
+    // Check every bound on this rustc parameter after substitution.
+    fn borrows_slice(
+        &self,
+        target: DefId,
+        site: ty::GenericArgsRef<'tcx>,
+        index: u32,
+        element: Ty<'tcx>,
+    ) -> bool {
+        let tcx = self.tcx;
+        let mut found = false;
+        for clause in tcx.param_env(target).caller_bounds() {
+            let Some(bound) = clause.as_trait_clause().map(|b| b.skip_binder()) else {
+                continue;
+            };
+            if tcx.is_diagnostic_item(sym::Borrow, bound.def_id())
+                && matches!(bound.self_ty().kind(), ty::Param(p) if p.index == index)
+            {
+                let target = ty::EarlyBinder::bind(tcx, bound.trait_ref.args.type_at(1))
+                    .instantiate(tcx, site)
+                    .skip_normalization();
+                if target != Ty::new_slice(tcx, element) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
+    }
+
+    // The standard Vec<T> -> &[T] borrow preserves the entire sequence.
+    // Custom Borrow or Deref could change the view or run arbitrary code.
+    fn borrowed_vector(
+        &self,
+        check: &Checked<'tcx>,
+        expr: &'tcx Expr<'tcx>,
+    ) -> Option<&'tcx Expr<'tcx>> {
+        let E::MethodCall(_, base, [], _) = expr.kind else {
+            return None;
+        };
+        let borrow = check.type_dependent_def_id(expr.hir_id)?;
+        let owner = self.tcx.trait_of_assoc(borrow)?;
+        let args = check.node_args(expr.hir_id);
+        if !self.tcx.is_diagnostic_item(sym::Borrow, owner)
+            || !Self::builtin_read(check, expr)
+            || !Self::builtin_read(check, base)
+            || !matches!(args.type_at(0).kind(), ty::Adt(def, vec_args)
+                if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    && matches!(args.type_at(1).kind(), ty::Slice(item) if *item == vec_args.type_at(0)))
+        {
+            return None;
+        }
+        Some(base)
+    }
+
+    // A concrete argument of an otherwise generic call can select a
+    // blanket impl for which we have no Blood witness. Follow a shared
+    // observer through rustc's selected methods, keeping the caller's
+    // storage as a place. Each body must use its input exactly once and
+    // contain only projections and shared calls, including in overrides.
+    fn shared_observer(
+        &self,
+        method: DefId,
+        site: ty::GenericArgsRef<'tcx>,
+        depth: usize,
+    ) -> Option<String> {
+        let tcx = self.tcx;
+        if depth == 0 || tcx.generics_of(method).count() != site.len() {
+            return None;
+        }
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let instance = ty::Instance::try_resolve(tcx, env, method, site).ok()??;
+        let ty::InstanceKind::Item(id) = instance.def else {
+            return None;
+        };
+        let local = id.as_local()?;
+        let body = tcx.hir_maybe_body_owned_by(local)?;
+        let [param] = body.params else { return None };
+        let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = param.pat.kind else {
+            return None;
+        };
+        let check = Checked {
+            raw: tcx.typeck(local),
+            tcx,
+            args: Some(instance.args),
+        };
+        if !matches!(check.pat_ty(param.pat).kind(), ty::Ref(_, _, hir::Mutability::Not))
+            || tcx.fn_sig(id).skip_binder().safety().is_unsafe()
+        {
+            return None;
+        }
+        let E::Block(block, None) = body.value.kind else {
+            return None;
+        };
+        if !block.stmts.is_empty() {
+            return None;
+        }
+        let tail = block.expr?;
+        if !check.expr_ty(tail).is_usize() && !check.expr_ty(tail).is_bool() {
+            return None;
+        }
+        let E::MethodCall(_, mut receiver, [], _) = tail.kind else {
+            return None;
+        };
+        let target = check.type_dependent_def_id(tail.hir_id)?;
+        let suffix = if self.inherent_slice_method(target, &["len", "is_empty"]) {
+            receiver = self.borrowed_vector(&check, receiver)?;
+            format!(".{}()", tcx.item_name(target))
+        } else {
+            self.shared_observer(target, check.node_args(tail.hir_id), depth - 1)?
+        };
+        let mut fields = Vec::new();
+        while let E::Field(base, field) = receiver.kind {
+            if !Self::builtin_read(&check, receiver)
+                || self.program.types.is_partial_view(check.expr_ty_adjusted(base))
+                || !check.expr_ty_adjusted(base).ty_adt_def().is_some_and(|def| {
+                    def.is_struct() && def.did().is_local()
+                })
+            {
+                return None;
+            }
+            fields.push(format!(".{}", ident(field)));
+            receiver = base;
+        }
+        if !Self::builtin_read(&check, receiver)
+            || !matches!(receiver.kind, E::Path(ref path)
+                if check.qpath_res(path, receiver.hir_id) == Res::Local(binding))
+        {
+            return None;
+        }
+        fields.reverse();
+        fields.push(suffix);
+        Some(fields.concat())
+    }
+
     // Prove the selected &U implementation calls the same operation on U
     // once with the original arguments and returns its result unchanged.
     // Track provenance through temporary copies instead of assuming MIR slots.
@@ -2582,13 +2726,32 @@ impl<'tcx> Lower<'_, 'tcx> {
                     continue;
                 };
                 let concrete_external = !actual.has_non_region_param() && !actual.is_primitive();
-                if owner.is_local() && !actual.has_non_region_param() {
-                    self.concrete_witnesses.push((owner, actual));
-                }
                 let local = actual
                     .peel_refs()
                     .ty_adt_def()
                     .is_some_and(|def| def.did().is_local());
+                if owner.is_local() && !actual.has_non_region_param() {
+                    // A blanket impl for a dependency type has no concrete
+                    // witness. Specialize a proven shared read at this site.
+                    if concrete_external
+                        && !local
+                        && self.program.concrete_local_witness(owner, actual).is_none()
+                    {
+                        if let [receiver] = args
+                            && payload.is_none()
+                            && bound_args.is_none()
+                            && Self::builtin_read(&self.check, receiver)
+                            && matches!(self.check.expr_ty_adjusted(receiver).kind(),
+                                ty::Ref(_, _, hir::Mutability::Not))
+                            && self.local_field_place(receiver)
+                            && let Some(suffix) = self.shared_observer(key.id, instantiation, 8)
+                        {
+                            return Ok(format!("{}{suffix}", self.expr(receiver)?));
+                        }
+                        return Err("local trait witness".into());
+                    }
+                    self.concrete_witnesses.push((owner, actual));
+                }
                 if self.tcx.lang_items().iterator_trait() == Some(owner)
                     && function.operations.iter().any(|operation| {
                         operation.owner == owner
@@ -2608,18 +2771,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if !concrete_external {
                     continue;
                 }
-                // Orphan impls can implement a local trait for a dependency
-                // type. The emitter only supports an already concrete impl;
-                // it cannot specialize a generic orphan impl at each use yet,
-                // so reject that call instead of emitting an unimplemented
-                // witness requirement.
-                if owner.is_local()
-                    && !local
-                    && self.program.concrete_local_witness(owner, actual).is_none()
-                {
-                    return Err("local trait witness".into());
-                }
                 if !owner.is_local() && (!local || self.tcx.is_lang_item(owner, LangItem::Clone)) {
+                    if self.tcx.is_diagnostic_item(sym::Borrow, owner)
+                        && let ty::Adt(def, vec_args) = actual.kind()
+                        && self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    {
+                        if !self.borrows_slice(key.id, instantiation, index, vec_args.type_at(0)) {
+                            return Err("unsupported Vec borrow target".into());
+                        }
+                        self.concrete_witnesses.push((owner, actual));
+                        continue;
+                    }
                     // Both String and &str map to Blood str. Only accept the
                     // exact standard target: a different Into destination may
                     // select a user conversion even on the same source type.
@@ -9790,6 +9952,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         let name = name.as_str();
         if let Some(code) = self.clock_method(e, id, receiver, args)? {
             return Ok(code);
+        }
+        if self.inherent_slice_method(id, &["len", "is_empty"])
+            && let Some(vector) = self.borrowed_vector(&self.check, receiver)
+        {
+            return Ok(format!("({}).{name}()", self.expr(vector)?));
         }
         if args.is_empty()
             && Self::inherent_lang_method(tcx, id, LangItem::MaybeUninit, &["assume_init"])

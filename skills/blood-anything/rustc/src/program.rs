@@ -4495,6 +4495,24 @@ impl<'tcx> Program<'tcx> {
     }
 
     fn concrete_local_witness_supported(&self, owner: DefId, actual: Ty<'tcx>) -> bool {
+        let tcx = self.types.tcx;
+        if tcx.is_diagnostic_item(rustc_span::sym::Borrow, owner)
+            && let ty::Adt(def, args) = actual.kind()
+            && tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+        {
+            // Blood combines every use of Borrow into one trait. A Vec
+            // can supply it only when every live row borrows its own slice.
+            let Ok(slice) = self.types.blood(Ty::new_slice(tcx, args.type_at(0))) else {
+                return false;
+            };
+            return self.types.blood(actual).is_ok()
+                && self.functions.values()
+                    .filter(|f| f.todo.is_none())
+                    .flat_map(|f| &f.operations)
+                    .filter(|op| op.owner == owner)
+                    .all(|op| tcx.trait_of_assoc(op.method) == Some(owner)
+                        && op.projection.is_none() && op.result == slice);
+        }
         if self.types.tcx.lang_items().iterator_trait() == Some(owner)
             && self.types.integer_range(actual)
         {
@@ -7490,6 +7508,23 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 id,
                 &operations,
             ));
+        }
+        if tcx.is_diagnostic_item(rustc_span::sym::Borrow, id) {
+            let vectors: BTreeSet<_> = program.functions.values()
+                .filter(|f| f.todo.is_none())
+                .flat_map(|f| &f.concrete_witnesses)
+                .filter(|(owner, _)| *owner == id)
+                .filter_map(|&(_, actual)| program.types.blood(actual).ok())
+                .collect();
+            for vector in vectors {
+                let methods = operations.values().map(|op| {
+                    format!("fn {}(arg0: {vector}) -> {} {{ arg0[..] }}", op.name, op.result)
+                }).collect::<Vec<_>>();
+                definitions.push(format!(
+                    "impl {name} for {vector} {{\n    {}\n}}",
+                    methods.join("\n    ")
+                ));
+            }
         }
         // Synthesized Deref impls for the standard containers, needed when a
         // generic body using the Deref witness is instantiated on a concrete

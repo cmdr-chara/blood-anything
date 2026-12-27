@@ -125,39 +125,157 @@ test "forward a noncopy token" {
 """
 
 
+BORROWS = """
+use std::borrow::Borrow;
+pub trait Measure<T>: Borrow<[u32]> {
+    type Out;
+    fn width(&self) -> usize { self.borrow().len() }
+}
+impl<T> Measure<T> for Vec<u32> { type Out = Vec<T>; }
+pub struct Group<I: Iterator, B> { pub extra: I, pub other: I::Item, pub data: B }
+impl<I: Iterator, B: Measure<I::Item>> Group<I, B> {
+    pub fn width(&self) -> usize { self.data.width() }
+}
+pub fn extend<I: Iterator>(group: &mut Group<I, Vec<u32>>) -> usize {
+    let before = group.width();
+    group.data.push(42);
+    10 * before + group.width()
+}
+impl<I: Iterator, B: Measure<I::Item>> Group<I, B> {
+    pub fn consume(self) -> usize {
+        let Self { data, .. } = self;
+        data.borrow().len()
+    }
+}
+pub fn finish<I: Iterator>(group: Group<I, Vec<u32>>) -> usize {
+    let size = group.width();
+    size * 100 + group.consume()
+}
+#[derive(Copy, Clone)]
+pub struct Stream { pub n: u32 }
+impl Iterator for Stream {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> { None }
+}
+pub fn caller(mut group: Group<Stream, Vec<u32>>) -> usize {
+    let first = extend(&mut group);
+    first + finish(group)
+}
+struct Guard;
+impl Drop for Guard {
+    fn drop(&mut self) { panic!("drop ran") }
+}
+pub trait Changed<T>: Borrow<[u32]> {
+    type Out;
+    fn width(&self) -> usize { self.borrow().len() }
+}
+impl<T> Changed<T> for Vec<u32> {
+    type Out = Vec<T>;
+    fn width(&self) -> usize {
+        let _guard = Guard;
+        let view: &[u32] = self.borrow();
+        view.len()
+    }
+}
+pub fn look<I: Iterator, B: Changed<I::Item>>(group: &Group<I, B>) -> usize {
+    group.data.width()
+}
+pub fn reject<I: Iterator>(group: &Group<I, Vec<u32>>) -> usize {
+    look(group)
+}
+"""
+
+BORROW_ORACLE = """
+fn sample() -> Group<Stream, Vec<u32>> {
+    Group { extra: Stream { n: 0 }, other: 1, data: vec![7] }
+}
+
+fn main() {
+    let mut group = sample();
+    assert_eq!(group.width(), 1);
+    assert_eq!(extend(&mut group), 12);
+    assert_eq!(extend(&mut group), 23);
+    assert_eq!(group.data, vec![7, 42, 42]);
+    assert_eq!(finish(group), 303);
+    assert_eq!(finish(sample()), 101);
+    assert_eq!(caller(sample()), 214);
+    assert!(std::panic::catch_unwind(|| reject(&sample())).is_err());
+}
+"""
+
+BORROW_DIRECT = """
+namespace baport
+
+impl BaTrait_Measure<u32, Vec<u32>> for Vec<u32> {
+    fn width_T(arg0: Vec<u32>) -> u64 { width__std__vec__Vec_u32__u32(arg0) }
+}
+
+fn sample() -> Group<Stream, Vec<u32>, u32> {
+    let data: Vec<u32> = Vec.new()
+    data.push(7)
+    Group<Stream, Vec<u32>, u32> { extra: Stream { n: 0 }, other: 1, data: move data }
+}
+
+test "shared observation preserves storage until consumption" {
+    let group = sample()
+    assert Group_I__B__width<u32, Stream, Vec<u32>, Vec<u32>>(group) == 1
+    assert Group_I__B__width__Stream_std__vec__Vec_u32_(group) == 1
+    assert extend<u32, Stream>(mut group) == 12
+    assert extend__Stream(mut group) == 23
+    assert group.data[0] == 7
+    assert group.data[2] == 42
+    assert finish<u32, Stream>(move group) == 303
+    assert finish__Stream(move sample()) == 101
+    assert caller(move sample()) == 214
+}
+"""
+
+
 @unittest.skipUnless(
     shutil.which("rustup") and shutil.which("blood")
     and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
     "requires Blood and the pinned rustc-dev nightly",
 )
 class ProjectedMoves(unittest.TestCase):
-    def test_associated_input_moves_once_and_receivers_can_be_reused(self):
+    def compare(self, rust, oracle, direct, count):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             source = root / "moves.rs"
             port = root / "port"
-            source.write_text(SOURCE + ORACLE)
+            source.write_text(rust + oracle)
             subprocess.run(["rustc", "+" + TOOLCHAIN, source, "-o", root / "oracle"], check=True)
-            subprocess.run([root / "oracle"], check=True)
-            source.write_text(SOURCE)
+            subprocess.run([root / "oracle"], check=True, stderr=subprocess.PIPE)
+            source.write_text(rust)
             subprocess.run(
                 [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc", source, port],
                 check=True, stdout=subprocess.PIPE,
             )
             generated = (port / "port.blood").read_text()
-            self.assertIn("A: BaTrait_Apply<S_Item, A_Out>", generated)
-            self.assertIn("BaTrait_Apply.apply_T(mut a, move BaTrait_Supply.take(mut s))", generated)
-            self.assertRegex(generated, r"// TODO nested .*unsupported type")
-            self.assertRegex(generated, r"// TODO rejected .*Resource")
-            (port / "direct_test.blood").write_text(DIRECT)
-            subprocess.run(["blood", "check", "--json", "--all-errors"], cwd=port, check=True)
+            (port / "direct_test.blood").write_text(direct)
+            subprocess.run(
+                ["blood", "check", "--json", "--all-errors"],
+                cwd=port, check=True, stdout=subprocess.PIPE,
+            )
             result = subprocess.run(
                 ["blood", "test", "--engine", "native", "--db", root / "db"],
                 cwd=port, env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
                 text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             )
             self.assertEqual(result.returncode, 0, result.stdout)
-            self.assertIn("executed=2 passed=2", result.stdout)
+            self.assertIn(f"executed={count} passed={count}", result.stdout)
+            return generated
+
+    def test_associated_input_moves_once_and_receivers_can_be_reused(self):
+        generated = self.compare(SOURCE, ORACLE, DIRECT, 2)
+        self.assertIn("A: BaTrait_Apply<S_Item, A_Out>", generated)
+        self.assertIn("BaTrait_Apply.apply_T(mut a, move BaTrait_Supply.take(mut s))", generated)
+        self.assertRegex(generated, r"// TODO nested .*unsupported type")
+        self.assertRegex(generated, r"// TODO rejected .*Resource")
+
+    def test_shared_read_before_mutation_and_consumption(self):
+        generated = self.compare(BORROWS, BORROW_ORACLE, BORROW_DIRECT, 1)
+        self.assertIn("impl BaTrait_std_borrow_Borrow for Vec<u32>", generated)
+        self.assertRegex(generated, r"// TODO reject .*local trait witness")
 
 
 if __name__ == "__main__":
