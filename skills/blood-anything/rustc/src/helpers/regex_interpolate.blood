@@ -1,0 +1,207 @@
+fn baRegexCaptureSlot(caps: Ext_regex_automata__util__captures__Captures, index: u64) -> Option<(u64, u64)> {
+    let pid = match caps.pid { .Some(pid) => pid, .None => return .None }
+    let pattern: u64 = ((pid.field0).field0).to_u64()
+    let ranges = (caps.group_info.field0).slot_ranges
+    if ranges.len() == 0 || pattern >= ranges.len() { return .None }
+    let slot: u64 = 0
+    if ranges.len() == 1 {
+        let start2 = match (try index.checked_mul(2u64)) { .Ok(v) => v, .Err(_) => return .None }
+        match (try start2.checked_add(1u64)) { .Ok(_) => {}, .Err(_) => return .None }
+        slot = start2
+    } else {
+        let range = ranges[pattern]
+        let range_start: u64 = ((range.0).field0).to_u64()
+        let range_end: u64 = ((range.1).field0).to_u64()
+        let group_len: u64 = 1u64 + (range_end - range_start) / 2u64
+        if index >= group_len { return .None }
+        slot = if index == 0 { pattern * 2u64 } else { range_start + (index - 1u64) * 2u64 }
+    }
+    if slot >= caps.slots.len() { return .None }
+    let end_slot: u64 = slot + 1u64
+    if end_slot >= caps.slots.len() { return .None }
+    let start_value = match caps.slots[slot] { .Some(v) => v, .None => return .None }
+    let end_value = match caps.slots[end_slot] { .Some(v) => v, .None => return .None }
+    .Some(((start_value.field0).wrapping_sub(1u64), (end_value.field0).wrapping_sub(1u64)))
+}
+
+fn baRegexCaptureNameIndex(caps: Ext_regex_automata__util__captures__Captures, name: str) -> Option<u64> {
+    let pid = match caps.pid { .Some(pid) => pid, .None => return .None }
+    let pattern: u64 = ((pid.field0).field0).to_u64()
+    let maps = (caps.group_info.field0).name_to_index
+    if pattern >= maps.len() { return .None }
+    match (try maps[pattern].get(name)) {
+        .Ok(index) => .Some(((index.field0).to_u64())),
+        .Err(_) => .None,
+    }
+}
+
+fn baRegexParseUsize(text: str) -> Option<u64> {
+    let bytes: [u8] = text
+    if bytes.len() == 0 { return .None }
+    let i: u64 = 0
+    if bytes[0] == 43u8 { i = 1 }
+    if i == bytes.len() { return .None }
+    let value: u64 = 0
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        value = match (try value.checked_mul(10u64)) { .Ok(v) => v, .Err(_) => return .None }
+        value = match (try value.checked_add((b - 48u8).to_u64())) { .Ok(v) => v, .Err(_) => return .None }
+        i += 1
+    }
+    .Some(value)
+}
+
+fn baRegexCapLetter(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+fn baRegexAppendStringCapture(caps: Ext_regex_automata__util__captures__Captures, haystack: str, index: u64, mut dst: str) {
+    match baRegexCaptureSlot(caps, index) {
+        .Some(span) => std.text.push(mut dst, haystack[span.0..span.1]),
+        .None => {},
+    }
+}
+
+fn baRegexAppendBytesCapture(caps: Ext_regex_automata__util__captures__Captures, haystack: [u8], index: u64, mut dst: Vec<u8>) {
+    match baRegexCaptureSlot(caps, index) {
+        .Some(span) => {
+            let i: u64 = span.0
+            while i < span.1 {
+                dst.push(haystack[i])
+                i += 1
+            }
+        },
+        .None => {},
+    }
+}
+
+fn baRegexFindCapRefString(replacement: str, dollar: u64) -> Option<(u64, bool, u64, str)> {
+    let bytes: [u8] = replacement
+    if dollar + 1u64 >= bytes.len() { return .None }
+    let start: u64 = dollar + 1u64
+    if bytes[start] == 123u8 {
+        let name_start: u64 = start + 1u64
+        let end: u64 = name_start
+        while end < bytes.len() && bytes[end] != 125u8 { end += 1 }
+        if end >= bytes.len() { return .None }
+        let name: str = (replacement[name_start..end]).clone()
+        match baRegexParseUsize(name) {
+            .Some(number) => return .Some((end + 1u64, true, number, name)),
+            .None => return .Some((end + 1u64, false, 0u64, name)),
+        }
+    }
+    let end: u64 = start
+    while end < bytes.len() && baRegexCapLetter(bytes[end]) { end += 1 }
+    if end == start { return .None }
+    let name: str = (replacement[start..end]).clone()
+    match baRegexParseUsize(name) {
+        .Some(number) => .Some((end, true, number, name)),
+        .None => .Some((end, false, 0u64, name)),
+    }
+}
+
+fn baRegexFindCapRefBytes(replacement: [u8], dollar: u64) -> Option<(u64, bool, u64, str)> {
+    if dollar + 1u64 >= replacement.len() { return .None }
+    let start: u64 = dollar + 1u64
+    if replacement[start] == 123u8 {
+        let name_start: u64 = start + 1u64
+        let end: u64 = name_start
+        while end < replacement.len() && replacement[end] != 125u8 { end += 1 }
+        if end >= replacement.len() { return .None }
+        let name: str = match (try std.text.from_utf8_slice(replacement[name_start..end])) {
+            .Ok(text) => (text).clone(),
+            .Err(_) => return .None,
+        }
+        match baRegexParseUsize(name) {
+            .Some(number) => return .Some((end + 1u64, true, number, name)),
+            .None => return .Some((end + 1u64, false, 0u64, name)),
+        }
+    }
+    let end: u64 = start
+    while end < replacement.len() && baRegexCapLetter(replacement[end]) { end += 1 }
+    if end == start { return .None }
+    let name: str = match (try std.text.from_utf8_slice(replacement[start..end])) {
+        .Ok(text) => (text).clone(),
+        .Err(_) => return .None,
+    }
+    match baRegexParseUsize(name) {
+        .Some(number) => .Some((end, true, number, name)),
+        .None => .Some((end, false, 0u64, name)),
+    }
+}
+
+fn baRegexPushBytes(mut dst: Vec<u8>, source: [u8], start: u64, end: u64) {
+    let i: u64 = start
+    while i < end {
+        dst.push(source[i])
+        i += 1
+    }
+}
+
+fn baRegexInterpolateString(caps: Ext_regex_automata__util__captures__Captures, haystack: str, replacement: str, mut dst: str) {
+    let bytes: [u8] = replacement
+    let pos: u64 = 0
+    while pos < replacement.len() {
+        let dollar: u64 = pos
+        while dollar < bytes.len() && bytes[dollar] != 36u8 { dollar += 1 }
+        if dollar >= bytes.len() { break }
+        if dollar > pos { std.text.push(mut dst, replacement[pos..dollar]) }
+        if dollar + 1u64 < bytes.len() && bytes[dollar + 1u64] == 36u8 {
+            std.text.push(mut dst, "$")
+            pos = dollar + 2u64
+            continue
+        }
+        match baRegexFindCapRefString(replacement, dollar) {
+            .None => {
+                std.text.push(mut dst, "$")
+                pos = dollar + 1u64
+            },
+            .Some(cap) => {
+                pos = cap.0
+                if cap.1 {
+                    baRegexAppendStringCapture(caps, haystack, cap.2, mut dst)
+                } else {
+                    match baRegexCaptureNameIndex(caps, cap.3) {
+                        .Some(index) => baRegexAppendStringCapture(caps, haystack, index, mut dst),
+                        .None => {},
+                    }
+                }
+            },
+        }
+    }
+    if pos < replacement.len() { std.text.push(mut dst, replacement[pos..replacement.len()]) }
+}
+
+fn baRegexInterpolateBytes(caps: Ext_regex_automata__util__captures__Captures, haystack: [u8], replacement: [u8], mut dst: Vec<u8>) {
+    let pos: u64 = 0
+    while pos < replacement.len() {
+        let dollar: u64 = pos
+        while dollar < replacement.len() && replacement[dollar] != 36u8 { dollar += 1 }
+        if dollar >= replacement.len() { break }
+        if dollar > pos { baRegexPushBytes(mut dst, replacement, pos, dollar) }
+        if dollar + 1u64 < replacement.len() && replacement[dollar + 1u64] == 36u8 {
+            dst.push(36u8)
+            pos = dollar + 2u64
+            continue
+        }
+        match baRegexFindCapRefBytes(replacement, dollar) {
+            .None => {
+                dst.push(36u8)
+                pos = dollar + 1u64
+            },
+            .Some(cap) => {
+                pos = cap.0
+                if cap.1 {
+                    baRegexAppendBytesCapture(caps, haystack, cap.2, mut dst)
+                } else {
+                    match baRegexCaptureNameIndex(caps, cap.3) {
+                        .Some(index) => baRegexAppendBytesCapture(caps, haystack, index, mut dst),
+                        .None => {},
+                    }
+                }
+            },
+        }
+    }
+    if pos < replacement.len() { baRegexPushBytes(mut dst, replacement, pos, replacement.len()) }
+}

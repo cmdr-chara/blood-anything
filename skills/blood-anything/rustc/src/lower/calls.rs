@@ -14993,6 +14993,41 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
             if !target.is_local() {
+                // regex-automata exposes capture interpolation as a concrete
+                // external method, but its meaning is only byte scanning plus
+                // lookups in the public Captures state. Emit that algorithm
+                // over the represented state; this is not a regex engine shim.
+                if matches!(
+                    tcx.def_path_str(target).as_str(),
+                    "regex_automata::util::captures::Captures::interpolate_string_into"
+                        | "regex_automata::util::captures::Captures::interpolate_bytes_into"
+                ) && let [haystack, replacement, dest] = args
+                {
+                    if !self.inert_panic_input(receiver)
+                        || !self.inert_panic_input(haystack)
+                        || !self.inert_panic_input(replacement)
+                    {
+                        return Err("regex interpolation input".into());
+                    }
+                    let mut lines = Vec::new();
+                    let Some(place) = self.exclusive_place(dest, &mut lines)? else {
+                        return Err("regex interpolation destination".into());
+                    };
+                    let string = tcx.def_path_str(target).ends_with("interpolate_string_into");
+                    let helper = if string {
+                        "baRegexInterpolateString"
+                    } else {
+                        "baRegexInterpolateBytes"
+                    };
+                    self.helper(helper);
+                    lines.push(format!(
+                        "{helper}({}, {}, {}, mut {place})",
+                        self.expr(receiver)?,
+                        self.expr(haystack)?,
+                        self.expr(replacement)?,
+                    ));
+                    return Ok(block(&lines));
+                }
                 if let Some(code) = self.external_mir_call(target, types, e, &all)? {
                     return Ok(code);
                 }

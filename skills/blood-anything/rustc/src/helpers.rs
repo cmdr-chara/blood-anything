@@ -1361,6 +1361,9 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baParseWide" => &[PARSE_WIDE],
         "baParseRadixSigned" => &[RADIX_DIGIT, PARSE_RADIX_SIGNED],
         "baParseRadixUnsigned" => &[RADIX_DIGIT, PARSE_RADIX_UNSIGNED],
+        "baRegexInterpolateString" | "baRegexInterpolateBytes" => {
+            &[include_str!("helpers/regex_interpolate.blood")]
+        }
         _ => unreachable!("unknown helper {name}"),
     }
 }
