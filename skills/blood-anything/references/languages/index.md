@@ -1,6 +1,6 @@
 # Source languages
 
-These notes guide manual ports and adapter design. No compiler frontend for the source language is bundled.
+These notes guide manual ports and adapter design. See [typed Rust](../automation.md#typed-rust-translation) and [native commands and workers](../conversion.md) for the supported automatic paths.
 
 - [Rust](rust.md)
 - [C and C++](native.md)

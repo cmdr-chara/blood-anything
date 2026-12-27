@@ -1,5 +1,7 @@
 # CLI contract
 
+For standalone commands and persistent function workers, see [app convert, plan, convert and export](conversion.md).
+
 Use `python3 "$BA" COMMAND PROJECT`. PROJECT is the working directory for both commands. Core commands use Python's standard library. See [workspace.md](workspace.md) for optional tools and dependencies. Run `--help` for options.
 
 ```json

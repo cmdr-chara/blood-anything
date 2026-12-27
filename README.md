@@ -94,6 +94,18 @@ These results come from the [workspace preview](docs/status.md). â€œTranslatedâ€
 
 Native tests cover a subset of the generated code. For example, the [array tests](tests/test_mut_array_try_into.py) check both the return value and the bytes written back to the caller. Before switching, compare both versions on inputs your app uses, including empty inputs and values near a limit. [How verification works](skills/blood-anything/references/verification.md)
 
+## Convert a command or a scalar function
+
+The Python CLI can compile small Python, JavaScript and TypeScript commands with local imports to standalone Blood programs. Install the syntax parsers in your Python environment and supply cases to compare both programs.
+
+~~~sh
+python3 -m pip install -r skills/blood-anything/requirements-ast.txt
+BA=skills/blood-anything/scripts/ba.py
+python3 "$BA" app convert invoice.py invoice-port --cases inputs.json
+~~~
+
+For C or Bash functions, use `plan` to inspect the file, `convert` to compare results and `export` to reuse a native process from Node.js. Clang supplies the C syntax tree. Bash comparisons require a Blood implementation. [Examples, supported syntax and worker API](skills/blood-anything/references/conversion.md)
+
 ## Use a coding agent
 
 The [Blood Anything skill](skills/blood-anything/SKILL.md) guides your agent through writing, testing and building Blood apps.

@@ -2,6 +2,8 @@
 
 | Area | Evidence | Limits |
 | --- | --- | --- |
+| [Native CLI conversion](../tests/test_conversion.py) | 14 input cases across Python and JS/TS commands, including UTF-16 lengths, nonzero exits and stderr. A mismatching numeric input rejects the conversion. | Linux x86-64, Blood 0.0.23 and Node.js 24.13.1, UTF-8 and bounded integer operations |
+| [Function workers](../skills/blood-anything/references/conversion.md) | Two C functions, one Bash predicate, 2,002 calls on one exported worker, a separate 64-bit boundary batch and rejection of a changed executable | Signed 64-bit inputs, Boolean or signed 64-bit result, manual Bash port |
 | CLI | 65 tests across CLI, bridges, MCP and Blood examples | Small trusted programs on Linux |
 | Rust → Blood | Two compiled programs, seven matching inputs | Newline counting only |
 | Language notes | Written guidance | Guidance alone does not provide an adapter |
