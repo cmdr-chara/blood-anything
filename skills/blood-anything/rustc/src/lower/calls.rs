@@ -1222,16 +1222,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 continue;
             }
             let clauses = self.tcx.clauses_of(imp).instantiate(self.tcx, impl_args);
-            if clauses.into_iter().any(|(clause, _)| {
+            let missing_bound = clauses.into_iter().any(|(clause, _)| {
                 let obligation = Obligation::new(
                     self.tcx,
                     ObligationCause::dummy(),
                     param_env,
                     clause.skip_normalization(),
                 );
-                let holds = infcx.predicate_must_hold_modulo_regions(&obligation);
-                !holds
-            }) {
+                !infcx.predicate_must_hold_modulo_regions(&obligation)
+            });
+            if missing_bound && !self.unique_shared_impl(actual_trait, id, imp, impl_args) {
                 continue;
             }
             found.push((imp, impl_args));
@@ -1245,6 +1245,53 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         }
         Some((target, impl_args))
+    }
+
+    // A caller can require Wrapper<T>: Read without naming all the
+    // bounds on the dependency's impl. For a trait with only Self, no
+    // downstream crate can add another impl for a foreign, non-fundamental
+    // wrapper. If every other impl has a different nominal receiver, the
+    // proven obligation above therefore selects this impl for every valid
+    // substitution. Keep the Copy proof independent of those hidden bounds.
+    fn unique_shared_impl(
+        &self,
+        trait_ref: ty::TraitRef<'tcx>,
+        method: DefId,
+        candidate: DefId,
+        impl_args: ty::GenericArgsRef<'tcx>,
+    ) -> bool {
+        let tcx = self.tcx;
+        let Some(wrapper) = trait_ref.self_ty().ty_adt_def() else {
+            return false;
+        };
+        if trait_ref.args.len() != 1
+            || wrapper.is_fundamental()
+            || tcx.def_kind(method) != DefKind::AssocFn
+        {
+            return false;
+        }
+        let sig = tcx
+            .fn_sig(method)
+            .instantiate_identity()
+            .skip_normalization()
+            .skip_binder();
+        let [input] = sig.inputs() else { return false };
+        if !matches!(input.kind(), ty::Ref(_, ty, hir::Mutability::Not) if ty.is_param(0))
+            || !matches!(sig.output().kind(), ty::Ref(_, _, hir::Mutability::Not))
+        {
+            return false;
+        }
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        impl_args
+            .types()
+            .all(|t| tcx.type_is_copy_modulo_regions(env, t))
+            && tcx.all_impls(trait_ref.def_id).all(|other| {
+                other == candidate
+                    || matches!(
+                        tcx.type_of(other).instantiate_identity().skip_normalization().kind(),
+                        ty::Adt(def, _) if *def != wrapper
+                    )
+            })
     }
 
     pub(super) fn resolved(
