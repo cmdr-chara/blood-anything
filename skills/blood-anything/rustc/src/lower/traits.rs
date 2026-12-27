@@ -1688,6 +1688,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                         && !stateless_closure_parameter(index, ty)
                 })
         {
+            if owner == tr && projection.is_none() && site_override.is_none()
+                && let Some(call) = self.loan_operation(method, args, e, capture)
+            {
+                return Ok(call);
+            }
             return Err("generic trait operation".into());
         }
         if sig.inputs().len() != args.len() {

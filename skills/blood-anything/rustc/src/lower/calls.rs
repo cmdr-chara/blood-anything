@@ -1369,6 +1369,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         // cannot select a trait witness on that tuple. Keep the Rust Self
         // type in the instance key so rustc resolves the individual calls.
         let trait_method = self.tcx.trait_of_assoc(target).is_some();
+        // A visitor implementation specialized on an exclusive loan must
+        // retain the reference in its instance key. Erasing it to the
+        // referent would select a by-value trait implementation instead.
+        let loan_argument = |index: usize, arg: ty::GenericArg<'tcx>| {
+            let Some(actual) = arg.as_type() else {
+                return false;
+            };
+            let ty::Ref(_, inner, hir::Mutability::Mut) = *actual.kind() else {
+                return false;
+            };
+            let ty::Adt(def, params) = *inner.kind() else {
+                return false;
+            };
+            let signature = self.tcx.fn_sig(target).instantiate_identity().skip_normalization().skip_binder();
+            def.did().is_local()
+                && !def.has_dtor(self.tcx)
+                && params.iter().all(|p| p.as_type().is_some_and(scalar))
+                && self.tcx.opt_associated_item(target).and_then(|i| i.trait_item_def_id()).is_some()
+                && matches!(self.tcx.generics_of(target).own_params.as_slice(), [p] if p.index as usize == index)
+                && result_parts(self.tcx, signature.output()).is_some()
+                && matches!(signature.inputs(),
+                    [_, data] if matches!(data.kind(), ty::Param(p) if p.index as usize == index))
+        };
         // Local trait bounds on &T and 128-bit integers also need the
         // original Rust type to distinguish implementations after erasure.
         let erased_witness = |index: usize, arg: ty::GenericArg<'tcx>| {
@@ -1382,6 +1405,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if args.len() == self.tcx.generics_of(target).count()
             && args.iter().enumerate().all(|(index, a)| {
                 a.as_type().is_some_and(supported)
+                    || loan_argument(index, a)
                     || erased_witness(index, a)
                     || (trait_method && index == 0 && a.as_type().is_some_and(wide_int))
                     || a.as_region().is_some()
@@ -3391,9 +3415,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             _ => None,
         };
         if let Some(id) = callee {
-            // The value/channel mode of a function is fixed by its generic
-            // definition, so every instance key sharing the id agrees. Trait
-            // methods resolve to their impls, whose ids share the mode.
+            // A trait declaration and its selected impl have different
+            // DefIds. Inspect the impl's generic definition: a projected
+            // error stays a value even when the instance normalizes it.
+            let id = if self.tcx.trait_of_assoc(id).is_some()
+                && let E::MethodCall(..) = expr.kind
+                && !self.check.node_args(expr.hir_id).has_non_region_param()
+                && let Ok(Some(instance)) = ty::Instance::try_resolve(
+                    self.tcx,
+                    ty::TypingEnv::post_analysis(self.tcx, self.id),
+                    id,
+                    self.check.node_args(expr.hir_id),
+                )
+            {
+                instance.def_id()
+            } else {
+                id
+            };
             if let Some(function) = self
                 .program
                 .functions

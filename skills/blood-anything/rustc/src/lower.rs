@@ -10,6 +10,7 @@ mod cursors;
 mod derived_debug;
 mod integer;
 mod iter;
+mod loan_operation;
 mod mir_inline;
 mod num_cast;
 mod text;
@@ -255,6 +256,7 @@ pub struct Lower<'a, 'tcx> {
     pub effects: Effects,
     pub calls: Vec<Call<'tcx>>,
     pub operations: Vec<Operation<'tcx>>,
+    pub loan_operations: Vec<loan_operation::LoanOperation>,
     pub concrete_witnesses: Vec<(DefId, Ty<'tcx>)>,
     pub request: Option<Key<'tcx>>,
     pub fatal: bool,
@@ -655,6 +657,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             suppress_box_copy: false,
             calls: Vec::new(),
             operations: Vec::new(),
+            loan_operations: Vec::new(),
             concrete_witnesses: Vec::new(),
             request: None,
             fatal: false,
