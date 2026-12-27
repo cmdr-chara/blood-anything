@@ -164,6 +164,32 @@ impl BaTrait_serde_Serializer<str, UnitErr, DummySeq, DummyTuple, DummyTupleStru
     fn serialize_u64(move arg0: CopySer, move arg1: u64) -> std.Result<str, UnitErr> { .Ok(u64_text(arg1)) }
     fn serialize_unit(move arg0: CopySer) -> std.Result<str, UnitErr> { .Ok("null") }
 }
+
+// A second serializer whose collect_seq deliberately differs from the
+// compact default. If the operation did not dispatch through the witness,
+// arrays serialized with MarkSer would use CopySer/compact behavior.
+@derive(Copy)
+struct MarkSer {}
+fn ser_value_marked(value: Value) -> str {
+    match value__Value_serialize<str, UnitErr, DummySeq, DummyTuple, DummyTupleStruct, DummyTupleVariant, MapSer, DummyStruct, DummyStructVariant, MarkSer>(value, move MarkSer {}) {
+        .Ok(s) => s,
+        .Err(_) => { assert false }
+    }
+}
+impl BaTrait_serde_Serializer<str, UnitErr, DummySeq, DummyTuple, DummyTupleStruct, DummyTupleVariant, MapSer, DummyStruct, DummyStructVariant> for MarkSer {
+    fn collect_seq_Vec_Value_(arg0: MarkSer, arg1: Vec<Value>) -> std.Result<str, UnitErr> {
+        .Ok("<seq>")
+    }
+    fn serialize_bool(move arg0: MarkSer, move arg1: bool) -> std.Result<str, UnitErr> { .Ok(if arg1 { "true" } else { "false" }) }
+    fn serialize_f64(move arg0: MarkSer, move arg1: f64) -> std.Result<str, UnitErr> { assert false }
+    fn serialize_i64(move arg0: MarkSer, move arg1: i64) -> std.Result<str, UnitErr> { .Ok(i64_text(arg1)) }
+    fn serialize_map(move arg0: MarkSer, move arg1: Option<u64>) -> std.Result<MapSer, UnitErr> { assert false }
+    fn serialize_map_end(move arg0: MapSer) -> std.Result<str, UnitErr> { assert false }
+    fn serialize_map_serialize_entry_alloc__string__String_value__Value(mut arg0: MapSer, arg1: str, arg2: Value) -> std.Result<(), UnitErr> { assert false }
+    fn serialize_str(move arg0: MarkSer, arg1: str) -> std.Result<str, UnitErr> { assert false }
+    fn serialize_u64(move arg0: MarkSer, move arg1: u64) -> std.Result<str, UnitErr> { .Ok(u64_text(arg1)) }
+    fn serialize_unit(move arg0: MarkSer) -> std.Result<str, UnitErr> { .Ok("null") }
+}
 """
 
 
@@ -228,6 +254,16 @@ test "value serialize {index}" {{
 }}
 """)
             parts.append("""
+test "value serialize array dispatch witness override" {
+    let items = Vec<Value>.new()
+    items.push(Value.Null)
+    items.push(Value.Bool { field0: true })
+    assert ser_value_marked(Value.Array { field0: items }) == "<seq>"
+}
+test "value serialize scalar same across witnesses" {
+    assert ser_value_marked(Value.Null) == "null"
+    assert ser_value_marked(Value.Number { field0: Number { n: N.PosInt { field0: 5u64 } } }) == "5"
+}
 test "mapkey deserialize enum borrowed" {
     let key = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "variant" } }
     assert (value__de__MapKeyDeserializer__de__deserialize_enum<u32, EnumSeed>(move key, "E", ["variant"], move EnumSeed {}))? == 7
@@ -247,7 +283,7 @@ test "mapkey deserialize enum owned" {
                 self.assertEqual(run.returncode, 0, output)
                 if command[0] == "check":
                     self.assertTrue(json.loads(run.stdout)["ok"], output)
-            count = 7 + 2
+            count = 7 + 2 + 2
             self.assertIn(f"executed={count} passed={count} failed=0", output, output)
 
 
