@@ -6887,12 +6887,14 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     // Inferred mutability can invalidate a previously legal coercion. Recheck
     // call sites with final effects before committing any generated body.
     let mut bodies = HashMap::new();
+    let mut iterator_methods = HashMap::new();
     for &id in &ids {
         if program.functions[&id].todo.is_none() {
             let (initial_body, initial_lower) = program.body(id);
             let fatal = initial_lower.fatal;
             let mut lowered = initial_body;
             let mut final_operations = initial_lower.operations;
+            let mut methods = initial_lower.iterator_methods;
             let mut final_concrete_witnesses = initial_lower.concrete_witnesses;
             if lowered.is_err() && program.functions[&id].copy_relaxed && !fatal {
                 let name = program.functions[&id].name.clone();
@@ -6912,6 +6914,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     let (retried_body, retried_lower) = program.body(id);
                     lowered = retried_body;
                     final_operations = retried_lower.operations;
+                    methods = retried_lower.iterator_methods;
                     final_concrete_witnesses = retried_lower.concrete_witnesses;
                 }
             }
@@ -6923,11 +6926,41 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     // from the trait declaration even though the body uses it.
                     let function = program.functions.get_mut(&id).unwrap();
                     function.operations = final_operations;
+                    if !methods.is_empty() {
+                        iterator_methods.insert(id, methods);
+                    }
                     function.concrete_witnesses = final_concrete_witnesses;
                     bodies.insert(id, body);
                 }
                 Err(reason) => program.functions.get_mut(&id).unwrap().todo = Some(reason),
             }
+        }
+    }
+    let mut method_traits = BTreeSet::new();
+    for (&key, methods) in &iterator_methods {
+        let f = program.functions.get_mut(&key).unwrap();
+        for method in methods {
+            let name = &method.name;
+            let bound = format!("{name}<{}>", method.arguments.join(", "));
+            ensure_generic_bound(&mut f.generics, &method.owner, &bound);
+            let (params, inputs) = if method.arguments.len() == 1 {
+                ("Source", "mut source: Source")
+            } else {
+                ("Source, Buffer", "mut source: Source, mut buffer: Buffer")
+            };
+            method_traits.insert(format!(
+                "pub trait {name}<{params}> {{\n    fn apply({inputs}) -> Option<Self>\n}}"
+            ));
+        }
+    }
+    definitions.extend(method_traits);
+    // A call to a concrete specialization resolves the method in rustc.
+    // A generic caller still needs its own witness substitutions.
+    for f in program.functions.values_mut() {
+        if f.todo.is_none()
+            && f.calls.iter().any(|call| iterator_methods.contains_key(&call.target))
+        {
+            f.todo = Some("forwarded iterator method witness".into());
         }
     }
     program.propagate(&ids);

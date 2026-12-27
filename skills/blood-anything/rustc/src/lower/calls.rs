@@ -1369,6 +1369,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         // cannot select a trait witness on that tuple. Keep the Rust Self
         // type in the instance key so rustc resolves the individual calls.
         let trait_method = self.tcx.trait_of_assoc(target).is_some();
+        // Erasing &mut I to I here would move a copy of the iterator into
+        // an IntoIterator method. Keep the reference in the instance so
+        // into_iter and subsequent next calls use the original cursor.
+        let borrowed_iterator = |index: usize, arg: ty::GenericArg<'tcx>| {
+            let Some(ty::Ref(_, inner, hir::Mutability::Mut)) = arg.as_type().map(|t| t.kind()) else {
+                return false;
+            };
+            inner.ty_adt_def().is_some_and(|def| def.did().is_local())
+                && supported(*inner)
+                && self.tcx.lang_items().iterator_trait().is_some_and(|tr| {
+                    self.trait_bound_proven(tr, *inner)
+                })
+                && self.tcx.param_env(target).caller_bounds().any(|clause| {
+                    let Some(bound) = clause.as_trait_clause() else { return false };
+                    let bound = bound.skip_binder();
+                    self.tcx.is_diagnostic_item(sym::IntoIterator, bound.def_id())
+                        && matches!(bound.self_ty().kind(), ty::Param(p) if p.index as usize == index)
+                })
+        };
         // Local trait bounds on &T and 128-bit integers also need the
         // original Rust type to distinguish implementations after erasure.
         let erased_witness = |index: usize, arg: ty::GenericArg<'tcx>| {
@@ -1382,6 +1401,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if args.len() == self.tcx.generics_of(target).count()
             && args.iter().enumerate().all(|(index, a)| {
                 a.as_type().is_some_and(supported)
+                    || borrowed_iterator(index, a)
                     || erased_witness(index, a)
                     || (trait_method && index == 0 && a.as_type().is_some_and(wide_int))
                     || a.as_region().is_some()

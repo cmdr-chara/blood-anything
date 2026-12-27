@@ -408,6 +408,150 @@ impl BaTrait_Join<i32, i16, i64> for Mix {
                     out.write("}\n")
             self.check_native(root, port, 3)
 
+    def test_borrowed_iterator_and_associated_buffer(self):
+        source_text = r"""
+pub trait Group {
+    type Elem;
+    type Saved;
+    fn pull<S: IntoIterator<Item = Self::Elem>>(s: S) -> Option<Self>
+    where
+        Self: Sized;
+    fn pull_save<S: IntoIterator<Item = Self::Elem>>(s: S, buf: &mut Self::Saved) -> Option<Self>
+    where
+        Self: Sized;
+}
+#[derive(Clone, Copy)]
+pub struct Cursor {
+    pub x: i32,
+}
+impl Iterator for Cursor {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.x == 3 {
+            None
+        } else {
+            self.x += 1;
+            Some(self.x)
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub struct Duo {
+    pub a: i32,
+    pub b: i32,
+}
+impl Group for Duo {
+    type Elem = i32;
+    type Saved = Option<i32>;
+    fn pull<S: IntoIterator<Item = i32>>(s: S) -> Option<Self> {
+        let mut it = s.into_iter();
+        Some(Duo {
+            a: it.next()?,
+            b: it.next()?,
+        })
+    }
+    fn pull_save<S: IntoIterator<Item = i32>>(s: S, buf: &mut Option<i32>) -> Option<Self> {
+        let mut it = s.into_iter();
+        let a = it.next()?;
+        if let Some(b) = it.next() {
+            Some(Duo { a, b })
+        } else {
+            *buf = Some(a);
+            None
+        }
+    }
+}
+pub fn take<I: Iterator<Item = T::Elem>, T: Group>(i: &mut I) -> Option<T> {
+    T::pull(i)
+}
+pub fn save<I: Iterator<Item = T::Elem>, T: Group>(i: &mut I, buf: &mut T::Saved) -> Option<T> {
+    T::pull_save(i, buf)
+}
+pub fn run(i: &mut Cursor) -> Option<Duo> {
+    take(i)
+}
+pub fn run_save(i: &mut Cursor, buf: &mut Option<i32>) -> Option<Duo> {
+    save(i, buf)
+}
+
+pub fn ambiguous<I, J, T>(i: &mut I, j: &mut J) -> (Option<T>, Option<T>)
+where
+    I: Iterator<Item = T::Elem>,
+    J: Iterator<Item = T::Elem>,
+    T: Group,
+{
+    (T::pull(i), T::pull(j))
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "borrowed.rs"
+            source.write_text(source_text)
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            blocked = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
+            self.assertEqual(blocked, {"ambiguous": "conflicting iterator method witnesses"})
+            oracle = root / "oracle.rs"
+            oracle.write_text(source_text + r"""
+fn main() {
+    for buffered in [false, true] {
+        let mut c = Cursor { x: 0 };
+        let mut buf = None;
+        for _ in 0..3 {
+            let pair = if buffered { run_save(&mut c, &mut buf) } else { run(&mut c) };
+            let (a, b) = pair.map(|d| (d.a, d.b)).unwrap_or((-1, -1));
+            println!("{} {} {} {}", a, b, c.x, buf.unwrap_or(-1));
+        }
+    }
+}
+""")
+            subprocess.run(
+                ["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", root / "oracle"],
+                check=True,
+            )
+            rows = subprocess.check_output([root / "oracle"], text=True).splitlines()
+            self.assertEqual(len(rows), 6)
+            with (port / "port.blood").open("a") as out:
+                out.write(r"""
+impl BaIterMethod_Group_pull<Cursor> for Duo {
+    fn apply(mut source: Cursor) -> Option<Self> { Duo_pull___mut_Cursor(mut source) }
+}
+impl BaIterMethod_Group_pull_save<Cursor, Option<i32>> for Duo {
+    fn apply(mut source: Cursor, mut buffer: Option<i32>) -> Option<Self> {
+        Duo_pull_save___mut_Cursor(mut source, mut buffer)
+    }
+}
+""")
+                params = "<i32, Cursor, i32, Option<i32>, Duo>"
+                for label, plain, saved in [
+                    ("generic", "take" + params, "save" + params),
+                    ("specialization", "take__Cursor_Duo", "save__Cursor_Duo"),
+                    ("caller", "run", "run_save"),
+                ]:
+                    for function, args, results in [
+                        (plain, "mut c", rows[:3]),
+                        (saved, "mut c, mut buf", rows[3:]),
+                    ]:
+                        out.write(f'test "{label} {function}" {{\n')
+                        out.write("    let c = Cursor { x: 0 }\n")
+                        out.write("    let buf: Option<i32> = .None\n")
+                        for index, row in enumerate(results):
+                            a, b, cursor, buffer = row.split()
+                            out.write(f"    let pair{index} = {function}({args})\n")
+                            if a == "-1":
+                                out.write(f"    assert pair{index}.is_none()\n")
+                            else:
+                                out.write(f"""
+    let d{index} = pair{index}.unwrap_or(Duo {{ a: -1, b: -1 }})
+    assert d{index}.a == {a}
+    assert d{index}.b == {b}
+""")
+                            out.write(f"    assert c.x == {cursor}\n")
+                            out.write(f"    assert buf.unwrap_or(-1) == {buffer}\n")
+                        out.write("}\n")
+            self.check_native(root, port, 6)
+
     def test_into_iter_bound_survives_generic_forwarding(self):
         source_text = r"""
 pub trait Reduce<V>: Iterator {

@@ -246,6 +246,12 @@ pub(super) struct RawByteSlice<'tcx> {
     pub len: String,
 }
 
+pub struct IteratorMethod {
+    pub owner: String,
+    pub name: String,
+    pub arguments: Vec<String>,
+}
+
 pub struct Lower<'a, 'tcx> {
     program: &'a Program<'tcx>,
     tcx: TyCtxt<'tcx>,
@@ -255,6 +261,7 @@ pub struct Lower<'a, 'tcx> {
     pub effects: Effects,
     pub calls: Vec<Call<'tcx>>,
     pub operations: Vec<Operation<'tcx>>,
+    pub iterator_methods: Vec<IteratorMethod>,
     pub concrete_witnesses: Vec<(DefId, Ty<'tcx>)>,
     pub request: Option<Key<'tcx>>,
     pub fatal: bool,
@@ -660,6 +667,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             fatal: false,
             storable: Default::default(),
             fused_iterator_params: RefCell::new(BTreeSet::new()),
+            iterator_methods: Vec::new(),
             propagated_refs: RefCell::new(Vec::new()),
             propagation_edges: RefCell::new(Vec::new()),
             blocked: None,
@@ -1016,7 +1024,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         if matches!(
                             self.lower.check.expr_ty_adjusted(receiver).kind(),
                             ty::Ref(_, inner, hir::Mutability::Mut) if inner.is_ref()
-                        ) =>
+                        ) && !self.lower.forwarded_iterator_next(e) =>
                     {
                         Some(receiver)
                     }
@@ -1043,6 +1051,26 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         };
         intravisit::walk_block(&mut scan, block);
         scan.found
+    }
+
+    // Iterator::next on &mut I borrows the reference slot as &mut &mut I.
+    // Only the standard forwarding impl guarantees that it never rebinds it.
+    fn forwarded_iterator_next(&self, expr: &Expr<'tcx>) -> bool {
+        let Some(id) = self.check.type_dependent_def_id(expr.hir_id) else {
+            return false;
+        };
+        if !self.tcx.is_lang_item(id, crate::LangItem::IteratorNext) {
+            return false;
+        }
+        let site = self.check.node_args(expr.hir_id);
+        let ty::Ref(_, inner, hir::Mutability::Mut) = site.type_at(0).kind() else {
+            return false;
+        };
+        if inner.has_non_region_param() || !inner.ty_adt_def().is_some_and(|def| def.did().is_local()) {
+            return false;
+        }
+        let (target, args) = self.resolved(id, site);
+        target != id && target.krate == id.krate && args.types().eq([*inner])
     }
 
     fn fixed_local(&self, expr: &Expr<'tcx>) -> bool {
@@ -1172,6 +1200,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::AddrOf(hir::BorrowKind::Ref, _, place) => self.exclusive_place(place, lines),
             E::MethodCall(_, inner, [], _) if self.as_mut_identity_place(expr, inner) => {
+                self.exclusive_place(inner, lines)
+            }
+            // The standard blanket IntoIterator for Iterator returns self.
+            // Resolve the implementation as a local IntoIterator may instead
+            // have user-defined effects even when the result type is Self.
+            E::MethodCall(_, inner, [], _)
+                if let Some(id) = self.check.type_dependent_def_id(expr.hir_id)
+                    && self.tcx.is_lang_item(id, crate::LangItem::IntoIterIntoIter)
+                    && matches!(self.check.expr_ty(inner).kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                    && self.check.expr_ty(inner) == self.check.expr_ty(expr)
+                    && let (target, args) = self.resolved(id, self.check.node_args(expr.hir_id))
+                    && target != id
+                    && target.krate == id.krate
+                    && args.len() == 1
+                    && args[0].as_type() == Some(self.check.expr_ty(inner)) =>
+            {
                 self.exclusive_place(inner, lines)
             }
             E::Unary(UnOp::Deref, place) if self.check.expr_ty(place).is_ref() => {

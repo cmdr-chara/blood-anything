@@ -1281,6 +1281,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let method = self.check.type_dependent_def_id(e.hir_id)?;
         let receiver_ty = self.check.expr_ty(receiver);
+        if !capture
+            && self.forwarded_iterator_next(e)
+            && let ty::Ref(_, inner, hir::Mutability::Mut) = *receiver_ty.kind()
+            && self.check.node_args(e.hir_id).type_at(0) == receiver_ty
+        {
+            let (target, actual) = self.resolved(method, self.tcx.mk_args(&[inner.into()]));
+            if target.is_local() {
+                return Some(self.call_key(target, actual).and_then(|key| {
+                    self.invoke_instantiated(key, &[receiver], None, Some(actual), None, None)
+                }));
+            }
+        }
         if let Some(tr) = self.tcx.trait_of_assoc(method) {
             // `vec::IntoIter<T>` is represented by its backing Vec, so the
             // initial conversion of an owned Vec is the identity. This must
@@ -1486,6 +1498,119 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(self.lower_operation(expr, tr, method, &[], false, site, Some(payload)))
     }
 
+    // Blood cannot quantify a method over an iterator type. Lift the
+    // instantiated input types onto a separate trait for this method.
+    // Rust supplies an exclusive iterator borrow by value, which must stay
+    // a mutable place all the way through the witness.
+    fn borrowed_iterator_method(
+        &mut self,
+        tr: DefId,
+        method: DefId,
+        args: &[&'tcx Expr<'tcx>],
+        site: ty::GenericArgsRef<'tcx>,
+    ) -> Option<Code> {
+        let tcx = self.tcx;
+        if !tr.is_local()
+            || tcx.generics_of(tr).count() != 1
+            || self.key.args.is_some()
+            || site.len() != 2
+            || !(1..=2).contains(&args.len())
+        {
+            return None;
+        }
+        let ty::Param(owner) = site[0].as_type()?.kind() else {
+            return None;
+        };
+        let ty::Ref(_, iter, hir::Mutability::Mut) = *site[1].as_type()?.kind() else {
+            return None;
+        };
+        let source = match iter.kind() {
+            ty::Adt(_, args) if crate::types::is_std_iter_fuse(tcx, iter) => args.type_at(0),
+            _ => iter,
+        };
+        let ty::Param(cursor) = source.kind() else {
+            return None;
+        };
+        let sig = tcx
+            .fn_sig(method)
+            .instantiate_identity()
+            .skip_normalization()
+            .skip_binder();
+        if sig.safety().is_unsafe()
+            || sig.inputs().len() != args.len()
+            || !self.caller_param_has_trait(cursor.index, tcx.lang_items().iterator_trait()?)
+            || !self.caller_param_has_trait(owner.index, tr)
+            || !matches!(sig.inputs()[0].kind(), ty::Param(p) if p.index == 1)
+            || !matches!(sig.output().kind(), ty::Adt(def, args)
+                if tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                    && args.type_at(0) == tcx.types.self_param)
+            || !tcx.param_env(method).caller_bounds().any(|clause| {
+                clause.as_trait_clause().is_some_and(|bound| {
+                    let bound = bound.skip_binder();
+                    bound.self_ty() == sig.inputs()[0]
+                        && tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, bound.def_id())
+                })
+            })
+        {
+            return None;
+        }
+        let owner = type_param_name(owner.name, owner.index);
+        let name = format!("BaIterMethod_{}", tcx.def_path_str(method).replace("::", "_"));
+        let mut arguments = vec![self.ty(iter).ok()?];
+        if let Some(second) = sig.inputs().get(1) {
+            let ty::Ref(_, inner, hir::Mutability::Mut) = *second.kind() else {
+                return None;
+            };
+            let ty::Alias(_, alias) = inner.kind() else {
+                return None;
+            };
+            let ty::AliasTyKind::Projection { def_id } = alias.kind else {
+                return None;
+            };
+            if tcx.parent(def_id) != tr
+                || alias.args.len() != 1
+                || alias.args.type_at(0) != tcx.types.self_param
+            {
+                return None;
+            }
+            let ty::Ref(_, buffer, hir::Mutability::Mut) = *self.check.expr_ty_adjusted(args[1]).kind() else {
+                return None;
+            };
+            if buffer.is_ref() {
+                return None;
+            }
+            arguments.push(self.ty(buffer).ok()?);
+        }
+        if self.iterator_methods.iter().any(|other| {
+            other.name == name && other.owner == owner && other.arguments != arguments
+        }) {
+            return Some(Err("conflicting iterator method witnesses".into()));
+        }
+        let mut places = Vec::new();
+        let mut setup = Vec::new();
+        for arg in args {
+            if !matches!(self.check.expr_ty(arg).kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                || self.check.expr_ty(arg) != self.check.expr_ty_adjusted(arg)
+            {
+                return Some(Err("adjusted iterator method place".into()));
+            }
+            let Ok(Some(place)) = self.exclusive_place(arg, &mut setup) else {
+                return Some(Err("iterator method requires exclusive places".into()));
+            };
+            if !setup.is_empty() {
+                return Some(Err("computed iterator method place".into()));
+            }
+            places.push(format!("mut {place}"));
+        }
+        let call = format!("{name}.apply<{owner}>({})", places.join(", "));
+        self.iterator_methods.push(IteratorMethod {
+            owner,
+            name,
+            arguments,
+        });
+        Some(Ok(call))
+    }
+
     fn lower_operation(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -1518,6 +1643,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             .iter()
             .find_map(|arg| arg.as_type())
             .is_some_and(|ty| matches!(ty.peel_refs().kind(), ty::Alias(..)));
+        if method_own_generics
+            && !capture
+            && !tcx.defaultness(method).has_value()
+            && let Some(call) = self.borrowed_iterator_method(tr, method, args, site)
+        {
+            return call;
+        }
         if method_own_generics
             && !projection_self
             && tr.is_local()
