@@ -7621,7 +7621,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // into the last slot. Even a Copy type can customize Clone.
                 let witness = self.clone_witness().ok_or("vector repetition Clone witness")?;
                 return Ok(block(&[
-                    format!("let {item}: {ty} = {}", self.expr(value)?),
+                    format!("let {item}: {ty} = {}", self.direct_value(value)?),
                     format!("let {length}: u64 = {}", self.expr(count)?),
                     format!("let {output}: Vec<{ty}> = []"),
                     format!("while {output}.len() + 1u64 < {length} {{ {output}.push({witness}.clone_op({item})) }}"),
@@ -7635,7 +7635,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ".clone()"
             };
             return Ok(block(&[
-                format!("let {item}: {ty} = {}", self.expr(value)?),
+                format!("let {item}: {ty} = {}", self.direct_value(value)?),
                 format!("let {length}: u64 = {}", self.expr(count)?),
                 format!("let {output}: Vec<{ty}> = []"),
                 format!("while {output}.len() < {length} {{ {output}.push({item}{copy}) }}"),
@@ -15431,16 +15431,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && let ty::Adt(_, params) = ty.kind()
             {
                 let element = params.type_at(0);
-                if !self.plain_copy_data(element)
-                    || self.program.types.borrowed(element)
-                {
-                    return Err("deque edit requires a scalar place element".into());
+                // Vec insertion transfers the element and shifts the existing
+                // owned values; no copy of the inserted element is needed.
+                // Borrowed data still cannot be detached into owned storage.
+                if self.program.types.borrowed(element) {
+                    return Err("deque edit requires owned data".into());
                 }
                 let mut lines = Vec::new();
                 let recv = self.vector_edit_place(receiver, &mut lines)?;
                 let var = self.unique_local(format!("baArg{}", item.hir_id.local_id.as_u32()));
                 let item_ty = self.ty(self.check.expr_ty_adjusted(item))?;
-                lines.push(format!("let {var}: {item_ty} = {}", self.expr(item)?));
+                let item_value = if self.plain_copy_data(element) {
+                    self.expr(item)?
+                } else {
+                    self.value(item)?
+                };
+                lines.push(format!("let {var}: {item_ty} = {item_value}"));
                 lines.push(format!(
                     "match (try {recv}.insert(0u64, {var})) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}"
                 ));

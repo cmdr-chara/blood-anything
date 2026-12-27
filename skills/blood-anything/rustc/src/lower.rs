@@ -5637,6 +5637,33 @@ let {pair} = {value}[{at}].clone()
         Some(key)
     }
 
+    // Two adjacent arms sometimes repeat the same one-payload constructor:
+    // the first arm is guarded and the second handles the same values when
+    // that guard fails. Return the two payload bindings only when the shapes
+    // match exactly; partial or nested patterns still need ordinary matching.
+    fn same_constructor_bindings(
+        &self,
+        left: &'tcx Pat<'tcx>,
+        right: &'tcx Pat<'tcx>,
+    ) -> Option<(hir::HirId, hir::HirId)> {
+        let one = |pat: &'tcx Pat<'tcx>| {
+            let PatKind::TupleStruct(ref path, [inner], dots) = pat.kind else {
+                return None;
+            };
+            if dots.as_opt_usize().is_some() {
+                return None;
+            }
+            let ctor = self.check.qpath_res(path, pat.hir_id).opt_def_id()?;
+            let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = inner.kind else {
+                return None;
+            };
+            Some((ctor, key))
+        };
+        let (left_ctor, left_key) = one(left)?;
+        let (right_ctor, right_key) = one(right)?;
+        (left_ctor == right_ctor).then_some((left_key, right_key))
+    }
+
     // Both match and if let bind the element of the one-slot view. Limit
     // that binding to the Some arm and reject escaping or overlapping uses.
     fn loan_arm(
@@ -10003,8 +10030,13 @@ let {pair} = {value}[{at}].clone()
         // Rust evaluates the RHS before the index expression. Infer the
         // pair view from the call, including under generic substitution.
         let first = self.unique_local(format!("baAssigned{}", place.hir_id.local_id.as_u32()));
+        let rhs = if wide_int(self.check.expr_ty(place)) {
+            format!("let {first}: (u64, u64) = {}", self.wide_value(value)?)
+        } else {
+            format!("let {first} = {}", self.value(value)?)
+        };
         Ok(Some(block(&[
-            format!("let {first} = {}", self.value(value)?),
+            rhs,
             format!("let {binding}{annotation} = {view}"),
             format!("{slot} = {first}"),
         ])))
@@ -12033,6 +12065,9 @@ let {pair} = {value}[{at}].clone()
             }
             E::Assign(x, y, _) if wide_int(self.check.expr_ty(x)) => {
                 if matches!(x.kind, E::Index(..)) {
+                    if let Some(code) = self.overloaded_index_assignment(x, y)? {
+                        return Ok(code);
+                    }
                     return self.wide_assign_indexed(x, y);
                 }
                 Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
@@ -13387,7 +13422,7 @@ let {pair} = {value}[{at}].clone()
             return Err("array repeat element".into());
         }
         let name = self.unique_local(format!("baElement{}", e.hir_id.local_id.as_u32()));
-        let init = format!("let {name}: {} = {}", self.ty(item)?, self.expr(value)?);
+        let init = format!("let {name}: {} = {}", self.ty(item)?, self.direct_value(value)?);
         // Blood requires a positive count for repeat syntax. Rust
         // still evaluates the operand once for a zero-length array.
         let array = if let Some(length) = symbolic_len {
@@ -13859,6 +13894,7 @@ let {pair} = {value}[{at}].clone()
                 };
                 let mut cases = Vec::new();
                 let mut guarded_arm = None;
+                let mut shared_guard_binding = None;
                 for (index, arm) in arms.iter().enumerate() {
                     let mut destructured_error = None;
                     if result && let PatKind::TupleStruct(ref path, [inner], _) = arm.pat.kind {
@@ -14206,6 +14242,19 @@ let {pair} = {value}[{at}].clone()
                             // matching Some. The simple wildcard fallback is
                             // shared by None and a failed guard.
                             arm_condition = Some((format!("{pattern} => if ({guard})"), true));
+                        } else if !has_guard
+                            && index + 1 < arms.len()
+                            && arms[index + 1].guard.is_none()
+                            && let Some((left_key, right_key)) =
+                                self.same_constructor_bindings(arm.pat, arms[index + 1].pat)
+                        {
+                            // When the next arm repeats this constructor, a
+                            // failed guard selects exactly the same values as
+                            // that arm. Evaluate the guard inside the first
+                            // arm and join the second body in its else branch;
+                            // the payload is moved on only one of the two paths.
+                            shared_guard_binding = Some((index + 1, left_key, right_key));
+                            arm_condition = Some((format!("{pattern} => if ({guard})"), false));
                         } else {
                             // Blood guards permit pure reads only. The cases above
                             // evaluate the guard as an ordinary if expression.
@@ -14246,6 +14295,17 @@ let {pair} = {value}[{at}].clone()
                     } else {
                         None
                     };
+                    if shared_guard_binding
+                        .is_some_and(|(next_index, _, _)| next_index == index)
+                        && let Some((_, left_key, right_key)) = shared_guard_binding.take()
+                    {
+                        let shared = self
+                            .bindings
+                            .get(&left_key)
+                            .cloned()
+                            .unwrap_or_else(|| self.local_name(left_key));
+                        self.bindings.insert(right_key, shared);
+                    }
                     let fmt_constraint = self.fmt_match_binding_constraint(head, arms, index);
                     if let Some((key, allowed)) = &fmt_constraint {
                         self.fmt_enum_constraints.insert(*key, allowed.clone());
