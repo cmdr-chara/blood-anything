@@ -12703,6 +12703,77 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mut item = binder.clone();
             let mut steps = Vec::new();
             let mut setup = pre;
+            // Extend consumes the whole flattened iterator. When every callback
+            // result is an owned fixed array, indexed eager traversal preserves
+            // the exact order: callback once per outer item, then its elements
+            // before the next outer item is polled.
+            if let E::MethodCall(_, outer, [f], _) = source_arg.kind
+                && self.iterator_method(source_arg, "flat_map")
+            {
+                let inner_output = match *self.check.expr_ty(f).kind() {
+                    ty::Closure(_, parts) => parts.as_closure().sig().skip_binder().output(),
+                    ty::FnDef(id, _)
+                        if matches!(f.kind, E::Path(_))
+                            && (id.is_local()
+                                || self.program.types.imported_functions.contains(&id)) =>
+                    {
+                        normalized_signature(self.tcx, Key::original(id))?.output()
+                    }
+                    _ => return Err("flat_map extend callback".into()),
+                };
+                let ty::Array(inner_element, inner_len) = inner_output.kind() else {
+                    return Err("flat_map extend output".into());
+                };
+                let Some(width) = crate::types::array_len(tcx, *inner_len) else {
+                    return Err("flat_map extend width".into());
+                };
+                let env = ty::TypingEnv::post_analysis(tcx, self.id);
+                let erased = |ty| tcx.erase_and_anonymize_regions(ty);
+                let borrowed = inner_element.walk().any(|arg| {
+                    arg.as_region().is_some()
+                        || arg.as_type().is_some_and(|ty| ty.is_ref())
+                });
+                if width == 0
+                    || width > 64
+                    || erased(*inner_element) != erased(element)
+                    || borrowed
+                    || !tcx.type_is_copy_modulo_regions(env, *inner_element)
+                {
+                    return Err("flat_map extend item".into());
+                }
+                let n = e.hir_id.local_id.as_u32();
+                let binder = self.unique_local(format!("baItem{n}"));
+                let mut item = binder.clone();
+                let mut steps = Vec::new();
+                let (source, _) =
+                    self.pipeline(outer, false, &mut setup, &mut steps, &mut item)?;
+                self.seal_positions(&source, &mut steps);
+                let element_blood = self.ty(element)?;
+                let inner = self.unique_local(format!("baFlatArray{n}"));
+                let inner_at = self.unique_local(format!("baFlatArrayAt{n}"));
+                let inner_item = self.unique_local(format!("baFlatArrayItem{n}"));
+                let produced = self.iterator_callback(f, &[&item], &mut setup)?;
+                steps.push(format!("let {inner}: [{element_blood}; {width}] = {produced}"));
+                let copied_item = if matches!(inner_element.kind(), ty::Param(_)) {
+                    let copy = tcx.lang_items().copy_trait().ok_or("Copy trait")?;
+                    self.propagated_refs
+                        .borrow_mut()
+                        .push(ty::TraitRef::new(tcx, copy, [*inner_element]));
+                    let witness = crate::types::trait_name(tcx, copy);
+                    format!("{witness}.copy_value({inner_item})")
+                } else {
+                    inner_item.clone()
+                };
+                steps.push(format!(
+                    "for {inner_at} in 0..{width} {}",
+                    block(&[
+                        format!("let {inner_item} = {inner}[{inner_at}]"),
+                        format!("{place}.push({copied_item})"),
+                    ])
+                ));
+                setup.push(format!("for {binder} in {source} {}", block(&steps)));
+                return Ok(block(&setup));
+            }
             // The opaque witness only admits iterators with the standard
             // adapter and size_hint behavior. Push each owned mapper result
             // before polling again, including when the mapper has effects.

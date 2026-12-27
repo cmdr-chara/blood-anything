@@ -49,6 +49,7 @@ class ImageCicpSubpixelCast(unittest.TestCase):
             for name in [
                 "subpixel_cast_rgb_to_rgba",
                 "subpixel_cast_rgba_to_rgb",
+                "subpixel_cast_luma_to_luma_alpha",
                 "subpixel_cast_luma_alpha_to_luma",
             ]:
                 text = text.replace(f"    fn {name}<", f"    pub fn {name}<", 1)
@@ -79,6 +80,9 @@ fn main() {
     let mut luma = vec![7u16];
     CicpRgb::subpixel_cast_luma_alpha_to_luma::<u8, u16>(&mut luma, &[1,2,3,4,5]);
     println!("luma={:?}", luma);
+    let mut expanded = vec![9u16];
+    CicpRgb::subpixel_cast_luma_to_luma_alpha::<u8, u16>(&mut expanded, &[1,2,255]);
+    println!("expanded={:?}", expanded);
 }
 """
             )
@@ -97,6 +101,7 @@ fn main() {
             for rust in [
                 "metadata::cicp::CicpRgb::subpixel_cast_rgb_to_rgba",
                 "metadata::cicp::CicpRgb::subpixel_cast_rgba_to_rgb",
+                "metadata::cicp::CicpRgb::subpixel_cast_luma_to_luma_alpha",
                 "metadata::cicp::CicpRgb::subpixel_cast_luma_alpha_to_luma",
             ]:
                 self.assertIsNone(items[rust]["todo"], (rust, items[rust]["todo"]))
@@ -130,6 +135,9 @@ test "CICP fixed chunk subpixel casts" {{
     let luma: Vec<u16> = [7u16]
     metadata__cicp__CicpRgb_subpixel_cast_luma_alpha_to_luma<u8, u16>(mut luma, [1u8,2u8,3u8,4u8,5u8])
     assert luma == {blood_array("luma", "u16")}
+    let expanded: Vec<u16> = [9u16]
+    metadata__cicp__CicpRgb_subpixel_cast_luma_to_luma_alpha<u8, u16>(mut expanded, [1u8,2u8,255u8])
+    assert expanded == {blood_array("expanded", "u16")}
 }}
 '''
             )
