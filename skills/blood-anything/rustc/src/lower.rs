@@ -2004,7 +2004,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
         }
         let map_ty = self.check.expr_ty(map_receiver).peel_refs();
-        if !self.program.types.hash_map(map_ty) {
+        if !self.program.types.hash_map(map_ty) && !self.program.types.tree_map(map_ty) {
             return None;
         }
         Some((map_receiver, key, default))
@@ -11465,9 +11465,27 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     };
                     lines.push(format!("let {k}: {kt} = {}", self.expr(key)?));
                     lines.push(format!("let {d}: {vt} = {}", self.expr(default)?));
-                    lines.push(format!("let {cur}: {vt} = ({map}.lookup({k})).unwrap_or({d})"));
                     let plain = &op.node.as_str()[..op.node.as_str().len() - 1];
-                    lines.push(format!("{map}.insert({k}, {cur} {plain} {rhs})"));
+                    let map_ty = self.check.expr_ty(map_receiver).peel_refs();
+                    if self.program.types.tree_map(map_ty) {
+                        if !self.blood_ordered(key_ty) || wide_int(key_ty) {
+                            return Err("entry mutation key".into());
+                        }
+                        let at = self.unique_local(format!("baEntryAt{n}"));
+                        lines.push(format!("let {at}: u64 = 0"));
+                        lines.push(format!(
+                            "while {at} < {map}.len() && {map}[{at}].0 < {k} {{ {at} = {at} + 1 }}"
+                        ));
+                        lines.push(format!("let {cur}: {vt} = {d}"));
+                        let found = format!("{at} < {map}.len() && {map}[{at}].0 == {k}");
+                        lines.push(format!("if {found} {{ {cur} = {map}[{at}].1 }}"));
+                        lines.push(format!(
+                            "if {found} {{\n    {map}[{at}] = ({k}, {cur} {plain} {rhs})\n}} else {{\n    match (try {map}.insert({at}, ({k}, {cur} {plain} {rhs}))) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}\n}}"
+                        ));
+                    } else {
+                        lines.push(format!("let {cur}: {vt} = ({map}.lookup({k})).unwrap_or({d})"));
+                        lines.push(format!("{map}.insert({k}, {cur} {plain} {rhs})"));
+                    }
                     lines.push("()".into());
                     return Ok(block(&lines));
                 }
