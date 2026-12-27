@@ -46,7 +46,7 @@ use hir::{
     Expr, ExprKind as E, LoopSource, MatchSource, Pat, PatExprKind, PatKind, StmtKind, UnOp,
     def::DefKind, def::Res, def_id::DefId,
 };
-pub(crate) use num_cast::num_cast_impl;
+pub(crate) use num_cast::{num_cast_free_method, num_cast_impl};
 use rustc_ast::{AsmMacro, InlineAsmOptions, InlineAsmTemplatePiece, LitIntType, LitKind};
 use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
 use rustc_middle::ty::consts::ConstExt;

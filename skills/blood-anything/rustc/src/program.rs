@@ -1737,6 +1737,17 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     {
                         self.forward_edges(fmt, self.tcx.mk_args(&[ty.into()]), false);
                     }
+                    if let Some(conversion) = crate::lower::num_cast_free_method(self.tcx, method)
+                        && let Some(tr) = self.tcx.trait_of_assoc(conversion)
+                        && args.skip_binder().len() == 2
+                    {
+                        if let Some(input) = args.skip_binder()[0].as_type() {
+                            self.record(input, tr);
+                        }
+                        if let Some(output) = args.skip_binder()[1].as_type() {
+                            self.record(output, tr);
+                        }
+                    }
                     if let Some(tr) = self.tcx.trait_of_assoc(method)
                         && let Some(self_ty) =
                             args.skip_binder().iter().find_map(|arg| arg.as_type())
