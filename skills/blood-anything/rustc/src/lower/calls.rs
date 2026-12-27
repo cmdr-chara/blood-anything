@@ -1461,7 +1461,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{name}.As{concrete}({value})"))
     }
 
-    fn trait_bound_proven(&self, tr: DefId, actual: Ty<'tcx>) -> bool {
+    pub(super) fn trait_bound_proven(&self, tr: DefId, actual: Ty<'tcx>) -> bool {
         use rustc_infer::infer::TyCtxtInferExt;
         use rustc_infer::traits::Obligation;
         use rustc_middle::traits::ObligationCause;

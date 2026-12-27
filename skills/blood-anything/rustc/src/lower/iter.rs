@@ -6258,6 +6258,52 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         if let PatKind::Binding(_, iter_key, _, None) = outer.pat.kind {
             let source_ty = self.check.expr_ty(source);
             let iterator_ty = self.check.expr_ty(head);
+            // IntoIterator for &mut I returns the borrow itself, and its
+            // Iterator::next delegates to I. Keep the caller's place live
+            // through each step, including early exits from the loop body.
+            if source_ty == iterator_ty
+                && let ty::Ref(_, inner, hir::Mutability::Mut) = *source_ty.kind()
+                && self.expr_local(source).is_some()
+                && let Some(tr) = self.tcx.lang_items().iterator_trait()
+                && let E::Call(fun, [_]) = scrutinee.kind
+                && let E::Path(ref path) = fun.kind
+                && let Some(next) = self.check.qpath_res(path, fun.hir_id).opt_def_id()
+                && self.tcx.is_lang_item(next, crate::LangItem::IteratorNext)
+                && (matches!(inner.kind(), ty::Param(param)
+                    if self.caller_param_has_trait(param.index, tr)
+                        && self.program.functions[&self.key].traits.contains(&(tr, param.index)))
+                    || (!inner.has_non_region_param()
+                        && inner.ty_adt_def().is_some_and(|def| def.did().is_local())
+                        && self.trait_bound_proven(tr, inner)))
+                && self.stream_item(inner).is_none()
+            {
+                // Generic fn pointers use a read ABI and cannot carry an
+                // owned accumulator back through the loop.
+                if normalized_signature(self.tcx, self.key)?.inputs().iter().any(|ty| {
+                    matches!(ty.kind(), ty::FnPtr(..)) && ty.has_non_region_param()
+                }) {
+                    return Err("borrowed iterator generic fn pointer".into());
+                }
+                let site = self.tcx.mk_args(&[inner.into()]);
+                let advance = if matches!(inner.kind(), ty::Param(_)) {
+                    self.call_operation_with_site(
+                        scrutinee, tr, next, &[source], false, Some(site),
+                    )?
+                } else {
+                    let (target, actual) = self.resolved(next, site);
+                    if !target.is_local() {
+                        return Err("borrowed iterator next".into());
+                    }
+                    let key = self.call_key(target, actual)?;
+                    self.invoke_instantiated(key, &[source], None, Some(actual), None, None)?
+                };
+                self.bind_pattern(field.pat, &item, &mut steps)?;
+                steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
+                let body = block(&steps);
+                return Ok(format!(
+                    "while true {{ match move {advance} {{ .Some({binder}) => {body}, .None => break }} }}"
+                ));
+            }
             // A generic IntoIterator can produce a different state type.
             // Lower rustc's conversion and next calls through their existing
             // witnesses instead of treating the source as the iterator.

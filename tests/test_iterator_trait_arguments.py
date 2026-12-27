@@ -124,7 +124,115 @@ class IteratorTraitArguments(unittest.TestCase):
         )
         log = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, log)
-        self.assertIn(f"executed={expected} passed={expected} ", log)
+        self.assertIn(f"executed={expected} passed={expected} failed=0 skipped=0 refused=0", log)
+
+    def test_borrowed_for_resumes_after_missing_or_failed_item(self):
+        source_text = r"""
+pub trait Extension: Iterator {
+    fn reduce_opts(&mut self, mut state: i64, add: fn(i64, i32) -> i64) -> Option<i64>
+    where Self: Iterator<Item = Option<i32>> {
+        for value in self {
+            let item = value?;
+            state = add(state, item);
+        }
+        Some(state)
+    }
+    fn reduce_oks<E>(&mut self, mut state: i64, add: fn(i64, i32) -> i64) -> Result<i64, E>
+    where Self: Iterator<Item = Result<i32, E>> {
+        for value in self {
+            let item = value?;
+            state = add(state, item);
+        }
+        Ok(state)
+    }
+    fn indirect<B>(&mut self, mut state: B, add: fn(B, i32) -> B) -> Option<B>
+    where Self: Iterator<Item = Option<i32>> {
+        for value in self {
+            let item = value?;
+            state = add(state, item);
+        }
+        Some(state)
+    }
+}
+impl<T: Iterator + ?Sized> Extension for T {}
+#[derive(Clone, Copy)]
+pub struct Sparse { pub at: i32 }
+#[derive(Clone, Copy)]
+pub struct Fallible { pub at: i32 }
+impl Iterator for Sparse {
+    type Item = Option<i32>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.at += 1;
+        match self.at { 3 => Some(None), 6 => None, n => Some(Some(n)) }
+    }
+}
+impl Iterator for Fallible {
+    type Item = Result<i32, i32>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.at += 1;
+        match self.at { 3 => Some(Err(53)), 6 => None, n => Some(Ok(n)) }
+    }
+}
+pub fn digit(a: i64, b: i32) -> i64 { a * 10 + b as i64 }
+pub fn sparse(c: &mut Sparse) -> Option<i64> { c.reduce_opts(1, digit) }
+pub fn fallible(c: &mut Fallible) -> Result<i64, i32> { c.reduce_oks(1, digit) }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "sample.rs"
+            port = root / "port"
+            source.write_text(source_text)
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            self.assertEqual([f["name"] for f in report["functions"] if f["todo"]], ["indirect"])
+            oracle = root / "oracle.rs"
+            oracle.write_text(source_text + r"""
+fn main() {
+    let mut s = Sparse { at: 0 };
+    let mut f = Fallible { at: 0 };
+    assert_eq!(sparse(&mut s), None);
+    assert_eq!(fallible(&mut f), Err(53));
+    assert_eq!((s.at, f.at), (3, 3));
+    assert_eq!(sparse(&mut s), Some(145));
+    assert_eq!(fallible(&mut f), Ok(145));
+    assert_eq!((s.at, f.at), (6, 6));
+}
+""")
+            subprocess.run(
+                ["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", root / "oracle"],
+                check=True,
+            )
+            subprocess.run([root / "oracle"], check=True)
+            cases = [
+                ("generic", "reduce_opts<Sparse>", "reduce_oks<Fallible, i32>"),
+                ("specialized", "reduce_opts__Sparse", "reduce_oks__Fallible_i32"),
+                ("caller", "sparse", "try fallible"),
+            ]
+            with (port / "port.blood").open("a") as out:
+                out.write("""
+impl BaTrait_Extension for Sparse {}
+impl BaTrait_Extension for Fallible {}
+""")
+                for label, opts, oks in cases:
+                    args = "" if label == "caller" else ", 1i64, digit"
+                    err = "e.value" if label == "caller" else "e"
+                    out.write(f"""
+test "borrowed for {label}" {{
+    let s = Sparse {{ at: 0 }}
+    let f = Fallible {{ at: 0 }}
+    assert {opts}(mut s{args}).is_none()
+    let failed = {oks}(mut f{args})
+    assert (match failed {{ .Err(e) => {err}, .Ok(_) => 0 }}) == 53
+    assert s.at == 3
+    assert f.at == 3
+    assert {opts}(mut s{args}) == Option<i64>.Some(145)
+    let resumed = {oks}(mut f{args})
+    assert (match resumed {{ .Ok(n) => n, .Err(_) => 0i64 }}) == 145i64
+    assert s.at == 6
+    assert f.at == 6
+}}
+""")
+            self.check_native(root, port, 3)
 
     def test_item_as_trait_input_and_distinct_associated_output(self):
         with tempfile.TemporaryDirectory() as tmp:
