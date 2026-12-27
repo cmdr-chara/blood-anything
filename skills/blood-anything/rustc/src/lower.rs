@@ -1602,6 +1602,36 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         pat: &'tcx Pat<'tcx>,
         init: &'tcx Expr<'tcx>,
     ) -> Result<bool, String> {
+        // Binding only the chunk half discards the disjoint tail. Keeping the
+        // chunk part as a symbolic write-through window is the same aliasing
+        // fact proved for the destructured pair.
+        if let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = pat.kind
+            && matches!(
+                self.check.instantiate(self.check.node_type(key)).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            )
+            && let Some((receiver, width, _)) = self.direct_mutable_array_chunks_parts(init)
+        {
+            let mut setup = Vec::new();
+            let Some(source) = self.exclusive_place(receiver, &mut setup)? else {
+                return Err("mutable array chunks owner".into());
+            };
+            if !setup.is_empty() || self.contains_partial_slice(receiver) {
+                return Err("computed mutable array chunks owner".into());
+            }
+            self.mutable_array_views.insert(
+                key,
+                MutableChunkedView {
+                    source,
+                    width,
+                },
+            );
+            // The projection is effect-free for the stable owner proved above.
+            // Reusing it in the single consuming iteration preserves the exact
+            // iterator shape while ordinary len/is_empty uses stay symbolic.
+            self.lazy_iterators.insert(key, init);
+            return Ok(true);
+        }
         let E::MethodCall(_, receiver, [], _) = init.kind else {
             return Ok(false);
         };
@@ -1788,6 +1818,31 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         init: &'tcx Expr<'tcx>,
         lines: &mut Vec<String>,
     ) -> Result<bool, String> {
+        // Binding only the chunk half of the returned tuple is the same
+        // immutable grouped view; the discarded remainder has no effect.
+        if let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = pat.kind
+            && let Some((receiver, size, element, chunk)) = self.direct_array_chunks_parts(init)
+        {
+            let n = init.hir_id.local_id.as_u32();
+            let source = self.unique_local(format!("baBytes{n}"));
+            let len = self.unique_local(format!("baChunksLen{n}"));
+            lines.push(format!(
+                "let {source}: [{}] = {}",
+                self.ty(element)?,
+                self.expr(receiver)?
+            ));
+            lines.push(format!("let {len}: u64 = {source}.len() / {size}"));
+            self.array_chunks.insert(
+                key,
+                ArrayChunks {
+                    source,
+                    len,
+                    width: size,
+                    array_ty: self.ty(chunk)?,
+                },
+            );
+            return Ok(true);
+        }
         let E::MethodCall(_, receiver, [], _) = init.kind else {
             return Ok(false);
         };
@@ -8388,6 +8443,42 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         && local.els.is_none()
                     {
                         self.local_closures.insert(key, init);
+                        continue;
+                    }
+                    // A static trait function item is zero-sized and copyable in
+                    // Rust. Materialize the same operation as a captureless Blood
+                    // closure once; the exact-bound proof is shared with direct
+                    // function-value uses.
+                    if let Some(init) = local.init
+                        && local.els.is_none()
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = local.pat.kind
+                        && let ty::FnDef(function, function_args) = *self.check.expr_ty(init).kind()
+                    {
+                        let fn_args = function_args.skip_binder();
+                        let sig = self.tcx.instantiate_bound_regions_with_erased(
+                            self.tcx
+                                .fn_sig(function)
+                                .instantiate(self.tcx, fn_args)
+                                .skip_normalization(),
+                        );
+                        if sig.safety().is_unsafe()
+                            || sig.inputs().len() != 1
+                            || sig.inputs()[0].is_ref()
+                            || sig.output().is_ref()
+                            || !self.tcx.type_is_copy_modulo_regions(
+                                ty::TypingEnv::post_analysis(self.tcx, self.id),
+                                sig.inputs()[0],
+                            )
+                        {
+                            return Err("unsupported function item binding".into());
+                        }
+                        let input = self.ty(sig.inputs()[0])?;
+                        let output = self.ty(sig.output())?;
+                        let value = self.function_value(init, None)?;
+                        lines.push(format!(
+                            "let {}: fn({input}) -> {output} = {value}",
+                            self.local_name(key)
+                        ));
                         continue;
                     }
                     if let Some(init) = local.init
