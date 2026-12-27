@@ -121,9 +121,12 @@ fn main() {
     assert_eq!(src.as_slice::<u8>()[0], 35);
     *src.get_mut_sample::<u8>(0, 1, 0).unwrap() = 64;
     assert_eq!(src.samples[1], 64);
+    assert_eq!(src.get_sample::<u8>(0, 1, 0), Some(&64));
+    assert_eq!(src.get_sample::<u8>(1, 1, 0), None);
     assert!(src.get_mut_sample::<u8>(1, 1, 0).is_none());
     src.layout.width = 3;
     assert!(src.get_mut_sample::<u8>(0, 2, 0).is_none());
+    assert_eq!(src.get_sample::<u8>(0, 2, 0), None);
     assert!(src.image_slice::<u8>().is_none());
     assert!(src.image_mut_slice::<u8>().is_none());
     assert!(matches!(src.as_view_with_mut_samples::<Luma<u8>>(), Err(Error::TooLarge)));
@@ -259,11 +262,16 @@ test "lend image samples" {
         slot[0] = 64u8
     }
     assert src.samples[1] == 64u8
+    if images__flat__FlatSamples_Buffer__get_sample<u8>(src, 0, 1, 0) is .Some(value) {
+        assert value == 64
+    } else { assert false }
+    if images__flat__FlatSamples_Buffer__get_sample<u8>(src, 1, 1, 0) is .Some(bad) { assert false }
     if images__flat__FlatSamples_Buffer__get_mut_sample<u8>(mut src, 1u8, 1u32, 0u32) is .Some(bad) {
         bad[0] = 71u8
         assert false
     }
     src.layout.width = 3u32
+    if images__flat__FlatSamples_Buffer__get_sample<u8>(src, 0, 2, 0) is .Some(short) { assert false }
     if images__flat__FlatSamples_Buffer__get_mut_sample<u8>(mut src, 0u8, 2u32, 0u32) is .Some(short) {
         short[0] = 72u8
         assert false

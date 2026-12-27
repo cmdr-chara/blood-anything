@@ -39,6 +39,10 @@ pub enum ViewResult {
 }
 
 impl<'tcx> FieldSlice<'tcx> {
+    pub fn copied_element(&self) -> bool {
+        matches!(self.result, ViewResult::SharedElement)
+    }
+
     pub fn fallible(&self) -> bool {
         matches!(
             self.result,
@@ -126,8 +130,11 @@ impl<'tcx> FieldSlice<'tcx> {
                 types.blood(error)?
             ));
         }
-        if matches!(self.result, ViewResult::SharedElement) {
-            return Ok(format!("Option<{}>", types.blood(self.element)?));
+        if self.copied_element() {
+            let element = self
+                .element(types, self.args)
+                .ok_or("unproven slice element")?;
+            return Ok(format!("Option<{}>", types.blood(element)?));
         }
         if matches!(self.result, ViewResult::Slice | ViewResult::Indexed(_)) {
             return types.blood(output);
@@ -180,6 +187,51 @@ fn lookup_source<'tcx>(
     };
     let method = check.type_dependent_def_id(lookup.hir_id)?;
     (inherent_slice_method(tcx, method, &["get_mut"]) && check.expr_ty(index).is_usize())
+        .then_some(source)
+}
+
+// Option::and_then runs the lookup only on Some. Keep the ordinary
+// callback lowering for both the index computation and the closure body.
+fn shared_lookup<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    tail: &'tcx hir::Expr<'tcx>,
+) -> Option<&'tcx hir::Expr<'tcx>> {
+    use hir::ExprKind as E;
+    let (lookup, parameter) = if let E::MethodCall(_, head, [callback], _) = tail.kind
+        && let E::Closure(closure) = callback.kind
+    {
+        let method = check.type_dependent_def_id(tail.hir_id)?;
+        let ty::Adt(def, args) = *check.expr_ty(head).kind() else {
+            return None;
+        };
+        if !tcx.is_lang_item(def.did(), crate::LangItem::Option)
+            || !args.type_at(0).is_usize()
+            || tcx.trait_of_assoc(method).is_some()
+            || tcx.crate_name(method.krate).as_str() != "core"
+            || tcx.item_name(method).as_str() != "and_then"
+        {
+            return None;
+        }
+        let body = tcx.hir_body(closure.body);
+        let [parameter] = body.params else {
+            return None;
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, id, _, None) = parameter.pat.kind else {
+            return None;
+        };
+        (body.value, Some(id))
+    } else {
+        (tail, None)
+    };
+    let E::MethodCall(_, source, [index], _) = lookup.kind else {
+        return None;
+    };
+    if parameter.is_some() && loan_path_local(check, index) != parameter {
+        return None;
+    }
+    let method = check.type_dependent_def_id(lookup.hir_id)?;
+    (inherent_slice_method(tcx, method, &["get"]) && check.expr_ty(index).is_usize())
         .then_some(source)
 }
 
@@ -951,19 +1003,19 @@ fn prove_view<'tcx>(
         ty::Adt(def, args)
             if tcx.is_lang_item(def.did(), crate::LangItem::Option)
                 && let ty::Ref(_, element, hir::Mutability::Not) = *args.type_at(0).kind()
-                && tcx.type_is_copy_modulo_regions(
-                    ty::TypingEnv::post_analysis(tcx, id),
-                    element,
-                )
-                && let E::MethodCall(_, source, [index], _) = tail.kind
-                && check.expr_ty(index).is_usize()
-                && inherent_slice_method(
-                    tcx,
-                    check.type_dependent_def_id(tail.hir_id)?,
-                    &["get"],
-                )
                 && valid_exits(tcx, check, block, false) =>
         {
+            let env = ty::TypingEnv::post_analysis(tcx, id);
+            if let ty::Param(param) = *element.kind() {
+                if let Some(args) = key.args
+                    && !tcx.type_is_copy_modulo_regions(env, args.type_at(param.index as usize))
+                {
+                    return None;
+                }
+            } else if !tcx.type_is_copy_modulo_regions(env, element) {
+                return None;
+            }
+            let source = shared_lookup(tcx, check, tail)?;
             (args.type_at(0), source, ViewResult::SharedElement)
         }
         _ if !block.stmts.iter().all(metadata) => return None,

@@ -3054,6 +3054,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let element = instantiation
                     .and_then(|args| view.element(&self.program.types, args))
                     .ok_or("unproven slice container")?;
+                if view.copied_element() && !self.tcx.type_is_copy_modulo_regions(
+                    ty::TypingEnv::post_analysis(self.tcx, self.id), element,
+                ) {
+                    return Err("non-Copy field element".into());
+                }
                 generic_suffix = format!("<{}>", self.ty(element)?);
             }
         } else if key.args.is_none()

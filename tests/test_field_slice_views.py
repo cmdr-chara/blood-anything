@@ -24,6 +24,9 @@ impl<B> Rows<B> {
     pub fn limit(&self) -> Option<usize> {
         if self.length > 10 { None } else { Some(self.length as usize) }
     }
+    pub fn at_limit<T>(&self) -> Option<&T> where B: AsRef<[T]> {
+        self.limit().and_then(|index| self.data.as_ref().get(index))
+    }
     pub fn prefix<T>(&self) -> Option<&[T]> where B: AsRef<[T]> {
         let n = self.limit()?;
         let part = self.data.as_ref();
@@ -46,6 +49,13 @@ impl<B> Rows<B> {
             None => None,
         }
     }
+}
+pub fn probe(rows: &Rows<Vec<u8>>) -> u8 {
+    if let Some(value) = rows.at_limit() { *value } else { 0 }
+}
+pub fn probe_at(pos: u8) -> u8 {
+    let rows = Rows { data: vec![2, 3, 5], length: pos as u32 };
+    probe(&rows)
 }
 pub fn run(rows: &mut Rows<Vec<u32>>, x: u32) -> u32 {
     let r = rows.lend();
@@ -397,6 +407,16 @@ test "views keep the original storage" {
     assert optional_write(mut src, 37) == 1037
     assert optional_call(41) == 1041
     let storage = Rows<Vec<u8>> { data: [9u8, 11u8], length: 1 }
+    if Rows_B__at_limit<u8>(storage) is .Some(value) {
+        assert value == 11
+    } else { assert false }
+    if Rows_B__at_limit__std__vec__Vec_u8__u8(storage) is .Some(value) {
+        assert value == 11
+    } else { assert false }
+    assert probe(storage) == 11
+    assert probe_at(2) == 5
+    assert probe_at(3) == 0
+    assert probe_at(11) == 0
     if Rows_B__checked<u8, u32>(mut storage) is .Ok(layer) {
         assert layer.inner.length == 1
         assert layer.inner.data.len() == 2
@@ -543,7 +563,7 @@ class FieldSliceViews(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             self.assertEqual({
                 "compare", "update", "bounded", "nested", "cropped", "reading", "indexed",
-                "chained", "optional_call", "read_item",
+                "chained", "optional_call", "read_item", "probe_at",
             }, set(report["verified_symbols"]))
             blocked = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
             self.assertEqual(blocked, {
@@ -556,6 +576,7 @@ class FieldSliceViews(unittest.TestCase):
             generated = "\n".join(path.read_text() for path in port.glob("*.blood"))
             self.assertIn("Rows_B__lend<T>(mut this: Rows<Vec<T>>) -> Rows<[T]> from { this }", generated)
             self.assertIn("Rows_B__slice<T>(this: Rows<Vec<T>>) -> [T] from { this }", generated)
+            self.assertIn("Rows_B__at_limit<T: Copy>(this: Rows<Vec<T>>) -> Option<T> from { this }", generated)
             self.assertIn("Rows_B__cell<T>(mut this: Rows<Vec<T>>, pos: u64) -> Option<[T]> from { this }", generated)
             self.assertNotIn("this.data.clone()", generated)
             self.assertNotIn(".to_vec()", generated)
