@@ -7454,27 +7454,16 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             PatKind::Or(alternatives) => {
                 let guards = self.pattern_guards.borrow().len();
                 let mut arrays = false;
-                let mut noncopy_binding = false;
                 pat.walk(|part| {
                     arrays |= matches!(part.kind, PatKind::Slice(..));
-                    if matches!(part.kind, PatKind::Binding(..)) {
-                        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-                        let binding_ty = self.check.pat_ty(part).peel_refs();
-                        noncopy_binding |= !self.tcx.type_is_copy_modulo_regions(env, binding_ty)
-                            && self.plain_copy_data(binding_ty);
-                    }
                     true
                 });
-                if noncopy_binding {
-                    // Blood's ownership checker can duplicate moves of a
-                    // non-Copy plain-data binding introduced by an or-pattern.
-                    // Keep the whole pattern blocked: preserving one arm by
-                    // copying the payload would change Rust's move semantics.
-                    return Err("pattern".into());
-                }
                 if arrays {
                     return Err("pattern".into());
                 }
+                // Blood's moved alternatives have Rust's single-move and
+                // guard-backtracking ownership discipline, so non-Copy data
+                // uses the same pattern without an extra copy.
                 self.or_pattern_depth.set(self.or_pattern_depth.get() + 1);
                 let patterns = alternatives
                     .iter()
