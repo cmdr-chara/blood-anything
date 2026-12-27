@@ -15561,6 +15561,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             if ty.is_integral() {
                 return self.integer_text(ty, value, e.hir_id.local_id.as_u32());
             }
+            if matches!(ty.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) {
+                let helper = if matches!(ty.kind(), ty::Float(ty::FloatTy::F64)) {
+                    "baFmtFloat"
+                } else {
+                    "baFmtFloat32"
+                };
+                self.helper(helper);
+                let out = self.unique_local(format!("baFloatText{}", e.hir_id.local_id.as_u32()));
+                return Ok(block(&[
+                    format!("let {out} = \"\".clone()"),
+                    format!("{helper}(mut {out}, {value}, \"\")"),
+                    out,
+                ]));
+            }
         }
         if text
             && name == "to_string"

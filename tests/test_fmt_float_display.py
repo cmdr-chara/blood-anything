@@ -35,7 +35,10 @@ pub fn probe(x: u64) -> u64 {
 
 pub fn show32(x: f32) -> String { format!("{x}") }
 pub fn show64(x: f64) -> String { format!("{x}") }
+pub fn method32(x: f32) -> String { x.to_string() }
+pub fn method64(x: f64) -> String { x.to_string() }
 pub fn caller32(x: f32) -> String { show32(x) }
+pub fn method_caller64(x: f64) -> String { method64(x) }
 
 fn bump32(trace: &mut u32, digit: u32, value: f32) -> f32 {
     *trace = *trace * 10 + digit;
@@ -122,9 +125,12 @@ pub fn precision_float(x: f32) -> String { format!("{x:.2}") }
             expected = json.dumps(bytes.fromhex(raw).decode())
             if width == "32":
                 test.append(f"    assert show32(f32.from_bits({bits}u32)) == {expected}")
+                test.append(f"    assert method32(f32.from_bits({bits}u32)) == {expected}")
                 test.append(f"    assert caller32(f32.from_bits({bits}u32)) == {expected}")
             else:
                 test.append(f"    assert show64(f64.from_bits({bits}u64)) == {expected}")
+                test.append(f"    assert method64(f64.from_bits({bits}u64)) == {expected}")
+                test.append(f"    assert method_caller64(f64.from_bits({bits}u64)) == {expected}")
         test += [
             "}",
             'test "float format evaluation order" {',
