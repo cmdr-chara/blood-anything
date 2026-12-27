@@ -4490,7 +4490,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         match ty.kind() {
             ty::Slice(element) | ty::Array(element, _) => Some(*element),
             ty::Adt(def, args)
-                if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                if (self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                    || self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did()))
                     && self.program.types.global_allocator(args) =>
             {
                 Some(args.type_at(0))
@@ -4519,7 +4520,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-        let by_view = matches!(element.kind(), ty::Param(_));
+        let by_view = matches!(element.kind(), ty::Param(_) | ty::Alias(..));
         if !by_view
             && (!element.is_freeze(self.tcx, env)
                 || !self.program.types.cloneable_data(element)
@@ -4615,7 +4616,14 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         if matches!(ty.kind(), ty::Adt(..))
             && self.fmt_debug_derived_struct_shape(ty).is_some()
         {
-            let text = self.expr(arg)?;
+            let mut text = self.expr(arg)?;
+            if crate::types::std_iter_adaptor(self.tcx, ty).is_some()
+                && !Self::fmt_repeatable_through_refs(arg)
+            {
+                let bind = self.unique_local(format!("baFmtAdapter{}", arg.hir_id.local_id.as_u32()));
+                lines.push(format!("let {bind} = {text}"));
+                text = bind;
+            }
             return self
                 .fmt_debug_push_derived_struct(buf, ty, text, lines)
                 .map(|_| ());

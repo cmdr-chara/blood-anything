@@ -192,6 +192,18 @@ impl BaTrait_std_iter_Iterator<u64> for Nums {
 }
 '''
 
+NUMS_DEBUG = r'''
+impl BaTrait_std_fmt_Debug for Nums {
+    fn debug_text(value: Self) -> str {
+        let text = "".clone()
+        std.text.push_u64(mut text, value.index)
+        text.push("..")
+        std.text.push_u64(mut text, value.end)
+        text
+    }
+}
+'''
+
 INTOITER_WITNESS = r'''
 impl BaTrait_std_iter_IntoIterator<u64, Nums> for Nums {
     fn into_iter(move arg0: Self) -> Nums { arg0 }
@@ -392,23 +404,12 @@ class StructuralClone(unittest.TestCase):
             test.write_text(
                 "namespace baport\n"
                 + NUMS_WITNESS
-                + '''
-impl BaTrait_std_fmt_Debug for Nums {
-    fn debug_text(value: Self) -> str {
-        let text = "".clone()
-        std.text.push_u64(mut text, value.index)
-        text.push("..")
-        std.text.push_u64(mut text, value.end)
-        text
-    }
-}
-'''
+                + NUMS_DEBUG
                 + '\nimpl BaTrait_adaptors_coalesce_CountItem<u64, u64> for NoCount {\n}\n'
                 + INTOITER_WITNESS + '\n'
                 + 'test "coalesce clone preserves the real state shape" {\n'
                 + "".join(debug_cases)
-                +
-                "    let original = CoalesceBy<Nums, u64, NoCount, u64, u64> { iter: Nums { index: 3, end: 3 }, last: Option<Option<u64>>.Some(Option<u64>.Some(3)), f: 9 }\n"
+                + "    let original = CoalesceBy<Nums, u64, NoCount, u64, u64> { iter: Nums { index: 3, end: 3 }, last: Option<Option<u64>>.Some(Option<u64>.Some(3)), f: 9 }\n"
                 "    let cloned = adaptors__coalesce__CoalesceBy_I__F__C__clone<u64, Nums, u64, u64, NoCount>(original)\n"
                 "    assert cloned.iter.index == 3\n"
                 "    assert cloned.iter.end == 3\n"

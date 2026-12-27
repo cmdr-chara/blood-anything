@@ -25,10 +25,8 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // An automatically derived Debug implementation has semantics fixed by
     // the derive expansion: for a struct it is debug_struct/debug_tuple over
-    // every field in declaration order. External impls cannot be lowered as
-    // HIR here, but their structural representation can still be formatted
-    // exactly when every field is immutable structural data with structural
-    // Clone semantics.
+    // every field in declaration order. Borrow generic adapter fields in
+    // place. Other external records need an inert structural snapshot.
     pub(super) fn fmt_debug_derived_struct_shape(
         &self,
         ty: ty::Ty<'tcx>,
@@ -69,10 +67,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return None;
         }
-        if !ty.is_freeze(tcx, env)
-            || !self.program.types.cloneable_data(ty)
-            || self.program.types.handwritten_clone_data(ty)
-        {
+        // The adapter representation exposes its fields in place, including
+        // the optional inner iterator of Fuse. Formatting must not invoke
+        // Clone on the iterator or require a Clone bound on its item type.
+        let by_view = crate::types::std_iter_adaptor(tcx, ty).is_some();
+        let observable_copy = |ty: ty::Ty<'tcx>| {
+            !ty.is_freeze(tcx, env)
+                || !self.program.types.cloneable_data(ty)
+                || self.program.types.handwritten_clone_data(ty)
+        };
+        if !by_view && observable_copy(ty) {
             return None;
         }
         let variant = def.non_enum_variant();
@@ -88,10 +92,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .type_of(field.did)
                 .instantiate(tcx, args)
                 .skip_normalization();
-            if !field_ty.is_freeze(tcx, env)
-                || !self.program.types.cloneable_data(field_ty)
-                || self.program.types.handwritten_clone_data(field_ty)
-            {
+            if !by_view && observable_copy(field_ty) {
                 return None;
             }
             fields.push((ident(field.name), field_ty));
@@ -109,8 +110,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some((type_name, tuple, fields)) = self.fmt_debug_derived_struct_shape(ty) else {
             return Ok(false);
         };
-        let bind = self.unique_local(format!("baFmtDer{}", lines.len()));
-        lines.push(format!("let {bind} = {value}.clone()"));
+        let by_view = crate::types::std_iter_adaptor(self.tcx, ty).is_some();
+        let bind = if by_view {
+            value
+        } else {
+            let bind = self.unique_local(format!("baFmtDer{}", lines.len()));
+            lines.push(format!("let {bind} = {value}.clone()"));
+            bind
+        };
         if fields.is_empty() {
             lines.push(format!("{buf}.push(\"{}\")", Self::fmt_escape(&type_name)));
             return Ok(true);
@@ -131,16 +138,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                     Self::fmt_escape(&format!("{}: ", field_name.trim_start_matches("r#")))
                 ));
             }
-            // Clone only immutable structural data. The derived implementation
-            // observes the field through a shared reference, so this copy is
-            // not observable; handwritten or interior-mutable clones are
-            // rejected in the shape check above.
-            self.fmt_debug_push_typed(
-                buf,
-                *field_ty,
-                format!("{bind}.{field_name}.clone()"),
-                lines,
-            )?;
+            let mut field = format!("{bind}.{field_name}");
+            if !by_view {
+                field.push_str(".clone()");
+            }
+            self.fmt_debug_push_typed(buf, *field_ty, field, lines)?;
         }
         let close = if tuple { ")" } else { " }" };
         lines.push(format!("{buf}.push(\"{close}\")"));
