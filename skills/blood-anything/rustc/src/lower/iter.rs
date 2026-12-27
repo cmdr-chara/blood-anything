@@ -1939,6 +1939,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             let init = self.lazy_iterators.remove(&key).expect("lazy iterator");
             return self.pipeline_mode(init, before_args, setup, steps, item, prefer_indexed);
         }
+        if let E::Call(fun, [source]) = x.kind
+            && matches!(*self.check.expr_ty(fun).kind(), ty::FnDef(id, _)
+                if self.tcx.is_lang_item(id, crate::LangItem::IntoIterIntoIter))
+        {
+            // A fully spelled IntoIterator::into_iter is the same consuming
+            // conversion the for-loop desugaring uses. Recurse on its receiver
+            // so arrays and collections keep the normal ownership rules.
+            return self.pipeline_mode(source, before_args, setup, steps, item, prefer_indexed);
+        }
         if let ty::Adt(def, params) = self.check.expr_ty(x).kind()
             && self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
             && let element = params.type_at(0)
@@ -5567,6 +5576,51 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     (
                         "[]".into(),
                         self.ordered_map_insert_step(key, value, &acc, &item, n)?,
+                    )
+                } else if self.program.types.hash_map(out) {
+                    // HashMap::from_iter inserts every pair in iteration order;
+                    // a duplicate key replaces the earlier value. Blood's Map
+                    // insertion has exactly that final-container semantics, so
+                    // the unspecified hash iteration order is irrelevant here.
+                    let key = args.type_at(0);
+                    let value = args.type_at(1);
+                    let id = self
+                        .tcx
+                        .get_diagnostic_item(sym::IteratorItem)
+                        .ok_or("iterator item")?;
+                    let projection = Ty::new_projection(
+                        self.tcx,
+                        ty::IsRigid::No,
+                        id,
+                        [self.check.expr_ty(recv)],
+                    );
+                    let element = self
+                        .tcx
+                        .try_normalize_erasing_regions(
+                            ty::TypingEnv::post_analysis(self.tcx, self.id),
+                            ty::Unnormalized::new_wip(projection),
+                        )
+                        .map_err(|_| "unresolved hash map iterator item")?;
+                    let shape = matches!(element.kind(), ty::Tuple(fields)
+                        if fields.len() == 2 && fields[0] == key && fields[1] == value);
+                    if !shape
+                        || !self.program.types.hash_key(key)
+                        || !self.program.types.cloneable_data(key)
+                        || !self.program.types.cloneable_data(value)
+                    {
+                        return Err("collect hash map item".into());
+                    }
+                    let key_ty = self.ty(key)?;
+                    let value_ty = self.ty(value)?;
+                    let key_name = self.unique_local(format!("baHashCollectKey{n}"));
+                    let value_name = self.unique_local(format!("baHashCollectValue{n}"));
+                    (
+                        "Map.new()".into(),
+                        block(&[
+                            format!("let {key_name}: {key_ty} = move {item}.0"),
+                            format!("let {value_name}: {value_ty} = move {item}.1"),
+                            format!("{acc}.insert({key_name}, {value_name})"),
+                        ]),
                     )
                 } else if self.program.types.hash_set(out) {
                     // A set collect is order-independent. Keys use the exact

@@ -5439,6 +5439,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.enum_discriminant(&args[0]);
         }
         if args.len() == 1
+            && tcx.item_name(id).as_str() == "collect"
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_lang_item(tr, crate::LangItem::Iterator))
+        {
+            let (target, _) = self.resolved(id, generic_args.skip_binder());
+            if target != id {
+                return Err("overridden iterator collect".into());
+            }
+            return self.reduce(e, &args[0], "collect", &[]);
+        }
+        if args.len() == 1
             && tcx.item_name(id).as_str() == "from_iter"
             && tcx.trait_of_assoc(id).is_some_and(|tr| {
                 matches!(
