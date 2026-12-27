@@ -3230,6 +3230,102 @@ impl<'tcx> Function<'tcx> {
             && error_matches
     }
 
+    // External generic originals carry no local HIR: their signature is
+    // built purely from rustc types with positional parameters. Anything
+    // whose Blood meaning depends on pattern shapes, loans, callables,
+    // projections or method-local bounds is refused explicitly rather than
+    // approximated.
+    fn external_signature(
+        &mut self,
+        types: &Types<'tcx>,
+        key: Key<'tcx>,
+        uses: &TraitUses,
+    ) -> Result<(), String> {
+        let tcx = types.tcx;
+        let id = key.id;
+        types.typing_env.replace(Some(ty::TypingEnv::post_analysis(tcx, id)));
+        let sig = normalized_signature(tcx, key)?;
+        if sig.c_variadic() || sig.safety().is_unsafe() {
+            return Err("unsafe or variadic function".into());
+        }
+        if tcx
+            .param_env(id)
+            .caller_bounds()
+            .any(|clause| clause.as_projection_clause().is_some())
+        {
+            return Err("external method projection bound".into());
+        }
+        let generics = tcx.generics_of(id);
+        let needed_traits = &uses.direct;
+        for param in &generics.own_params {
+            match param.kind {
+                ty::GenericParamDefKind::Type { .. } => {
+                    if param.name == rustc_span::kw::SelfUpper {
+                        continue;
+                    }
+                    let copy_bound = tcx.param_env(id).caller_bounds().any(|clause| {
+                        let Some(bound) = clause.as_trait_clause() else {
+                            return false;
+                        };
+                        let tr = bound.skip_binder();
+                        matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
+                            && Some(tr.def_id()) == tcx.lang_items().copy_trait()
+                    });
+                    let mut bounds = String::new();
+                    if copy_bound {
+                        self.copies.insert(param.index);
+                        bounds.push_str("Copy");
+                    } else {
+                        self.copy_relaxed = true;
+                    }
+                    let traits = self.projected_traits(types, id, param, sig, &needed_traits);
+                    let name = type_param_name(param.name, param.index);
+                    if bounds.is_empty() && traits.is_empty() {
+                        self.generics.push(name)
+                    } else if bounds.is_empty() {
+                        self.generics
+                            .push(format!("{name}:{}", traits.replacen(" + ", " ", 1)))
+                    } else {
+                        self.generics.push(format!("{name}: {bounds}{traits}"))
+                    }
+                }
+                ty::GenericParamDefKind::Lifetime => (),
+                ty::GenericParamDefKind::Const { .. } => {
+                    return Err("external const parameter".into());
+                }
+            }
+        }
+        for (index, input) in sig.inputs().iter().enumerate() {
+            let (mutability, inner) = match input.kind() {
+                ty::Ref(_, referent, hir::Mutability::Mut) => (true, *referent),
+                ty::Ref(_, referent, hir::Mutability::Not) => (false, *referent),
+                _ => (false, *input),
+            };
+            let name = if index == 0
+                && tcx.opt_parent(id).is_some_and(|parent| {
+                    matches!(tcx.def_kind(parent), DefKind::Impl { .. })
+                }) {
+                "this".to_owned()
+            } else {
+                format!("arg{index}")
+            };
+            let blood = types
+                .blood(inner)
+                .map_err(|_| "external parameter type".to_owned())?;
+            if mutability {
+                self.effects.mutable.insert(index);
+            }
+            if matches!(input.kind(), ty::Param(_) | ty::Adt(..)) || input.is_ref() {
+                self.owned.insert(index);
+            }
+            self.params.push((name, blood));
+        }
+        self.output = types
+            .blood(sig.output())
+            .map_err(|_| "external output type".to_owned())?;
+        Ok(())
+    }
+
     fn signature(
         &mut self,
         types: &Types<'tcx>,
@@ -3239,6 +3335,9 @@ impl<'tcx> Function<'tcx> {
     ) -> Result<(), String> {
         let tcx = types.tcx;
         let id = key.id;
+        if !id.is_local() && key.args.is_none() {
+            return self.external_signature(types, key, uses);
+        }
         types.typing_env.replace(if self.legacy_copy {
             None
         } else {
@@ -3300,16 +3399,7 @@ impl<'tcx> Function<'tcx> {
             // Callers must uphold the synchronization contract of racy setters.
             self.effects.needs.insert("std.Unsafe".into());
         }
-        // External generic bodies have no local HIR; the shape recognizers
-        // below are conservative optimizations and simply do not apply.
-        types.projections.borrow_mut().clear();
-        types.projection_types.borrow_mut().clear();
-        types.nested_projections.borrow_mut().clear();
-        let local_body = id
-            .as_local()
-            .map(|local| tcx.hir_body_owned_by(local));
-        let let_body = local_body;
-        if let Some(body) = local_body {
+        let body = tcx.hir_body_owned_by(id.expect_local());
         if let [_, object] = sig.inputs()
             && crate::types::dynamic(*object).is_some()
             && let Some(operation) = virtual_input::shared_operation(types, id, body)
@@ -3334,6 +3424,9 @@ impl<'tcx> Function<'tcx> {
                 self.owned.insert(0);
             }
         }
+        types.projections.borrow_mut().clear();
+        types.projection_types.borrow_mut().clear();
+        types.nested_projections.borrow_mut().clear();
         if let Some(tag) = any_identity(tcx, id, sig, body) {
             let mut declarations = types.witness_declarations.borrow_mut();
             declarations
@@ -3346,7 +3439,6 @@ impl<'tcx> Function<'tcx> {
             self.params.push(("this".into(), "BaObjectRef".into()));
             self.output = "BaAnyRef".into();
             return Ok(());
-        }
         }
         let needed_traits = &uses.direct;
         let generics = tcx.generics_of(id);
@@ -3424,8 +3516,7 @@ impl<'tcx> Function<'tcx> {
                         !matches!(args.type_at(i).kind(), ty::Param(p) if p.index == param.index)
                     }) => (),
                 ty::GenericParamDefKind::Type { .. }
-                    if let_body.is_some()
-                        && callable_parameter(tcx, let_body.unwrap(), sig, param.index)
+                    if callable_parameter(tcx, body, sig, param.index)
                         && let Some(callable) = callable(self, types, id, param)? =>
                 {
                     self.callables.insert(param.index, callable);
@@ -3652,9 +3743,7 @@ impl<'tcx> Function<'tcx> {
                 self.shared_method(types, id, method, index);
             }
         }
-        if let Some(body) = let_body
-            && sig.inputs().len() != body.params.len()
-        {
+        if sig.inputs().len() != body.params.len() {
             return Err("desugared signature".into());
         }
         // Display::fmt(&self, f: &mut Formatter) -> fmt::Result: the buffer is
@@ -3683,7 +3772,7 @@ impl<'tcx> Function<'tcx> {
         self.display_fmt = display_fmt;
         // Only exempt the proven return place from the partial-view use
         // checks. Mutable borrows write back to the input or its direct field.
-        let getter = let_body.and_then(|body| types.nested_view_getter(body, sig.output()));
+        let getter = types.nested_view_getter(body, sig.output());
         let view_loan = if let Some(view) = &self.field_slice
             && let field_slice::ViewResult::Indexed(root) = view.result
         {
@@ -3716,24 +3805,7 @@ impl<'tcx> Function<'tcx> {
         } else {
             None
         };
-        // External generic bodies carry no HIR: every parameter is a plain
-        // binding (MIR knows no patterns) and destructive shapes simply
-        // cannot occur. Name them positionally like any other witness row.
-        let external_params;
-        let hir_params: &[rustc_hir::Param<'_>] = if let Some(body) = let_body {
-            body.params
-        } else {
-            external_params = Vec::new();
-            &external_params
-        };
-        let param_count = if hir_params.is_empty() && let_body.is_none() {
-            sig.inputs().len()
-        } else {
-            hir_params.len()
-        };
-        for index in 0..param_count {
-            let Some(&ty) = sig.inputs().get(index) else { break };
-            let param = hir_params.get(index);
+        for (index, (param, &ty)) in body.params.iter().zip(sig.inputs()).enumerate() {
             let view_tail = match &view_loan {
                 Some(LoanProjection {
                     input,
@@ -3742,31 +3814,29 @@ impl<'tcx> Function<'tcx> {
                 }) if *input == index => Some(*tail),
                 _ => getter.as_ref().map(|(_, tail)| *tail),
             };
-            let pat_kind = param.map(|param| &param.pat.kind);
             let rebindable_shared = matches!(
-                pat_kind,
-                Some(PatKind::Binding(hir::BindingMode::MUT, _, _, None))
+                param.pat.kind,
+                PatKind::Binding(hir::BindingMode::MUT, _, _, None)
             ) && (crate::types::nested_shared_str(ty)
                 || crate::types::shared_slice(ty));
-            let name = match pat_kind {
-                None => format!("arg{index}"),
-                Some(PatKind::Binding(hir::BindingMode::MUT, _, _, _))
+            let name = match param.pat.kind {
+                PatKind::Binding(hir::BindingMode::MUT, _, _, _)
                     if ty.is_ref() && !rebindable_shared =>
                 {
                     return Err("reassignable reference".into());
                 }
-                Some(PatKind::Binding(_, _, name, None)) if rebindable_shared => {
+                PatKind::Binding(_, _, name, None) if rebindable_shared => {
                     let mut hidden = format!("{}_input", ident(name));
-                    while hir_params.iter().any(|param| {
+                    while body.params.iter().any(|param| {
                         matches!(param.pat.kind, PatKind::Binding(_, _, other, None) if ident(other) == hidden)
                     }) {
                         hidden.push('_');
                     }
                     hidden
                 }
-                Some(PatKind::Binding(_, _, name, None)) => ident(name),
-                Some(PatKind::Wild) => format!("unused{index}"),
-                Some(kind) if matches!(kind, PatKind::Tuple(..) | PatKind::TupleStruct(..))
+                PatKind::Binding(_, _, name, None) => ident(name),
+                PatKind::Wild => format!("unused{index}"),
+                kind if matches!(kind, PatKind::Tuple(..) | PatKind::TupleStruct(..))
                     || (matches!(kind, PatKind::Slice(_, None, []))
                         && matches!(ty.kind(), ty::Array(element, _) if crate::lower::scalar_default(*element).is_some()))
                     || matches!(kind, PatKind::Ref(inner, ..) if matches!(inner.kind, PatKind::Tuple(..))) =>
@@ -3776,21 +3846,21 @@ impl<'tcx> Function<'tcx> {
                     } else {
                         format!("baTuple{index}")
                     };
-                    while hir_params.iter().any(|param| {
+                    while body.params.iter().any(|param| {
                         matches!(param.pat.kind, PatKind::Binding(_, _, other, None) if ident(other) == name)
                     }) {
                         name.push('_');
                     }
                     name
                 }
-                Some(_) => return Err("destructuring parameter".into()),
+                _ => return Err("destructuring parameter".into()),
             };
             // Both Rust `self` and an explicit `this` map to Blood `this`.
             // Keep the first spelling and reserve later parameters as well
             // so a suffix never displaces a user-supplied `this_2`.
             let name = if self.params.iter().any(|(used, _)| *used == name) {
                 let mut reserved: HashSet<_> = self.params.iter().map(|(n, _)| n.clone()).collect();
-                for param in hir_params {
+                for param in body.params {
                     if let PatKind::Binding(_, _, other, None) = param.pat.kind {
                         reserved.insert(ident(other));
                     }
@@ -8165,6 +8235,15 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             cursor += 1;
             continue;
         }
+        if !id.id.is_local() {
+            // External generic originals have no local HIR; MIR body
+            // lowering for them is not wired yet, so they stay blocked
+            // explicitly instead of panicking in the HIR-keyed lowering.
+            program.functions.get_mut(&id).unwrap().todo =
+                Some("external generic body".into());
+            cursor += 1;
+            continue;
+        }
         let mut lowered = program.body(id);
         let trait_risk = lowered.0.is_ok()
             && lowered.1.operations.iter().any(|operation| {
@@ -9104,6 +9183,19 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     for (caller, required) in concrete_clone_witnesses {
         transitive_witnesses.entry(caller).or_default().extend(required);
     }
+    // Demanded external generic originals cannot lower bodies yet: they are
+    // internal witness machinery, not user functions, so they leave neither
+    // output nor statistics. Their dependents already stay blocked through
+    // witness validation, which requires every method to lower cleanly.
+    let external_originals: Vec<Key> = ids
+        .iter()
+        .copied()
+        .filter(|key| !key.id.is_local() && key.args.is_none())
+        .collect();
+    for key in external_originals {
+        program.functions.remove(&key);
+    }
+    ids.retain(|key| key.id.is_local() || key.args.is_some());
     program.validate_concrete_witnesses(&ids, &transitive_witnesses);
     crate::lower::emit_state_methods(&mut program, &ids, &mut definitions);
     program.propagate(&ids);

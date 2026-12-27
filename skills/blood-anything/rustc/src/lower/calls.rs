@@ -12428,11 +12428,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .borrow_mut()
                 .push((imp, self.key.id));
         }
-        // A local impl forwards to locally translated methods. Accepting the
-        // requirement before those bodies are lowered cannot be corrected
-        // afterwards, so only impls whose methods already lower cleanly are
-        // sound to register.
-        if imp.is_local() {
+        // A local impl forwards to locally translated methods, an external
+        // one to its on-demand MIR bodies. Accepting the requirement before
+        // those bodies are lowered cannot be corrected afterwards, so only
+        // impls whose methods already lower cleanly are sound to register.
+        {
             let methods_available = self
                 .tcx
                 .associated_items(imp)
