@@ -62,23 +62,14 @@ pub(crate) fn unchecked_range<'tcx>(
         return None;
     };
     let method = check.type_dependent_def_id(expr.hir_id)?;
-    if !matches!(table.kind, E::Path(_))
-        || !matches!(
-            check.expr_ty(table).peel_refs().kind(),
-            ty::Slice(_) | ty::Array(..)
-        )
-        || tcx.trait_of_assoc(method).is_some()
-        || tcx.item_name(method).as_str() != "get_unchecked"
-        || !tcx
-            .type_of(tcx.impl_of_assoc(method)?)
-            .skip_binder()
-            .is_slice()
+    if !crate::program::inherent_slice_method(tcx, method, &["get_unchecked"])
         || !matches!(check.expr_ty(expr).kind(), ty::Ref(_, inner, Not) if inner.is_slice())
     {
         return None;
     }
     let range_def = check.expr_ty(range).ty_adt_def()?.did();
-    (tcx.is_lang_item(range_def, LangItem::RangeFrom)
+    (tcx.is_lang_item(range_def, LangItem::Range)
+        || tcx.is_lang_item(range_def, LangItem::RangeFrom)
         || tcx.is_lang_item(range_def, LangItem::RangeFull))
     .then_some((table, range))
 }
@@ -97,10 +88,6 @@ pub(crate) fn unchecked_element<'tcx>(
     let method = check.type_dependent_def_id(expr.hir_id)?;
     if !crate::program::inherent_slice_method(tcx, method, &["get_unchecked"])
         || check.expr_ty(index) != tcx.types.usize
-        || !matches!(
-            check.expr_ty(table).peel_refs().kind(),
-            ty::Slice(_) | ty::Array(..)
-        )
         || !matches!(check.expr_ty(expr).kind(), ty::Ref(_, _, Not))
     {
         return None;
@@ -109,8 +96,8 @@ pub(crate) fn unchecked_element<'tcx>(
 }
 
 // An unsafe function can use the checked conversion and checked slice
-// ranges or elements. Inspect the source of each conversion recursively, skipping only
-// the casts and dereference that byte_source has already proved.
+// ranges or elements. Inspect the source of each conversion recursively,
+// skipping only the casts and dereference that byte_source has already proved.
 pub(super) fn proven(tcx: TyCtxt<'_>, id: DefId) -> bool {
     let Some(local) = id.as_local() else {
         return false;
