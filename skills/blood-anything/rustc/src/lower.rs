@@ -6211,6 +6211,56 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         }
     }
 
+    // A translated iterator can return a deep snapshot of its shared item.
+    // Destructuring it after a match is safe only if every returning arm
+    // forwards that exact payload and its owned layout needs no conversion.
+    fn matched_snapshot(&self, init: &'tcx Expr<'tcx>) -> bool {
+        let E::Match(head, arms, MatchSource::Normal) = init.kind else {
+            return false;
+        };
+        let E::MethodCall(_, _, [], _) = head.kind else {
+            return false;
+        };
+        let Some(method) = self.check.type_dependent_def_id(head.hir_id) else {
+            return false;
+        };
+        if !self.tcx.is_lang_item(method, crate::LangItem::IteratorNext) {
+            return false;
+        }
+        let (id, args) = self.resolved(method, self.check.node_args(head.hir_id));
+        let Ok(key) = self.call_key(id, args) else {
+            return false;
+        };
+        let Some(function) = self.program.functions.get(&key) else {
+            return false;
+        };
+        let types = &self.program.types;
+        let item = self.check.expr_ty(init);
+        let ty::Tuple(fields) = item.kind() else {
+            return false;
+        };
+        if !function.snapshot_text
+            || !fields.iter().all(|field| {
+                matches!(field.kind(), ty::Ref(_, inner, hir::Mutability::Not)
+                    if self.shared_tuple_element(*inner))
+            })
+            || !types.snapshot_borrowed_output(item)
+            || !matches!((types.snapshot_type(item), types.signature_type(item)),
+                (Ok(owned), Ok(binding)) if owned == binding)
+            || !self.check.expr_adjustments(init).is_empty()
+        {
+            return false;
+        }
+        arms.iter().all(|arm| {
+            self.check.expr_ty(arm.body).is_never()
+                || (arm.guard.is_none()
+                    && self.check.expr_adjustments(arm.body).is_empty()
+                    && matches!(arm.body.kind, E::Path(ref path)
+                        if matches!(self.check.qpath_res(path, arm.body.hir_id),
+                            Res::Local(key) if self.some_binding(arm.pat) == Some(key))))
+        })
+    }
+
     fn tuple_binding(&mut self, pat: &'tcx Pat<'tcx>, input_snapshot: bool) -> Code {
         let ty = self.check.pat_ty(pat);
         if !self.plain_copy_data(ty)
@@ -8365,7 +8415,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     }
                     let pat = match local.pat.kind {
                         PatKind::Tuple(..) if local.els.is_none() => {
-                            self.tuple_binding(local.pat, false)?
+                            let snapshot = local.init.is_some_and(|init| self.matched_snapshot(init));
+                            self.tuple_binding(local.pat, snapshot)?
                         }
                         PatKind::Binding(hir::BindingMode::MUT, key, _, None) => {
                             self.local_name(key)

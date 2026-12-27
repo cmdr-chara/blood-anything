@@ -26,8 +26,11 @@ impl<'de> serde::de::Visitor<'de> for Probe {
     fn expecting(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         f.write_str("variant")
     }
-    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, _: A) -> core::result::Result<u32, A::Error> {
-        Ok(42)
+    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> core::result::Result<u32, A::Error> {
+        use serde::de::VariantAccess as _;
+        let (key, payload) = data.variant::<alloc::string::String>()?;
+        let value = payload.newtype_variant::<bool>()?;
+        Ok(if key == "first" && value { 42 } else { 43 })
     }
 }
 fn show(result: Result<u32>) {
@@ -59,10 +62,13 @@ VALUES = r"""
     show(VariantRefDeserializer { value: Some(&Value::Null) }.newtype_variant_seed(Probe));
     let mut map = Map::new();
     show(map.clone().deserialize_enum("", &[], Probe));
-    map.insert("first".into(), Value::Null);
+    show((&map).deserialize_enum("", &[], Probe));
+    map.insert("first".into(), Value::Bool(true));
     show(map.clone().deserialize_enum("", &[], Probe));
+    show((&map).deserialize_enum("", &[], Probe));
     map.insert("second".into(), Value::Null);
-    show(map.deserialize_enum("", &[], Probe));
+    show(map.clone().deserialize_enum("", &[], Probe));
+    show((&map).deserialize_enum("", &[], Probe));
 """
 
 
@@ -98,12 +104,18 @@ def witnesses(port):
         methods = re.search(r"pub trait " + name + r"<Self_Value> \{(.*?)\n\}", source, re.S)[1]
         yield f"impl {name}<u32> for Probe {{"
         for method in methods.strip().splitlines():
-            result = 99
+            result = ".Ok(99)"
             if re.search(r"fn deserialize_{1,2}value__Value\(", method):
-                result = 41
-            elif "fn visit_enum_value__de__EnumDeserializer(" in method:
-                result = 42
-            yield method.replace("Self_Value", "u32") + f" {{ .Ok({result}) }}"
+                result = ".Ok(41)"
+            elif "fn visit_enum_value__de__Enum" in method:
+                result = """
+                    let valid = match arg1.value {
+                        .Some(.Bool { field0: flag }) => flag,
+                        _ => false
+                    }
+                    .Ok(if arg1.variant == "first" && valid { 42 } else { 43 })
+                """
+            yield method.replace("Self_Value", "u32") + f" {{ {result} }}"
         yield "}"
 
 
@@ -120,9 +132,10 @@ def cases():
             yield (f"value__de__{kind}{suffix}newtype_variant_seed<u32, Probe>"
                    f"(move {kind} {{ value: Option<Value>.{payload} }}, move Probe {{}})")
     for length in range(3):
-        entries = ", ".join(f'("{key}", Value.Null)' for key in ("first", "second")[:length])
-        yield (f"map__Map_alloc__string__String__value__Value__deserialize_enum<u32, Probe>"
-               f'(move Map<str, Value> {{ map: [{entries}] }}, "", [], move Probe {{}})')
+        entries = ", ".join(('("first", Value.Bool { field0: true })', '("second", Value.Null)')[:length])
+        for prefix, mode in (("", "move "), ("__de_", "")):
+            yield (f"{prefix}map__Map_alloc__string__String__value__Value__deserialize_enum<u32, Probe>"
+                   f'({mode}Map<str, Value> {{ map: [{entries}] }}, "", [], move Probe {{}})')
 
 
 @unittest.skipUnless((JSON / "Cargo.toml").is_file() and shutil.which("blood"),
@@ -134,7 +147,7 @@ class JsonExpected(unittest.TestCase):
             port = root / "port"
             subprocess.run([*CLI, JSON / "Cargo.toml", port], check=True, stdout=subprocess.PIPE)
             expected = oracle(root)
-            self.assertEqual(len(expected), 13)
+            self.assertEqual(len(expected), 16)
             tests = ["namespace baport", *witnesses(port)]
             for i, (call, result) in enumerate(zip(cases(), expected, strict=True)):
                 if result.isdigit():
@@ -166,4 +179,4 @@ test "variant {i}" {{
                                      text=True, capture_output=True)
                 output = run.stdout + run.stderr
                 self.assertEqual(run.returncode, 0, output)
-            self.assertIn("executed=13 passed=13 failed=0", output, output)
+            self.assertIn("executed=16 passed=16 failed=0", output, output)
