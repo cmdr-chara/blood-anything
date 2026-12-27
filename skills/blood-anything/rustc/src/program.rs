@@ -1628,12 +1628,16 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     }) && self.tcx.item_name(method).as_str() == "clone";
                     if self.tcx.item_name(method).as_str() == "binary_search"
                         && let Some(element) = sequence_element
-                        && let ty::Param(param) = element.kind()
                     {
                         // The slice implementation compares the needle with
                         // elements even though no ordering syntax appears in
-                        // the caller.
-                        self.comparisons.insert(param.index);
+                        // the caller. Structural tuple ordering uses each
+                        // generic leaf.
+                        for part in element.walk().filter_map(|arg| arg.as_type()) {
+                            if let ty::Param(param) = part.kind() {
+                                self.comparisons.insert(param.index);
+                            }
+                        }
                     }
                     if (copy_method || clone_method)
                         && let Some(element) = sequence_element

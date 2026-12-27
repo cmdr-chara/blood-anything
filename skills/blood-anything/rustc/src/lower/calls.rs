@@ -2410,6 +2410,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Only forward parameters with the same bound or use built-in scalar order.
     // Types whose `<` in Blood is the `Ord` Rust uses.
     pub(super) fn blood_ordered(&self, ty: Ty<'tcx>) -> bool {
+        if let ty::Tuple(fields) = ty.kind() {
+            return !fields.is_empty() && fields.iter().all(|field| self.blood_ordered(field));
+        }
         matches!(ty.kind(), ty::Param(p)
             if self.program.functions[&self.key].ordered.contains(&p.index))
             || ty.is_integral()
