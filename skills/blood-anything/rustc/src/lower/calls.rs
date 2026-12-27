@@ -13434,20 +13434,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(owner) = tcx.trait_of_assoc(write)
             && tcx.crate_name(owner.krate).as_str() == "core"
             && matches!(tcx.def_path_str(owner).as_str(), "core::fmt::Write" | "std::fmt::Write")
-            && let buffer_place = {
-                let mut place = buffer;
-                while let E::AddrOf(_, hir::Mutability::Mut, next) = place.kind {
-                    place = next;
-                }
-                place
-            }
-            && let E::Path(ref path) = buffer_place.kind
-            && matches!(self.check.qpath_res(path, buffer_place.hir_id), Res::Local(_))
-            && self.check.expr_ty(buffer_place).ty_adt_def()
-                .is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::String))
             && let Some((tokens, ctors, values)) = self.fmt_parse_write(template)
             && values.values.iter().all(|v| self.check.expr_ty(v).peel_refs().is_integral())
         {
+            let mut buffer_place = buffer;
+            while let E::DropTemps(inner) | E::Use(inner, _) = buffer_place.kind {
+                buffer_place = inner;
+            }
+            if let E::AddrOf(_, hir::Mutability::Mut, inner) = buffer_place.kind {
+                buffer_place = inner;
+                while let E::DropTemps(inner) | E::Use(inner, _) = buffer_place.kind {
+                    buffer_place = inner;
+                }
+            }
+            let E::Path(ref path) = buffer_place.kind else {
+                return Err("mutable String write receiver".into());
+            };
+            if !matches!(self.check.qpath_res(path, buffer_place.hir_id), Res::Local(_))
+                || !self.check.expr_ty(buffer_place).ty_adt_def()
+                    .is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::String))
+            {
+                return Err("mutable String write receiver".into());
+            }
             let buf = self.expr(buffer_place)?;
             let mut lines = Vec::new();
             self.fmt_emit(&buf, &tokens, ctors, values, &mut lines)?;

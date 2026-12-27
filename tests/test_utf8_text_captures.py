@@ -19,7 +19,7 @@ pub fn base32_encode(data: &[u8]) -> Vec<u8> {
     }
     let mut binary_data = String::with_capacity(data.len() * 8);
     for byte in data {
-        write!(binary_data, "{byte:08b}").unwrap();
+        write!(&mut binary_data, "{byte:08b}").unwrap();
     }
     let padding_needed = (5 - (binary_data.len() % 5)) % 5;
     for _ in 0..padding_needed {
@@ -227,6 +227,15 @@ pub fn capacity_literal_probe() -> u64 {
 
 fn keep<T>(value: T) -> T { value }
 
+pub struct WriteSink {
+    text: String,
+}
+
+pub fn field_write(seed: u8) {
+    let mut sink = WriteSink { text: String::new() };
+    write!(&mut sink.text, "{seed:08b}").unwrap();
+}
+
 pub fn utf8_payload_read(input: &[u8]) -> Result<String, String> {
     let text = std::str::from_utf8(input)
         .map_err(|error| { keep(error); "bad".to_string() })?;
@@ -281,6 +290,7 @@ test "overflow" {{ let ignored = empty({limit + 1}u64) }}
             ):
                 self.assertIsNone(items[name].get("todo"), f"{name}: {items[name].get('todo')}")
             self.assertIsNotNone(items["utf8_payload_read"].get("todo"))
+            self.assertIn("mutable String write receiver", items["field_write"].get("todo"))
             self.assertGreaterEqual(report.get("verified_samples", 0), 60)
 
 
