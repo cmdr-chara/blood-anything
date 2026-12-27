@@ -353,6 +353,7 @@ pub struct Lower<'a, 'tcx> {
     loan_claimed: bool,
     suppress_box_copy: bool,
     in_closure: bool,
+    scalar_text_conversions: usize,
     option_snapshot: bool,
     tail_option_closure: bool,
     closure_result_value: bool,
@@ -724,6 +725,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             pattern_guards: RefCell::new(Vec::new()),
             or_pattern_depth: std::cell::Cell::new(0),
             in_closure: false,
+            scalar_text_conversions: 0,
             option_snapshot: false,
             tail_option_closure: false,
             closure_result_value: false,
@@ -12824,6 +12826,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             }
                         }
                         let joint = if has_guard { "&&" } else { "if" };
+                        let conversions = self.scalar_text_conversions;
                         let guard = self.expr(guard)?;
                         let guard = match &slice_plan {
                             Some((_, prologue)) if !prologue.is_empty() => {
@@ -12866,6 +12869,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             // shared by None and a failed guard.
                             arm_condition = Some((format!("{pattern} => if ({guard})"), true));
                         } else {
+                            // Blood guards permit pure reads only. The cases above
+                            // evaluate the guard as an ordinary if expression.
+                            if self.scalar_text_conversions != conversions {
+                                return Err("match guard".into());
+                            }
                             pattern = format!("{pattern} {joint} ({guard})");
                         }
                     }
