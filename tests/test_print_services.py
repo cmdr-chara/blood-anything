@@ -21,9 +21,10 @@ pub fn emit<T: Copy>(_marker: T, text: &str) -> i32 {
 }
 pub fn run() -> i32 { emit(3u8, "café 水") }
 pub fn floats(a: f32, b: f64) {
-    println!("f32 {a:?} {a:e}");
-    eprintln!("f64 {b:?} {b:E}");
+    println!("f32 {a} {a:?} {a:e}");
+    eprintln!("f64 {b} {b:?} {b:E}");
 }
+pub fn precision_stdout(x: f64) { println!("{x:.2}"); }
 pub fn output() { println!("done"); }
 pub fn error() { eprintln!("oops"); }
 pub fn main() { output(); }
@@ -85,7 +86,7 @@ class PrintServices(unittest.TestCase):
                 self.assertCountEqual(items[name]["needs"], ["BaStderr", "BaStdout"])
             self.assertEqual(items["output"]["needs"], ["BaStdout"])
             self.assertEqual(items["error"]["needs"], ["BaStderr"])
-            for name in ["indirect", "nested"]:
+            for name in ["indirect", "nested", "precision_stdout"]:
                 self.assertTrue(items[name]["todo"])
 
             oracle = root / "oracle.rs"

@@ -6378,12 +6378,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             let Some((tokens, ctors, values)) = self.fmt_parse_write(template) else {
                 return Err("fmt format shape".into());
             };
-            if stream.is_some() && values.values.iter().enumerate().any(|(index, arg)| {
+            if stream.is_some() && values.values.iter().any(|arg| {
                 let ty = self.check.expr_ty_adjusted(arg).peel_refs();
                 if matches!(ty.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) {
-                    return ctors.iter().zip(&values.field_by_ctor).any(|(ctor, &field)| {
-                        field == index && !matches!(ctor, FmtCtor::Debug | FmtCtor::LowerExp | FmtCtor::UpperExp)
-                    });
+                    // baFmtFloat renders the inert shortest-roundtrip scalar
+                    // forms. Unsupported precision/specifier combinations are
+                    // rejected by fmt_push_typed after argument evaluation.
+                    return false;
                 }
                 !(ty.is_integral() || ty.is_bool() || ty.is_char() || ty.is_str()
                     || ty.ty_adt_def().is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::String)))
