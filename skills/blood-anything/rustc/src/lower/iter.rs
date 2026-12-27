@@ -99,7 +99,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         scan.valid
     }
 
-    fn repeatable_clone_element(&self, element_ty: Ty<'tcx>) -> bool {
+    pub(super) fn repeatable_clone_element(&self, element_ty: Ty<'tcx>) -> bool {
         if element_ty.is_primitive() && !wide_int(element_ty) {
             return true;
         }
@@ -5003,6 +5003,164 @@ impl<'tcx> Lower<'_, 'tcx> {
             setup.push(format!("let {len}: u64 = {source_place}.len() / {width}"));
             setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
             return Ok(block(&setup));
+        }
+        // A zip whose exactly one side is a mutable slice iterator cannot be
+        // represented as a tuple: Blood has no mutable references. For a
+        // simple pair closure, bind the mutable pattern directly to the
+        // indexed place and inline the closure body with its captures.
+        if let ("for_each", [callback]) = (name, args)
+            && let E::MethodCall(zip, left, [right], _) = recv.kind
+            && zip.ident.name.as_str() == "zip"
+            && self.iterator_method(recv, "zip")
+        {
+            let mutable_place = |expr: &'tcx Expr<'tcx>| {
+                if let E::MethodCall(iter, place, [], _) = expr.kind
+                    && iter.ident.name.as_str() == "iter_mut"
+                    && self
+                        .check
+                        .type_dependent_def_id(expr.hir_id)
+                        .is_some_and(|id| self.inherent_slice_method(id, &["iter_mut"]))
+                {
+                    return Some(place);
+                }
+                if let ty::Ref(_, inner, hir::Mutability::Mut) = self.check.expr_ty(expr).kind()
+                    && matches!(inner.kind(), ty::Array(..) | ty::Slice(..))
+                {
+                    return Some(expr);
+                }
+                None
+            };
+            let left_mutable = mutable_place(left);
+            let right_mutable = mutable_place(right);
+            if left_mutable.is_some() != right_mutable.is_some() {
+                let mutable_left = left_mutable.is_some();
+                let place_expr = left_mutable.or(right_mutable).unwrap();
+                let other = if mutable_left { right } else { left };
+                let callback_expr = match callback.kind {
+                    E::Path(ref path)
+                        if let Res::Local(path_key) = self.check.qpath_res(path, callback.hir_id)
+                            && let Some(&local) = self.local_closures.get(&path_key) =>
+                    {
+                        local
+                    }
+                    _ => callback,
+                };
+                let E::Closure(closure) = callback_expr.kind else {
+                    return Err("zip for_each callback".into());
+                };
+                let body = self.tcx.hir_body(closure.body);
+                let [param] = body.params else {
+                    return Err("zip for_each callback".into());
+                };
+                let PatKind::Tuple([first, second], dots) = param.pat.kind else {
+                    return Err("zip for_each pattern".into());
+                };
+                if dots.as_opt_usize().is_some() {
+                    return Err("zip for_each pattern".into());
+                }
+                let mutable_pat = if mutable_left { first } else { second };
+                let mut other_pat = if mutable_left { second } else { first };
+                let PatKind::Binding(hir::BindingMode::NONE, mutable_key, _, None) =
+                    mutable_pat.kind
+                else {
+                    return Err("zip for_each pattern".into());
+                };
+                // A shared iterable side often pattern-matches `&item`. That
+                // copies an immutable element by value, which is exactly the
+                // indexed value already used for the shared side.
+                while let PatKind::Ref(inner, _, _) = other_pat.kind {
+                    other_pat = inner;
+                }
+                let PatKind::Binding(hir::BindingMode::NONE, other_key, _, None) =
+                    other_pat.kind
+                else {
+                    return Err("zip for_each pattern".into());
+                };
+                if !matches!(
+                    self.check.instantiate(self.check.node_type(mutable_pat.hir_id)).kind(),
+                    ty::Ref(_, _, hir::Mutability::Mut)
+                ) {
+                    return Err("zip for_each mutable pattern".into());
+                }
+                let mut place_setup = Vec::new();
+                let Some(place) = self.exclusive_place(place_expr, &mut place_setup)? else {
+                    return Err("zip for_each place".into());
+                };
+                if !place_setup.is_empty() {
+                    return Err("zip for_each place".into());
+                }
+                let mut other_steps = Vec::new();
+                let (other_source, indexable) =
+                    self.pipeline(other, true, &mut setup, &mut other_steps, &mut item)?;
+                let positional_other = self.active_positional(&other_source, &mut other_steps);
+                if !(indexable || positional_other.is_some())
+                    || (!other_steps.is_empty() && positional_other.is_none())
+                {
+                    return Err("zip iterable".into());
+                }
+                steps.extend(other_steps);
+                let other_value = if positional_other.is_some() {
+                    item.clone()
+                } else {
+                    format!("{other_source}[{binder}]")
+                };
+                let outer = self.bindings.clone();
+                // Reuse the same capture rules as ordinary iterator closures:
+                // immutable reads keep naming the original place, while owned
+                // captures are materialized once before iteration starts.
+                for (i, capture) in self.tcx.closure_captures(closure.def_id).iter().enumerate() {
+                    let ty = capture.place.base_ty;
+                    if self.has_interior_borrow(ty.peel_refs()) {
+                        return Err("zip for_each capture".into());
+                    }
+                    if capture.is_by_ref() {
+                        continue;
+                    }
+                    if let ty::Param(param) = ty.kind()
+                        && self.program.functions[&self.key].callables.contains_key(&param.index)
+                    {
+                        return Err("zip for_each capture".into());
+                    }
+                    if !capture.place.projections.is_empty() {
+                        return Err("zip for_each capture".into());
+                    }
+                    let key = capture.get_root_variable();
+                    let source = outer
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_else(|| self.local_name(key));
+                    if ty.is_ref() && !self.program.types.cloneable_data(ty) {
+                        self.bindings.insert(key, source);
+                    } else {
+                        let name = self.unique_local(format!(
+                            "baZipCapture{}_{i}",
+                            callback.hir_id.local_id.as_u32()
+                        ));
+                        setup.push(format!("let {name}: {} = {source}", self.ty(ty)?));
+                        self.bindings.insert(key, name);
+                    }
+                }
+                self.bindings.insert(mutable_key, format!("{place}[{binder}]"));
+                self.bindings.insert(other_key, other_value);
+                let previous = self.in_closure;
+                self.in_closure = true;
+                let lowered = self.expr(body.value);
+                self.in_closure = previous;
+                self.bindings = outer;
+                steps.push(lowered?);
+                let other_len = positional_other
+                    .map(|positional| positional.len)
+                    .unwrap_or_else(|| format!("{other_source}.len()"));
+                let len = self.zip_length(
+                    recv,
+                    &format!("{place}.len()"),
+                    &other_len,
+                    None,
+                    &mut setup,
+                )?;
+                setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
+                return Ok(block(&setup));
+            }
         }
         let before_args =
             matches!(name, "fold" | "rposition" | "nth") || self.captures_by_value(args);

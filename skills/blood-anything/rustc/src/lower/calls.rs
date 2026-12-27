@@ -15231,6 +15231,105 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.expr(count)?
             ));
         }
+        // `[T]::repeat(n)` clones the input seed once, then repeats bitwise copies.
+        // Keep receiver and count single-evaluated and reject generic or
+        // reference-containing elements: copying references would duplicate
+        // interior-mutable cells in Blood's value representation.
+        if name == "repeat"
+            && !text
+            && let [count] = args
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            let element = match ty.kind() {
+                ty::Slice(element) | ty::Array(element, _) => *element,
+                ty::Adt(def, args)
+                    if tcx.is_diagnostic_item(sym::Vec, def.did())
+                        && self.program.types.global_allocator(args) =>
+                {
+                    args.type_at(0)
+                }
+                _ => return Err("slice repeat receiver".into()),
+            };
+            if element.has_param()
+                || self.program.types.borrowed(element)
+                || !self.program.types.is_copy(element)
+                || !self.repeatable_clone_element(element)
+            {
+                return Err("slice repeat element".into());
+            }
+            let ty::Adt(out_def, out_args) = self.check.expr_ty(e).kind() else {
+                return Err("slice repeat output".into());
+            };
+            if !tcx.is_diagnostic_item(sym::Vec, out_def.did())
+                || !self.program.types.global_allocator(out_args)
+                || out_args.type_at(0) != element
+            {
+                return Err("slice repeat output".into());
+            }
+            let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            let Ok(layout) = tcx.layout_of(env.as_query_input(element)) else {
+                return Err("slice repeat element layout".into());
+            };
+            let pointer_bits = tcx.data_layout.pointer_size().bits();
+            let isize_max = u64::MAX >> (65 - pointer_bits);
+            let size = layout.size.bytes();
+            if size == 0 {
+                return Err("slice repeat zst".into());
+            }
+            let max_len = isize_max / size;
+            let n = e.hir_id.local_id.as_u32();
+            let source = self.unique_local(format!("baRepeatSource{n}"));
+            let times = self.unique_local(format!("baRepeatTimes{n}"));
+            let seed = self.unique_local(format!("baRepeatSeed{n}"));
+            let seed_at = self.unique_local(format!("baRepeatSeedAt{n}"));
+            let out = self.unique_local(format!("baRepeatOut{n}"));
+            let repetition = self.unique_local(format!("baRepeatAt{n}"));
+            let at = self.unique_local(format!("baRepeatElement{n}"));
+            let element_ty = self.ty(element)?;
+            let mut lines = vec![
+                format!("let {source} = {}", self.expr(receiver)?),
+                format!("let {times}: u64 = {}", self.expr(count)?),
+                format!("let {seed}: Vec<{element_ty}> = []"),
+                format!("let {out}: Vec<{element_ty}> = []"),
+            ];
+            // alloc first clones the input slice once into a seed buffer,
+            // then bitwise-copies that initialized Copy seed. Keeping those
+            // phases separate is observable for a Copy type with handwritten
+            // Clone: Clone runs once per input element when n != 0, never per
+            // output element.
+            lines.push(format!(
+                "if {times} != 0 {}",
+                block(&[
+                    format!("assert {source}.len() <= {max_len}u64 / {times}"),
+                    format!("let {seed_at}: u64 = 0"),
+                    format!(
+                        "while {seed_at} < {source}.len() {}",
+                        block(&[
+                            format!("{seed}.push({source}[{seed_at}].clone())"),
+                            format!("{seed_at} += 1"),
+                        ])
+                    ),
+                ])
+            ));
+            lines.push(format!("let {repetition}: u64 = 0"));
+            lines.push(format!(
+                "while {repetition} < {times} {}",
+                block(&[
+                    format!("let {at}: u64 = 0"),
+                    format!(
+                        "while {at} < {seed}.len() {}",
+                        block(&[
+                            format!("{out}.push({seed}[{at}])"),
+                            format!("{at} += 1"),
+                        ])
+                    ),
+                    format!("{repetition} += 1"),
+                ])
+            ));
+            lines.push(out);
+            return Ok(block(&lines));
+        }
         if name == "to_string"
             && args.is_empty()
             && tcx
