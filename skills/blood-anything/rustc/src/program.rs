@@ -5662,7 +5662,10 @@ impl<'tcx> Program<'tcx> {
         }
         let body = self.types.tcx.hir_body_owned_by(key.id.expect_local());
         let dispatch_only = self.functions[&key].repeated_bound;
-        let mut code = (if dispatch_only {
+        let mut code = (if let Err(reason) = lower.prepare_tree_fields(body) {
+            lower.fatal = true;
+            Err(reason)
+        } else if dispatch_only {
             Err(REPEATED_BOUND.into())
         } else if self.functions[&key].state_input || self.functions[&key].state_output {
             lower.state_loan_body(body)
@@ -7243,6 +7246,7 @@ fn libm_service() -> String {
 
 pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace>) -> Value {
     let mut types = Types {
+        vector_trees: HashMap::new(),
         tcx,
         views: HashMap::new(),
         enum_views: HashMap::new(),
@@ -7427,6 +7431,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         };
         types.names.insert(id, unique_name(base, &mut used));
     }
+    for &id in &data {
+        if let Some(tree) = types.vector_tree(id, |name| unique_name(name, &mut used)) {
+            types.vector_trees.insert(id, tree);
+        }
+    }
     let mut diagnostics = Vec::new();
     let mut definitions = Vec::new();
     let mut pruned_structs = Vec::new();
@@ -7461,6 +7470,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         let text = types.declaration(id).unwrap();
         if !text.is_empty() {
             definitions.push(text);
+            if let Some(tree) = types.vector_trees.get(&id) {
+                definitions.push(tree.conversions(&types.names[&id]));
+            }
         }
     }
     types.prepare_views(pruned_structs, &ids, |name| unique_name(name, &mut used));

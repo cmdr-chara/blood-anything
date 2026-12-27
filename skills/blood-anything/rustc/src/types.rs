@@ -29,6 +29,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub(crate) mod views;
+mod vector_tree;
+pub(crate) use vector_tree::VectorTree;
 
 pub type Code = Result<String, String>;
 
@@ -918,6 +920,7 @@ pub fn erase_bound_regions<'tcx>(tcx: TyCtxt<'tcx>, value: Ty<'tcx>) -> Ty<'tcx>
 }
 
 pub struct Types<'tcx> {
+    pub vector_trees: HashMap<DefId, VectorTree>,
     pub views: HashMap<DefId, views::View>,
     pub enum_views: HashMap<DefId, String>,
     pub imported_crates: HashSet<hir::def_id::CrateNum>,
@@ -1353,6 +1356,7 @@ impl<'tcx> Types<'tcx> {
                 return false;
             };
             def.did().is_local()
+                && !self.vector_trees.contains_key(&def.did())
                 && args.types().next().is_some()
                 && def.all_fields().any(|field| {
                     let field_ty = self
@@ -3692,7 +3696,14 @@ impl<'tcx> Types<'tcx> {
                 {
                     return Err(format!("borrowed field {}.{}", name, field.name));
                 }
-                fields.push(format!("{}: {}", ident(field.name), self.field_type(ty)?));
+                let field_type = if let Some(tree) = self.vector_trees.get(&id)
+                    && field.name == tree.children
+                {
+                    VectorTree::storage(&params[0])
+                } else {
+                    self.field_type(ty)?
+                };
+                fields.push(format!("{}: {field_type}", ident(field.name)));
             }
             let fields = fields.join(", ");
             if def.is_struct() {

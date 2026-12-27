@@ -8470,10 +8470,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             let tail = self.unique_local(format!("baTail{n}"));
             lines.push(format!("assert {at} <= {place}.len()"));
-            lines.push(format!("let {tail}: {} = []", self.ty(output)?));
+            let (storage, result) = if let Some(node) = self.packed_field(receiver)
+                && !self.loan_receivers.contains_key(&receiver.hir_id)
+            {
+                let item = self.tree_item(node)?;
+                let open = &self.program.types.tree(node).unwrap().open;
+                (
+                    crate::types::VectorTree::storage(&item),
+                    format!("{open}<{item}>(mut {tail})"),
+                )
+            } else {
+                (self.ty(output)?, tail.clone())
+            };
+            lines.push(format!("let {tail}: {storage} = []"));
             lines.push(self.move_vec_tail(n, &place, &tail, &at));
             lines.push(format!("{tail}.reverse()"));
-            lines.push(tail);
+            lines.push(result);
             return Ok(Some(block(&lines)));
         }
         // Swap with the last element, then move out the old value. Check
@@ -10187,9 +10199,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    fn vec_slice_method(&self, id: DefId) -> bool {
+    pub(super) fn inherent_vec_method(&self, id: DefId, names: &[&str]) -> bool {
         self.tcx.def_kind(id) == DefKind::AssocFn
-            && self.tcx.item_name(id).as_str() == "as_slice"
+            && names.contains(&self.tcx.item_name(id).as_str())
             && self.tcx.trait_of_assoc(id).is_none()
             && self.tcx.impl_of_assoc(id).is_some_and(|imp| {
                 self.tcx
@@ -10209,7 +10221,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Result<Option<String>, String> {
         if let E::Path(_) = arg.kind
             && let ty::FnDef(id, _) = *self.check.expr_ty(arg).kind()
-            && self.vec_slice_method(id)
+            && self.inherent_vec_method(id, &["as_slice"])
         {
             return Ok(Some(format!("{item}[..]")));
         }
@@ -10221,7 +10233,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let PatKind::Binding(_, key, _, None) = param.pat.kind
             && let E::MethodCall(_, place, [], _) = body.value.kind
             && let Some(id) = self.check.type_dependent_def_id(body.value.hir_id)
-            && self.vec_slice_method(id)
+            && self.inherent_vec_method(id, &["as_slice"])
             && self
                 .check
                 .expr_ty(place)

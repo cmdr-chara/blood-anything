@@ -33,6 +33,7 @@ mod traits;
 pub(crate) use traits::iterator_try_fold_overridden;
 mod transparent;
 pub(crate) use transparent::returns_regrouped_slice;
+mod vector_tree;
 mod wide;
 mod wide_division;
 
@@ -9884,7 +9885,14 @@ let {pair} = {value}[{at}].clone()
             && matches!(expr.kind, E::Index(base, ..)
                 if matches!(self.check.expr_ty(base).kind(), ty::Array(_, len)
                     if matches!(len.kind(), ty::ConstKind::Param(_))));
-        (symbolic_array || symbolic_element)
+        // A generic item read from an indexed child can keep a Blood view
+        // live across a later edit of the vector. Materialize the Rust Copy
+        // at the value boundary, without calling the user's Clone witness.
+        let tree_element = matches!(ty.kind(), ty::Param(_))
+            && matches!(expr.kind, E::Index(base, ..)
+                if matches!(base.kind, E::Field(owner, _)
+                    if self.program.types.tree(self.check.expr_ty(owner).peel_refs()).is_some()));
+        (symbolic_array || symbolic_element || tree_element)
             && self.tcx.type_is_copy_modulo_regions(
                 ty::TypingEnv::post_analysis(self.tcx, self.id),
                 ty,
@@ -12312,6 +12320,14 @@ let {pair} = {value}[{at}].clone()
                             return Err("borrowed snapshot field".into());
                         }
                         self.value(field.expr)?
+                    };
+                    let value = if let Some(tree) = self.program.types.tree(ty)
+                        && tree.children == field.ident.name
+                    {
+                        let item = self.tree_item(ty)?;
+                        format!("{}<{item}>(move {value})", tree.pack)
+                    } else {
+                        value
                     };
                     entries.push(format!("{}: {}", ident(field.ident), value));
                 }
