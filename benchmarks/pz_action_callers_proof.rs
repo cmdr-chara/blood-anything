@@ -1,7 +1,7 @@
 //! Compare the public event-reporting callers on characters and avatar
 //! animations with the pinned Rust implementations.
 
-use crate::pz_action_context_proof::{blood_events, debug_events};
+use crate::pz_action_context_proof::blood_events;
 use crate::pz_fall_proof::initial_value;
 use pz_character_model::ui_model::AvatarAnimation;
 use pz_characters::character::{CharacterKind, GameCharacter};
@@ -13,12 +13,21 @@ use std::path::Path;
 use std::rc::Rc;
 
 fn workspace_modules(output: &Path) -> std::io::Result<Vec<String>> {
-    fs::read_dir(output)?
+    let mut paths = fs::read_dir(output)?
         .map(|entry| entry.map(|e| e.path().join("mod.blood")))
         .collect::<std::io::Result<Vec<_>>>()?
         .into_iter()
         .filter(|path| path.is_file())
-        .map(fs::read_to_string)
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths.into_iter().map(fs::read_to_string).collect()
+}
+
+fn stateless_events(events: &pz_characters::character::state::action::ActionContextEvents) -> Vec<(String, Option<String>)> {
+    events
+        .stateless()
+        .into_iter()
+        .map(|name| (name.to_string(), None))
         .collect()
 }
 
@@ -39,7 +48,7 @@ fn character_report_test(view: &str) -> String {
     writeln!(
         out,
         "    assert c.state.action_context.events.events == {}",
-        blood_events(&debug_events(rust.state.action_context.events()))
+        blood_events(&stateless_events(rust.state.action_context.events()))
     )
     .unwrap();
     out.push_str("}\n");
@@ -94,7 +103,7 @@ fn knockdown_test(view: &str, behind: bool) -> String {
     writeln!(
         out,
         "    assert c.state.action_context.events.events == {}",
-        blood_events(&debug_events(rust.state.action_context.events()))
+        blood_events(&stateless_events(rust.state.action_context.events()))
     )
     .unwrap();
     out.push_str("}\n");
@@ -120,7 +129,7 @@ fn avatar_test(view: &str) -> String {
     writeln!(
         out,
         "    assert a.actions.events.events == {}",
-        blood_events(&debug_events(rust.actions.events()))
+        blood_events(&stateless_events(rust.actions.events()))
     )
     .unwrap();
     out.push_str("}\n");
@@ -131,12 +140,19 @@ pub fn generate(output: &Path) -> std::io::Result<()> {
     let modules = workspace_modules(output)?;
     let character = initial_value(&modules, "ba_pz_characters", "GameCharacterView");
     let avatar = initial_value(&modules, "ba_pz_character_model", "AvatarAnimationView");
-    let tests = format!(
-        "namespace ba_pz_characters\n{}{}{}namespace ba_pz_character_model\n{}",
+    let character_tests = format!(
+        "namespace ba_pz_characters\n{}{}{}",
         character_report_test(&character),
         knockdown_test(&character, true),
-        knockdown_test(&character, false),
+        knockdown_test(&character, false)
+    );
+    fs::write(
+        output.join("action_character_callers_test.blood"),
+        character_tests,
+    )?;
+    let avatar_tests = format!(
+        "namespace ba_pz_character_model\n{}",
         avatar_test(&avatar)
     );
-    fs::write(output.join("action_callers_test.blood"), tests)
+    fs::write(output.join("action_avatar_callers_test.blood"), avatar_tests)
 }
