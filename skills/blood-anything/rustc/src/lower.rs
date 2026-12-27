@@ -1730,6 +1730,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 self.text_view_local(key)
             }
             E::DropTemps(inner) | E::Use(inner, _) => self.text_view_expr(inner),
+            E::Index(base, index, _)
+                if self.partial_range(index) && {
+                    let ty = self.check.expr_ty(base).peel_refs();
+                    ty.is_str()
+                        || ty
+                            .ty_adt_def()
+                            .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+                } =>
+            {
+                true
+            }
             E::Block(block, _) => block.expr.is_some_and(|tail| self.text_view_expr(tail)),
             E::If(_, yes, no) => {
                 self.text_view_expr(yes) && no.is_some_and(|no| self.text_view_expr(no))
@@ -3779,9 +3790,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Err("fmt sign type".into());
         }
         let signed = matches!(ty.kind(), ty::Int(..));
-        if spec.zero_pad && !numeric {
+        // core::fmt::Display for str, String, bool and char delegates to
+        // Formatter::pad; unlike pad_integral that path never consults the
+        // sign-aware zero-padding flag. The flag is therefore inert for
+        // these primitive text values, but remains observable for a custom
+        // ADT Display implementation.
+        let primitive_text = text_kind;
+        if spec.zero_pad && !numeric && !primitive_text {
             return Err("fmt zero type".into());
         }
+        let zero_pad = spec.zero_pad && numeric;
         // Center alignment distributes the padding with the odd unit on the
         // right; emit it by hand.
         let width = if spec.width.is_some() {
@@ -3791,12 +3809,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         };
         let fill = format!(
             "std.text.Char({}u32)",
-            if spec.zero_pad { 48 } else { spec.fill }
+            if zero_pad { 48 } else { spec.fill }
         );
 
         // The zero flag overrides fill and alignment. A sign consumes one
         // column if present, even when the requested width is zero.
-        if spec.zero_pad {
+        if zero_pad {
             let width = width.ok_or("fmt zero width")?;
             let conv = self.fmt_int_conv(ty, value)?;
             let negative = format!("({conv}) < 0i64");
@@ -11135,10 +11153,22 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 Ok(format!("{}[..]", self.slice_operand(x)?))
             }
             E::Index(x, index, _) if self.partial_range(index) => {
-                if let Some(range) = self.inline_range(index) {
-                    Ok(format!("{}[{}]", self.slice_operand(x)?, range))
+                let result = if let Some(range) = self.inline_range(index) {
+                    format!("{}[{}]", self.slice_operand(x)?, range)
                 } else {
-                    self.partial_slice(x, index)
+                    self.partial_slice(x, index)?
+                };
+                let base_text = {
+                    let ty = self.check.expr_ty(x).peel_refs();
+                    ty.is_str()
+                        || ty
+                            .ty_adt_def()
+                            .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+                };
+                if self.own_text_views && base_text {
+                    Ok(format!("({result}).clone()"))
+                } else {
+                    Ok(result)
                 }
             }
             E::Index(x, index, _) => {

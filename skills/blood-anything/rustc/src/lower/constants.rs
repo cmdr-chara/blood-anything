@@ -371,7 +371,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         let unit_enum = matches!(element.kind(), ty::Adt(def, _) if def.is_enum()
             && def.variants().iter().all(|variant| variant.fields.is_empty())
             && self.program.types.is_copy(element));
-        (element.is_primitive() || crate::types::shared_str(element) || unit_enum).then_some(element)
+        (element.is_primitive()
+            || crate::types::shared_str(element)
+            || unit_enum
+            || self.program.types.is_copy(element))
+        .then_some(element)
     }
 
     // A unit variant value carries no owned payload even when other variants
