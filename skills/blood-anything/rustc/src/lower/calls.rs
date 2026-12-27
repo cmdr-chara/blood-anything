@@ -5175,6 +5175,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&setup))
     }
 
+    // String and Vec have standard Deref implementations to str and [T].
+    // Other coercions can invoke user code or expose mutable state.
+    fn closure_snapshot_argument(&self, raw: Ty<'tcx>, adjusted: Ty<'tcx>) -> bool {
+        let ty::Ref(_, source, hir::Mutability::Not) = *raw.kind() else {
+            return false;
+        };
+        let ty::Ref(_, target, hir::Mutability::Not) = *adjusted.kind() else {
+            return false;
+        };
+        let ty::Adt(def, args) = source.kind() else {
+            return false;
+        };
+        match target.kind() {
+            ty::Str => self.tcx.is_lang_item(def.did(), LangItem::String),
+            ty::Slice(element) => {
+                self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    && args.type_at(0) == *element
+                    && self.program.types.snapshot_cloneable_data(target)
+                    && !self.program.types.handwritten_clone_data(target)
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn call(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -5192,18 +5216,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mut names = Vec::new();
             for (index, arg) in args.iter().enumerate() {
                 let ty = self.check.expr_ty_adjusted(arg);
-                if !(ty.is_primitive() || self.program.types.is_copy(ty))
-                    || ty != self.check.expr_ty(arg)
-                {
+                let raw = self.check.expr_ty(arg);
+                let scalar = (ty.is_primitive() || self.program.types.is_copy(ty)) && ty == raw;
+                let snapshot = !scalar && self.closure_snapshot_argument(raw, ty);
+                if !scalar && !snapshot {
                     return Err("non-scalar closure argument".into());
                 }
                 let name =
                     self.unique_local(format!("baArg{}_{index}", e.hir_id.local_id.as_u32()));
-                lines.push(format!(
-                    "let {name}: {} = {}",
-                    self.ty(ty)?,
-                    self.expr(arg)?
-                ));
+                let value = self.expr(arg)?;
+                let value = if snapshot {
+                    format!("({value}).clone()")
+                } else {
+                    value
+                };
+                lines.push(format!("let {name}: {} = {value}", self.ty(ty)?));
                 names.push(name);
             }
             let names = names.iter().map(String::as_str).collect::<Vec<_>>();
@@ -13679,6 +13706,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             name
         };
         let string = adt.is_some_and(|id| tcx.is_lang_item(id, LangItem::String));
+        if name == "into_bytes"
+            && args.is_empty()
+            && string
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && matches!(self.check.expr_ty(e).kind(), ty::Adt(def, params)
+                if tcx.is_diagnostic_item(sym::Vec, def.did()) && params.type_at(0) == tcx.types.u8)
+        {
+            let input = self.expr(receiver)?;
+            let bytes = self.unique_local(format!("baIntoBytes{}", e.hir_id.local_id.as_u32()));
+            return Ok(format!(
+                "{{ let {bytes}: [u8] = {input}; ({bytes}[..]).to_vec() }}"
+            ));
+        }
         // Both the slice methods and the VecDeque methods permute the
         // logical sequence. Borrow its storage only after evaluating shift.
         if matches!(name, "rotate_left" | "rotate_right")
