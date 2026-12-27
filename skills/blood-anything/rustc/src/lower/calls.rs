@@ -13490,6 +13490,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             name
         };
         let string = adt.is_some_and(|id| tcx.is_lang_item(id, LangItem::String));
+        if name == "into_bytes"
+            && args.is_empty()
+            && string
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && matches!(self.check.expr_ty(e).kind(), ty::Adt(def, params)
+                if tcx.is_diagnostic_item(sym::Vec, def.did()) && params.type_at(0) == tcx.types.u8)
+        {
+            let input = self.expr(receiver)?;
+            return Ok(format!(
+                "{{ let baIntoBytes: [u8] = {input}; (baIntoBytes[..]).to_vec() }}"
+            ));
+        }
         // Both the slice methods and the VecDeque methods permute the
         // logical sequence. Borrow its storage only after evaluating shift.
         if matches!(name, "rotate_left" | "rotate_right")
