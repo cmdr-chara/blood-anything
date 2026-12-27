@@ -250,6 +250,11 @@ def compare(args, name, unit, root, state):
 
 
 def main():
+    if sys.argv[1:2] in (["verify"], ["mutate"], ["calibrate"]):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from verification import main as verify_port
+
+        return verify_port(sys.argv[1:])
     if sys.argv[1:3] == ["app", "convert"] or sys.argv[1:2] in (["plan"], ["convert"], ["export"]):
         from conversion import main as convert
 
