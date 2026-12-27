@@ -1416,20 +1416,32 @@ impl<'tcx> Lower<'_, 'tcx> {
         // cannot select a trait witness on that tuple. Keep the Rust Self
         // type in the instance key so rustc resolves the individual calls.
         let trait_method = self.tcx.trait_of_assoc(target).is_some();
-        // Local trait bounds on &T and 128-bit integers also need the
-        // original Rust type to distinguish implementations after erasure.
-        let erased_witness = |index: usize, arg: ty::GenericArg<'tcx>| {
-            (arg.as_type().is_some_and(wide_int)
-                || matches!(arg.as_type().map(|t| t.kind()),
-                    Some(ty::Ref(_, inner, hir::Mutability::Not)) if scalar(*inner)))
-                && self.program.functions.get(&Key::original(target)).is_some_and(|f| {
-                    f.traits.iter().any(|(owner, param)| owner.is_local() && *param as usize == index)
-                })
+        // Preserve Rust dispatch when erasure loses the implementor, or
+        // when a generic local impl for a dependency struct has no concrete
+        // Blood witness. Limit the latter to Copy structs over scalars so
+        // recursive calls cannot grow the set of substitutions.
+        let local_witness = |index: usize, arg: ty::GenericArg<'tcx>| {
+            let Some(ty) = arg.as_type() else { return false };
+            let Some(function) = self.program.functions.get(&Key::original(target)) else {
+                return false;
+            };
+            function.traits.iter().any(|&(owner, param)| {
+                owner.is_local() && param as usize == index && match ty.kind() {
+                    ty::Ref(_, inner, hir::Mutability::Not) => scalar(*inner),
+                    ty::Adt(def, params) if !def.did().is_local() && def.is_struct() => {
+                        !params.is_empty()
+                            && params.iter().all(|p| p.as_type().is_some_and(scalar))
+                            && self.program.types.is_copy(ty)
+                            && self.program.concrete_local_witness(owner, ty).is_none()
+                    }
+                    _ => wide_int(ty),
+                }
+            })
         };
         if args.len() == self.tcx.generics_of(target).count()
             && args.iter().enumerate().all(|(index, a)| {
                 a.as_type().is_some_and(supported)
-                    || erased_witness(index, a)
+                    || local_witness(index, a)
                     || (trait_method && index == 0 && a.as_type().is_some_and(wide_int))
                     || a.as_region().is_some()
                     || a.as_const()

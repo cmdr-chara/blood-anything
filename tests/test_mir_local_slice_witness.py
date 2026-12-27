@@ -1,0 +1,150 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from test_typed import CLI, installed
+
+
+DEP = r"""
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct Frame<T>(pub [T; 2]);
+impl<T: Copy> Frame<T> {
+    #[inline(never)]
+    pub fn read(values: &[T]) -> &Self {
+        assert_eq!(values.len(), 2);
+        unsafe { &*(values.as_ptr() as *const Self) }
+    }
+    pub fn prefix(values: &[T]) -> &Self {
+        assert_eq!(values.len(), 3);
+        unsafe { &*(values.as_ptr() as *const Self) }
+    }
+    pub fn identity(values: &[T]) -> usize {
+        assert_eq!(values.len(), 2);
+        values.as_ptr() as usize
+    }
+}
+#[derive(Clone, Copy)]
+pub struct Opaque<T>(pub [T; 2]);
+impl<T: Copy> Opaque<T> {
+    pub fn read(values: &[T]) -> &Self {
+        assert_eq!(values.len(), 2);
+        unsafe { &*(values.as_ptr() as *const Self) }
+    }
+}
+"""
+
+APP = r"""
+use dep::{Frame, Opaque};
+
+pub trait Select {
+    type Item;
+    fn at(&self, index: usize) -> Self::Item;
+}
+impl<T: Copy> Select for Frame<T> {
+    type Item = T;
+    fn at(&self, index: usize) -> T { self.0[index] }
+}
+pub fn choose<F: Select + Copy>(frame: &F, index: usize) -> F::Item {
+    frame.at(index)
+}
+pub fn run(values: &[u32], index: usize) -> u32 {
+    let mut state = 5;
+    let selected = choose(Frame::read({ state *= 2; values }), { state += 1; index });
+    selected + state
+}
+pub fn prefix(values: &[u32]) -> u32 { Frame::prefix(values).0[0] }
+pub fn opaque(values: &[u32]) -> u32 { Opaque::read(values).0[0] }
+pub fn identity(values: &[u32]) -> usize { Frame::identity(values) }
+"""
+
+ORACLE = r"""
+use app::{choose, run};
+use dep::Frame;
+
+fn main() {
+    let values = [11, 23];
+    for i in 0..2 {
+        println!("{} {}", choose(Frame::read(&values), i), run(&values, i));
+    }
+    for invalid in [&[11][..], &[11, 23, 41][..]] {
+        assert!(std::panic::catch_unwind(|| run(invalid, 0)).is_err());
+    }
+}
+"""
+
+BLOOD = """
+namespace baport
+impl BaTrait_Select<u32> for Ext_dep__Frame<u32> {
+    fn at(arg0: Self, move arg1: u64) -> u32 { dep__Frame_T__at<u32>(arg0, arg1) }
+}
+test "short" {
+    assert run([11], 0) == 22u32
+}
+test "long" {
+    assert run([11, 23, 41], 0) == 22u32
+}
+test "dispatch" {
+    let frame = Ext_dep__Frame<u32> { field0: [11, 23] }
+"""
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class LocalSliceWitness(unittest.TestCase):
+    def test_specialized_external_frame(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = root / "app"
+            for name, code in [("app", APP), ("dep", DEP)]:
+                package = root / name
+                (package / "src").mkdir(parents=True)
+                (package / "Cargo.toml").write_text(
+                    f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n'
+                )
+                (package / "src/lib.rs").write_text(code)
+            with (app / "Cargo.toml").open("a") as manifest:
+                manifest.write('[dependencies]\ndep = { path = "../dep" }\n')
+                # Optimized MIR switches on the length itself.
+                manifest.write('[profile.dev]\nopt-level = 1\n')
+            (app / "src/main.rs").write_text(ORACLE)
+            rust = subprocess.run(
+                ["cargo", "run", "--quiet"], cwd=app, check=True, capture_output=True, text=True,
+            )
+            port = root / "port"
+            subprocess.run([*CLI, app / "Cargo.toml", port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            todos = {f["name"]: f["todo"] for f in report["functions"] + report["instances"]}
+            for name in ("choose", "choose__dep__Frame_u32_", "dep__Frame_T__at",
+                         "dep__Frame_T__at__u32", "run"):
+                self.assertIsNone(todos[name], name)
+            for name in ("opaque", "prefix", "identity"):
+                self.assertTrue(todos[name], name)
+
+            samples = rust.stdout.splitlines()
+            self.assertEqual(len(samples), 2)
+            with (port / "manual_test.blood").open("w") as out:
+                out.write(BLOOD)
+                for index, sample in enumerate(samples):
+                    value, called = sample.split()
+                    for name in ("choose<u32, Ext_dep__Frame<u32>>", "choose__dep__Frame_u32_",
+                                 "dep__Frame_T__at<u32>", "dep__Frame_T__at__u32"):
+                        out.write(f"    assert {name}(frame, {index}) == {value}u32\n")
+                    out.write(f"    assert run([11, 23], {index}) == {called}u32\n")
+                out.write("}\n")
+            for case in ("dispatch", "short", "long"):
+                result = subprocess.run(
+                    ["blood", "test", case, "--engine", "native", "--db", root / "db"], cwd=port,
+                    env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
+                    capture_output=True, text=True,
+                )
+                output = result.stdout + result.stderr
+                if case == "dispatch":
+                    self.assertEqual(result.returncode, 0, output)
+                    self.assertIn("executed=1 passed=1 failed=0", output, output)
+                else:
+                    self.assertNotEqual(result.returncode, 0, output)
+                    self.assertIn("executed=1 passed=0 failed=1", output, output)
+                    self.assertIn("blood trap: assertion_failed in baport:baport.run", output, output)

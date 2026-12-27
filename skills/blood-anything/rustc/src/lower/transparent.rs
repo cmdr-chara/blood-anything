@@ -121,24 +121,29 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let Some((receiver, layout)) = self.transparent_slice_cast(cast) else {
             return Ok(None);
         };
-        let source = self.unique_local(format!(
-            "baTransparent{}",
-            cast.hir_id.local_id.as_u32()
-        ));
         let source_code = self.expr(receiver)?;
+        self.transparent_array_value(layout, source_code).map(Some)
+    }
+
+    pub(super) fn transparent_array_value(
+        &mut self,
+        layout: TransparentArray<'tcx>,
+        source_code: String,
+    ) -> Result<String, String> {
+        let source = self.unique_local("baTransparent".into());
         let element = self.ty(layout.element)?;
         let wrapper = self.ty(layout.wrapper)?;
         let values = (0..layout.width)
             .map(|index| format!("{source}[{index}]"))
             .collect::<Vec<_>>()
             .join(", ");
-        Ok(Some(block(&[
+        Ok(block(&[
             format!("let {source}: [{element}] = {source_code}"),
             format!(
                 "{wrapper} {{ {}: [{values}] }}",
                 ident(layout.field)
             ),
-        ])))
+        ]))
     }
 
     // A structural array place whose evaluation has no effect.
