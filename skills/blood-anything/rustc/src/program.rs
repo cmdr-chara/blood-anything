@@ -2998,17 +2998,17 @@ impl<'tcx> Function<'tcx> {
         if sig.c_variadic() {
             return Err("unsafe or variadic function".into());
         }
+        // An unsafe function is a caller contract rather than a different
+        // body semantics. Lower the body normally: unrepresented unsafe
+        // operations still fail, while checks for invalid calls refine UB.
         if sig.safety().is_unsafe()
             && unsafe_outparams.is_empty()
             && byte_cursor_input.is_none()
             && !unsafe_utf8::proven(tcx, id)
             && !crate::lower::shared_read_wrapper(types, id, sig)
+            && (crate::lower::static_handle_writer(types, id)
+                || crate::lower::atomic_store_wrapper(tcx, id))
         {
-            if !crate::lower::static_handle_writer(types, id)
-                && !crate::lower::atomic_store_wrapper(tcx, id)
-            {
-                return Err("unsafe or variadic function".into());
-            }
             // Callers must uphold the synchronization contract of racy setters.
             self.effects.needs.insert("std.Unsafe".into());
         }
