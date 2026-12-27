@@ -23,6 +23,7 @@ TOOLCHAIN = re.search(r'channel = "([^"]+)"', (DRIVER / "rust-toolchain.toml").r
 INTRINSICS = {
     "memchr": ("2.8.4", "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36", "src/memchr.rs"),
     "itoa": ("1.0.19", "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4", "src/lib.rs"),
+    "zmij": ("1.0.23", "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b", "src/lib.rs"),
 }
 
 

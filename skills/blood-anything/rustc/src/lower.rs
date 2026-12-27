@@ -7,9 +7,9 @@ mod constants;
 mod global_objects;
 pub(crate) use global_objects::static_handle_writer;
 mod cursors;
+mod decimal;
 mod derived_debug;
 mod integer;
-mod itoa;
 mod iter;
 mod state_loan;
 mod state_default;
@@ -276,7 +276,7 @@ pub struct Lower<'a, 'tcx> {
     or_pattern_depth: std::cell::Cell<u32>,
     bindings: HashMap<hir::HirId, String>,
     expr_substitutions: HashMap<hir::HirId, String>,
-    itoa_buffers: HashSet<hir::HirId>,
+    decimal_buffers: HashSet<hir::HirId>,
     local_names: RefCell<LocalNames>,
     origins: HashMap<hir::HirId, usize>,
     owned_arrays: HashMap<hir::HirId, usize>,
@@ -629,7 +629,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             effects: program.functions[&key].effects.clone(),
             bindings,
             expr_substitutions: HashMap::new(),
-            itoa_buffers: HashSet::new(),
+            decimal_buffers: HashSet::new(),
             local_names: RefCell::new(local_names),
             origins,
             owned_arrays,
@@ -7585,10 +7585,10 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     if let PatKind::Binding(hir::BindingMode::MUT, key, _, None) = local.pat.kind
                         && let Some(init) = local.init
                         && local.els.is_none()
-                        && self.itoa_new(init)
-                        && self.itoa_scratch_only(b, key)
+                        && self.decimal_new(init)
+                        && self.decimal_scratch_only(b, key)
                     {
-                        self.itoa_buffers.insert(key);
+                        self.decimal_buffers.insert(key);
                         continue;
                     }
                     if let (Some(init), Some(fallback)) = (local.init, local.els)
@@ -11719,6 +11719,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 self.map_err_block(head, receiver, conversion)
             }
             E::Match(head, arms, MatchSource::Normal) => {
+                if let Some(code) = self.finite_partition(head, arms) {
+                    return code;
+                }
                 if self.check.expr_ty(e).is_unit()
                     && let Some(code) = self.slice_end_match(head, arms)?
                 {

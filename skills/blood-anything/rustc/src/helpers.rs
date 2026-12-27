@@ -250,11 +250,6 @@ const SPLIT_ONCE: &str = "fn baSplitOnce(s: str, by: str) -> Option<(str, str)> 
     .Some(((s[0..at]).clone(), (s[at + by.len()..]).clone()))
 }";
 
-// Accumulate below zero so the minimum value needs no special case.
-// Blood's Ryu chooses the even shortest decimal at a tie. Rust chooses
-// the one farther from zero. For x = odd * 2^e, x / 10^scale is exactly
-// a half-integer iff e = scale - 1 and any denominator 5^scale divides
-// odd. Powers of five are 1 mod 4, so odd mod 4 tells which side is even.
 // Divide in base 2^32 by 10^9. Each carried remainder is below 10^9,
 // so adjoining the next limb fits in a u64. At most three recursive steps.
 const DECIMAL_DIGITS: &str = r#"fn baDecimalDigits(mut out: str, low: u64, high: u64) {
@@ -279,6 +274,10 @@ const DECIMAL_128: &str = r#"fn baDecimal128(x: (u64, u64), signed: bool) -> str
     out
 }"#;
 
+// Blood's Ryu chooses the even shortest decimal at a tie. Rust chooses
+// the one farther from zero. For x = odd * 2^e, x / 10^scale is exactly
+// a half-integer iff e = scale - 1 and any denominator 5^scale divides
+// odd. Powers of five are 1 mod 4, so odd mod 4 tells which side is even.
 const FMT_EXP: &str = r#"fn baFmtExp(mut out: str, x: f64, upper: bool) {
     if x.is_nan() { out.push("NaN"); return }
     let bits = x.to_bits()
@@ -1203,6 +1202,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baParseF64" => &[PARSE_F64],
         "baFmtExp" => &[FMT_EXP],
         "baDecimal128" => &[WIDE_NEG128, DECIMAL_DIGITS, DECIMAL_128],
+        "baFloatDecimal" => &[WIDE_MUL_U128, include_str!("helpers/float_decimal.blood")],
         "baParseF32" => &[PARSE_F32],
         "baParseUnsigned" => &[PARSE_UNSIGNED],
         "baParseWide" => &[PARSE_WIDE],

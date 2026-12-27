@@ -4,10 +4,23 @@ use super::*;
 // driver checks Cargo identity and the entire release tree. Also bind each
 // DefId to the exact file rustc compiled, including in renamed imports.
 fn verified(tcx: TyCtxt<'_>, id: DefId) -> bool {
-    if id.is_local() || tcx.crate_name(id.krate).as_str() != "itoa" {
+    if id.is_local() {
         return false;
     }
-    let Some(path) = std::env::var_os("BA_VERIFIED_ITOA") else {
+    let (variable, md5, sha256) = match tcx.crate_name(id.krate).as_str() {
+        "itoa" => (
+            "BA_VERIFIED_ITOA",
+            "md5=f38e64e5db7b494492e5b36df10dd0f8",
+            "sha256=4289a1fc5c20e8927f4ce27d1d0f085ae0f9fe7b666462dce92bd36466e89829",
+        ),
+        "zmij" => (
+            "BA_VERIFIED_ZMIJ",
+            "md5=5bdc875323537c0481e43996bc998c1c",
+            "sha256=0bdb8cd6a8835af08b5ca60956df283732f1b5aa940c750b1ec5dc78bf245b61",
+        ),
+        _ => return false,
+    };
+    let Some(path) = std::env::var_os(variable) else {
         return false;
     };
     let file = tcx
@@ -15,11 +28,7 @@ fn verified(tcx: TyCtxt<'_>, id: DefId) -> bool {
         .source_map()
         .lookup_source_file(tcx.def_span(id).lo());
     file.name.clone().into_local_path().as_deref() == Some(std::path::Path::new(&path))
-        && matches!(
-            file.src_hash.to_string().as_str(),
-            "md5=f38e64e5db7b494492e5b36df10dd0f8"
-                | "sha256=4289a1fc5c20e8927f4ce27d1d0f085ae0f9fe7b666462dce92bd36466e89829"
-        )
+        && [md5, sha256].contains(&file.src_hash.to_string().as_str())
 }
 
 fn buffer_method<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, buffer: Ty<'tcx>, name: &str) -> bool {
@@ -39,7 +48,7 @@ fn buffer_method<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, buffer: Ty<'tcx>, name: &st
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
-    pub(super) fn itoa_new(&self, e: &Expr<'tcx>) -> bool {
+    pub(super) fn decimal_new(&self, e: &Expr<'tcx>) -> bool {
         let E::Call(fun, []) = e.kind else {
             return false;
         };
@@ -48,22 +57,27 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && buffer_method(self.tcx, id, self.check.expr_ty(e), "new"))
     }
 
-    pub(super) fn itoa_format(&self, e: &Expr<'tcx>, receiver: &Expr<'tcx>) -> bool {
+    pub(super) fn decimal_format(&self, e: &Expr<'tcx>, receiver: &Expr<'tcx>) -> bool {
         let Some(id) = self.check.type_dependent_def_id(e.hir_id) else {
             return false;
         };
         let ty = self.check.expr_ty(receiver);
-        buffer_method(self.tcx, id, ty, "format")
+        let method = match self.tcx.crate_name(id.krate).as_str() {
+            "itoa" => "format",
+            "zmij" => "format_finite",
+            _ => return false,
+        };
+        buffer_method(self.tcx, id, ty, method)
             && matches!(self.check.expr_ty_adjusted(receiver).kind(),
                 ty::Ref(_, inner, hir::Mutability::Mut) if *inner == ty)
             && matches!(self.check.expr_ty(e).kind(),
                 ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str())
     }
 
-    // Buffer::new initializes only MaybeUninit storage, Buffer is Copy,
-    // and format writes every returned byte without reading previous bytes.
+    // Both buffers contain only MaybeUninit storage without Drop. Each
+    // formatting method writes all returned bytes independently.
     // Reject any escape, replacement or other observation of the storage.
-    pub(super) fn itoa_scratch_only(&self, b: &'tcx hir::Block<'tcx>, key: hir::HirId) -> bool {
+    pub(super) fn decimal_scratch_only(&self, b: &'tcx hir::Block<'tcx>, key: hir::HirId) -> bool {
         struct Scan<'a, 'b, 'tcx> {
             lower: &'a Lower<'b, 'tcx>,
             key: hir::HirId,
@@ -73,7 +87,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
                 if let E::MethodCall(_, recv, [arg], _) = e.kind
                     && self.lower.expr_local(recv) == Some(self.key)
-                    && self.lower.itoa_format(e, recv)
+                    && self.lower.decimal_format(e, recv)
                 {
                     self.visit_expr(arg);
                     return;
@@ -96,7 +110,21 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     pub(super) fn decimal_text(&mut self, arg: &'tcx Expr<'tcx>) -> Code {
         let ty = self.check.expr_ty(arg);
-        if !ty.is_integral() || !self.check.expr_adjustments(arg).is_empty() {
+        if !self.check.expr_adjustments(arg).is_empty() {
+            return Err("adjusted decimal argument".into());
+        }
+        if let ty::Float(width) = ty.kind() {
+            let value = self.expr(arg)?;
+            self.helper("baFloatDecimal");
+            return match width {
+                ty::FloatTy::F32 => Ok(format!(
+                    "baFloatDecimal(({value}).to_bits().to_u64(), true)"
+                )),
+                ty::FloatTy::F64 => Ok(format!("baFloatDecimal(({value}).to_bits(), false)")),
+                _ => Err("unsupported decimal float width".into()),
+            };
+        }
+        if !ty.is_integral() {
             return Err("unproven decimal argument".into());
         }
         if wide_int(ty) {

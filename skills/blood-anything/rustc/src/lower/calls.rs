@@ -7987,6 +7987,80 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
+    // Match the two non-finite categories without materializing the
+    // external FpCategory enum. Check the inherent operation and both
+    // constructor identities, including when the variants are imported.
+    pub(super) fn finite_partition(
+        &mut self,
+        head: &'tcx Expr<'tcx>,
+        arms: &'tcx [hir::Arm<'tcx>],
+    ) -> Option<Code> {
+        let E::MethodCall(_, receiver, [], _) = head.kind else {
+            return None;
+        };
+        let [special, finite] = arms else { return None };
+        let PatKind::Or([a, b]) = special.pat.kind else { return None };
+        let tcx = self.tcx;
+        let ty = self.check.expr_ty(receiver);
+        let id = self.check.type_dependent_def_id(head.hir_id)?;
+        if special.guard.is_some()
+            || finite.guard.is_some()
+            || self.in_closure
+            || self.program.functions[&self.key].error_value
+            || !self.result_exits.contains(&special.body.hir_id)
+            || !self.result_exits.contains(&finite.body.hir_id)
+            || !result_parts(tcx, self.check.expr_ty(finite.body))?.0.is_unit()
+            || !matches!(finite.pat.kind, PatKind::Wild)
+            || !ty.is_floating_point()
+            || !self.check.expr_adjustments(receiver).is_empty()
+            || id.is_local()
+            || tcx.crate_name(id.krate).as_str() != "core"
+            || tcx.item_name(id).as_str() != "classify"
+            || tcx.trait_of_assoc(id).is_some()
+            || tcx.type_of(tcx.impl_of_assoc(id)?)
+                .instantiate_identity()
+                .skip_normalization() != ty
+        {
+            return None;
+        }
+        let category = self.check.expr_ty(head).ty_adt_def()?;
+        let variant = |pat: &hir::Pat<'tcx>| {
+            let PatKind::Expr(value) = pat.kind else { return None };
+            let PatExprKind::Path(ref path) = value.kind else { return None };
+            let ctor = self.check.qpath_res(path, value.hir_id).opt_def_id()?;
+            category
+                .variants()
+                .iter()
+                .find(|v| v.ctor_def_id() == Some(ctor))
+                .map(|v| v.name)
+        };
+        if !matches!(
+            (variant(a)?.as_str(), variant(b)?.as_str()),
+            ("Nan", "Infinite") | ("Infinite", "Nan")
+        ) {
+            return None;
+        }
+        Some(self.float_class(ty, receiver, "is_finite").and_then(|test| {
+            let mut branch = |body: &'tcx Expr<'tcx>| {
+                if let E::MethodCall(_, source, [conversion], _) = body.kind
+                    && let Some(method) = self.check.type_dependent_def_id(body.hir_id)
+                    && tcx.item_name(method).as_str() == "map_err"
+                    && let Some(imp) = tcx.impl_of_assoc(method)
+                    && matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: false })
+                    && let owner = tcx.type_of(imp).instantiate_identity().skip_normalization()
+                    && result_parts(tcx, owner).is_some()
+                    && result_parts(tcx, self.check.expr_ty(source)).is_some()
+                {
+                    return self.map_err_block(body, source, conversion);
+                }
+                self.expr(body)
+            };
+            let yes = branch(finite.body)?;
+            let no = branch(special.body)?;
+            Ok(format!("if {test} {{ {yes} }} else {{ {no} }}"))
+        }))
+    }
+
     // A tuple constructor used as a callback has no side effects and wraps its
     // single input exactly once. Unlike a general closure it can therefore be
     // inlined directly around the payload variable.
@@ -9292,9 +9366,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
         if let [value] = args
-            && self.itoa_format(e, receiver)
-            && (self.itoa_new(receiver)
-                || self.expr_local(receiver).is_some_and(|key| self.itoa_buffers.contains(&key)))
+            && self.decimal_format(e, receiver)
+            && (self.decimal_new(receiver)
+                || self.expr_local(receiver).is_some_and(|key| self.decimal_buffers.contains(&key)))
         {
             return self.decimal_text(value);
         }

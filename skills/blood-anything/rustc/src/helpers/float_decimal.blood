@@ -1,0 +1,135 @@
+// zmij 1.0.23 uses the top 128 bits of normalized powers of ten.
+// Keep 64 guard bits while stepping to the requested power. Each
+// digit uses radix 2^32 and the scale factors are at most 16. The upper
+// 128 bits agree with exact division over the entire range -293..324.
+fn baDecimalPower(power: i64) -> (u64, u64) {
+    let limbs: Vec<u64> = [2147483648u64, 0, 0, 0, 0, 0]
+    let step = if power < 0 { -1i64 } else { 1i64 }
+    let p = 0i64
+    while p != power {
+        let before = (p * 217707) >> 16
+        p += step
+        let after = (p * 217707) >> 16
+        let scale = 1u64 << ((after - before) * step).to_u32()
+        let mul = if step < 0 { scale } else { 10u64 }
+        let div = if step < 0 { 10u64 } else { scale }
+        let remainder = 0u64
+        let i = 0u64
+        while i < 6 {
+            let current = (remainder << 32) + mul * limbs[i]
+            limbs[i] = current / div
+            remainder = current % div
+            i += 1
+        }
+    }
+    // Propagate carries after division. Before this pass, each digit
+    // is bounded by 2 * (1 + abs(power)) * 2^32: the product of any
+    // consecutive scale ratios is below 2 and each remainder adds
+    // less than a radix. The intermediate products fit in u64.
+    let j = 5u64
+    while j > 0 {
+        let carry = limbs[j] >> 32
+        limbs[j] = limbs[j] & 4294967295u64
+        j -= 1
+        limbs[j] += carry
+    }
+    ((limbs[0] << 32) | limbs[1], (limbs[2] << 32) | limbs[3])
+}
+
+fn baDecimalHigh(x: u64, y: u64, add: u64) -> u64 {
+    let product = baWideMulU128((x, 0u64), (y, 0u64)).0
+    product.1 + (if product.0.wrapping_add(add) < add { 1u64 } else { 0u64 })
+}
+
+// Choose between the shorter decimal and the extra digit using
+// the binary rounding interval. Powers of two have a narrower
+// lower interval. The regular f32 path uses 34 fractional bits.
+fn baDecimalSignificand(sig: u64, binary: i64, regular: bool, small: bool) -> (u64, i64) {
+    let bias = if regular { 0i64 } else { 131072i64 }
+    let exponent = (binary * 315653 - bias) >> 20
+    let power = -exponent - 1
+    let factor = baDecimalPower(power)
+    let shift = (binary + ((power * 217707) >> 16) + 7).to_u32()
+    let even = if regular { 1u64 - (sig & 1) } else { 0u64 }
+    let integer = 0u64
+    let fraction = 0u64
+    let half = 0u64
+    let digit = 0u64
+    if small && regular {
+        let scaled = baDecimalHigh(factor.0 + 1, sig << (shift + 28), 0)
+        integer = scaled >> 34
+        let rest = scaled & 17179869183u64
+        fraction = rest << 30
+        half = ((factor.0 >> (37 - shift)) + even) << 30
+        digit = (rest * 10 + 8589934592u64) >> 34
+    } else {
+        let shifted = sig << shift
+        let low = baDecimalHigh(factor.1, shifted, 0)
+        let high = baWideMulU128((factor.0, 0u64), (shifted, 0u64)).0
+        let middle = high.0.wrapping_add(low)
+        let carry = if middle < low { 1u64 } else { 0u64 }
+        let top = high.1 + carry
+        integer = top >> 6
+        fraction = (top << 58) | (middle >> 6)
+        half = (factor.0 >> (7 - shift)) + even
+        if regular {
+            digit = baDecimalHigh(fraction, 10, 9223372036854775814u64)
+        } else {
+            digit = baDecimalHigh(fraction, 10, 9223372036854775807u64)
+            let lower = baDecimalHigh(fraction.wrapping_sub(half >> 1), 10, 18446744073709551615u64)
+            if lower > digit { digit = lower }
+        }
+    }
+    if regular && fraction == 4611686018427387904u64 { digit = 2 }
+    let up = fraction.wrapping_add(half) < fraction
+    let down = if regular { half > fraction } else { (half >> 1) > fraction }
+    if up { integer += 1 }
+    if up || down { digit = 0 }
+    (integer * 10 + digit, exponent)
+}
+
+// format_finite deliberately treats even an all-ones exponent as
+// numeric. The caller decides whether to filter nonfinite inputs.
+fn baFloatDecimal(bits: u64, small: bool) -> str {
+    let width = if small { 23u32 } else { 52u32 }
+    let mask = if small { 255u64 } else { 2047u64 }
+    let sign = if small { 31u32 } else { 63u32 }
+    let hidden = 1u64 << width
+    let raw = (bits >> width) & mask
+    let tail = bits & (hidden - 1)
+    let out = "".clone()
+    if bits >> sign != 0 { out.push("-") }
+    if raw == 0 && tail == 0 { out.push("0.0"); return out }
+    let binary = (if raw == 0 { 1i64 } else { raw.to_i64() }) - (mask >> 1).to_i64() - width.to_i64()
+    let sig = if raw == 0 { tail } else { hidden | tail }
+    let decimal = baDecimalSignificand(sig, binary, raw == 0 || tail != 0, small)
+    let digits = decimal.0
+    let scale = decimal.1
+    while digits % 10 == 0 { digits /= 10; scale += 1 }
+    let mantissa = "".clone()
+    std.text.push_u64(mut mantissa, digits)
+    let exp = scale + mantissa.len().to_i64() - 1
+    let fixed = if small { exp >= -6 && exp <= 12 } else { exp >= -5 && exp <= 15 }
+    if !fixed {
+        out.push(mantissa[0..1])
+        if mantissa.len() > 1 { out.push("."); out.push(mantissa[1..]) }
+        out.push("e")
+        if exp >= 0 { out.push("+") }
+        std.text.push_i64(mut out, exp)
+    } else if exp < 0 {
+        out.push("0.")
+        let i = -1i64
+        while i > exp { out.push("0"); i -= 1 }
+        out.push(mantissa)
+    } else if scale >= 0 {
+        out.push(mantissa)
+        while scale > 0 { out.push("0"); scale -= 1 }
+        out.push(".0")
+    } else {
+        let point = (exp + 1).to_u64()
+        out.push(mantissa[0..point])
+        out.push(".")
+        out.push(mantissa[point..])
+    }
+    out
+}
