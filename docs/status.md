@@ -103,6 +103,7 @@ sed -n '/^pub struct ActionContextEvents {/,/^}/p; /^impl ActionContextEvents {/
 sed -i '1i#[derive(Clone, Debug, Default)]' "$oracle_dir/src/action_events.rs"
 sed -n '/^fn read_internal(/,/^}/p' "$pz_crates/pz-network/src/raknet/connected.rs" > "$oracle_dir/src/read_internal.rs"
 sh benchmarks/pz_char_patterns.sh "$pz_crates" "$oracle_dir/src"
+sh benchmarks/pz_option_callbacks.sh "$pz_crates" "$oracle_dir/src"
 for f in bytes util pool path request; do
     sed '/^\/\/!/d' "$pz_crates/pz-pathfind/src/$f.rs" > "$oracle_dir/src/pathfind_$f.rs"
 done
@@ -153,6 +154,7 @@ pz-network = { path = "$pz_crates/pz-network" }
 pz-pathfind = { path = "$pz_crates/pz-pathfind" }
 pz-popman = { path = "$pz_crates/pz-popman" }
 pz-radio = { path = "$pz_crates/pz-radio" }
+pz-ragdoll = { path = "$pz_crates/pz-ragdoll" }
 pz-render = { path = "$pz_crates/pz-render" }
 pz-script-parser = { path = "$pz_crates/pz-script-parser" }
 pz-scripts = { path = "$pz_crates/pz-scripts" }
