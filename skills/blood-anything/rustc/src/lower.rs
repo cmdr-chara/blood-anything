@@ -11254,6 +11254,15 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     }
                     let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
                     if !target.is_local() {
+                        if self.check.expr_ty(index) == self.tcx.types.usize
+                            && ty.is_primitive() && !wide_int(ty)
+                            && let Some(layout) = transparent::transparent_array(self.tcx, container)
+                            && layout.element == ty
+                            && self.program.types.is_copy(container)
+                            && let Some(text) = self.external_mir_call(target, types, e, &[x, index])?
+                        {
+                            return Ok(text);
+                        }
                         return Err("overloaded index".into());
                     }
                     return self.invoke_instantiated(

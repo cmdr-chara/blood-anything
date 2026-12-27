@@ -2025,17 +2025,34 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 .is_some_and(|trait_ref| {
                     self.tcx().lang_items().index_trait() == Some(trait_ref.def_id())
                 });
-        if !trait_impl || inputs.len() != 2 {
+        if !trait_impl {
+            return Ok(None);
+        }
+        self.checked_slice_range(inputs, seed)
+    }
+
+    // Only the standard Range<usize> denotes this half-open interval.
+    // Check it in Blood before producing a view, even when the Rust caller
+    // has taken responsibility for the bounds via get_unchecked.
+    fn checked_slice_range(
+        &mut self,
+        inputs: &[MirValue<'tcx>],
+        seed: usize,
+    ) -> Result<Option<MirValue<'tcx>>, String> {
+        if inputs.len() != 2 {
             return Ok(None);
         }
         let receiver = self.normalize_ty(inputs[0].ty.peel_refs());
-        let ty::Slice(element) = receiver.kind() else {
+        let ty::Slice(_) = receiver.kind() else {
             return Ok(None);
         };
         let index_ty = self.normalize_ty(inputs[1].ty.peel_refs());
         let ty::Adt(def, index_args) = index_ty.kind() else {
             return Ok(None);
         };
+        if !self.tcx().is_lang_item(def.did(), LangItem::Range) {
+            return Ok(None);
+        }
         let variant = def.non_enum_variant();
         let is_range = variant.fields.len() == 2
             && variant
@@ -2046,15 +2063,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 .fields
                 .get(rustc_abi::FieldIdx::from_usize(1))
                 .is_some_and(|field| field.name.as_str() == "end")
-            && self.tcx().is_lang_item(def.did(), LangItem::Range)
             && variant.fields.iter().all(|field| {
                 self.instantiate_ty(field.ty(self.tcx(), index_args).skip_norm_wip()) == self.tcx().types.usize
             });
         if !is_range {
             return Ok(None);
         }
-        let _ = element;
-        let _ = index_ty;
         let slice = format!("baMirSlice{seed}");
         let bounds = format!("baMirRange{seed}");
         let text = format!(
@@ -3173,6 +3187,19 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                         inputs,
                         self.local_ty(destination.local),
                     )?
+                } else if self.lower.inherent_slice_method(id, &["get_unchecked"]) {
+                    let [source, _] = inputs.as_slice() else {
+                        return Err("mir unchecked slice arguments".into());
+                    };
+                    if !matches!(source.ty.kind(), ty::Ref(_, _, hir::Mutability::Not))
+                        || !matches!(self.normalize_ty(source.ty.peel_refs()).kind(),
+                            ty::Slice(t) if t.is_primitive() && !wide_int(*t))
+                    {
+                        return Err("mir unchecked slice source".into());
+                    }
+                    checked_call = true;
+                    self.checked_slice_range(&inputs, destination.local.as_usize())?
+                        .ok_or("mir unchecked slice range")?
                 } else if let Some(indexed) = self.mir_slice_index(
                     id,
                     &inputs,
@@ -5799,6 +5826,46 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(block(&lines)))
     }
 
+    // An unsafe dependency is eligible only for a straight-line shared
+    // read. The only permitted unsafe callee is the inherent slice method,
+    // whose range is checked by eval_block. All calls, drops and layout
+    // conversions still have to pass the structured evaluator.
+    fn shared_range_reader(
+        &self,
+        body: &mir::Body<'tcx>,
+        inputs: &[Ty<'tcx>],
+        output: Ty<'tcx>,
+    ) -> bool {
+        let [source, indices @ ..] = inputs else { return false };
+        if !matches!(source.kind(), ty::Ref(_, _, hir::Mutability::Not))
+            || !indices.iter().all(|t| matches!(t.kind(), ty::Uint(_)) && !wide_int(*t))
+            || !self.program.types.is_copy(output)
+            || super::transparent::transparent_array(self.tcx, output).is_none()
+        {
+            return false;
+        }
+        let mut range_read = false;
+        for data in body.basic_blocks.iter() {
+            match &data.terminator().kind {
+                mir::TerminatorKind::Call { func, .. } => {
+                    let ty::FnDef(method, _) = *func.ty(&body.local_decls, self.tcx).kind() else {
+                        return false;
+                    };
+                    if self.inherent_slice_method(method, &["get_unchecked"]) {
+                        range_read = true;
+                    } else if self.tcx.fn_sig(method).skip_binder().safety().is_unsafe() {
+                        return false;
+                    }
+                }
+                mir::TerminatorKind::Return
+                | mir::TerminatorKind::Goto { .. }
+                | mir::TerminatorKind::Assert { .. } => {}
+                _ => return false,
+            }
+        }
+        range_read
+    }
+
     // Inline a small acyclic dependency body from MIR. This is deliberately a
     // value-level compiler for pure control flow: effects are only accepted
     // through explicitly understood standard operations. Anything else stays
@@ -5813,7 +5880,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         if id.is_local()
             || !self.tcx.is_mir_available(id)
             || self.tcx.intrinsic(id).is_some()
-            || self.tcx.fn_sig(id).skip_binder().safety().is_unsafe()
         {
             return Ok(None);
         }
@@ -5918,6 +5984,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 })
                 .collect();
         let input_types: Vec<_> = recovered_inputs.iter().map(|(input, _)| *input).collect();
+        let unsafe_read = self.tcx.fn_sig(id).skip_binder().safety().is_unsafe();
+        if unsafe_read && !self.shared_range_reader(
+            self.tcx.optimized_mir(id), &input_types, self.check.expr_ty(e)
+        ) {
+            return Ok(None);
+        }
         let mutable_input_count = input_types
             .iter()
             .filter(|input| matches!(input.kind(), ty::Ref(_, _, hir::Mutability::Mut)))
@@ -6031,6 +6103,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let result = match structured_result {
                 Ok(result) => result,
+                Err(_) if unsafe_read => return Ok(None),
                 Err(_structured_error) => {
                     // Cyclic bodies cannot be structured expressions, but the
                     // state machine evaluates them as machine iterations.
