@@ -1083,6 +1083,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
+    // Vec and VecDeque have the same owned sequence representation in
+    // Blood. The standard conversions preserve logical order in both
+    // directions, so they are the identity in this model.
+    fn vec_vec_deque_conversion(&self, id: DefId, arg: &Expr<'tcx>, dest: Ty<'tcx>) -> bool {
+        let tcx = self.tcx;
+        if !tcx.trait_of_assoc(id).is_some_and(|tr| {
+            tcx.is_diagnostic_item(sym::From, tr) || tcx.is_diagnostic_item(sym::Into, tr)
+        }) {
+            return false;
+        }
+        let (ty::Adt(source_def, source_args), ty::Adt(dest_def, dest_args)) =
+            (self.check.expr_ty(arg).kind(), dest.kind())
+        else {
+            return false;
+        };
+        let vec = |def: &ty::AdtDef| tcx.is_diagnostic_item(sym::Vec, def.did());
+        let deque = |def: &ty::AdtDef| {
+            tcx.is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did())
+        };
+        ((vec(source_def) && deque(dest_def)) || (deque(source_def) && vec(dest_def)))
+            && source_args.type_at(0) == dest_args.type_at(0)
+    }
+
     // Every text type is an owned copy in Blood, so these only differ in Rust.
     fn text_conversion(&self, id: DefId, arg: &Expr<'tcx>, dest: Ty<'tcx>) -> bool {
         let tcx = self.tcx;
@@ -6292,6 +6315,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 String::new()
             };
             return Ok(format!("{name}{variant} {{ {} }}", fields.join(", ")));
+        }
+        if let [arg] = args
+            && self.vec_vec_deque_conversion(id, arg, self.check.expr_ty(e))
+        {
+            return self.expr(arg);
         }
         if let [arg] = args
             && self.primitive_conversion(id, arg, self.check.expr_ty(e))
@@ -11986,6 +12014,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return self.expr(receiver);
             }
+        }
+        if args.is_empty() && self.vec_vec_deque_conversion(id, receiver, self.check.expr_ty(e)) {
+            return self.expr(receiver);
         }
         if args.is_empty() && self.primitive_conversion(id, receiver, self.check.expr_ty(e)) {
             return self.scalar_conversion(receiver, self.check.expr_ty(e));
