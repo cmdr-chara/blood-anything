@@ -8847,7 +8847,6 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         PatKind::Binding(hir::BindingMode::MUT, key, _, None) => {
                             self.local_name(key)
                         }
-                        PatKind::Or(_) => return Err("local alternative pattern".into()),
                         _ => self.pattern(local.pat)?,
                     };
                     if !self.take_pattern_guards().is_empty() {
@@ -12729,6 +12728,36 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                                         }
                                         PatKind::Wild => (),
                                         _ => return Err("destructured error".into()),
+                                    }
+                                    destructured_error = Some(format!(".Err({outer})"));
+                                }
+                                PatKind::Tuple(fields, rest)
+                                    if rest.as_opt_usize().is_none()
+                                        && matches!(
+                                            self.check.pat_ty(inner).kind(),
+                                            ty::Tuple(types) if types.len() == fields.len()
+                                        ) =>
+                                {
+                                    let outer = self.unique_local(format!(
+                                        "baErr{}",
+                                        arm.pat.hir_id.local_id.as_u32()
+                                    ));
+                                    for (field_index, field) in fields.iter().enumerate() {
+                                        match field.kind {
+                                            PatKind::Binding(
+                                                hir::BindingMode::NONE,
+                                                key,
+                                                _,
+                                                None,
+                                            ) => {
+                                                self.bindings.insert(
+                                                    key,
+                                                    format!("{outer}.{field_index}"),
+                                                );
+                                            }
+                                            PatKind::Wild => (),
+                                            _ => return Err("destructured error".into()),
+                                        }
                                     }
                                     destructured_error = Some(format!(".Err({outer})"));
                                 }

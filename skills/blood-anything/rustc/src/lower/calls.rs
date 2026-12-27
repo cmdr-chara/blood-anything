@@ -10418,13 +10418,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("match {cap} {{ .Some({payload}) => {payload}, .None => fail {wrapper} {{ value: {error}.{variant} }} }}"),
             ])));
         }
-        let captured = self.capture_result(value)?;
-        let failed = self.unique_local(format!("baCvErr{suffix}"));
         self.calls.push(crate::program::Call {
             target: key,
             handles_error: false,
             origins: vec![None],
         });
+        if let E::Call(fun, [error]) = value.kind
+            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+            && self.tcx.is_lang_item(self.tcx.parent(id), LangItem::ResultErr)
+        {
+            let error = self.expr(error)?;
+            return Ok(Some(format!(
+                "fail {wrapper} {{ value: {name}({error}) }}"
+            )));
+        }
+        let captured = self.capture_result(value)?;
+        let failed = self.unique_local(format!("baCvErr{suffix}"));
         let conversion = format!("{name}({failed})");
         Ok(Some(crate::lower::block(&[
             format!("let {cap} = {captured}"),
