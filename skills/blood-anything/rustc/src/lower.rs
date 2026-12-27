@@ -25,7 +25,7 @@ mod num_cast;
 mod slice_origin;
 mod partial;
 mod range_reader;
-pub(crate) use range_reader::shared_read_wrapper;
+pub(crate) use range_reader::{shared_read_call, shared_read_wrapper};
 mod projected_slice;
 mod text;
 mod thread_local;
@@ -3957,6 +3957,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             ty::Param(_) | ty::Tuple(..) if debug => self.fmt_debug_push_typed(buf, ty, value, lines),
             ty::Slice(_) | ty::Array(..) if debug => self.fmt_debug_push_typed(buf, ty, value, lines),
+            ty::Adt(..) if debug && self.program.types.tree_map(ty) => {
+                self.fmt_debug_push_typed(buf, ty, value, lines)
+            }
             ty::Adt(..) if debug => {
                 if self.fmt_debug_sequence_element(ty).is_some()
                     || self.program.types.slice_iter_element(ty).is_some()
@@ -4263,10 +4266,22 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         Ok(())
     }
 
-    // Emit the Debug text of one value into the buffer. Integers and bool
-    // are their Display text byte for byte; local types forward to their
-    // translated Debug implementation. Strings, chars and floats escape or
-    // round-trip differently and stay out.
+    // Both UFCS and method syntax forward to the same formatter. Only
+    // expand standard receivers whose Rust Debug representation we model.
+    fn fmt_debug_forward(&mut self, buf: &str, receiver: &'tcx Expr<'tcx>) -> Code {
+        let ty = self.check.expr_ty_adjusted(receiver).peel_refs();
+        if !matches!(ty.kind(), ty::Bool | ty::Char | ty::Str | ty::Int(_) | ty::Uint(_))
+            && !matches!(ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+            && !self.program.types.tree_map(ty)
+            && self.fmt_debug_sequence_element(ty).is_none()
+        {
+            return Err("fmt forward".into());
+        }
+        let mut lines = Vec::new();
+        self.fmt_debug_push(buf, receiver, &mut lines)?;
+        Ok(block(&lines))
+    }
+
     fn fmt_debug_push(
         &mut self,
         buf: &str,
@@ -4284,7 +4299,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             let text = self.expr(arg)?;
             return self.fmt_debug_push_typed(buf, ty, text, lines);
         }
-        if let Some(element) = self.fmt_debug_sequence_element(ty) {
+        if self.program.types.tree_map(ty) || self.fmt_debug_sequence_element(ty).is_some() {
             let text = self.expr(arg)?;
             let value = if Self::fmt_repeatable(arg) {
                 text
@@ -4293,7 +4308,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 lines.push(format!("let {bind} = {text}"));
                 bind
             };
-            return self.fmt_debug_push_sequence(buf, element, value, lines);
+            return self.fmt_debug_push_typed(buf, ty, value, lines);
         }
         if matches!(ty.kind(), ty::Adt(..))
             && self.fmt_debug_derived_struct_shape(ty).is_some()
@@ -4442,6 +4457,41 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         if self.program.types.shared_text(ty) {
             self.helper("baFmtDebugText");
             lines.push(format!("{buf}.push(baFmtDebugText({value}, true))"));
+            return Ok(());
+        }
+        if let Some((key, element)) = self.program.types.tree_map_parts(ty) {
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            if !key.is_freeze(self.tcx, env)
+                || !element.is_freeze(self.tcx, env)
+                || !self.program.types.cloneable_data(key)
+                || !self.program.types.cloneable_data(element)
+                || self.handwritten_clone(key)
+                || self.handwritten_clone(element)
+            {
+                return Err("fmt debug tree map element".into());
+            }
+            let at = self.unique_local("baFmtMapAt".into());
+            let pair = self.unique_local("baFmtMapPair".into());
+            let mut key_lines = Vec::new();
+            let mut value_lines = Vec::new();
+            self.fmt_debug_push_typed(buf, key, format!("{pair}.0"), &mut key_lines)?;
+            self.fmt_debug_push_typed(buf, element, format!("{pair}.1"), &mut value_lines)?;
+            lines.push(format!(
+                "{{ let {at}: u64 = 0u64
+{buf}.push(\"{{\")
+while {at} < {value}.len() {{
+if {at} != 0u64 {{ {buf}.push(\", \") }}
+let {pair} = {value}[{at}].clone()
+{}
+{buf}.push(\": \")
+{}
+{at} = {at} + 1u64
+}}
+{buf}.push(\"}}\")
+}}",
+                key_lines.join("\n"),
+                value_lines.join("\n")
+            ));
             return Ok(());
         }
         if let Some(element) = self.fmt_debug_sequence_element(ty) {
@@ -5877,6 +5927,19 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         }
     }
 
+    // Copying a vector of shared references is exact only for immutable
+    // concrete data. Copy generic parameters can still be instantiated with
+    // references to interior mutability, whose shared updates a detached
+    // snapshot would lose.
+    fn immutable_reference_snapshot(&self, ty: Ty<'tcx>) -> bool {
+        self.plain_copy_data(ty)
+            && !ty.walk().any(|arg| {
+                arg.as_type().is_some_and(|part| {
+                    matches!(part.kind(), ty::Param(_) | ty::Alias(..))
+                })
+            })
+    }
+
     // The handwritten propagation shape of serde's tri! macro:
     // `match e { Ok(v) => v, Err(err) => return Err(err) }` with no
     // conversion and no payload use beyond the identity arm.
@@ -6769,6 +6832,30 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 if let Some(key) = key {
                     bindings.push((key, place, access));
                 }
+            } else if matches!(item_ty.kind(), ty::Ref(_, _, hir::Mutability::Not))
+                && self.check.expr_ty_adjusted(item) == item_ty
+                && self.builtin_projection(item)
+                && !item_ty.has_non_region_param()
+                && self.program.types.snapshot_ref(item_ty)
+            {
+                // Copying an already-shared reference out of a projection does
+                // not pin a new place. The referent cannot change while that
+                // shared reference is live, so a structural snapshot preserves
+                // the same value. Restricting the item to a builtin
+                // projection makes its evaluation infallible and free
+                // of observable effects, so tuple-order setup is irrelevant.
+                let name = match key {
+                    Some(key) => self.local_name(key),
+                    None => self.unique_local(format!(
+                        "baDiscard{}",
+                        field.hir_id.local_id.as_u32()
+                    )),
+                };
+                setup.push(format!(
+                    "let {name}: {} = ({}).clone()",
+                    self.ty(item_ty)?,
+                    self.expr(item)?
+                ));
             } else if matches!(item.kind, E::Call(..) | E::MethodCall(..))
                 && let ty::Ref(_, inner, hir::Mutability::Not) = item_ty.kind()
                 && self.check.expr_ty_adjusted(item) == item_ty
@@ -6879,20 +6966,18 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Not)) =>
             {
                 // Match ergonomics bind fields of a shared place by reference.
-                // For a Copy field the referent cannot change while that shared
-                // reference is live, so reading it once is the same value the
-                // reference would produce at every later use.
-                let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind() else {
+                // The referent cannot change while that shared reference is
+                // live. The materialized owner is a representation snapshot,
+                // so reading or moving one field out of it preserves the same
+                // immutable value.
+                let ty::Ref(_, _, hir::Mutability::Not) = ty.kind() else {
                     return Err("destructuring binding".into());
                 };
-                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-                if self.program.types.borrowed(*inner)
-                    || !self.tcx.type_is_copy_modulo_regions(env, *inner)
-                {
+                if !self.program.types.snapshot_borrowed_data(ty) {
                     return Err("destructuring binding".into());
                 }
                 let local = self.local_name(key);
-                lines.push(format!("let {local}: {} = {base}", self.ty(*inner)?));
+                lines.push(format!("let {local}: {} = {base}", self.ty(ty)?));
                 self.bindings.insert(key, local);
                 Ok(())
             }
@@ -6903,9 +6988,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 Ok(())
             }
             PatKind::Struct(_, fields, _)
-                if ty
-                    .ty_adt_def()
-                    .is_some_and(|d| d.is_struct() && d.did().is_local()) =>
+                if match ty.kind() {
+                    ty::Ref(_, inner, hir::Mutability::Not) => inner.ty_adt_def(),
+                    _ => ty.ty_adt_def(),
+                }
+                .is_some_and(|d| d.is_struct() && d.did().is_local()) =>
             {
                 for field in fields {
                     self.bind_parts(field.pat, &format!("{base}.{}", ident(field.ident)), lines)?;
@@ -6931,6 +7018,63 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             }
             _ => Err("destructuring binding".into()),
         }
+    }
+
+    fn has_mutable_pattern_binding(pat: &Pat<'tcx>) -> bool {
+        let mut found = false;
+        pat.walk(|part| {
+            found |= matches!(part.kind, PatKind::Binding(hir::BindingMode::MUT, _, _, _));
+            true
+        });
+        found
+    }
+
+    // Rust's `mut` in a by-value pattern only changes the ownership of the
+    // bound local. Blood pattern bindings are copies in a plain match, so
+    // rebind them before the arm: moving the copy is the same bit-for-bit
+    // transfer as Rust's move, while the unmatched scrutinee remains available
+    // to other arms. cloneable_data excludes destructors, mutable references
+    // and interior mutability, so the inaccessible duplicate cannot be observed.
+    // Or-patterns are kept conservative because their structurally distinct
+    // bindings may not all be in scope in the generated alternative.
+    fn mutable_pattern_rebinds(&self, pat: &'tcx Pat<'tcx>) -> Result<Vec<String>, String> {
+        let mut names = Vec::new();
+        let mut has_or = false;
+        let mut invalid = false;
+        pat.walk(|part| {
+            has_or |= matches!(part.kind, PatKind::Or(_));
+            if matches!(part.kind, PatKind::Binding(hir::BindingMode::MUT, _, _, _)) {
+                if let PatKind::Binding(_, key, _, None) = part.kind {
+                    let binding_ty = self.check.instantiate(self.check.node_type(key));
+                    if !self.program.types.cloneable_data(binding_ty) {
+                        invalid = true;
+                    }
+                    names.push(self.local_name(key));
+                }
+            }
+            true
+        });
+        if has_or && !names.is_empty() {
+            return Err("mutable alternative pattern binding".into());
+        }
+        if invalid {
+            return Err("mutable pattern data".into());
+        }
+        names.sort();
+        names.dedup();
+        Ok(names
+            .into_iter()
+            .map(|name| format!("let {name} = move {name}"))
+            .collect())
+    }
+
+    fn rebind_mutable_pattern(&self, pat: &'tcx Pat<'tcx>, body: String) -> Result<String, String> {
+        let prologue = self.mutable_pattern_rebinds(pat)?;
+        Ok(if prologue.is_empty() {
+            body
+        } else {
+            Self::prepend_prologue(prologue, body)
+        })
     }
 
     fn pattern_moves_value(&self, pat: &'tcx Pat<'tcx>) -> bool {
@@ -7306,10 +7450,21 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
 
     fn pattern(&mut self, pat: &'tcx Pat<'tcx>) -> Code {
         match pat.kind {
-            PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::REF, key, _, None) => {
+            PatKind::Binding(
+                hir::BindingMode::NONE | hir::BindingMode::MUT | hir::BindingMode::REF,
+                key,
+                _,
+                None,
+            ) => {
                 // Match ergonomics can bind a reference even without an
                 // explicit ref modifier. Blood captures a separate value.
                 let binding_ty = self.check.instantiate(self.check.node_type(key));
+                let by_value_mutable = matches!(pat.kind, PatKind::Binding(hir::BindingMode::MUT, _, _, _));
+                if by_value_mutable
+                    && matches!(binding_ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                {
+                    return Err("mutable reference pattern".into());
+                }
                 if let ty::Ref(_, inner, mutability) = binding_ty.kind()
                     && !crate::types::mutable_view(self.tcx, binding_ty)
                     && !self.unit_view_locals.contains(&key)
@@ -7324,6 +7479,14 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             }
             PatKind::Wild => Ok("_".into()),
             PatKind::Ref(p, ..) => self.pattern(p),
+            // A fixed-length array type already determines the length, so a
+            // pattern of only wildcards carries no test or binding at all.
+            PatKind::Slice(parts, None, [])
+                if matches!(self.check.pat_ty(pat).kind(), ty::Array(..))
+                    && parts.iter().all(|part| matches!(part.kind, PatKind::Wild)) =>
+            {
+                Ok("_".into())
+            }
             // An array of plain bindings always matches. Bind it whole and
             // read the elements from that copy.
             PatKind::Slice(parts, None, [])
@@ -7402,27 +7565,16 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             PatKind::Or(alternatives) => {
                 let guards = self.pattern_guards.borrow().len();
                 let mut arrays = false;
-                let mut noncopy_binding = false;
                 pat.walk(|part| {
                     arrays |= matches!(part.kind, PatKind::Slice(..));
-                    if matches!(part.kind, PatKind::Binding(..)) {
-                        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-                        let binding_ty = self.check.pat_ty(part).peel_refs();
-                        noncopy_binding |= !self.tcx.type_is_copy_modulo_regions(env, binding_ty)
-                            && self.plain_copy_data(binding_ty);
-                    }
                     true
                 });
-                if noncopy_binding {
-                    // Blood's ownership checker can duplicate moves of a
-                    // non-Copy plain-data binding introduced by an or-pattern.
-                    // Keep the whole pattern blocked: preserving one arm by
-                    // copying the payload would change Rust's move semantics.
-                    return Err("pattern".into());
-                }
                 if arrays {
                     return Err("pattern".into());
                 }
+                // Blood's moved alternatives have Rust's single-move and
+                // guard-backtracking ownership discipline, so non-Copy data
+                // uses the same pattern without an extra copy.
                 self.or_pattern_depth.set(self.or_pattern_depth.get() + 1);
                 let patterns = alternatives
                     .iter()
@@ -8620,6 +8772,40 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                                 continue;
                             }
                         }
+                        // Slice `as_mut` is an identity after autoderef. When the
+                        // overloaded dereference is a MIR-proven borrow of one whole
+                        // Vec field, keep the local as that storage place instead of
+                        // materializing an unrepresentable mutable slice reference.
+                        if let Some(init) = local.init
+                            && local.els.is_none()
+                            && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = local.pat.kind
+                            && let E::MethodCall(_, receiver, [], _) = init.kind
+                            && let Some(method) = self.check.type_dependent_def_id(init.hir_id)
+                            && self.tcx.trait_of_assoc(method).is_some_and(|tr| {
+                                self.tcx.is_diagnostic_item(sym::AsMut, tr)
+                            })
+                            && matches!(self.check.expr_ty(init).kind(),
+                                ty::Ref(_, out, hir::Mutability::Mut) if out.is_slice())
+                            && matches!(self.check.expr_ty_adjusted(receiver).kind(),
+                                ty::Ref(_, adjusted, hir::Mutability::Mut) if adjusted.is_slice())
+                            && self.check.expr_ty(init).peel_refs()
+                                == self.check.expr_ty_adjusted(receiver).peel_refs()
+                            && self.check.expr_adjustments(receiver).iter().any(|adjustment| {
+                                matches!(adjustment.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_)))
+                            })
+                            && let Some(field) = self.deref_vec_field(
+                                self.check.expr_ty(receiver).peel_refs(),
+                                true,
+                            )
+                            && let E::Path(ref path) = receiver.kind
+                            && let Ok(base) = self.path(receiver, path)
+                        {
+                            self.bindings.insert(key, format!("{base}.{field}"));
+                            if let Some(root) = self.place_root(receiver) {
+                                self.aliases.insert(key, root);
+                            }
+                            continue;
+                        }
                         if crate::types::mutable_view(self.tcx, ty)
                             && let Some(init) = local.init
                             && let PatKind::Binding(
@@ -8907,7 +9093,23 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     {
                         let base = self
                             .unique_local(format!("baParts{}", local.pat.hir_id.local_id.as_u32()));
-                        lines.push(format!("let {base}: {} = {value}", self.ty(ty)?));
+                        let source_ty = local
+                            .init
+                            .map(|init| self.check.expr_ty(init))
+                            .unwrap_or(ty);
+                        let mut ultimate = source_ty;
+                        while let ty::Ref(_, inner, hir::Mutability::Not) = ultimate.kind() {
+                            ultimate = *inner;
+                        }
+                        let base_value = if source_ty.is_ref()
+                            && !self.program.types.is_copy(ultimate)
+                            && self.program.types.snapshot_borrowed_data(source_ty)
+                        {
+                            format!("({value}).clone()")
+                        } else {
+                            value.clone()
+                        };
+                        lines.push(format!("let {base}: {} = {base_value}", self.ty(ty)?));
                         self.bind_parts(local.pat, &base, &mut lines)?;
                         continue;
                     }
@@ -11531,323 +11733,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 lines.extend(self.assignment_writebacks(x));
                 Ok(block(&lines))
             }
-            E::If(cond, yes, no) if let Some(value) = literal_condition(cond) => {
-                match (value, no) {
-                    (true, _) => self.expr(yes),
-                    (false, Some(other)) => self.expr(other),
-                    (false, None) => Ok("()".into()),
-                }
-            }
-            // After macro expansion, assert!(ok) is an if with a single
-            // panic call. Keep the condition and its effects in place.
-            // cfg! and other macro-produced literal conditions make one arm
-            // unreachable in Rust itself. Lowering only the live arm is exact
-            // and keeps dead intrinsics (asm!, force_eval) out of the output.
-            E::If(cond, yes, no) if let Some(value) = self.const_bool(cond) => {
-                if value {
-                    self.expr(yes)
-                } else {
-                    match no {
-                        Some(no) => self.expr(no),
-                        None => Ok("{}".into()),
-                    }
-                }
-            }
-            E::If(cond, yes, None)
-                if let E::Block(body, None) = yes.kind
-                    && body.stmts.is_empty()
-                    && let Some(tail) = body.expr
-                    && let E::Call(fun, [message]) = tail.kind
-                    && let E::Lit(lit) = message.kind
-                    && matches!(lit.node, LitKind::Str(..))
-                    && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
-                    && self.tcx.is_lang_item(id, crate::LangItem::Panic) =>
-            {
-                Ok(format!("assert !({})", self.expr(cond)?))
-            }
-            E::If(cond, yes, None) if self.integer_debug_panic(yes) => {
-                Ok(format!("assert !({})", self.expr(cond)?))
-            }
-            E::If(cond, yes, no)
-                if let E::Let(local) = cond.kind
-                    && result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() =>
-            {
-                let parsed_ok = match local.pat.kind {
-                    PatKind::TupleStruct(ref path, ..) => self
-                        .check
-                        .qpath_res(path, local.pat.hir_id)
-                        .opt_def_id()
-                        .is_some_and(|ctor| {
-                            self.tcx
-                                .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultOk)
-                        }),
-                    _ => false,
-                };
-                let subject = if let Some(subject) =
-                    self.integer_try_from_unobserved(local.init, local.pat)?
-                {
-                    subject
-                } else if parsed_ok
-                    && let Some(parsed) = self.parse_number(local.init)?.or(self.parse_radix(local.init)?)
-                {
-                    let ok_ty = result_parts(self.tcx, self.check.expr_ty(local.init))
-                        .map(|pair| pair.0)
-                        .ok_or("parse Result shape")?;
-                    let ok = self.ty(ok_ty)?;
-                    let payload = self.unique_local(format!(
-                        "baParseOk{}",
-                        local.init.hir_id.local_id.as_u32()
-                    ));
-                    format!(
-                        "match {parsed} {{ .Some({payload}) => std.Result<{ok}, ()>.Ok({payload}), .None => std.Result<{ok}, ()>.Err(()) }}"
-                    )
-                } else {
-                    self.capture_result(local.init)?
-                };
-                let pattern = self.arm_pattern(local.pat)?;
-                let implicit = self.take_pattern_guards();
-                let pattern = if implicit.is_empty() {
-                    pattern
-                } else {
-                    format!("{pattern} if ({})", implicit.join(" && "))
-                };
-                let yes = self.expr(yes)?;
-                let no = no
-                    .map(|e| self.expr(e))
-                    .transpose()?
-                    .unwrap_or_else(|| "()".into());
-                Ok(format!(
-                    "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
-                ))
-            }
-            E::If(cond, yes, no)
-                if let E::Let(local) = cond.kind
-                    && self.is_slice_pattern(local.pat) =>
-            {
-                if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
-                    return Err("conditional Result binding".into());
-                }
-                let subject = self.value(local.init)?;
-                let Some((pattern, prologue)) = self.slice_pattern_plan(local.pat)? else {
-                    return Err("slice pattern".into());
-                };
-                let yes = self.direct_with_prologue(prologue, yes)?;
-                let no = no
-                    .map(|e| self.expr(e))
-                    .transpose()?
-                    .unwrap_or_else(|| "()".into());
-                Ok(format!(
-                    "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
-                ))
-            }
-            E::If(cond, yes, no)
-                if let E::Let(local) = cond.kind
-                    && let Some(key) = self.owned_some_binding(local.pat, local.init) =>
-            {
-                let subject = self.value(local.init)?;
-                let name = self.local_name(key);
-                let yes = self.expr(yes)?;
-                let no = no
-                    .map(|e| self.expr(e))
-                    .transpose()?
-                    .unwrap_or_else(|| "()".into());
-                Ok(format!(
-                    "match move {subject} {{ {name} if {name}.is_some() => {yes}, _ => {no} }}"
-                ))
-            }
-            // if-let with a range-ish pattern carries a guard, which Blood
-            // `is` cannot express: same match desugar as the or/tuple forms.
-            E::If(cond, yes, no)
-                if let E::Let(local) = cond.kind
-                    && (matches!(local.pat.kind, PatKind::Binding(_, _, _, Some(_)))
-                        || matches!(local.pat.kind, PatKind::Range(..))
-                        || matches!(local.pat.kind, PatKind::Or(parts) if parts.iter().any(|part| matches!(part.kind, PatKind::Range(..))))) =>
-            {
-                if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
-                    return Err("conditional Result binding".into());
-                }
-                let subject = self.value(local.init)?;
-                let pattern = self.arm_pattern(local.pat)?;
-                let implicit = self.take_pattern_guards();
-                let pattern = if implicit.is_empty() {
-                    pattern
-                } else {
-                    format!("{pattern} if ({})", implicit.join(" && "))
-                };
-                let yes = self.expr(yes)?;
-                let no = no
-                    .map(|e| self.expr(e))
-                    .transpose()?
-                    .unwrap_or_else(|| "()".into());
-                Ok(format!(
-                    "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
-                ))
-            }
-            E::If(cond, yes, no)
-                if let E::Let(local) = cond.kind
-                    && matches!(local.pat.kind, PatKind::Or(_) | PatKind::Tuple(..)) =>
-            {
-                if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
-                    return Err("conditional Result binding".into());
-                }
-                if matches!(local.pat.kind, PatKind::Tuple(..))
-                    && self.irrefutable_tuple_pattern(local.pat)
-                {
-                    return Err("irrefutable tuple condition".into());
-                }
-                let subject = self.value(local.init)?;
-                let mut pattern = self.pattern(local.pat)?;
-                let guards = self.take_pattern_guards();
-                if !guards.is_empty() {
-                    pattern = format!("{pattern} if ({})", guards.join(" && "));
-                }
-                let yes = self.expr(yes)?;
-                let no = no
-                    .map(|e| self.expr(e))
-                    .transpose()?
-                    .unwrap_or_else(|| "()".into());
-                Ok(format!(
-                    "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
-                ))
-            }
-            E::If(cond, yes, no)
-                if let Some(code) = self.conditional_indexed_loan(cond, yes, no, self.check.expr_ty(e))? =>
-            {
-                Ok(code)
-            }
-            E::If(cond, yes, no)
-                if let Some(code) = self.option_get_mut_writeback(cond, yes, no)? =>
-            {
-                Ok(code)
-            }
-            E::If(cond, yes, no)
-                if let Some(code) = self.conditional_writeback(cond, yes, no)? =>
-            {
-                Ok(code)
-            }
-            E::If(cond, yes, no) => {
-                let mut code = format!("if {} {}", self.expr(cond)?, self.expr(yes)?);
-                if let Some(no) = no {
-                    code.push_str(&format!(" else {}", self.expr(no)?));
-                }
-                Ok(code)
-            }
-            E::Let(local) => {
-                if matches!(local.pat.kind, PatKind::Or(_)) {
-                    return Err("conditional alternative pattern".into());
-                }
-                if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
-                    return Err("conditional Result binding".into());
-                }
-                let pattern = self.pattern(local.pat)?;
-                if !self.take_pattern_guards().is_empty() {
-                    return Err("conditional constant pattern".into());
-                }
-                Ok(format!("{} is {}", self.value(local.init)?, pattern))
-            }
-            E::Loop(b, label, LoopSource::While, _) => {
-                let E::If(cond, body, _) = b.expr.ok_or("while condition")?.kind else {
-                    return Err("while".into());
-                };
-                // `while let binding @ range = ..` — Blood `is` cannot carry a
-                // guard or a bare binding, so the loop desugars to the match
-                // form, where arm guards exist. The subject still evaluates
-                // once per iteration, before the pattern test.
-                if let E::Let(local) = cond.kind
-                    && result_parts(self.tcx, self.check.expr_ty(local.init)).is_some()
-                {
-                    let subject = if let Some(subject) =
-                        self.integer_try_from_unobserved(local.init, local.pat)?
-                    {
-                        subject
-                    } else {
-                        self.capture_result(local.init)?
-                    };
-                    let pattern = self.arm_pattern(local.pat)?;
-                    let implicit = self.take_pattern_guards();
-                    let pattern = if implicit.is_empty() {
-                        pattern
-                    } else {
-                        format!("{pattern} if ({})", implicit.join(" && "))
-                    };
-                    let body = self.loop_body(e.hir_id, label.is_some(), body)?;
-                    return Ok(format!(
-                        "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
-                    ));
-                }
-                if let E::Let(local) = cond.kind
-                    && (matches!(local.pat.kind, PatKind::Binding(_, _, _, Some(_)))
-                        || matches!(local.pat.kind, PatKind::Range(..))
-                        || matches!(local.pat.kind, PatKind::Or(parts) if parts.iter().any(|part| matches!(part.kind, PatKind::Range(..)))))
-                {
-                    if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
-                        return Err("conditional Result binding".into());
-                    }
-                    let subject = self.value(local.init)?;
-                    let pattern = self.arm_pattern(local.pat)?;
-                    let implicit = self.take_pattern_guards();
-                    let pattern = if implicit.is_empty() {
-                        pattern
-                    } else {
-                        format!("{pattern} if ({})", implicit.join(" && "))
-                    };
-                    let body = self.loop_body(e.hir_id, label.is_some(), body)?;
-                    return Ok(format!(
-                        "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
-                    ));
-                }
-                if let E::Let(local) = cond.kind
-                    && matches!(local.pat.kind, PatKind::Tuple(..))
-                {
-                    if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
-                        return Err("conditional Result binding".into());
-                    }
-                    let subject = self.value(local.init)?;
-                    let pattern = self.arm_pattern(local.pat)?;
-                    let implicit = self.take_pattern_guards();
-                    let pattern = if implicit.is_empty() {
-                        pattern
-                    } else {
-                        format!("{pattern} if ({})", implicit.join(" && "))
-                    };
-                    let body = self.loop_body(e.hir_id, label.is_some(), body)?;
-                    return Ok(format!(
-                        "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
-                    ));
-                }
-                if let E::Let(local) = cond.kind
-                    && self.is_slice_pattern(local.pat)
-                {
-                    if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
-                        return Err("conditional Result binding".into());
-                    }
-                    let subject = self.value(local.init)?;
-                    let Some((pattern, prologue)) = self.slice_pattern_plan(local.pat)? else {
-                        return Err("slice pattern".into());
-                    };
-                    let body = self.loop_body(e.hir_id, label.is_some(), body)?;
-                    let body = Self::prepend_prologue(prologue, body);
-                    return Ok(format!(
-                        "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
-                    ));
-                }
-                let condition = self.expr(cond)?;
-                let previous = self.while_exit.replace((self.loop_depth + 1, None));
-                let body = self.loop_body(e.hir_id, label.is_some(), body);
-                let exit = std::mem::replace(&mut self.while_exit, previous);
-                let code = format!("while {condition} {}", body?);
-                if let Some((_, Some(flag))) = exit {
-                    return Ok(block(&[
-                        format!("let {flag}: bool = false"),
-                        code,
-                        format!("if {flag} {{ break }}"),
-                    ]));
-                }
-                Ok(code)
-            }
-            E::Loop(b, label, LoopSource::Loop, _) => {
-                let body = self.loop_block(e.hir_id, label.is_some(), b)?;
-                Ok(format!("loop {body}"))
+            E::If(..) | E::Let(_) | E::Loop(_, _, LoopSource::While | LoopSource::Loop, _) => {
+                self.conditional_expr(e)
             }
             E::Break(dest, None) if self.loop_jump(&dest) => Ok("break".into()),
             E::Break(dest, None) => self.break_from_while(e, &dest),
@@ -12443,6 +12330,376 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         }
     }
 
+    // Keep control-flow temporaries off the recursive expression stack.
+    fn conditional_expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        match e.kind {
+            E::If(cond, yes, no) if let Some(value) = literal_condition(cond) => {
+                match (value, no) {
+                    (true, _) => self.expr(yes),
+                    (false, Some(other)) => self.expr(other),
+                    (false, None) => Ok("()".into()),
+                }
+            }
+            // After macro expansion, assert!(ok) is an if with a single
+            // panic call. Keep the condition and its effects in place.
+            // cfg! and other macro-produced literal conditions make one arm
+            // unreachable in Rust itself. Lowering only the live arm is exact
+            // and keeps dead intrinsics (asm!, force_eval) out of the output.
+            E::If(cond, yes, no) if let Some(value) = self.const_bool(cond) => {
+                if value {
+                    self.expr(yes)
+                } else {
+                    match no {
+                        Some(no) => self.expr(no),
+                        None => Ok("{}".into()),
+                    }
+                }
+            }
+            E::If(cond, yes, None)
+                if let E::Block(body, None) = yes.kind
+                    && body.stmts.is_empty()
+                    && let Some(tail) = body.expr
+                    && let E::Call(fun, [message]) = tail.kind
+                    && let E::Lit(lit) = message.kind
+                    && matches!(lit.node, LitKind::Str(..))
+                    && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+                    && self.tcx.is_lang_item(id, crate::LangItem::Panic) =>
+            {
+                Ok(format!("assert !({})", self.expr(cond)?))
+            }
+            E::If(cond, yes, None) if self.integer_debug_panic(yes) => {
+                Ok(format!("assert !({})", self.expr(cond)?))
+            }
+            E::If(cond, yes, no)
+                if let E::Let(local) = cond.kind
+                    && result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() =>
+            {
+                let parsed_ok = match local.pat.kind {
+                    PatKind::TupleStruct(ref path, ..) => self
+                        .check
+                        .qpath_res(path, local.pat.hir_id)
+                        .opt_def_id()
+                        .is_some_and(|ctor| {
+                            self.tcx
+                                .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultOk)
+                        }),
+                    _ => false,
+                };
+                let subject = if let Some(subject) =
+                    self.integer_try_from_unobserved(local.init, local.pat)?
+                {
+                    subject
+                } else if parsed_ok
+                    && let Some(parsed) = self.parse_number(local.init)?.or(self.parse_radix(local.init)?)
+                {
+                    let ok_ty = result_parts(self.tcx, self.check.expr_ty(local.init))
+                        .map(|pair| pair.0)
+                        .ok_or("parse Result shape")?;
+                    let ok = self.ty(ok_ty)?;
+                    let payload = self.unique_local(format!(
+                        "baParseOk{}",
+                        local.init.hir_id.local_id.as_u32()
+                    ));
+                    format!(
+                        "match {parsed} {{ .Some({payload}) => std.Result<{ok}, ()>.Ok({payload}), .None => std.Result<{ok}, ()>.Err(()) }}"
+                    )
+                } else {
+                    self.capture_result(local.init)?
+                };
+                let pattern = self.arm_pattern(local.pat)?;
+                let implicit = self.take_pattern_guards();
+                let pattern = if implicit.is_empty() {
+                    pattern
+                } else {
+                    format!("{pattern} if ({})", implicit.join(" && "))
+                };
+                let yes = self.expr(yes)?;
+                let yes = self.rebind_mutable_pattern(local.pat, yes)?;
+                let no = no
+                    .map(|e| self.expr(e))
+                    .transpose()?
+                    .unwrap_or_else(|| "()".into());
+                Ok(format!(
+                    "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
+                ))
+            }
+            E::If(cond, yes, no)
+                if let E::Let(local) = cond.kind
+                    && self.is_slice_pattern(local.pat) =>
+            {
+                if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                    return Err("conditional Result binding".into());
+                }
+                let subject = self.value(local.init)?;
+                let Some((pattern, prologue)) = self.slice_pattern_plan(local.pat)? else {
+                    return Err("slice pattern".into());
+                };
+                let yes = self.direct_with_prologue(prologue, yes)?;
+                let no = no
+                    .map(|e| self.expr(e))
+                    .transpose()?
+                    .unwrap_or_else(|| "()".into());
+                Ok(format!(
+                    "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
+                ))
+            }
+            E::If(cond, yes, no)
+                if let E::Let(local) = cond.kind
+                    && let Some(key) = self.owned_some_binding(local.pat, local.init) =>
+            {
+                let subject = self.value(local.init)?;
+                let name = self.local_name(key);
+                let yes = self.expr(yes)?;
+                let yes = self.rebind_mutable_pattern(local.pat, yes)?;
+                let no = no
+                    .map(|e| self.expr(e))
+                    .transpose()?
+                    .unwrap_or_else(|| "()".into());
+                Ok(format!(
+                    "match move {subject} {{ {name} if {name}.is_some() => {yes}, _ => {no} }}"
+                ))
+            }
+            // if-let with a range-ish pattern carries a guard, which Blood
+            // `is` cannot express: same match desugar as the or/tuple forms.
+            E::If(cond, yes, no)
+                if let E::Let(local) = cond.kind
+                    && (matches!(local.pat.kind, PatKind::Binding(_, _, _, Some(_)))
+                        || matches!(local.pat.kind, PatKind::Range(..))
+                        || matches!(local.pat.kind, PatKind::Or(parts) if parts.iter().any(|part| matches!(part.kind, PatKind::Range(..))))) =>
+            {
+                if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                    return Err("conditional Result binding".into());
+                }
+                let subject = self.value(local.init)?;
+                let pattern = self.arm_pattern(local.pat)?;
+                let implicit = self.take_pattern_guards();
+                let pattern = if implicit.is_empty() {
+                    pattern
+                } else {
+                    format!("{pattern} if ({})", implicit.join(" && "))
+                };
+                let yes = self.expr(yes)?;
+                let yes = self.rebind_mutable_pattern(local.pat, yes)?;
+                let no = no
+                    .map(|e| self.expr(e))
+                    .transpose()?
+                    .unwrap_or_else(|| "()".into());
+                Ok(format!(
+                    "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
+                ))
+            }
+            E::If(cond, yes, no)
+                if let E::Let(local) = cond.kind
+                    && matches!(local.pat.kind, PatKind::Or(_) | PatKind::Tuple(..)) =>
+            {
+                if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                    return Err("conditional Result binding".into());
+                }
+                if matches!(local.pat.kind, PatKind::Tuple(..))
+                    && self.irrefutable_tuple_pattern(local.pat)
+                {
+                    return Err("irrefutable tuple condition".into());
+                }
+                let subject = self.value(local.init)?;
+                let mut pattern = self.pattern(local.pat)?;
+                let guards = self.take_pattern_guards();
+                if !guards.is_empty() {
+                    pattern = format!("{pattern} if ({})", guards.join(" && "));
+                }
+                let yes = self.expr(yes)?;
+                let yes = self.rebind_mutable_pattern(local.pat, yes)?;
+                let no = no
+                    .map(|e| self.expr(e))
+                    .transpose()?
+                    .unwrap_or_else(|| "()".into());
+                Ok(format!(
+                    "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
+                ))
+            }
+            E::If(cond, yes, no)
+                if let Some(code) = self.conditional_indexed_loan(cond, yes, no, self.check.expr_ty(e))? =>
+            {
+                Ok(code)
+            }
+            E::If(cond, yes, no)
+                if let Some(code) = self.option_get_mut_writeback(cond, yes, no)? =>
+            {
+                Ok(code)
+            }
+            E::If(cond, yes, no)
+                if let Some(code) = self.conditional_writeback(cond, yes, no)? =>
+            {
+                Ok(code)
+            }
+            E::If(cond, yes, no)
+                if let E::Let(local) = cond.kind
+                    && Self::has_mutable_pattern_binding(local.pat) =>
+            {
+                if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                    return Err("conditional Result binding".into());
+                }
+                let subject = self.value(local.init)?;
+                let pattern = self.pattern(local.pat)?;
+                if !self.take_pattern_guards().is_empty() {
+                    return Err("conditional constant pattern".into());
+                }
+                let yes = self.expr(yes)?;
+                let yes = self.rebind_mutable_pattern(local.pat, yes)?;
+                let mut code = format!("if {subject} is {pattern} {yes}");
+                if let Some(no) = no {
+                    code.push_str(&format!(" else {}", self.expr(no)?));
+                }
+                Ok(code)
+            }
+            E::If(cond, yes, no) => {
+                let mut code = format!("if {} {}", self.expr(cond)?, self.expr(yes)?);
+                if let Some(no) = no {
+                    code.push_str(&format!(" else {}", self.expr(no)?));
+                }
+                Ok(code)
+            }
+            E::Let(local) => {
+                if matches!(local.pat.kind, PatKind::Or(_)) {
+                    return Err("conditional alternative pattern".into());
+                }
+                if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                    return Err("conditional Result binding".into());
+                }
+                let pattern = self.pattern(local.pat)?;
+                if !self.take_pattern_guards().is_empty() {
+                    return Err("conditional constant pattern".into());
+                }
+                Ok(format!("{} is {}", self.value(local.init)?, pattern))
+            }
+            E::Loop(b, label, LoopSource::While, _) => {
+                let E::If(cond, body, _) = b.expr.ok_or("while condition")?.kind else {
+                    return Err("while".into());
+                };
+                // `while let binding @ range = ..` — Blood `is` cannot carry a
+                // guard or a bare binding, so the loop desugars to the match
+                // form, where arm guards exist. The subject still evaluates
+                // once per iteration, before the pattern test.
+                if let E::Let(local) = cond.kind
+                    && result_parts(self.tcx, self.check.expr_ty(local.init)).is_some()
+                {
+                    let subject = if let Some(subject) =
+                        self.integer_try_from_unobserved(local.init, local.pat)?
+                    {
+                        subject
+                    } else {
+                        self.capture_result(local.init)?
+                    };
+                    let pattern = self.arm_pattern(local.pat)?;
+                    let implicit = self.take_pattern_guards();
+                    let pattern = if implicit.is_empty() {
+                        pattern
+                    } else {
+                        format!("{pattern} if ({})", implicit.join(" && "))
+                    };
+                    let body = self.loop_body(e.hir_id, label.is_some(), body)?;
+                    let body = self.rebind_mutable_pattern(local.pat, body)?;
+                    return Ok(format!(
+                        "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
+                    ));
+                }
+                if let E::Let(local) = cond.kind
+                    && (matches!(local.pat.kind, PatKind::Binding(_, _, _, Some(_)))
+                        || matches!(local.pat.kind, PatKind::Range(..))
+                        || matches!(local.pat.kind, PatKind::Or(parts) if parts.iter().any(|part| matches!(part.kind, PatKind::Range(..)))))
+                {
+                    if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                        return Err("conditional Result binding".into());
+                    }
+                    let subject = self.value(local.init)?;
+                    let pattern = self.arm_pattern(local.pat)?;
+                    let implicit = self.take_pattern_guards();
+                    let pattern = if implicit.is_empty() {
+                        pattern
+                    } else {
+                        format!("{pattern} if ({})", implicit.join(" && "))
+                    };
+                    let body = self.loop_body(e.hir_id, label.is_some(), body)?;
+                    let body = self.rebind_mutable_pattern(local.pat, body)?;
+                    return Ok(format!(
+                        "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
+                    ));
+                }
+                if let E::Let(local) = cond.kind
+                    && matches!(local.pat.kind, PatKind::Tuple(..))
+                {
+                    if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                        return Err("conditional Result binding".into());
+                    }
+                    let subject = self.value(local.init)?;
+                    let pattern = self.arm_pattern(local.pat)?;
+                    let implicit = self.take_pattern_guards();
+                    let pattern = if implicit.is_empty() {
+                        pattern
+                    } else {
+                        format!("{pattern} if ({})", implicit.join(" && "))
+                    };
+                    let body = self.loop_body(e.hir_id, label.is_some(), body)?;
+                    let body = self.rebind_mutable_pattern(local.pat, body)?;
+                    return Ok(format!(
+                        "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
+                    ));
+                }
+                if let E::Let(local) = cond.kind
+                    && self.is_slice_pattern(local.pat)
+                {
+                    if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                        return Err("conditional Result binding".into());
+                    }
+                    let subject = self.value(local.init)?;
+                    let Some((pattern, prologue)) = self.slice_pattern_plan(local.pat)? else {
+                        return Err("slice pattern".into());
+                    };
+                    let body = self.loop_body(e.hir_id, label.is_some(), body)?;
+                    let body = self.rebind_mutable_pattern(local.pat, body)?;
+                    let body = Self::prepend_prologue(prologue, body);
+                    return Ok(format!(
+                        "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
+                    ));
+                }
+                if let E::Let(local) = cond.kind
+                    && Self::has_mutable_pattern_binding(local.pat)
+                {
+                    if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                        return Err("conditional Result binding".into());
+                    }
+                    let subject = self.value(local.init)?;
+                    let pattern = self.pattern(local.pat)?;
+                    if !self.take_pattern_guards().is_empty() {
+                        return Err("conditional constant pattern".into());
+                    }
+                    let body = self.loop_body(e.hir_id, label.is_some(), body)?;
+                    let body = self.rebind_mutable_pattern(local.pat, body)?;
+                    return Ok(format!(
+                        "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
+                    ));
+                }
+                let condition = self.expr(cond)?;
+                let previous = self.while_exit.replace((self.loop_depth + 1, None));
+                let body = self.loop_body(e.hir_id, label.is_some(), body);
+                let exit = std::mem::replace(&mut self.while_exit, previous);
+                let code = format!("while {condition} {}", body?);
+                if let Some((_, Some(flag))) = exit {
+                    return Ok(block(&[
+                        format!("let {flag}: bool = false"),
+                        code,
+                        format!("if {flag} {{ break }}"),
+                    ]));
+                }
+                Ok(code)
+            }
+            E::Loop(b, label, LoopSource::Loop, _) => {
+                let body = self.loop_block(e.hir_id, label.is_some(), b)?;
+                Ok(format!("loop {body}"))
+            }
+            _ => unreachable!("expected a conditional or loop"),
+        }
+    }
+
     fn array_repeat(&mut self, e: &'tcx Expr<'tcx>, value: &'tcx Expr<'tcx>) -> Code {
         let ty::Array(item, len) = *self.check.expr_ty(e).kind() else {
             return Err("array repeat type".into());
@@ -12624,6 +12881,27 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     return Ok(self.raise_stored(code, &wrapper));
                 }
                 Ok(code)
+            }
+            E::Match(head, arms, MatchSource::Normal)
+                if self.fmt_target.is_some()
+                    && arms.len() == 2
+                    && matches!(
+                        result_parts(self.tcx, self.check.expr_ty(head)),
+                        Some((_, error)) if matches!(
+                            error.kind(),
+                            ty::Adt(def, _) if matches!(
+                                self.tcx.def_path_str(def.did()).as_str(),
+                                "core::fmt::Error" | "std::fmt::Error"
+                            )
+                        )
+                    )
+                    && self.plain_propagation_match(arms) =>
+            {
+                // In the append-only formatting model a fmt::Error value is
+                // unreachable, so manual error propagation is exactly the Ok
+                // payload. This is the same infallibility rule used for the
+                // compiler-generated try desugaring above.
+                self.expr(head)
             }
             E::Match(head, arms, MatchSource::Normal)
                 if arms.len() == 2
@@ -13130,6 +13408,10 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             }
                         },
                     };
+                    let mutable_rebinds = self.mutable_pattern_rebinds(arm.pat)?;
+                    if arm.guard.is_some() && !mutable_rebinds.is_empty() {
+                        return Err("mutable pattern guard".into());
+                    }
                     let at_prologues = self.at_prologues.take();
                     let implicit_guards = self.take_pattern_guards();
                     // Generated names mark patterns that already have a guard.
@@ -13276,6 +13558,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         body
                     } else {
                         Self::prepend_prologue(at_prologues, body)
+                    };
+                    let body = if mutable_rebinds.is_empty() {
+                        body
+                    } else {
+                        Self::prepend_prologue(mutable_rebinds, body)
                     };
                     if let Some((condition, optional)) = arm_condition {
                         guarded_arm = Some((condition, body, optional));

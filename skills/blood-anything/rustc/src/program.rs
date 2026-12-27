@@ -3026,7 +3026,7 @@ impl<'tcx> Function<'tcx> {
         if sig.safety().is_unsafe()
             && unsafe_outparams.is_empty()
             && byte_cursor_input.is_none()
-            && !unsafe_utf8::proven(tcx, id)
+            && !unsafe_utf8::proven(types, id)
             && !crate::lower::shared_read_wrapper(types, id, sig)
         {
             if !crate::lower::static_handle_writer(types, id)

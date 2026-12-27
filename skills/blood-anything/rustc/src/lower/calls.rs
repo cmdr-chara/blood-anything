@@ -6374,24 +6374,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let write = self.invoke(self.call_key(target, types)?, &[receiver], None)?;
                 return Ok(format!("{{ {buf}.push({write}) }}"));
             }
-            // Debug quotes and escapes text, unlike Display.
-            let debug_text = is_text
-                && !recv_ty.is_bool()
-                && tcx
-                    .trait_of_assoc(id)
-                    .is_some_and(|tr| tcx.is_diagnostic_item(sym::Debug, tr));
-            let value = self.expr(receiver)?;
-            if debug_text {
-                self.helper("baFmtDebugText");
-                let (text, string) = if matches!(recv_ty.kind(), ty::Char) {
-                    (format!("std.text.from_scalar({value})"), false)
-                } else {
-                    (value.clone(), true)
-                };
-                return Ok(format!(
-                    "{{ {buf}.push(baFmtDebugText({text}, {string})) }}"
-                ));
+            if tcx.trait_of_assoc(id).is_some_and(|tr| tcx.is_diagnostic_item(sym::Debug, tr)) {
+                return self.fmt_debug_forward(&buf, receiver);
             }
+            let value = self.expr(receiver)?;
             if numeric {
                 let conv = self.fmt_int_conv(recv_ty, value)?;
                 let push = if matches!(recv_ty.kind(), ty::Int(..)) {
@@ -12803,6 +12789,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(format!("{{ {buf}.push({value}) }}"));
             }
             return Err("fmt forward".into());
+        }
+        if let Some(buf) = self.fmt_buffer()
+            && name == "fmt"
+            && args.len() == 1
+            && self.fmt_param_use(&args[0])
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::Debug, tr))
+        {
+            let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
+            if target.is_local() {
+                let write = self.invoke(self.call_key(target, types)?, &[receiver], None)?;
+                return Ok(format!("{{ {buf}.push({write}) }}"));
+            }
+            return self.fmt_debug_forward(&buf, receiver);
         }
         if name == "to_string" && args.is_empty() && {
             // Exact only for the blanket impl: a manual ToString can differ.

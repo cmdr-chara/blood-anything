@@ -1,4 +1,5 @@
 use crate::LangItem;
+use crate::types::Types;
 use hir::{
     Expr, ExprKind as E,
     Mutability::Not,
@@ -102,37 +103,46 @@ pub(crate) fn unchecked_element<'tcx>(
 // An unsafe function can use the checked conversion and checked slice
 // ranges or elements. Inspect the source of each conversion recursively,
 // skipping only the casts and dereference that byte_source has already proved.
-pub(super) fn proven(tcx: TyCtxt<'_>, id: DefId) -> bool {
+pub(super) fn proven(types: &Types<'_>, id: DefId) -> bool {
+    let tcx = types.tcx;
     let Some(local) = id.as_local() else {
         return false;
     };
-    struct Scan<'tcx> {
-        tcx: TyCtxt<'tcx>,
+    struct Scan<'a, 'tcx> {
+        types: &'a Types<'tcx>,
+        env: ty::TypingEnv<'tcx>,
         check: &'tcx TypeckResults<'tcx>,
+        shared_inputs: bool,
         valid: bool,
     }
-    impl<'tcx> Visitor<'tcx> for Scan<'tcx> {
+    impl<'tcx> Visitor<'tcx> for Scan<'_, 'tcx> {
         fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
             if !self.valid {
                 return;
             }
-            let tcx = self.tcx;
+            let tcx = self.types.tcx;
             match expr.kind {
                 E::Call(fun, args) => {
-                    let ty::FnDef(callee, _) = *self.check.expr_ty(fun).kind() else {
-                        self.valid = false;
-                        return;
-                    };
-                    if tcx.fn_sig(callee).skip_binder().safety().is_unsafe() {
-                        if tcx.is_diagnostic_item(sym::str_from_utf8_unchecked, callee)
-                            && matches!(fun.kind, E::Path(_))
-                            && let [bytes] = args
-                            && let Some(source) = byte_source(tcx, self.check, bytes)
-                        {
-                            self.visit_expr(source);
-                        } else {
-                            self.valid = false;
+                    let callee_ty = self.check.expr_ty(fun);
+                    if let ty::FnDef(callee, _) = *callee_ty.kind() {
+                        if tcx.fn_sig(callee).skip_binder().safety().is_unsafe() {
+                            if tcx.is_diagnostic_item(sym::str_from_utf8_unchecked, callee)
+                                && matches!(fun.kind, E::Path(_))
+                                && let [bytes] = args
+                                && let Some(source) = byte_source(tcx, self.check, bytes)
+                            {
+                                self.visit_expr(source);
+                            } else {
+                                self.valid = false;
+                            }
+                            return;
                         }
+                    } else if !match self.check.expr_ty_adjusted(fun).peel_refs().kind() {
+                        ty::FnPtr(_, header) => !header.safety().is_unsafe(),
+                        ty::Param(_) | ty::Closure(..) => true,
+                        _ => false,
+                    } {
+                        self.valid = false;
                         return;
                     }
                 }
@@ -142,6 +152,8 @@ pub(super) fn proven(tcx: TyCtxt<'_>, id: DefId) -> bool {
                 {
                     if unchecked_range(tcx, self.check, expr).is_none()
                         && unchecked_element(tcx, self.check, expr).is_none()
+                        && !(self.shared_inputs
+                            && crate::lower::shared_read_call(self.types, self.check, self.env, expr))
                     {
                         self.valid = false;
                     }
@@ -176,8 +188,15 @@ pub(super) fn proven(tcx: TyCtxt<'_>, id: DefId) -> bool {
             intravisit::walk_expr(self, expr);
         }
     }
+    // A read through an implicit reborrow of &mut T is not proof that
+    // the wrapper only reads shared data.
+    let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
+    let shared_inputs = matches!(sig.inputs().first(), Some(ty) if matches!(ty.kind(), ty::Ref(_, _, Not)))
+        && !sig.inputs().iter().any(|input| input.is_mutable_ptr());
     let mut scan = Scan {
-        tcx,
+        shared_inputs,
+        types,
+        env: ty::TypingEnv::post_analysis(tcx, id),
         check: tcx.typeck(local),
         valid: true,
     };

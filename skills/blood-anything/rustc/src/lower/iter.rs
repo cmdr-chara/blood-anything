@@ -1223,11 +1223,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         if self.tcx.trait_of_assoc(id).is_some()
             || args.iter().any(|arg| arg.as_region().is_none())
             || sig.inputs().len() != names.len()
-            || !sig
-                .inputs()
-                .iter()
-                .all(|ty| (ty.is_primitive() && !wide_int(*ty))
-                    || (shared && self.program.types.snapshot_ref(*ty)))
+            || !sig.inputs().iter().all(|ty| {
+                (ty.is_primitive() && !wide_int(*ty))
+                    || (shared && self.program.types.snapshot_ref(*ty))
+                    // Rust passing a Copy argument already duplicates it. A
+                    // represented owned copy is therefore exact for composite
+                    // Copy data such as size hints, not only for primitives.
+                    || (self.program.types.is_copy(*ty)
+                        && !self.program.types.borrowed(*ty)
+                        && !wide_int(*ty))
+            })
             || result_parts(self.tcx, sig.output()).is_some()
         {
             return Err("unsupported function callback".into());
@@ -1970,7 +1975,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Follow reference provenance through the resolved implementation. A
     // computed slice, a branch, a store or an arbitrary call can change the
     // selected elements or have effects, so none can be bypassed.
-    fn deref_vec_field(&self, owner: Ty<'tcx>, mutable: bool) -> Option<String> {
+    pub(super) fn deref_vec_field(&self, owner: Ty<'tcx>, mutable: bool) -> Option<String> {
         use rustc_middle::mir::{self, Operand, PlaceElem, Rvalue, StatementKind, TerminatorKind};
 
         let tcx = self.tcx;
@@ -5449,6 +5454,43 @@ impl<'tcx> Lower<'_, 'tcx> {
                     format!("{acc} = {ty}.Some({item})"),
                 )
             }
+            ("reduce", [f]) => {
+                // The default implementation uses the first item as the
+                // accumulator. Keep that optional accumulator in the same
+                // order; Copy items make the two pattern copies exactly the
+                // bitwise moves Rust performs.
+                let id = self
+                    .check
+                    .type_dependent_def_id(e.hir_id)
+                    .ok_or("iterator terminal reduce")?;
+                let (target, _) = self.resolved(id, self.check.node_args(e.hir_id));
+                if target != id
+                    || matches!(
+                        self.check.expr_ty(recv).peel_refs().kind(),
+                        ty::Param(_) | ty::Alias(..)
+                    )
+                {
+                    return Err("iterator terminal reduce".into());
+                }
+                let ty::Adt(def, output_args) = self.check.expr_ty(e).kind() else {
+                    return Err("iterator reduce output".into());
+                };
+                if !self.tcx.is_lang_item(def.did(), crate::LangItem::Option) {
+                    return Err("iterator reduce output".into());
+                }
+                let payload = output_args.type_at(0);
+                if !self.program.types.is_copy(payload) || self.program.types.borrowed(payload) {
+                    return Err("iterator reduce item".into());
+                }
+                let current = self.unique_local(format!("baReduceAcc{n}"));
+                let step = self.iterator_callback(f, &[&current, &item], &mut captures)?;
+                (
+                    format!("{ty}.None"),
+                    format!(
+                        "{acc} = match {acc} {{ .Some({current}) => {ty}.Some({step}), .None => {ty}.Some({item}) }}"
+                    ),
+                )
+            }
             ("min_by" | "max_by" | "min_by_key" | "max_by_key", [compare]) => {
                 // This is the default std implementation, not an arbitrary
                 // override selected by rustc for a concrete iterator.
@@ -5929,7 +5971,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         ("[]".into(), format!("{acc}.push({item})"))
                     } else if mapped_text {
                         ("[]".into(), format!("{acc}.push(move {item})"))
-                    } else if refers {
+                    } else if refers && !self.immutable_reference_snapshot(element) {
                         return Err("collect element".into());
                     } else if fresh || copied_owned || self.filter_map_output(recv) {
                         ("[]".into(), format!("{acc}.push(move {item})"))
