@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod direct_result;
 mod entry_fold;
+mod group_fold;
 mod unsafe_bytes;
 pub(crate) mod unsafe_outparams;
 pub(crate) mod unsafe_utf8;
@@ -116,6 +117,7 @@ pub struct LoanProjection<'tcx> {
 pub struct Function<'tcx> {
     pub name: String,
     pub(crate) entry_fold: Option<entry_fold::EntryFold>,
+    pub(crate) group_fold: Option<group_fold::GroupFold>,
     // A direct constructor can return one fully represented variant even
     // when other variants have opaque owners. This is an output-only ABI.
     pub output_constructor: Option<hir::HirId>,
@@ -2533,6 +2535,11 @@ impl<'tcx> Function<'tcx> {
             self.effects.needs.insert("std.Unsafe".into());
         }
         let body = tcx.hir_body_owned_by(id.expect_local());
+        if let Some(fold) = group_fold::prove(types, key, sig) {
+            fold.signature(self);
+            self.group_fold = Some(fold);
+            return Ok(());
+        }
         if let Some(fold) = entry_fold::prove(types, key, sig) {
             fold.signature(self);
             self.entry_fold = Some(fold);
@@ -4580,6 +4587,8 @@ impl<'tcx> Program<'tcx> {
         let mut code = (if dispatch_only {
             Err(REPEATED_BOUND.into())
         } else if let Some(fold) = &self.functions[&key].entry_fold {
+            Ok(fold.render())
+        } else if let Some(fold) = &self.functions[&key].group_fold {
             Ok(fold.render())
         } else if self.functions[&key].display_fmt {
             lower.fmt_root(body.value)

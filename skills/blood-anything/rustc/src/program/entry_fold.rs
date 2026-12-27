@@ -207,18 +207,7 @@ pub(super) fn prove<'tcx>(
     };
     let state = types.blood(random).ok()?;
     if key_name == "K" {
-        types
-            .witness_declarations
-            .borrow_mut()
-            .entry("BaEntryKey".into())
-            .or_insert_with(|| {
-                let mut declaration = "pub trait BaEntryKey {}".to_string();
-                // Rust char is already represented by u32.
-                for name in ["bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"] {
-                    declaration.push_str(&format!("\nimpl BaEntryKey for {name} {{}}"));
-                }
-                declaration
-            });
+        declare_entry_key(types);
     }
     Some(EntryFold {
         update,
@@ -229,7 +218,22 @@ pub(super) fn prove<'tcx>(
     })
 }
 
-fn by_value(pattern: &hir::Pat<'_>) -> Option<hir::HirId> {
+pub(super) fn declare_entry_key(types: &Types<'_>) {
+    types
+        .witness_declarations
+        .borrow_mut()
+        .entry("BaEntryKey".into())
+        .or_insert_with(|| {
+            let mut declaration = "pub trait BaEntryKey {}".to_string();
+            // Rust char is already represented by u32.
+            for name in ["bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"] {
+                declaration.push_str(&format!("\nimpl BaEntryKey for {name} {{}}"));
+            }
+            declaration
+        });
+}
+
+pub(super) fn by_value(pattern: &hir::Pat<'_>) -> Option<hir::HirId> {
     match pattern.kind {
         PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, id, _, None) => Some(id),
         _ => None,

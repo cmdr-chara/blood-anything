@@ -1320,7 +1320,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(Key::original(target));
         }
         if self.program.functions.get(&Key::original(target))
-            .is_some_and(|f| f.entry_fold.is_some())
+            .is_some_and(|f| f.entry_fold.is_some() || f.group_fold.is_some())
         {
             // This ABI represents only the remaining items of a Vec cursor.
             // Re-prove the iterator, key and builder on the concrete instance.
@@ -2449,8 +2449,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.output_constructor.is_some() {
             return Err("output-only enum variant".into());
         }
-        if function.entry_fold.is_some() && key.args.is_none() && self.tcx.generics_of(key.id).count() > 0 {
+        if (function.entry_fold.is_some() || function.group_fold.is_some())
+            && key.args.is_none() && self.tcx.generics_of(key.id).count() > 0 {
             return Err("entry fold requires a verified instance".into());
+        }
+        if key.args.is_some() && function.group_fold.is_none()
+            && self.program.functions.get(&Key::original(key.id)).is_some_and(|f| f.group_fold.is_some())
+        {
+            return Err("unsupported group fold substitution".into());
         }
         if function.any_type_id.is_some() {
             return Err("Any projection requires a borrowed host handle".into());
