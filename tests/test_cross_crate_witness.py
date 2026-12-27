@@ -44,6 +44,8 @@ fn main() {
     println!("    assert ba_useb.visit__MyErr(30u64) == {}u64", useb::visit::<useb::MyErr>(30));
     println!("    assert ba_useb.visit__MyErr(0u64) == {}u64", useb::visit::<useb::MyErr>(0));
     println!("    assert ba_useb.visit__MyErr(18446744073709551615u64) == {}u64", useb::visit::<useb::MyErr>(u64::MAX));
+    println!("    assert ba_useb.visit<ba_useb.MyErr>(30u64) == {}u64", useb::visit::<useb::MyErr>(30));
+    println!("    assert ba_useb.visit<ba_useb.MyErr>(0u64) == {}u64", useb::visit::<useb::MyErr>(0));
     for value in [5u64, 1, 1000] {
         let w = Wrap::<useb::MyErr> { value, marker: core::marker::PhantomData };
         println!(
@@ -100,14 +102,38 @@ class CrossCrateWitness(unittest.TestCase):
             self.assertIsNone(functions["concrete"]["todo"])
             self.assertIsNone(functions["deserialize"]["todo"])
             module = (port / "useb/mod.blood").read_text()
-            self.assertIn(
-                "impl BaTrait_depa_DeLike<MyErr> for ba_depa.Wrap<MyErr>", module
-            )
+            # The parametric impl covers the concrete instantiation, so no
+            # overlapping concrete row is emitted.
+            self.assertNotIn("impl BaTrait_depa_DeLike<MyErr>", module)
             self.assertIn("ba_depa.Wrap_E__get(move arg0)", module)
 
-            # The parametric caller still cannot name its conditional witness:
-            # the generic impl emission is not implemented yet.
-            self.assertIn("unresolved trait argument", functions["visit"]["todo"])
+            # The parametric caller is translated as well: the conditional
+            # witness is emitted generically and the caller signature carries
+            # the propagated bound.
+            self.assertIsNone(functions["visit"]["todo"])
+            self.assertIn(
+                "impl<E: BaTrait_depa_ErrT> BaTrait_depa_DeLike<E> for ba_depa.Wrap<E>",
+                module,
+            )
+            self.assertIn("pub fn visit<E: BaTrait_depa_ErrT>", module)
+            # The instantiation-time witness for the bound exists even though
+            # no operation of the marker trait is ever called.
+            self.assertIn("impl BaTrait_depa_ErrT for MyErr", module)
+
+            # Negative control: without workspace linking the dependency
+            # methods are not importable, so the same callers keep their
+            # conservative TODOs exactly as before this feature.
+            plain = root / "plain"
+            subprocess.run(
+                [sys.executable, SCRIPTS / "ba.py", "translate", "--rustc",
+                 root / "useb/Cargo.toml", plain],
+                check=True, stdout=subprocess.DEVNULL,
+            )
+            plain_report = json.loads((plain / "translation.json").read_text())
+            plain_functions = {item["rust"]: item for item in plain_report["functions"]}
+            self.assertIn("unresolved trait argument", plain_functions["visit"]["todo"])
+            plain_instances = {item["name"]: item for item in plain_report["instances"]}
+            self.assertEqual(plain_instances["visit__MyErr"]["todo"], "concrete trait witness")
 
             (port / "cross_test.blood").write_text(oracle)
             subprocess.run(["blood", "check", "--db", root / "check"], cwd=port, check=True)

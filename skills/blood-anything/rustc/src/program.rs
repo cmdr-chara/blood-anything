@@ -5290,6 +5290,37 @@ impl<'tcx> Program<'tcx> {
                 rows.push((imp, ty, name));
             }
         }
+        // A conditional dependency-crate impl turns the bounds of its own
+        // parameters into witness requirements of every instantiation. Local
+        // concrete implementors of those bound traits must exist as witnesses
+        // even when no operation of theirs is ever called, so they join the
+        // surface as marker rows.
+        let bounded = self.cross_impls.borrow().iter().any(|&(_, imp, ty)| {
+            ty.has_non_region_param()
+                && tcx.param_env(imp).caller_bounds().any(|clause| {
+                    clause
+                        .as_trait_clause()
+                        .is_some_and(|bound| bound.skip_binder().def_id() == tr)
+                })
+        });
+        if bounded {
+            for imp in tcx.all_impls(tr) {
+                if !imp.is_local()
+                    || tcx.impl_polarity(imp) != ty::ImplPolarity::Positive
+                    || rows.iter().any(|&(row_imp, _, _)| row_imp == imp)
+                {
+                    continue;
+                }
+                let ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+                if ty.has_non_region_param() || wide_int(ty) || crate::types::uninhabited_ty(tcx, ty, 0)
+                {
+                    continue;
+                }
+                if let Ok(name) = self.types.blood(ty) {
+                    rows.push((imp, ty, name));
+                }
+            }
+        }
         // Equal Blood representations are normally ambiguous. Keep one member
         // of a collision group only when associated types and constants are
         // equal and every duplicate method is a rustc-resolved width-preserving
@@ -6104,6 +6135,69 @@ fn render_scalar(ty: ty::Ty<'_>, bits: u128, width: u64, suffix: &str) -> Result
         ty::Float(ty::FloatTy::F64) => Ok(format!("f64.from_bits({bits})")),
         _ => Err(format!("constant type {ty}")),
     }
+}
+
+// Surface of a conditional dependency-crate impl in Blood form: the impl's
+// own type parameters with the trait bounds rustc places on them. Anything
+// outside simple direct bounds (extra type arguments, lifetimes in use,
+// const parameters, projection self types) has no witness representation
+// here and fails closed.
+fn conditional_impl_generics(tcx: TyCtxt<'_>, imp: DefId) -> Option<Vec<String>> {
+    let own: Vec<_> = tcx
+        .generics_of(imp)
+        .own_params
+        .iter()
+        .filter(|param| matches!(param.kind, ty::GenericParamDefKind::Type { .. }))
+        .collect();
+    if tcx.generics_of(imp).own_params.iter().any(|param| {
+        matches!(param.kind, ty::GenericParamDefKind::Const { .. })
+    }) {
+        return None;
+    }
+    let mut bounds: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    for clause in tcx.param_env(imp).caller_bounds() {
+        let Some(bound) = clause.as_trait_clause() else {
+            continue;
+        };
+        let tr = bound.skip_binder();
+        let ty::Param(param) = tr.trait_ref.self_ty().kind() else {
+            return None;
+        };
+        if !own.iter().any(|owner| owner.index == param.index) {
+            return None;
+        }
+        if tr.trait_ref.args.len() != 1 {
+            return None;
+        }
+        // Blood types are always sized: the implicit marker bounds rustc
+        // attaches to every parameter carry no witness information.
+        let path = tcx.def_path_str(tr.def_id());
+        if matches!(
+            path.as_str(),
+            "core::marker::Sized"
+                | "std::marker::Sized"
+                | "core::marker::MetaSized"
+                | "std::marker::MetaSized"
+                | "core::marker::PointeeSized"
+                | "std::marker::PointeeSized"
+        ) {
+            continue;
+        }
+        bounds
+            .entry(param.index)
+            .or_default()
+            .push(trait_name(tcx, tr.def_id()));
+    }
+    let mut generics = Vec::new();
+    for param in own {
+        let name = crate::types::type_param_name(param.name, param.index);
+        let entry = match bounds.get(&param.index) {
+            Some(traits) if !traits.is_empty() => format!("{name}: {}", traits.join(" + ")),
+            _ => name,
+        };
+        generics.push(entry);
+    }
+    Some(generics)
 }
 
 fn replace_type_tokens(text: &str, replacements: &[(String, String)]) -> String {
@@ -7188,6 +7282,27 @@ pub(crate) fn implemented_type<'tcx>(
     let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, [implementor]);
     tcx.try_normalize_erasing_regions(
         ty::TypingEnv::fully_monomorphized(),
+        ty::Unnormalized::new_wip(projection),
+    )
+    .ok()
+    .filter(|ty| !ty.has_aliases())
+}
+
+// The same resolution inside the impl's own typing environment, for the
+// conditional witness surface: the implementor is the impl's identity self
+// type and the projection normalizes through the impl being emitted.
+fn implemented_type_conditional<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    imp: DefId,
+    implementor: Ty<'tcx>,
+    item: DefId,
+) -> Option<Ty<'tcx>> {
+    if !tcx.generics_of(item).own_params.is_empty() || tcx.generics_of(item).count() != 1 {
+        return None;
+    }
+    let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, [implementor]);
+    tcx.try_normalize_erasing_regions(
+        ty::TypingEnv::post_analysis(tcx, imp),
         ty::Unnormalized::new_wip(projection),
     )
     .ok()
@@ -8989,6 +9104,40 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
         }
     }
+    // Conditional dependency-crate impls bring the bounds of their own
+    // parameters into the emitted surface: declare those traits so the
+    // rendered impl headers resolve.
+    let mut conditionally_bounded = HashSet::new();
+    for &(_, imp, ty) in program.cross_impls.borrow().iter() {
+        if !ty.has_non_region_param() {
+            continue;
+        }
+        for clause in tcx.param_env(imp).caller_bounds() {
+            let Some(bound) = clause.as_trait_clause() else {
+                continue;
+            };
+            let tr = bound.skip_binder().def_id();
+            if matches!(
+                tcx.def_path_str(tr).as_str(),
+                "core::marker::Sized"
+                    | "std::marker::Sized"
+                    | "core::marker::MetaSized"
+                    | "std::marker::MetaSized"
+                    | "core::marker::PointeeSized"
+                    | "std::marker::PointeeSized"
+            ) {
+                continue;
+            }
+            conditionally_bounded.insert(tr);
+        }
+    }
+    let mut conditionally_bounded: Vec<_> = conditionally_bounded.into_iter().collect();
+    conditionally_bounded.sort_by_key(|&tr| trait_name(tcx, tr));
+    for tr in conditionally_bounded {
+        traits
+            .entry(trait_name(tcx, tr))
+            .or_insert_with(|| (tr, BTreeMap::new()));
+    }
     let iterator_needs_clone = traits.values().any(|(id, operations)| {
         tcx.is_lang_item(*id, crate::LangItem::Iterator)
             && operations
@@ -9580,6 +9729,151 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 ));
             }
         }
+        // Conditional dependency-crate impls demanded through caller type
+        // parameters: emit the impl in its own genericity, forwarding every
+        // live operation to the exported method of the defining crate. The
+        // generic row covers every concrete instantiation of the same impl,
+        // so concrete rows for it are suppressed below.
+        let mut conditional_emitted: HashSet<DefId> = HashSet::new();
+        let mut conditional_imps: Vec<DefId> = Vec::new();
+        for &(owner, imp, ty) in program.cross_impls.borrow().iter() {
+            if owner == id && ty.has_non_region_param() && !conditional_imps.contains(&imp) {
+                conditional_imps.push(imp);
+            }
+        }
+        for imp in conditional_imps {
+            let Some(impl_generics) = conditional_impl_generics(tcx, imp) else {
+                continue;
+            };
+            let imp_trait = tcx
+                .impl_trait_ref(imp)
+                .instantiate_identity()
+                .skip_normalization();
+            let self_ty = tcx
+                .type_of(imp)
+                .instantiate_identity()
+                .skip_normalization();
+            let Ok(implementor) = program.types.blood(self_ty) else {
+                continue;
+            };
+            let mut trait_arguments = Vec::new();
+            let mut trait_substitutions = Vec::new();
+            let mut surface_supported = true;
+            for formal in &tcx.generics_of(id).own_params {
+                if !encodes_trait_type_parameters(tcx, id)
+                    || !matches!(formal.kind, ty::GenericParamDefKind::Type { .. })
+                    || formal.name == rustc_span::kw::SelfUpper
+                {
+                    continue;
+                }
+                let Some(actual) = imp_trait
+                    .args
+                    .get(formal.index as usize)
+                    .and_then(|arg| arg.as_type())
+                    .and_then(|actual| program.types.blood(actual).ok())
+                else {
+                    surface_supported = false;
+                    break;
+                };
+                trait_substitutions.push((ident(formal.name), actual.clone()));
+                trait_arguments.push(actual);
+            }
+            if !surface_supported {
+                continue;
+            }
+            let mut arguments = Vec::new();
+            for &item in &associated {
+                let Some(implemented) = implemented_type_conditional(tcx, imp, self_ty, item) else {
+                    surface_supported = false;
+                    break;
+                };
+                match program.types.blood(implemented) {
+                    Ok(ty) => arguments.push(ty),
+                    Err(_) => {
+                        surface_supported = false;
+                        break;
+                    }
+                }
+            }
+            if !surface_supported {
+                continue;
+            }
+            let mut methods = Vec::new();
+            for operation in operations.values() {
+                if operation.projection.is_some() || !operation.byte_buffer_args.is_empty() {
+                    surface_supported = false;
+                    break;
+                }
+                let Some(&method_id) = tcx.impl_item_implementor_ids(imp).get(&operation.method) else {
+                    surface_supported = false;
+                    break;
+                };
+                let key = Key::original(method_id);
+                let Some(target) = program.functions.get(&key) else {
+                    surface_supported = false;
+                    break;
+                };
+                if !program.types.imported_functions.contains(&method_id) || target.todo.is_some() {
+                    surface_supported = false;
+                    break;
+                }
+                let mut substitutions: Vec<(String, String)> = vec![
+                    ("Self".to_owned(), implementor.clone()),
+                ];
+                for (item, implemented) in associated.iter().zip(&arguments) {
+                    substitutions.push((
+                        format!("Self_{}", tcx.item_name(*item)),
+                        implemented.clone(),
+                    ));
+                }
+                substitutions.extend(trait_substitutions.iter().cloned());
+                let declaration = replace_type_tokens(&operation.declaration, &substitutions);
+                if declaration.contains(" from ") {
+                    surface_supported = false;
+                    break;
+                }
+                let mut forward = Vec::new();
+                for index in 0..operation.arg_count {
+                    let mode = if target.effects.mutable.contains(&index) {
+                        "mut "
+                    } else if target.owned.contains(&index) {
+                        "move "
+                    } else {
+                        ""
+                    };
+                    forward.push(format!("{mode}arg{index}"));
+                }
+                methods.push(format!(
+                    "{} {{ {}({}) }}",
+                    declaration.trim_end(),
+                    target.name,
+                    forward.join(", ")
+                ));
+            }
+            if !surface_supported || methods.is_empty() {
+                continue;
+            }
+            let mut witness_arguments = trait_arguments.clone();
+            witness_arguments.extend(arguments.iter().cloned());
+            let arguments_text = if witness_arguments.is_empty() {
+                String::new()
+            } else {
+                format!("<{}>", witness_arguments.join(", "))
+            };
+            let generics_text = if impl_generics.is_empty() {
+                String::new()
+            } else {
+                format!("<{}>", impl_generics.join(", "))
+            };
+            let definition = format!(
+                "impl{generics_text} {name}{arguments_text} for {implementor} {{\n    {}\n}}",
+                methods.join("\n    ")
+            );
+            if !definitions.contains(&definition) {
+                definitions.push(definition);
+                conditional_emitted.insert(imp);
+            }
+        }
         for (imp, implementor_ty, implementor) in local_impls {
             let imp_trait = tcx
                 .impl_trait_ref(imp)
@@ -9633,6 +9927,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 continue;
             }
             if !imp.is_local() {
+                if conditional_emitted.contains(&imp) {
+                    continue;
+                }
                 // Dependency-crate impl demanded by a concrete instantiation:
                 // forward every live operation to the method exported by the
                 // defining crate. Rows cover only plain operations — loans,

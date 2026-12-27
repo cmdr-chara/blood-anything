@@ -2534,6 +2534,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || (matches!(arg.peel_refs().kind(), ty::Param(_) | ty::Alias(..))
                         && (self.trait_bound_proven(tr, arg)
                             || self.trait_bound_proven_full(target, tr, index, args)))
+                    || (arg.has_non_region_param()
+                        && !matches!(arg.peel_refs().kind(), ty::Param(_) | ty::Alias(..))
+                        && !self.program.types.imported_crates.is_empty()
+                        && (self.trait_bound_proven(tr, arg)
+                            || self.trait_bound_proven_full(target, tr, index, args))
+                        && self.register_conditional_cross_impl(tr, arg))
                     || (!function.component_ops.is_empty() && self.component_type(tr, arg).is_some())
                     || structural_trait_implementation(self.tcx, tr, arg)
                     || self.structural_fuse_forwarded(tr, arg)
@@ -12205,10 +12211,21 @@ impl<'tcx> Lower<'_, 'tcx> {
     // The impl of `owner` for a concrete dependency type, when exactly one
     // impl in the dependency graph has that self type.
     fn resolve_cross_impl(
-        &mut self,
+        &self,
         owner: rustc_span::def_id::DefId,
         actual: rustc_middle::ty::Ty<'tcx>,
     ) -> Option<rustc_span::def_id::DefId> {
+        self.resolve_cross_impl_mapped(owner, actual).map(|(imp, _)| imp)
+    }
+
+    // The same resolution together with the substitution of the impl's own
+    // type parameters in terms of the caller's types, needed to propagate
+    // the impl's bounds into a conditional caller signature.
+    fn resolve_cross_impl_mapped(
+        &self,
+        owner: rustc_span::def_id::DefId,
+        actual: rustc_middle::ty::Ty<'tcx>,
+    ) -> Option<(rustc_span::def_id::DefId, HashMap<u32, rustc_middle::ty::Ty<'tcx>>)> {
         let erased = self.tcx.erase_and_anonymize_regions(actual);
         // This lookup has only Self, unlike external_coherent_impl_method
         // which checks the whole trait reference. A blanket impl such as
@@ -12216,9 +12233,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let candidates: Vec<_> = self
             .tcx
             .all_impls(owner)
-            .filter(|&imp| {
+            .filter_map(|imp| {
                 if imp.is_local() || self.tcx.impl_polarity(imp) != ty::ImplPolarity::Positive {
-                    return false;
+                    return None;
                 }
                 let self_ty = self.tcx.erase_and_anonymize_regions(
                     self.tcx
@@ -12226,22 +12243,78 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .instantiate_identity()
                         .skip_normalization(),
                 );
-                if !self_ty.has_non_region_param() {
-                    return self_ty == erased;
-                }
                 let mut map = HashMap::new();
-                matches!(self_ty.kind(), ty::Adt(..))
+                if !self_ty.has_non_region_param() {
+                    return (self_ty == erased).then_some((imp, map));
+                }
+                (matches!(self_ty.kind(), ty::Adt(..))
                     && Self::match_impl_type(self_ty, erased, &mut map)
                     && self.tcx.generics_of(imp).own_params.iter().all(|param| {
                         matches!(param.kind, ty::GenericParamDefKind::Lifetime)
                             || map.contains_key(&param.index)
-                    })
+                    }))
+                .then_some((imp, map))
             })
             .collect();
         match candidates[..] {
-            [only] => Some(only),
+            [ref only] => Some((only.0, only.1.clone())),
             _ => None,
         }
+    }
+
+
+    // A conditional implementor behind a caller type parameter cannot name a
+    // concrete witness, but rustc proves the bound holds for every caller
+    // instantiation. When the unique positive impl lives in a dependency
+    // crate the workspace interface carries its methods, so the consumer can
+    // emit the conditional witness itself. Registration fails closed: any
+    // ambiguity or local impl keeps the instantiation TODO.
+    fn register_conditional_cross_impl(
+        &self,
+        owner: rustc_span::def_id::DefId,
+        actual: rustc_middle::ty::Ty<'tcx>,
+    ) -> bool {
+        let Some((imp, map)) = self.resolve_cross_impl_mapped(owner, actual) else {
+            return false;
+        };
+        // The impl's own bounds become witness requirements of the caller:
+        // without them in the caller signature the conditional witness cannot
+        // be satisfied for a caller type parameter.
+        for clause in self.tcx.param_env(imp).caller_bounds() {
+            let Some(bound) = clause.as_trait_clause() else {
+                continue;
+            };
+            let bound = bound.skip_binder();
+            let path = self.tcx.def_path_str(bound.def_id());
+            if matches!(
+                path.as_str(),
+                "core::marker::Sized"
+                    | "std::marker::Sized"
+                    | "core::marker::MetaSized"
+                    | "std::marker::MetaSized"
+                    | "core::marker::PointeeSized"
+                    | "std::marker::PointeeSized"
+            ) {
+                continue;
+            }
+            let ty::Param(param) = bound.trait_ref.self_ty().kind() else {
+                continue;
+            };
+            if bound.trait_ref.args.len() != 1 {
+                continue;
+            }
+            if let Some(&caller_ty) = map.get(&param.index) {
+                self.propagated_refs
+                    .borrow_mut()
+                    .push(ty::TraitRef::new(self.tcx, bound.def_id(), [caller_ty]));
+            }
+        }
+        let mut impls = self.program.cross_impls.borrow_mut();
+        let key = (owner, imp, actual);
+        if !impls.contains(&key) {
+            impls.push(key);
+        }
+        true
     }
 
     fn register_std_range_iterator_impl(
