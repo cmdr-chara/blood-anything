@@ -5069,6 +5069,7 @@ fn regex_lite_word_present(text: &str, word: &str) -> bool {
 }
 
 pub struct Program<'tcx> {
+    pub conditional_bound_needs: std::cell::RefCell<std::collections::HashSet<(DefId, Ty<'tcx>)>>,
     pub types: Types<'tcx>,
     pub functions: HashMap<Key<'tcx>, Function<'tcx>>,
     pub global_names: HashSet<String>,
@@ -5368,6 +5369,17 @@ impl<'tcx> Program<'tcx> {
                 {
                     continue;
                 }
+                // Only instantiations some validated witness need actually
+                // requires join the surface; every other implementor of the
+                // bound trait is dead weight in the port.
+                let needed = self.conditional_bound_needs.borrow().is_empty()
+                    || self
+                        .conditional_bound_needs
+                        .borrow()
+                        .contains(&(tr, tcx.erase_and_anonymize_regions(ty)));
+                if !needed {
+                    continue;
+                }
                 if let Ok(name) = self.types.blood(ty) {
                     rows.push((imp, ty, name));
                 }
@@ -5487,7 +5499,34 @@ impl<'tcx> Program<'tcx> {
             }
         }
         match candidates[..] {
-            [only] => Some(only),
+            [only] => {
+                // Instantiating this impl for the concrete actual also
+                // demands witnesses for the bounds of its own parameters.
+                // Record the exact substitutions so the marker surface only
+                // joins implementors that some real instantiation needs.
+                let (imp, pattern) = only;
+                let mut map = std::collections::HashMap::new();
+                if match_impl_type(
+                    tcx.erase_and_anonymize_regions(pattern),
+                    tcx.erase_and_anonymize_regions(actual),
+                    &mut map,
+                ) {
+                    for clause in tcx.param_env(imp).caller_bounds() {
+                        let Some(bound) = clause.as_trait_clause() else {
+                            continue;
+                        };
+                        let bound = bound.skip_binder();
+                        if let ty::Param(param) = bound.trait_ref.self_ty().kind()
+                            && let Some(&subst) = map.get(&param.index)
+                        {
+                            self.conditional_bound_needs
+                                .borrow_mut()
+                                .insert((bound.def_id(), tcx.erase_and_anonymize_regions(subst)));
+                        }
+                    }
+                }
+                Some(only)
+            }
             _ => None,
         }
     }
@@ -7994,6 +8033,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     types.unsafe_outparams = unsafe_outparams::proven(tcx, &body_owners);
     let mut ids: Vec<_> = ids.into_iter().map(Key::original).collect();
     let mut program = Program {
+        conditional_bound_needs: std::cell::RefCell::new(std::collections::HashSet::new()),
         types,
         functions,
         into_string: std::cell::Cell::new(false),
