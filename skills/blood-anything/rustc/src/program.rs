@@ -2772,6 +2772,22 @@ impl<'tcx> Function<'tcx> {
                 continue;
             }
             match bound.term.as_type().map(|term| term.kind()) {
+                // A slice element may name an associated type declared by
+                // a later parameter. Retry once all witnesses are in scope.
+                Some(ty::Slice(element)) if element.has_aliases() => {
+                    let term = bound.term.as_type().unwrap();
+                    let rendered = self.blood_with_current_projections(types, term)?;
+                    if !self.generics.contains(&to) {
+                        return Err("constrained slice projection".into());
+                    }
+                    self.generics.retain(|param| param != &to);
+                    for param in &mut self.generics {
+                        *param = crate::types::replace_type_token(param, &to, &rendered);
+                    }
+                    self.projections.retain(|name| name != &to);
+                    self.projection_terms.insert(to.clone(), term);
+                    self.projection_types.insert(to, rendered);
+                }
                 Some(ty::Param(target)) => {
                     if target.index == implementation.index {
                         continue;

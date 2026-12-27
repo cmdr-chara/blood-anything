@@ -7361,6 +7361,47 @@ impl<'tcx> Lower<'_, 'tcx> {
         pair == (Some(first), Some(second)) || pair == (Some(second), Some(first))
     }
 
+    // Rust sort may use either Ord::cmp or PartialOrd::lt. Require
+    // compiler-generated implementations of both, over scalar Copy fields.
+    // Equal keys then have identical values, so stability is unobservable.
+    fn derived_record_sort(&self, element: Ty<'tcx>) -> Option<String> {
+        let ty::Adt(def, params) = *element.kind() else { return None };
+        if !def.is_struct() || !def.did().is_local() || !self.program.types.is_copy(element) {
+            return None;
+        }
+        let tcx = self.tcx;
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        for (name, method) in [(sym::Ord, "cmp"), (sym::PartialOrd, "partial_cmp")] {
+            let tr = tcx.get_diagnostic_item(name)?;
+            let item = tcx.associated_items(tr)
+                .in_definition_order()
+                .find(|item| item.name().as_str() == method)?;
+            let args = if name == sym::Ord {
+                tcx.mk_args(&[element.into()])
+            } else {
+                tcx.mk_args(&[element.into(), element.into()])
+            };
+            let instance = ty::Instance::try_resolve(tcx, env, item.def_id, args).ok()??;
+            if !builtin_derived_impl(tcx, tcx.impl_of_assoc(instance.def_id())?, tr, name) {
+                return None;
+            }
+        }
+        let mut comparisons = def.non_enum_variant().fields.iter().map(|field| {
+            let ty = field.ty(tcx, params).skip_normalization();
+            if !ty.is_integral() || wide_int(ty) {
+                return None;
+            }
+            let field = ident(field.name);
+            Some(format!("baLeft.{field}.cmp(baRight.{field})"))
+        });
+        let mut cmp = comparisons.next()??;
+        for next in comparisons {
+            cmp.push_str(&format!(".then({})", next?));
+        }
+        let ty = self.ty(element).ok()?;
+        Some(format!("sort_by(|baLeft: {ty}, baRight: {ty}| -> std.Ordering {{ {cmp} }})"))
+    }
+
     fn sort_by(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -12326,9 +12367,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 || elem
                     .ty_adt_def()
                     .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String));
-            if !scalar {
-                return Err("sort of a non-scalar element".into());
-            }
+            let sort = if scalar {
+                "sort()".to_string()
+            } else {
+                self.derived_record_sort(elem).ok_or("sort of a non-scalar element")?
+            };
             let mut lines = Vec::new();
             if let Some((base, start, end)) = self.subslice_dest(receiver, &mut lines)? {
                 // A Blood slice view is shared, so the ordered copy is
@@ -12341,7 +12384,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     "let {tmp}: Vec<{}> = {base}[{start}..{end}].to_vec()",
                     self.ty(elem)?
                 ));
-                lines.push(format!("{tmp}.sort()"));
+                lines.push(format!("{tmp}.{sort}"));
                 lines.push(format!("let {at}: u64 = 0"));
                 lines.push(format!(
                     "while {at} < {tmp}.len() {{ {base}[{start} + {at}] = {tmp}[{at}].clone(); {at} = {at} + 1 }}"
@@ -12352,7 +12395,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
                 return Err("sort of a non-place".into());
             };
-            lines.push(format!("{place}.sort()"));
+            lines.push(format!("{place}.{sort}"));
             lines.push("()".into());
             return Ok(block(&lines));
         }

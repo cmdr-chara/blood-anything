@@ -5690,30 +5690,34 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         std::mem::take(&mut *self.pattern_guards.borrow_mut())
     }
 
-    // Rust struct/enum constant patterns use structural equality. Blood
-    // guards can reproduce that exactly for Copy aggregates made only of
-    // scalar fields by comparing each leaf field.
-    fn derived_partial_ord(&self, operator: hir::HirId, ty: Ty<'tcx>) -> bool {
+    fn partial_cmp_instance(
+        &self,
+        operator: hir::HirId,
+        ty: Ty<'tcx>,
+    ) -> Option<ty::Instance<'tcx>> {
         let tcx = self.tcx;
-        let Some(partial_cmp) = self
-            .check
-            .type_dependent_def_id(operator)
-            .and_then(|method| tcx.trait_of_assoc(method))
-            .and_then(|tr| {
-                tcx.associated_items(tr)
-                    .in_definition_order()
-                    .find(|item| item.name().as_str() == "partial_cmp")
-            })
-        else {
-            return false;
-        };
+        let method = self.check.type_dependent_def_id(operator)?;
+        let tr = tcx.trait_of_assoc(method)?;
+        if !tcx.is_diagnostic_item(rustc_span::sym::PartialOrd, tr) {
+            return None;
+        }
+        let partial_cmp = tcx
+            .associated_items(tr)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "partial_cmp")?;
         let env = ty::TypingEnv::post_analysis(tcx, self.id);
         let args = tcx.mk_args(&[ty.into(), ty.into()]);
-        ty::Instance::try_resolve(tcx, env, partial_cmp.def_id, args)
-            .ok()
-            .flatten()
-            .and_then(|instance| tcx.impl_of_assoc(instance.def_id()))
-            .is_some_and(|imp| tcx.is_automatically_derived(imp))
+        ty::Instance::try_resolve(tcx, env, partial_cmp.def_id, args).ok()?
+    }
+
+    fn derived_partial_ord(&self, operator: hir::HirId, ty: Ty<'tcx>) -> bool {
+        self.partial_cmp_instance(operator, ty)
+            .and_then(|instance| self.tcx.impl_of_assoc(instance.def_id()))
+            .is_some_and(|imp| {
+                let tcx = self.tcx;
+                tcx.get_diagnostic_item(sym::PartialOrd)
+                    .is_some_and(|tr| builtin_derived_impl(tcx, imp, tr, sym::PartialOrd))
+            })
     }
 
     fn eq_method(&self, method: DefId) -> Option<DefId> {
@@ -10336,6 +10340,37 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     }
                     let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
                     if !target.is_local() {
+                        // Only a trait default delegates to partial_cmp. Invoke
+                        // the selected local implementation once, preserving
+                        // operand order and treating None as incomparable.
+                        if target == id
+                            && left == right
+                            && left.ty_adt_def().is_some_and(|d| {
+                                d.is_enum() && d.all_fields().next().is_none()
+                            })
+                            && self.program.types.is_copy(left)
+                            && matches!(ty::Instance::try_resolve(
+                                self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id), id, types
+                            ), Ok(Some(default)) if default.def_id() == id)
+                            && let Some(cmp) = self.partial_cmp_instance(e.hir_id, left)
+                            && cmp.def_id().is_local()
+                        {
+                            let order = match op.node.as_str() {
+                                "<" | "<=" => "Less",
+                                ">" | ">=" => "Greater",
+                                _ => return Err("unsupported partial order operator".into()),
+                            };
+                            let equal = if matches!(op.node.as_str(), "<=" | ">=") {
+                                ".Some(.Equal) => true, "
+                            } else {
+                                ""
+                            };
+                            let key = self.call_key(cmp.def_id(), cmp.args)?;
+                            let call = self.invoke(key, &[x, y], None)?;
+                            return Ok(format!(
+                                "match {call} {{ .Some(.{order}) => true, {equal}_ => false }}"
+                            ));
+                        }
                         if matches!(op.node.as_str(), "==" | "!=")
                             && let Some((key, negate)) =
                                 self.local_equality(id, left, right, op.node.as_str() == "!=")

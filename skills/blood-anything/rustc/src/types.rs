@@ -861,7 +861,7 @@ fn tcx_type_is_copy<'tcx>(tcx: TyCtxt<'tcx>, env: ty::TypingEnv<'tcx>, value: Ty
     tcx.type_is_copy_modulo_regions(env, value)
 }
 
-fn replace_type_token(ty: &str, token: &str, replacement: &str) -> String {
+pub(crate) fn replace_type_token(ty: &str, token: &str, replacement: &str) -> String {
     let mut out = String::new();
     let mut part = String::new();
     let flush = |part: &mut String, out: &mut String| {
