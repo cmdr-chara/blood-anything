@@ -9249,7 +9249,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !self.program.types.cloneable_data(element) {
             return Err("sort comparator element".into());
         }
-        if let E::Closure(closure) = callback.kind {
+        let callback_expr = match callback.kind {
+            E::Path(ref path)
+                if let Res::Local(key) = self.check.qpath_res(path, callback.hir_id)
+                    && let Some(&local) = self.local_closures.get(&key) =>
+            {
+                local
+            }
+            _ => callback,
+        };
+        if let E::Closure(closure) = callback_expr.kind {
             if !self
                 .tcx
                 .closure_captures(closure.def_id)
@@ -9258,7 +9267,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("sort comparator captures".into());
             }
-        } else if !matches!(*self.check.expr_ty(callback).kind(), ty::FnDef(..)) {
+        } else if !matches!(*self.check.expr_ty(callback_expr).kind(), ty::FnDef(..)) {
             return Err("sort comparator".into());
         }
         let mut lines = Vec::new();
