@@ -85,7 +85,7 @@ fn main() {
             self.assertIn("executed=1 passed=1", result.stdout + result.stderr)
 
 ORACLE = r"""
-use image::{ColorType, FlatSamples, GrayImage, Luma};
+use image::{ColorType, FlatSamples, GenericImage, GenericImageView, GrayImage, Luma};
 use image::flat::{Error, SampleLayout, NormalForm::*};
 
 fn main() {
@@ -99,6 +99,9 @@ fn main() {
     assert_eq!(src.as_pixel_view().image_slice(), &[43, 9]);
     src.as_pixel_view_mut().image_mut_slice()[1] = 77;
     assert_eq!(src.as_raw(), &[43, 77]);
+    assert_eq!(src.to_pixel_view().unwrap().image_slice(), &[43, 77]);
+    src.to_pixel_view_mut().unwrap().image_mut_slice()[1] = 81;
+    assert_eq!(src.as_raw(), &[43, 81]);
     assert_eq!(image::DynamicImage::ImageLuma8(src).as_flat_samples_u8().unwrap().samples[0], 43);
     let mut src = GrayImage::from_raw(2, 1, vec![7, 9, 11]).unwrap();
     let pixels = src.subpixels_mut();
@@ -220,6 +223,13 @@ test "pixels lend with layout and color" {
     let edit = images__buffer__ImageBuffer_P__Container__as_pixel_view_mut<u8, Luma<u8>>(mut src)
     edit.inner.samples[1] = 77
     assert src.data[1] == 77
+    if images__buffer__ImageBuffer_P__Container__to_pixel_view<u8, Luma<u8>>(src) is .Some(read_view) {
+        assert read_view.inner.samples[1] == 77
+    } else { assert false }
+    if images__buffer__ImageBuffer_P__Container__to_pixel_view_mut<u8, Luma<u8>>(mut src) is .Some(write_view) {
+        write_view.inner.samples[1] = 81
+    } else { assert false }
+    assert src.data[1] == 81
     let specialized = images__buffer__ImageBuffer_P__Container__as_flat_samples__color__Luma_u8__std__vec__Vec_u8_(src)
     assert specialized.samples[0] == 43u8
     let wrapped = DynamicImage.ImageLuma8 { field0: src }

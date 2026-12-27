@@ -33,6 +33,7 @@ pub enum ViewResult {
         call: hir::HirId,
     },
     Indexed(hir::HirId),
+    OptionalHolder,
 }
 
 impl<'tcx> FieldSlice<'tcx> {
@@ -60,7 +61,14 @@ impl<'tcx> FieldSlice<'tcx> {
     }
 
     pub fn lender(&self, site: hir::HirId) -> bool {
-        matches!(self.result, ViewResult::Expect { .. }) && site == self.borrow
+        matches!(
+            self.result,
+            ViewResult::Expect { .. } | ViewResult::OptionalHolder
+        ) && site == self.borrow
+    }
+
+    pub fn optional_holder(&self) -> bool {
+        matches!(self.result, ViewResult::OptionalHolder)
     }
 
     pub fn returns_holder(&self) -> bool {
@@ -122,6 +130,12 @@ impl<'tcx> FieldSlice<'tcx> {
         let ty::Adt(def, args) = *output.kind() else {
             return Err("expected slice holder".into());
         };
+        if self.optional_holder() && types.tcx.is_lang_item(def.did(), crate::LangItem::Option) {
+            return Ok(format!(
+                "Option<{}>",
+                self.output_type(types, args.type_at(0))?
+            ));
+        }
         let params = args
             .types()
             .map(|ty| types.blood(ty))
@@ -729,6 +743,57 @@ fn prove_view<'tcx>(
     };
     let tail = block.expr?;
     let check = tcx.typeck_body(body.id());
+    let direct_receiver = |call: &'tcx hir::Expr<'tcx>| {
+        let E::MethodCall(_, base, [], _) = call.kind else {
+            return false;
+        };
+        loan_path_local(check, base) == Some(binding)
+            && check.expr_adjustments(base).iter().all(|adj| {
+                matches!(
+                    adj.kind,
+                    Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+                )
+            })
+            && check.expr_adjustments(call).is_empty()
+            && check.node_args(call.hir_id) == ty::GenericArgs::identity_for_item(tcx, id)
+    };
+    // A direct call wrapped in Some transfers the same loan. Only descend
+    // into a method declared to return a struct, never another Option.
+    if allow_chain
+        && rest.is_empty()
+        && block.stmts.is_empty()
+        && let ty::Adt(option, args) = *sig.output().kind()
+        && tcx.is_lang_item(option.did(), crate::LangItem::Option)
+        && let ty::Adt(_, params) = *args.type_at(0).kind()
+        && let ty::Ref(out_region, _, out_mode) = *params.types().next()?.kind()
+        && out_region == region
+        && out_mode == mode
+        && let E::Call(fun, [call]) = tail.kind
+        && let ty::FnDef(ctor, _) = *check.expr_ty(fun).kind()
+        && matches!(tcx.def_kind(ctor), DefKind::Ctor(..))
+        && tcx.is_lang_item(tcx.parent(ctor), crate::LangItem::OptionSome)
+        && direct_receiver(call)
+    {
+        let target = check.type_dependent_def_id(call.hir_id)?;
+        let output = tcx
+            .fn_sig(target)
+            .instantiate_identity()
+            .skip_normalization()
+            .skip_binder()
+            .output();
+        if !output.ty_adt_def()?.is_struct() {
+            return None;
+        }
+        let lender = prove_view(types, Key { id: target, ..key }, true)?;
+        if !lender.returns_holder() || !valid_substitution(tcx, id, lender.args) {
+            return None;
+        }
+        return Some(FieldSlice {
+            borrow: call.hir_id,
+            result: ViewResult::OptionalHolder,
+            ..lender
+        });
+    }
     // A direct lender and a consuming validator compose if the first call
     // uses the same type arguments and the only possible origin is self.
     if allow_chain
@@ -737,18 +802,9 @@ fn prove_view<'tcx>(
         && matches!(message.kind, E::Lit(_))
         && let Some((_, error)) = result_parts(tcx, check.expr_ty(call))
         && let E::MethodCall(_, holder, [], _) = call.kind
-        && let E::MethodCall(_, base, [], _) = holder.kind
-        && loan_path_local(check, base) == Some(binding)
-        && check.expr_adjustments(base).iter().all(|adj| {
-            matches!(
-                adj.kind,
-                Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
-            )
-        })
+        && direct_receiver(holder)
         && check.expr_adjustments(call).is_empty()
-        && check.expr_adjustments(holder).is_empty()
         && check.expr_adjustments(tail).is_empty()
-        && check.node_args(holder.hir_id) == ty::GenericArgs::identity_for_item(tcx, id)
         && let ty::Adt(_, output) = *sig.output().kind()
         && let ty::Ref(out_region, _, out_mode) = *output.types().next()?.kind()
         && out_region == region

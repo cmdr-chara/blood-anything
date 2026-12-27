@@ -186,6 +186,9 @@ impl<P: Format, B: Deref<Target = [P::Elem]>> Frame<P, B> {
     pub fn projected(&mut self) -> Layer<&mut [P::Elem], P> where B: DerefMut {
         self.project().validate_mut().expect("invalid count")
     }
+    pub fn optional(&mut self) -> Option<Layer<&mut [P::Elem], P>> where B: DerefMut {
+        Some(self.projected())
+    }
 }
 impl<B> Rows<B> {
     pub fn validate_mut<P: Format>(mut self) -> Result<Layer<B, P>, u32>
@@ -206,6 +209,16 @@ pub fn chained(x: u8) -> u32 {
     let mut src = Frame { items: vec![2u8, 3], count: 0, marker: std::marker::PhantomData };
     let length = chain(&mut src, x);
     1000 * src.count + 500 * length + src.items[0] as u32
+}
+pub fn optional_write(src: &mut Frame<u32, Vec<u8>>, x: u8) -> u32 {
+    if let Some(view) = src.optional() {
+        view.inner.data[1] = x;
+    }
+    1000 * src.count + src.items[1] as u32
+}
+pub fn optional_call(x: u8) -> u32 {
+    let mut src = Frame { items: vec![2u8, 3], count: 0, marker: std::marker::PhantomData };
+    optional_write(&mut src, x)
 }
 pub fn write(src: &mut Frame<u32, Vec<u8>>, x: u8) -> u32 {
     let r = src.project();
@@ -346,6 +359,19 @@ test "views keep the original storage" {
     assert chain(mut src, 42) == 1
     assert src.items[0] == 42
     assert chained(9) == 1509
+    src.count = 0
+    if Frame_P__B__optional<u8, u32>(mut src) is .Some(view) {
+        view.inner.data[1] = 33
+    } else { assert false }
+    assert src.items[1] == 33
+    if Frame_P__B__optional__u32_std__vec__Vec_u8_(mut src) is .Some(view) {
+        view.inner.data[1] = 35
+    } else { assert false }
+    assert src.items[1] == 35
+    assert src.count == 2
+    src.count = 0
+    assert optional_write(mut src, 37) == 1037
+    assert optional_call(41) == 1041
     let storage = Rows<Vec<u8>> { data: [9u8, 11u8], length: 1 }
     if Rows_B__checked<u8, u32>(mut storage) is .Ok(layer) {
         assert layer.inner.length == 1
@@ -482,8 +508,10 @@ class FieldSliceViews(unittest.TestCase):
             subprocess.run([*CLI, source, port, "--verify", "--edges", "--count", "128"],
                            check=True, env=env, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
-            self.assertEqual({"compare", "update", "bounded", "nested", "cropped", "reading", "indexed", "chained"},
-                             set(report["verified_symbols"]))
+            self.assertEqual({
+                "compare", "update", "bounded", "nested", "cropped", "reading", "indexed",
+                "chained", "optional_call",
+            }, set(report["verified_symbols"]))
             blocked = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
             self.assertEqual(blocked, {
                 "opaque": "unproven slice container",

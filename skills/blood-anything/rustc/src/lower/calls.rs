@@ -3043,7 +3043,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 let param = site.type_at(1 - view.container);
                 generic_suffix = format!("<{}, {}>", self.ty(element)?, self.ty(param)?);
-            } else if view.element.has_aliases() && view.constructor().is_some()
+            } else if view.element.has_aliases() && view.returns_holder()
                 && instantiation == Some(view.args) && function.generics.len() == 2
             {
                 let param = view.args.type_at(1 - view.container);
@@ -5168,6 +5168,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Ok(format!("fail {wrapper} {{ value: {value} }}"));
                 }
                 if tcx.is_lang_item(parent, LangItem::OptionSome) {
+                    if self.program.functions[&self.key].field_slice.as_ref()
+                        .is_some_and(|view| view.optional_holder() && view.lender(arg.hir_id))
+                    {
+                        return Ok(format!(".Some({})", self.expr(arg)?));
+                    }
                     let ty = self.check.expr_ty(e);
                     let option = self.constructor_ty(ty)?;
                     let snapshot = self.composite_option_snapshot(ty).unwrap_or(false);
