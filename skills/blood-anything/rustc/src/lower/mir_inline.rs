@@ -1962,10 +1962,36 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         return Err("mir effectful integer operator".into());
                     }
                 }
-                let mut result = self.value(
-                    format!("({} {operator} {})", left.text, right.text),
-                    dest_ty,
-                );
+                let rhs = if matches!(
+                    op,
+                    mir::BinOp::Shl
+                        | mir::BinOp::Shr
+                        | mir::BinOp::ShlUnchecked
+                        | mir::BinOp::ShrUnchecked
+                ) {
+                    // MIR checks overflow separately with Assert, on the
+                    // original count. The shift itself uses the low bits.
+                    // Mask before converting to Blood's required LHS type,
+                    // including for signed or wider counts.
+                    let width = self.lower.scalar_width(left.ty).ok_or("mir shift width")?;
+                    let mask = width - 1;
+                    if matches!(right_operand, mir::Operand::Constant(_))
+                        && let Some(bits) = Self::scalar_const(&right.shape)
+                    {
+                        self.scalar_const_value(left.ty, bits & u128::from(mask))?.text
+                    } else {
+                        let count = format!("({} & {mask})", right.text);
+                        let target = self.lower.ty(left.ty)?;
+                        if target == self.lower.ty(right.ty)? {
+                            count
+                        } else {
+                            format!("{count}.to_{target}()")
+                        }
+                    }
+                } else {
+                    right.text
+                };
+                let mut result = self.value(format!("({} {operator} {rhs})", left.text), dest_ty);
                 if let Some((min, max)) = bitand_range {
                     result.shape = MirShape::ScalarRange { min, max };
                 }

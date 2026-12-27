@@ -1,3 +1,4 @@
+import os
 import subprocess
 import tempfile
 import unittest
@@ -60,6 +61,9 @@ pub fn mapped(width: u32) -> Option<usize> {
 pub fn widen(value: u32) -> Option<f64> {
     Some(value as f64)
 }
+
+pub fn left(value: u8, bits: i64) -> u8 { value << bits }
+pub fn right(value: i32, bits: u8) -> i32 { value >> bits }
 '''
 
 APP = r'''
@@ -90,11 +94,27 @@ pub fn use_mapped(x: u32) -> u64 {
 pub fn use_widen(x: u32) -> f64 {
     dep::widen(x).unwrap_or(-1.0)
 }
+pub fn left(value: u8, bits: i64) -> u8 { dep::left(value, bits) }
+pub fn right(value: i32, bits: u8) -> i32 { dep::right(value, bits) }
+pub fn ordered() -> u8 {
+    let mut n = 1;
+    let x = dep::left({ n += 1; n }, { n *= 2; n as i64 });
+    x + n
+}
 '''
 
 MAIN = r'''
 fn main() {
+    assert!(std::panic::catch_unwind(|| app::left(1, -1)).is_err());
+    assert!(std::panic::catch_unwind(|| app::left(1, 256)).is_err());
     println!("test \"mir machine equals rust\" {{");
+    for bits in [0, 1, 7] {
+        println!("    assert left(193, {bits}) == {}", app::left(193, bits));
+    }
+    for bits in [0, 1, 7, 31] {
+        println!("    assert right(-129, {bits}) == {}", app::right(-129, bits));
+    }
+    println!("    assert ordered() == {}", app::ordered());
     for x in [0u32, 1, 7, u32::MAX] {
         println!("    assert use_dep({x}u32) == {}", app::use_dep(x));
     }
@@ -134,6 +154,14 @@ test "mir machine strict overflow panics" {
 test "mir machine index out of bounds panics" {
     let _ = element([10u64, 20u64, 30u64], 3)
 }
+
+test "negative shift count panics" {
+    let _ = left(1, -1)
+}
+
+test "shift overflow is checked before narrowing" {
+    let _ = left(1, 256)
+}
 '''
 
 
@@ -164,7 +192,15 @@ class MirMachine(unittest.TestCase):
             ).stdout
             value_port = port / "port.blood"
             value_port.write_text(blood + oracle)
-            result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            subprocess.run(
+                ["blood", "--db", root / "check-db", "check", "--all-errors"],
+                cwd=port, env=env, check=True,
+            )
+            result = subprocess.run(
+                ["blood", "--db", root / "test-db", "test", "--engine", "native"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
             output = result.stdout + result.stderr
             self.assertIn("passed=1 failed=0 skipped=0 refused=0", output, output[-2000:])
             # Panic cases: overflow and out-of-bounds indexing trap in Blood
@@ -176,10 +212,12 @@ class MirMachine(unittest.TestCase):
             for test in (
                 "mir machine strict overflow panics",
                 "mir machine index out of bounds panics",
+                "negative shift count panics",
+                "shift overflow is checked before narrowing",
             ):
                 trapped = subprocess.run(
-                    ["blood", "test", test, "--engine", "native"],
-                    cwd=panic_port, capture_output=True, text=True,
+                    ["blood", "--db", root / "panic-db", "test", test, "--engine", "native"],
+                    cwd=panic_port, env=env, capture_output=True, text=True,
                 )
                 self.assertNotEqual(trapped.returncode, 0, test)
                 self.assertIn("blood trap:", trapped.stdout + trapped.stderr, test)

@@ -16,6 +16,28 @@ TOOLCHAIN = re.search(
 )[1]
 
 SOURCE = r'''
+#[derive(Clone, Copy)]
+pub enum Action { Idle, Stop, Set(u8) }
+#[allow(unreachable_patterns)]
+pub fn classify<T>(x: Action, a: T, b: T, c: T) -> T {
+    match x {
+        Action::Idle | Action::Stop => a,
+        Action::Set(_) => b,
+        _ => c,
+    }
+}
+pub fn classify_caller(x: Action) -> u16 { classify(x, 11, 22, 33) }
+pub fn guarded(x: Action, allow: bool) -> bool {
+    matches!(x, Action::Idle | Action::Stop | Action::Set(_) if allow)
+}
+pub fn partial(x: Action) -> bool {
+    matches!(x, Action::Idle | Action::Stop | Action::Set(0))
+}
+pub fn effectful() -> u8 {
+    let mut n = 0;
+    let ok = matches!({ n += 1; Action::Stop }, Action::Idle | Action::Stop | Action::Set(_));
+    if ok { n } else { 99 }
+}
 pub fn choose<T>(x: u8, low: T, high: T) -> T {
     match x { 0..=LOW_BOUND => low, 4.. => high }
 }
@@ -58,6 +80,10 @@ pub fn caller(x: u8) -> u8 { orientation(x) + 1 }
 
 ORACLE_MAIN = r'''
 fn main() {
+    for x in [Action::Idle, Action::Stop, Action::Set(0), Action::Set(7)] {
+        println!("e {} {} {} {}", classify_caller(x), guarded(x, false), guarded(x, true), partial(x));
+    }
+    println!("s {}", effectful());
     for x in [0u8, 3, 4, 255] {
         println!("g {x} {}", choose_caller(x));
     }
@@ -112,7 +138,7 @@ class ExhaustiveRangeMatch(unittest.TestCase):
             )
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
             rows = subprocess.check_output([binary], text=True).splitlines()
-            self.assertEqual(len(rows), 290)
+            self.assertEqual(len(rows), 295)
 
             port = root / "port"
             translated = subprocess.run([*CLI, source, port], capture_output=True, text=True)
@@ -122,9 +148,21 @@ class ExhaustiveRangeMatch(unittest.TestCase):
                 self.assertIsNone(item["todo"], item["rust"])
 
             lines = ["namespace baport", "", 'test "exhaustive ranges" {']
+            actions = iter([".Idle", ".Stop", ".Set { field0: 0 }", ".Set { field0: 7 }"])
             for row in rows:
                 parts = row.split()
-                if parts[0] == "g":
+                if parts[0] == "e":
+                    _, expected, denied, accepted, partial = parts
+                    action = next(actions)
+                    lines.append(f"    assert classify<u16>({action}, 11, 22, 33) == {expected}")
+                    lines.append(f"    assert classify__u16({action}, 11, 22, 33) == {expected}")
+                    lines.append(f"    assert classify_caller({action}) == {expected}")
+                    lines.append(f"    assert guarded({action}, false) == {denied}")
+                    lines.append(f"    assert guarded({action}, true) == {accepted}")
+                    lines.append(f"    assert partial({action}) == {partial}")
+                elif parts[0] == "s":
+                    lines.append(f"    assert effectful() == {parts[1]}")
+                elif parts[0] == "g":
                     _, x, expected = parts
                     lines.append(f"    assert choose<u16>({x}u8, 4386u16, 65518u16) == {expected}u16")
                     lines.append(f"    assert choose__u16({x}u8, 4386u16, 65518u16) == {expected}u16")

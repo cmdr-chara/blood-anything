@@ -3315,7 +3315,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     unreachable!()
                 };
                 (
-                    self.check.qpath_res(path, pat.hir_id).opt_def_id()?,
+                    self.check.qpath_res(path, value.hir_id).opt_def_id()?,
                     true,
                 )
             }
@@ -3347,6 +3347,45 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 };
             Some((index, covered))
         })
+    }
+
+    // Rust permits unreachable trailing arms (including the wildcard in
+    // matches!), but Blood rejects them. Count only unguarded constructors
+    // whose payload is irrefutable. Descend through alternatives, never
+    // through fields that might themselves contain the same enum.
+    fn reachable_enum_arms(
+        &self,
+        head: &Expr<'tcx>,
+        arms: &'tcx [hir::Arm<'tcx>],
+    ) -> &'tcx [hir::Arm<'tcx>] {
+        let ty::Adt(def, _) = self.check.expr_ty(head).peel_refs().kind() else {
+            return arms;
+        };
+        if !def.is_enum()
+            || def.variants().is_empty()
+            || (!def.did().is_local() && def.is_variant_list_non_exhaustive())
+        {
+            return arms;
+        }
+        let mut covered = HashSet::new();
+        for (index, arm) in arms.iter().enumerate() {
+            if index + 1 == arms.len() {
+                break;
+            }
+            if arm.guard.is_some() {
+                continue;
+            }
+            arm.pat.walk(|pat| {
+                if let Some((variant, true)) = self.enum_pattern_variant(pat, *def) {
+                    covered.insert(variant);
+                }
+                matches!(pat.kind, PatKind::Or(_))
+            });
+            if covered.len() == def.variants().len() {
+                return &arms[..=index];
+            }
+        }
+        arms
     }
 
     // In an append-only fmt match, an unconditional whole-value fallback
@@ -7108,7 +7147,13 @@ let {pair} = {value}[{at}].clone()
                 };
                 arms.push(format!("({}, {}) => {equal}", pattern(lhs), pattern(rhs)));
             }
-            arms.push("_ => false".into());
+            if arms.is_empty() {
+                return Err("structural equality of an empty enum".into());
+            }
+            // Only distinct variants can miss every diagonal pair.
+            if def.variants().len() > 1 {
+                arms.push("_ => false".into());
+            }
             return Ok(vec![format!(
                 "(match ({left}, {right}) {{ {} }})",
                 arms.join(", ")
@@ -13632,6 +13677,7 @@ let {pair} = {value}[{at}].clone()
                 self.map_err_block(head, receiver, conversion)
             }
             E::Match(head, arms, MatchSource::Normal) => {
+                let arms = self.reachable_enum_arms(head, arms);
                 if let Some(code) = self.finite_partition(head, arms) {
                     return code;
                 }
