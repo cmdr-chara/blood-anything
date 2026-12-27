@@ -206,7 +206,6 @@ fn main() {
 
 
 ESCAPE_ORACLE = r'''
-
 fn esc(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
@@ -219,34 +218,47 @@ fn row(out: &mut Vec<String>, symbol: &str, body: String) {
 }
 
 fn main() {
-    // Each input is the four hex digit sequence following a \u escape.
-    // Expectations are observed through the public parse of the full JSON
-    // string literal "\uXXXX": a valid escape yields the character whose
-    // code point is exactly the u16 the hex digits denote, an invalid one
-    // is rejected by serde_json.
-    let inputs = [
-        "0041", "00e9", "4e2d", "0000", "ffff", "abcd",
-        "12", "zzzz", "004g", "", "000",
+    // Expectations are observed by calling the exact same private
+    // serde_json::read::StrRead::decode_hex_escape through the probe module
+    // compiled into the patched copy of the pinned crate.
+    let inputs: &[(&str, usize)] = &[
+        ("0041", 1), ("00e9", 1), ("4e2d", 1), ("0000", 1), ("ffff", 1), ("abcd", 1),
+        ("12", 1), ("zzzz", 1), ("004g", 1), ("", 1), ("000", 1),
+        ("00410042", 2), ("0041zzzz", 2),
+        ("é041", 1), ("0041é041", 2), ("éééé", 1),
     ];
     let mut out: Vec<String> = Vec::new();
-    for input in inputs {
+    for &(input, steps) in inputs {
         let lit = esc(input);
-        let full = format!("\"\\u{}\"", input);
-        match serde_json::from_str::<String>(&full) {
-            Ok(parsed) => {
-                let mut chars = parsed.chars();
-                let value = chars.next().map(|c| c as u32).unwrap_or(0);
-                assert!(chars.next().is_none() && value <= 0xffff);
-                row(&mut out, "read__StrRead__a__decode_hex_escape", format!(
-                    "let baR = read__StrRead__a__new(\"{lit}\")\nmatch (try read__StrRead__a__decode_hex_escape(mut baR)) {{ .Ok(v) => {{\n    assert v == {value}u16\n    assert read__StrRead__a__byte_offset(baR) == 4u64\n}}, .Err(e) => {{ assert false }} }}"
-                ));
+        let results = serde_json::ba_oracle_probe::probe(input, steps);
+        // Build nested matches, innermost last step first.
+        let mut inner = String::new();
+        for (idx, step) in results.iter().enumerate().rev() {
+            let mut asserts = String::new();
+            if step.ok {
+                asserts.push_str(&format!("    assert v{idx} == {}u16\n", step.value));
+                asserts.push_str(&format!("    assert read__StrRead__a__byte_offset(baR) == {}u64\n", step.offset));
+                asserts.push_str("    let baP = read__StrRead__a__peek_position(baR)\n");
+                asserts.push_str(&format!("    assert baP.line == {}u64\n", step.line));
+                asserts.push_str(&format!("    assert baP.column == {}u64\n", step.column));
+            } else {
+                asserts.push_str(&format!("    assert error__Error_line(e{idx}.value) == {}u64\n", step.err_line));
+                asserts.push_str(&format!("    assert error__Error_column(e{idx}.value) == {}u64\n", step.err_column));
             }
-            Err(_) => {
-                row(&mut out, "read__StrRead__a__decode_hex_escape", format!(
-                    "let baR = read__StrRead__a__new(\"{lit}\")\nmatch (try read__StrRead__a__decode_hex_escape(mut baR)) {{ .Ok(v) => {{ assert false }}, .Err(e) => {{\n    assert error__Error_line(e.value) == 1u64\n}} }}"
-                ));
+            let nested = if idx + 1 < results.len() { inner.clone() } else { String::new() };
+            if step.ok {
+                inner = format!(
+                    "match (try read__StrRead__a__decode_hex_escape(mut baR)) {{ .Ok(v{idx}) => {{\n{asserts}{nested}}}, .Err(e{idx}) => {{ assert false }} }}"
+                );
+            } else {
+                inner = format!(
+                    "match (try read__StrRead__a__decode_hex_escape(mut baR)) {{ .Ok(v{idx}) => {{ assert false }}, .Err(e{idx}) => {{\n{asserts} }} }}"
+                );
             }
         }
+        row(&mut out, "read__StrRead__a__decode_hex_escape", format!(
+            "let baR = read__StrRead__a__new(\"{lit}\")\n{inner}"
+        ));
     }
     print!("[{}]", out.join(","));
 }
@@ -257,7 +269,7 @@ fn main() {
 @unittest.skipUnless((JSON / "Cargo.toml").is_file() and shutil.which("blood"),
                      "requires pinned serde_json and native Blood")
 class JsonNumberCoverage(unittest.TestCase):
-    def coverage(self, root, source, probe):
+    def coverage(self, root, source, probe, patch=None):
         port = root / "port"
         env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
         subprocess.run(
@@ -265,11 +277,16 @@ class JsonNumberCoverage(unittest.TestCase):
              JSON / "Cargo.toml", port], check=True, stdout=subprocess.PIPE,
         )
         # Trusted oracle crate linked against the pinned serde_json.
+        dependency = JSON
+        if patch is not None:
+            dependency = root / "jsonpriv"
+            shutil.copytree(JSON, dependency, ignore=shutil.ignore_patterns("target"))
+            patch(dependency)
         oracle = root / "oracle"
         (oracle / "src").mkdir(parents=True)
         (oracle / "Cargo.toml").write_text(
             "[package]\nname = \"oracle\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
-            f"[dependencies]\nserde_json = {{ path = {json.dumps(str(JSON))} }}\n"
+            f"[dependencies]\nserde_json = {{ path = {json.dumps(str(dependency))} }}\n"
             "[workspace]\n"
         )
         (oracle / "src/main.rs").write_text(source)
@@ -355,9 +372,47 @@ class JsonNumberCoverage(unittest.TestCase):
             self.assertEqual(len(reached), 33, reached)
 
     def test_unicode_escape_coverage(self):
+        def expose_probe(crate):
+            lib = crate / "src" / "lib.rs"
+            with open(lib, "a") as handle:
+                handle.write(
+                    "\n#[doc(hidden)]\npub mod ba_oracle_probe {\n"
+                    "    use crate::read::{Read, StrRead};\n    use alloc::vec::Vec;\n"
+                    "    pub struct Step {\n"
+                    "        pub ok: bool, pub value: u16, pub offset: usize,\n"
+                    "        pub line: usize, pub column: usize,\n"
+                    "        pub err_line: u64, pub err_column: u64,\n"
+                    "    }\n"
+                    "    pub fn probe(input: &str, steps: usize) -> Vec<Step> {\n"
+                    "        let mut reader = StrRead::new(input);\n"
+                    "        let mut out = Vec::new();\n"
+                    "        for _ in 0..steps {\n"
+                    "            match reader.decode_hex_escape() {\n"
+                    "                Ok(value) => {\n"
+                    "                    let position = reader.peek_position();\n"
+                    "                    out.push(Step { ok: true, value,\n"
+                    "                        offset: reader.byte_offset(),\n"
+                    "                        line: position.line, column: position.column,\n"
+                    "                        err_line: 0, err_column: 0 });\n"
+                    "                }\n"
+                    "                Err(error) => {\n"
+                    "                    out.push(Step { ok: false, value: 0, offset: 0,\n"
+                    "                        line: 0, column: 0,\n"
+                    "                        err_line: error.line() as u64,\n"
+                    "                        err_column: error.column() as u64 });\n"
+                    "                    break;\n"
+                    "                }\n"
+                    "            }\n"
+                    "        }\n"
+                    "        out\n"
+                    "    }\n"
+                    "}\n"
+                )
+
         with tempfile.TemporaryDirectory() as tmp:
-            rows, report = self.coverage(Path(tmp), ESCAPE_ORACLE, "read__StrRead__a__decode_hex_escape")
-            self.assertEqual(len(rows), 11)
+            rows, report = self.coverage(Path(tmp), ESCAPE_ORACLE,
+                                         "read__StrRead__a__decode_hex_escape", patch=expose_probe)
+            self.assertEqual(len(rows), 16)
             symbols = {row["symbol"] for row in rows}
             self.assertEqual(symbols, {"read__StrRead__a__decode_hex_escape"})
             bodies = report["bodies"]
@@ -366,7 +421,7 @@ class JsonNumberCoverage(unittest.TestCase):
                 for label, comparison in bodies[symbol]["comparisons"].items():
                     self.assertEqual(comparison["samples"], 1, (symbol, label))
             reached = bodies["read__StrRead__a__decode_hex_escape"]["reached_by"]
-            self.assertEqual(len(reached), 11, reached)
+            self.assertEqual(len(reached), 16, reached)
 
 
 if __name__ == "__main__":
