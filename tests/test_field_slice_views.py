@@ -21,6 +21,16 @@ impl<B> Rows<B> {
     }
     pub fn slice<T>(&self) -> &[T] where B: AsRef<[T]> { self.data.as_ref() }
     pub fn slice_mut<T>(&mut self) -> &mut [T] where B: AsMut<[T]> { self.data.as_mut() }
+    pub fn offset(&mut self, pos: usize) -> Option<usize> {
+        self.length += 1;
+        if pos < self.length as usize { Some(pos) } else { None }
+    }
+    pub fn cell<T>(&mut self, pos: usize) -> Option<&mut T> where B: AsMut<[T]> {
+        match self.offset(pos) {
+            Some(i) => self.data.as_mut().get_mut(i),
+            None => None,
+        }
+    }
 }
 pub fn run(rows: &mut Rows<Vec<u32>>, x: u32) -> u32 {
     let r = rows.lend();
@@ -48,6 +58,14 @@ impl AsMut<[u32]> for Other {
 }
 pub fn opaque(rows: &mut Rows<Other>) { rows.lend().data[0] = 9; }
 pub fn unknown<B: AsMut<[u32]>>(rows: &mut Rows<B>) { rows.slice_mut()[0] = 10; }
+pub fn replace<E>(rows: &mut Rows<Vec<E>>, pos: usize, value: E) {
+    if let Some(p) = rows.cell(pos) { *p = value; }
+}
+pub fn update(seed: u32) -> u32 {
+    let mut rows = Rows { data: vec![5u32, 6], length: 2 };
+    replace(&mut rows, (seed % 4) as usize, 7);
+    rows.data[0] * 100 + rows.data[1] * 10 + rows.length
+}
 pub fn compare(seed: u32) -> u32 {
     let mut rows = Rows { data: vec![2u32, 3], length: 2 };
     let a = run(&mut rows, seed);
@@ -87,6 +105,19 @@ test "views keep the original storage" {
     assert rows.data[1] == 13
     let empty = Rows<Vec<u32>> { data: [], length: 0u32 }
     assert Rows_B__lend<u32>(mut empty).data.len() == 0
+    if Rows_B__cell<u32>(mut rows, 1u64) is .Some(cell) { cell[0] = 42u32 }
+    assert rows.data[1] == 42
+    if Rows_B__cell__std__vec__Vec_u32__u32(mut rows, 0u64) is .Some(item) { item[0] = 47u32 }
+    assert rows.data[0] == 47
+    replace<u32>(mut rows, 0u64, move 51u32)
+    replace__u32(mut rows, 1u64, 53u32)
+    replace__u32(mut rows, 2u64, 55u32)
+    replace__u32(mut rows, 99u64, 56u32)
+    assert rows.data[0] == 51
+    assert rows.data[1] == 53
+    assert rows.length == 8
+    assert update(0) == 763
+    assert update(3) == 563
 }
 """
 
@@ -114,14 +145,16 @@ class FieldSliceViews(unittest.TestCase):
             subprocess.run([*CLI, source, port, "--verify", "--edges", "--count", "128"],
                            check=True, env=env, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
-            self.assertIn("compare", report["verified_symbols"])
+            self.assertEqual({"compare", "update"}, set(report["verified_symbols"]))
             blocked = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
             self.assertEqual(blocked, {"opaque": "unproven slice container",
                                        "unknown": "unproven slice container"})
             generated = "\n".join(path.read_text() for path in port.glob("*.blood"))
             self.assertIn("Rows_B__lend<T>(mut this: Rows<Vec<T>>) -> Rows<[T]> from { this }", generated)
             self.assertIn("Rows_B__slice<T>(this: Rows<Vec<T>>) -> [T] from { this }", generated)
-            self.assertNotIn(".clone()", generated)
+            self.assertIn("Rows_B__cell<T>(mut this: Rows<Vec<T>>, pos: u64) -> Option<[T]> from { this }", generated)
+            self.assertNotIn("this.data.clone()", generated)
+            self.assertNotIn(".to_vec()", generated)
             check = subprocess.check_output(["blood", "check", "--json", "--all-errors"], cwd=port)
             self.assertTrue(json.loads(check)["ok"])
 

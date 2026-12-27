@@ -719,7 +719,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     fn constructor_name(&self, expr: &Expr<'tcx>) -> Code {
         let function = &self.program.functions[&self.key];
         if function.output_constructor == Some(expr.hir_id)
-            || function.field_slice.as_ref().is_some_and(|view| view.constructor == Some(expr.hir_id))
+            || function.field_slice.as_ref().is_some_and(|view| view.constructor() == Some(expr.hir_id))
         {
             return Ok(function.output.clone());
         }
@@ -8380,7 +8380,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             && let Some(target) = self.check.type_dependent_def_id(init.hir_id)
                             && let Some(function) = self.program.functions.get(&Key::original(target))
                             && let Some(view) = &function.field_slice
-                            && view.constructor.is_some()
+                            && view.constructor().is_some()
                             && view.element(&self.program.types, self.check.node_args(init.hir_id)).is_some()
                         {
                             view.output_type(&self.program.types, ty)?
@@ -8793,11 +8793,16 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             }
             E::MethodCall(_, source, [index], _)
                 if self.check.expr_ty(index).is_usize()
-                    && self.local_field_place(source)
                     && self.check.expr_ty(expr) == self.check.expr_ty_adjusted(expr)
                     && self.check.type_dependent_def_id(expr.hir_id)
                         .is_some_and(|id| self.inherent_slice_method(id, &["get_mut"])) =>
             {
+                let source = match source.kind {
+                    E::MethodCall(_, field, [], _) if self.program.functions[&self.key]
+                        .field_slice.as_ref().is_some_and(|view| view.borrow == source.hir_id) => field,
+                    _ if self.local_field_place(source) => source,
+                    _ => return Err("mutable loan projection".into()),
+                };
                 let owner = self.indexed_loan_owner(source, root)?;
                 let at = self.unique_local(format!("baIndex{}", expr.hir_id.local_id.as_u32()));
                 let value = self.slice_bound(index)?;

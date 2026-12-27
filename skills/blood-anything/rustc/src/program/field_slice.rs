@@ -8,11 +8,24 @@ use rustc_span::sym;
 pub struct FieldSlice<'tcx> {
     pub args: ty::GenericArgsRef<'tcx>,
     pub container: usize,
-    pub constructor: Option<hir::HirId>,
+    pub result: ViewResult,
     pub borrow: hir::HirId,
 }
 
+pub enum ViewResult {
+    Slice,
+    Holder(hir::HirId),
+    Indexed(hir::HirId),
+}
+
 impl<'tcx> FieldSlice<'tcx> {
+    pub fn constructor(&self) -> Option<hir::HirId> {
+        match self.result {
+            ViewResult::Holder(site) => Some(site),
+            _ => None,
+        }
+    }
+
     pub fn element(&self, types: &Types<'tcx>, args: ty::GenericArgsRef<'tcx>) -> Option<Ty<'tcx>> {
         let ty::Adt(def, params) = *args.get(self.container)?.as_type()?.kind() else {
             return None;
@@ -26,7 +39,7 @@ impl<'tcx> FieldSlice<'tcx> {
     }
 
     pub fn output_type(&self, types: &Types<'tcx>, output: Ty<'tcx>) -> Code {
-        if self.constructor.is_none() {
+        if self.constructor().is_none() {
             return types.blood(output);
         }
         let ty::Adt(def, args) = *output.kind() else {
@@ -38,6 +51,40 @@ impl<'tcx> FieldSlice<'tcx> {
             types.blood(args.type_at(0))?
         ))
     }
+}
+
+// The match discriminant can compute the index and have effects. Keep it
+// in ordinary match lowering. Only the successful arm lends an element.
+fn lookup_source<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    tail: &'tcx hir::Expr<'tcx>,
+) -> Option<&'tcx hir::Expr<'tcx>> {
+    use hir::ExprKind as E;
+    let lookup = if let E::Match(head, arms, hir::MatchSource::Normal) = tail.kind {
+        let ty::Adt(option, args) = *check.expr_ty(head).kind() else {
+            return None;
+        };
+        if !tcx.is_lang_item(option.did(), crate::LangItem::Option)
+            || !args.type_at(0).is_usize()
+            || arms.len() != 2
+            || arms.iter().any(|arm| arm.guard.is_some())
+        {
+            return None;
+        }
+        let absent = arms
+            .iter()
+            .position(|arm| loan_option_none(tcx, check, arm.body))?;
+        arms[1 - absent].body
+    } else {
+        tail
+    };
+    let E::MethodCall(_, source, [index], _) = lookup.kind else {
+        return None;
+    };
+    let method = check.type_dependent_def_id(lookup.hir_id)?;
+    (inherent_slice_method(tcx, method, &["get_mut"]) && check.expr_ty(index).is_usize())
+        .then_some(source)
 }
 
 pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSlice<'tcx>> {
@@ -52,7 +99,12 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
         .instantiate_identity()
         .skip_normalization()
         .skip_binder();
-    let [input] = sig.inputs() else { return None };
+    let [input, rest @ ..] = sig.inputs() else {
+        return None;
+    };
+    if !rest.iter().all(|ty| ty.is_integral()) {
+        return None;
+    }
     let ty::Ref(region, owner, mode) = *input.kind() else {
         return None;
     };
@@ -74,8 +126,15 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
     }
     let tail = block.expr?;
     let check = tcx.typeck_body(body.id());
-    let (view, expr, constructor) = match *sig.output().kind() {
-        ty::Ref(..) => (sig.output(), tail, None),
+    let (view, expr, result) = match *sig.output().kind() {
+        ty::Ref(..) => (sig.output(), tail, ViewResult::Slice),
+        ty::Adt(def, args)
+            if tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                && crate::types::mutable_unit(args.type_at(0)) =>
+        {
+            let source = lookup_source(tcx, check, tail)?;
+            (args.type_at(0), source, ViewResult::Indexed(binding))
+        }
         ty::Adt(def, args) if def == owner_def && args.len() == 1 => {
             let E::Struct(_, fields, hir::StructTailExpr::None) = tail.kind else {
                 return None;
@@ -100,15 +159,21 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
                     return None;
                 }
             }
-            (args[0].as_type()?, payload?, Some(tail.hir_id))
+            (
+                args[0].as_type()?,
+                payload?,
+                ViewResult::Holder(tail.hir_id),
+            )
         }
         _ => return None,
     };
     let ty::Ref(out_region, target, out_mode) = *view.kind() else {
         return None;
     };
-    let ty::Slice(element) = *target.kind() else {
-        return None;
+    let (element, target) = match result {
+        ViewResult::Indexed(_) => (target, Ty::new_slice(tcx, target)),
+        _ if let ty::Slice(element) = *target.kind() => (element, target),
+        _ => return None,
     };
     if out_region != region || mode != out_mode || !matches!(element.kind(), ty::Param(_)) {
         return None;
@@ -175,7 +240,7 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
     let view = FieldSlice {
         args,
         container: index,
-        constructor,
+        result,
         borrow: expr.hir_id,
     };
     view.element(types, args)?;

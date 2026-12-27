@@ -2836,7 +2836,15 @@ impl<'tcx> Function<'tcx> {
         // Only exempt the proven return place from the partial-view use
         // checks. Mutable borrows write back to the input or its direct field.
         let getter = types.nested_view_getter(body, sig.output());
-        let view_loan = if let ty::Adt(def, args) = sig.output().kind()
+        let view_loan = if let Some(view) = &self.field_slice
+            && let field_slice::ViewResult::Indexed(root) = view.result
+        {
+            Some(LoanProjection {
+                input: 0,
+                payload: view.element(types, view.args).ok_or("unproven slice container")?,
+                kind: LoanProjectionKind::Indexed(root),
+            })
+        } else if let ty::Adt(def, args) = sig.output().kind()
             && tcx.is_lang_item(def.did(), crate::LangItem::Option)
             && crate::types::mutable_unit(args.type_at(0))
         {
@@ -3125,7 +3133,7 @@ impl<'tcx> Function<'tcx> {
             self.params.push((name, "BaLocation".into()));
         }
         let mut output = sig.output();
-        if let Some(view) = &self.field_slice {
+        if let Some(view) = &self.field_slice && view_loan.is_none() {
             self.shared_view_input = Some(0);
             self.output = view.output_type(types, output)?;
             return Ok(());
