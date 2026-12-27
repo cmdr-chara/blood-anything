@@ -2934,7 +2934,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // represented as a Blood collection. Lower the terminal loop directly:
     // conversion to the iterator state happens once, next mutates that state
     // before the mapper runs, and the mapper still runs once per yielded item.
-    fn opaque_map_pipeline(
+    pub(super) fn opaque_map_pipeline(
         &mut self,
         recv: &'tcx Expr<'tcx>,
         setup: &mut Vec<String>,
@@ -2986,6 +2986,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         steps.push(format!("let {mapped_name} = {mapped}"));
         *item = mapped_name;
         Ok(Some(next_call))
+    }
+
+    pub(super) fn opaque_loop(next: &str, binder: &str, steps: &[String]) -> String {
+        let iteration = format!(
+            "match {next} {{ .Some({binder}) => {}, .None => break }}",
+            block(steps)
+        );
+        format!("while true {}", block(&[iteration]))
     }
 
     // These adapters can discard a value, but never replace it with a
@@ -4676,11 +4684,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             acc
         };
         if let Some(next_call) = opaque_loop {
-            let iteration = format!(
-                "match {next_call} {{ .Some({binder}) => {}, .None => break }}",
-                block(&steps)
-            );
-            setup.extend([format!("while true {}", block(&[iteration])), result]);
+            setup.extend([Self::opaque_loop(&next_call, &binder, &steps), result]);
         } else {
             setup.extend([format!("for {binder} in {source} {}", block(&steps)), result]);
         }
@@ -6417,7 +6421,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
     }
 }
 
-fn recv_item<'tcx>(
+pub(super) fn recv_item<'tcx>(
     tcx: rustc_middle::ty::TyCtxt<'tcx>,
     env: ty::TypingEnv<'tcx>,
     iterator: Ty<'tcx>,

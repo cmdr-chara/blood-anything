@@ -1348,7 +1348,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("growing recursive type arguments".into());
         }
         let scalar = |t: Ty<'tcx>| t.is_primitive() && !wide_int(t) && !t.is_str();
+        // A shared str and its by-value array have exact Blood snapshots.
+        // Specialize them together when the array supplies IntoIterator:
+        // rustc then resolves Item and AsRef before their references erase.
+        let text_array_input = self.program.functions.get(&Key::original(target)).is_some_and(|f| {
+            f.traits.iter().any(|&(owner, index)| {
+                let Some(actual) = args.get(index as usize).and_then(|arg| arg.as_type()) else {
+                    return false;
+                };
+                self.tcx.is_diagnostic_item(sym::IntoIterator, owner)
+                    && matches!(*actual.kind(), ty::Array(element, len)
+                        if crate::types::shared_str(element) && !len.has_non_region_param())
+            })
+        });
         let supported = |t: Ty<'tcx>| match t.kind() {
+            ty::Array(element, len) if text_array_input && !len.has_non_region_param() => {
+                crate::types::shared_str(*element)
+            }
+            _ if text_array_input && crate::types::shared_str(t) => true,
             ty::Adt(def, params) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
                 scalar(params.type_at(0))
             }
@@ -10588,6 +10605,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mut item = binder.clone();
             let mut steps = Vec::new();
             let mut setup = pre;
+            // The opaque witness only admits iterators with the standard
+            // adapter and size_hint behavior. Push each owned mapper result
+            // before polling again, including when the mapper has effects.
+            let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            if self.iterator_method(source_arg, "map")
+                && !self.program.types.borrowed(element)
+                && (!element.needs_drop(tcx, env)
+                    || element.ty_adt_def().is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String)))
+                && iter::recv_item(tcx, env, self.check.expr_ty(source_arg)) == Some(element)
+                && let Some(next) =
+                    self.opaque_map_pipeline(source_arg, &mut setup, &mut steps, &mut item)?
+            {
+                steps.push(format!("{place}.push(move {item})"));
+                setup.push(Self::opaque_loop(&next, &binder, &steps));
+                return Ok(block(&setup));
+            }
             let (source, _) =
                 self.pipeline(source_arg, false, &mut setup, &mut steps, &mut item)?;
             self.seal_positions(&source, &mut steps);

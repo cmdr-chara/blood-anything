@@ -32,18 +32,66 @@ fn main() {
     check!(regex::RegexSetBuilder::new(["a"]));
     check!(regex::bytes::RegexBuilder::new("a"));
     check!(regex::bytes::RegexSetBuilder::new(["a"]));
+    let multi = regex::RegexSetBuilder::new(["é", "b", "é"]);
+    assert!(format!("{multi:?}").contains("pats: [\"é\", \"b\", \"é\"]"));
+    let empty: [&str; 0] = [];
+    assert!(format!("{:?}", regex::RegexSetBuilder::new(empty)).contains("pats: []"));
+    assert!(format!("{:?}", regex::bytes::RegexSetBuilder::new(empty)).contains("pats: []"));
+}
+'''
+
+# Supply a concrete IntoIterator and both AsRef operations that the full
+# crate uses. Iterator conversion consumes the source once.
+PATTERNS = '''
+struct Patterns { values: Vec<str> }
+struct PatternStream { values: Vec<str>, index: u64 }
+impl BaTrait_core_convert_AsRef for str {
+    fn as_ref__u8_(arg0: Self) -> [u8] { let bytes: [u8] = arg0; bytes }
+    fn as_ref_str(arg0: Self) -> str { arg0.clone() }
+}
+impl BaTrait_core_iter_Iterator<str> for PatternStream {}
+impl BaTrait_core_iter_IntoIterator<str, PatternStream> for Patterns {
+    fn into_iter(move arg0: Self) -> PatternStream {
+        PatternStream { values: move arg0.values, index: 0 }
+    }
+    fn into_iter_next(mut arg0: PatternStream) -> Option<str> {
+        if arg0.index == arg0.values.len() { return .None }
+        let i = arg0.index
+        arg0.index += 1
+        .Some(arg0.values[i].clone())
+    }
+}
+
+test "generic and specialized constructors" {
+    let b = builders__Builder_new<PatternStream, Patterns, str>(Patterns { values: ["é", "b", "é"] })
+    assert b.pats.len() == 3
+    assert b.pats[0] == "é"
+    assert b.pats[1] == "b"
+    assert b.pats[2] == "é"
+    let a = builders__Builder_new____str__1___str(["a"])
+    assert a.pats[0] == "a"
+    let empty: [str; 0] = []
+    let z = builders__Builder_new____str__0___str(empty)
+    assert z.pats.len() == 0
+    let x = builders__bytes__RegexSetBuilder_new____str__0___str(empty)
+    let y = builders__string__RegexSetBuilder_new____str__0___str(empty)
+    assert x.builder.pats.len() == 0
+    assert y.builder.pats.len() == 0
 }
 '''
 
 
 def builder_tests():
-    for module, suffix in (("string", ""), ("bytes", "_2")):
+    yield PATTERNS
+    for module in ("string", "bytes"):
         for name in ("RegexBuilder", "RegexSetBuilder"):
             prefix = f"builders__{module}__{name}"
+            constructor = f'{prefix}_new("a")'
+            if name == "RegexSetBuilder":
+                constructor = f'{prefix}_new<PatternStream, Patterns, str>(Patterns {{ values: ["a"] }})'
             yield f'''
 test "{prefix}" {{
-    let holder = {name}{suffix}View {{ builder: builders__Builder_default() }}
-    holder.builder.pats.push("a")
+    let holder = {constructor}
     let b = {prefix}_line_terminator(mut holder, 59)
     let s = {prefix}_size_limit(mut holder, 145623)
     let d = {prefix}_dfa_size_limit(mut holder, 94015)
@@ -89,4 +137,4 @@ class RegexBuilderPort(unittest.TestCase):
             result = subprocess.check_output(
                 ["blood", "test", "--engine", "native", "port.blood"], cwd=port, env=env, text=True,
             )
-            self.assertIn("executed=4 passed=4", result)
+            self.assertIn("executed=5 passed=5", result)
