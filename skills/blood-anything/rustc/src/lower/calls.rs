@@ -11568,6 +11568,67 @@ impl<'tcx> Lower<'_, 'tcx> {
             .type_dependent_def_id(e.hir_id)
             .is_some_and(|mid| self.tcx.item_name(mid).as_str() == "push")
             && let [item] = args
+            && let Some((map_receiver, key)) = self.tree_entry_map_place(receiver)?
+        {
+            // `tree.entry(key).or_default().push(item)`: as with the nested
+            // map insert, or_default inserts the empty vector before the item
+            // expression. Copy-out/push/writeback is unobservable because the
+            // entry borrow is exclusive and payload snapshots are inert.
+            let vec_ty = self.check.expr_ty(receiver).peel_refs();
+            let outer_ty = self.check.expr_ty(map_receiver).peel_refs();
+            let (ty::Adt(_, outer_params), ty::Adt(vec_def, vec_params)) =
+                (outer_ty.kind(), vec_ty.kind())
+            else {
+                return Err("tree entry push receiver".into());
+            };
+            let outer_key_ty = outer_params.type_at(0);
+            let outer_value_ty = outer_params.type_at(1);
+            let elem_ty = vec_params.type_at(0);
+            if !self.tcx.is_diagnostic_item(sym::Vec, vec_def.did())
+                || outer_value_ty != vec_ty
+                || !self.blood_ordered(outer_key_ty)
+                || wide_int(outer_key_ty)
+                || !self.program.types.is_copy(outer_key_ty)
+                || !self.program.types.snapshot_cloneable_data(vec_ty)
+            {
+                return Err("tree entry push requires ordered snapshot data".into());
+            }
+            let mut lines = Vec::new();
+            let Some(place) = self.exclusive_place(map_receiver, &mut lines)? else {
+                return Err("tree entry push receiver".into());
+            };
+            let outer_key_blood = self.ty(outer_key_ty)?;
+            let elem_blood = self.ty(elem_ty)?;
+            let vec_blood = self.ty(vec_ty)?;
+            let suffix = receiver.hir_id.local_id.as_u32();
+            let ok = self.unique_local(format!("baTreePushKey{suffix}"));
+            let at = self.unique_local(format!("baTreePushAt{suffix}"));
+            let empty = self.unique_local(format!("baTreePushEmpty{suffix}"));
+            let value = self.unique_local(format!("baTreePushValue{suffix}"));
+            let cur = self.unique_local(format!("baTreePushVec{suffix}"));
+            lines.push(format!("let {ok}: {outer_key_blood} = {}", self.expr(key)?));
+            lines.push(format!("let {at}: u64 = 0"));
+            lines.push(format!(
+                "while {at} < {place}.len() && {place}[{at}].0 < {ok} {{ {at} = {at} + 1 }}"
+            ));
+            lines.push(format!(
+                "if !({at} < {place}.len() && {place}[{at}].0 == {ok}) {{
+    let {empty}: {vec_blood} = []
+    match (try {place}.insert({at}, ({ok}, {empty}))) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}
+}}"
+            ));
+            lines.push(format!("let {value}: {elem_blood} = {}", self.expr(item)?));
+            lines.push(format!("let {cur}: {vec_blood} = ({place}[{at}].1).clone()"));
+            lines.push(format!("{cur}.push({value})"));
+            lines.push(format!("{place}[{at}] = ({ok}, {cur})"));
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
+        if self
+            .check
+            .type_dependent_def_id(e.hir_id)
+            .is_some_and(|mid| self.tcx.item_name(mid).as_str() == "push")
+            && let [item] = args
             && let Some((map_receiver, key)) = self.entry_vec_push_place(receiver)?
         {
             // `map.entry(key).or_insert_with(Vec::new).push(item)` and the
@@ -16870,10 +16931,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
-    // The receiver of an inner ordered-map edit built as
-    // `outer.entry(key).or_default()`. Accept only the standard BTreeMap
-    // entry methods; the inner map's Default construction is the standard
-    // empty BTreeMap, so no user code is hidden in the default.
+    // The receiver of a nested edit built as `outer.entry(key).or_default()`.
+    // Accept only the standard BTreeMap entry methods; the caller proves that
+    // the value's Default construction is a standard empty container, so no
+    // user code is hidden in the default.
     fn tree_entry_map_place(
         &mut self,
         receiver: &'tcx Expr<'tcx>,
