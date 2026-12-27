@@ -4245,7 +4245,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return false;
         };
         let sig = sig.skip_binder();
-        sig.output().is_primitive()
+        // Like a primitive, the fieldless Ordering result cannot carry a
+        // borrow of either indexed element into a later mutation.
+        let ordering = matches!(sig.output().kind(), ty::Adt(def, _)
+            if Some(def.did()) == self.tcx.lang_items().ordering_enum());
+        (sig.output().is_primitive() || ordering)
             && sig.inputs().len() == args.len()
             && sig.inputs().iter().zip(args).all(|(input, arg)| {
                 let ty::Ref(_, item, hir::Mutability::Not) = input.kind() else {

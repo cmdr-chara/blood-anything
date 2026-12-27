@@ -9,6 +9,25 @@ from test_typed import CLI, ROOT, TOOLCHAIN, installed
 
 
 SOURCE = r'''
+use std::cmp::Ordering;
+
+pub fn order<T: Ord>(values: &mut [T], i: usize, j: usize, ascending: bool) {
+    let cmp: fn(&T, &T) -> Ordering = if ascending {
+        |a, b| a.cmp(b)
+    } else {
+        |a, b| b.cmp(a)
+    };
+    if cmp(&values[i], &values[j]) == Ordering::Greater {
+        values.swap(i, j);
+    }
+}
+pub fn reverse(values: &mut [i32]) {
+    order(values, 0, 1, false);
+}
+pub fn late_index<T>(xs: &[T], cmp: fn(&T, &T) -> Ordering, i: &mut usize) -> Ordering {
+    cmp(&xs[0], &xs[{ *i += 1; *i }])
+}
+
 pub struct Buffer<T> {
     pub items: Vec<T>,
     pub cmp: fn(&T, &T) -> bool,
@@ -50,6 +69,17 @@ pub fn nontrivial(b: &mut Buffer<Track>) -> bool {
 
 ORACLE = r'''
 fn main() {
+    let mut values = [1, 7];
+    reverse(&mut values);
+    assert_eq!(values, [7, 1]);
+    order(&mut values, 0, 1, true);
+    assert_eq!(values, [1, 7]);
+    let mut strings = [String::from("z"), String::from("a")];
+    order(&mut strings, 0, 1, true);
+    assert_eq!(strings, ["a", "z"]);
+    let mut i = 0;
+    assert_eq!(late_index(&values, Ord::cmp, &mut i), Ordering::Less);
+    assert_eq!(i, 1);
     let mut b = Buffer {
         items: vec![1, 4],
         cmp: |a, b| a < b,
@@ -83,6 +113,14 @@ BLOOD = '''
 fn desc(a: u32, b: u32) -> bool { a < b }
 fn shorter(a: str, b: str) -> bool { a.len() < b.len() }
 test "generic borrowed input, specialization and caller" {
+    let values: Vec<i32> = [1, 7]
+    reverse(mut values)
+    assert values == [7, 1]
+    order__i32(mut values, 0, 1, true)
+    assert values == [1, 7]
+    let strings: Vec<str> = ["z", "a"]
+    order<str>(mut strings, 0, 1, true)
+    assert strings == ["a", "z"]
     let b = Buffer<u32> { items: [1, 4], cmp: desc }
     assert reorder<u32>(mut b, 0, 1)
     assert b.items[0] == 4 && b.items[1] == 1
@@ -105,8 +143,19 @@ mod data_structures {
 }
 #[path = "ALGO_ROOT/src/searching/kth_smallest_heap.rs"]
 mod kth;
+#[path = "ALGO_ROOT/src/sorting/heap_sort.rs"]
+mod sort;
 fn main() {
     use heap::Heap;
+    let mut values = [5, -2, 5, 0, 8, 3];
+    sort::heap_sort(&mut values, true);
+    assert_eq!(values, [-2, 0, 3, 5, 5, 8]);
+    sort::heap_sort(&mut values, false);
+    assert_eq!(values, [8, 5, 5, 3, 0, -2]);
+    sort::heap_sort::<i32>(&mut [], true);
+    let mut words = [String::from("x"), String::from("b"), String::from("e")];
+    sort::heap_sort(&mut words, true);
+    assert_eq!(words, ["b", "e", "x"]);
     let mut h = Heap::from_vec_min(vec![7, 9, 4, 4, 12, 2]);
     h.add(1);
     for x in [1, 2, 4, 4, 7, 9, 12] {
@@ -124,6 +173,17 @@ fn main() {
 
 HEAP_BLOOD = '''
 test "heap operations" {
+    let data: Vec<i32> = [5, -2, 5, 0, 8, 3]
+    heap_sort<i32>(mut data, true)
+    assert data == [-2, 0, 3, 5, 5, 8]
+    heap_sort<i32>(mut data, false)
+    assert data == [8, 5, 5, 3, 0, -2]
+    let empty: Vec<i32> = []
+    heap_sort<i32>(mut empty, true)
+    assert empty.is_empty()
+    let words: Vec<str> = ["x", "b", "e"]
+    heap_sort<str>(mut words, true)
+    assert words == ["b", "e", "x"]
     let h = data_structures__heap__Heap_T__from_vec_min<i32>([7,9,4,4,12,2])
     data_structures__heap__Heap_T__add<i32>(mut h, 1)
     let expected: Vec<i32> = [1,2,4,4,7,9,12]
@@ -176,9 +236,9 @@ class BorrowedIndexCall(unittest.TestCase):
             src = root / "input.rs"
             src.write_text(SOURCE)
             todos = self.port(root, src, BLOOD)
-            for name in ("reorder", "caller"):
+            for name in ("reorder", "caller", "order", "reverse"):
                 self.assertIsNone(todos[name], name)
-            for name in ("late", "concrete", "nontrivial"):
+            for name in ("late", "concrete", "nontrivial", "late_index"):
                 self.assertIsNotNone(todos[name], name)
 
     @unittest.skipUnless(os.getenv("BA_ALGORITHMS_SOURCE"), "requires the pinned TheAlgorithms/Rust checkout")
