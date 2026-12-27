@@ -206,6 +206,19 @@ pub fn number(x: i32) -> String { forward(&x) }
 pub fn boolean(x: bool) -> String { forward(&x) }
 pub fn record(x: i32) -> String { format!("{:?}", Record {item: x, previous: Some(7)}) }
 pub fn float(x: f32) -> String { forward(&x) }
+pub trait Pix: Copy {
+    type Subpixel: core::fmt::Debug;
+    fn first(&self) -> Self::Subpixel;
+}
+pub fn render<P: Pix>(p: P) -> String { format!("{:?}", p.first()) }
+pub fn forward_render<P: Pix>(p: P) -> String { render(p) }
+#[derive(Copy, Clone)]
+pub struct Band(pub u8);
+impl Pix for Band {
+    type Subpixel = u8;
+    fn first(&self) -> u8 { self.0 }
+}
+pub fn concrete_render(x: u8) -> String { forward_render(Band(x)) }
 ''')
             subprocess.run([*CLI, source, port], check=True, capture_output=True)
             runner = root / "main.rs"
@@ -222,6 +235,11 @@ fn main() {
                 blood_string, subprocess.check_output([root / "runner"], text=True).splitlines()
             )
             self.assertIn("// TODO float ", (port / "port.blood").read_text())
+            report = json.loads((port / "translation.json").read_text())
+            functions = {f["name"]: f for f in report["functions"]}
+            self.assertIsNone(functions["render"]["todo"])
+            self.assertIsNone(functions["forward_render"]["todo"])
+            self.assertIsNone(functions["concrete_render"]["todo"])
             (port / "behavior.blood").write_text(f'''namespace baport
 test "generic debug and concrete dispatch" {{
     let low = -2147483647i32 - 1i32
@@ -238,6 +256,11 @@ test "generic debug and concrete dispatch" {{
     assert Record_T__fmt_debug<i32>(entry) == {record}
     assert Record_T__fmt_debug__i32(entry) == {record}
     assert record(-23i32) == {record}
+    assert render<u8, Band>(Band {{ field0: 9u8 }}) == "9"
+    assert forward_render<u8, Band>(Band {{ field0: 9u8 }}) == "9"
+    assert render__Band(Band {{ field0: 9u8 }}) == "9"
+    assert forward_render__Band(Band {{ field0: 9u8 }}) == "9"
+    assert concrete_render(9u8) == "9"
 }}
 ''')
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")

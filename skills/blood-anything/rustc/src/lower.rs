@@ -4029,7 +4029,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             ty::Adt(..) if debug && result_parts(self.tcx, ty).is_some() => {
                 self.fmt_debug_push_typed(buf, ty, value, lines)
             }
-            ty::Param(_) | ty::Tuple(..) if debug => self.fmt_debug_push_typed(buf, ty, value, lines),
+            ty::Param(_) | ty::Alias(..) | ty::Tuple(..) if debug => {
+                self.fmt_debug_push_typed(buf, ty, value, lines)
+            }
             ty::Slice(_) | ty::Array(..) if debug => self.fmt_debug_push_typed(buf, ty, value, lines),
             ty::Adt(..) if debug => {
                 if self.fmt_debug_sequence_element(ty).is_some()
@@ -4491,6 +4493,16 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         if let ty::Param(param) = ty.kind() {
             let debug = self.tcx.get_diagnostic_item(sym::Debug).ok_or("no Debug")?;
             if !self.caller_param_has_trait(param.index, debug) {
+                return Err("missing Debug bound".into());
+            }
+            self.propagated_refs.borrow_mut().push(ty::TraitRef::new(self.tcx, debug, [ty]));
+            let witness = crate::types::trait_name(self.tcx, debug);
+            lines.push(format!("{buf}.push({witness}.debug_text({value}))"));
+            return Ok(());
+        }
+        if matches!(ty.kind(), ty::Alias(..)) {
+            let debug = self.tcx.get_diagnostic_item(sym::Debug).ok_or("no Debug")?;
+            if !self.trait_bound_proven(debug, ty) {
                 return Err("missing Debug bound".into());
             }
             self.propagated_refs.borrow_mut().push(ty::TraitRef::new(self.tcx, debug, [ty]));

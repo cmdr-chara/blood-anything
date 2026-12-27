@@ -13189,7 +13189,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.check.expr_ty(buffer).ty_adt_def()
                 .is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::String))
             && let Some((tokens, ctors, values)) = self.fmt_parse_write(template)
-            && values.values.iter().all(|v| self.check.expr_ty(v).peel_refs().is_integral())
+            && values.values.iter().all(|v| {
+                let ty = self.check.expr_ty(v).peel_refs();
+                ty.is_integral()
+                    || ty.is_bool()
+                    || ty.is_str()
+                    || matches!(ty.kind(), ty::Char | ty::Float(..))
+                    || ty.ty_adt_def().is_some_and(|def| {
+                        tcx.is_lang_item(def.did(), LangItem::String)
+                    })
+            })
         {
             let buf = self.expr(buffer)?;
             let mut lines = Vec::new();

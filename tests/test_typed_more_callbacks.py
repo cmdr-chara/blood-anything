@@ -359,7 +359,16 @@ pub fn append(x: u32) -> String {
     let mut out = String::from("a");
     let n: u8 = TryInto::try_into(x).unwrap();
     write!(out, "{n:02X}/{n:04b}").unwrap();
+    write!(out, "|{}", "xy".repeat(2)).unwrap();
     out
+}
+pub struct Failing;
+impl core::fmt::Display for Failing {
+    fn fmt(&self, _: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { Err(core::fmt::Error) }
+}
+pub fn failing_display() {
+    let mut out = String::new();
+    write!(out, "{}", Failing).unwrap();
 }
 pub struct Reject;
 impl Write for Reject {
@@ -371,13 +380,14 @@ pub fn rejected(x: u32) {
 }
 """, direct="""namespace baport
 test "format an integer twice into a nonempty string" {
-    assert append(10) == "a0A/1010"
-    assert append(255) == "aFF/11111111"
+    assert append(10) == "a0A/1010|xyxy"
+    assert append(255) == "aFF/11111111|xyxy"
 }
 """)
         functions = {f["name"]: f for f in report["functions"]}
         self.assertIsNone(functions["append"]["todo"])
         self.assertIsNotNone(functions["rejected"]["todo"])
+        self.assertIsNotNone(functions["failing_display"]["todo"])
 
     def test_foreign_math_uses_symbol_and_signature(self):
         report = self.translate(r"""
