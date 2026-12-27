@@ -2465,6 +2465,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let ty::Tuple(fields) = ty.kind() {
             return !fields.is_empty() && fields.iter().all(|field| self.blood_ordered(field));
         }
+        // Shared references order through their referent. The vector
+        // representation snapshots immutable referent data, so recursively
+        // use exactly the ordering of that data rather than the pointer.
+        if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
+            && self.program.types.snapshot_cloneable_data(*inner)
+        {
+            return self.blood_ordered(*inner);
+        }
         matches!(ty.kind(), ty::Param(p)
             if self.program.functions[&self.key].ordered.contains(&p.index))
             || ty.is_integral()
@@ -15079,7 +15087,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if string
             && matches!(
                 name,
-                "push" | "push_str" | "insert" | "insert_str" | "replace_range"
+                "push" | "push_str" | "insert" | "insert_str" | "replace_range" | "remove"
             )
             && tcx.crate_name(id.krate).as_str() == "alloc"
             && tcx.trait_of_assoc(id).is_none()
@@ -17684,6 +17692,27 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             return Err("string edit requires a direct receiver".into());
         };
+        if name == "remove" {
+            let [at] = args else {
+                return Err("string remove arguments".into());
+            };
+            let index = self.unique_local(format!("baRemoveIndex{}", at.hir_id.local_id.as_u32()));
+            let width = self.unique_local(format!("baRemoveWidth{}", at.hir_id.local_id.as_u32()));
+            let scalar = self.unique_local(format!("baRemoveScalar{}", at.hir_id.local_id.as_u32()));
+            lines.push(format!("let {index}: u64 = {}", self.expr(at)?));
+            lines.push(format!(
+                "assert {index} < {recv}.len() && std.text.is_char_boundary({recv}, {index})"
+            ));
+            lines.push(format!("let {scalar}: u32 = std.text.scalar_at({recv}, {index})"));
+            lines.push(format!(
+                "let {width}: u64 = if {scalar} < 128u32 {{ 1u64 }} else if {scalar} < 2048u32 {{ 2u64 }} else if {scalar} < 65536u32 {{ 3u64 }} else {{ 4u64 }}"
+            ));
+            lines.push(format!(
+                "{recv} = std.text.concat({recv}[0..{index}], {recv}[{index} + {width}..{recv}.len()])"
+            ));
+            lines.push(format!("{scalar}"));
+            return Ok(block(&lines));
+        }
         let (bounds, item) = match args {
             [item] => (None, item),
             [range, item] if name == "replace_range" => {

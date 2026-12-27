@@ -3411,10 +3411,27 @@ impl<'tcx> Lower<'_, 'tcx> {
                             E::MethodCall(method, _, [], _)
                                 if method.ident.name.as_str() == "chars"
                         );
+                        // Splitting immutable text into whitespace-separated
+                        // pieces is finite and has no per-item effects. Since
+                        // SplitWhitespace is double-ended, materializing those
+                        // pieces before reversing preserves the pull order.
+                        let direct_split_whitespace = matches!(
+                            recv.kind,
+                            E::MethodCall(method, _, [], _)
+                                if method.ident.name.as_str() == "split_whitespace"
+                        ) && self
+                            .check
+                            .type_dependent_def_id(recv.hir_id)
+                            .is_some_and(|split| {
+                                !split.is_local()
+                                    && self.tcx.crate_name(split.krate).as_str() == "core"
+                                    && self.tcx.trait_of_assoc(split).is_none()
+                            });
                         let reverse_source = self.order_local_source(reverse_input);
                         if (!indexable
                             && !reversible_range
                             && !direct_chars
+                            && !direct_split_whitespace
                             && reverse_source.is_none())
                             || source.starts_with("mut ")
                         {
