@@ -5152,20 +5152,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(&index) = self.program.functions[&self.key].virtual_calls.get(&e.hir_id) {
             return self.bound_callback(index, args);
         }
-        if let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() {
-            let panic_entry = self.tcx.is_lang_item(id, LangItem::PanicDisplay)
-                || self.tcx.is_lang_item(id, LangItem::PanicFmt)
-                || self.tcx.is_lang_item(id, LangItem::ConstPanicFmt);
-            if panic_entry
-                && self.check.expr_ty(e).is_never()
-                && mir_inline::strict_hir_panics_proven(self)
-            {
-                // These entries never return. Only formatting payloads whose
-                // construction and implementations rustc proves inert may be
-                // discarded with the panic message.
-                return Ok("assert false".into());
-            }
-        }
         if let E::Path(ref path) = fun.kind
             && let Res::Local(key) = self.check.qpath_res(path, fun.hir_id)
             && let Some(&closure) = self.local_closures.get(&key)
@@ -6104,10 +6090,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             while let E::AddrOf(_, _, inner) = value.kind {
                 value = inner;
             }
-            if !matches!(
-                self.check.expr_ty_adjusted(value).peel_refs().kind(),
-                ty::Str
-            ) {
+            if !self.inert_format_data(self.check.expr_ty_adjusted(value), false) {
                 return Err("panic display payload".into());
             }
             let name = self.unique_local(format!("baPanicDisp{}", e.hir_id.local_id.as_u32()));
@@ -9832,43 +9815,72 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
+    fn inert_format_data(&self, ty: Ty<'tcx>, debug: bool) -> bool {
+        let ty = ty.peel_refs();
+        let string = ty
+            .ty_adt_def()
+            .is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::String));
+        if ty.is_primitive() || ty.is_str() || string {
+            return true;
+        }
+        if let ty::Tuple(fields) = ty.kind() {
+            return fields
+                .iter()
+                .all(|field| self.inert_format_data(field, debug));
+        }
+        debug && crate::program::inert_debug_format(self.tcx, self.id, ty).is_some()
+    }
+
+    // Extract the captured expressions of a panic formatting payload together
+    // with the formatting constructor chosen by rustc. The expressions are
+    // still lowered before the trap, so effects and an earlier panic in the
+    // payload keep Rust's order; only the final formatting implementation has
+    // to be inert.
     fn scalar_format_args<'a>(&self, message: &'a Expr<'tcx>) -> Option<Vec<&'a Expr<'tcx>>> {
         let E::Block(args, None) = message.kind else {
             return None;
         };
-        let [inputs, _] = args.stmts else {
+        let [inputs, constructors] = args.stmts else {
             return None;
         };
-        let StmtKind::Let(local) = inputs.kind else {
+        let StmtKind::Let(inputs_local) = inputs.kind else {
             return None;
         };
-        let tuple = local.init?;
+        let StmtKind::Let(constructors_local) = constructors.kind else {
+            return None;
+        };
+        let tuple = inputs_local.init?;
+        let constructor_array = constructors_local.init?;
         let E::Tup(values) = tuple.kind else {
             return None;
         };
-        if values.is_empty() {
+        let E::Array(constructor_calls) = constructor_array.kind else {
+            return None;
+        };
+        if values.is_empty() || values.len() != constructor_calls.len() {
             return None;
         }
         values
             .iter()
-            .map(|arg| {
+            .zip(constructor_calls)
+            .map(|(arg, constructor_call)| {
+                let E::Call(constructor, [_]) = constructor_call.kind else {
+                    return None;
+                };
+                let ty::FnDef(constructor_id, _) = *self.check.expr_ty(constructor).kind() else {
+                    return None;
+                };
+                let debug = match self.tcx.item_name(constructor_id).as_str() {
+                    "new_display" => false,
+                    "new_debug" => true,
+                    _ => return None,
+                };
                 let mut value = arg;
                 while let E::AddrOf(_, _, inner) = value.kind {
                     value = inner;
                 }
-                let ty = self.check.expr_ty(value).peel_refs();
-                fn format_data(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
-                    let string = ty
-                        .ty_adt_def()
-                        .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String));
-                    ty.is_primitive()
-                        || ty.is_str()
-                        || string
-                        || matches!(ty.kind(), ty::Tuple(fields) if fields.iter().all(|field| {
-                            format_data(tcx, field)
-                        }))
-                }
-                format_data(self.tcx, ty).then_some(value)
+                let ty = self.check.expr_ty(value);
+                self.inert_format_data(ty, debug).then_some(value)
             })
             .collect()
     }

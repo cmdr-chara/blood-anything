@@ -55,8 +55,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static DISPLAYS: AtomicU64 = AtomicU64::new(0);
 static DROPS: AtomicU64 = AtomicU64::new(0);
 
+#[inline(never)]
+pub fn bump(calls: &mut u64) -> u32 {
+    *calls += 1;
+    *calls as u32
+}
 pub fn effectful(calls: &mut u64) -> u8 {
     panic!("{}", { *calls += 1; 42 })
+}
+pub fn direct_bump(calls: &mut u64) -> u8 {
+    panic!("{}", bump(calls))
+}
+pub fn prefix_bump(calls: &mut u64, x: u32) -> u8 {
+    panic!("prefix {}", { bump(calls); x })
+}
+pub fn zero_divisor(x: u32) -> u8 {
+    panic!("{}", 100u32 / x)
+}
+pub fn closure_mixed(calls: &mut u64, mode: bool) -> u8 {
+    let mut f = || { *calls += 1; panic!("closure {}", 7u32) };
+    if mode { panic!("ok {}", 3u32) } else { f() }
 }
 
 pub struct Custom;
@@ -91,6 +109,13 @@ fn main() {
     let mut calls = 0;
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| effectful(&mut calls))).is_err();
     println!("effectful {} {}", panicked, calls);
+    let mut direct_calls = 0;
+    let direct_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| direct_bump(&mut direct_calls))).is_err();
+    println!("direct {} {}", direct_panicked, direct_calls);
+    let mut prefix_calls = 0;
+    let prefix_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prefix_bump(&mut prefix_calls, 9))).is_err();
+    println!("prefix {} {}", prefix_panicked, prefix_calls);
+    println!("zero_divisor {}", std::panic::catch_unwind(|| zero_divisor(0)).is_err());
     println!("custom {} {}", std::panic::catch_unwind(|| custom_display()).is_err(), DISPLAYS.load(Ordering::SeqCst));
     println!("drop {} {}", std::panic::catch_unwind(|| drop_payload()).is_err(), DROPS.load(Ordering::SeqCst));
     let mut nested_calls = 0;
@@ -223,6 +248,9 @@ test "panic generic" { let _ = generic_checked<u8>(7u8, false) }
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
             rows = dict(line.split(maxsplit=1) for line in subprocess.check_output([binary], text=True).splitlines())
             self.assertEqual(rows["effectful"], "true 1")
+            self.assertEqual(rows["direct"], "true 1")
+            self.assertEqual(rows["prefix"], "true 1")
+            self.assertEqual(rows["zero_divisor"], "true")
             self.assertEqual(rows["custom"], "true 1")
             self.assertEqual(rows["drop"], "true 1")
             self.assertEqual(rows["nested"], "true 1")
@@ -232,11 +260,33 @@ test "panic generic" { let _ = generic_checked<u8>(7u8, false) }
             self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["rust"]: item for item in report["functions"]}
-            for rust in ["effectful", "custom_display", "drop_payload", "nested_effect"]:
+            for rust in ["effectful", "direct_bump", "prefix_bump", "zero_divisor", "nested_effect"]:
+                self.assertIsNone(items[rust]["todo"], rust)
+            for rust in ["custom_display", "drop_payload", "closure_mixed"]:
                 self.assertIsNotNone(items[rust]["todo"], rust)
-            self.assertEqual(items["effectful"]["todo"], "panic display payload")
             self.assertEqual(items["custom_display"]["todo"], "panic display payload")
-            self.assertEqual(items["nested_effect"]["todo"], "panic display payload")
+
+            blood = (port / "port.blood").read_text()
+            effect_pos = blood.index("pub fn effectful")
+            self.assertLess(blood.index("calls +=", effect_pos), blood.index("assert false", effect_pos))
+            direct_pos = blood.index("pub fn direct_bump")
+            self.assertLess(blood.index("bump(mut calls)", direct_pos), blood.index("assert false", direct_pos))
+            prefix_pos = blood.index("pub fn prefix_bump")
+            self.assertLess(blood.index("bump(mut calls)", prefix_pos), blood.index("assert false", prefix_pos))
+            nested_pos = blood.index("pub fn nested_effect")
+            self.assertLess(blood.index("inner_effect(mut calls)", nested_pos), blood.index("assert false", nested_pos))
+
+            (port / "ordered_negative.blood").write_text('''namespace baport
+test "division happens before panic" { let _ = zero_divisor(0u32) }
+test "direct bump panic" { let calls = 0u64; let _ = direct_bump(mut calls) }
+test "prefix bump panic" { let calls = 0u64; let _ = prefix_bump(mut calls, 9u32) }
+''')
+            negative = blood_test(port, "ordered_negative.blood", root / "ordered-db")
+            self.assertNotEqual(negative.returncode, 0)
+            output = negative.stdout + negative.stderr
+            self.assertIn("listed=0 picked=3 executed=3 passed=0 failed=3 skipped=0 refused=0", output)
+            self.assertEqual(output.count("blood trap: division_by_zero"), 1)
+            self.assertEqual(output.count("blood trap: assertion_failed"), 2)
 
     @unittest.skipUnless((IMAGE / "Cargo.toml").is_file(), "requires pinned image checkout")
     def test_real_image_rect_assert_and_panic(self):
