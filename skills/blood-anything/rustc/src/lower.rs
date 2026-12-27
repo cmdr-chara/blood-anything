@@ -8810,6 +8810,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         && matches!(local.pat.kind, PatKind::Binding(hir::BindingMode::MUT, ..))
                         && !crate::types::nested_shared_str(ty)
                         && !crate::types::shared_slice(ty)
+                        && !matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not)
+                            if self.program.types.snapshot_cloneable_data(*inner))
                     {
                         return Err("reassignable reference".into());
                     }
@@ -8930,6 +8932,27 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             },
                         }
                     };
+                    // A reassigned shared reference cannot reuse its first
+                    // referent as storage in Blood: rebinding only changes
+                    // which immutable value the Rust binding names. For
+                    // snapshot-cloneable data, materialize that first value in
+                    // the binding itself so later rebinding cannot write a
+                    // borrowed parameter or owner.
+                    if local.init.is_some()
+                        && let PatKind::Binding(hir::BindingMode::MUT, key, _, None) = local.pat.kind
+                        && matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not)
+                            if self.program.types.snapshot_cloneable_data(*inner))
+                        && !crate::types::shared_slice(ty)
+                        && !crate::types::shared_str(ty)
+                        && local.els.is_none()
+                    {
+                        let local_ty = self.program.types.signature_type(ty)?;
+                        lines.push(format!(
+                            "let {}: {local_ty} = ({value}).clone()",
+                            self.local_name(key)
+                        ));
+                        continue;
+                    }
                     // Reuse the original place for shared aliases, especially
                     // Cell and structs containing Cell. Copying loses writes.
                     if let Some(init) = local.init

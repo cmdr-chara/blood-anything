@@ -67,9 +67,11 @@ pub fn text_pair_key(xs: &mut [u64]) {
 '''
 
 NESTED_SLICE = r'''
-pub fn rebind_slice<'a>(first: &'a [u8], second: &'a [u8]) -> usize {
+pub fn rebind_slice<'a>(first: &'a [u8], second: &'a [u8], pick: bool) -> usize {
     let mut cur = &first;
-    cur = &second;
+    if pick {
+        cur = &second;
+    }
     cur.len()
 }
 '''
@@ -131,14 +133,46 @@ test "tuple keys and nested str rebinding" {
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
 
-    def test_unsupported_nested_key_and_slice_reference_stay_todo(self):
+    def test_unsupported_nested_key_stays_todo_and_slice_reference_matches_rust(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            for name, source in [("textpair", TEXT_PAIR_KEY), ("nestedslice", NESTED_SLICE)]:
-                port = self.translate(root, source, name)
-                report = json.loads((port / "translation.json").read_text())
-                item = report["functions"][0]
-                self.assertIsNotNone(item["todo"], item)
+            oracle = root / "nestedslice-oracle.rs"
+            oracle.write_text(NESTED_SLICE + r'''
+fn main() {
+    assert_eq!(rebind_slice(&[1, 2], &[3], false), 2);
+    assert_eq!(rebind_slice(&[1, 2], &[3], true), 1);
+}
+''')
+            subprocess.run(
+                ["rustc", "+" + TOOLCHAIN, "--edition", "2024", oracle, "-o", root / "oracle-bin"],
+                check=True,
+            )
+            subprocess.run([root / "oracle-bin"], check=True)
+
+            textpair = self.translate(root, TEXT_PAIR_KEY, "textpair")
+            report = json.loads((textpair / "translation.json").read_text())
+            self.assertIsNotNone(report["functions"][0]["todo"], report["functions"][0])
+
+            port = self.translate(root, NESTED_SLICE, "nestedslice")
+            report = json.loads((port / "translation.json").read_text())
+            self.assertIsNone(report["functions"][0]["todo"], report["functions"][0])
+            (port / "nested_slice_test.blood").write_text("""namespace baport
+test "nested slice reference rebinding" {
+    assert rebind_slice([1u8, 2u8], [3u8], false) == 2
+    assert rebind_slice([1u8, 2u8], [3u8], true) == 1
+}
+""")
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            native = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "nested-native.db", "nested_slice_test.blood"],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("executed=1 passed=1 failed=0", native.stdout + native.stderr)
+            self.assertIn("refused=0", native.stdout + native.stderr)
 
 
 if __name__ == "__main__":
