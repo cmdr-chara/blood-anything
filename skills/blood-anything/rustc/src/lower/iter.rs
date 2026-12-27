@@ -3962,6 +3962,58 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(block(&setup));
             }
         }
+        // The core &mut I fold forwards through try_fold. On a local
+        // iterator with both by_ref and try_fold inherited from Iterator,
+        // the default consumes next() until the first None. Reborrow the
+        // same iterator and callback, preserving their states across folds.
+        if let ("fold", [init, callback]) = (name, args)
+            && self.iterator_method(e, "fold")
+            && let E::MethodCall(_, base, [], _) = recv.kind
+            && self.iterator_method(recv, "by_ref")
+            && let Some(by_ref) = self.check.type_dependent_def_id(recv.hir_id)
+            && let Some(owner) = self.tcx.lang_items().iterator_trait()
+            && let iterator = self.check.expr_ty(base)
+            && iterator.ty_adt_def().is_some_and(|def| def.did().is_local())
+            && matches!(self.check.expr_ty(recv).kind(),
+                ty::Ref(_, inner, hir::Mutability::Mut) if *inner == iterator)
+            && self.check.node_args(e.hir_id).type_at(0) == self.check.expr_ty(recv)
+            && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, callee) = callback.kind
+            && let ty::Param(param) = self.check.expr_ty(callee).kind()
+            && self.program.functions[&self.key].callables.contains_key(&param.index)
+            && self.expr_local(callee).is_some()
+            && self.expr_local(base).is_some()
+            && self.expr_local(init).is_some()
+            && self.check.expr_ty(init) == self.check.expr_ty(e)
+            && self.check.expr_adjustments(init).is_empty()
+        {
+            let tcx = self.tcx;
+            let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            let by_ref_site = self.check.node_args(recv.hir_id);
+            if by_ref_site.type_at(0) != iterator
+                || !ty::Instance::try_resolve(tcx, env, by_ref, by_ref_site)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|instance| instance.def_id() == by_ref)
+                || traits::iterator_try_fold_overridden(tcx, env, owner, iterator)
+            {
+                return Err("borrowed iterator override".into());
+            }
+            let next = tcx.lang_items().get(crate::LangItem::IteratorNext)
+                .ok_or("missing iterator next")?;
+            let (target, types) = self.resolved(next, tcx.mk_args(&[iterator.into()]));
+            if !target.is_local() || track_caller(tcx, target) {
+                return Err("borrowed iterator next".into());
+            }
+            let key = self.call_key(target, types)?;
+            let next = self.invoke_instantiated(key, &[base], None, Some(types), None, None)?;
+            let initial = self.value(init)?;
+            let output = self.ty(self.check.expr_ty(e))?;
+            let update = self.iterator_callback(callback, &[&acc, &binder], &mut setup)?;
+            setup.push(format!("let {acc}: {output} = {initial}"));
+            setup.push(format!("while {next} is .Some({binder}) {{ {acc} = {update} }}"));
+            setup.push(acc);
+            return Ok(block(&setup));
+        }
         if let ("for_each", [callback]) = (name, args)
             && matches!(recv.kind, E::Path(_))
             && let ty::Param(param) = self.check.expr_ty(recv).peel_refs().kind()

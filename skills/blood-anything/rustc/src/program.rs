@@ -464,8 +464,9 @@ pub fn lower_hex_fmt(tcx: TyCtxt<'_>) -> Option<DefId> {
         .map(|item| item.def_id)
 }
 
-// Describe a parameter bounded only by Fn with scalar inputs and a Copy result.
+// Describe the Blood function type and which arguments the callback owns.
 fn callable<'tcx>(
+    function: &Function<'tcx>,
     types: &Types<'tcx>,
     id: DefId,
     param: &ty::GenericParamDef,
@@ -578,6 +579,20 @@ fn callable<'tcx>(
                     def_id,
                 ));
             }
+        }
+        // An owned vector is passed by move. Its element can refer to
+        // the associated type of an earlier parameter whose witness was
+        // already built, even before the full signature is in scope.
+        if let ty::Adt(def, args) = ty.kind()
+            && tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+            && types.global_allocator(args)
+            && let ty::Alias(_, alias) = args.type_at(0).kind()
+            && let ty::AliasTyKind::Projection { def_id } = alias.kind
+            && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)
+            && let ty::Param(owner) = alias.args.type_at(0).kind()
+            && function.traits.contains(&(tcx.parent(def_id), owner.index))
+        {
+            return function.blood_with_current_projections(types, ty);
         }
         types.blood(ty)
     };
@@ -2623,7 +2638,7 @@ impl<'tcx> Function<'tcx> {
                     }) => (),
                 ty::GenericParamDefKind::Type { .. }
                     if callable_parameter(tcx, body, sig, param.index)
-                        && let Some(callable) = callable(types, id, param)? =>
+                        && let Some(callable) = callable(self, types, id, param)? =>
                 {
                     self.callables.insert(param.index, callable);
                 }

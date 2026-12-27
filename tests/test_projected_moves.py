@@ -508,6 +508,111 @@ test "forward a generic method over a nested shared source" {
 """
 
 
+BORROWED_FOLD = r"""
+pub struct Steps { pub left: u32 }
+pub struct Cursor { pub n: u32 }
+impl Iterator for Steps {
+    type Item = Cursor;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.left == 0 { return None; }
+        self.left -= 1;
+        Some(Cursor { n: self.left })
+    }
+}
+pub fn twice<B, F>(mut it: Steps, mut init: B, mut f: F) -> B
+where F: FnMut(B, Cursor) -> B {
+    init = it.by_ref().fold(init, &mut f);
+    it.left = 2;
+    it.by_ref().fold(init, &mut f)
+}
+pub fn use_it(it: Steps) -> u32 {
+    twice(it, 0u32, |n, x| n * 10 + x.n)
+}
+pub struct Bad { pub left: u32 }
+impl Iterator for Bad {
+    type Item = Cursor;
+    fn next(&mut self) -> Option<Self::Item> { None }
+    fn by_ref(&mut self) -> &mut Self { panic!() }
+}
+pub fn reject<B, F>(mut it: Bad, init: B, mut f: F) -> B
+where F: FnMut(B, Cursor) -> B {
+    it.by_ref().fold(init, &mut f)
+}
+pub struct Shortcut;
+impl Iterator for Shortcut {
+    type Item = Cursor;
+    fn next(&mut self) -> Option<Self::Item> { None }
+    fn try_fold<B, F, R>(&mut self, _: B, _: F) -> R { panic!() }
+}
+pub fn shortcut<B, F>(mut it: Shortcut, init: B, mut f: F) -> B
+where F: FnMut(B, Cursor) -> B {
+    it.by_ref().fold(init, &mut f)
+}
+pub struct Rows<I: Iterator> { pub source: I }
+impl<I: Iterator> Iterator for Rows<I> {
+    type Item = Vec<I::Item>;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.source.next() {
+            Some(value) => Some(vec![value]),
+            None => None,
+        }
+    }
+}
+pub fn rows<I: Iterator, B, F>(mut it: Rows<I>, init: B, mut f: F) -> B
+where F: FnMut(B, Vec<I::Item>) -> B {
+    it.by_ref().fold(init, &mut f)
+}
+pub fn counted(it: Rows<Steps>) -> u32 {
+    rows(it, 0u32, |n, x| n * 10 + x[0].n)
+}
+pub struct Guard;
+impl Drop for Guard { fn drop(&mut self) { panic!() } }
+pub fn drops(it: Steps, init: Guard) -> Guard {
+    twice(it, init, |a, _| a)
+}
+"""
+
+FOLD_ORACLE = """
+fn main() {
+    let out = twice(Steps { left: 3 }, Cursor { n: 0 }, |a, x| Cursor { n: a.n * 10 + x.n });
+    assert_eq!(out.n, 21010);
+    assert_eq!(use_it(Steps { left: 3 }), 21010);
+    assert_eq!(use_it(Steps { left: 0 }), 10);
+    let rows = Rows { source: Steps { left: 3 } };
+    assert_eq!(counted(rows), 210);
+    assert!(std::panic::catch_unwind(|| reject(Bad { left: 1 }, 0, |a, _| a)).is_err());
+    assert!(std::panic::catch_unwind(|| shortcut(Shortcut, 0, |a, _| a)).is_err());
+    assert!(std::panic::catch_unwind(|| drop(drops(Steps { left: 2 }, Guard))).is_err());
+}
+"""
+
+FOLD_DIRECT = """
+namespace baport
+test "move each cursor and accumulator across repeated borrows" {
+    let it = Steps { left: 3 }
+    let a = Cursor { n: 0 }
+    let out = twice<Cursor>(move it, move a, { (move n: Cursor, move x: Cursor) -> Cursor =>
+        Cursor { n: n.n * 10 + x.n }
+    })
+    assert out.n == 21010
+    assert use_it(move Steps { left: 3 }) == 21010
+    assert use_it(move Steps { left: 0 }) == 10
+}
+test "forward an owned vector of associated items" {
+    let a = Rows<Steps> { source: Steps { left: 3 } }
+    let b = Rows<Steps> { source: Steps { left: 3 } }
+    let c = Rows<Steps> { source: Steps { left: 3 } }
+    assert Rows_I__next<Cursor, Steps>(mut a).is_some()
+    assert a.source.left == 2
+    let out = rows<Cursor, Steps, u32>(move b, move 0u32, {
+        (move n: u32, move x: Vec<Cursor>) -> u32 => n * 10 + x[0].n
+    })
+    assert out == 210
+    assert counted(move c) == 210
+}
+"""
+
+
 @unittest.skipUnless(
     shutil.which("rustup") and shutil.which("blood")
     and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
@@ -570,6 +675,13 @@ class ProjectedMoves(unittest.TestCase):
         )
         self.assertIn("BaMethod_Lookup_read.invoke(this.keys, this.table)", generated)
         self.assertRegex(generated, r"// TODO temporary .*shared method reborrow")
+
+    def test_reborrow_iterator_and_callback_for_fold(self):
+        generated = self.compare(BORROWED_FOLD, FOLD_ORACLE, FOLD_DIRECT, 2)
+        self.assertIn("move Vec<I_Item>", generated)
+        self.assertRegex(generated, r"// TODO reject .*borrowed iterator override")
+        self.assertRegex(generated, r"// TODO shortcut .*borrowed iterator override")
+        self.assertRegex(generated, r"// TODO drops .*Guard")
 
     def test_borrow_mut_dispatches_once_and_keeps_the_subslice(self):
         generated = self.compare(LOANS, LOAN_ORACLE, LOAN_DIRECT, 1)
