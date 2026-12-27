@@ -3655,6 +3655,8 @@ mod pz_zones;
 mod worldmap_probe;
 #[path = "pz_constructors.rs"]
 mod constructor_probe;
+#[path = "pz_vehicle_render.rs"]
+mod vehicle_render_probe;
 
 // Extract the private functions from the same checkout as the translation.
 include!("numeric.rs");
@@ -4292,6 +4294,7 @@ fn main() -> std::io::Result<()> {
     pz_zones::generate(output)?;
     worldmap_probe::generate(output)?;
     constructor_probe::generate(output)?;
+    vehicle_render_probe::generate(output)?;
     optional_vectors(output)?;
     cached_revision(output)?;
     indexed_loans(output)?;
