@@ -5948,6 +5948,34 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             setup.push(format!("while {condition} {}", block(&steps)));
             return Ok(block(&setup));
         }
+        // A reversed Enumerate over a slice keeps its original ordinals.
+        // Reborrow the local slice until the loop exits, then allow writes
+        // through the same mutable view. Step before break/continue.
+        if let E::MethodCall(_, enumerate, [], _) = source.kind
+            && self.iterator_method(source, "rev")
+            && let E::MethodCall(_, iter, [], _) = enumerate.kind
+            && self.iterator_method(enumerate, "enumerate")
+            && let E::MethodCall(_, place, [], _) = iter.kind
+            && let Some(method) = self.check.type_dependent_def_id(iter.hir_id)
+            && self.inherent_slice_method(method, &["iter"])
+            && self.expr_local(place).is_some()
+            && crate::types::mutable_slice(self.check.expr_ty(place))
+            && let ty::Slice(element) = self.check.expr_ty(place).peel_refs().kind()
+            && element.is_primitive()
+            && let PatKind::Tuple([index, item], dots) = field.pat.kind
+            && dots.as_opt_usize().is_none()
+            && let PatKind::Binding(hir::BindingMode::NONE, idx, _, None) = index.kind
+            && let PatKind::Binding(hir::BindingMode::NONE, value, _, None) = item.kind
+        {
+            let place = self.expr(place)?;
+            setup.push(format!("let {binder}: u64 = {place}.len()"));
+            self.bindings.insert(idx, binder.clone());
+            self.bindings.insert(value, format!("{place}[{binder}]"));
+            steps.push(format!("{binder} -= 1"));
+            steps.push(self.loop_body(head.hir_id, false, some.body)?);
+            setup.push(format!("while {binder} > 0 {}", block(&steps)));
+            return Ok(block(&setup));
+        }
         if let E::MethodCall(rev, inner, [], _) = source.kind
             && rev.ident.name.as_str() == "rev"
             && let E::MethodCall(iter, place, [], _) = inner.kind

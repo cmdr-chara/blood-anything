@@ -4496,7 +4496,8 @@ impl<'tcx> Program<'tcx> {
 
     fn concrete_local_witness_supported(&self, owner: DefId, actual: Ty<'tcx>) -> bool {
         let tcx = self.types.tcx;
-        if tcx.is_diagnostic_item(rustc_span::sym::Borrow, owner)
+        if (tcx.is_diagnostic_item(rustc_span::sym::Borrow, owner)
+            || tcx.is_diagnostic_item(rustc_span::sym::BorrowMut, owner))
             && let ty::Adt(def, args) = actual.kind()
             && tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
         {
@@ -7509,7 +7510,23 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 &operations,
             ));
         }
-        if tcx.is_diagnostic_item(rustc_span::sym::Borrow, id) {
+        let mutable_borrow = tcx.is_diagnostic_item(rustc_span::sym::BorrowMut, id);
+        if mutable_borrow {
+            // Blood propagates a mutable slice loan through a function
+            // with an explicit source. Binding a trait call directly
+            // would lose mutability. Dispatch exactly once per loan.
+            for op in operations.values() {
+                if !op.declaration.ends_with(" from { arg0 }") {
+                    continue;
+                }
+                definitions.push(format!(
+                    "fn baLoan_{name}_{method}<A: {name}>(mut input: A) -> {result} from {{ input }} {{ {name}.{method}(mut input) }}",
+                    method = op.name, result = op.result,
+                ));
+            }
+        }
+        if mutable_borrow || tcx.is_diagnostic_item(rustc_span::sym::Borrow, id) {
+            let mode = if mutable_borrow { "mut " } else { "" };
             let vectors: BTreeSet<_> = program.functions.values()
                 .filter(|f| f.todo.is_none())
                 .flat_map(|f| &f.concrete_witnesses)
@@ -7518,7 +7535,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 .collect();
             for vector in vectors {
                 let methods = operations.values().map(|op| {
-                    format!("fn {}(arg0: {vector}) -> {} {{ arg0[..] }}", op.name, op.result)
+                    format!("fn {}({mode}arg0: {vector}) -> {} {{ arg0[..] }}", op.name, op.result)
                 }).collect::<Vec<_>>();
                 definitions.push(format!(
                     "impl {name} for {vector} {{\n    {}\n}}",

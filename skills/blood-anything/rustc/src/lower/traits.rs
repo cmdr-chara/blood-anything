@@ -2180,6 +2180,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         // a concrete implementor normalizes to the concrete error type; only
         // genuinely parametric projections survive normalization.
         let normalized_output = normalize(sig.output());
+        let slice_loan = tcx.is_diagnostic_item(rustc_span::sym::BorrowMut, owner)
+            && owner == tr
+            && projection.is_none()
+            && crate::types::mutable_slice(normalized_output)
+            && !normalized_output.has_non_region_param()
+            && matches!(sig.inputs(), [input] if matches!(input.kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)));
         let result = if let Some((value, error)) = result_parts(tcx, normalized_output) {
             let own = normalized_signature(tcx, self.key)?;
             // Projection aliases print distinct inherent/opaque markers even
@@ -2258,7 +2265,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 )
             }
         } else {
-            if self.program.types.borrowed(normalized_output)
+            if !slice_loan && self.program.types.borrowed(normalized_output)
                 && !self.program.types.snapshot_ref(normalized_output)
                 && !self.program.types.snapshot_borrowed_output(normalized_output)
             {
@@ -2425,7 +2432,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice());
         let deref_view = tcx.lang_items().deref_trait() == Some(owner)
             && method_name == "deref";
-        let view_row = if shared_slice_output || deref_view {
+        let view_row = if slice_loan {
+            " from { arg0 }"
+        } else if shared_slice_output || deref_view {
             let [input] = declared.inputs() else {
                 return Err("ambiguous trait view provenance".into());
             };
@@ -2582,7 +2591,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             None
         };
         let mut call =
-            if let Some(implementor) = projection_implementor.or(static_implementor.clone()) {
+            if slice_loan {
+                format!("baLoan_{owner_name}_{name}({})", values.join(", "))
+            } else if let Some(implementor) = projection_implementor.or(static_implementor.clone()) {
                 format!("{owner_name}.{name}<{implementor}>({})", values.join(", "))
             } else {
                 format!("{owner_name}.{name}({})", values.join(", "))

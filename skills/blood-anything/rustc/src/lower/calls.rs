@@ -2137,6 +2137,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Check every bound on this rustc parameter after substitution.
     fn borrows_slice(
         &self,
+        owner: DefId,
         target: DefId,
         site: ty::GenericArgsRef<'tcx>,
         index: u32,
@@ -2148,7 +2149,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let Some(bound) = clause.as_trait_clause().map(|b| b.skip_binder()) else {
                 continue;
             };
-            if tcx.is_diagnostic_item(sym::Borrow, bound.def_id())
+            if bound.def_id() == owner
                 && matches!(bound.self_ty().kind(), ty::Param(p) if p.index == index)
             {
                 let target = ty::EarlyBinder::bind(tcx, bound.trait_ref.args.type_at(1))
@@ -2775,6 +2776,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 {
                     self.register_std_deref_impl(owner, actual);
                 }
+                if self.tcx.is_diagnostic_item(sym::BorrowMut, owner)
+                    && let ty::Adt(def, args) = actual.kind()
+                    && self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    && self.borrows_slice(owner, key.id, instantiation, index, args.type_at(0))
+                {
+                    self.concrete_witnesses.push((owner, actual));
+                }
             }
         }
         if key.args.is_none()
@@ -2834,11 +2842,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     continue;
                 }
                 if !owner.is_local() && (!local || self.tcx.is_lang_item(owner, LangItem::Clone)) {
-                    if self.tcx.is_diagnostic_item(sym::Borrow, owner)
+                    if (self.tcx.is_diagnostic_item(sym::Borrow, owner)
+                        || self.tcx.is_diagnostic_item(sym::BorrowMut, owner))
                         && let ty::Adt(def, vec_args) = actual.kind()
                         && self.tcx.is_diagnostic_item(sym::Vec, def.did())
                     {
-                        if !self.borrows_slice(key.id, instantiation, index, vec_args.type_at(0)) {
+                        if !self.borrows_slice(owner, key.id, instantiation, index, vec_args.type_at(0)) {
                             return Err("unsupported Vec borrow target".into());
                         }
                         self.concrete_witnesses.push((owner, actual));
@@ -10017,6 +10026,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         let name = name.as_str();
         if let Some(code) = self.clock_method(e, id, receiver, args)? {
             return Ok(code);
+        }
+        if tcx.trait_of_assoc(id).is_some_and(|tr| tcx.is_diagnostic_item(sym::BorrowMut, tr))
+            && let ty::Adt(def, args) = self.check.expr_ty(receiver).peel_refs().kind()
+            && tcx.is_diagnostic_item(sym::Vec, def.did())
+            && matches!(self.check.expr_ty(e).kind(), ty::Ref(_, target, hir::Mutability::Mut)
+                if *target == Ty::new_slice(tcx, args.type_at(0)))
+            && Self::builtin_read(&self.check, receiver)
+            && self.local_field_place(receiver)
+        {
+            self.helper("baVecLoan");
+            return Ok(format!("baVecLoan(mut {})", self.expr(receiver)?));
         }
         if self.inherent_slice_method(id, &["len", "is_empty"])
             && let Some(vector) = self.borrowed_vector(&self.check, receiver)

@@ -284,6 +284,80 @@ test "a getter reads the same field after mutation" {
 """
 
 
+LOANS = """
+use std::borrow::BorrowMut;
+pub fn advance<T: BorrowMut<[u32]>>(input: &mut T) -> usize {
+    let xs = input.borrow_mut();
+    let mut at = xs.len();
+    for (i, value) in xs.iter().enumerate().rev() {
+        if *value == 0 { continue }
+        at = i;
+        break;
+    }
+    if at < xs.len() { xs[at] -= 1 }
+    at
+}
+pub fn twice(input: &mut Vec<u32>) -> usize {
+    advance(input) * 10 + advance(input)
+}
+"""
+
+LOAN_ORACLE = """
+struct Tracked { calls: u32, data: Vec<u32> }
+impl std::borrow::Borrow<[u32]> for Tracked {
+    fn borrow(&self) -> &[u32] { &self.data[1..] }
+}
+impl BorrowMut<[u32]> for Tracked {
+    fn borrow_mut(&mut self) -> &mut [u32] {
+        self.calls += 1;
+        &mut self.data[1..]
+    }
+}
+fn main() {
+    let mut x = vec![2u32, 1, 1, 0];
+    assert_eq!(advance(&mut x), 2);
+    assert_eq!(advance::<Vec<u32>>(&mut x), 1);
+    assert_eq!(twice(&mut x), 0);
+    assert_eq!(x, vec![0; 4]);
+    assert_eq!(advance(&mut x), 4);
+    let mut y = Tracked { calls: 0, data: vec![4, 2, 1] };
+    assert_eq!(advance(&mut y), 1);
+    assert_eq!(y.calls, 1);
+    assert_eq!(y.data, vec![4, 2, 0]);
+    assert_eq!(advance(&mut y), 0);
+    assert_eq!(y.calls, 2);
+    assert_eq!(y.data, vec![4, 1, 0]);
+}
+"""
+
+LOAN_DIRECT = """
+namespace baport
+struct Tracked { calls: u32, data: Vec<u32> }
+impl BaTrait_std_borrow_BorrowMut for Tracked {
+    fn borrow_mut__u32_(mut arg0: Tracked) -> [u32] {
+        arg0.calls += 1
+        arg0.data[1..]
+    }
+}
+test "one mutable loan per call" {
+    let x: Vec<u32> = [2, 1, 1, 0]
+    assert advance<Vec<u32>>(mut x) == 2
+    assert advance__std__vec__Vec_u32_(mut x) == 1
+    assert twice(mut x) == 0
+    assert x[0] == 0
+    assert advance<Vec<u32>>(mut x) == 4
+    let y = Tracked { calls: 0, data: [4, 2, 1] }
+    assert advance<Tracked>(mut y) == 1
+    assert y.calls == 1
+    assert y.data[2] == 0
+    assert advance<Tracked>(mut y) == 0
+    assert y.calls == 2
+    assert y.data[1] == 1
+    assert y.data[0] == 4
+}
+"""
+
+
 @unittest.skipUnless(
     shutil.which("rustup") and shutil.which("blood")
     and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
@@ -334,6 +408,11 @@ class ProjectedMoves(unittest.TestCase):
         generated = self.compare(GETTERS, GETTER_ORACLE, GETTER_DIRECT, 1)
         self.assertIn("Counts_I__current<I>(x.info)", generated)
         self.assertRegex(generated, r"// TODO trap_call .*generic argument that moves")
+
+    def test_borrow_mut_dispatches_once_and_keeps_the_subslice(self):
+        generated = self.compare(LOANS, LOAN_ORACLE, LOAN_DIRECT, 1)
+        self.assertIn("impl BaTrait_std_borrow_BorrowMut for Vec<u32>", generated)
+        self.assertIn("baVecLoan(mut input)", generated)
 
 
 if __name__ == "__main__":

@@ -1164,6 +1164,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baReadText" => &[READ_TEXT],
         "baStableOrder" => &[STABLE_ORDER],
         "baRotate" => &[ROTATE],
+        "baVecLoan" => &["fn baVecLoan<T>(mut v: Vec<T>) -> [T] from { v } { v[..] }"],
         "baApplyOrder" => &[APPLY_ORDER],
         "baTrim" => &[WHITESPACE, CHAR_WIDTH, TRIM_START, TRIM_END, TRIM],
         "baTrimBy" => &[CHAR_WIDTH, TRIM_BY],
