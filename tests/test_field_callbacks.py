@@ -83,9 +83,6 @@ impl<F> Mapper<F> {
     }
 }
 
-pub fn once<F: FnOnce(i32) -> i32>(m: Mapper<F>) -> i32 {
-    (m.0)(3)
-}
 pub fn temporary<F: FnMut(i32) -> i32>(f: F) -> i32 {
     (Mapper(f).0)(1)
 }
@@ -335,6 +332,174 @@ test "copy callback result, dispatch Default and preserve implicit Copy" {
 """
 
 
+OWNER_SOURCE = r"""
+pub struct Mapper<F>(pub F);
+pub fn once<F: FnOnce(i32) -> i32>(m: Mapper<F>) -> i32 {
+    (m.0)(3)
+}
+pub fn once_call(m: Mapper<fn(i32) -> i32>) -> i32 {
+    once(m)
+}
+pub fn temporary<F: FnMut(i32) -> i32 + Copy>(f: F) -> i32 {
+    (Mapper(f).0)(1)
+}
+pub fn temp_call(f: fn(i32) -> i32) -> i32 {
+    temporary(f)
+}
+pub fn consume<F: FnOnce(i32) -> i32>(f: F) -> i32 {
+    (Mapper(f).0)(4)
+}
+pub fn relay<F: FnOnce(i32) -> i32>(m: Mapper<F>) -> i32 {
+    once(m)
+}
+pub struct Action<F> {
+    pub apply: F,
+}
+pub fn order<F: FnMut(i32) -> i32 + Copy>(f: F, trace: &mut i32) -> i32 {
+    (Action {
+        apply: {
+            *trace += 1;
+            f
+        },
+    }
+    .apply)({
+        *trace *= 3;
+        *trace
+    })
+}
+pub fn maker<F: Copy>(f: F, trace: &mut i32) -> Action<F> {
+    *trace += 1;
+    Action { apply: f }
+}
+pub fn order_call<F: FnMut(i32) -> i32 + Copy>(f: F, trace: &mut i32) -> i32 {
+    (maker(f, trace).apply)({
+        *trace *= 3;
+        *trace
+    })
+}
+pub fn guard<F: FnOnce(i32) -> i32>(m: Mapper<F>, v: &[i32]) -> i32 {
+    (m.0)(v[0])
+}
+pub fn twocalls<F: FnOnce(i32) -> i32 + Copy>(m: Mapper<F>) -> i32 {
+    (m.0)(1) + (m.0)(2)
+}
+pub fn affine<F: FnOnce(Vec<i32>) -> Vec<i32>>(m: Mapper<F>, arg: Vec<i32>) -> Vec<i32> {
+    (m.0)(arg)
+}
+pub struct Owns<F> {
+    pub f: F,
+    pub extra: Vec<i32>,
+}
+pub fn extra<F: FnOnce(i32) -> i32>(m: Owns<F>) -> i32 {
+    (m.f)(8)
+}
+pub fn drop_temp<F: FnMut(i32) -> i32>(f: F) -> i32 {
+    (Mapper(f).0)(1)
+}
+pub fn borrowed<F: FnOnce(i32) -> i32 + Copy>(m: &Mapper<F>) -> i32 {
+    (m.0)(1)
+}
+pub fn return_ref<'a, F: FnOnce(&'a i32) -> &'a i32>(m: Mapper<F>, v: &'a i32) -> &'a i32 {
+    (m.0)(v)
+}
+pub fn shared<F: Fn(i32) -> i32 + Copy>(f: F) -> i32 {
+    (Mapper(f).0)(2)
+}
+pub struct Guarded<F>(pub F);
+impl<F> Drop for Guarded<F> {
+    fn drop(&mut self) {}
+}
+pub fn dtor<F: FnMut(i32) -> i32 + Copy>(f: F) -> i32 {
+    (Guarded(f).0)(1)
+}
+"""
+
+OWNER_ORACLE = r"""
+fn main() {
+    let data = vec![2, 7];
+    let m = Mapper(move |x| {
+        drop(data);
+        x + 1
+    });
+    assert_eq!(once(m), 4);
+    let data = vec![2, 7];
+    assert_eq!(
+        consume(move |x| {
+            let y = data[1];
+            drop(data);
+            x + y
+        }),
+        11
+    );
+    assert_eq!(relay(Mapper(|x| 11 - x)), 8);
+    assert_eq!(once_call(Mapper(|x| x * 5)), 15);
+    assert_eq!(temp_call(|x| x - 5), -4);
+    let mut count = 10;
+    let f = move |x: i32| {
+        count += x;
+        count
+    };
+    assert_eq!(temporary(f), 11);
+    let mut trace = 1;
+    assert_eq!(order(f, &mut trace), 16);
+    assert_eq!(trace, 6);
+    assert_eq!(order_call(f, &mut trace), 31);
+    assert_eq!(trace, 21);
+    assert_eq!(shared(|x| x + 10), 12);
+    let payload = vec![4];
+    let finish = Mapper(move |xs: Vec<i32>| vec![xs[0], payload.into_iter().next().unwrap()]);
+    assert_eq!(affine(finish, vec![8]), vec![8, 4]);
+    assert_eq!(twocalls(Mapper(|x| x + 1)), 5);
+}
+"""
+
+OWNER_NATIVE = r"""
+@derive(Copy)
+pub struct Step { n:i32 }
+impl BaFnMutV<i32,i32> for Step {
+    fn invoke(mut this: Self, move x: i32) -> i32 { this.n += x; this.n }
+}
+fn minusFive(x:i32) -> i32 { x - 5 }
+test "temp calls" {
+    assert temporary<Step>(move Step { n:10 }) == 11
+    let trace = 1i32
+    assert order<Step>(move Step { n:10 }, mut trace) == 16
+    assert trace == 6
+    assert order_call<Step>(move Step { n:10 }, mut trace) == 31
+    assert trace == 21
+    assert @TEMPORARY@(minusFive) == -4
+    assert temp_call(minusFive) == -4
+}
+impl BaFnV<i32,i32> for Step {
+    fn invoke(this: Self, x: i32) -> i32 { this.n + x }
+}
+test "temporary shared" {
+    assert shared<Step>(move Step { n:10 }) == 12
+}
+pub struct Owned { values: Vec<i32> }
+impl BaFnOnceV<i32,i32> for Owned {
+    fn invoke(move this: Self, move x: i32) -> i32 { this.values[0] + x }
+}
+pub struct Finish { values: Vec<i32> }
+impl BaFnOnceV<Vec<i32>,Vec<i32>> for Finish {
+    fn invoke(move this: Self, move xs: Vec<i32>) -> Vec<i32> {
+        [xs[0], this.values[0]].to_vec()
+    }
+}
+fn times5(x:i32) -> i32 { x * 5 }
+test "consume once" {
+    let m = Mapper { field0: Owned { values: [1i32].to_vec() } }
+    assert once<Owned>(move m) == 4
+    assert consume<Owned>(move Owned { values: [7i32].to_vec() }) == 11
+    assert relay<Owned>(move Mapper { field0: Owned { values: [5i32].to_vec() } }) == 8
+    assert once_call(move Mapper<fn(i32)->i32> {field0:times5}) == 15
+    assert @ONCE@(move Mapper<fn(i32)->i32> {field0:times5}) == 15
+    let out = affine<Finish>(move Mapper { field0: Finish { values:[4i32].to_vec() } }, move [8i32].to_vec())
+    assert out.len() == 2 && out[0] == 8 && out[1] == 4
+}
+"""
+
+
 @unittest.skipUnless(
     shutil.which("blood") and shutil.which("rustup")
     and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
@@ -342,12 +507,25 @@ test "copy callback result, dispatch Default and preserve implicit Copy" {
 )
 class FieldCallbacks(unittest.TestCase):
     def test_native_witnesses_and_pointer_instances(self):
+        self.compare(
+            SOURCE, ORACLE, NATIVE, {"temporary", "drop_capture"},
+            ("run", "merge", "build", "apply", "choose"), 6,
+        )
+
+    def test_temporary_owner_and_consuming_receiver(self):
+        self.compare(
+            OWNER_SOURCE, OWNER_ORACLE, OWNER_NATIVE,
+            {"guard", "twocalls", "extra", "drop_temp", "borrowed", "return_ref", "dtor"},
+            ("once", "temporary"), 3,
+        )
+
+    def compare(self, rust, main, native, rejected, instances, count):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "callbacks.rs"
-            source.write_text(SOURCE)
+            source.write_text(rust)
             oracle = root / "oracle.rs"
-            oracle.write_text(SOURCE + ORACLE)
+            oracle.write_text(rust + main)
             subprocess.run(
                 ["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle, "-o", root / "oracle"],
                 check=True,
@@ -358,13 +536,17 @@ class FieldCallbacks(unittest.TestCase):
                 [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc", source, port],
                 check=True, stdout=subprocess.PIPE,
             )
+            checked = subprocess.run(
+                ["blood", "check", "--json", "--all-errors"], cwd=port, capture_output=True,
+            )
+            self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+            self.assertEqual(json.loads(checked.stdout)["diagnostics"], [])
             report = json.loads((port / "translation.json").read_text())
             self.assertEqual(
                 {f["name"] for f in report["functions"] if f["todo"]},
-                {"once", "temporary", "drop_capture"},
+                rejected,
             )
-            native = NATIVE
-            for name in ("run", "merge", "build", "apply", "choose"):
+            for name in instances:
                 rust_name = f"Ops::<T, F>::{name}" if name in ("run", "merge") else name
                 instance, = [
                     item for item in report["instances"]
@@ -380,4 +562,4 @@ class FieldCallbacks(unittest.TestCase):
             )
             log = result.stdout + result.stderr
             self.assertEqual(result.returncode, 0, log)
-            self.assertIn("executed=6 passed=6 failed=0 skipped=0 refused=0", log)
+            self.assertIn(f"executed={count} passed={count} failed=0 skipped=0 refused=0", log)

@@ -614,28 +614,36 @@ fn callable_parameter<'tcx>(
     sig: ty::FnSig<'tcx>,
     index: u32,
 ) -> bool {
-    whole_parameter(sig, index)
-        || (!sig.output().walk().filter_map(|arg| arg.as_type()).any(
-            |t| matches!(t.kind(), ty::Param(p) if p.index == index),
-        ) && invokes_param(tcx, body, index))
+    if sig.output().walk().filter_map(|arg| arg.as_type()).any(
+        |t| matches!(t.kind(), ty::Param(p) if p.index == index),
+    ) {
+        return false;
+    }
+    let (invoked, stored) = callback_uses(tcx, body, index);
+    !stored && (whole_parameter(sig, index) || invoked)
 }
 
-fn invokes_param<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> bool {
+fn callback_uses<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> (bool, bool) {
     struct Scan<'a, 'tcx> {
         tcx: TyCtxt<'tcx>,
         check: &'a TypeckResults<'tcx>,
         index: u32,
         found: bool,
+        stored: bool,
     }
     impl<'tcx> hir::intravisit::Visitor<'tcx> for Scan<'_, 'tcx> {
         fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
             if let hir::ExprKind::Call(fun, args) = expr.kind {
                 if let ty::Param(param) = self.check.expr_ty(fun).peel_refs().kind()
                     && param.index == self.index
-                    // A stored callback keeps its type and state in the owner.
-                    && !matches!(fun.kind, ExprKind::Field(..))
                 {
-                    self.found = true;
+                    // Even a temporary owner needs the original F, not an
+                    // erased closure parameter that cannot be stored.
+                    if matches!(fun.kind, ExprKind::Field(..)) {
+                        self.stored = true;
+                    } else {
+                        self.found = true;
+                    }
                 }
                 let constructor = matches!(
                     self.check.expr_ty(fun).kind(),
@@ -665,9 +673,11 @@ fn invokes_param<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> bool 
                     check,
                     index: self.index,
                     found: false,
+                    stored: false,
                 };
                 hir::intravisit::Visitor::visit_expr(&mut nested, body.value);
                 self.found |= nested.found;
+                self.stored |= nested.stored;
             }
             hir::intravisit::walk_expr(self, expr);
         }
@@ -678,9 +688,10 @@ fn invokes_param<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> bool 
         check,
         index,
         found: false,
+        stored: false,
     };
     hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
-    scan.found
+    (scan.found, scan.stored)
 }
 
 fn stream<'tcx>(

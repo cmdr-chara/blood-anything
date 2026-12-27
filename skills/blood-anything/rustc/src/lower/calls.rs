@@ -3727,15 +3727,57 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
+    // FnOnce consumes the whole callback. The wrapper must have no remaining
+    // fields or destructor, and argument evaluation cannot exit before the
+    // transfer. Leave partially moved aggregates and reborrows unsupported.
+    fn consuming_callback(
+        &self,
+        e: &'tcx Expr<'tcx>,
+        fun: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> bool {
+        let E::Field(base, _) = fun.kind else {
+            return false;
+        };
+        let Some(def) = self.check.expr_ty(base).ty_adt_def() else {
+            return false;
+        };
+        if !def.is_struct()
+            || def.has_dtor(self.tcx)
+            || def.non_enum_variant().fields.len() != 1
+            || !self.check.expr_adjustments(base).is_empty()
+            || !self.is_body_tail(e)
+            || !args.iter().all(|arg| {
+                self.check.expr_adjustments(arg).is_empty()
+                    && (matches!(arg.kind, E::Lit(_))
+                        || (matches!(arg.kind, E::Path(_)) && self.place_root(arg).is_some()))
+            })
+        {
+            return false;
+        }
+        match base.kind {
+            E::Path(ref path) => {
+                let Res::Local(root) = self.check.qpath_res(path, base.hir_id) else {
+                    return false;
+                };
+                let body = self.tcx.hir_body_owned_by(self.id.expect_local());
+                body.params.iter().enumerate().any(|(i, param)| {
+                    param.pat.hir_id == root && self.program.functions[&self.key].owned.contains(&i)
+                })
+            }
+            E::Call(ctor, _) => matches!(self.check.expr_ty(ctor).kind(), ty::FnDef(id, _)
+                if matches!(self.tcx.def_kind(*id), DefKind::Ctor(..))),
+            E::Struct(..) => true,
+            _ => false,
+        }
+    }
+
     pub(super) fn stored_callback(
         &mut self,
         e: &'tcx Expr<'tcx>,
         fun: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
-        if !self.local_field_place(fun) {
-            return Err("computed callback owner".into());
-        }
         let method = self
             .check
             .type_dependent_def_id(e.hir_id)
@@ -3745,13 +3787,44 @@ impl<'tcx> Lower<'_, 'tcx> {
             .trait_of_assoc(method)
             .ok_or("stored callback trait")?;
         let reference = ty::TraitRef::new(self.tcx, owner, self.check.node_args(e.hir_id));
-        let (name, mutable, inputs) = crate::program::field_callback::witness(self.tcx, reference)
+        let (name, kind, inputs) = crate::program::field_callback::witness(self.tcx, reference)
             .ok_or("unsupported callback field")?;
         if reference.self_ty() != self.check.expr_ty(fun) || inputs.len() != args.len() {
             return Err("callback receiver adjustment".into());
         }
-        let mode = if mutable { "mut " } else { "" };
-        let mut values = vec![format!("{mode}{}", self.expr(fun)?)];
+        let mode = match kind {
+            ty::ClosureKind::Fn => "",
+            ty::ClosureKind::FnMut => "mut ",
+            ty::ClosureKind::FnOnce if self.consuming_callback(e, fun, args) => "move ",
+            ty::ClosureKind::FnOnce => return Err("unproven FnOnce field transfer".into()),
+        };
+        let mut lines = Vec::new();
+        let receiver = if self.local_field_place(fun) {
+            self.expr(fun)?
+        } else {
+            let E::Field(base, field) = fun.kind else {
+                return Err("computed callback owner".into());
+            };
+            let owner_ty = self.check.expr_ty(base);
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            // Only rvalues introduce a new owner. An index or dereference
+            // would instead require borrowing the original field in place.
+            if !matches!(base.kind, E::Call(..) | E::Struct(..) | E::MethodCall(..))
+                || !self.check.expr_adjustments(base).is_empty()
+                || !owner_ty.ty_adt_def().is_some_and(|def| def.is_struct())
+                || (kind != ty::ClosureKind::FnOnce && owner_ty.needs_drop(self.tcx, env))
+            {
+                return Err("computed callback owner".into());
+            }
+            let temp = self.unique_local("baOwner".into());
+            lines.push(format!(
+                "let {temp}: {} = {}",
+                self.ty(owner_ty)?,
+                self.expr(base)?
+            ));
+            format!("{temp}.{}", ident(field))
+        };
+        let mut values = vec![format!("{mode}{receiver}")];
         for (arg, input) in args.iter().zip(inputs) {
             if let ty::Ref(_, inner, hir::Mutability::Mut) = input.kind() {
                 let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = arg.kind else {
@@ -3763,16 +3836,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 values.push(format!("mut {}", self.expr(place)?));
                 continue;
             }
-            // Shared witnesses read Copy inputs. A mutable witness can
-            // consume affine inputs, so copy explicitly when Rust does.
+            // FnMut and FnOnce witnesses can consume affine inputs.
+            // Copy explicitly when Rust supplies a copy instead.
             let copy = self.tcx.type_is_copy_modulo_regions(
                 ty::TypingEnv::post_analysis(self.tcx, self.id),
                 input,
             );
             let value = self.expr(arg)?;
-            let value = if input.is_ref() || (!mutable && copy) {
+            let value = if input.is_ref() || (kind == ty::ClosureKind::Fn && copy) {
                 value
-            } else if !mutable {
+            } else if kind == ty::ClosureKind::Fn {
                 return Err("owned shared callback input".into());
             } else if copy {
                 let temp = self.unique_local("baCopy".into());
@@ -3783,7 +3856,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             values.push(value);
         }
         self.propagated_refs.borrow_mut().push(reference);
-        Ok(format!("{name}.invoke({})", values.join(", ")))
+        let call = format!("{name}.invoke({})", values.join(", "));
+        if lines.is_empty() {
+            return Ok(call);
+        }
+        lines.push(call);
+        Ok(block(&lines))
     }
 
     // Pure reads and arithmetic on them have no side effects and can inline
