@@ -3666,6 +3666,7 @@ mod pz_pass_target;
 mod pz_class_names;
 mod pz_lua_world_keys;
 mod pz_text_manager;
+mod pz_font_metrics;
 mod pz_text_case;
 mod pz_client_spawn;
 mod pz_audio_guid;
@@ -4660,6 +4661,7 @@ fn main() -> std::io::Result<()> {
     pz_class_names::generate(output)?;
     pz_lua_world_keys::generate(output)?;
     pz_text_manager::generate(output)?;
+    pz_font_metrics::generate(output)?;
     pz_text_case::generate(output)?;
     pz_client_spawn::generate(output)?;
     pz_audio_guid::generate(output)?;

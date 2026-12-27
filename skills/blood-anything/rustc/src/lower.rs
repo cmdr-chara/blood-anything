@@ -10017,6 +10017,68 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         Ok(block(&[format!("let {name}: u64 = {value}"), name]))
     }
 
+    // A partial slice of immutable inert records is exact when a call or
+    // method consumes it directly and returns owned data. Do not store,
+    // return, capture or rebind the view itself, and do not let a borrowed
+    // iterator or slice escape through the result: Blood does not carry the
+    // Rust lifetime of a non-Copy view.
+    fn borrowed_ty(&self, ty: Ty<'tcx>) -> bool {
+        ty.walk().any(|arg| {
+            arg.as_region().is_some() || arg.as_type().is_some_and(|part| part.is_ref())
+        })
+    }
+
+    fn owns_call_result(&self, expr: &Expr<'tcx>) -> bool {
+        !self.borrowed_ty(self.check.expr_ty(expr))
+    }
+
+    fn borrowed_other_input(&self, child: hir::HirId, inputs: &[&Expr<'tcx>]) -> bool {
+        inputs.iter().any(|input| {
+            input.hir_id != child && self.borrowed_ty(self.check.expr_ty(input))
+        })
+    }
+
+    fn ephemeral_partial_slice(&self, index: &'tcx Expr<'tcx>) -> bool {
+        let Some((_, hir::Node::Expr(indexing))) = self.tcx.hir_parent_iter(index.hir_id).next()
+        else {
+            return false;
+        };
+        if !matches!(indexing.kind, E::Index(_, i, _) if i.hir_id == index.hir_id) {
+            return false;
+        }
+        let mut child = indexing.hir_id;
+        for (_, node) in self.tcx.hir_parent_iter(child) {
+            let hir::Node::Expr(parent) = node else {
+                return false;
+            };
+            match parent.kind {
+                E::AddrOf(_, hir::Mutability::Not, inner)
+                | E::Use(inner, _)
+                | E::DropTemps(inner)
+                    if inner.hir_id == child =>
+                {
+                    child = parent.hir_id;
+                }
+                E::Call(_, args) if args.iter().any(|arg| arg.hir_id == child) => {
+                    let inputs = args.iter().collect::<Vec<_>>();
+                    return self.owns_call_result(parent)
+                        && !self.borrowed_other_input(child, &inputs);
+                }
+                E::MethodCall(_, receiver, args, _)
+                    if receiver.hir_id == child
+                        || args.iter().any(|arg| arg.hir_id == child) =>
+                {
+                    let mut inputs = vec![receiver];
+                    inputs.extend(args);
+                    return self.owns_call_result(parent)
+                        && !self.borrowed_other_input(child, &inputs);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn partial_slice(&mut self, base: &'tcx Expr<'tcx>, index: &'tcx Expr<'tcx>) -> Code {
         let ty = self.check.expr_ty(base).peel_refs();
         let text = ty.is_str()
@@ -10050,6 +10112,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         if !element.is_primitive()
             && !matches!(element.kind(), ty::Param(_))
             && !self.program.types.is_copy(element)
+            && !(self.program.types.slice_snapshot_element(element)
+                && self.ephemeral_partial_slice(index))
         {
             return Err("non-Copy slice element".into());
         }
