@@ -1907,6 +1907,47 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
     }
 }
 
+
+// Structural pre-filter for impl resolution: the exact candidate is always
+// settled by the trait solver afterwards, so a conservative shape match is
+// sufficient here.
+fn match_impl_type<'tcx>(
+    pattern: Ty<'tcx>,
+    actual: Ty<'tcx>,
+    map: &mut std::collections::HashMap<u32, Ty<'tcx>>,
+) -> bool {
+    match (pattern.kind(), actual.kind()) {
+        (ty::Param(param), _) => match map.entry(param.index) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(actual);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get() == actual,
+        },
+        (ty::Adt(def, pargs), ty::Adt(actual_def, aargs)) => {
+            def == actual_def
+                && pargs.len() == aargs.len()
+                && pargs.iter().zip(aargs.iter()).all(|(p, a)| match (p.as_type(), a.as_type()) {
+                    (Some(p), Some(a)) => match_impl_type(p, a, map),
+                    (None, None) => p == a,
+                    _ => false,
+                })
+        }
+        (ty::Ref(_, pin, pm), ty::Ref(_, ain, am)) => {
+            pm == am && match_impl_type(*pin, *ain, map)
+        }
+        (ty::Array(pin, pc), ty::Array(ain, ac)) => {
+            pc == ac && match_impl_type(*pin, *ain, map)
+        }
+        (ty::Slice(pin), ty::Slice(ain)) => match_impl_type(*pin, *ain, map),
+        (ty::Tuple(pin), ty::Tuple(ain)) => {
+            pin.len() == ain.len()
+                && pin.iter().zip(ain.iter()).all(|(p, a)| match_impl_type(p, a, map))
+        }
+        _ => pattern == actual,
+    }
+}
+
 fn marker_or_auto_trait(tcx: TyCtxt<'_>, owner: DefId) -> bool {
     let path = tcx.def_path_str(owner);
     path.starts_with("core::marker::")
@@ -5385,19 +5426,70 @@ impl<'tcx> Program<'tcx> {
         let tcx = self.types.tcx;
         // trait_implementations only tracks local-trait impls; a conditional
         // impl of a standard trait on a local type is still a local impl.
-        tcx.all_impls(tr)
-            .filter_map(|imp| {
-                let ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
-                if !imp.is_local() || !ty.has_non_region_param() {
-                    return None;
-                }
-                let matches = ty
-                    .ty_adt_def()
-                    .zip(actual.peel_refs().ty_adt_def())
-                    .is_some_and(|(a, b)| a.did() == b.did());
-                matches.then_some((imp, ty))
-            })
-            .next()
+        // Disjoint impls can share the implementor constructor, so the
+        // structural match is only a filter: the exact impl is the unique
+        // candidate whose instantiated bounds rustc proves for the concrete
+        // type. Anything ambiguous or unproven keeps the caller a TODO.
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+        let erased = tcx.erase_and_anonymize_regions(actual);
+        let infcx = tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+        let mut candidates = Vec::new();
+        for imp in tcx.all_impls(tr) {
+            if !imp.is_local() || tcx.impl_polarity(imp) != ty::ImplPolarity::Positive {
+                continue;
+            }
+            let ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+            if !ty.has_non_region_param() {
+                continue;
+            }
+            let pattern = tcx.erase_and_anonymize_regions(ty);
+            let mut map = std::collections::HashMap::new();
+            if !match_impl_type(pattern, erased, &mut map) {
+                continue;
+            }
+            let generics = tcx.generics_of(imp);
+            if generics.own_params.iter().any(|param| {
+                matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                    && !map.contains_key(&param.index)
+            }) {
+                continue;
+            }
+            let args: Vec<ty::GenericArg<'tcx>> = generics
+                .own_params
+                .iter()
+                .map(|param| match param.kind {
+                    ty::GenericParamDefKind::Type { .. } => {
+                        let ty = map[&param.index];
+                        ty.into()
+                    }
+                    _ => tcx.lifetimes.re_erased.into(),
+                })
+                .collect();
+            let args = tcx.mk_args(&args);
+            let proven = tcx.param_env(imp).caller_bounds().all(|clause| {
+                let predicate = ty::EarlyBinder::bind(tcx, clause)
+                    .instantiate(tcx, args)
+                    .skip_normalization();
+                let obligation = Obligation::new(
+                    tcx,
+                    ObligationCause::dummy(),
+                    ty::ParamEnv::empty(),
+                    predicate,
+                );
+                infcx.predicate_must_hold_modulo_regions(&obligation)
+            });
+            if proven {
+                candidates.push((imp, ty));
+            }
+        }
+        match candidates[..] {
+            [only] => Some(only),
+            _ => None,
+        }
     }
 
     // A private trait with only concrete float implementations fixes a finite
@@ -9771,6 +9863,24 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         let mut conditional_imps: Vec<DefId> = Vec::new();
         for &(owner, imp, ty) in program.cross_impls.borrow().iter() {
             if owner == id && ty.has_non_region_param() && !conditional_imps.contains(&imp) {
+                conditional_imps.push(imp);
+            }
+        }
+        // Concrete instantiations need the same conditional witness even
+        // when no parametric caller ever propagated the requirement: the
+        // validation pass already proved the exact impl for the type.
+        let mut concrete_needs: Vec<(DefId, Ty)> = Vec::new();
+        for function in program.functions.values() {
+            for &(owner, actual) in &function.concrete_witnesses {
+                if owner == id {
+                    concrete_needs.push((owner, actual));
+                }
+            }
+        }
+        for (owner, actual) in concrete_needs {
+            if let Some((imp, _)) = program.conditional_local_witness(owner, actual)
+                && !conditional_imps.contains(&imp)
+            {
                 conditional_imps.push(imp);
             }
         }

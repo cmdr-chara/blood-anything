@@ -203,5 +203,106 @@ class LocalConditionalWitness(unittest.TestCase):
         )
 
 
+    def test_disjoint_impl_resolution(self):
+        tmp = Path(tempfile.mkdtemp(prefix="lcwdj"))
+        crate = tmp / "lcw"
+        (crate / "src").mkdir(parents=True)
+        (crate / "Cargo.toml").write_text(
+            "[package]\nname = \"lcw\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n"
+            "[[bin]]\nname = \"oracle\"\npath = \"src/bin/oracle.rs\"\n\n[workspace]\n"
+        )
+        (crate / "src/lib.rs").write_text(DISJOINT)
+        (crate / "src/bin").mkdir()
+        (crate / "src/bin/oracle.rs").write_text(DISJOINT_ORACLE)
+        cargo = subprocess.run(
+            ["cargo", "run", "--quiet", "--bin", "oracle"],
+            cwd=crate, capture_output=True, text=True, timeout=240,
+        )
+        self.assertEqual(cargo.returncode, 0, cargo.stderr[-1200:])
+        out = tmp / "out"
+        translate(crate, out)
+        report = json.loads((out / "translation.json").read_text())
+        todos = {f["rust"]: f.get("todo") for f in report["functions"]}
+        vec = {k: v for k, v in todos.items() if "use_vec" in k}
+        self.assertTrue(vec)
+        for name, todo in vec.items():
+            self.assertIsNone(todo, f"{name}: {todo}")
+        opt = {k: v for k, v in todos.items() if "use_opt" in k}
+        self.assertTrue(opt)
+        for name, todo in opt.items():
+            self.assertIsNotNone(todo, f"{name} unexpectedly translated")
+        instances = {f["name"]: f.get("todo") for f in report.get("instances", [])}
+        vec_inst = {k: v for k, v in instances.items() if "use_vec" in k or "Vec_MyErr" in k}
+        for name, todo in vec_inst.items():
+            self.assertIsNone(todo, f"instance {name}: {todo}")
+        opt_inst = {k: v for k, v in instances.items() if "use_opt" in k or "Option_MyErr" in k}
+        for name, todo in opt_inst.items():
+            self.assertIsNotNone(todo, f"instance {name} unexpectedly translated")
+        port = (out / "port.blood").read_text()
+        self.assertIn("for Choice<Vec<T>> {", port)
+        self.assertNotIn("for Choice<Option<T>> {", port)
+        (out / "lcw_test.blood").write_text(cargo.stdout)
+        check = subprocess.run(
+            ["blood", "check", "--db", str(tmp / "checkdb")],
+            cwd=out, capture_output=True, text=True, timeout=240, env=env(),
+        )
+        self.assertEqual(check.returncode, 0, check.stdout[-800:] + check.stderr[-800:])
+        native = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", str(tmp / "nativedb")],
+            cwd=out, capture_output=True, text=True, timeout=240, env=env(),
+        )
+        self.assertEqual(native.returncode, 0, native.stdout[-800:] + native.stderr[-800:])
+        self.assertIn("passed=1", native.stdout)
+        self.assertIn("failed=0", native.stdout)
+
+
+
+
+
+DISJOINT = """
+pub trait ErrT { fn describe(&self) -> u64; }
+pub struct MyErr;
+impl ErrT for MyErr { fn describe(&self) -> u64 { 7 } }
+
+pub struct Choice<T> { pub value: u64, pub marker: core::marker::PhantomData<T> }
+impl<T: ErrT> Iterator for Choice<Vec<T>> {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        if self.value == 0 { None } else { self.value -= 1; Some(self.value) }
+    }
+}
+impl<T: ErrT> Iterator for Choice<Option<T>> {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        if self.value == 0 { None } else { self.value -= 1; Some(self.value + std::process::id() as u64) }
+    }
+}
+
+pub fn consume<I: Iterator<Item = u64>>(mut it: I) -> u64 {
+    let mut acc = 0u64;
+    while let Some(x) = it.next() {
+        acc = acc.wrapping_mul(31).wrapping_add(x);
+    }
+    acc
+}
+pub fn use_vec() -> u64 {
+    let b = Choice::<Vec<MyErr>> { value: 5, marker: core::marker::PhantomData };
+    consume(b)
+}
+pub fn use_opt() -> u64 {
+    let b = Choice::<Option<MyErr>> { value: 5, marker: core::marker::PhantomData };
+    consume(b)
+}
+"""
+
+DISJOINT_ORACLE = r"""
+fn main() {
+    println!("namespace baport\ntest \"disjoint impls\" {{");
+    println!("    assert use_vec() == {}u64", lcw::use_vec());
+    println!("}}");
+}
+"""
+
+
 if __name__ == "__main__":
     unittest.main()
