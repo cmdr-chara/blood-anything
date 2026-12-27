@@ -3670,6 +3670,13 @@ mod pz_font_metrics;
 mod pz_digit_escapes;
 mod pz_camera_frame;
 mod pz_controller_input;
+fn blood_string(value: &str) -> String {
+    format!("{value:?}").replace('$', "\\u{24}")
+}
+
+mod pz_core_float_calls;
+mod pz_lua_float_calls;
+mod pz_tooltip_air;
 mod pz_float_text;
 mod pz_bullet_impulses;
 mod pz_bullet_vehicle;
@@ -4698,6 +4705,9 @@ fn main() -> std::io::Result<()> {
     pz_digit_escapes::generate(output)?;
     pz_camera_frame::generate(output)?;
     pz_controller_input::generate(output)?;
+    pz_core_float_calls::generate(output)?;
+    pz_lua_float_calls::generate(output)?;
+    pz_tooltip_air::generate(output)?;
     pz_float_text::generate(output)?;
     pz_bullet_impulses::generate(output)?;
     pz_bullet_vehicle::generate(output)?;
