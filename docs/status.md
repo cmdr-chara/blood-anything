@@ -21,7 +21,7 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Cargo workspace translation
 
-Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.23, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 13,320 checked bodies out of 29,796 (44.70%) across 49 libraries and one binary. The remaining 16,476 bodies have TODOs. The checked subset includes 1,142 of 1,560 bodies in `pz-core` (73.21%) and 795 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
+Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.23, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 13,322 checked bodies out of 29,796 (44.71%) across 49 libraries and one binary. The remaining 16,474 bodies have TODOs. The checked subset includes 1,142 of 1,560 bodies in `pz-core` (73.21%) and 795 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
 
 The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. In the current run, all 1,358 native Blood tests passed. The fixtures contain 24,231 assertions, including direct calls to generic `GameCharacter<I>` getters, chat settings, table operations, radial menu angles and serialization. In a separate run, all 22 infallible getters tested with conflicting borrows trapped as expected.
 
@@ -254,15 +254,15 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 72.27% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,856 bodies (27.73%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 72.34% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,851 bodies (27.66%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
 All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,591 native Blood tests with Clang 19. Separate fixtures passed 115 tests covering iterators (60), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding (2), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
 | Library | Active bodies | Generated | Blocked | Generated share | Native tests passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 1,067 | 270 | 79.81% | 486 |
+| Rust | 1,337 | 1,070 | 267 | 80.03% | 486 |
 | imageproc | 504 | 275 | 229 | 54.56% | 93 |
-| itertools | 914 | 551 | 363 | 60.28% | 52 |
+| itertools | 914 | 553 | 361 | 60.50% | 52 |
 | itoa | 26 | 26 | 0 | 100% | 304 |
 | ryu | 40 | 40 | 0 | 100% | 66 |
 | regex | 311 | 206 | 105 | 66.24% | 73 |
@@ -270,7 +270,7 @@ All ten packages passed `blood check`. The checker ignores TODO comments. The ma
 | json | 1,009 | 804 | 205 | 79.68% | 621 |
 | image | 1,441 | 757 | 684 | 52.53% | 228 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **4,836** | **1,856** | **72.27%** | **2,591** |
+| **Total** | **6,692** | **4,841** | **1,851** | **72.34%** | **2,591** |
 
 The [polyline test](../tests/test_noncopy_slice_views.py) checks recursive calls with temporary slices of non-Copy points. [String extension](../tests/test_string_extend_chars.py) appends Unicode scalars from owned and shared iterators.
 
@@ -322,7 +322,11 @@ The driver represents owned arrays of const-parameter length as vectors and chec
 
 The driver lowers binary searches and ordered map iteration for keys with a supported ordering. Shared iteration rejects snapshots that would invoke a handwritten clone. Nested Debug formatters use a separate index for each dimension. The tests compare rectangular matrices, signed zero, NaN and all 79 newly generated workspace formatters against Rust.
 
-Compared with `bb9f4ee`, five library bodies and two workspace bodies now translate. All previous signatures and 827 specializations are preserved. Eleven new scalar Copy implementations in `itertools` bring the total to 1,443. The generated `ExactlyOneError` methods require Copy items and `enumerate_graph` requires Copy keys. The row iterator tests explicitly connect the Debug implementation of `Luma<u8>` to its generated method.
+Compared with `8fd8f5d`, the driver adds five library bodies and two workspace bodies. It preserves every earlier function signature and all 827 specializations. An implementation of `PeekingNext` for byte iterators brings the total to 1,444 implementations. The generated `DoubleEndedIterator` trait now requires `nth_back`. The two test iterators implement it.
+
+Rust comparisons cover 132 calls to generic `wave_sort`, 124 convex hulls, 400 longest increasing subsequences, 375 iterator states for `dropping_back` and 356 cases for `PeekingNext`. An empty input to `wave_sort` triggers the same overflow as in Rust. The workspace comparisons check device removal and water updates in 103 cases with 866 assertions.
+
+The previous update introduced eleven scalar Copy implementations in `itertools`. The generated `ExactlyOneError` methods require Copy items and `enumerate_graph` requires Copy keys. The row iterator tests explicitly connect the Debug implementation of `Luma<u8>` to its generated method.
 
 Compared with `d647d19`, the earlier change added 21 library bodies and 18 workspace bodies. It retains all prior signatures, 1,419 implementation declarations and 825 specializations. The new output includes 12 more implementations in `imageproc`, one in `pz-popman` and two specializations of the cumulative energy calculation. Direct comparisons with Rust cover closest pairs, Naive Bayes, template scores with and without masks, iterator bounds and formatting, nested JSON and the 18 new workspace bodies. The file tests compare every byte in four 65,536-byte buffers and the chunk counts after truncated and complete reads.
 

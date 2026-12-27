@@ -1159,7 +1159,7 @@ pub(crate) fn repeated_vec_element<'tcx>(
 
 pub(crate) fn inherent_slice_method(tcx: TyCtxt<'_>, id: DefId, names: &[&str]) -> bool {
     !id.is_local()
-        && tcx.crate_name(id.krate).as_str() == "core"
+        && matches!(tcx.crate_name(id.krate).as_str(), "core" | "alloc")
         && tcx.trait_of_assoc(id).is_none()
         && tcx.opt_item_name(id).is_some_and(|name| names.contains(&name.as_str()))
         && tcx.impl_of_assoc(id).is_some_and(|imp| {
@@ -1626,14 +1626,16 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     let clone_method = self.tcx.trait_of_assoc(method).is_some_and(|tr| {
                         self.tcx.is_lang_item(tr, crate::LangItem::Clone)
                     }) && self.tcx.item_name(method).as_str() == "clone";
-                    if inherent_slice_method(self.tcx, method, &["binary_search"])
+                    if inherent_slice_method(self.tcx, method, &["binary_search", "sort", "sort_unstable"])
                         && let ty::Slice(element) = self.check.expr_ty_adjusted(receiver).peel_refs().kind()
-                        && let ty::Param(param) = element.kind()
                     {
-                        // The slice implementation compares the needle with
-                        // elements even though no ordering syntax appears in
-                        // the caller.
-                        self.comparisons.insert(param.index);
+                        // Tuple ordering compares each generic leaf, even
+                        // though the caller contains no ordering expression.
+                        for part in element.walk().filter_map(|arg| arg.as_type()) {
+                            if let ty::Param(param) = part.kind() {
+                                self.comparisons.insert(param.index);
+                            }
+                        }
                     }
                     if (copy_method || clone_method)
                         && let Some(element) = sequence_element
@@ -7864,6 +7866,29 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 Witness::Trait(tr) => (trait_name(tcx, tr), encodes_trait_type_parameters(tcx, tr)),
                 Witness::Fold => ("BaIteratorFold".to_string(), true),
             };
+            // Standard iterator witnesses encode the inherited Item as a
+            // trait parameter in Blood even though the Rust trait itself has
+            // no type parameter.
+            if let Witness::Trait(tr) = kind
+                && writable
+                && (tcx.is_lang_item(tr, crate::LangItem::Iterator)
+                    || (tcx.crate_name(tr.krate).as_str() == "core"
+                        && tcx.item_name(tr).as_str() == "DoubleEndedIterator"))
+                && tcx.generics_of(tr).count() == 1
+                && let Some(item) = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)
+            {
+                let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, [self_ty]);
+                if let Ok(ty) = tcx.try_normalize_erasing_regions(
+                    ty::TypingEnv::post_analysis(tcx, key.id),
+                    ty::Unnormalized::new_wip(projection),
+                ) && let Ok(value) = propagation_type_string(tcx, &program.types, ty)
+                    && (!ty.has_non_region_param() || heads.contains(&value))
+                {
+                    bound = format!("{bound}<{value}>");
+                } else {
+                    writable = false;
+                }
+            }
             // An iterator extension can refer to its inherited Item. The
             // blanket impl is selected in Rust, but the extracted default
             // still requires an explicit witness with that Item in Blood.

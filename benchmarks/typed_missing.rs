@@ -1716,6 +1716,14 @@ pub fn itertools() {
     println!("        arg0.at += 1");
     println!("        Option<u32>.Some(last)");
     println!("    }}");
+    println!("    fn nth_back(mut arg0: Self, move arg1: u64) -> Option<u32> {{");
+    println!("        let skipped: u64 = 0");
+    println!("        while skipped < arg1 && arg0.at < 2 {{");
+    println!("            let ignored = BaTrait_std_iter_DoubleEndedIterator.next_back(mut arg0)");
+    println!("            skipped += 1");
+    println!("        }}");
+    println!("        BaTrait_std_iter_DoubleEndedIterator.next_back(mut arg0)");
+    println!("    }}");
     println!("}}");
     println!("test \"interleave and zip_eq constructors\" {{");
     use itertools::Itertools as _;

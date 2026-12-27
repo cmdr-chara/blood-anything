@@ -2285,6 +2285,45 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ok_or("iterator method")?;
             let op = self.tcx.item_name(id);
             let ty = self.check.expr_ty(recv).peel_refs();
+            // Vec::into_iter().rev() pulls each owned element from the back.
+            // Unlike the immutable-source reversal below, do not materialize
+            // it with clones: pop moves every element exactly once, preserving
+            // ownership and drop order for affine and generic elements.
+            if self.iterator_method(x, "rev") && args.is_empty() {
+                let input = match recv.kind {
+                    E::MethodCall(_, input, [], _) => self
+                        .check
+                        .type_dependent_def_id(recv.hir_id)
+                        .filter(|into| self.standard_collection_iter_method(*into, "into_iter"))
+                        .map(|_| input),
+                    E::Call(fun, [input])
+                        if matches!(*self.check.expr_ty(fun).kind(), ty::FnDef(into, _)
+                            if self.standard_collection_iter_method(into, "into_iter")) =>
+                    {
+                        Some(input)
+                    }
+                    _ => None,
+                };
+                if let Some(input) = input
+                    && !self.check.expr_ty_adjusted(input).is_ref()
+                    && let ty::Adt(def, vec_args) = self.check.expr_ty(input).kind()
+                    && self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    && self.program.types.global_allocator(vec_args)
+                {
+                    let n = x.hir_id.local_id.as_u32();
+                    // Evaluate the receiver once before the first pop.
+                    let storage = self.collection(input, true, setup)?;
+                    let len = self.unique_local(format!("baOwnedRevLen{n}"));
+                    let value = self.unique_local(format!("baOwnedRevValue{n}"));
+                    setup.push(format!("let {len}: u64 = {storage}.len()"));
+                    steps.push(format!(
+                        "let {value} = match (try {storage}.pop()) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
+                    ));
+                    *item = value;
+                    self.owned_reverse_items.insert(x.hir_id);
+                    return Ok((format!("0..{len}"), false));
+                }
+            }
             // `repeat(value).take(count)` is finite even though Repeat itself
             // is infinite. Evaluate value and count once, in method-call order,
             // then iterate that many copies of the immutable scalar value.
@@ -5082,6 +5121,78 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(value) = self.wide_inclusive_range_product(e, recv, name, args)? {
             return Ok(value);
         }
+        // `Rev::nth` is exactly the inner iterator's `nth_back` in std. When
+        // the reversed receiver is just a mutable reborrow of a generic
+        // iterator place, dispatch that operation directly instead of trying
+        // to materialize the temporary Rev adapter.
+        if name == "nth"
+            && let [count] = args
+            && let E::MethodCall(_, reborrow, [], _) = recv.kind
+            && self.iterator_method(recv, "rev")
+            && self.iterator_method(e, "nth")
+            && self
+                .check
+                .expr_ty(recv)
+                .peel_refs()
+                .ty_adt_def()
+                .is_some_and(|def| {
+                    self.tcx.crate_name(def.did().krate).as_str() == "core"
+                        && matches!(
+                            self.tcx.def_path_str(def.did()).as_str(),
+                            "core::iter::Rev" | "std::iter::Rev"
+                        )
+                })
+            && let E::AddrOf(_, hir::Mutability::Mut, place) = reborrow.kind
+            && matches!(place.kind, E::Path(_))
+        {
+            let place_ty = self.check.expr_ty(place);
+            if matches!(place_ty.kind(), ty::Param(_) | ty::Alias(..))
+                && let Some(rev_method) = self.check.type_dependent_def_id(recv.hir_id)
+                && let Some(owner) = self
+                    .tcx
+                    .explicit_clauses_of(rev_method)
+                    .clauses
+                    .iter()
+                    .filter_map(|(clause, _)| clause.as_trait_clause())
+                    .map(|bound| bound.skip_binder().def_id())
+                    .find(|tr| {
+                        self.tcx.crate_name(tr.krate).as_str() == "core"
+                            && self.tcx.item_name(*tr).as_str() == "DoubleEndedIterator"
+                    })
+                && let Some(nth_back) = self
+                    .tcx
+                    .associated_items(owner)
+                    .in_definition_order()
+                    .find(|item| item.name().as_str() == "nth_back")
+            {
+                self.operations.push(Operation {
+                    owner,
+                    method: nth_back.def_id,
+                    name: "nth_back".into(),
+                    declaration: "fn nth_back(mut arg0: Self, move arg1: u64) -> Option<Self_Item>"
+                        .into(),
+                    result: "Option<Self_Item>".into(),
+                    arg_count: 2,
+                    fallible: false,
+                    error_value: false,
+                    constant: false,
+                    projection: None,
+                    method_types: Vec::new(),
+                    concrete_witness: false,
+                    nested_witness: None,
+                    byte_buffer_args: Vec::new(),
+                });
+                self.propagated_refs
+                    .borrow_mut()
+                    .push(ty::TraitRef::new(self.tcx, owner, [place_ty]));
+                let place = self.expr(place)?;
+                let count = self.expr(count)?;
+                let owner_name = crate::types::trait_name(self.tcx, owner);
+                return Ok(format!(
+                    "{owner_name}.nth_back(mut {place}, move {count})"
+                ));
+            }
+        }
         let n = e.hir_id.local_id.as_u32();
         let binder = self.unique_local(format!("baItem{n}"));
         let acc = self.unique_local(format!("baAcc{n}"));
@@ -6116,7 +6227,11 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         ("[]".into(), format!("{acc}.push(move {item})"))
                     } else if refers && !self.immutable_reference_snapshot(element) {
                         return Err("collect element".into());
-                    } else if fresh || copied_owned || self.filter_map_output(recv) {
+                    } else if fresh
+                        || copied_owned
+                        || self.filter_map_output(recv)
+                        || self.owned_reverse_items.contains(&recv.hir_id)
+                    {
                         ("[]".into(), format!("{acc}.push(move {item})"))
                     } else if element.has_non_region_param() {
                         return Err("collect element".into());

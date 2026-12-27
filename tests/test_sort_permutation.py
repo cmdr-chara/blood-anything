@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -19,6 +20,65 @@ class SortPermutationTest(unittest.TestCase):
         subprocess.run([*CLI, rust, port, *flags], check=True)
         subprocess.run(["blood", "check"], cwd=port, check=True)
         return port, json.loads((port / "translation.json").read_text())
+
+    def test_generic_order_and_mutable_ranges(self):
+        port, report = self.translate("""
+pub fn stable<T: Ord>(a: &mut [T]) { a.sort(); }
+pub fn caller<T: Ord>(a: &mut [T]) { stable(a); }
+pub fn bytes(a: &mut [u8]) { caller(a); }
+pub fn array<T: Ord>(a: &mut [T; 4]) { a.sort_unstable(); }
+pub fn part<T: Ord>(a: &mut Vec<T>, log: &mut usize) {
+    a[{ *log = *log * 10 + 1; 1 }..{ *log = *log * 10 + 2; 4 }].sort();
+}
+pub fn wide(a: &mut [i128]) { caller(a); }
+pub fn reversed(a: &mut [std::cmp::Reverse<u8>]) { stable(a); }
+""")
+        todos = {f["rust"]: f["todo"] for f in report["functions"]}
+        for name in ("stable", "caller", "bytes", "array", "part"):
+            self.assertIsNone(todos[name], name)
+        for name in ("wide", "reversed"):
+            self.assertIn("unsupported ordering", todos[name])
+        test = port / "ordered_test.blood"
+        test.write_text("""namespace baport
+test "generic slice and specialized callers" {
+    let data: Vec<u8> = [5, 2, 2, 0, 255]
+    stable<u8>(mut data)
+    assert data == [0u8, 2, 2, 5, 255]
+    data.reverse()
+    caller<u8>(mut data)
+    assert data == [0u8, 2, 2, 5, 255]
+    data.reverse()
+    stable__u8(mut data)
+    assert data == [0u8, 2, 2, 5, 255]
+    data.reverse()
+    caller__u8(mut data)
+    assert data == [0u8, 2, 2, 5, 255]
+    data.reverse()
+    bytes(mut data)
+    assert data == [0u8, 2, 2, 5, 255]
+}
+test "mutable range and fixed array" {
+    let v: Vec<i32> = [8, 4, -3, 2, 0]
+    let log = 0u64
+    part<i32>(mut v, mut log)
+    assert log == 12u64
+    assert v == [8i32, -3, 2, 4, 0]
+    let a: [i32; 4] = [3, 0, -1, 0]
+    array<i32>(mut a)
+    assert a[0] == -1 && a[1] == 0 && a[2] == 0 && a[3] == 3
+}
+""")
+        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+        check = subprocess.check_output(
+            ["blood", "check", "--json", "--all-errors", "--db", port.parent / "check.db"],
+            cwd=port, env=env, text=True,
+        )
+        self.assertEqual(json.loads(check)["diagnostics"], [])
+        native = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", port.parent / "test.db", test.name],
+            cwd=port, env=env, text=True, stderr=subprocess.STDOUT,
+        )
+        self.assertIn("picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0", native)
 
     def test_stable_order(self):
         port, report = self.translate("""

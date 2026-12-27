@@ -2690,9 +2690,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             // (Blood passes mutable places directly), so it is as much of a
             // place as the plain path: peel the reborrow layers here.
             let mut peeled = arg;
-            while let E::AddrOf(_, _, inner) | E::Use(inner, _) | E::DropTemps(inner) = peeled.kind
-            {
-                peeled = inner;
+            loop {
+                match peeled.kind {
+                    E::AddrOf(_, _, inner) | E::Use(inner, _) | E::DropTemps(inner) => {
+                        peeled = inner;
+                    }
+                    // A built-in mutable-reference dereference is still a
+                    // place. Overloaded Deref is a call and stays rejected.
+                    E::Unary(hir::UnOp::Deref, inner)
+                        if matches!(
+                            self.check.expr_ty(inner).kind(),
+                            ty::Ref(_, _, hir::Mutability::Mut)
+                        ) =>
+                    {
+                        peeled = inner;
+                    }
+                    _ => break,
+                }
             }
             let place = byte_buffer_input
                 || match peeled.kind {

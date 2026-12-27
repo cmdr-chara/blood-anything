@@ -2410,6 +2410,10 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Only forward parameters with the same bound or use built-in scalar order.
     // Types whose `<` in Blood is the `Ord` Rust uses.
     pub(super) fn blood_ordered(&self, ty: Ty<'tcx>) -> bool {
+        if let ty::Tuple(fields) = ty.kind() {
+            return fields.len() >= 2
+                && fields.iter().all(|field| !wide_int(field) && self.blood_ordered(field));
+        }
         matches!(ty.kind(), ty::Param(p)
             if self.program.functions[&self.key].ordered.contains(&p.index))
             || ty.is_integral()
@@ -8942,12 +8946,12 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // The structural marker certifies derived PartialEq only at the outer
     // level. Require primitive fields so no user equality or drop can run.
-    fn retain_enum(&self, ty: Ty<'tcx>) -> bool {
+    fn retain_structural_eq(&self, ty: Ty<'tcx>) -> bool {
         let ty::Adt(def, args) = ty.kind() else {
             return false;
         };
         def.did().is_local()
-            && def.is_enum()
+            && (def.is_enum() || def.is_struct())
             && !def.has_dtor(self.tcx)
             && ty.is_structural_eq_shallow(self.tcx)
             && def.all_fields().all(|field| {
@@ -8980,14 +8984,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                         self.check.qpath_res(path, fun.hir_id),
                         Res::Def(DefKind::Ctor(..), _)
                     )
-                    && self.retain_enum(self.check.expr_ty(e)) =>
+                    && self.retain_structural_eq(self.check.expr_ty(e)) =>
             {
                 args.iter().all(|arg| self.retain_value(arg))
             }
             E::Binary(op, x, y)
                 if matches!(op.node, Eq | Ne)
                     && self.check.expr_ty(x) == self.check.expr_ty(y)
-                    && self.retain_enum(self.check.expr_ty(x)) =>
+                    && self.retain_structural_eq(self.check.expr_ty(x).peel_refs()) =>
             {
                 self.retain_value(x) && self.retain_value(y)
             }
@@ -9319,7 +9323,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !self.program.types.cloneable_data(element) {
             return Err("sort comparator element".into());
         }
-        if let E::Closure(closure) = callback.kind {
+        let callback_expr = match callback.kind {
+            E::Path(ref path)
+                if let Res::Local(key) = self.check.qpath_res(path, callback.hir_id)
+                    && let Some(&local) = self.local_closures.get(&key) =>
+            {
+                local
+            }
+            _ => callback,
+        };
+        if let E::Closure(closure) = callback_expr.kind {
             if !self
                 .tcx
                 .closure_captures(closure.def_id)
@@ -9328,7 +9341,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("sort comparator captures".into());
             }
-        } else if !matches!(*self.check.expr_ty(callback).kind(), ty::FnDef(..)) {
+        } else if !matches!(*self.check.expr_ty(callback_expr).kind(), ty::FnDef(..)) {
             return Err("sort comparator".into());
         }
         let mut lines = Vec::new();
@@ -14843,16 +14856,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // byte order as str.
         if matches!(name, "sort" | "sort_unstable")
             && args.is_empty()
-            && !id.is_local()
-            && matches!(tcx.crate_name(id.krate).as_str(), "core" | "alloc")
-            && tcx.trait_of_assoc(id).is_none()
-            && matches!(tcx.item_name(id).as_str(), "sort" | "sort_unstable")
-            && tcx.impl_of_assoc(id).is_some_and(|imp| {
-                tcx.type_of(imp)
-                    .instantiate_identity()
-                    .skip_normalization()
-                    .is_slice()
-            })
+            && self.inherent_slice_method(id, &["sort", "sort_unstable"])
             && let Some(elem) = match self.check.expr_ty(receiver).peel_refs().kind() {
                 ty::Slice(elem) => Some(*elem),
                 ty::Array(elem, _) => Some(*elem),
@@ -14869,12 +14873,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                 || elem
                     .ty_adt_def()
                     .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String));
-            let sort = if scalar {
+            let ordered_parameter = matches!(elem.kind(), ty::Param(_)) && self.blood_ordered(elem);
+            let sort = if scalar || ordered_parameter {
                 "sort()".to_string()
             } else {
                 self.derived_record_sort(elem).ok_or("sort of a non-scalar element")?
             };
             let mut lines = Vec::new();
+            // Generic items can be affine. Sort a bounded mutable view in
+            // place so neither a clone nor a move from a shared view is needed.
+            if ordered_parameter
+                && let Some(view) = self.mutable_subslice_view(receiver, &mut lines)?
+            {
+                lines.push(format!("{view}.{sort}"));
+                lines.push("()".into());
+                return Ok(block(&lines));
+            }
             if let Some((base, start, end)) = self.subslice_dest(receiver, &mut lines)? {
                 // A Blood slice view is shared, so the ordered copy is
                 // written back element by element. Scalars copy bitwise, and

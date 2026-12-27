@@ -1259,6 +1259,14 @@ impl baport.BaTrait_std_iter_ExactSizeIterator for ZipProbe {
 }
 
 impl baport.BaTrait_std_iter_DoubleEndedIterator<i32> for ZipProbe {
+    fn nth_back(mut arg0: Self, move arg1: u64) -> Option<i32> {
+        let skipped = 0u64
+        while skipped < arg1 && arg0.front < arg0.back {
+            arg0.back -= 1u32
+            skipped += 1u64
+        }
+        baport.BaTrait_std_iter_DoubleEndedIterator.next_back(mut arg0)
+    }
     fn next_back(mut arg0: Self) -> Option<i32> {
         if arg0.front >= arg0.back {
             Option<i32>.None
