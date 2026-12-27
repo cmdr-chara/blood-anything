@@ -5204,6 +5204,55 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    // `bytemuck::cast_slice::<u8, u8>` is the identity view. Keep the
+    // typed receiver evaluation, but do not copy it: the Rust result remains
+    // tied to the same immutable input storage. Other element widths need a
+    // type-punned byte view, which Blood cannot represent as a borrowed slice.
+    fn pod_slice_byte_cast(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        id: DefId,
+        fn_args: ty::GenericArgsRef<'tcx>,
+        value: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let tcx = self.tcx;
+        if tcx.def_path_str(id) != "bytemuck::cast_slice" {
+            return Ok(None);
+        }
+        let sig = tcx
+            .fn_sig(id)
+            .instantiate(tcx, fn_args)
+            .skip_normalization()
+            .skip_binder();
+        let [input] = sig.inputs() else {
+            return Err("pod byte cast input".into());
+        };
+        let ty::Ref(_, input_slice, hir::Mutability::Not) = *input.kind() else {
+            return Err("pod byte cast input".into());
+        };
+        let ty::Ref(_, output_slice, hir::Mutability::Not) = *sig.output().kind() else {
+            return Err("pod byte cast output".into());
+        };
+        let ty::Slice(element) = *input_slice.kind() else {
+            return Err("pod byte cast input".into());
+        };
+        let ty::Slice(output_element) = *output_slice.kind() else {
+            return Err("pod byte cast output".into());
+        };
+        let byte = |ty: Ty<'tcx>| matches!(ty.kind(), ty::Uint(ty::UintTy::U8));
+        if !byte(element)
+            || !byte(output_element)
+            || self.check.expr_ty(e).peel_refs() != output_slice
+        {
+            return Err("unsupported pod byte cast".into());
+        }
+        let source = self.unique_local(format!("baPodBytesSrc{}", e.hir_id.local_id.as_u32()));
+        Ok(Some(block(&[
+            format!("let {source}: {} = {}", self.ty(input_slice)?, self.expr(value)?),
+            source,
+        ])))
+    }
+
     pub(super) fn call(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -5384,6 +5433,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(code) = self.num_cast(e, id, generic_args.skip_binder(), value)
         {
             return code;
+        }
+        if let [value] = args
+            && matches!(fun.kind, E::Path(_))
+            && let Some(code) = self.pod_slice_byte_cast(e, id, generic_args.skip_binder(), value)?
+        {
+            return Ok(code);
         }
         if let [receiver, index] = args
             && let Some(code) = self.vec_index_edit(e, id, receiver, index)?
