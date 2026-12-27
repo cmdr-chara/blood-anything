@@ -3687,6 +3687,124 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(step)
     }
 
+    // A wide integer inclusive range has no Blood scalar iterator because its
+    // values are limb pairs. A product reduction still has a simple ordered
+    // meaning: evaluate both endpoints once, multiply the ascending values,
+    // and use one for an empty range. This is the standard reduction loop;
+    // only the comparison and increment are limb arithmetic.
+    fn wide_inclusive_range_product(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        recv: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
+        if name != "product" || !args.is_empty() {
+            return Ok(None);
+        }
+        let out = self.check.expr_ty(e);
+        if !wide_int(out) {
+            return Ok(None);
+        }
+        let mut range = recv;
+        loop {
+            match range.kind {
+                E::DropTemps(inner) | E::Use(inner, _) => range = inner,
+                E::Block(block, _) if block.stmts.is_empty() && block.expr.is_some() => {
+                    range = block.expr.unwrap();
+                }
+                _ => break,
+            }
+        }
+        let range_ty = self.check.expr_ty(range).peel_refs();
+        let ty::Adt(range_def, range_args) = range_ty.kind() else {
+            return Ok(None);
+        };
+        if !self
+            .tcx
+            .is_lang_item(range_def.did(), crate::LangItem::RangeInclusiveStruct)
+            || range_args.type_at(0) != out
+        {
+            return Ok(None);
+        }
+        let (lo, hi) = match range.kind {
+            E::Call(fun, [lo, hi])
+                if let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+                    && self.tcx.is_lang_item(id, crate::LangItem::RangeInclusiveNew) =>
+            {
+                (lo, hi)
+            }
+            E::Struct(_, fields, hir::StructTailExpr::None) if fields.len() == 2 => {
+                let mut start = None;
+                let mut end = None;
+                for field in fields {
+                    match field.ident.name.as_str() {
+                        "start" => start = Some(field.expr),
+                        "end" => end = Some(field.expr),
+                        _ => return Ok(None),
+                    }
+                }
+                let (Some(start), Some(end)) = (start, end) else {
+                    return Ok(None);
+                };
+                (start, end)
+            }
+            _ => return Ok(None),
+        };
+
+        let n = e.hir_id.local_id.as_u32();
+        let start = self.unique_local(format!("baWideRangeStart{n}"));
+        let end = self.unique_local(format!("baWideRangeEnd{n}"));
+        let item = self.unique_local(format!("baWideRangeItem{n}"));
+        let acc = self.unique_local(format!("baWideRangeAcc{n}"));
+        let product = self.unique_local(format!("baWideRangeProduct{n}"));
+        let next_low = self.unique_local(format!("baWideRangeNextLow{n}"));
+        let carry = self.unique_local(format!("baWideRangeCarry{n}"));
+        let helper = if out.is_signed() { "baWideMulI128" } else { "baWideMulU128" };
+        self.helper(helper);
+        let checked = self.tcx.sess.overflow_checks();
+        let assert = if checked {
+            format!("assert !{product}.1")
+        } else {
+            String::new()
+        };
+        let high = |name: &str| {
+            if out.is_signed() {
+                format!("{name}.1.to_i64()")
+            } else {
+                format!("{name}.1")
+            }
+        };
+        let non_empty = format!(
+            "if {start}.1 == {end}.1 {{ {start}.0 <= {end}.0 }} else {{ {} <= {} }}",
+            high(&start),
+            high(&end)
+        );
+        let mut lines = vec![
+            format!("let {start}: (u64, u64) = {}", self.wide_value(lo)?),
+            format!("let {end}: (u64, u64) = {}", self.wide_value(hi)?),
+            format!("let {acc}: (u64, u64) = (1u64, 0u64)"),
+            format!("if {non_empty} {{"),
+            format!("    let {item}: (u64, u64) = {start}"),
+            "    while true {".to_string(),
+            format!("        let {product}: ((u64, u64), bool) = {helper}({acc}, {item})"),
+        ];
+        if !assert.is_empty() {
+            lines.push(format!("        {assert}"));
+        }
+        lines.extend([
+            format!("        {acc} = {product}.0"),
+            format!("        if {item}.0 == {end}.0 && {item}.1 == {end}.1 {{ break }}"),
+            format!("        let {next_low}: u64 = {item}.0.wrapping_add(1u64)"),
+            format!("        let {carry}: u64 = if {next_low} == 0u64 {{ 1u64 }} else {{ 0u64 }}"),
+            format!("        {item} = ({next_low}, {item}.1.wrapping_add({carry}))"),
+            "    }".to_string(),
+            "}".to_string(),
+            acc,
+        ]);
+        Ok(Some(block(&lines)))
+    }
+
     pub(super) fn range_bounds(
         &mut self,
         x: &'tcx Expr<'tcx>,
@@ -4431,6 +4549,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(value);
         }
         if let Some(value) = self.integer_range_terminal(recv, name, args)? {
+            return Ok(value);
+        }
+        if let Some(value) = self.wide_inclusive_range_product(e, recv, name, args)? {
             return Ok(value);
         }
         let n = e.hir_id.local_id.as_u32();
