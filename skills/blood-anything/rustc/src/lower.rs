@@ -8965,6 +8965,22 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     Ok(name)
                 }
             }
+            // In an impl, the value path Self resolves to the impl, not
+            // the constructor DefId. Only a unit struct constructs a value
+            // here. A tuple constructor would be a function item.
+            Res::SelfCtor(_) => {
+                let ty = self.check.expr_ty(e);
+                if let ty::Adt(def, _) = ty.kind()
+                    && def.did().is_local()
+                    && def.is_struct()
+                    && def.non_enum_variant().ctor_kind() == Some(hir::def::CtorKind::Const)
+                    && !def.has_dtor(self.tcx)
+                {
+                    Ok(format!("{} {{}}", self.constructor_name(e)?))
+                } else {
+                    Err("unsupported Self constructor".into())
+                }
+            }
             Res::Def(hir::def::DefKind::Ctor(..), id) => {
                 if self.check.expr_ty(e).is_phantom_data() {
                     return Ok("()".into());
