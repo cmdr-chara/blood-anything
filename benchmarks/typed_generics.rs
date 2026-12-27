@@ -6543,8 +6543,8 @@ fn regex_capture_names() {
     fn emit<'n, I: Iterator<Item = Option<&'n str>>>(
         make: impl Fn() -> I,
         kind: &str,
-        ty: &str,
         case: usize,
+        expected_len: usize,
     ) {
         let mut oracle = make();
         let mut values = Vec::new();
@@ -6552,16 +6552,41 @@ fn regex_capture_names() {
             values.push(value);
         }
         let len = values.len();
+        assert_eq!(len, expected_len);
         assert!(len > 0);
         let rendered = values
             .iter()
             .map(|value| render_item(*value))
             .collect::<Vec<_>>()
             .join(", ");
+        // The bound strategy supplies a single pattern's group metadata.
+        // Populate both lookup directions from the real engine's names.
+        let groups = format!("baGroups{kind}{case}");
+        let info = "Ext_regex_automata__util__captures__GroupInfo";
+        let index = "Ext_regex_automata__util__primitives__SmallIndex";
+        println!("priv fn {groups}() -> {info} {{");
+        println!("    let lookup: Map<str, {index}> = Map.new()");
+        for (i, name) in values.iter().enumerate() {
+            if let Some(name) = name {
+                println!("    lookup.insert({name:?}, {index} {{ field0: {i}u32 }})");
+            }
+        }
+        println!("    let start = {index} {{ field0: 2u32 }}");
+        println!("    let end = {index} {{ field0: {}u32 }}", len * 2);
+        println!("    let names = [{rendered}].to_vec()");
+        println!("    {info} {{ field0: {info}Inner {{ slot_ranges: [(start, end)].to_vec(), name_to_index: [lookup].to_vec(), index_to_name: [names].to_vec(), memory_extra: 0u64 }} }}");
+        println!("}}");
         println!("test \"regex capture names {kind} {case}\" {{");
-        println!(
-            "    let names = {ty} {{ field0: Ext_regex_automata__util__captures__GroupInfoPatternNames {{ it: ([{rendered}], (0u64, {len}u64)) }} }}"
-        );
+        println!("    assert regex__{kind}__Regex_captures_len({groups}) == {len}u64");
+        for method in ["capture_locations", "locations"] {
+            println!("    let {method} = regex__{kind}__Regex_{method}({groups})");
+            println!("    assert regex__{kind}__CaptureLocations_len({method}) == {len}u64");
+            println!("    assert {method}.field0.slots.len() == {}u64", len * 2);
+            for i in 0..=len {
+                println!("    assert regex__{kind}__CaptureLocations_get({method}, {i}u64).is_none()");
+            }
+        }
+        println!("    let names = regex__{kind}__Regex_capture_names({groups})");
         let prefix = format!("regex__{kind}__CaptureNames__r");
         let mut oracle = make();
         assert_eq!(oracle.size_hint(), (len, Some(len)));
@@ -6589,27 +6614,33 @@ fn regex_capture_names() {
         assert_eq!(counting.next(), Some(values[0]));
         let remaining = counting.count();
         assert_eq!(remaining, len - 1);
-        println!(
-            "    let rest = {ty} {{ field0: Ext_regex_automata__util__captures__GroupInfoPatternNames {{ it: ([{rendered}], (1u64, {len}u64)) }} }}"
-        );
+        println!("    let rest = regex__{kind}__Regex_capture_names({groups})");
+        println!("    assert {prefix}__next(mut rest) == {}", render_next(Some(values[0])));
         println!("    assert {prefix}__count(move rest) == {remaining}u64");
         println!("}}");
     }
 
-    let string_re = regex::Regex::new(r"(?<year>[0-9]+)-(?<month>[0-9]+)(x)?").unwrap();
-    emit(
-        || string_re.capture_names(),
-        "string",
-        "CaptureNames_2",
-        0,
-    );
-    let bytes_re = regex::bytes::Regex::new(r"(?<year>[0-9]+)-(?<month>[0-9]+)(x)?").unwrap();
-    emit(
-        || bytes_re.capture_names(),
-        "bytes",
-        "CaptureNames",
-        1,
-    );
+    macro_rules! check {
+        ($re:expr, $kind:literal, $case:expr) => {{
+            let re = $re.unwrap();
+            let len = re.captures_len();
+            for locs in [re.capture_locations(), re.locations()] {
+                assert_eq!(locs.len(), len);
+                for i in 0..=len {
+                    assert_eq!(locs.get(i), None);
+                }
+            }
+            emit(|| re.capture_names(), $kind, $case, len);
+        }};
+    }
+    for (case, pattern) in [
+        r"(?<year>[0-9]+)-(?<month>[0-9]+)(x)?",
+        "",
+        "(?<prénom>é)(🌷)?",
+    ].into_iter().enumerate() {
+        check!(regex::Regex::new(pattern), "string", case * 2);
+        check!(regex::bytes::Regex::new(pattern), "bytes", case * 2 + 1);
+    }
 }
 
 
