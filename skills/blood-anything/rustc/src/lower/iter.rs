@@ -99,6 +99,82 @@ impl<'tcx> Lower<'_, 'tcx> {
         scan.valid
     }
 
+    // A flat_map callback that only consumes its owned row with the standard
+    // Vec::into_iter conversion. The row type itself proves the conversion:
+    // user code cannot provide another IntoIterator implementation for Vec.
+    fn vec_row_flatmap_callback(&self, f: &'tcx Expr<'tcx>) -> Option<(Ty<'tcx>, Ty<'tcx>)> {
+        let E::Closure(closure) = f.kind else {
+            return None;
+        };
+        if !self.tcx.closure_captures(closure.def_id).is_empty() {
+            return None;
+        }
+        let body = self.tcx.hir_body(closure.body);
+        let [param] = body.params else {
+            return None;
+        };
+        let PatKind::Binding(_, key, _, None) = param.pat.kind else {
+            return None;
+        };
+        let row_ty = self.check.pat_ty(param.pat);
+        if row_ty.is_ref() {
+            return None;
+        }
+        let ty::Adt(row_def, row_args) = row_ty.kind() else {
+            return None;
+        };
+        if !self.tcx.is_diagnostic_item(sym::Vec, row_def.did()) {
+            return None;
+        }
+        let value = crate::program::strip_trivial_hir(body.value);
+        let E::MethodCall(_, receiver, [], _) = value.kind else {
+            return None;
+        };
+        let method = self.check.type_dependent_def_id(value.hir_id)?;
+        if self.tcx.item_name(method).as_str() != "into_iter"
+            || !self.tcx.trait_of_assoc(method).is_some_and(|tr| {
+                self.tcx.is_diagnostic_item(sym::IntoIterator, tr)
+            })
+            || self.check.expr_ty_adjusted(receiver).is_ref()
+        {
+            return None;
+        }
+        let operand = crate::program::strip_trivial_hir(receiver);
+        if crate::program::local_path_binding(&self.check, operand) != Some(key) {
+            return None;
+        }
+        (self.check.expr_ty(receiver).peel_refs() == row_ty).then(|| (row_ty, row_args.type_at(0)))
+    }
+
+    // The outer half of the same conversion: an owned Vec of those rows is
+    // consumed directly by the standard IntoIterator implementation.
+    fn vec_rows_flatmap_source(
+        &self,
+        recv: &'tcx Expr<'tcx>,
+        row_ty: Ty<'tcx>,
+    ) -> bool {
+        let value = crate::program::strip_trivial_hir(recv);
+        let E::MethodCall(_, receiver, [], _) = value.kind else {
+            return false;
+        };
+        let Some(method) = self.check.type_dependent_def_id(value.hir_id) else {
+            return false;
+        };
+        if self.tcx.item_name(method).as_str() != "into_iter"
+            || !self.tcx.trait_of_assoc(method).is_some_and(|tr| {
+                self.tcx.is_diagnostic_item(sym::IntoIterator, tr)
+            })
+            || self.check.expr_ty_adjusted(receiver).is_ref()
+        {
+            return false;
+        }
+        let outer_ty = self.check.expr_ty(receiver);
+        let ty::Adt(outer_def, outer_args) = outer_ty.kind() else {
+            return false;
+        };
+        self.tcx.is_diagnostic_item(sym::Vec, outer_def.did()) && outer_args.type_at(0) == row_ty
+    }
+
     // A flat_map whose callback is exactly the resolved primitive
     // to_*_bytes method is pure. Over a fixed array source the whole
     // expansion is bounded, so materializing it cannot observe the laziness
@@ -2311,7 +2387,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         "let {value} = match (try {storage}.pop()) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
                     ));
                     *item = value;
-                    self.owned_reverse_items.insert(x.hir_id);
+                    self.owned_move_items.insert(x.hir_id);
                     return Ok((format!("0..{len}"), false));
                 }
             }
@@ -2995,12 +3071,35 @@ impl<'tcx> Lower<'_, 'tcx> {
                         *item = cloned;
                     }
                     ("flat_map", [f]) => {
-                        if !indexable
+                        let vec_rows = self
+                            .vec_row_flatmap_callback(f)
+                            .filter(|(row_ty, _)| self.vec_rows_flatmap_source(recv, *row_ty));
+                        if (vec_rows.is_none() && (!indexable || source.starts_with("move ")))
                             || !steps.is_empty()
                             || source.starts_with("mut ")
-                            || source.starts_with("move ")
                         {
                             return Err("flat_map source".into());
+                        }
+                        if let Some((_, element)) = vec_rows {
+                            if !self.program.types.cloneable_data(element) {
+                                return Err("flat_map element".into());
+                            }
+                            self.seal_positions(&source, steps);
+                            let n = x.hir_id.local_id.as_u32();
+                            let values = self.unique_local(format!("baFlatRows{n}"));
+                            let inner = self.unique_local(format!("baFlatRowValue{n}"));
+                            let element_ty = self.ty(element)?;
+                            setup.push(format!("let {values}: Vec<{element_ty}> = []"));
+                            let outer = source.strip_prefix("move ").unwrap_or(&source);
+                            setup.push(format!(
+                                "for {item} in move {outer} {{
+    for {inner} in move {item} {{
+        {values}.push({inner})
+    }}
+}}"
+                            ));
+                            self.owned_move_items.insert(x.hir_id);
+                            return Ok((format!("move {values}"), true));
                         }
                         let Some(source_len) = self.fixed_array_iter_len(recv) else {
                             return Err("flat_map source".into());
@@ -6275,7 +6374,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     } else if fresh
                         || copied_owned
                         || self.filter_map_output(recv)
-                        || self.owned_reverse_items.contains(&recv.hir_id)
+                        || self.owned_move_items.contains(&recv.hir_id)
                     {
                         ("[]".into(), format!("{acc}.push(move {item})"))
                     } else if element.has_non_region_param() {
