@@ -3696,7 +3696,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             ty::Tuple(..) if debug => self.fmt_debug_push_typed(buf, ty, value, lines),
             ty::Slice(_) | ty::Array(..) if debug => self.fmt_debug_push_typed(buf, ty, value, lines),
             ty::Adt(..) if debug => {
-                if self.fmt_debug_sequence_element(ty).is_some() {
+                if self.fmt_debug_sequence_element(ty).is_some()
+                    || self.program.types.slice_iter_element(ty).is_some()
+                    || self.program.types.shared_text(ty)
+                {
                     return self.fmt_debug_push_typed(buf, ty, value, lines);
                 }
                 if self.fmt_debug_push_derived_struct(buf, ty, value.clone(), lines)? {
@@ -3995,6 +3998,10 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         // type is the concrete one, whose implementation the dynamic
         // dispatch selects anyway.
         let ty = self.check.expr_ty(arg).peel_refs();
+        if self.program.types.slice_iter_element(ty).is_some() || self.program.types.shared_text(ty) {
+            let text = self.expr(arg)?;
+            return self.fmt_debug_push_typed(buf, ty, text, lines);
+        }
         if let Some(element) = self.fmt_debug_sequence_element(ty) {
             let text = self.expr(arg)?;
             let value = if Self::fmt_repeatable(arg) {
@@ -4135,6 +4142,16 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
     ) -> Result<(), String> {
         // Debug for every reference type forwards to its referent.
         let ty = ty.peel_refs();
+        if let Some(element) = self.program.types.slice_iter_element(ty)
+            && ty.ty_adt_def().map(|def| def.did().krate) == self.tcx.lang_items().clone_fn().map(|id| id.krate)
+        {
+            return self.fmt_debug_slice_iter(buf, element, value, lines);
+        }
+        if self.program.types.shared_text(ty) {
+            self.helper("baFmtDebugText");
+            lines.push(format!("{buf}.push(baFmtDebugText({value}, true))"));
+            return Ok(());
+        }
         if let Some(element) = self.fmt_debug_sequence_element(ty) {
             return self.fmt_debug_push_sequence(buf, element, value, lines);
         }
