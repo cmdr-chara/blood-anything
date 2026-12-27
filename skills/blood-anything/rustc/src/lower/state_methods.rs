@@ -1,0 +1,368 @@
+use super::*;
+use std::collections::BTreeMap;
+
+// A dependency can accept a generic by-value argument instantiated with
+// either &mut L or an affine wrapper of &mut L. These are distinct Rust
+// operations even though their Blood parameters both borrow the same L.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct LoanOperation {
+    receiver: String,
+    original_bound: String,
+    name: String,
+    host: String,
+    error: String,
+}
+
+impl LoanOperation {
+    pub(crate) fn dispatch_bound(&self) -> String {
+        format!(
+            "{}<{}, {}, {}>",
+            self.name, self.receiver, self.host, self.error
+        )
+    }
+
+    // The operation is required of the dispatch witness. A receiver used
+    // only here need not additionally implement unrelated dependency calls.
+    pub(crate) fn relax_receiver(&self, generics: &mut [String]) {
+        for declaration in generics {
+            if declaration == &format!("{}: {}", self.receiver, self.original_bound) {
+                declaration.clone_from(&self.receiver);
+            }
+        }
+    }
+}
+
+// Blood traits cannot contain generic methods. Give each used method its
+// own trait over the receiver and argument, with a type-only witness so an
+// override can be chosen without wrapping or copying the borrowed places.
+#[derive(Clone)]
+pub(crate) struct StateMethod {
+    owner: DefId,
+    method: DefId,
+    name: String,
+    result: String,
+    flag: bool,
+}
+
+impl<'tcx> Lower<'_, 'tcx> {
+    pub(super) fn loan_operation(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        method: DefId,
+        site: ty::GenericArgsRef<'tcx>,
+        args: &[&'tcx Expr<'tcx>],
+    ) -> Code {
+        let tcx = self.tcx;
+        let [receiver, argument] = args else {
+            return Err("external loan operation arity".into());
+        };
+        let sig = tcx
+            .fn_sig(method)
+            .instantiate_identity()
+            .skip_normalization()
+            .skip_binder();
+        if sig.safety().is_unsafe()
+            || site.len() != 2
+            || site.types().count() != 2
+            || track_caller(tcx, method)
+            || !matches!(sig.inputs(), [r, a] if matches!(r.kind(), ty::Ref(_, t, hir::Mutability::Not) if *t == tcx.types.self_param)
+                && matches!(a.kind(), ty::Param(p) if p.index == 1))
+        {
+            return Err("external loan operation signature".into());
+        }
+        let ty::Param(p) = site.type_at(0).kind() else {
+            return Err("external loan receiver".into());
+        };
+        let Some((ok, error)) = result_parts(tcx, self.check.expr_ty(e)) else {
+            return Err("external loan result".into());
+        };
+        if !ok.is_unit()
+            || error.has_non_region_param()
+            || !matches!(receiver.kind, E::Path(_))
+            || !matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, t, hir::Mutability::Not) if *t == site.type_at(0))
+        {
+            return Err("indirect loan operation".into());
+        }
+        let actual = site.type_at(1);
+        let (host, kind, mut base) = match *actual.kind() {
+            ty::Ref(_, host, hir::Mutability::Mut) => {
+                (host, "Ref".to_string(), argument.peel_borrows())
+            }
+            ty::Adt(def, _)
+                if let Some(host) = crate::types::loan_wrapper_inner(tcx, actual)
+                    && let E::Struct(_, [field], hir::StructTailExpr::None) = argument.kind =>
+            {
+                (host, self.program.types.name(def.did())?, field.expr)
+            }
+            _ => return Err("opaque loan operation argument".into()),
+        };
+        while let E::Unary(UnOp::Deref, inner) = base.kind {
+            if !self.check.expr_ty(inner).is_ref() {
+                return Err("overloaded loan dereference".into());
+            }
+            base = inner;
+        }
+        let f = &self.program.functions[&self.key];
+        if !matches!(base.kind, E::Path(ref path) if matches!(self.check.qpath_res(path,base.hir_id), Res::Local(id)
+            if self.bindings.get(&id) == Some(&f.params[0].0)))
+            || self.ty(host)? != f.params[0].1
+        {
+            return Err("unrelated external loan".into());
+        }
+        let name = format!("BaLoan_{}_{kind}", self.program.types.external_name(method));
+        self.loan_operations.insert(LoanOperation {
+            original_bound: crate::types::trait_name(tcx, tcx.parent(method)),
+            name: name.clone(),
+            receiver: type_param_name(p.name, p.index),
+            host: self.ty(host)?,
+            error: self.ty(error)?,
+        });
+        Ok(format!(
+            "{name}.run<BaProvider>({}, mut {})",
+            self.expr(receiver)?,
+            f.params[0].0
+        ))
+    }
+
+    pub(super) fn state_method(
+        &mut self,
+        owner: DefId,
+        method: DefId,
+        site: ty::GenericArgsRef<'tcx>,
+        args: &[&'tcx Expr<'tcx>],
+    ) -> Code {
+        let tcx = self.tcx;
+        let sig = normalized_signature(tcx, Key::original(method))?;
+        let [receiver, writer, rest @ ..] = sig.inputs() else {
+            return Err("state operation arity".into());
+        };
+        let Some((ok, error)) = result_parts(tcx, sig.output()) else {
+            return Err("state operation result".into());
+        };
+        if !ok.is_unit()
+            || error.has_non_region_param()
+            || sig.safety().is_unsafe()
+            || tcx.generics_of(owner).count() != 1
+            || site.len() != 2
+            || args.len() != sig.inputs().len()
+            || !matches!(*receiver.kind(), ty::Ref(_, t, hir::Mutability::Mut) if t == tcx.types.self_param)
+            || !matches!(*writer.kind(), ty::Ref(_, t, hir::Mutability::Mut)
+                if matches!(t.kind(), ty::Param(p) if p.index == 1))
+            || !(rest.is_empty() || rest == [tcx.types.bool])
+        {
+            return Err("unsupported state method signature".into());
+        }
+        let (ty::Param(f), ty::Param(w)) = (site.type_at(0).kind(), site.type_at(1).kind()) else {
+            return Err("indirect state method parameters".into());
+        };
+        let receiver = type_param_name(f.name, f.index);
+        let writer = type_param_name(w.name, w.index);
+        let default = self
+            .program
+            .functions
+            .get(&Key::original(method))
+            .ok_or("missing method default")?;
+        let name = format!("BaMethod_{}", default.name);
+        let bound = format!("{name}<{receiver}, {writer}>");
+        let result = format!("std.Result<(), {}>", self.ty(error)?);
+        let mut values = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            if index < 2 {
+                let mut place = arg.peel_borrows();
+                while let E::Field(base, _) = place.kind {
+                    if self
+                        .check
+                        .expr_adjustments(base)
+                        .iter()
+                        .any(|adj| !matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Builtin)))
+                    {
+                        return Err("overloaded field projection".into());
+                    }
+                    place = base;
+                }
+                if !matches!(place.kind, E::Path(ref p) if matches!(self.check.qpath_res(p, place.hir_id), Res::Local(_)))
+                {
+                    return Err("computed state loan place".into());
+                }
+                values.push(format!("mut {}", self.expr(arg)?));
+            } else if matches!(arg.kind, E::Lit(_))
+                || matches!(arg.kind, E::Binary(op, left, right) if op.node == hir::BinOpKind::Eq
+                    && matches!(left.kind, E::Unary(UnOp::Deref, inner) if self.check.expr_ty(inner).is_ref()
+                        && matches!(inner.kind,E::Path(_)))
+                    && matches!(right.kind,E::Path(_)))
+            {
+                values.push(self.expr(arg)?);
+            } else {
+                return Err("computed state method argument".into());
+            }
+        }
+        self.state_methods.insert(
+            bound,
+            StateMethod {
+                owner,
+                method,
+                name: name.clone(),
+                result,
+                flag: !rest.is_empty(),
+            },
+        );
+        Ok(format!("{name}.run<BaDispatch>({})", values.join(", ")))
+    }
+}
+
+// Split loans may only be forwarded with the same referent. Restrict these
+// edges to identical generic declarations so the witness remains in scope.
+pub(crate) fn propagate_state_methods<'tcx>(program: &mut Program<'tcx>, ids: &[Key<'tcx>]) {
+    loop {
+        let mut changed = false;
+        for &key in ids {
+            let function = &program.functions[&key];
+            if function.todo.is_some() || !(function.state_input || function.state_output) {
+                continue;
+            }
+            let mut methods = BTreeMap::new();
+            let mut operations = BTreeSet::new();
+            let mut required = Vec::new();
+            for call in &function.calls {
+                let callee = &program.functions[&call.target];
+                methods.extend(callee.state_methods.clone());
+                if callee.state_mut {
+                    for declaration in &callee.generics {
+                        if let Some((name, _)) = declaration.split_once(':')
+                            && function.generics.iter().any(|g| g == name)
+                        {
+                            required.push(declaration.clone());
+                        }
+                    }
+                    for mut operation in callee.loan_operations.clone() {
+                        if let Some(i) = callee
+                            .params
+                            .iter()
+                            .position(|(_, ty)| ty == &operation.receiver)
+                            && let Some(&Some(index)) = call.origins.get(i)
+                        {
+                            if let Some((_, ty)) = function.params.get(index) {
+                                operation.receiver.clone_from(ty);
+                            }
+                        }
+                        operations.insert(operation);
+                    }
+                }
+            }
+            let f = program.functions.get_mut(&key).unwrap();
+            for declaration in required {
+                if let Some((name, _)) = declaration.split_once(':')
+                    && let Some(g) = f.generics.iter_mut().find(|g| **g == name)
+                {
+                    *g = declaration;
+                    changed = true;
+                }
+            }
+            let old = f.state_methods.len() + f.loan_operations.len();
+            f.loan_operations.extend(operations);
+            f.state_methods.extend(methods);
+            changed |= old != f.state_methods.len() + f.loan_operations.len();
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+pub(crate) fn emit_state_methods<'tcx>(
+    program: &mut Program<'tcx>,
+    ids: &[Key<'tcx>],
+    definitions: &mut Vec<String>,
+) {
+    let tcx = program.types.tcx;
+    let mut emitted = HashSet::new();
+    let mut external = HashSet::new();
+    let mut available = HashMap::<DefId, HashSet<String>>::new();
+    for key in ids {
+        let f = &program.functions[key];
+        if f.todo.is_some() {
+            continue;
+        }
+        for operation in &f.loan_operations {
+            let name = &operation.name;
+            if external.insert(name) {
+                definitions.push(format!("pub trait {name}<V, L, E> {{ fn run(value: V, mut loan: L) -> std.Result<(), E> }}"));
+            }
+        }
+        for method in f.state_methods.values() {
+            if !emitted.insert(method.method) {
+                continue;
+            }
+            if emitted.len() == 1 {
+                definitions.push("pub struct BaWitness<F, W> {}".into());
+            }
+            let name = &method.name;
+            let result = &method.result;
+            let flag = if method.flag { ", flag: bool" } else { "" };
+            let extra = if method.flag { ", flag" } else { "" };
+            definitions.push(format!(
+                "pub trait {name}<F, W> {{ fn run(mut receiver: F, mut writer: W{flag}) -> {result} }}"
+            ));
+            for (imp, ty, implementor) in program.witness_impls(method.owner) {
+                if !ty.is_adt() {
+                    continue;
+                }
+                let target = tcx
+                    .impl_item_implementor_ids(imp)
+                    .get(&method.method)
+                    .copied()
+                    .unwrap_or(method.method);
+                let Some(body) = program.functions.get(&Key::original(target)) else {
+                    continue;
+                };
+                let default = target == method.method;
+                if body.todo.is_some()
+                    || !body.effects.needs.is_empty()
+                    || body.error.is_none()
+                    || body.effects.fails.len() != 1
+                    || body.generics.len() != 1 + usize::from(default)
+                    || body.effects.mutable != BTreeSet::from([0, 1])
+                    || body.erased_borrows
+                    || body.params.len() != 2 + usize::from(method.flag)
+                    || body.caller_context.is_some()
+                    || body.error_value
+                    || !body.state_methods.is_empty()
+                {
+                    continue;
+                }
+                let declaration = body.generics.last().unwrap();
+                let writer = declaration.split(':').next().unwrap().trim();
+                let args = if default {
+                    format!("{implementor}, {writer}")
+                } else {
+                    writer.to_owned()
+                };
+                let call = format!("{}<{args}>(mut receiver, mut writer{extra})", body.name);
+                available
+                    .entry(method.method)
+                    .or_default()
+                    .insert(implementor.clone());
+                definitions.push(format!(
+                    "impl<{declaration}> {name}<{implementor}, {writer}> for BaWitness<{implementor}, {writer}> {{\n    fn run(mut receiver: {implementor}, mut writer: {writer}{flag}) -> {result} {{\n        match (try {call}) {{ .Ok(v) => .Ok(v), .Err(e) => .Err(e.value) }}\n    }}\n}}"
+                ));
+            }
+        }
+    }
+    for key in ids {
+        let f = program.functions.get_mut(key).unwrap();
+        let Some(first) = f.state_methods.values().next() else {
+            continue;
+        };
+        if f.todo.is_none()
+            && !available.get(&first.method).is_some_and(|choices| {
+                choices.iter().any(|ty| {
+                    f.state_methods
+                        .values()
+                        .all(|m| available.get(&m.method).is_some_and(|set| set.contains(ty)))
+                })
+            })
+        {
+            f.todo = Some("missing common state method implementation".into());
+        }
+    }
+}

@@ -1,0 +1,371 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from test_typed import CLI, TOOLCHAIN, installed
+
+
+SOURCE = r"""
+pub trait Unit: Copy { type Digit: Copy; }
+impl Unit for i32 { type Digit = u16; }
+impl Unit for i64 { type Digit = u32; }
+
+pub trait Read: Copy {
+    type Value: Unit;
+    fn pack(&self, d: <Self::Value as Unit>::Digit) -> Vec<<Self::Value as Unit>::Digit> {
+        vec![d]
+    }
+}
+impl Read for u8 { type Value = i32; }
+impl Read for u16 { type Value = i64; }
+
+pub trait Store: Copy {
+    type Stored: Copy;
+    fn get(self) -> Self::Stored;
+}
+impl Store for u32 {
+    type Stored = u16;
+    fn get(self) -> u16 { self as u16 }
+}
+impl Store for u64 {
+    type Stored = u32;
+    fn get(self) -> u32 { (self as u32).wrapping_add(17) }
+}
+
+pub fn fetch<C, I: Read>(_r: I, c: C) -> <I::Value as Unit>::Digit
+where C: Store<Stored = <I::Value as Unit>::Digit> {
+    c.get()
+}
+
+pub fn forward<J: Read, S: Store<Stored = <J::Value as Unit>::Digit>>(r: J, s: S)
+    -> <J::Value as Unit>::Digit {
+    fetch(r, s)
+}
+
+pub fn narrow(c: u32) -> u16 { forward(0u8, c) }
+pub fn wide(c: u64) -> u32 { forward(0u16, c) }
+pub fn packed(c: u16) -> Vec<u16> { 0u8.pack(c) }
+"""
+
+ORACLE = r"""
+fn main() {
+    println!("namespace baport");
+    macro_rules! probe {
+        ($reader:ty, $unit:ty, $store:ty, $digit:ty, $caller:ident) => {{
+            let (reader, unit) = (stringify!($reader), stringify!($unit));
+            let (store, digit) = (stringify!($store), stringify!($digit));
+            for c in [0, 1, 65537, <$store>::MAX] {
+                let d = fetch(0 as $reader, c);
+                let forwarded = forward(0 as $reader, c);
+                let expected = $caller(c);
+                let packed = (0 as $reader).pack(d);
+                println!("test \"projection {reader} {c}\" {{");
+                println!("    assert fetch<{store}, {unit}, {reader}, {digit}>(move 0, move {c}{store}) == {d}{digit}");
+                println!("    assert forward<{unit}, {reader}, {store}, {digit}>(move 0, move {c}{store}) == {forwarded}{digit}");
+                println!("    assert fetch__{store}_{reader}(0, {c}{store}) == {d}{digit}");
+                println!("    assert forward__{reader}_{store}(0, {c}{store}) == {forwarded}{digit}");
+                println!("    assert {}({c}{store}) == {expected}{digit}", stringify!($caller));
+                println!("    let values = pack<{unit}, {reader}, {digit}>(0, move {d}{digit})");
+                println!("    assert values.len() == 1");
+                println!("    assert values[0] == {}{digit}", packed[0]);
+                println!("}}");
+            }
+        }}
+    }
+    probe!(u8, i32, u32, u16, narrow);
+    probe!(u16, i64, u64, u32, wide);
+    println!("test \"default method specialization\" {{");
+    println!("    assert pack__u8(0, 19)[0] == {}u16", 0u8.pack(19)[0]);
+    println!("    assert packed(19)[0] == {}u16", packed(19)[0]);
+    println!("}}");
+}
+"""
+
+
+DISPATCH = r"""
+pub trait Component: Copy {
+    type Word: Copy;
+    fn remap<F: FnMut(Self::Word) -> Self::Word>(&self, f: F) -> Self;
+}
+impl Component for i32 {
+    type Word = u16;
+    fn remap<F: FnMut(u16) -> u16>(&self, mut f: F) -> Self {
+        f(*self as u16) as i32
+    }
+}
+impl Component for i64 {
+    type Word = u32;
+    fn remap<F: FnMut(u32) -> u32>(&self, mut f: F) -> Self {
+        f(*self as u32) as i64
+    }
+}
+pub trait Source: Copy {
+    type Item: Component;
+    fn size(&self) -> u32;
+    fn build(&self, _n: u32) -> Vec<<Self::Item as Component>::Word> {
+        vec![]
+    }
+    fn same(&self) -> Vec<<Self::Item as Component>::Word> {
+        self.build(self.size())
+    }
+}
+impl Source for u8 {
+    type Item = i32;
+    fn size(&self) -> u32 {
+        *self as u32
+    }
+    fn build(&self, n: u32) -> Vec<u16> {
+        vec![n as u16]
+    }
+}
+impl Source for u16 {
+    type Item = i64;
+    fn size(&self) -> u32 {
+        *self as u32
+    }
+}
+pub fn make<T: Source>(r: T) -> Vec<<T::Item as Component>::Word> {
+    r.build(17)
+}
+pub fn narrow(r: u8) -> Vec<u16> {
+    make(r)
+}
+pub fn wide(r: u16) -> Vec<u32> {
+    make(r)
+}
+
+pub fn fix<T: Source>(_r: T, item: T::Item, _word: <T::Item as Component>::Word) -> T::Item {
+    item.remap(|w| w)
+}
+pub fn first(x: u16) -> i32 {
+    fix(0u8, 65541, x)
+}
+pub fn second(x: u32) -> i64 {
+    fix(0u16, 4294967302, x)
+}
+pub fn relay<J: Source>(v: J) -> Vec<<J::Item as Component>::Word> {
+    make(v)
+}
+"""
+
+DISPATCH_ORACLE = r"""
+fn main() {
+    println!("namespace baport");
+    macro_rules! run {
+        ($src:ty, $item:ty, $word:ty, $value:expr, $make:ident, $fix:ident) => {{
+            let t = stringify!($src);
+            let args = concat!(stringify!($item), ", ", stringify!($src), ", ", stringify!($word));
+            let same = (37 as $src).same();
+            let expected = $make(37);
+            let narrowed = $fix(12);
+            println!("test \"nested operation {t}\" {{");
+            println!("    let sized = same<{args}>(37)");
+            println!("    assert sized.len() == {}", same.len());
+            for (i, x) in same.iter().enumerate() {
+                println!("    assert sized[{i}] == {x}");
+            }
+            for (i, call) in [
+                format!("make<{args}>(move 37)"),
+                format!("relay<{args}>(move 37)"),
+                format!("make__{t}(37)"),
+                format!("{}(37)", stringify!($make)),
+            ].iter().enumerate() {
+                println!("    let v{i} = {call}");
+                println!("    assert v{i}.len() == {}", expected.len());
+                for (j, x) in expected.iter().enumerate() {
+                    println!("    assert v{i}[{j}] == {x}");
+                }
+            }
+            println!("    assert fix<{args}>(move 0, move {}, move 12) == {narrowed}", $value);
+            println!("    assert fix__{t}(0, {}, 12) == {narrowed}", $value);
+            println!("    assert {}(12) == {narrowed}", stringify!($fix));
+            println!("}}");
+        }}
+    }
+    run!(u8, i32, u16, 65541, narrow, first);
+    run!(u16, i64, u32, 4294967302i64, wide, second);
+}
+"""
+
+
+DEREF = r"""
+use std::ops::Deref;
+pub trait Unit: Copy { type Word: Copy; }
+impl Unit for u16 { type Word = u8; }
+impl Unit for u32 { type Word = u16; }
+pub trait Read {
+    type Item: Unit;
+    fn build(&self, x: u32) -> Vec<<Self::Item as Unit>::Word>;
+    fn get(&self, x: u32) -> Self::Item;
+}
+pub struct Wrapper<I> { pub inner: I, pub offset: u32 }
+impl<I: Deref> Read for Wrapper<I> where I::Target: Read {
+    type Item = <I::Target as Read>::Item;
+    fn build(&self, x: u32) -> Vec<<Self::Item as Unit>::Word> {
+        self.inner.build(x + self.offset)
+    }
+    fn get(&self, x: u32) -> Self::Item {
+        self.inner.get(x + self.offset)
+    }
+}
+#[derive(Copy, Clone)]
+pub struct A { pub value: u8 }
+#[derive(Copy, Clone)]
+pub struct B { pub value: u16 }
+impl Read for A {
+    type Item = u16;
+    fn build(&self, x: u32) -> Vec<u8> { vec![self.value, x as u8] }
+    fn get(&self, x: u32) -> u16 { self.value as u16 + x as u16 }
+}
+impl Read for B {
+    type Item = u32;
+    fn build(&self, x: u32) -> Vec<u16> { vec![x as u16, self.value] }
+    fn get(&self, x: u32) -> u32 { self.value as u32 + 3*x }
+}
+#[derive(Copy, Clone)]
+pub struct PtrA { pub node: A }
+#[derive(Copy, Clone)]
+pub struct PtrB { pub node: B }
+impl Deref for PtrA {
+    type Target = A;
+    fn deref(&self) -> &A { &self.node }
+}
+impl Deref for PtrB {
+    type Target = B;
+    fn deref(&self) -> &B { &self.node }
+}
+pub fn read<I: Deref>(p: &Wrapper<I>, x: u32) -> <I::Target as Read>::Item where I::Target: Read {
+    p.get(x)
+}
+pub fn one(w: &Wrapper<PtrA>, x: u32) -> u16 { read(w, x) }
+pub fn two(w: &Wrapper<PtrB>, x: u32) -> u32 { read(w, x) }
+pub fn build<I: Deref>(w: &Wrapper<I>, x: u32) -> Vec<<<I::Target as Read>::Item as Unit>::Word>
+where I::Target: Read { w.build(x) }
+pub fn pack_a(w: &Wrapper<PtrA>, x: u32) -> Vec<u8> { build(w, x) }
+pub fn pack_b(w: &Wrapper<PtrB>, x: u32) -> Vec<u16> { build(w, x) }
+"""
+
+DEREF_ORACLE = r"""
+fn main() {
+    println!("namespace baport");
+    macro_rules! run {
+        ($ptr:ident, $target:ident, $item:ty, $word:ty, $caller:ident, $pack:ident, $n:expr) => {{
+            let w = Wrapper { inner: $ptr { node: $target { value: $n } }, offset: 11 };
+            let p = stringify!($ptr);
+            let t = stringify!($target);
+            let args = format!("{t}, {p}, {}", stringify!($item));
+            for x in [0, 5, 217] {
+                let value = w.get(x);
+                assert_eq!(value, read(&w, x));
+                assert_eq!(value, $caller(&w, x));
+                println!("test \"deref {p} {x}\" {{");
+                println!("    let w = Wrapper<{p}> {{ inner: {p} {{ node: {t} {{ value: {} }} }}, offset: 11 }}", $n);
+                println!("    assert Wrapper_I__get<{args}>(w, {x}) == {value}");
+                println!("    assert Wrapper_I__get__{p}(w, {x}) == {value}");
+                println!("    assert read<{args}>(w, {x}) == {value}");
+                println!("    assert read__{p}(w, {x}) == {value}");
+                println!("    assert {}(w, {x}) == {value}", stringify!($caller));
+                let expected = w.build(x);
+                assert_eq!(expected, build(&w, x));
+                assert_eq!(expected, $pack(&w, x));
+                let full = format!("{args}, {}", stringify!($word));
+                for (i, call) in [
+                    format!("Wrapper_I__build<{full}>"),
+                    format!("Wrapper_I__build__{p}"),
+                    format!("build<{full}>"),
+                    format!("build__{p}"),
+                    stringify!($pack).to_string(),
+                ].iter().enumerate() {
+                    println!("    let v{i} = {call}(w, {x})");
+                    println!("    assert v{i}.len() == {}", expected.len());
+                    for (j, word) in expected.iter().enumerate() {
+                        println!("    assert v{i}[{j}] == {word}");
+                    }
+                }
+                println!("}}");
+            }
+        }}
+    }
+    run!(PtrA, A, u16, u8, one, pack_a, 91);
+    run!(PtrB, B, u32, u16, two, pack_b, 45919);
+}
+"""
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class NestedProjections(unittest.TestCase):
+    def translate(self, source):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.port = self.root / "port"
+        path = self.root / "lib.rs"
+        path.write_text(source)
+        subprocess.run([*CLI, path, self.port], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["blood", "check", "--json", "--all-errors"], cwd=self.port,
+                       check=True, stdout=subprocess.DEVNULL)
+        return json.loads((self.port / "translation.json").read_text())
+
+    def test_nested_result_and_equality(self):
+        self.check_native(SOURCE, ORACLE, 9)
+
+    def test_default_override_and_projected_callback(self):
+        self.check_native(DISPATCH, DISPATCH_ORACLE, 2)
+
+    def test_projected_deref_read(self):
+        self.check_native(DEREF, DEREF_ORACLE, 6)
+
+    def test_ambiguous_projected_implementor(self):
+        report = self.translate(DEREF + r"""
+pub trait Other { type Word: Copy; }
+pub fn collide<I: Deref>(
+    _w: &Wrapper<I>,
+    _a: <<I::Target as Read>::Item as Unit>::Word,
+    _b: <<I::Target as Read>::Item as Other>::Word,
+) where I::Target: Read, <I::Target as Read>::Item: Other {}
+""")
+        self.assertEqual([f["name"] for f in report["functions"] if f["todo"]], ["collide"])
+
+    def test_mutable_deref_is_not_a_shared_view(self):
+        report = self.translate(DEREF + r"""
+pub trait Edit: Read {
+    fn set(&mut self, x: u32, value: Self::Item);
+}
+pub fn write<I: std::ops::DerefMut>(w: &mut Wrapper<I>, x: u32, v: <I::Target as Read>::Item)
+where I::Target: Edit {
+    w.inner.set(x + w.offset, v)
+}
+""")
+        self.assertEqual([f["name"] for f in report["functions"] if f["todo"]], ["write"])
+
+    def check_native(self, rust, oracle, count):
+        report = self.translate(rust)
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        source = self.root / "oracle.rs"
+        source.write_text(rust + oracle)
+        exe = self.root / "oracle"
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024",
+                        source, "-o", exe], check=True)
+        (self.port / "oracle_test.blood").write_bytes(subprocess.check_output([exe]))
+        result = subprocess.run(
+            ["blood", "test", "--engine", "native"], cwd=self.port, text=True,
+            env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"), capture_output=True,
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn(f"executed={count} passed={count} failed=0 skipped=0 refused=0", output)
+
+    def test_colliding_associated_names(self):
+        report = self.translate(SOURCE + r"""
+pub trait Other { type Digit; }
+pub fn collide<I: Read>(a: <I::Value as Unit>::Digit, b: <I::Value as Other>::Digit)
+    -> (<I::Value as Unit>::Digit, <I::Value as Other>::Digit)
+where I::Value: Other {
+    (a, b)
+}
+""")
+        blocked = [f["name"] for f in report["functions"] if f["todo"]]
+        self.assertEqual(blocked, ["collide"])

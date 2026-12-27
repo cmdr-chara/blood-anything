@@ -922,7 +922,7 @@ pub struct Types<'tcx> {
     pub witness_declarations: RefCell<BTreeMap<String, String>>,
     // Associated types declared as parameters of the current function.
     pub projections: RefCell<BTreeSet<String>>,
-    pub nested_constants: RefCell<HashMap<Ty<'tcx>, (DefId, String)>>,
+    pub nested_projections: RefCell<HashMap<Ty<'tcx>, (Option<DefId>, String)>>,
     pub projection_types: RefCell<std::collections::BTreeMap<String, String>>,
     // Exact associated-type equalities in the current Rust caller, printed
     // using the projection because operation witnesses use that namespace.
@@ -1868,9 +1868,9 @@ impl<'tcx> Types<'tcx> {
             .collect();
         let outer = self.projections.replace(own);
         let outer_types = self.projection_types.replace(Default::default());
-        let nested = self.nested_constants.take();
+        let nested = self.nested_projections.take();
         let mapped = map(self);
-        self.nested_constants.replace(nested);
+        self.nested_projections.replace(nested);
         self.projections.replace(outer);
         self.projection_types.replace(outer_types);
         mapped
@@ -2372,7 +2372,7 @@ impl<'tcx> Types<'tcx> {
             self.cow_bytes_used.set(true);
             return Ok("BaCowBytes".into());
         }
-        if let Some((_, name)) = self.nested_constants.borrow().get(&ty) {
+        if let Some((_, name)) = self.nested_projections.borrow().get(&ty) {
             return Ok(name.clone());
         }
         if let Some(item) = self.sequence_cursor_item(ty) {
@@ -2820,8 +2820,7 @@ impl<'tcx> Types<'tcx> {
     pub(crate) fn derived_clone(&self, imp: DefId, clone_fn: DefId) -> bool {
         use rustc_span::hygiene::{ExpnKind, MacroKind};
         let expansion = self.tcx.def_span(imp).ctxt().outer_expn_data();
-        self.tcx.is_automatically_derived(imp)
-            && matches!(expansion.kind, ExpnKind::Macro(MacroKind::Derive, sym::Clone))
+        matches!(expansion.kind, ExpnKind::Macro(MacroKind::Derive, sym::Clone))
             && expansion.macro_def_id.is_some_and(|id| id.krate == clone_fn.krate)
     }
 

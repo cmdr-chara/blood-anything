@@ -821,6 +821,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             projection: None,
             method_types: Vec::new(),
             concrete_witness: concrete,
+            nested_witness: None,
             byte_buffer_args: Vec::new(),
         });
         Some(crate::types::trait_name(self.tcx, owner))
@@ -1222,16 +1223,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 continue;
             }
             let clauses = self.tcx.clauses_of(imp).instantiate(self.tcx, impl_args);
-            if clauses.into_iter().any(|(clause, _)| {
+            let missing_bound = clauses.into_iter().any(|(clause, _)| {
                 let obligation = Obligation::new(
                     self.tcx,
                     ObligationCause::dummy(),
                     param_env,
                     clause.skip_normalization(),
                 );
-                let holds = infcx.predicate_must_hold_modulo_regions(&obligation);
-                !holds
-            }) {
+                !infcx.predicate_must_hold_modulo_regions(&obligation)
+            });
+            if missing_bound && !self.unique_shared_impl(actual_trait, id, imp, impl_args) {
                 continue;
             }
             found.push((imp, impl_args));
@@ -1245,6 +1246,53 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         }
         Some((target, impl_args))
+    }
+
+    // A caller can require Wrapper<T>: Read without naming all the
+    // bounds on the dependency's impl. For a trait with only Self, no
+    // downstream crate can add another impl for a foreign, non-fundamental
+    // wrapper. If every other impl has a different nominal receiver, the
+    // proven obligation above therefore selects this impl for every valid
+    // substitution. Keep the Copy proof independent of those hidden bounds.
+    fn unique_shared_impl(
+        &self,
+        trait_ref: ty::TraitRef<'tcx>,
+        method: DefId,
+        candidate: DefId,
+        impl_args: ty::GenericArgsRef<'tcx>,
+    ) -> bool {
+        let tcx = self.tcx;
+        let Some(wrapper) = trait_ref.self_ty().ty_adt_def() else {
+            return false;
+        };
+        if trait_ref.args.len() != 1
+            || wrapper.is_fundamental()
+            || tcx.def_kind(method) != DefKind::AssocFn
+        {
+            return false;
+        }
+        let sig = tcx
+            .fn_sig(method)
+            .instantiate_identity()
+            .skip_normalization()
+            .skip_binder();
+        let [input] = sig.inputs() else { return false };
+        if !matches!(input.kind(), ty::Ref(_, ty, hir::Mutability::Not) if ty.is_param(0))
+            || !matches!(sig.output().kind(), ty::Ref(_, _, hir::Mutability::Not))
+        {
+            return false;
+        }
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        impl_args
+            .types()
+            .all(|t| tcx.type_is_copy_modulo_regions(env, t))
+            && tcx.all_impls(trait_ref.def_id).all(|other| {
+                other == candidate
+                    || matches!(
+                        tcx.type_of(other).instantiate_identity().skip_normalization().kind(),
+                        ty::Adt(def, _) if *def != wrapper
+                    )
+            })
     }
 
     pub(super) fn resolved(
@@ -1311,6 +1359,52 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(key)
     }
 
+    // A local struct of scalars and shared slices with only lifetime
+    // parameters gives a finite set of concrete implementations. Resolve
+    // just the operations this fallible helper uses. Its generic Blood
+    // trait may also contain unrelated methods without a usable witness.
+    fn slice_witness(
+        &self,
+        target: DefId,
+        index: usize,
+        actual: Ty<'tcx>,
+    ) -> bool {
+        let ty::Adt(def, params) = *actual.kind() else {
+            return false;
+        };
+        if !def.did().is_local()
+            || !def.is_struct()
+            || def.has_dtor(self.tcx)
+            || params.is_empty()
+            || params.iter().any(|p| p.as_region().is_none())
+            || self.program.types.is_partial_view(actual)
+        {
+            return false;
+        }
+        let mut has_slice = false;
+        for field in def.all_fields() {
+            let ty = field.ty(self.tcx, params).skip_normalization();
+            if crate::types::shared_slice(ty) {
+                has_slice = true;
+            } else if !ty.is_primitive() {
+                return false;
+            }
+        }
+        let key = Key::original(target);
+        if !has_slice || !self.program.functions.get(&key).is_some_and(|f| {
+            f.traits.iter().any(|(owner, p)| owner.is_local() && *p as usize == index)
+        }) {
+            return false;
+        }
+        let Ok(sig) = normalized_signature(self.tcx, key) else {
+            return false;
+        };
+        result_parts(self.tcx, sig.output()).is_some()
+            && sig.inputs().iter().any(|ty| matches!(ty.kind(),
+                ty::Ref(_, inner, _) if matches!(inner.kind(), ty::Param(p) if p.index as usize == index)))
+            && !sig.inputs().iter().any(|ty| matches!(ty.kind(), ty::Param(p) if p.index as usize == index))
+    }
+
     pub(super) fn specialization_key(
         &self,
         target: DefId,
@@ -1334,7 +1428,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 snapshot = args.get(param.index as usize).and_then(|arg| arg.as_type());
             }
-            if crate::types::mutable_view(self.tcx, output) || crate::types::mutable_unit(output) {
+            // A proven Vec field projection remains a slice of its lender
+            // even after specialization. Arrays still take the generic path.
+            if (crate::types::mutable_view(self.tcx, output) || crate::types::mutable_unit(output))
+                && self.program.functions.get(&Key::original(target))
+                    .and_then(|f| f.field_slice.as_ref())
+                    .and_then(|view| view.element(&self.program.types, args))
+                    .is_none()
+            {
                 return Ok(Key::original(target));
             }
         }
@@ -1389,24 +1490,69 @@ impl<'tcx> Lower<'_, 'tcx> {
                         && self.tcx.fn_trait_kind_from_def_id(bound.def_id()).is_some()
                 })
         };
-        // Local trait bounds on &T and 128-bit integers also need the
-        // original Rust type to distinguish implementations after erasure.
-        let erased_witness = |index: usize, arg: ty::GenericArg<'tcx>| {
-            (arg.as_type().is_some_and(wide_int)
-                || matches!(arg.as_type().map(|t| t.kind()),
-                    Some(ty::Ref(_, inner, hir::Mutability::Not)) if scalar(*inner)))
-                && self.program.functions.get(&Key::original(target)).is_some_and(|f| {
-                    f.traits.iter().any(|(owner, param)| {
-                        *param as usize == index && (owner.is_local()
-                            || arg.as_type().is_some_and(wide_int) && self.tcx.is_diagnostic_item(sym::From, *owner))
-                    })
-                })
+        // A visitor implementation specialized on an exclusive loan must
+        // retain the reference in its instance key. Erasing it to the
+        // referent would select a by-value trait implementation instead.
+        let loan_argument = |index: usize, arg: ty::GenericArg<'tcx>| {
+            let Some(actual) = arg.as_type() else {
+                return false;
+            };
+            let ty::Ref(_, inner, hir::Mutability::Mut) = *actual.kind() else {
+                return false;
+            };
+            let ty::Adt(def, params) = *inner.kind() else {
+                return false;
+            };
+            let signature = self.tcx.fn_sig(target).instantiate_identity().skip_normalization().skip_binder();
+            def.did().is_local()
+                && !def.has_dtor(self.tcx)
+                && params.iter().all(|p| p.as_type().is_some_and(scalar))
+                && self.tcx.opt_associated_item(target).and_then(|i| i.trait_item_def_id()).is_some()
+                && matches!(self.tcx.generics_of(target).own_params.as_slice(), [p] if p.index as usize == index)
+                && result_parts(self.tcx, signature.output()).is_some()
+                && matches!(signature.inputs(),
+                    [_, data] if matches!(data.kind(), ty::Param(p) if p.index as usize == index))
         };
+        // Preserve Rust dispatch when erasure loses the implementor, or
+        // when a generic local impl for a dependency struct has no concrete
+        // Blood witness. Limit the latter to Copy structs over scalars so
+        // recursive calls cannot grow the set of substitutions.
+        let local_witness = |index: usize, arg: ty::GenericArg<'tcx>| {
+            let Some(ty) = arg.as_type() else { return false };
+            let Some(function) = self.program.functions.get(&Key::original(target)) else {
+                return false;
+            };
+            function.traits.iter().any(|&(owner, param)| {
+                if param as usize != index {
+                    return false;
+                }
+                if !owner.is_local() {
+                    return wide_int(ty) && self.tcx.is_diagnostic_item(sym::From, owner);
+                }
+                match ty.kind() {
+                    ty::Ref(_, inner, hir::Mutability::Not) => scalar(*inner),
+                    ty::Adt(def, params) if !def.did().is_local() && def.is_struct() => {
+                        !params.is_empty()
+                            && params.iter().all(|p| p.as_type().is_some_and(scalar))
+                            && self.program.types.is_copy(ty)
+                            && self.program.concrete_local_witness(owner, ty).is_none()
+                    }
+                    _ => wide_int(ty),
+                }
+            })
+        };
+        let slice_witness = |(index, arg): (usize, ty::GenericArg<'tcx>)| {
+            arg.as_type().is_some_and(|ty| self.slice_witness(target, index, ty))
+        };
+        let has_slice_witness = args.iter().enumerate().any(slice_witness);
         if args.len() == self.tcx.generics_of(target).count()
             && args.iter().enumerate().all(|(index, a)| {
                 a.as_type().is_some_and(supported)
                     || stored_pointer(index, a)
-                    || erased_witness(index, a)
+                    || (has_slice_witness
+                        && (slice_witness((index, a)) || a.as_type().is_some_and(|t| t.is_unit())))
+                    || loan_argument(index, a)
+                    || local_witness(index, a)
                     || (trait_method && index == 0 && a.as_type().is_some_and(wide_int))
                     || a.as_region().is_some()
                     || a.as_const()
@@ -2148,6 +2294,212 @@ impl<'tcx> Lower<'_, 'tcx> {
         )
     }
 
+    fn builtin_read(check: &TypeckResults<'tcx>, expr: &Expr<'tcx>) -> bool {
+        check.expr_adjustments(expr).iter().all(|adjustment| {
+            matches!(
+                adjustment.kind,
+                Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+            )
+        })
+    }
+
+    // Self alone cannot distinguish Borrow<[T]> from Borrow<Vec<T>>.
+    // Check every bound on this rustc parameter after substitution.
+    fn borrows_slice(
+        &self,
+        target: DefId,
+        site: ty::GenericArgsRef<'tcx>,
+        index: u32,
+        element: Ty<'tcx>,
+    ) -> bool {
+        let tcx = self.tcx;
+        let mut found = false;
+        for clause in tcx.param_env(target).caller_bounds() {
+            let Some(bound) = clause.as_trait_clause().map(|b| b.skip_binder()) else {
+                continue;
+            };
+            if tcx.is_diagnostic_item(sym::Borrow, bound.def_id())
+                && matches!(bound.self_ty().kind(), ty::Param(p) if p.index == index)
+            {
+                let target = ty::EarlyBinder::bind(tcx, bound.trait_ref.args.type_at(1))
+                    .instantiate(tcx, site)
+                    .skip_normalization();
+                if target != Ty::new_slice(tcx, element) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
+    }
+
+    // For holder.field().observe(), keep the field as a place through
+    // the shared call. This avoids copying unrelated generic parameters
+    // of the holder just to satisfy the getter's standalone signature.
+    fn shared_getter(&self, arg: &'tcx Expr<'tcx>) -> Option<(&'tcx Expr<'tcx>, String)> {
+        let E::MethodCall(_, receiver, [], _) = arg.kind else {
+            return None;
+        };
+        let ty::Ref(_, inner, hir::Mutability::Not) = *self.check.expr_ty(arg).kind() else {
+            return None;
+        };
+        let ty::Ref(_, outer, hir::Mutability::Not) = *self.check.expr_ty_adjusted(receiver).kind()
+        else {
+            return None;
+        };
+        if !outer.has_non_region_param()
+            || !outer.ty_adt_def()?.is_struct()
+            || !inner.ty_adt_def()?.is_struct()
+            || self.program.types.is_partial_view(outer)
+            || self.program.types.is_partial_view(inner)
+            || !self.local_field_place(receiver)
+            || !Self::builtin_read(&self.check, receiver)
+            || !Self::builtin_read(&self.check, arg)
+        {
+            return None;
+        }
+        let tcx = self.tcx;
+        let hir::Node::Expr(parent) = tcx.parent_hir_node(arg.hir_id) else {
+            return None;
+        };
+        let E::MethodCall(_, base, [], _) = parent.kind else {
+            return None;
+        };
+        let observer = self.check.type_dependent_def_id(parent.hir_id)?;
+        let result = self.check.expr_ty(parent);
+        if base.hir_id != arg.hir_id
+            || !observer.is_local()
+            || tcx.trait_of_assoc(observer).is_some()
+            || !matches!(
+                tcx.fn_sig(observer).skip_binder().inputs().skip_binder()[0].kind(),
+                ty::Ref(_, _, hir::Mutability::Not)
+            )
+            || result.has_non_region_param()
+            || result.walk().any(|part| part.as_region().is_some())
+            || !self.program.types.is_copy(result)
+        {
+            return None;
+        }
+        let id = self.check.type_dependent_def_id(arg.hir_id)?;
+        if tcx.trait_of_assoc(id).is_some() || tcx.fn_sig(id).skip_binder().safety().is_unsafe() {
+            return None;
+        }
+        let body = tcx.hir_maybe_body_owned_by(id.as_local()?)?;
+        let (binding, tail) = crate::types::views::getter_tail(body)?;
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = tail.kind else {
+            return None;
+        };
+        let E::Field(base, field) = place.kind else {
+            return None;
+        };
+        let check = tcx.typeck_body(body.id());
+        if !matches!(base.kind, E::Path(ref path)
+                if check.qpath_res(path, base.hir_id) == Res::Local(binding))
+            || !Self::builtin_read(check, base)
+            || !check.expr_adjustments(place).is_empty()
+            || !Self::builtin_read(check, tail)
+            || !Self::builtin_read(check, body.value)
+        {
+            return None;
+        }
+        Some((receiver, ident(field)))
+    }
+
+    // The standard Vec<T> -> &[T] borrow preserves the entire sequence.
+    // Custom Borrow or Deref could change the view or run arbitrary code.
+    fn borrowed_vector(
+        &self,
+        check: &Checked<'tcx>,
+        expr: &'tcx Expr<'tcx>,
+    ) -> Option<&'tcx Expr<'tcx>> {
+        let E::MethodCall(_, base, [], _) = expr.kind else {
+            return None;
+        };
+        let borrow = check.type_dependent_def_id(expr.hir_id)?;
+        let owner = self.tcx.trait_of_assoc(borrow)?;
+        let args = check.node_args(expr.hir_id);
+        if !self.tcx.is_diagnostic_item(sym::Borrow, owner)
+            || !Self::builtin_read(check, expr)
+            || !Self::builtin_read(check, base)
+            || !matches!(args.type_at(0).kind(), ty::Adt(def, vec_args)
+                if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    && matches!(args.type_at(1).kind(), ty::Slice(item) if *item == vec_args.type_at(0)))
+        {
+            return None;
+        }
+        Some(base)
+    }
+
+    // A concrete argument of an otherwise generic call can select a
+    // blanket impl for which we have no Blood witness. Follow a shared
+    // observer through rustc's selected methods, keeping the caller's
+    // storage as a place. Each body must use its input exactly once and
+    // contain only projections and shared calls, including in overrides.
+    fn shared_observer(
+        &self,
+        method: DefId,
+        site: ty::GenericArgsRef<'tcx>,
+        depth: usize,
+    ) -> Option<String> {
+        let tcx = self.tcx;
+        if depth == 0 || tcx.generics_of(method).count() != site.len() {
+            return None;
+        }
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let instance = ty::Instance::try_resolve(tcx, env, method, site).ok()??;
+        let ty::InstanceKind::Item(id) = instance.def else {
+            return None;
+        };
+        let local = id.as_local()?;
+        let body = tcx.hir_maybe_body_owned_by(local)?;
+        let (binding, tail) = crate::types::views::getter_tail(body)?;
+        let check = Checked {
+            raw: tcx.typeck(local),
+            tcx,
+            args: Some(instance.args),
+        };
+        if !matches!(check.pat_ty(body.params[0].pat).kind(), ty::Ref(_, _, hir::Mutability::Not))
+            || tcx.fn_sig(id).skip_binder().safety().is_unsafe()
+        {
+            return None;
+        }
+        if !check.expr_ty(tail).is_usize() && !check.expr_ty(tail).is_bool() {
+            return None;
+        }
+        let E::MethodCall(_, mut receiver, [], _) = tail.kind else {
+            return None;
+        };
+        let target = check.type_dependent_def_id(tail.hir_id)?;
+        let suffix = if self.inherent_slice_method(target, &["len", "is_empty"]) {
+            receiver = self.borrowed_vector(&check, receiver)?;
+            format!(".{}()", tcx.item_name(target))
+        } else {
+            self.shared_observer(target, check.node_args(tail.hir_id), depth - 1)?
+        };
+        let mut fields = Vec::new();
+        while let E::Field(base, field) = receiver.kind {
+            if !Self::builtin_read(&check, receiver)
+                || self.program.types.is_partial_view(check.expr_ty_adjusted(base))
+                || !check.expr_ty_adjusted(base).ty_adt_def().is_some_and(|def| {
+                    def.is_struct() && def.did().is_local()
+                })
+            {
+                return None;
+            }
+            fields.push(format!(".{}", ident(field)));
+            receiver = base;
+        }
+        if !Self::builtin_read(&check, receiver)
+            || !matches!(receiver.kind, E::Path(ref path)
+                if check.qpath_res(path, receiver.hir_id) == Res::Local(binding))
+        {
+            return None;
+        }
+        fields.reverse();
+        fields.push(suffix);
+        Some(fields.concat())
+    }
+
     // Prove the selected &U implementation calls the same operation on U
     // once with the original arguments and returns its result unchanged.
     // Track provenance through temporary copies instead of assuming MIR slots.
@@ -2459,6 +2811,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.output_constructor.is_some() {
             return Err("output-only enum variant".into());
         }
+        if function.state_input || function.state_output {
+            self.check_state_forward(function, args)?;
+        }
         if function.any_type_id.is_some() {
             return Err("Any projection requires a borrowed host handle".into());
         }
@@ -2468,7 +2823,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.cell_setter.is_some() {
             return Err("RefCell setter requires an exclusive host borrow".into());
         }
-        if function.erased_borrows {
+        if function.erased_borrows && !(
+            matches!(args, [receiver] if self.program.functions[&self.key].forwarded_getter
+                == Some((key.id, receiver.hir_id)))
+            && !function.getter_transforms.is_empty()
+            && function.params[0].1 == self.program.functions[&self.key].params[0].1
+        ) {
             return Err("unrepresented borrowed call argument".into());
         }
         if function.copied_callback.is_some() {
@@ -2606,13 +2966,32 @@ impl<'tcx> Lower<'_, 'tcx> {
                     continue;
                 };
                 let concrete_external = !actual.has_non_region_param() && !actual.is_primitive();
-                if owner.is_local() && !actual.has_non_region_param() {
-                    self.concrete_witnesses.push((owner, actual));
-                }
                 let local = actual
                     .peel_refs()
                     .ty_adt_def()
                     .is_some_and(|def| def.did().is_local());
+                if owner.is_local() && !actual.has_non_region_param() {
+                    // A blanket impl for a dependency type has no concrete
+                    // witness. Specialize a proven shared read at this site.
+                    if concrete_external
+                        && !local
+                        && self.program.concrete_local_witness(owner, actual).is_none()
+                    {
+                        if let [receiver] = args
+                            && payload.is_none()
+                            && bound_args.is_none()
+                            && Self::builtin_read(&self.check, receiver)
+                            && matches!(self.check.expr_ty_adjusted(receiver).kind(),
+                                ty::Ref(_, _, hir::Mutability::Not))
+                            && self.local_field_place(receiver)
+                            && let Some(suffix) = self.shared_observer(key.id, instantiation, 8)
+                        {
+                            return Ok(format!("{}{suffix}", self.expr(receiver)?));
+                        }
+                        return Err("local trait witness".into());
+                    }
+                    self.concrete_witnesses.push((owner, actual));
+                }
                 if self.tcx.lang_items().iterator_trait() == Some(owner)
                     && function.operations.iter().any(|operation| {
                         operation.owner == owner
@@ -2632,18 +3011,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if !concrete_external {
                     continue;
                 }
-                // Orphan impls can implement a local trait for a dependency
-                // type. The emitter only supports an already concrete impl;
-                // it cannot specialize a generic orphan impl at each use yet,
-                // so reject that call instead of emitting an unimplemented
-                // witness requirement.
-                if owner.is_local()
-                    && !local
-                    && self.program.concrete_local_witness(owner, actual).is_none()
-                {
-                    return Err("local trait witness".into());
-                }
                 if !owner.is_local() && (!local || self.tcx.is_lang_item(owner, LangItem::Clone)) {
+                    if self.tcx.is_diagnostic_item(sym::Borrow, owner)
+                        && let ty::Adt(def, vec_args) = actual.kind()
+                        && self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    {
+                        if !self.borrows_slice(key.id, instantiation, index, vec_args.type_at(0)) {
+                            return Err("unsupported Vec borrow target".into());
+                        }
+                        self.concrete_witnesses.push((owner, actual));
+                        continue;
+                    }
                     // Both String and &str map to Blood str. Only accept the
                     // exact standard target: a different Into destination may
                     // select a user conversion even on the same source type.
@@ -3037,7 +3415,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         });
         let name = read_name.as_ref().unwrap_or(&function.name);
         let mut generic_suffix = String::new();
-        if key.args.is_none()
+        if key.args.is_none() && let Some(view) = &function.field_slice {
+            if view.element.has_aliases() {
+                return Err("projected field slice requires specialization".into());
+            }
+            let element = instantiation
+                .and_then(|args| view.element(&self.program.types, args))
+                .ok_or("unproven slice container")?;
+            generic_suffix = format!("<{}>", self.ty(element)?);
+        } else if key.args.is_none()
             && !function.generics.is_empty()
             && let Some(instantiation) = instantiation
         {
@@ -3095,7 +3481,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         mapped.push(self.ty(types[type_index])?);
                         type_index += 1;
                     } else if let Some((&term, _)) = function
-                        .nested_constants
+                        .nested_projections
                         .iter()
                         .find(|(_, (_, declared))| declared == name)
                     {
@@ -3258,9 +3644,41 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                 }
                 if type_index == types.len() {
+                    // A forwarding call may reuse the exact same loan
+                    // bounds only when all parameters and projections
+                    // survive unchanged, including the visitor output.
+                    if self.key.is_original()
+                        && constants.is_empty()
+                        && types.iter().all(|ty| matches!(ty.kind(), ty::Param(_)))
+                        && mapped.iter().map(String::as_str).eq(caller.iter().map(|g| base(g)))
+                        && mapped.iter().map(String::as_str).eq(function.generics.iter().map(|g| base(g)))
+                    {
+                        self.loan_forward = Some(key);
+                    }
                     generic_suffix = format!("<{}>", mapped.join(", "));
                 }
             }
+        }
+        if function.state_mut {
+            values.push(format!("mut {}", self.program.functions[&self.key].params[args.len()].0));
+        } else if function.state_input {
+            values.push(format!("move {}", self.program.functions[&self.key].params[1].0));
+        }
+        if !function.state_methods.is_empty() || !function.loan_operations.is_empty() {
+            let declared = function.generics.iter()
+                .map(|param| param.split(':').next().unwrap())
+                .collect::<Vec<_>>().join(", ");
+            if generic_suffix != format!("<{declared}>") {
+                return Err("non-identity state dispatch substitution".into());
+            }
+            generic_suffix.pop();
+            if !function.state_methods.is_empty() {
+                generic_suffix.push_str(", BaDispatch");
+            }
+            if !function.loan_operations.is_empty() {
+                generic_suffix.push_str(", BaProvider");
+            }
+            generic_suffix.push('>');
         }
         if let Some(context) = function.caller_context {
             let Some(site) = caller_site else {
@@ -3415,9 +3833,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             _ => None,
         };
         if let Some(id) = callee {
-            // The value/channel mode of a function is fixed by its generic
-            // definition, so every instance key sharing the id agrees. Trait
-            // methods resolve to their impls, whose ids share the mode.
+            // A trait declaration and its selected impl have different
+            // DefIds. Inspect the impl's generic definition: a projected
+            // error stays a value even when the instance normalizes it.
+            let id = if self.tcx.trait_of_assoc(id).is_some()
+                && let E::MethodCall(..) = expr.kind
+                && !self.check.node_args(expr.hir_id).has_non_region_param()
+                && let Ok(Some(instance)) = ty::Instance::try_resolve(
+                    self.tcx,
+                    ty::TypingEnv::post_analysis(self.tcx, self.id),
+                    id,
+                    self.check.node_args(expr.hir_id),
+                )
+            {
+                instance.def_id()
+            } else {
+                id
+            };
             if let Some(function) = self
                 .program
                 .functions
@@ -9284,7 +9716,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if !self.chunk_origins.is_empty()
+            && let [base] = args
+            && let Some(offset) = self.chunk_offset(e, receiver, base)
+        {
+            return offset;
+        }
         let function = &self.program.functions[&self.key];
+        if let Some((base, field)) = self.shared_getter(e) {
+            return Ok(format!("{}.{field}", self.expr(base)?));
+        }
+        if function.field_slice.as_ref().is_some_and(|view| view.borrow == e.hir_id) {
+            // The proven conversion may include the standard Vec to slice
+            // deref. Project the field directly, before trait dispatch.
+            return Ok(format!("{}[..]", self.expr(receiver)?));
+        }
         if let Some(read) = self.program.types.optional_rc_member(self.check.raw, e) {
             let slot = format!("{}.{}", self.expr(read.base)?, read.name);
             return Ok(if read.predicate {
@@ -9294,6 +9740,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             });
         }
         if let Some(&index) = function.virtual_calls.get(&e.hir_id) {
+            if let Some(transform) = function.getter_transforms.get(&e.hir_id) {
+                return self.getter_transform(transform, function.params[index].0.clone());
+            }
             return self.bound_callback(index, args);
         }
         if args.is_empty()
@@ -9604,6 +10053,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         true
     }
 
+    fn deref_method(&self) -> Option<DefId> {
+        let tr = self.tcx.lang_items().deref_trait()?;
+        self.tcx
+            .associated_items(tr)
+            .in_definition_order()
+            .find(|item| item.is_method() && item.name().as_str() == "deref")
+            .map(|item| item.def_id)
+    }
+
     pub(super) fn param_deref_witness(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -9645,25 +10103,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(None);
         }
-        let Some(method) = tcx
-            .associated_items(deref_tr)
-            .in_definition_order()
-            .find(|item| item.name().as_str() == "deref")
-        else {
+        let Some(method) = self.deref_method() else {
             return Ok(None);
         };
         let self_ty = self.check.expr_ty(receiver).peel_refs();
         let args = tcx.mk_args(&[self_ty.into()]);
         let previous = self.suppress_deref_adjust_error;
         self.suppress_deref_adjust_error = true;
-        let code = self.call_operation_with_site(
-            e,
-            deref_tr,
-            method.def_id,
-            &[receiver],
-            false,
-            Some(args),
-        );
+        let code =
+            self.call_operation_with_site(e, deref_tr, method, &[receiver], false, Some(args));
         self.suppress_deref_adjust_error = previous;
         Ok(Some(code?))
     }
@@ -9894,6 +10342,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(code) = self.clock_method(e, id, receiver, args)? {
             return Ok(code);
         }
+        if self.inherent_slice_method(id, &["len", "is_empty"])
+            && let Some(vector) = self.borrowed_vector(&self.check, receiver)
+        {
+            return Ok(format!("({}).{name}()", self.expr(vector)?));
+        }
         if args.is_empty()
             && Self::inherent_lang_method(tcx, id, LangItem::MaybeUninit, &["assume_init"])
             && let ty::Adt(def, args) = self.check.expr_ty(receiver).peel_refs().kind()
@@ -9981,6 +10434,37 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(code) = self.char_cursor_read(receiver, id, name)?
         {
             return Ok(code);
+        }
+        if let Some((tr, target)) = self.projected_deref_read(e) {
+            let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
+            if self.key.args.is_none() {
+                return self.call_operation(e, tr, id, &all, false);
+            }
+            // Once specialized, neither projection remains in the signature.
+            // Resolve the implicit Deref before invoking the concrete method.
+            let source = self.check.expr_ty(receiver);
+            let deref = self.deref_method().ok_or("missing Deref method")?;
+            let (reader, site) = self.resolved(id, self.check.node_args(e.hir_id));
+            let (access, access_site) = self.resolved(deref, tcx.mk_args(&[source.into()]));
+            if !reader.is_local()
+                || reader == id
+                || !access.is_local()
+                || !self.program.types.is_copy(target)
+            {
+                return Err("unproven specialized deref read".into());
+            }
+            let key = self.call_key(access, access_site)?;
+            let value =
+                self.invoke_instantiated(key, &[receiver], None, Some(access_site), None, None)?;
+            let key = self.call_key(reader, site)?;
+            return self.invoke_instantiated(
+                key,
+                &all,
+                None,
+                Some(site),
+                Some(&[&value]),
+                Some(e.span),
+            );
         }
         if let Some(witness) = self.param_deref_witness(e, receiver)? {
             // The method resolved on the deref target of a bounded parameter.
@@ -10242,7 +10726,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         if name == "map_err"
             && let [conversion] = args
             && result_parts(tcx, self.check.expr_ty(e)).is_some()
-            && self.is_body_tail(e)
+            && (self.is_body_tail(e)
+                || (self.program.functions[&self.key].state_input && self.result_exits.contains(&e.hir_id)))
         {
             return self.map_err_block(e, receiver, conversion);
         }
@@ -10872,6 +11357,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .flatten();
             if let Some(instance) = instance
                 && instance.def_id().is_local()
+                && !self.program.types.is_partial_view(ty)
                 && tcx
                     .impl_of_assoc(instance.def_id())
                     .is_some_and(|imp| !tcx.is_automatically_derived(imp))
@@ -10885,11 +11371,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                     None,
                 );
             }
-            if self.program.types.cloneable_data(ty)
-                && !self.handwritten_clone_in_tree(ty, id, 0, &mut HashSet::new())
-            {
-                return Ok(format!("({}).clone()", self.expr(receiver)?));
-            }
             // A partial view omits part of the Rust value. Cloning only the
             // represented view is exact only when the selected Clone instance
             // is a fieldwise structural clone and every field clone, including
@@ -10897,11 +11378,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             // The representationally empty constructor domain alone is not a
             // proof: views may arrive from elsewhere and a handwritten impl
             // can carry the automatically_derived attribute.
-            if self.program.types.is_partial_view(ty)
-                && self.partial_view_clone_exact(ty, id, 0, &mut HashSet::new())
-            {
+            let exact = if self.program.types.is_partial_view(ty) {
+                self.partial_view_clone_exact(ty, id, 0, &mut HashSet::new(), false)
+                    || self.private_empty_slot(receiver)
+            } else {
+                self.program.types.cloneable_data(ty)
+                    && !self.handwritten_clone_in_tree(ty, id, 0, &mut HashSet::new())
+            };
+            if exact {
                 return Ok(format!("({}).clone()", self.expr(receiver)?));
             }
+
             return Err("clone of a type with a handwritten Clone impl".into());
         }
         let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
@@ -11089,9 +11576,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let Some(integer) = self.integer_impl(id) {
             return self.integer(e, integer, id, receiver, args);
-        }
-        if wide_int(ty) && tcx.trait_of_assoc(id).is_some() {
-            return Err("wide integer trait method".into());
         }
         if matches!(name, "min" | "max" | "cmp")
             && let [right] = args
@@ -14192,12 +14676,13 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Require the compiler's built-in derive expansion for each user type.
     // A partial view can hide fields, so even a hidden field must be safe to
     // clone without invoking user code.
-    fn partial_view_clone_exact(
+    pub(super) fn partial_view_clone_exact(
         &self,
         value: Ty<'tcx>,
         clone_method: DefId,
         depth: u32,
         seen: &mut HashSet<Ty<'tcx>>,
+        empty_omitted: bool,
     ) -> bool {
         if depth > 64 {
             return false;
@@ -14206,7 +14691,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return true;
         }
         let tcx = self.tcx;
-        let mut exact = |ty| self.partial_view_clone_exact(ty, clone_method, depth + 1, seen);
+        let mut exact = |ty| self.partial_view_clone_exact(ty, clone_method, depth + 1, seen, false);
         match *value.kind() {
             ty::Ref(_, _, hir::Mutability::Not) | ty::RawPtr(..) => true,
             ty::Tuple(fields) => fields.iter().all(exact),
@@ -14222,7 +14707,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 };
                 tcx.impl_of_assoc(instance.def_id())
                     .is_some_and(|imp| self.program.types.derived_clone(imp, clone_method))
+                    && !def.has_dtor(tcx)
                     && def.all_fields().all(|field| {
+                        // The private slot proof establishes outer None. Its
+                        // Clone and Drop never enter the payload, even for
+                        // nested options containing a shared handle.
+                        if empty_omitted
+                            && !self.program.types.views[&def.did()].fields.contains_key(&field.name)
+                        {
+                            return true;
+                        }
                         exact(tcx.type_of(field.did).instantiate(tcx, args).skip_normalization())
                     })
             }

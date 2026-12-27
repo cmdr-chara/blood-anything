@@ -1,0 +1,340 @@
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+SKILL = Path(__file__).resolve().parents[1] / "skills/blood-anything"
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+SOURCE = r"""
+pub trait Supply {
+    type Item;
+    fn take(&mut self) -> Self::Item;
+}
+pub trait Apply<T> {
+    type Out;
+    fn apply(&mut self, input: T) -> Self::Out;
+}
+pub fn forward<'a, S: Supply, A: Apply<S::Item>>(s: &'a mut S, a: &mut A) -> A::Out {
+    a.apply(s.take())
+}
+pub fn through<'a, S: Supply, A: Apply<S::Item>>(s: &'a mut S, a: &mut A) -> A::Out {
+    forward(s, a)
+}
+#[derive(Clone, Copy)]
+pub struct Counter { pub n: u32 }
+impl Supply for Counter {
+    type Item = u32;
+    fn take(&mut self) -> u32 { self.n += 1; self.n }
+}
+#[derive(Clone, Copy)]
+pub struct Accum { pub n: u32 }
+impl Apply<u32> for Accum {
+    type Out = u32;
+    fn apply(&mut self, input: u32) -> u32 { self.n = self.n * 10 + input; self.n }
+}
+pub fn twice(s: &mut Counter, a: &mut Accum) -> u32 {
+    let first = forward(s, a);
+    first + through(s, a)
+}
+pub struct Resource { pub n: u32 }
+impl Drop for Resource { fn drop(&mut self) { panic!() } }
+pub fn pass<T>(x: T) -> T { x }
+pub fn rejected(x: Resource) -> Resource { pass(x) }
+pub struct Token { pub n: u32 }
+pub struct Source { pub n: u32 }
+pub struct Sink { pub n: u32 }
+impl Supply for Source {
+    type Item = Token;
+    fn take(&mut self) -> Token { self.n += 1; Token { n: self.n } }
+}
+impl Apply<Token> for Sink {
+    type Out = Token;
+    fn apply(&mut self, input: Token) -> Token {
+        self.n = self.n * 10 + input.n;
+        input
+    }
+}
+pub trait Packed<T> {
+    type Result;
+}
+pub fn nested<S: Supply, A: Packed<Option<S::Item>>>(a: A::Result) -> A::Result { a }
+"""
+
+ORACLE = """
+fn main() {
+    let mut s = Counter { n: 0 };
+    let mut a = Accum { n: 0 };
+    assert_eq!(forward(&mut s, &mut a), 1);
+    assert_eq!(through(&mut s, &mut a), 12);
+    assert_eq!(forward(&mut s, &mut a), 123);
+    assert_eq!(through(&mut s, &mut a), 1234);
+    assert_eq!(twice(&mut s, &mut a), 135801);
+    assert_eq!((s.n, a.n), (6, 123456));
+
+    let mut s = Source { n: 0 };
+    let mut a = Sink { n: 0 };
+    let x = forward(&mut s, &mut a);
+    let y = through(&mut s, &mut a);
+    assert_eq!((x.n, y.n, s.n, a.n), (1, 2, 2, 12));
+}
+"""
+
+# The generic trait ABI is public. Supply its parameterized impls by
+# forwarding to the translated concrete methods.
+DIRECT = """
+namespace baport
+
+impl BaTrait_Apply<u32, u32> for Accum {
+    fn apply_T(mut this: Accum, move input: u32) -> u32 { Accum_apply(mut this, input) }
+}
+
+test "apply an owned item twice" {
+    let s = Counter { n: 0 }
+    let a = Accum { n: 0 }
+    assert forward<u32, Counter, u32, Accum>(mut s, mut a) == 1
+    assert through<u32, Counter, u32, Accum>(mut s, mut a) == 12
+    assert forward__Counter_Accum(mut s, mut a) == 123
+    assert through__Counter_Accum(mut s, mut a) == 1234
+    assert twice(mut s, mut a) == 135801
+    assert s.n == 6
+    assert a.n == 123456
+}
+
+impl BaTrait_Apply<Token, Token> for Sink {
+    fn apply_T(mut this: Sink, move input: Token) -> Token { Sink_apply(mut this, move input) }
+}
+
+test "forward a noncopy token" {
+    let s = Source { n: 0 }
+    let a = Sink { n: 0 }
+    let x = forward<Token, Source, Token, Sink>(mut s, mut a)
+    let y = through<Token, Source, Token, Sink>(mut s, mut a)
+    assert x.n == 1
+    assert y.n == 2
+    assert a.n == 12
+    assert s.n == 2
+}
+"""
+
+
+BORROWS = """
+use std::borrow::Borrow;
+pub trait Measure<T>: Borrow<[u32]> {
+    type Out;
+    fn width(&self) -> usize { self.borrow().len() }
+}
+impl<T> Measure<T> for Vec<u32> { type Out = Vec<T>; }
+pub struct Group<I: Iterator, B> { pub extra: I, pub other: I::Item, pub data: B }
+impl<I: Iterator, B: Measure<I::Item>> Group<I, B> {
+    pub fn width(&self) -> usize { self.data.width() }
+}
+pub fn extend<I: Iterator>(group: &mut Group<I, Vec<u32>>) -> usize {
+    let before = group.width();
+    group.data.push(42);
+    10 * before + group.width()
+}
+impl<I: Iterator, B: Measure<I::Item>> Group<I, B> {
+    pub fn consume(self) -> usize {
+        let Self { data, .. } = self;
+        data.borrow().len()
+    }
+}
+pub fn finish<I: Iterator>(group: Group<I, Vec<u32>>) -> usize {
+    let size = group.width();
+    size * 100 + group.consume()
+}
+#[derive(Copy, Clone)]
+pub struct Stream { pub n: u32 }
+impl Iterator for Stream {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> { None }
+}
+pub fn caller(mut group: Group<Stream, Vec<u32>>) -> usize {
+    let first = extend(&mut group);
+    first + finish(group)
+}
+struct Guard;
+impl Drop for Guard {
+    fn drop(&mut self) { panic!("drop ran") }
+}
+pub trait Changed<T>: Borrow<[u32]> {
+    type Out;
+    fn width(&self) -> usize { self.borrow().len() }
+}
+impl<T> Changed<T> for Vec<u32> {
+    type Out = Vec<T>;
+    fn width(&self) -> usize {
+        let _guard = Guard;
+        let view: &[u32] = self.borrow();
+        view.len()
+    }
+}
+pub fn look<I: Iterator, B: Changed<I::Item>>(group: &Group<I, B>) -> usize {
+    group.data.width()
+}
+pub fn reject<I: Iterator>(group: &Group<I, Vec<u32>>) -> usize {
+    look(group)
+}
+"""
+
+BORROW_ORACLE = """
+fn sample() -> Group<Stream, Vec<u32>> {
+    Group { extra: Stream { n: 0 }, other: 1, data: vec![7] }
+}
+
+fn main() {
+    let mut group = sample();
+    assert_eq!(group.width(), 1);
+    assert_eq!(extend(&mut group), 12);
+    assert_eq!(extend(&mut group), 23);
+    assert_eq!(group.data, vec![7, 42, 42]);
+    assert_eq!(finish(group), 303);
+    assert_eq!(finish(sample()), 101);
+    assert_eq!(caller(sample()), 214);
+    assert!(std::panic::catch_unwind(|| reject(&sample())).is_err());
+}
+"""
+
+BORROW_DIRECT = """
+namespace baport
+
+impl BaTrait_Measure<u32, Vec<u32>> for Vec<u32> {
+    fn width_T(arg0: Vec<u32>) -> u64 { width__std__vec__Vec_u32__u32(arg0) }
+}
+
+fn sample() -> Group<Stream, Vec<u32>, u32> {
+    let data: Vec<u32> = Vec.new()
+    data.push(7)
+    Group<Stream, Vec<u32>, u32> { extra: Stream { n: 0 }, other: 1, data: move data }
+}
+
+test "shared observation preserves storage until consumption" {
+    let group = sample()
+    assert Group_I__B__width<u32, Stream, Vec<u32>, Vec<u32>>(group) == 1
+    assert Group_I__B__width__Stream_std__vec__Vec_u32_(group) == 1
+    assert extend<u32, Stream>(mut group) == 12
+    assert extend__Stream(mut group) == 23
+    assert group.data[0] == 7
+    assert group.data[2] == 42
+    assert finish<u32, Stream>(move group) == 303
+    assert finish__Stream(move sample()) == 101
+    assert caller(move sample()) == 214
+}
+"""
+
+
+GETTERS = """
+pub struct Counts<I> { pub count: u32, pub inner: I }
+impl<I> Counts<I> {
+    pub fn current(&self) -> u32 { self.count }
+}
+pub struct Holder<I, B> { pub info: Counts<I>, pub data: B }
+impl<I, B> Holder<I, B> {
+    pub fn info(&self) -> &Counts<I> { &self.info }
+    pub fn trap(&self) -> &Counts<I> {
+        assert!(self.info.count < 7);
+        &self.info
+    }
+}
+pub fn change<I>(x: &mut Holder<I, Vec<u32>>) -> u32 {
+    let before = x.info().current();
+    x.info.count += 1;
+    x.data.push(before);
+    before * 10 + x.info().current()
+}
+pub fn trap_call<I>(x: &Holder<I, Vec<u32>>) -> u32 { x.trap().current() }
+pub fn twice(x: &mut Holder<u32, Vec<u32>>) -> u32 { change(x) + change(x) }
+"""
+
+GETTER_ORACLE = """
+fn main() {
+    let mut x = Holder { info: Counts { count: 3, inner: 9u32 }, data: vec![] };
+    assert_eq!(change(&mut x), 34);
+    assert_eq!(change::<u32>(&mut x), 45);
+    assert_eq!(twice(&mut x), 123);
+    assert_eq!(x.info.count, 7);
+    assert_eq!(x.info.inner, 9);
+    assert_eq!(x.data, vec![3, 4, 5, 6]);
+    assert!(std::panic::catch_unwind(|| trap_call(&x)).is_err());
+}
+"""
+
+GETTER_DIRECT = """
+namespace baport
+test "a getter reads the same field after mutation" {
+    let info = Counts<u32> { count: 3, inner: 9 }
+    let x = Holder<u32, Vec<u32>> { info: move info, data: [] }
+    assert change<u32>(mut x) == 34
+    assert change__u32(mut x) == 45
+    assert twice(mut x) == 123
+    assert x.info.count == 7
+    assert x.info.inner == 9
+    assert x.data.len() == 4
+    assert x.data[0] == 3
+    assert x.data[3] == 6
+}
+"""
+
+
+@unittest.skipUnless(
+    shutil.which("rustup") and shutil.which("blood")
+    and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
+    "requires Blood and the pinned rustc-dev nightly",
+)
+class ProjectedMoves(unittest.TestCase):
+    def compare(self, rust, oracle, direct, count):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "moves.rs"
+            port = root / "port"
+            source.write_text(rust + oracle)
+            subprocess.run(["rustc", "+" + TOOLCHAIN, source, "-o", root / "oracle"], check=True)
+            subprocess.run([root / "oracle"], check=True, stderr=subprocess.PIPE)
+            source.write_text(rust)
+            subprocess.run(
+                [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc", source, port],
+                check=True, stdout=subprocess.PIPE,
+            )
+            generated = (port / "port.blood").read_text()
+            (port / "direct_test.blood").write_text(direct)
+            subprocess.run(
+                ["blood", "check", "--json", "--all-errors"],
+                cwd=port, check=True, stdout=subprocess.PIPE,
+            )
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "db"],
+                cwd=port, env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn(f"executed={count} passed={count}", result.stdout)
+            return generated
+
+    def test_associated_input_moves_once_and_receivers_can_be_reused(self):
+        generated = self.compare(SOURCE, ORACLE, DIRECT, 2)
+        self.assertIn("A: BaTrait_Apply<S_Item, A_Out>", generated)
+        self.assertIn("BaTrait_Apply.apply_T(mut a, move BaTrait_Supply.take(mut s))", generated)
+        self.assertRegex(generated, r"// TODO nested .*unsupported type")
+        self.assertRegex(generated, r"// TODO rejected .*Resource")
+
+    def test_shared_read_before_mutation_and_consumption(self):
+        generated = self.compare(BORROWS, BORROW_ORACLE, BORROW_DIRECT, 1)
+        self.assertIn("impl BaTrait_std_borrow_Borrow for Vec<u32>", generated)
+        self.assertRegex(generated, r"// TODO reject .*local trait witness")
+
+    def test_getter_reborrow_ends_before_mutation(self):
+        generated = self.compare(GETTERS, GETTER_ORACLE, GETTER_DIRECT, 1)
+        self.assertIn("Counts_I__current<I>(x.info)", generated)
+        self.assertRegex(generated, r"// TODO trap_call .*generic argument that moves")
+
+
+if __name__ == "__main__":
+    unittest.main()

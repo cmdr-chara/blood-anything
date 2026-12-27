@@ -330,6 +330,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 projection: None,
                 method_types: Vec::new(),
                 concrete_witness: false,
+                nested_witness: None,
                 byte_buffer_args: Vec::new(),
             });
             // The iterator item binding is produced for this single call and
@@ -1666,6 +1667,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     vec![format!("let {chunk} = {base}[{start}..{start} + {size}]")]
                 };
                 steps.extend(construction);
+                if op.as_str() == "chunks_exact" {
+                    self.chunk_starts.insert(x.hir_id, start);
+                }
                 let ordinal = item.clone();
                 *item = chunk;
                 let source = format!("0..{count}");
@@ -2871,6 +2875,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 projection: Some(projection),
                 method_types: Vec::new(),
                 concrete_witness: false,
+                nested_witness: None,
                 byte_buffer_args: Vec::new(),
             });
         }
@@ -3084,6 +3089,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             projection: None,
             method_types: Vec::new(),
             concrete_witness: false,
+            nested_witness: None,
             byte_buffer_args: Vec::new(),
         });
         setup.push(format!("let {count}: u64 = {}", self.expr(limit)?));
@@ -4266,6 +4272,34 @@ impl<'tcx> Lower<'_, 'tcx> {
                 (format!("1.0{ty}"), format!("{acc} *= {item}"))
             }
             ("sum", []) => ("0".into(), format!("{acc} += {item}")),
+            ("product", []) if wide_int(self.check.expr_ty(e)) => {
+                if matches!(
+                    self.check.expr_ty(recv).peel_refs().kind(),
+                    ty::Adt(def, _)
+                        if self.tcx.is_lang_item(def.did(), crate::LangItem::Range)
+                            || self.tcx.is_lang_item(def.did(), crate::LangItem::RangeInclusiveStruct)
+                ) {
+                    return Err("wide range iterator".into());
+                }
+                let out = self.check.expr_ty(e);
+                let helper = if out.is_signed() { "baWideMulI128" } else { "baWideMulU128" };
+                self.helper(helper);
+                let product = self.unique_local(format!("baWideProduct{n}"));
+                let checked = self.tcx.sess.overflow_checks();
+                let assert = if checked {
+                    format!("assert !{product}.1")
+                } else {
+                    String::new()
+                };
+                (
+                    "(1u64, 0u64)".into(),
+                    format!(
+                        "{{ let {product}: ((u64, u64), bool) = {helper}({acc}, {item})
+{assert}
+{acc} = {product}.0 }}"
+                    ),
+                )
+            }
             ("product", []) => ("1".into(), format!("{acc} *= {item}")),
             ("count", []) => ("0".into(), format!("{acc} += 1")),
             ("fold", [init, f]) => (
@@ -6304,6 +6338,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         self.hash_reduce = if order_free { 6 } else { 0 };
         let pipelined = self.pipeline(source, false, &mut setup, &mut steps, &mut item);
         self.hash_reduce = 0;
+        let chunk_source = source;
         let (source, _) = match pipelined {
             Ok(pipelined) => pipelined,
             Err(error) => {
@@ -6319,7 +6354,12 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         };
         self.seal_positions(&source, &mut steps);
         self.bind_pattern(field.pat, &item, &mut steps)?;
-        let mut body = self.labeled(head.hir_id, false, |this| this.expr(some.body))?;
+        if let Some(origin) = self.chunk_origin(head, chunk_source, field.pat) {
+            self.chunk_origins.insert(field.pat.hir_id, origin);
+        }
+        let body = self.labeled(head.hir_id, false, |this| this.expr(some.body));
+        self.chunk_origins.remove(&field.pat.hir_id);
+        let mut body = body?;
         if !steps.is_empty() {
             steps.push(body);
             body = block(&steps);

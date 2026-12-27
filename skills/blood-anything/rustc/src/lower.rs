@@ -11,8 +11,16 @@ mod cursors;
 mod derived_debug;
 mod integer;
 mod iter;
+mod loan_operation;
+mod state_loan;
+mod state_default;
+pub(crate) use state_loan::state_loan;
+mod state_methods;
+pub(crate) use state_methods::{LoanOperation, StateMethod, emit_state_methods, propagate_state_methods};
 mod mir_inline;
 mod num_cast;
+mod slice_origin;
+mod partial;
 mod text;
 mod thread_local;
 mod traits;
@@ -256,6 +264,8 @@ pub struct Lower<'a, 'tcx> {
     pub effects: Effects,
     pub calls: Vec<Call<'tcx>>,
     pub operations: Vec<Operation<'tcx>>,
+    pub visitor_operations: Vec<loan_operation::VisitorOperation>,
+    pub loan_forward: Option<Key<'tcx>>,
     pub concrete_witnesses: Vec<(DefId, Ty<'tcx>)>,
     pub request: Option<Key<'tcx>>,
     pub fatal: bool,
@@ -263,6 +273,8 @@ pub struct Lower<'a, 'tcx> {
     pub fused_iterator_params: RefCell<BTreeSet<u32>>,
     pub propagated_refs: RefCell<Vec<ty::TraitRef<'tcx>>>,
     pub propagation_edges: RefCell<Vec<(DefId, ty::GenericArgsRef<'tcx>)>>,
+    pub state_methods: std::collections::BTreeMap<String, StateMethod>,
+    pub loan_operations: BTreeSet<LoanOperation>,
     pub blocked: Option<String>,
     prologues: Vec<String>,
     pattern_guards: RefCell<Vec<String>>,
@@ -278,6 +290,8 @@ pub struct Lower<'a, 'tcx> {
     byte_cursors: HashMap<hir::HirId, ByteCursor>,
     byte_const_sources: HashMap<hir::HirId, (String, String)>,
     raw_byte_slices: HashMap<hir::HirId, RawByteSlice<'tcx>>,
+    chunk_starts: HashMap<hir::HirId, String>,
+    chunk_origins: HashMap<hir::HirId, slice_origin::ChunkOrigin<'tcx>>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     char_cursors: HashMap<hir::HirId, text::CharCursor>,
     text_splits: HashSet<hir::HirId>,
@@ -616,7 +630,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             check: Checked {
                 raw: tcx.typeck(id.expect_local()),
                 tcx,
-                args: key.args,
+                args: key.args.or_else(|| {
+                    program.functions[&key].field_slice.as_ref().map(|view| view.args)
+                }),
             },
             effects: program.functions[&key].effects.clone(),
             bindings,
@@ -630,6 +646,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             byte_cursors,
             byte_const_sources: HashMap::new(),
             raw_byte_slices: HashMap::new(),
+            chunk_starts: HashMap::new(),
+            chunk_origins: HashMap::new(),
             lazy_iterators: HashMap::new(),
             char_cursors: HashMap::new(),
             text_splits: HashSet::new(),
@@ -656,6 +674,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             suppress_box_copy: false,
             calls: Vec::new(),
             operations: Vec::new(),
+            visitor_operations: Vec::new(),
+            loan_forward: None,
             concrete_witnesses: Vec::new(),
             request: None,
             fatal: false,
@@ -663,6 +683,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             fused_iterator_params: RefCell::new(BTreeSet::new()),
             propagated_refs: RefCell::new(Vec::new()),
             propagation_edges: RefCell::new(Vec::new()),
+            state_methods: Default::default(),
+            loan_operations: Default::default(),
             blocked: None,
             prologues,
             pattern_guards: RefCell::new(Vec::new()),
@@ -728,7 +750,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     fn constructor_name(&self, expr: &Expr<'tcx>) -> Code {
         let function = &self.program.functions[&self.key];
-        if function.output_constructor == Some(expr.hir_id) {
+        if let Some(view) = &function.field_slice && view.nested_holder(expr.hir_id) {
+            return view.output_type(&self.program.types, self.check.expr_ty(expr));
+        }
+        if function.output_constructor == Some(expr.hir_id)
+            || function.field_slice.as_ref().is_some_and(|view| view.constructor() == Some(expr.hir_id))
+        {
             return Ok(function.output.clone());
         }
         self.constructor_ty(self.check.expr_ty(expr))
@@ -3523,6 +3550,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             projection: Some((assoc, alias.args)),
             method_types: Vec::new(),
             concrete_witness: false,
+            nested_witness: None,
             byte_buffer_args: Vec::new(),
         });
         let parameter = type_param_name(param.name, param.index);
@@ -5801,6 +5829,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 projection: None,
                 method_types: Vec::new(),
                 concrete_witness: false,
+                nested_witness: None,
                 byte_buffer_args: Vec::new(),
             });
             let name = crate::types::trait_name(self.tcx, owner);
@@ -5894,6 +5923,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 projection: None,
                 method_types: Vec::new(),
                 concrete_witness: false,
+                nested_witness: None,
                 byte_buffer_args: Vec::new(),
             });
             let name = crate::types::trait_name(self.tcx, owner);
@@ -8018,6 +8048,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         // the name can stand for the place itself.
                         if let Some(init) = local.init
                             && let PatKind::Binding(mode, key, _, None) = local.pat.kind
+                            && !self.program.functions[&self.key].field_slice.as_ref()
+                                .is_some_and(|view| view.fallible() && view.borrow == init.hir_id)
                             && match mode {
                                 hir::BindingMode::REF_MUT => {
                                     !self.check.expr_ty(init).is_ref()
@@ -8381,7 +8413,19 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     let mut line = if let Some(else_block) = local.els {
                         format!("let {pat} = {value} else {}", self.statements(else_block)?)
                     } else {
-                        let local_ty = if self.program.types.is_partial_view(ty) {
+                        // Preserve a returned slice holder as a live view. A
+                        // snapshot type would detach writes from the lender.
+                        let local_ty = if let Some(init) = local.init
+                            && let E::MethodCall(..) = init.kind
+                            && let Some(target) = self.check.type_dependent_def_id(init.hir_id)
+                            && let Some(function) = self.program.functions.get(&Key::original(target))
+                            && let Some(view) = &function.field_slice
+                            && view.constructor().is_some()
+                            && let Ok(key) = self.call_key(target, self.check.node_args(init.hir_id))
+                            && self.program.functions.get(&key).is_some_and(|f| f.field_slice.is_some())
+                        {
+                            view.output_type(&self.program.types, ty)?
+                        } else if self.program.types.is_partial_view(ty) {
                             self.program.types.partial_view_type(ty)?
                         } else {
                             self.program.types.signature_type(ty)?
@@ -8790,11 +8834,16 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             }
             E::MethodCall(_, source, [index], _)
                 if self.check.expr_ty(index).is_usize()
-                    && self.local_field_place(source)
                     && self.check.expr_ty(expr) == self.check.expr_ty_adjusted(expr)
                     && self.check.type_dependent_def_id(expr.hir_id)
                         .is_some_and(|id| self.inherent_slice_method(id, &["get_mut"])) =>
             {
+                let source = match source.kind {
+                    E::MethodCall(_, field, [], _) if self.program.functions[&self.key]
+                        .field_slice.as_ref().is_some_and(|view| view.borrow == source.hir_id) => field,
+                    _ if self.local_field_place(source) => source,
+                    _ => return Err("mutable loan projection".into()),
+                };
                 let owner = self.indexed_loan_owner(source, root)?;
                 let at = self.unique_local(format!("baIndex{}", expr.hir_id.local_id.as_u32()));
                 let value = self.slice_bound(index)?;
@@ -9833,6 +9882,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
     fn result_expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         let function = &self.program.functions[&self.key];
         let exit = self.result_exits.contains(&e.hir_id) && !function.error_value;
+        if exit && function.state_output && matches!(e.kind, E::Call(..) | E::MethodCall(..)) {
+            return self.state_result(e);
+        }
         let wrapper = function.error.clone().filter(|_| exit);
         match e.kind {
             E::Call(fun, [arg])
@@ -9854,6 +9906,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 } else {
                     self.expr(arg)?
                 };
+                if let Some(view) = &function.field_slice && view.fallible()
+                    && (view.nested_holder(arg.hir_id) || (!ok && self.result_exits.contains(&e.hir_id)))
+                {
+                    return Ok(format!("{}.{}({value})", function.output, if ok { "Ok" } else { "Err" }));
+                }
                 if self.program.types.text_snapshot(arg_ty)
                     || (!arg_ty.has_param() && !self.program.types.is_copy(arg_ty))
                 {
@@ -10535,6 +10592,13 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     self.expr(x)?
                 };
                 let value = self.value(y)?;
+                let replaced = self.check.expr_ty(x);
+                if self.program.types.is_partial_view(replaced)
+                    && replaced.needs_drop(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
+                    && !self.private_empty_slot(x)
+                {
+                    return Err("replacement of partial value with unknown drop state".into());
+                }
                 let writebacks = self.assignment_writebacks(x);
                 let mut lines = if let Some((view, view_ty, base, index)) = computed {
                     let first =
@@ -11519,6 +11583,10 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         ".None".into()
                     } else if wide_int(self.check.expr_ty(field.expr)) {
                         self.direct_value(field.expr)?
+                    } else if self.program.functions[&self.key].field_slice.as_ref()
+                        .is_some_and(|view| view.borrow == field.expr.hir_id)
+                    {
+                        self.expr(field.expr)?
                     } else if self.constructor_param_slice(ty, field)
                         && crate::types::shared_slice_through_refs(
                             self.check.expr_ty_adjusted(field.expr),

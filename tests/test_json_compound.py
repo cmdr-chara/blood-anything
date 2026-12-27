@@ -1,0 +1,370 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+JSON_ROOT = Path(os.environ.get("BLOOD_ANYTHING_SERDE_JSON", ROOT.parent / "clones/json"))
+
+# Rust trait, constructor suffix, extra arguments, generated end suffix.
+CASES = [
+    ("Seq", "seq", "", ""),
+    ("Tuple", "tuple", "", "_2"),
+    ("TupleStruct", "tuple_struct", '"T", ', "_3"),
+    ("TupleVariant", "tuple_variant", '"T", 0u32, "V", ', "_4"),
+    ("Map", "map", "", "_5"),
+    ("Struct", "struct", '"T", ', "_6"),
+    ("StructVariant", "struct_variant", '"T", 0u32, "V", ', "_7"),
+]
+
+ORACLE = r"""
+use serde::Serializer;
+use std::io::{self, Write};
+
+#[derive(Default)]
+struct Sink { bytes: Vec<u8>, calls: usize, fail_at: usize }
+
+impl Write for Sink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.calls += 1;
+        if self.calls == self.fail_at {
+            if buf.len() > 1 { self.bytes.push(buf[0]); }
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stop"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+fn main() {
+    for fail_at in 0..=14 {
+        let mut sink = Sink { fail_at, ..Default::default() };
+        let mut s = serde_json::Serializer::with_formatter(&mut sink, serde_json::ser::FORMATTER);
+        let stage = match s.CONSTRUCTOR {
+            Ok(compound) => match serde::ser::TRAIT::end(compound) {
+                Ok(()) => 0,
+                Err(e) => {
+                    assert_eq!(e.io_error_kind(), Some(io::ErrorKind::BrokenPipe));
+                    2
+                }
+            },
+            Err(e) => {
+                assert_eq!(e.io_error_kind(), Some(io::ErrorKind::BrokenPipe));
+                1
+            }
+        };
+        println!("{} {} {} {:?}", fail_at, stage, sink.calls, sink.bytes);
+    }
+}
+"""
+
+BLOOD = r"""namespace baport
+
+struct Sink { bytes: Vec<u8>, calls: u64, fail_at: u64 }
+
+impl BaTrait_core_io_Write for Sink {
+    fn write_all(mut s: Self, bytes: [u8]) -> std.Result<(), BaIoError> {
+        s.calls += 1
+        if s.calls == s.fail_at {
+            if bytes.len() > 1 { s.bytes.push(bytes[0]) }
+            return .Err(BaIoError { kind: .BrokenPipe, message: "stop" })
+        }
+        for b in bytes { s.bytes.push(b) }
+        .Ok(())
+    }
+}
+
+fn checkError(e: Error) -> bool {
+    match e.err.code { .Io { field0: io } => io.message == "stop" && match io.kind {
+        .BrokenPipe => true, _ => false
+    }, _ => false }
+}
+
+struct FieldProvider {}
+
+impl BaLoan_Ext_serde__Serialize__serialize_MapKeySerializer<str, Serializer<Sink, CompactFormatter>, Error> for FieldProvider {
+    fn run(value: str, mut loan: Serializer<Sink, CompactFormatter>) -> std.Result<(), Error> {
+        match (try ser__MapKeySerializer__a__W__F__serialize_str<Sink, CompactFormatter>(mut loan, value)) {
+            .Ok(v) => .Ok(v), .Err(e) => .Err(e.value)
+        }
+    }
+}
+
+impl BaLoan_Ext_serde__Serialize__serialize_Ref<bool, Serializer<Sink, CompactFormatter>, Error> for FieldProvider {
+    fn run(value: bool, mut loan: Serializer<Sink, CompactFormatter>) -> std.Result<(), Error> {
+        match (try __a_mut_ser__Serializer_W__F__serialize_bool<Sink, CompactFormatter>(mut loan, value)) {
+            .Ok(v) => .Ok(v), .Err(e) => .Err(e.value)
+        }
+    }
+}
+
+struct KeyProvider {}
+
+impl BaLoan_Ext_serde__Serialize__serialize_MapKeySerializer<bool, Serializer<Sink, CompactFormatter>, Error> for KeyProvider {
+    fn run(value: bool, mut loan: Serializer<Sink, CompactFormatter>) -> std.Result<(), Error> {
+        match (try ser__MapKeySerializer__a__W__F__serialize_bool<Sink, CompactFormatter>(mut loan, value)) {
+            .Ok(v) => .Ok(v), .Err(e) => .Err(e.value)
+        }
+    }
+}
+
+test "direct default override and specialized dispatch" {
+    let sink = Sink { bytes: [], calls: 0, fail_at: 0 }
+    let compact = CompactFormatter {}
+    assert (try begin_array<CompactFormatter, Sink>(mut compact, mut sink)).ok().is_some()
+    assert (try ser__PrettyFormatter__a__begin_array<Sink>(mut ser__PrettyFormatter__a__new(), mut sink)).ok().is_some()
+    assert BaMethod_begin_array.run<BaWitness<CompactFormatter, Sink>>(mut compact, mut sink).ok().is_some()
+    assert sink.calls == 3
+    let expected: Vec<u8> = [91u8, 91u8, 91u8]
+    assert sink.bytes == expected
+}
+"""
+
+
+def generate_tests(oracle):
+    yield BLOOD
+    for trait, method, args, suffix in CASES:
+        for length in (0, 1):
+            pretty = trait.endswith("Variant") and length == 1
+            formatter = "PrettyFormatter" if pretty else "CompactFormatter"
+            rust_len = str(length)
+            blood_len = str(length) + "u64"
+            if method in ("seq", "map"):
+                rust_len = "None" if length else "Some(0)"
+                blood_len = "Option<u64>.None" if length else "Option<u64>.Some(0)"
+            source = (ORACLE.replace("FORMATTER", "PrettyFormatter::new()" if pretty else formatter)
+                      .replace("CONSTRUCTOR", f"serialize_{method}({args}{rust_len})")
+                      .replace("TRAIT", "Serialize" + trait))
+            (oracle / "src/main.rs").write_text(source)
+            rows = subprocess.check_output(["cargo", "run", "--quiet"], cwd=oracle, text=True)
+            init = "ser__PrettyFormatter__a__new()" if pretty else "CompactFormatter {}"
+            types = f"Sink, {formatter}, BaWitness<{formatter}, Sink>"
+            tag = "First" if length else "Empty"
+            for row in rows.splitlines():
+                fail_at, stage, calls, data = row.split(" ", 3)
+                if fail_at != "0" and stage == "0":
+                    break
+                expected = ", ".join(f"{b}u8" for b in json.loads(data))
+                yield f"""
+test "{trait} length {length} failure {fail_at}" {{
+    let s = Serializer<Sink, {formatter}> {{
+        writer: Sink {{ bytes: [], calls: 0, fail_at: {fail_at} }},
+        formatter: {init}
+    }}
+    let stage: u64 = match (try __a_mut_ser__Serializer_W__F__serialize_{method}<{types}>(mut s, {args}{blood_len})) {{
+        .Err(e) => {{ assert checkError(e.value); 1u64 }}
+        .Ok(state) => {{
+            assert match state {{ .{tag} => true, _ => false }}
+            match (try ser__Compound__a__W__F__end{suffix}<{types}>(mut s, move state)) {{
+                .Ok(_) => 0u64
+                .Err(e) => {{ assert checkError(e.value); 2u64 }}
+            }}
+        }}
+    }}
+    assert stage == {stage}
+    assert s.writer.calls == {calls}
+    let expected: Vec<u8> = [{expected}]
+    assert s.writer.bytes == expected
+}}
+"""
+
+
+
+def generate_updates(oracle):
+    # Try another element after the failed write. In particular an error
+    # while serializing the value must leave the separator state advanced.
+    for trait, method, args, suffix in CASES:
+        length = "None" if trait in ("Seq", "Map") else "2"
+        constructor = f"serialize_{method}({args}{length})"
+        op = "serialize_element" if trait in ("Seq", "Tuple") else "serialize_field"
+        if trait == "Map":
+            op = "serialize_key"
+        key = '"key", ' if trait.startswith("Struct") else ""
+        rust_call = f"serde::ser::Serialize{trait}::{op}(&mut c, {key}&true)"
+        rust_retry = rust_call.replace("&true", "&false")
+        extra = "serde::ser::SerializeMap::serialize_value(&mut c, &true).unwrap();" if trait == "Map" else ""
+        body = f"""
+        let mut c = s.{constructor}.unwrap();
+        let stage = match {rust_call} {{
+            Ok(()) => 0,
+            Err(e) => {{
+                assert_eq!(e.io_error_kind(), Some(io::ErrorKind::BrokenPipe));
+                1
+            }}
+        }};
+        {rust_retry}.unwrap();
+        {extra}
+        serde::ser::Serialize{trait}::end(c).unwrap();
+        """
+        start = ORACLE.index("let stage")
+        end = ORACLE.index("println!")
+        source = (ORACLE[:start] + body + ORACLE[end:]).replace("FORMATTER", "CompactFormatter")
+        # Skip failures in the constructor (covered separately).
+        first = 7 if trait.endswith("Variant") else 2
+        writes = 5 if key else 3 if trait == "Map" else 1
+        failures = [0, *range(first, first + writes)]
+        source = source.replace("0..=14", str(failures))
+        (oracle / "src/main.rs").write_text(source)
+        rows = subprocess.check_output(["cargo", "run", "--quiet"], cwd=oracle, text=True)
+        types = "Sink, CompactFormatter, BaWitness<CompactFormatter, Sink>"
+        item_types = "Sink, CompactFormatter, bool, BaWitness<CompactFormatter, Sink>"
+        blood_len = "Option<u64>.None" if length == "None" else "2u64"
+        overload = "_2" if trait in ("Tuple", "TupleVariant") else ""
+        if key:
+            overload = "_3" if trait == "Struct" else "_4"
+        provider = "KeyProvider" if trait == "Map" else "FieldProvider"
+        call = f"ser__Compound__a__W__F__{op}{overload}<{item_types}, {provider}>"
+        value = ""
+        if trait == "Map":
+            value = f"assert (try ser__Compound__a__W__F__serialize_value<{item_types}, FieldProvider>(mut s, true, mut state)).ok().is_some()"
+        for row in rows.splitlines():
+            fail_at, stage, calls, data = row.split(" ", 3)
+            expected = ", ".join(f"{b}u8" for b in json.loads(data))
+            yield f"""
+test "{trait} retry after failure {fail_at}" {{
+    let s = Serializer<Sink, CompactFormatter> {{
+        writer: Sink {{ bytes: [], calls: 0, fail_at: {fail_at} }},
+        formatter: CompactFormatter {{}}
+    }}
+    let state = (try __a_mut_ser__Serializer_W__F__serialize_{method}<{types}>(mut s, {args}{blood_len})).ok() ?? State.Empty
+    assert match state {{ .First => true, _ => false }}
+    let stage: u64 = match (try {call}(mut s, {key}true, mut state)) {{
+        .Ok(_) => 0u64, .Err(e) => {{ assert checkError(e.value); 1u64 }}
+    }}
+    assert stage == {stage}
+    assert match state {{ .Rest => true, _ => false }}
+    assert (try {call}(mut s, {key}false, mut state)).ok().is_some()
+    {value}
+    assert (try ser__Compound__a__W__F__end{suffix}<{types}>(mut s, move state)).ok().is_some()
+    assert s.writer.calls == {calls}
+    let expected: Vec<u8> = [{expected}]
+    assert s.writer.bytes == expected
+}}
+"""
+
+
+@unittest.skipUnless((JSON_ROOT / "Cargo.toml").exists() and shutil.which("blood"), "requires serde_json and Blood")
+class Compound(unittest.TestCase):
+    def test_split_loan_guards(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "control"
+            dep = source / "dep"
+            for crate in (source, dep):
+                (crate / "src").mkdir(parents=True)
+                (crate / "Cargo.toml").write_text(
+                    f'[package]\nname="{crate.name}"\nversion="0.1.0"\nedition="2021"\n'
+                )
+            with (source / "Cargo.toml").open("a") as manifest:
+                manifest.write('[dependencies]\ndep={path="dep"}\n')
+            (dep / "src/lib.rs").write_text(r"""
+pub trait Apply {
+    fn update<T>(&mut self, value: &T) -> Result<(), u8>;
+    fn observe(&mut self);
+    fn repeat<T>(&mut self, value: &T) -> Result<(), u8> {
+        match self.update(value) {
+            Ok(()) => self.update(value),
+            Err(e) => Err(e),
+        }
+    }
+    fn extra<T>(&mut self, value: &T) -> Result<(), u8> {
+        self.observe();
+        self.update(value)
+    }
+    fn swallow<T>(&mut self, value: &T) -> Result<(), u8> {
+        let _ = self.update(value);
+        self.update(value)
+    }
+}
+""")
+            (source / "src/lib.rs").write_text(r"""
+use dep::Apply;
+pub struct Counter { pub count: u8 }
+pub enum Step { Start, Next }
+pub enum Loan<'a> { Held { counter: &'a mut Counter, step: Step } }
+pub enum Guard<'a> { Held { counter: &'a mut Counter, step: Step } }
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        let Guard::Held { counter, .. } = self;
+        counter.count = 99;
+    }
+}
+
+pub fn guarded(c: &mut Counter) -> Result<Guard<'_>, u8> {
+    Ok(Guard::Held { counter: c, step: Step::Start })
+}
+
+pub fn foreign<'a>(_c: &'a mut Counter, other: &'a mut Counter) -> Result<Loan<'a>, u8> {
+    Ok(Loan::Held { counter: other, step: Step::Start })
+}
+
+impl Apply for Loan<'_> {
+    fn observe(&mut self) {
+        match self { Loan::Held { counter, .. } => counter.count = 9 }
+    }
+    fn update<T>(&mut self, _value: &T) -> Result<(), u8> {
+        match self {
+            Loan::Held { counter, step } => {
+                *step = Step::Next;
+                counter.count = 3;
+                Ok(())
+            }
+        }
+    }
+}
+
+pub fn twice<T>(loan: &mut Loan<'_>, value: &T) -> Result<(), u8> {
+    Apply::repeat(loan, value)
+}
+
+pub fn effect<T>(loan: &mut Loan<'_>, value: &T) -> Result<(), u8> {
+    Apply::extra(loan, value)
+}
+
+pub fn ignored<T>(loan: &mut Loan<'_>, value: &T) -> Result<(), u8> {
+    Apply::swallow(loan, value)
+}
+""")
+            port = root / "port"
+            subprocess.run([sys.executable, ROOT / "skills/blood-anything/scripts/ba.py",
+                            "translate", "--rustc", source / "Cargo.toml", port],
+                           check=True, stdout=subprocess.DEVNULL)
+            text = (port / "port.blood").read_text()
+            self.assertIn("pub fn twice<T>", text)
+            for name in ("guarded", "foreign", "effect", "ignored"):
+                self.assertIn(f"// TODO {name} at", text)
+            for name in ("effect", "ignored"):
+                self.assertRegex(text, rf"// TODO {name} at .*unproven fallible state default")
+
+    def test_compound(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            port = root / "port"
+            subprocess.run([sys.executable, ROOT / "skills/blood-anything/scripts/ba.py",
+                            "translate", "--rustc", JSON_ROOT / "Cargo.toml", port],
+                           check=True, stdout=subprocess.DEVNULL)
+            oracle = root / "oracle"
+            (oracle / "src").mkdir(parents=True)
+            (oracle / "Cargo.toml").write_text(
+                '[package]\nname = "compound-check"\nversion = "0.1.0"\nedition = "2021"\n'
+                '[dependencies]\nserde = "1"\nserde_json = { path = "' + str(JSON_ROOT) + '" }\n'
+            )
+            tests = "".join(generate_tests(oracle)) + "".join(generate_updates(oracle))
+            (port / "compound.blood").write_text(tests)
+            result = subprocess.run(["blood", "--db", str(root / "db"), "test", "--engine", "native", "compound.blood"],
+                                    cwd=port, capture_output=True, text=True,
+                                    env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"))
+            report = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, report)
+            count = tests.count('\ntest "')
+            self.assertIn(f"executed={count} passed={count} ", report)
+
+
+if __name__ == "__main__":
+    unittest.main()

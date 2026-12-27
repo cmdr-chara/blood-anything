@@ -46,6 +46,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
+    // Core forwards bitwise operators on &i128 and &u128 to the same
+    // primitive operation on copies. Check the selected trait impl and
+    // both input types before using the erased values as limbs.
+    fn wide_bitwise_inputs(
+        &self,
+        expr: &'tcx Expr<'tcx>,
+        lhs: &'tcx Expr<'tcx>,
+        rhs: &'tcx Expr<'tcx>,
+    ) -> bool {
+        let dest = self.check.expr_ty(expr);
+        let Some(id) = self.check.type_dependent_def_id(expr.hir_id) else {
+            return self.check.expr_ty(lhs) == dest && self.check.expr_ty(rhs) == dest;
+        };
+        if !wide_int(dest) || ![lhs, rhs].into_iter().all(|arg| {
+            let ty = self.check.expr_ty(arg);
+            ty == dest || matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if *inner == dest)
+        }) {
+            return false;
+        }
+        let method = self.resolve(id, expr.hir_id);
+        method.krate == id.krate && self.tcx.trait_impl_of_assoc(method).is_some()
+    }
+
     // Store the low word first and the high word second, both unsigned.
     // Only operations with an explicit pair implementation can consume it.
     pub(super) fn wide_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
@@ -169,12 +192,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             E::Binary(op, lhs, rhs)
                 if matches!(op.node.as_str(), "&" | "|" | "^")
-                    && self.check.expr_ty(lhs) == dest
-                    && self.check.expr_ty(rhs) == dest
-                    && self.check.type_dependent_def_id(expr.hir_id).is_none() =>
+                    && self.wide_bitwise_inputs(expr, lhs, rhs) =>
             {
-                let left = self.wide_value(lhs)?;
-                let right = self.wide_value(rhs)?;
+                let left = self.direct_value(lhs)?;
+                let right = self.direct_value(rhs)?;
                 let x = self.unique_local(format!("baLhs{}", lhs.hir_id.local_id.as_u32()));
                 let y = self.unique_local(format!("baRhs{}", rhs.hir_id.local_id.as_u32()));
                 let op = op.node.as_str();
@@ -252,6 +273,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             E::MethodCall(_, arg, args, _)
                 if let Some(id) = self.check.type_dependent_def_id(expr.hir_id)
                     && (self.resolve(id, expr.hir_id).is_local()
+                        || (self.tcx.item_name(id).as_str() == "product"
+                            && self.tcx.trait_of_assoc(id) == self.tcx.lang_items().iterator_trait())
                         || self.check.expr_ty(arg).peel_refs().ty_adt_def()
                             .is_some_and(|def| crate::types::is_duration(self.tcx, def.did()))
                         || self.integer_impl(id).is_some_and(wide_int)
@@ -832,6 +855,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.push(format!(
                     "if {x}.1 >> 63 == 1 {{ (low, if low == 0 {{ high }} else {{ high.wrapping_sub(1) }}) }} else {{ ({x}.0, {x}.1) }}"
                 ));
+            }
+            ("count_ones", []) if self.integer_impl(id) == Some(ty) => {
+                let count = self.unique_local(format!("baCount{suffix}"));
+                lines.push(format!("let {count}: u32 = 0"));
+                for limb in 0..2 {
+                    let bits = self.unique_local(format!("baBits{suffix}_{limb}"));
+                    lines.push(format!("let {bits}: u64 = {x}.{limb}"));
+                    lines.push(super::integer::count_set_bits(&bits, &count));
+                }
+                lines.push(count);
             }
             ("trailing_zeros", []) => {
                 let bits = self.unique_local(format!("baBits{suffix}"));

@@ -48,13 +48,10 @@ class ImageprocMirOracle(unittest.TestCase):
                 "inside",
                 "sum_image_pixels",
                 "image__Luma_T__data",
+                "image__Rgb_T__data",
+                "image__Rgba_T__data",
             ]:
                 self.assertIsNone(items[name]["todo"], name)
-            # Rgb and Rgba need the private Enlargeable bound through their
-            # Pixel impl. The caller only assumes Rgb<T>: Pixel, so using the
-            # impl without proving that bound would be circular.
-            for name in ["image__Rgb_T__data", "image__Rgba_T__data"]:
-                self.assertEqual(items[name]["todo"], "method image::Pixel::channels", name)
 
             shutil.copy(ROOT / "benchmarks/imageproc_mir_oracle.blood", port / "mir_oracle.blood")
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
@@ -98,10 +95,13 @@ image = { version = "0.25.8", default-features = false }
                 % IMAGEPROC.as_posix()
             )
             (oracle / "src/main.rs").write_text(
-                """use image::{ImageBuffer, Luma};
+                """use image::{ImageBuffer, Luma, Rgb, Rgba};
+use imageproc::integral_image::ArrayData;
 use imageproc::map::map_subpixels_mut;
 
 fn main() {
+    println!("rgb={:?}", Rgb([1u8, 127, 255]).data());
+    println!("rgba={:?}", Rgba([255u8, 21, 42, 0]).data());
     let mut image = ImageBuffer::<Luma<u32>, Vec<u32>>::from_vec(2, 2, vec![1, 4, 9, 16]).unwrap();
     map_subpixels_mut(&mut image, |x| x + 10);
     println!("normal={:?}", image.as_raw());
@@ -122,7 +122,7 @@ fn main() {
             for line in run.stdout.splitlines():
                 name, data = line.split("=", 1)
                 values[name] = data.strip()
-            self.assertEqual(set(values), {"normal", "zero"})
+            self.assertEqual(set(values), {"normal", "zero", "rgb", "rgba"})
 
             port = root / "port"
             result = subprocess.run(
@@ -139,6 +139,11 @@ fn main() {
             blood += """
 fn add_ten(x: u32) -> u32 { x + 10 }
 
+test "shared channel reads preserve order and alpha" {
+    assert image__Rgb_T__data<u8>(Ext_image__Rgb<u8> { field0: [1, 127, 255] }) == %s
+    assert image__Rgba_T__data<u8>(Ext_image__Rgba<u8> { field0: [255, 21, 42, 0] }) == %s
+}
+
 test "projected callback mutates backing and handles zero dimensions" {
     let image = luma_image(2, 2, move [1, 4, 9, 16])
     map_subpixels_mut<u32, Ext_image__Luma<u32>>(mut image, add_ten)
@@ -148,7 +153,7 @@ test "projected callback mutates backing and handles zero dimensions" {
     map_subpixels_mut<u32, Ext_image__Luma<u32>>(mut zero, add_ten)
     assert zero.data == %s
 }
-""" % (values["normal"], values["zero"])
+""" % (values["rgb"], values["rgba"], values["normal"], values["zero"])
             (port / "map_mut_oracle.blood").write_text(blood)
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             check = subprocess.run(

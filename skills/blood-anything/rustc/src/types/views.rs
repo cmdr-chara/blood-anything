@@ -1262,7 +1262,9 @@ fn moves_into_record(body: &hir::Body<'_>, index: usize) -> bool {
     block.stmts.is_empty() && fields.iter().any(|field| local_path(field.expr, binding))
 }
 
-fn getter_tail<'tcx>(body: &'tcx hir::Body<'tcx>) -> Option<(hir::HirId, &'tcx hir::Expr<'tcx>)> {
+pub(crate) fn getter_tail<'tcx>(
+    body: &'tcx hir::Body<'tcx>,
+) -> Option<(hir::HirId, &'tcx hir::Expr<'tcx>)> {
     let [param] = body.params else { return None };
     let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = param.pat.kind else {
         return None;
@@ -1392,6 +1394,19 @@ impl<'tcx> Uses<'_, 'tcx> {
                 break;
             };
             match parent.kind {
+                E::Assign(place, rhs, _)
+                    if place.hir_id == child
+                        && check.expr_ty_adjusted(place).peel_refs().ty_adt_def().map(|d| d.did())
+                            == Some(current)
+                        && check.expr_ty_adjusted(rhs).peel_refs().ty_adt_def().map(|d| d.did())
+                            == Some(current) =>
+                {
+                    // Replacing one partial mirror with another mirror of the
+                    // same type preserves every represented field. Omitted
+                    // fields cannot be constructed or observed in this view;
+                    // if a body does observe one, its own lowering rejects it.
+                    return Ok(());
+                }
                 E::Field(base, field) => {
                     if check
                         .expr_ty_adjusted(base)
@@ -1554,7 +1569,12 @@ impl<'tcx> Uses<'_, 'tcx> {
         }
         let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
         let input = *sig.inputs().get(index)?;
-        let root = self.types.borrowed_root(input)?;
+        let borrowed = self.types.borrowed_root(input);
+        let owned_partial = input
+            .ty_adt_def()
+            .map(|def| def.did())
+            .filter(|root| self.types.views.contains_key(root) && !self.types.names.contains_key(root));
+        let root = borrowed.or(owned_partial)?;
         if !id.is_local() && !self.types.imported_functions.contains(&id) {
             // MIR can inspect an external partial view. It cannot observe or
             // return the original shared handle after the host erased it.
@@ -1564,6 +1584,9 @@ impl<'tcx> Uses<'_, 'tcx> {
             {
                 return None;
             }
+        }
+        if borrowed.is_none() && id.is_local() {
+            return None;
         }
         Some(root)
     }
