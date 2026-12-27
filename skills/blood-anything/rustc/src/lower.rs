@@ -10,6 +10,10 @@ mod cursors;
 mod derived_debug;
 mod integer;
 mod iter;
+mod state_loan;
+pub(crate) use state_loan::state_loan;
+mod state_methods;
+pub(crate) use state_methods::{StateMethod, emit_state_methods, propagate_state_methods};
 mod mir_inline;
 mod num_cast;
 mod text;
@@ -262,6 +266,7 @@ pub struct Lower<'a, 'tcx> {
     pub fused_iterator_params: RefCell<BTreeSet<u32>>,
     pub propagated_refs: RefCell<Vec<ty::TraitRef<'tcx>>>,
     pub propagation_edges: RefCell<Vec<(DefId, ty::GenericArgsRef<'tcx>)>>,
+    pub state_methods: std::collections::BTreeMap<String, StateMethod>,
     pub blocked: Option<String>,
     prologues: Vec<String>,
     pattern_guards: RefCell<Vec<String>>,
@@ -662,6 +667,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             fused_iterator_params: RefCell::new(BTreeSet::new()),
             propagated_refs: RefCell::new(Vec::new()),
             propagation_edges: RefCell::new(Vec::new()),
+            state_methods: Default::default(),
             blocked: None,
             prologues,
             pattern_guards: RefCell::new(Vec::new()),
@@ -9805,6 +9811,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
     fn result_expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         let function = &self.program.functions[&self.key];
         let exit = self.result_exits.contains(&e.hir_id) && !function.error_value;
+        if exit && function.state_output && matches!(e.kind, E::Call(..) | E::MethodCall(..)) {
+            return self.state_result(e);
+        }
         let wrapper = function.error.clone().filter(|_| exit);
         match e.kind {
             E::Call(fun, [arg])

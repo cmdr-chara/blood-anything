@@ -2435,6 +2435,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.output_constructor.is_some() {
             return Err("output-only enum variant".into());
         }
+        if function.state_input || function.state_output {
+            self.check_state_forward(function, args)?;
+        }
         if function.any_type_id.is_some() {
             return Err("Any projection requires a borrowed host handle".into());
         }
@@ -3237,6 +3240,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                     generic_suffix = format!("<{}>", mapped.join(", "));
                 }
             }
+        }
+        if function.state_input {
+            values.push(format!("move {}", self.program.functions[&self.key].params[1].0));
+        }
+        if !function.state_methods.is_empty() {
+            let declared = function.generics.iter()
+                .map(|param| param.split(':').next().unwrap())
+                .collect::<Vec<_>>().join(", ");
+            if generic_suffix != format!("<{declared}>") {
+                return Err("non-identity state dispatch substitution".into());
+            }
+            let head = generic_suffix.strip_suffix('>').ok_or("unbound state dispatch")?;
+            generic_suffix = format!("{head}, BaDispatch>");
         }
         if let Some(context) = function.caller_context {
             let Some(site) = caller_site else {
@@ -10139,7 +10155,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         if name == "map_err"
             && let [conversion] = args
             && result_parts(tcx, self.check.expr_ty(e)).is_some()
-            && self.is_body_tail(e)
+            && (self.is_body_tail(e)
+                || (self.program.functions[&self.key].state_input && self.result_exits.contains(&e.hir_id)))
         {
             return self.map_err_block(e, receiver, conversion);
         }

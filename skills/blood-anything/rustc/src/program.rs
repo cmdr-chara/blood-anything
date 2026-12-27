@@ -116,6 +116,11 @@ pub struct Function<'tcx> {
     // A direct constructor can return one fully represented variant even
     // when other variants have opaque owners. This is an output-only ABI.
     pub output_constructor: Option<hir::HirId>,
+    // A single-variant loan with a fieldless state enum is split across
+    // the boundary. The owner always stays in the first mutable argument.
+    pub state_input: bool,
+    pub state_output: bool,
+    pub state_methods: BTreeMap<String, crate::lower::StateMethod>,
     pub erased_borrows: bool,
     pub virtual_calls: HashMap<hir::HirId, usize>,
     pub cell_setter: Option<crate::types::views::CellSetter<'tcx>>,
@@ -2476,6 +2481,7 @@ impl<'tcx> Function<'tcx> {
         self.todo.is_none()
             && !self.erased_borrows
             && self.output_constructor.is_none()
+            && !self.state_input && !self.state_output
             && self.cell_setter.is_none()
             && self.any_type_id.is_none()
             && self.static_object.is_none()
@@ -2921,6 +2927,17 @@ impl<'tcx> Function<'tcx> {
                 self.cell_setter = Some(setter);
                 continue;
             }
+            if sig.inputs().len() == 1
+                && let Some((loan, state)) = crate::lower::state_loan(tcx, ty)
+            {
+                self.params.push((name.clone(), types.signature_type(loan)?));
+                let state_name = unique_name("baState".into(), &mut HashSet::from([name]));
+                self.params.push((state_name, types.signature_type(state)?));
+                self.effects.mutable.insert(0);
+                self.owned.insert(1);
+                self.state_input = true;
+                continue;
+            }
             if display_fmt && index == 1 {
                 self.fmt_param = Some(index);
                 let receiver = sig.inputs()[0].peel_refs();
@@ -3166,6 +3183,16 @@ impl<'tcx> Function<'tcx> {
                 self.effects.fails.insert(wrapper);
                 output = value;
             }
+        }
+        if self.error.is_some()
+            && let Some((loan, state)) = crate::lower::state_loan(tcx, output)
+            && let Some(&input) = sig.inputs().first()
+            && tcx.erase_and_anonymize_regions(input) == tcx.erase_and_anonymize_regions(loan)
+            && self.effects.mutable.contains(&0)
+        {
+            self.state_output = true;
+            self.output = types.signature_type(state)?;
+            return Ok(());
         }
         // In the fail-channel representation an Err constructor diverges while
         // lowering, so cloning the lowered result only ever copies successful
@@ -3766,7 +3793,7 @@ impl<'tcx> Function<'tcx> {
         // bound is added here, where body and generics meet. The only
         // implementors a parameter takes in the closed world are the
         // driver-generated primitive Clone impls.
-        let generics = if let Some(witness) = clone_witness {
+        let mut generics = if let Some(witness) = clone_witness {
             self.generics
                 .iter()
                 .map(|declaration| {
@@ -3780,6 +3807,10 @@ impl<'tcx> Function<'tcx> {
         } else {
             self.generics.clone()
         };
+        if !self.state_methods.is_empty() {
+            let bounds = self.state_methods.keys().cloned().collect::<Vec<_>>().join(" + ");
+            generics.push(format!("BaDispatch: {bounds}"));
+        }
         if !generics.is_empty() {
             head.push_str(&format!("<{}>", generics.join(", ")));
         }
@@ -4187,7 +4218,7 @@ fn forwarding_equivalent_impls<'tcx>(
 impl<'tcx> Program<'tcx> {
     // Specialization and emission must agree on the concrete witnesses.
     // In particular, usize/u64 and isize/i64 can collide after erasure.
-    fn witness_impls(&self, tr: DefId) -> Vec<(DefId, Ty<'tcx>, String)> {
+    pub(crate) fn witness_impls(&self, tr: DefId) -> Vec<(DefId, Ty<'tcx>, String)> {
         let tcx = self.types.tcx;
         let mut rows = Vec::new();
         for &imp in self
@@ -4554,6 +4585,8 @@ impl<'tcx> Program<'tcx> {
         let dispatch_only = self.functions[&key].repeated_bound;
         let mut code = (if dispatch_only {
             Err(REPEATED_BOUND.into())
+        } else if self.functions[&key].state_input || self.functions[&key].state_output {
+            lower.state_loan_body(body)
         } else if self.functions[&key].display_fmt {
             lower.fmt_root(body.value)
         } else if let Some(value) = &self.functions[&key].static_object {
@@ -6470,7 +6503,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             lower.operations,
             lower.concrete_witnesses,
         );
+        let methods = lower.state_methods;
         let f = program.functions.get_mut(&id).unwrap();
+        f.state_methods = methods;
         for name in storable {
             for declaration in &mut f.generics {
                 if declaration == &name {
@@ -6782,6 +6817,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     }
 
     program.propagate(&ids);
+    crate::lower::propagate_state_methods(&mut program, &ids);
     // Blood treats a declaration named main as a program root. A translated
     // library function that takes an injected service must instead be callable
     // under a provider. Rename before regenerating the calls below.
@@ -6843,6 +6879,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     program.propagate(&ids);
     program.validate_defaults(&ids);
     program.validate_concrete_witnesses(&ids);
+    crate::lower::emit_state_methods(&mut program, &ids, &mut definitions);
+    program.propagate(&ids);
     // The Clone witness copy insertion is only visible in the lowered body,
     // so the witness requirement propagates to callers here, where every
     // body is available. Copy implies Clone in Rust: the bound only restates

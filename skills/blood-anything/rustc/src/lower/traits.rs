@@ -1434,6 +1434,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             let result_ty = self.ty(self.check.expr_ty(e))?;
             return self.normalize_capture(captured, result_ty);
         }
+        if capture && method_own_generics && tr.is_local()
+            && tcx.defaultness(method).has_value()
+            && (self.program.functions[&self.key].state_input || self.program.functions[&self.key].state_output)
+        {
+            return self.state_method(tr, method, site, args);
+        }
         let mut owner = tr;
         let mut projection = None;
         let mut projection_parameter = None;
