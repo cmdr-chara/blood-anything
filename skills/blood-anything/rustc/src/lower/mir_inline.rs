@@ -1,5 +1,6 @@
 mod cells;
 mod formatting;
+mod panic_format;
 
 use super::*;
 use crate::LangItem;
@@ -150,6 +151,43 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
 
     fn place_ty_of(&self, operand: &mir::Operand<'tcx>) -> Ty<'tcx> {
         self.instantiate_ty(operand.ty(&self.body.local_decls, self.tcx()))
+    }
+
+    // A shared slice copied into a temporary solely for the next statement's
+    // PtrMetadata can be read in place. Count all MIR uses, including borrows
+    // and projections, so no other read or mutation loses its stored value.
+    fn slice_metadata_sources(&self) -> HashMap<mir::Local, mir::Place<'tcx>> {
+        use mir::visit::{PlaceContext, Visitor};
+        struct Uses(Vec<usize>);
+        impl<'tcx> Visitor<'tcx> for Uses {
+            fn visit_local(&mut self, local: mir::Local, context: PlaceContext, _: mir::Location) {
+                if context.is_use() {
+                    self.0[local.as_usize()] += 1;
+                }
+            }
+        }
+        let mut sources = HashMap::new();
+        for data in self.body.basic_blocks.iter() {
+            for pair in data.statements.windows(2) {
+                if let mir::StatementKind::Assign(first) = &pair[0].kind
+                    && let Some(tmp) = first.0.as_local()
+                    && tmp.as_usize() > self.body.arg_count
+                    && let mir::Rvalue::Use(mir::Operand::Copy(source), _) = first.1
+                    && let mir::StatementKind::Assign(second) = &pair[1].kind
+                    && let mir::Rvalue::UnaryOp(mir::UnOp::PtrMetadata, op) = &second.1
+                    && op.place().and_then(|p| p.as_local()) == Some(tmp)
+                    && crate::types::shared_slice(self.local_ty(tmp))
+                {
+                    sources.insert(tmp, source);
+                }
+            }
+        }
+        if !sources.is_empty() {
+            let mut uses = Uses(vec![0; self.body.local_decls.len()]);
+            uses.visit_body(self.body);
+            sources.retain(|local, _| uses.0[local.as_usize()] == 2);
+        }
+        sources
     }
 
     // How many statements or calls write the whole local, parameters included.
@@ -1808,6 +1846,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             ty: target,
                             shape,
                         })
+                    }
+                    mir::CastKind::Transmute
+                        if crate::types::shared_str(operand.ty)
+                            && crate::types::shared_slice(target)
+                            && matches!(target.peel_refs().kind(), ty::Slice(element) if *element == self.tcx().types.u8) =>
+                    {
+                        let bytes = self.lower.unique_local("baMirBytes".into());
+                        Ok(self.value(
+                            format!("{{ let {bytes}: [u8] = {}; {bytes} }}", operand.text),
+                            target,
+                        ))
                     }
                     mir::CastKind::Transmute
                         if matches!(operand.shape, MirShape::BoxAddress { .. })
@@ -3669,8 +3718,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 continue;
             }
         }
+        let metadata_sources = self.slice_metadata_sources();
         for local in self.body.local_decls.indices() {
-            if env.contains_key(&local) {
+            if env.contains_key(&local) || metadata_sources.contains_key(&local) {
                 continue;
             }
             let ty = self.instantiate_ty(self.body.local_decls[local].ty);
@@ -3690,6 +3740,20 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 continue;
             };
             let name = format!("baMa{}x{}", self.depth, local.as_usize());
+            // Blood requires an owned initial value when a machine result
+            // containing a slice is reassigned inside the dispatch loop.
+            let zero = if let ty::Adt(def, args) = ty.kind()
+                && def.is_struct()
+                && def.all_fields().any(|f| {
+                    crate::types::shared_slice(f.ty(self.tcx(), args).skip_normalization())
+                })
+                && self.lower.program.types.snapshot_cloneable_data(ty)
+                && !self.lower.program.types.handwritten_clone_data(ty)
+            {
+                format!("({zero}).clone()")
+            } else {
+                zero
+            };
             declarations.push(format!("let {name}: {rendered} = {zero}"));
             env.insert(
                 local,
@@ -3709,8 +3773,13 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         // they cannot take so optional UB-check bodies are not compiled at
         // all; other edges remain conservatively reachable.
         let mut reachable = HashSet::from([mir::BasicBlock::ZERO]);
+        let mut traps = HashSet::new();
         let mut worklist = vec![mir::BasicBlock::ZERO];
         while let Some(bb) = worklist.pop() {
+            if self.formatted_panic(bb) {
+                traps.insert(bb);
+                continue;
+            }
             let body = self.body;
             let terminator = body.basic_blocks[bb].terminator();
             let edges: Vec<mir::BasicBlock> = match &terminator.kind {
@@ -3795,6 +3864,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     }
                     mir::StatementKind::Assign(assign) => {
                         let (dest, rvalue) = &**assign;
+                        if metadata_sources.contains_key(&dest.local) {
+                            continue;
+                        }
                         if let Some(cells) = cells
                             && cells.assign(self, &env, *dest, rvalue, &mut lines)?
                         {
@@ -3913,7 +3985,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             }
                         }
                         let ty = self.place_ty(*dest);
-                        let value = self.eval_rvalue(rvalue, ty, &env)?;
+                        let value = if let mir::Rvalue::UnaryOp(mir::UnOp::PtrMetadata, op) = rvalue
+                            && let Some(local) = op.place().and_then(|p| p.as_local())
+                            && let Some(&source) = metadata_sources.get(&local)
+                        {
+                            let slice = self.eval_place(source, &env)?;
+                            self.value(format!("({}).len()", slice.text), ty)
+                        } else {
+                            self.eval_rvalue(rvalue, ty, &env)?
+                        };
                         if dest.projection.is_empty() {
                             if env.get(&dest.local).is_none() {
                                 if self.assignments(dest.local) != 1 {
@@ -4011,8 +4091,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     target,
                     ..
                 } => {
-                    let Some(next) = target else {
-                        if !proven_diverging_trap {
+                    let Some(next) = target.as_ref().filter(|_| !traps.contains(&bb)) else {
+                        if !proven_diverging_trap && !traps.contains(&bb) {
                             return Err("machine diverging call".into());
                         }
                         // Keep the preceding statements: their assignments may
