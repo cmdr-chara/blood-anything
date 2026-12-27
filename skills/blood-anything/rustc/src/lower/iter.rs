@@ -4678,6 +4678,47 @@ impl<'tcx> Lower<'_, 'tcx> {
         ))
     }
 
+    // The standard iterator adapters used as Join inputs have a size_hint
+    // without side effects or failure. The hint only chooses allocation
+    // capacity in itertools::join, so proving this shape lets the lowering
+    // omit it without changing observable behavior.
+    fn inert_std_size_hint(&self, ty: Ty<'tcx>) -> bool {
+        let ty::Adt(def, args) = ty.peel_refs().kind() else {
+            return false;
+        };
+        if self.tcx.crate_name(def.did().krate).as_str() != "core" {
+            return false;
+        }
+        let path = self.tcx.def_path_str(def.did());
+        if matches!(
+            path.as_str(),
+            "core::slice::iter::Iter" | "core::slice::Iter" | "std::slice::Iter"
+        ) {
+            return true;
+        }
+        let unary = matches!(
+            path.as_str(),
+            "core::iter::adapters::map::Map" | "std::iter::Map"
+                | "core::iter::adapters::copied::Copied" | "std::iter::Copied"
+                | "core::iter::adapters::cloned::Cloned" | "std::iter::Cloned"
+                | "core::iter::adapters::enumerate::Enumerate" | "std::iter::Enumerate"
+                | "core::iter::adapters::skip::Skip" | "std::iter::Skip"
+                | "core::iter::adapters::take::Take" | "std::iter::Take"
+                | "core::iter::adapters::rev::Rev" | "std::iter::Rev"
+                | "core::iter::adapters::step_by::StepBy" | "std::iter::StepBy"
+        );
+        if unary {
+            return self.inert_std_size_hint(args.type_at(0));
+        }
+        if matches!(path.as_str(), "core::iter::adapters::zip::Zip" | "std::iter::Zip")
+            || matches!(path.as_str(), "core::iter::adapters::chain::Chain" | "std::iter::Chain")
+        {
+            return self.inert_std_size_hint(args.type_at(0))
+                && self.inert_std_size_hint(args.type_at(1));
+        }
+        false
+    }
+
     pub(super) fn reduce(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -4713,6 +4754,49 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(value);
         }
         let n = e.hir_id.local_id.as_u32();
+        let join_text_item = if name == "join"
+            && let [separator] = args
+            && self
+                .check
+                .type_dependent_def_id(e.hir_id)
+                .and_then(|id| self.tcx.trait_of_assoc(id))
+                .is_some_and(|tr| self.tcx.def_path_str(tr).as_str() == "itertools::Itertools")
+            && crate::types::shared_str(self.check.expr_ty(separator))
+            && self
+                .check
+                .expr_ty(e)
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+        {
+            if matches!(
+                recv.kind,
+                E::Path(_)
+                    | E::AddrOf(..)
+                    | E::Field(..)
+                    | E::Index(..)
+                    | E::Unary(hir::UnOp::Deref, _)
+            ) || self.check.expr_ty(recv).is_ref()
+            {
+                return Err("itertools join iterator state".into());
+            }
+            let iterator = self.check.expr_ty(recv).peel_refs();
+            if iterator.walk().any(|arg| {
+                arg.as_type().is_some_and(|ty| {
+                    matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                })
+            }) {
+                return Err("itertools join iterator state".into());
+            }
+            if !self.inert_std_size_hint(iterator) {
+                return Err("itertools join size hint".into());
+            }
+            match self.program.types.immutable_iterator_item(iterator) {
+                Some(item) if self.join_text_type(item.peel_refs()) => true,
+                _ => return Err("itertools join item".into()),
+            }
+        } else {
+            false
+        };
         let binder = self.unique_local(format!("baItem{n}"));
         let acc = self.unique_local(format!("baAcc{n}"));
         let mut item = binder.clone();
@@ -5157,6 +5241,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             ("product", []) => ("1".into(), format!("{acc} *= {item}")),
             ("count", []) => ("0".into(), format!("{acc} += 1")),
+            ("join", [separator]) if join_text_item => {
+                let first = self.unique_local(format!("baJoinFirst{n}"));
+                let sep = self.unique_local(format!("baJoinSep{n}"));
+                let separator = self.expr(separator)?;
+                setup.push(format!("let {sep}: str = {separator}"));
+                setup.push(format!("let {first}: bool = true"));
+                (
+                    "\"\".clone()".into(),
+                    format!(
+                        "if {first} {{ {first} = false }} else {{ {acc}.push({sep}) }}\n{acc}.push({item})"
+                    ),
+                )
+            }
             ("fold", [init, f]) => (
                 self.expr(init)?,
                 format!(

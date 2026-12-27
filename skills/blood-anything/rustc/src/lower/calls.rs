@@ -734,7 +734,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    fn join_text_type(&self, ty: Ty<'tcx>) -> bool {
+    pub(crate) fn join_text_type(&self, ty: Ty<'tcx>) -> bool {
         match ty.kind() {
             ty::Str => true,
             ty::Adt(def, args) if def.is_box() && self.program.types.global_allocator(args) => {
@@ -12534,6 +12534,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             if !local_impl {
                 return self.reduce(e, receiver, name, args);
             }
+        }
+        if name == "join"
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.def_path_str(tr).as_str() == "itertools::Itertools")
+        {
+            return self.reduce(e, receiver, name, args);
         }
         if let Some(value) = self.split_terminal(e, id, receiver, args)? {
             return Ok(value);
