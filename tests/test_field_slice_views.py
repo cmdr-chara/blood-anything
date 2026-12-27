@@ -154,6 +154,13 @@ pub fn nested(n: u32) -> u32 {
 }
 pub struct Frame<P: Unit, B> { items: B, count: u32, marker: std::marker::PhantomData<P> }
 impl<P: Unit, B: Deref<Target = [P::Elem]>> Frame<P, B> {
+    fn amount(count: u32) -> Option<usize> {
+        if count > 10 { None } else { Some(count as usize) }
+    }
+    pub fn clip(&mut self) -> &mut [P::Elem] where B: DerefMut {
+        let n = Self::amount(self.count).unwrap();
+        &mut self.items[..n]
+    }
     pub fn advance(&mut self) -> u32 {
         self.count += 1;
         self.count
@@ -167,6 +174,11 @@ pub fn write(src: &mut Frame<u32, Vec<u8>>, x: u8) -> u32 {
     let r = src.project();
     r.data[0] = x;
     r.length
+}
+pub fn clip_call(src: &mut Frame<u32, Vec<u8>>, x: u8) -> usize {
+    let part = src.clip();
+    if !part.is_empty() { part[0] = x; }
+    part.len()
 }
 pub trait Restricted {}
 impl Restricted for Other {}
@@ -239,6 +251,16 @@ test "views keep the original storage" {
     assert update(0) == 763
     assert update(3) == 563
     let src = Frame<u32, Vec<u8>> { items: [1u8, 2u8], count: 1, marker: () }
+    let limited = Frame_P__B__clip<u8, u32>(mut src)
+    assert limited.len() == 1
+    limited[0] = 11
+    assert src.items[0] == 11
+    let bound = Frame_P__B__clip__u32_std__vec__Vec_u8_(mut src)
+    bound[0] = 13
+    assert src.items[0] == 13
+    assert clip_call(mut src, 15) == 1
+    assert src.items[0] == 15
+    assert src.items[1] == 2
     let first = Frame_P__B__project<u8, u32>(mut src)
     assert first.length == 2
     first.data[0] = 19
@@ -362,6 +384,37 @@ class FieldSliceViews(unittest.TestCase):
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertIn("executed=1 passed=1", result.stdout)
+
+            oracle = root / "oracle.rs"
+            oracle.write_text(SOURCE + r"""
+fn main() {
+    for count in [0, 1, 3, 11] {
+        let result = std::panic::catch_unwind(|| {
+            let mut src = Frame { items: vec![1u8, 2], count, marker: std::marker::PhantomData };
+            (clip_call(&mut src, 15), src.items[0], src.items[1])
+        });
+        match count {
+            0 => assert_eq!(result.unwrap(), (0, 1, 2)),
+            1 => assert_eq!(result.unwrap(), (1, 15, 2)),
+            _ => assert!(result.is_err()),
+        }
+    }
+}
+""")
+            subprocess.run(["rustc", "--edition=2024", oracle, "-o", root / "check"], check=True)
+            subprocess.run([root / "check"], check=True, stderr=subprocess.PIPE)
+            for count, reason in [(3, "bounds_check"), (11, "assertion_failed")]:
+                direct.write_text(f"""namespace baport
+test "invalid length" {{
+    let src = Frame<u32, Vec<u8>> {{ items: [1u8, 2u8], count: {count}, marker: () }}
+    let part = Frame_P__B__clip<u8, u32>(mut src)
+    assert part.len() == {count}
+}}
+""")
+                result = subprocess.run(command, cwd=port, env=env, text=True,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(f"blood trap: {reason} in baport:baport.Frame_P__B__clip", result.stdout)
 
             for conflict in (CONFLICT, OPTION_CONFLICT, RESULT_CONFLICT):
                 direct.write_text(conflict)

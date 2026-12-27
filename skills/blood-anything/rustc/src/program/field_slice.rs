@@ -396,6 +396,7 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
     };
     let tail = block.expr?;
     let check = tcx.typeck_body(body.id());
+    let range = range_source(tcx, check, tail);
     // Metadata can be computed before the borrow. Keep its evaluation
     // in the ordinary statements path, with no competing live lender.
     let metadata = |stmt: &hir::Stmt<'tcx>| {
@@ -406,8 +407,9 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
             return false;
         };
         local.els.is_none()
-            && matches!(value.kind, E::MethodCall(_, base, [], _)
-            if loan_path_local(check, base) == Some(binding))
+            && ((range.is_some() && check.expr_ty(value).is_usize())
+                || matches!(value.kind, E::MethodCall(_, base, [], _)
+                    if loan_path_local(check, base) == Some(binding)))
             && types.cloneable_data(check.expr_ty(value))
             && tcx.type_is_copy_modulo_regions(
                 ty::TypingEnv::post_analysis(tcx, id),
@@ -432,15 +434,11 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
         ty::Ref(..) => {
             use hir::intravisit::Visitor;
             let mut exits = HasReturn { found: false };
-            exits.visit_expr(tail);
+            exits.visit_block(block);
             if exits.found {
                 return None;
             }
-            (
-                sig.output(),
-                range_source(tcx, check, tail).unwrap_or(tail),
-                ViewResult::Slice,
-            )
+            (sig.output(), range.unwrap_or(tail), ViewResult::Slice)
         }
         ty::Adt(def, args)
             if tcx.is_lang_item(def.did(), crate::LangItem::Option)
@@ -502,8 +500,29 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
     if out_region != region || mode != out_mode {
         return None;
     }
-    let E::MethodCall(_, receiver, [], _) = expr.kind else {
-        return None;
+    let receiver = match expr.kind {
+        E::MethodCall(_, receiver, [], _) => {
+            let tr = tcx.trait_of_assoc(check.type_dependent_def_id(expr.hir_id)?)?;
+            let expected = if mode == hir::Mutability::Mut {
+                sym::AsMut
+            } else {
+                sym::AsRef
+            };
+            if !tcx.is_diagnostic_item(expected, tr) || check.expr_ty(expr).peel_refs() != target {
+                return None;
+            }
+            receiver
+        }
+        // Keep the shared Deref witness ABI. Exclusive indexing needs a
+        // concrete lender, with the built-in range on its slice target.
+        E::Field(..)
+            if range.is_some()
+                && mode == hir::Mutability::Mut
+                && check.expr_ty_adjusted(expr).peel_refs() == target =>
+        {
+            expr
+        }
+        _ => return None,
     };
     if !matches!(receiver.kind, E::Field(..)) || !field_of(check, receiver, binding) {
         return None;
@@ -545,15 +564,6 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
         || element_param == container
         || !standard_receiver
     {
-        return None;
-    }
-    let tr = tcx.trait_of_assoc(check.type_dependent_def_id(expr.hir_id)?)?;
-    let expected = if mode == hir::Mutability::Mut {
-        sym::AsMut
-    } else {
-        sym::AsRef
-    };
-    if !tcx.is_diagnostic_item(expected, tr) || check.expr_ty(expr).peel_refs() != target {
         return None;
     }
     let mut args = key
