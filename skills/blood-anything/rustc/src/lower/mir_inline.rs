@@ -47,6 +47,10 @@ enum MirShape<'tcx> {
     // rustc's metadata-only raw pointer. The erased text is the fat referent,
     // but no data access through this shape is accepted.
     MetadataPtr,
+    // Machine-local owned snapshot of a shared slice. Rust still types the
+    // value as a shared slice, while the Blood text is a Vec and may be
+    // reassigned without creating a self-referential view.
+    OwnedSlice,
     Closure(
         rustc_span::def_id::DefId,
         ty::GenericArgsRef<'tcx>,
@@ -532,10 +536,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     {
                         return Err(format!("machine noncopy operand {copy_ty}"));
                     }
+                    let shape = if matches!(copy_ty.kind(), ty::Slice(_)) {
+                        MirShape::OwnedSlice
+                    } else {
+                        value.shape.clone()
+                    };
                     return Ok(MirValue {
-                        text: format!("{}.clone()", value.text),
+                        text: self.machine_duplicated_text(&value)?,
                         ty: value.ty,
-                        shape: value.shape,
+                        shape,
                     });
                 }
                 Ok(value)
@@ -1360,6 +1369,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     | MirShape::FormattedText
                     | MirShape::FormatArgumentsText => Err("mir format projection".into()),
                     MirShape::MetadataPtr => Err("mir metadata pointer projection".into()),
+                    MirShape::OwnedSlice => Err("mir owned slice field projection".into()),
                     MirShape::DynConcrete { .. } => Err("mir trait object projection".into()),
                     MirShape::ScalarConst(_)
                     | MirShape::ScalarRange { .. }
@@ -1554,6 +1564,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         {
             return Err(format!("machine affine value {}", value.ty));
         }
+        if let ty::Slice(element) = copy_ty.kind() {
+            if !self.lower.program.types.inert_snapshot_element(*element) {
+                return Err(format!("machine shared slice element {element}"));
+            }
+            if matches!(value.shape, MirShape::OwnedSlice) {
+                return Ok(format!("{}.clone()", value.text));
+            }
+            return Ok(format!("({}).to_vec()", value.text));
+        }
         Ok(format!("{}.clone()", value.text))
     }
 
@@ -1591,7 +1610,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 let text = if self.machine
                     && !self.machine_erased_copy(value.ty, 0)
                     && !value.ty.is_unit()
-                    && !matches!(value.ty.kind(), ty::Ref(..) | ty::Slice(_) | ty::Str)
+                    && !matches!(value.ty.kind(), ty::Ref(..))
                 {
                     if matches!(value.ty.kind(), ty::Param(_)) {
                         return Err("machine borrow of type parameter".into());
@@ -1612,10 +1631,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     };
                     return Ok(MirValue { text, ty, ..value });
                 }
+                let shape = if matches!(
+                    dest_ty.kind(),
+                    ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice()
+                ) {
+                    MirShape::OwnedSlice
+                } else {
+                    value.shape
+                };
                 Ok(MirValue {
                     text,
                     ty: dest_ty,
-                    shape: value.shape,
+                    shape,
                 })
             }
             mir::Rvalue::Discriminant(place) => {
@@ -3911,9 +3938,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 return Ok("str".into());
             }
             if inner.is_slice() {
-                // A borrowed slice remains a view on entry, even when
-                // references inside owned aggregates use snapshots.
-                return self.lower.ty(ty);
+                let ty::Slice(element) = inner.kind() else {
+                    unreachable!()
+                };
+                let element = self.machine_local_type(*element)?;
+                return Ok(format!("Vec<{element}>"));
             }
             return self.machine_local_type(*inner);
         }
@@ -4051,7 +4080,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 MirValue {
                     text: name,
                     ty: input.ty,
-                    shape: Self::copy_scalar_shape(&input.shape),
+                    shape: if matches!(
+                        input.ty.kind(),
+                        ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice()
+                    ) {
+                        MirShape::OwnedSlice
+                    } else {
+                        Self::copy_scalar_shape(&input.shape)
+                    },
                 },
             );
         }
@@ -4119,6 +4155,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     ty,
                     shape: if self.control_flow_option_output(ty).is_some() {
                         MirShape::ControlFlowOption
+                    } else if matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice()) {
+                        MirShape::OwnedSlice
                     } else {
                         MirShape::Plain
                     },

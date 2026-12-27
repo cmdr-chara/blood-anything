@@ -50,6 +50,14 @@ impl<'a> core::fmt::Debug for SliceBacked<'a> {
     }
 }
 
+pub struct CellSlice<'a>(pub &'a [core::cell::Cell<u8>]);
+
+impl<'a> core::fmt::Debug for CellSlice<'a> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.0.len())
+    }
+}
+
 pub struct SpacePadded;
 
 impl core::fmt::Debug for SpacePadded {
@@ -68,22 +76,24 @@ impl core::fmt::Debug for DynamicWidth {
 '''
 
 APP = r'''
-use depdbg::{Banner, DynamicWidth, Pair, SliceBacked, SpacePadded};
+use depdbg::{Banner, CellSlice, DynamicWidth, Pair, SliceBacked, SpacePadded};
 
 pub fn banner() -> String { format!("{:?}", Banner) }
 pub fn pair<T: core::fmt::Display>(x: T) -> String { format!("{:?}", Pair(x)) }
 pub fn pair_u32(x: u32) -> String { pair(x) }
 pub fn slice_backed(x: &[u8]) -> String { format!("{:?}", SliceBacked(x)) }
+pub fn cell_slice(x: &[core::cell::Cell<u8>]) -> String { format!("{:?}", CellSlice(x)) }
 pub fn space_padded() -> String { format!("{:?}", SpacePadded) }
 pub fn dynamic_width() -> String { format!("{:?}", DynamicWidth) }
 '''
 
 MAIN = r'''
-use app::{banner, pair_u32};
+use app::{banner, pair_u32, slice_backed};
 fn main() {
     println!("{}", banner());
     println!("{}", pair_u32(42));
     println!("{}", pair_u32(7));
+    println!("{}", slice_backed(b"A\xff\n"));
 }
 '''
 
@@ -117,7 +127,8 @@ class FormatExternalDebugMachine(unittest.TestCase):
             self.assertIsNone(items["banner"]["todo"])
             self.assertIsNone(items["pair_u32"]["todo"])
             self.assertIsNotNone(items["pair"]["todo"])
-            self.assertIsNotNone(items["slice_backed"]["todo"])
+            self.assertIsNone(items["slice_backed"]["todo"])
+            self.assertIsNotNone(items["cell_slice"]["todo"])
             self.assertIsNotNone(items["space_padded"]["todo"])
             self.assertIsNotNone(items["dynamic_width"]["todo"])
 
@@ -126,7 +137,7 @@ class FormatExternalDebugMachine(unittest.TestCase):
                 check=True,
             )
             oracle = subprocess.check_output([app / "target/debug/app"], text=True).splitlines()
-            self.assertEqual(len(oracle), 3)
+            self.assertEqual(len(oracle), 4)
 
             (port / "behavior.blood").write_text("\n".join([
                 "namespace baport",
@@ -137,6 +148,7 @@ class FormatExternalDebugMachine(unittest.TestCase):
                 f"    assert pair_u32(42u32) == {blood_string(oracle[1])}",
                 f"    assert pair__u32(7u32) == {blood_string(oracle[2])}",
                 f"    assert pair_u32(7u32) == {blood_string(oracle[2])}",
+                f"    assert slice_backed([65u8, 255u8, 10u8]) == {blood_string(oracle[3])}",
                 "}",
                 "",
             ]))

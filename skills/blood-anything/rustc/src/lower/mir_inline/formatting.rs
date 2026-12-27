@@ -333,20 +333,6 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         if body.arg_count != 2 {
             return Err("fmt machine dispatch arity".into());
         }
-        // Shared slices erase to views in Blood. Keeping them as mutable
-        // machine state would require an owned snapshot model with exact
-        // loop/version semantics, which this specialized formatter does not
-        // have; reject those bodies rather than emit an ownership-invalid or
-        // temporally stale symbolic value.
-        if body.local_decls.iter().any(|local| {
-            matches!(
-                local.ty.kind(),
-                ty::Ref(_, inner, hir::Mutability::Not)
-                    if inner.is_slice() || inner.is_str()
-            )
-        }) {
-            return Err("fmt machine shared slice state".into());
-        }
         let buf = self.lower.unique_local(format!("baMirMachineFmt{}", self.depth));
         let result = format!("{buf}Result");
         let mut inline = MirInline {
