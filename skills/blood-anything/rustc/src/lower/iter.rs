@@ -44,29 +44,91 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    fn try_desugar_operands(&self, expr: &'tcx Expr<'tcx>) -> Vec<Option<&'tcx Expr<'tcx>>> {
+    fn scan_try_desugars(
+        &self,
+        expr: &'tcx Expr<'tcx>,
+    ) -> (Vec<Option<&'tcx Expr<'tcx>>>, bool) {
         struct Scan<'tcx> {
             tcx: TyCtxt<'tcx>,
+            depth: usize,
             operands: Vec<Option<&'tcx Expr<'tcx>>>,
+            nested: bool,
         }
         impl<'tcx> intravisit::Visitor<'tcx> for Scan<'tcx> {
             fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
                 if let E::Match(head, _, MatchSource::TryDesugar(_)) = e.kind {
-                    self.operands.push(match head.kind {
-                        E::Call(_, [operand]) => Some(operand),
-                        _ => None,
-                    });
+                    if self.depth == 0 {
+                        self.operands.push(match head.kind {
+                            E::Call(_, [operand]) => Some(operand),
+                            _ => None,
+                        });
+                    } else {
+                        self.nested = true;
+                    }
                 }
                 if let E::Closure(closure) = e.kind {
+                    self.depth += 1;
                     self.visit_expr(self.tcx.hir_body(closure.body).value);
+                    self.depth -= 1;
                     return;
                 }
                 intravisit::walk_expr(self, e);
             }
         }
-        let mut scan = Scan { tcx: self.tcx, operands: Vec::new() };
+        let mut scan = Scan {
+            tcx: self.tcx,
+            depth: 0,
+            operands: Vec::new(),
+            nested: false,
+        };
         intravisit::Visitor::visit_expr(&mut scan, expr);
-        scan.operands
+        (scan.operands, scan.nested)
+    }
+
+    fn try_scan_any(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        let (operands, nested) = self.scan_try_desugars(expr);
+        !operands.is_empty() || nested
+    }
+
+    // A closure-local `?` may ride the enclosing function's fail channel only
+    // when the fallible mapper is the outermost adapter before collect. An
+    // intervening skip/filter/map can drop or rewrite the first Err, making
+    // direct propagation observable. Nested closures are rejected for the
+    // same reason: they can catch and translate the error locally.
+    fn direct_result_try_operands(
+        &self,
+        recv: &'tcx Expr<'tcx>,
+    ) -> Result<Vec<Option<&'tcx Expr<'tcx>>>, String> {
+        if let E::MethodCall(_, inner, [mapper], _) = recv.kind
+            && self.iterator_method(recv, "map")
+        {
+            let mapper_expr = match mapper.kind {
+                E::Path(ref path)
+                    if let Res::Local(path_key) = self.check.qpath_res(path, mapper.hir_id)
+                        && let Some(&local) = self.local_closures.get(&path_key) =>
+                {
+                    local
+                }
+                _ => mapper,
+            };
+            if let E::Closure(closure) = mapper_expr.kind {
+                let body = self.tcx.hir_body(closure.body);
+                let (direct, nested) = self.scan_try_desugars(body.value);
+                if nested {
+                    return Err("collect result closure propagation".into());
+                }
+                if !direct.is_empty() {
+                    if self.try_scan_any(inner) {
+                        return Err("collect result closure propagation".into());
+                    }
+                    return Ok(direct);
+                }
+            }
+        }
+        if self.try_scan_any(recv) {
+            return Err("collect result closure propagation".into());
+        }
+        Ok(Vec::new())
     }
 
     fn only_plain_closure_captures(&self, expr: &'tcx Expr<'tcx>) -> bool {
@@ -5057,7 +5119,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     if item_error != error_ty {
                         return Err("collect result item".into());
                     }
-                    let try_operands = self.try_desugar_operands(recv);
+                    let try_operands = self.direct_result_try_operands(recv)?;
                     if !try_operands.is_empty() {
                         let outer = normalized_signature(self.tcx, self.key)?.output();
                         let outer_error = result_parts(self.tcx, outer).map(|pair| pair.1);
@@ -5089,6 +5151,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         if vec_element != piece
                             || piece.walk().any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))
                             || (!self.plain_copy_data(piece) && !self.program.types.cloneable_data(piece))
+                            || self.handwritten_clone(piece)
                         {
                             return Err("collect result item".into());
                         }

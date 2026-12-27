@@ -58,6 +58,27 @@ pub fn generic_copy<T: Copy>(parts: &[T]) -> Result<Vec<T>, Failure> {
     parts.iter().map(|part| Ok(*part)).collect()
 }
 
+pub fn plain_guard(parts: &[u64]) -> Vec<u64> {
+    parts.iter().map(|part| {
+        if *part == 0 {
+            return 0;
+        }
+        *part + 1
+    }).collect()
+}
+
+pub fn copy_u64_caller(parts: &[u64]) -> Result<Vec<u64>, Failure> {
+    generic_copy(parts)
+}
+
+pub fn skip_before_map(parts: &[&str]) -> Result<Vec<u32>, Failure> {
+    let collected = parts.iter().skip(1).map(|part| {
+        let num: u32 = part.parse().map_err(|_| Failure::BadDigits)?;
+        Ok(num)
+    }).collect::<Result<Vec<u32>, Failure>>()?;
+    Ok(collected)
+}
+
 pub fn manual_collect(parts: &[&str]) -> u32 {
     let result = parts.iter().map(|part| {
         let num: u32 = part.parse().map_err(|_| Failure::BadDigits)?;
@@ -83,6 +104,45 @@ pub fn borrowed_error<'a>(parts: &[u64], error: &'a str) -> Result<Vec<u64>, &'a
     parts.iter().map(|part| if *part == 0 { Err(error) } else { Ok(*part) }).collect()
 }
 ''',
+    "skip_can_drop_error": r'''
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Failure { BadDigits }
+pub fn skip_can_drop_error(parts: &[&str]) -> Result<Vec<u32>, Failure> {
+    let collected = parts.iter().map(|part| {
+        let num: u32 = part.parse().map_err(|_| Failure::BadDigits)?;
+        Ok(num)
+    }).skip(1).collect::<Result<Vec<u32>, Failure>>()?;
+    Ok(collected)
+}
+''',
+    "filter_can_drop_error": r'''
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Failure { BadDigits }
+pub fn filter_can_drop_error(parts: &[&str]) -> Result<Vec<u32>, Failure> {
+    let collected = parts.iter().map(|part| {
+        let num: u32 = part.parse().map_err(|_| Failure::BadDigits)?;
+        Ok(num)
+    }).filter(Result::is_ok).collect::<Result<Vec<u32>, Failure>>()?;
+    Ok(collected)
+}
+''',
+    "nested_closure_can_catch_error": r'''
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Failure { BadDigits }
+pub fn nested_closure_can_catch_error(parts: &[&str]) -> Result<Vec<u32>, Failure> {
+    let collected = parts.iter().map(|part| {
+        let parsed: Result<u32, Failure> = (|| {
+            let num: u32 = part.parse().map_err(|_| Failure::BadDigits)?;
+            Ok(num)
+        })();
+        match parsed {
+            Ok(num) => Ok(num),
+            Err(_) => Ok(0),
+        }
+    }).collect::<Result<Vec<u32>, Failure>>()?;
+    Ok(collected)
+}
+''',
     "mutable_try_capture": r'''
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Failure { BadDigits }
@@ -93,6 +153,34 @@ pub fn mutable_try_capture(parts: &[&str], calls: &mut u32) -> Result<Vec<u32>, 
         Ok(num)
     }).collect::<Result<Vec<u32>, Failure>>()?;
     Ok(collected)
+}
+''',
+    "custom_clone_piece": r'''
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Failure { Bad }
+#[derive(Debug, PartialEq)]
+pub struct CustomClone(u32);
+impl Clone for CustomClone {
+    fn clone(&self) -> Self { CustomClone(self.0 + 1) }
+}
+pub fn custom_clone_piece() -> Result<Vec<CustomClone>, Failure> {
+    [CustomClone(1), CustomClone(2)].iter().map(|part| {
+        if part.0 == 2 { Err(Failure::Bad) } else { Ok(CustomClone(part.0)) }
+    }).collect()
+}
+''',
+    "drop_piece": r'''
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Failure { Bad }
+#[derive(Debug, PartialEq)]
+pub struct DropPiece(u32);
+impl Drop for DropPiece {
+    fn drop(&mut self) {}
+}
+pub fn drop_piece() -> Result<Vec<DropPiece>, Failure> {
+    [DropPiece(1), DropPiece(2)].iter().map(|part| {
+        if part.0 == 2 { Err(Failure::Bad) } else { Ok(DropPiece(part.0)) }
+    }).collect()
 }
 ''',
     "complex_guard": r'''
@@ -127,6 +215,9 @@ fn main() {
         Ok(["only".to_owned()].as_slice())
     );
     assert_eq!(calls, 1);
+    assert_eq!(skip_before_map(&["bad", "2", "3"]), Ok(vec![2, 3]));
+    assert_eq!(plain_guard(&[0, 2]), vec![0, 3]);
+    assert_eq!(copy_u64_caller(&[3, 4]), Ok(vec![3, 4]));
     assert_eq!(generic_copy::<u64>(&[1, 2]), Ok(vec![1, 2]));
     assert_eq!(generic_copy::<bool>(&[true, false]), Ok(vec![true, false]));
 }
@@ -157,7 +248,7 @@ class ResultVecCollect(unittest.TestCase):
             port = self.translate(root, SOURCE, "input")
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["collect_hex", "first_error_stops", "generic_copy"]:
+            for name in ["collect_hex", "first_error_stops", "generic_copy", "plain_guard", "copy_u64_caller", "skip_before_map"]:
                 self.assertIsNone(items[name]["todo"], name)
             self.assertIsNotNone(items["manual_collect"]["todo"])
 
@@ -184,10 +275,22 @@ test "result vec collect" {
         .Err(_) => false,
     }
     assert calls == 1u32
+    assert match (try skip_before_map(["bad", "2", "3"])) {
+        .Ok(values) => values.len() == 2 && values[0] == 2u32 && values[1] == 3u32,
+        .Err(_) => false,
+    }
+    let plain = plain_guard([0u64, 2u64])
+    assert plain.len() == 2 && plain[0] == 0u64 && plain[1] == 3u64
     let direct_u64 = try generic_copy<u64>([1u64, 2u64])
     assert match direct_u64 { .Ok(values) => values.len() == 2 && values[0] == 1u64 && values[1] == 2u64, .Err(_) => false }
     let direct_bool = try generic_copy<bool>([true, false])
     assert match direct_bool { .Ok(values) => values.len() == 2 && values[0] && !values[1], .Err(_) => false }
+    let specialized = try generic_copy__u64([5u64, 6u64])
+    assert match specialized { .Ok(values) => values.len() == 2 && values[0] == 5u64 && values[1] == 6u64, .Err(_) => false }
+    assert match (try copy_u64_caller([3u64, 4u64])) {
+        .Ok(values) => values.len() == 2 && values[0] == 3u64 && values[1] == 4u64,
+        .Err(_) => false,
+    }
 }
 ''')
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
