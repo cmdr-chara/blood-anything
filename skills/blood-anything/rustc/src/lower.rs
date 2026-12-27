@@ -324,6 +324,9 @@ pub struct Lower<'a, 'tcx> {
     char_cursors: HashMap<hir::HirId, text::CharCursor>,
     text_splits: HashSet<hir::HirId>,
     pipeline_positions: HashMap<String, PipelinePosition>,
+    // Reverse pipelines that consume an owned vector by moving every item
+    // out through pop(). Their item is owned rather than a copied view.
+    owned_reverse_items: HashSet<hir::HirId>,
     // Set while a reduce() terminal consumes an iterator chain: hash
     // container iteration is only exact when the consuming terminal is
     // provably independent of iteration order. The for-loop path never sets
@@ -684,6 +687,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             char_cursors: HashMap::new(),
             text_splits: HashSet::new(),
             pipeline_positions: HashMap::new(),
+            owned_reverse_items: HashSet::new(),
             hash_reduce: 0,
             sealed_positions: HashMap::new(),
             array_chunks: HashMap::new(),

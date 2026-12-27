@@ -2275,6 +2275,46 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ok_or("iterator method")?;
             let op = self.tcx.item_name(id);
             let ty = self.check.expr_ty(recv).peel_refs();
+            // Vec::into_iter().rev() pulls each owned element from the back.
+            // Unlike the immutable-source reversal below, do not materialize
+            // it with clones: pop moves every element exactly once, preserving
+            // ownership and drop order for affine and generic elements.
+            if op.as_str() == "rev" && args.is_empty() {
+                let input = match recv.kind {
+                    E::MethodCall(_, input, [], _) => self
+                        .check
+                        .type_dependent_def_id(recv.hir_id)
+                        .filter(|into| self.standard_collection_iter_method(*into, "into_iter"))
+                        .map(|_| input),
+                    E::Call(fun, [input])
+                        if matches!(*self.check.expr_ty(fun).kind(), ty::FnDef(into, _)
+                            if self.standard_collection_iter_method(into, "into_iter")) =>
+                    {
+                        Some(input)
+                    }
+                    _ => None,
+                };
+                if let Some(input) = input
+                    && !self.check.expr_ty_adjusted(input).is_ref()
+                    && let ty::Adt(def, vec_args) = self.check.expr_ty(input).kind()
+                    && self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    && self.program.types.global_allocator(vec_args)
+                {
+                    let n = x.hir_id.local_id.as_u32();
+                    // The popped storage is indexed repeatedly, so even a
+                    // temporary receiver must be materialized once.
+                    let storage = self.collection(input, true, setup)?;
+                    let len = self.unique_local(format!("baOwnedRevLen{n}"));
+                    let value = self.unique_local(format!("baOwnedRevValue{n}"));
+                    setup.push(format!("let {len}: u64 = {storage}.len()"));
+                    steps.push(format!(
+                        "let {value} = match (try {storage}.pop()) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
+                    ));
+                    *item = value;
+                    self.owned_reverse_items.insert(x.hir_id);
+                    return Ok((format!("0..{len}"), false));
+                }
+            }
             // `repeat(value).take(count)` is finite even though Repeat itself
             // is infinite. Evaluate value and count once, in method-call order,
             // then iterate that many copies of the immutable scalar value.
@@ -6227,7 +6267,11 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         ("[]".into(), format!("{acc}.push(move {item})"))
                     } else if refers && !self.immutable_reference_snapshot(element) {
                         return Err("collect element".into());
-                    } else if fresh || copied_owned || self.filter_map_output(recv) {
+                    } else if fresh
+                        || copied_owned
+                        || self.filter_map_output(recv)
+                        || self.owned_reverse_items.contains(&recv.hir_id)
+                    {
                         ("[]".into(), format!("{acc}.push(move {item})"))
                     } else if element.has_non_region_param() {
                         return Err("collect element".into());
