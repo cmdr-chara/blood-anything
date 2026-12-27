@@ -1607,6 +1607,9 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                                 "into_iter" => owner.is_some_and(|tr| {
                                     self.tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tr)
                                 }),
+                                "index" => owner.is_some_and(|tr| {
+                                    self.tcx.lang_items().index_trait() == Some(tr)
+                                }),
                                 _ => false,
                             };
                         if set_edit || map_cursor {
@@ -1681,6 +1684,19 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                 }
             }
             hir::ExprKind::Index(base, _, _) => {
+                if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
+                    && self.tcx.item_name(method).as_str() == "index"
+                    && self.tcx.trait_of_assoc(method).is_some_and(|tr| {
+                        self.tcx.lang_items().index_trait() == Some(tr)
+                    })
+                    && let ty::Adt(def, args) = self.check.expr_ty(base).peel_refs().kind()
+                    && self.tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did())
+                    && let ty::Param(param) = args.type_at(0).kind()
+                {
+                    // Indexing an ordered map performs the same hidden key
+                    // lookup as get, even though the source uses index syntax.
+                    self.comparisons.insert(param.index);
+                }
                 if let Some(deref) = self.tcx.lang_items().deref_trait()
                     && let ty::Param(param) = self.check.expr_ty(base).peel_refs().kind()
                     && self.check.expr_adjustments(base).iter().any(|adjustment| {
