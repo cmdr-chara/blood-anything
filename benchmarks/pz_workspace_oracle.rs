@@ -3644,6 +3644,7 @@ mod pz_writes;
 mod pz_operations;
 mod pz_display;
 mod pz_slice_ends;
+mod pz_clipper_proof;
 mod pz_lookup_tables;
 #[path = "pz_worldmap.rs"]
 mod worldmap_probe;
@@ -4197,5 +4198,8 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("retired_test.blood"), retired_states())?;
     std::fs::write(output.join("presets_test.blood"), presets())?;
     std::fs::write(output.join("wire_test.blood"), writers())?;
+    for (name, text) in pz_clipper_proof::tests() {
+        std::fs::write(output.join(name), text)?;
+    }
     std::fs::write(output.join("hud_test.blood"), camera())
 }

@@ -45,6 +45,7 @@ Run from the repository root after translating the workspace above. The Rust ora
 
 ~~~sh
 oracle_dir=$(mktemp -d)
+pz_crates=$(realpath ../pz-rs/crates)
 mkdir "$oracle_dir/src"
 cp benchmarks/pz_workspace_oracle.rs "$oracle_dir/src/main.rs"
 cp benchmarks/pz_geometry.rs "$oracle_dir/src/"
@@ -57,7 +58,9 @@ cp benchmarks/pz_writes.rs "$oracle_dir/src/"
 cp benchmarks/pz_operations.rs "$oracle_dir/src/"
 cp benchmarks/pz_display.rs "$oracle_dir/src/"
 cp benchmarks/pz_lookup_tables.rs "$oracle_dir/src/"
-pz_crates=$(realpath ../pz-rs/crates)
+cp benchmarks/pz_clipper_proof.rs "$oracle_dir/src/"
+cp "$pz_crates/pz-clipper/src/cxxsort.rs" "$oracle_dir/src/clipper64_cxxsort.rs"
+cp "$pz_crates/pz-clipper6/src/cxxsort.rs" "$oracle_dir/src/clipper6_cxxsort.rs"
 sh benchmarks/pz_slice_ends.sh "$pz_crates" "$oracle_dir/src"
 sh benchmarks/pz_lookup_tables.sh "$pz_crates" "$oracle_dir/src"
 sh benchmarks/pz_bytes.sh "$pz_crates" "$oracle_dir/src"
@@ -85,6 +88,8 @@ pz-model = { path = "$pz_crates/pz-model" }
 pz-bullet = { path = "$pz_crates/pz-bullet" }
 pz-characters = { path = "$pz_crates/pz-characters" }
 pz-classfile = { path = "$pz_crates/pz-classfile" }
+pz-clipper = { path = "$pz_crates/pz-clipper" }
+pz-clipper6 = { path = "$pz_crates/pz-clipper6" }
 pz-core = { path = "$pz_crates/pz-core" }
 pz-engine = { path = "$pz_crates/pz-engine" }
 pz-erosion = { path = "$pz_crates/pz-erosion" }
