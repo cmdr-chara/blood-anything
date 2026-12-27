@@ -45,6 +45,30 @@ pub(crate) struct StateMethod {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // A method on an exclusive loan (or its single-field owner) can pass
+    // it to a dependency operation directly without splitting a state tag.
+    pub(super) fn direct_loan_method(&self) -> bool {
+        let tcx = self.tcx;
+        if !self.key.is_original()
+            || !tcx.opt_associated_item(self.id).is_some_and(|item| {
+                item.is_method() && item.trait_item_def_id().is_some_and(|id| !id.is_local())
+            })
+        {
+            return false;
+        }
+        let Ok(sig) = normalized_signature(tcx, self.key) else {
+            return false;
+        };
+        let [input, .., last] = sig.inputs() else {
+            return false;
+        };
+        input.has_non_region_param()
+            && matches!(last.kind(), ty::Ref(_, t, hir::Mutability::Not) if matches!(t.kind(),ty::Param(_)))
+            && (matches!(input.kind(),ty::Ref(_, t, hir::Mutability::Mut) if t.is_adt())
+                || crate::types::loan_wrapper_inner(tcx, *input).is_some())
+            && result_parts(tcx, sig.output()).is_some_and(|(ok, _)| ok.is_unit())
+    }
+
     pub(super) fn loan_operation(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -79,14 +103,28 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !ok.is_unit()
             || error.has_non_region_param()
             || !matches!(receiver.kind, E::Path(_))
+            || self.check.expr_adjustments(receiver).iter().any(|a| {
+                !matches!(
+                    a.kind,
+                    Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+                )
+            })
             || !matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, t, hir::Mutability::Not) if *t == site.type_at(0))
         {
             return Err("indirect loan operation".into());
         }
         let actual = site.type_at(1);
+        let f = &self.program.functions[&self.key];
         let (host, kind, mut base) = match *actual.kind() {
             ty::Ref(_, host, hir::Mutability::Mut) => {
                 (host, "Ref".to_string(), argument.peel_borrows())
+            }
+            ty::Adt(def, _)
+                if !f.state_mut
+                    && let Some(host) = crate::types::loan_wrapper_inner(tcx, actual)
+                    && self.check.expr_ty(argument) == actual =>
+            {
+                (host, self.program.types.name(def.did())?, *argument)
             }
             ty::Adt(def, _)
                 if let Some(host) = crate::types::loan_wrapper_inner(tcx, actual)
@@ -102,11 +140,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             base = inner;
         }
-        let f = &self.program.functions[&self.key];
-        if !matches!(base.kind, E::Path(ref path) if matches!(self.check.qpath_res(path,base.hir_id), Res::Local(id)
-            if self.bindings.get(&id) == Some(&f.params[0].0)))
-            || self.ty(host)? != f.params[0].1
-        {
+        let same_loan = if f.state_mut {
+            matches!(base.kind, E::Path(ref path) if matches!(self.check.qpath_res(path,base.hir_id), Res::Local(id)
+                if self.bindings.get(&id) == Some(&f.params[0].0)))
+        } else {
+            self.state_owner(base)
+                && f.effects.mutable.contains(&0)
+                && tcx.erase_and_anonymize_regions(self.check.expr_ty(base))
+                    == tcx.erase_and_anonymize_regions(actual)
+                && (self.check.expr_ty(base).peel_refs() == host
+                    || crate::types::loan_wrapper_inner(tcx, self.check.expr_ty(base))
+                        == Some(host))
+        };
+        if !same_loan || self.ty(host)? != f.params[0].1 {
             return Err("unrelated external loan".into());
         }
         let name = format!("BaLoan_{}_{kind}", self.program.types.external_name(method));

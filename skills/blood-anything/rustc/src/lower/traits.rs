@@ -1436,13 +1436,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if capture && method_own_generics && tr.is_local()
             && tcx.defaultness(method).has_value()
-            && (self.program.functions[&self.key].state_input || self.program.functions[&self.key].state_output)
+            && (self.program.functions[&self.key].state_input || self.program.functions[&self.key].state_output
+                || self.direct_loan_method())
         {
             return self.state_method(tr, method, site, args);
         }
         let mut owner = tr;
         if capture && !tr.is_local() && method_own_generics && self.program.functions[&self.key].state_mut {
             return self.loan_operation(e, method, site, args);
+        }
+        if !tr.is_local() && method_own_generics && self.direct_loan_method()
+            && (capture || self.result_exits.contains(&e.hir_id))
+        {
+            let code = self.loan_operation(e, method, site, args)?;
+            self.std_results.insert(e.hir_id);
+            return Ok(code);
         }
         let mut projection = None;
         let mut projection_parameter = None;

@@ -35,7 +35,7 @@ pub(crate) fn state_loan<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(Ty<'t
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
-    fn state_owner(&self, expr: &Expr<'tcx>) -> bool {
+    pub(super) fn state_owner(&self, expr: &Expr<'tcx>) -> bool {
         let body = self.tcx.hir_body_owned_by(self.id.expect_local());
         matches!(body.params[0].pat.kind, PatKind::Binding(hir::BindingMode::NONE, id, _, None)
             if matches!(expr.kind, E::Path(ref path) if self.check.qpath_res(path, expr.hir_id) == Res::Local(id)))

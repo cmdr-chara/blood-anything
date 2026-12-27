@@ -253,6 +253,76 @@ test "{trait} retry after failure {fail_at}" {{
 """
 
 
+def generate_direct_loans(oracle):
+    source = RUST_SINK + r"""
+use serde::ser::SerializeMap;
+
+struct Wrapped;
+impl serde::Serialize for Wrapped {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_newtype_struct("Wrapped", &true)
+    }
+}
+
+fn main() {
+    for method in 0..5 {
+        for fail_at in 0..=16 {
+            let offset = usize::from(method >= 3);
+            let mut sink = Sink {
+                fail_at: if fail_at == 0 { 0 } else { fail_at + offset },
+                ..Default::default()
+            };
+            let mut s = serde_json::Serializer::new(&mut sink);
+            let result = match method {
+                0 => s.serialize_some(&true),
+                1 => s.serialize_newtype_struct("Wrapped", &true),
+                2 => s.serialize_newtype_variant("Wrap", 0, "V", &true),
+                3 => s.serialize_map(None).unwrap().serialize_key(&Some(true)),
+                _ => s.serialize_map(None).unwrap().serialize_key(&Wrapped),
+            };
+            if let Err(e) = &result {
+                assert_eq!(e.io_error_kind(), Some(io::ErrorKind::BrokenPipe));
+            } else if fail_at != 0 {
+                break;
+            }
+            println!("{} {} {} {} {:?}", method, fail_at, result.is_err(),
+                     sink.calls - offset, &sink.bytes[offset..]);
+        }
+    }
+}
+"""
+    (oracle / "src/main.rs").write_text(source)
+    rows = subprocess.check_output(["cargo", "run", "--quiet"], cwd=oracle, text=True)
+    for row in rows.splitlines():
+        index, fail_at, failed, calls, data = row.split(" ", 4)
+        key = int(index) >= 3
+        prefix = "ser__MapKeySerializer__a__W__F__" if key else "__a_mut_ser__Serializer_W__F__"
+        provider = "KeyProvider" if key else "FieldProvider"
+        method, args = [
+            ("some", ""),
+            ("newtype_struct", '"Wrapped", '),
+            ("newtype_variant", '"Wrap", 0u32, "V", '),
+        ][int(index) % 3]
+        if method == "newtype_variant":
+            provider = "BaWitness<CompactFormatter, Sink>, " + provider
+        expected = ", ".join(f"{b}u8" for b in json.loads(data))
+        yield f"""
+test "direct loan {index} failure {fail_at}" {{
+    let s = Serializer<Sink, CompactFormatter> {{
+        writer: Sink {{ bytes: [], calls: 0, fail_at: {fail_at} }},
+        formatter: CompactFormatter {{}}
+    }}
+    let failed = match (try {prefix}serialize_{method}<Sink, CompactFormatter, bool, {provider}>(mut s, {args}true)) {{
+        .Ok(_) => false, .Err(e) => {{ assert checkError(e.value); true }}
+    }}
+    assert failed == {failed}
+    assert s.writer.calls == {calls}
+    let expected: Vec<u8> = [{expected}]
+    assert s.writer.bytes == expected
+}}
+"""
+
+
 @unittest.skipUnless((JSON_ROOT / "Cargo.toml").exists() and shutil.which("blood"), "requires serde_json and Blood")
 class Compound(unittest.TestCase):
     def test_split_loan_guards(self):
@@ -361,6 +431,7 @@ pub fn ignored<T>(loan: &mut Loan<'_>, value: &T) -> Result<(), u8> {
                 '[dependencies]\nserde = "1"\nserde_json = { path = "' + str(JSON_ROOT) + '" }\n'
             )
             tests = "".join(generate_tests(oracle)) + "".join(generate_updates(oracle))
+            tests += "".join(generate_direct_loans(oracle))
             (port / "compound.blood").write_text(tests)
             result = subprocess.run(["blood", "--db", str(root / "db"), "test", "--engine", "native", "compound.blood"],
                                     cwd=port, capture_output=True, text=True,

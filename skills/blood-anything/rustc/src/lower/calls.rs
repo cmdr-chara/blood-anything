@@ -3247,6 +3247,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             values.push(format!("move {}", self.program.functions[&self.key].params[1].0));
         }
         if !function.state_methods.is_empty() || !function.loan_operations.is_empty() {
+            if !(function.state_input || function.state_output) {
+                return Err("unproven direct loan witness forwarding".into());
+            }
             let declared = function.generics.iter()
                 .map(|param| param.split(':').next().unwrap())
                 .collect::<Vec<_>>().join(", ");
