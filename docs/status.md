@@ -171,7 +171,7 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 70.49% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,975 bodies (29.51%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 70.52% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,973 bodies (29.48%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
 All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,583 native Blood tests with Clang 19. Separate fixtures passed 115 tests covering iterators (60), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding (2), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
@@ -179,7 +179,7 @@ All ten packages passed `blood check`. The checker ignores TODO comments. The ma
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Rust | 1,337 | 1,008 | 329 | 75.39% | 479 |
 | imageproc | 504 | 259 | 245 | 51.39% | 92 |
-| itertools | 914 | 525 | 389 | 57.44% | 52 |
+| itertools | 914 | 527 | 387 | 57.66% | 52 |
 | itoa | 26 | 26 | 0 | 100% | 304 |
 | ryu | 40 | 40 | 0 | 100% | 66 |
 | regex | 311 | 206 | 105 | 66.24% | 73 |
@@ -187,11 +187,13 @@ All ten packages passed `blood check`. The checker ignores TODO comments. The ma
 | json | 1,009 | 799 | 210 | 79.19% | 621 |
 | image | 1,441 | 744 | 697 | 51.63% | 228 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **4,717** | **1,975** | **70.49%** | **2,583** |
+| **Total** | **6,692** | **4,719** | **1,973** | **70.52%** | **2,583** |
 
-The ten translations took 29.74 seconds in sequence. Native tests took 28.06 seconds with fresh databases. The Python suite overlapped part of the run. Compared with `ae78f72`, the driver added 18 library bodies. It retained all 4,697 previous bodies and signatures, 1,016 implementation declarations and 521 specializations.
+The ten translations took 26.68 seconds in sequence. Native tests took 28.06 seconds with fresh databases. The Python suite overlapped part of the run. Compared with `ae78f72`, the driver added 18 library bodies. It retained all 4,697 previous bodies and signatures, 1,016 implementation declarations and 521 specializations.
 
 The driver translates integer durations in seconds, milliseconds, microseconds and nanoseconds. The [duration tests](../tests/test_duration_constructors.py) compare the generic body, its concrete specialization, a caller and a side effect with Rust. Eight inputs exercise the conversion from `image::Delay` to `Duration` and the driver now emits `Into<BaDuration>` for `Delay`.
+
+Legacy literal panics lowered through `std::rt::begin_panic` trap like other literal panics. When the panic is coerced to a generic or composite return type, the driver emits Blood's diverging assertion directly instead of requiring a placeholder value. The [zip equality tests](../tests/test_zip_eq_panics.py) copy the real itertools implementation, compare forward and backward state with Rust, call the generic iterator bodies directly and their concrete specialization, and check that mismatched lengths trap in both directions while dynamic panic payloads remain blocked.
 
 The driver represents standard `BTreeSet` values as sorted unique vectors for scalar or proven native ordering. It translates construction, insertion, removal, clearing, length queries and consuming iteration, including mutation of a cursor constructed only for one `next` call. The scan also propagates the ordering witness required when std performs hidden ordered-map or ordered-set comparisons on a generic key. [Ordered set comparisons](../tests/test_tree_sets.py) call generic bodies directly, cover duplicate insertion, removal order, the real `mex_using_set` body and a deterministic rustc oracle for the real tournament-selection body. Custom reversed ordering and tuple keys remain blocked rather than using native ordering.
 

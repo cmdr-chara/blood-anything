@@ -6025,7 +6025,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if matches!(
             tcx.def_path_str(id).as_str(),
-            "core::panicking::panic" | "std::rt::panic"
+            "core::panicking::panic" | "std::rt::panic" | "std::rt::begin_panic"
         ) && let [message] = args
             && let E::Lit(lit) = message.kind
             && matches!(lit.node, LitKind::Str(..))
@@ -6036,16 +6036,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("let {trap} = 0u32"),
                 format!("assert ({trap} != {trap})"),
             ];
-            if !target.is_unit() {
-                let Some(dummy) = scalar_default(target)
-                    .map(str::to_string)
-                    .or_else(|| self.plain_default(target))
-                else {
-                    return Err("panic in non-scalar position".into());
-                };
-                lines.push(dummy);
+            if target.is_unit() {
+                return Ok(block(&lines));
             }
-            return Ok(block(&lines));
+            if let Some(dummy) = scalar_default(target)
+                .map(str::to_string)
+                .or_else(|| self.plain_default(target))
+            {
+                lines.push(dummy);
+                return Ok(block(&lines));
+            }
+            // `assert false` never returns in Blood, so a diverging panic is valid
+            // even where Rust's `!` is coerced to a generic or composite type
+            // with no supported placeholder value.
+            return Ok("assert false".into());
         }
         if matches!(
             tcx.def_path_str(id).as_str(),
