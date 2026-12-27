@@ -3230,8 +3230,12 @@ impl<'tcx> Function<'tcx> {
         // writeback discipline ends at the function boundary, so a wrapper
         // escaping as a value would sever the mutation chain.
         if output.walk().any(|arg| {
-            arg.as_type()
-                .is_some_and(|t| crate::types::loan_wrapper_inner(tcx, t).is_some())
+            arg.as_type().is_some_and(|t| {
+                crate::types::loan_wrapper_inner(tcx, t).is_some()
+                    || (types.is_partial_view(t)
+                        && t.ty_adt_def()
+                            .is_some_and(|def| types.exclusive_view_field(def.did()).is_some()))
+            })
         }) {
             return Err("loan wrapper return".into());
         }
