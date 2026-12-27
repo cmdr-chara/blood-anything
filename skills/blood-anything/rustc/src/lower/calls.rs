@@ -1128,6 +1128,80 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String)))
     }
 
+    // Vec::from copies a shared slice or moves a fixed array into the same
+    // ordered vector representation. Shared generic elements use the caller's
+    // Clone witness once per element in order; moving an array requires no
+    // Clone implementation, so only plain owned data is admitted there.
+    fn vec_sequence_conversion(
+        &mut self,
+        id: DefId,
+        arg: &'tcx Expr<'tcx>,
+        dest: Ty<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let tcx = self.tcx;
+        if !tcx.trait_of_assoc(id).is_some_and(|tr| {
+            tcx.is_diagnostic_item(sym::From, tr) || tcx.is_diagnostic_item(sym::Into, tr)
+        }) {
+            return Ok(None);
+        }
+        let ty::Adt(dest_def, dest_args) = dest.kind() else {
+            return Ok(None);
+        };
+        if !tcx.is_diagnostic_item(sym::Vec, dest_def.did())
+            || !self.program.types.global_allocator(dest_args)
+        {
+            return Ok(None);
+        }
+        let output_element = dest_args.type_at(0);
+        let source = self.check.expr_ty(arg);
+        let (element, shared) = match source.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) if let ty::Slice(element) = inner.kind() => {
+                (*element, true)
+            }
+            ty::Array(element, _) => (*element, false),
+            _ => return Ok(None),
+        };
+        if element != output_element {
+            return Ok(None);
+        }
+        if shared
+            && matches!(element.kind(), ty::Param(_))
+            && let Some(owner) = tcx.lang_items().clone_trait()
+            && self.trait_bound_proven(owner, element)
+        {
+            let code = self.clone_sequence_elements(arg, element)?;
+            self.propagated_refs
+                .borrow_mut()
+                .push(ty::TraitRef::new(tcx, owner, [element]));
+            return Ok(Some(code));
+        }
+        if element.has_non_region_param() || self.program.types.borrowed(element) {
+            return Ok(None);
+        }
+        if !element.is_numeric()
+            && !element.is_bool()
+            && !element.is_char()
+            && !self.plain_copy_data(element)
+        {
+            return Ok(None);
+        }
+        if shared && self.handwritten_clone(element) {
+            return Ok(None);
+        }
+        let input = if shared {
+            self.join_parts(arg, element)?
+        } else {
+            self.expr(arg)?
+        };
+        // Give empty literals and zero-length repeats their array type.
+        let sequence = self.unique_local("baSequence".into());
+        let ty = self.ty(source)?;
+        Ok(Some(block(&[
+            format!("let {sequence}: {ty} = {input}"),
+            format!("{sequence}.to_vec()"),
+        ])))
+    }
+
     // Every text type is an owned copy in Blood, so these only differ in Rust.
     fn text_conversion(&self, id: DefId, arg: &Expr<'tcx>, dest: Ty<'tcx>) -> bool {
         let tcx = self.tcx;
@@ -6376,6 +6450,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.text_conversion(id, arg, self.check.expr_ty(e))
         {
             return Ok(format!("({}).clone()", self.expr(arg)?));
+        }
+        if let [arg] = args
+            && let Some(value) = self.vec_sequence_conversion(id, arg, self.check.expr_ty(e))?
+        {
+            return Ok(value);
         }
         if let [arg] = args
             && self.path_text_conversion(id, arg, self.check.expr_ty(e))
