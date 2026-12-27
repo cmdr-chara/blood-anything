@@ -17,11 +17,11 @@ use pz_bullet::bt::linear_math::{Mat3, Transform, Vec3};
 mod extracted;
 use crate::pz_private_state as private_state;
 
-fn blood_f64(value: f64) -> String {
+pub(super) fn blood_f64(value: f64) -> String {
     format!("f64.from_bits({}u64)", value.to_bits())
 }
 
-fn blood_vec3(value: Vec3) -> String {
+pub(super) fn blood_vec3(value: Vec3) -> String {
     format!(
         "Vec3 {{ x: {}, y: {}, z: {}, w: {} }}",
         blood_f64(value.x),
@@ -31,7 +31,7 @@ fn blood_vec3(value: Vec3) -> String {
     )
 }
 
-fn blood_mat3(value: Mat3) -> String {
+pub(super) fn blood_mat3(value: Mat3) -> String {
     format!(
         "Mat3 {{ el: [{}, {}, {}] }}",
         blood_vec3(value.el[0]),
@@ -40,7 +40,7 @@ fn blood_mat3(value: Mat3) -> String {
     )
 }
 
-fn blood_transform(value: Transform) -> String {
+pub(super) fn blood_transform(value: Transform) -> String {
     format!(
         "Transform {{ basis: {}, origin: {} }}",
         blood_mat3(value.basis),
