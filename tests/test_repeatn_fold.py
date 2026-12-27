@@ -80,10 +80,10 @@ class RepeatNFold(unittest.TestCase):
             functions = {item["rust"]: item for item in report["functions"]}
             self.assertIsNone(functions["<repeatn::RepeatN<A> as std::iter::Iterator>::fold"]["todo"])
             self.assertIsNone(functions["<repeatn::RepeatN<A> as std::iter::DoubleEndedIterator>::rfold"]["todo"])
-            self.assertEqual(functions["manual_clone_probe"]["todo"], "standard trait witness")
+            self.assertIsNone(functions["manual_clone_probe"]["todo"])
             self.assertEqual(functions["derived_clone_probe"]["todo"], "standard trait witness")
-            self.assertEqual(report["verified_symbols"], ["effect_probe"])
-            self.assertEqual(report["verified_samples"], 32)
+            self.assertCountEqual(report["verified_symbols"], ["manual_clone_probe", "effect_probe"])
+            self.assertEqual(report["verified_samples"], 64)
 
             oracle = root / "oracle.rs"
             oracle.write_text(SOURCE + r'''
@@ -91,6 +91,7 @@ fn main() {
     for n in [-1, 0, 1, 2, 3, 42] {
         println!("{}", effect_probe(n));
     }
+    println!("{}", manual_clone_probe(3));
 }
 ''')
             binary = root / "oracle-bin"
@@ -102,7 +103,21 @@ fn main() {
             self.assertEqual(build.returncode, 0, build.stderr)
             rust = subprocess.run([binary], capture_output=True, text=True)
             self.assertEqual(rust.returncode, 0, rust.stderr)
-            self.assertEqual(rust.stdout.split(), ["0", "0", "301", "3302", "33303", "3302"])
+            *effects, manual = rust.stdout.split()
+            self.assertEqual(effects, ["0", "0", "301", "3302", "33303", "3302"])
+            self.assertEqual(manual, "131303")
+            self.native(
+                port,
+                "manual_clone_test.blood",
+                f'''namespace baport
+test "fold clones twice and moves the original last" {{
+    let it = repeat_n<Track>(move Track {{ field0: 3 }}, 3u64)
+    let result = repeatn__RepeatN_A__fold<Track, u64>(move it, 0u64, {{ (move acc: u64, move x: Track) -> u64 => acc * 100u64 + x.field0.to_u64() }})
+    assert result == {manual}u64
+    assert manual_clone_probe(3) == result
+}}
+''',
+            )
 
             crate_port = root / "itertools-port"
             self.translate(CHECKOUT / "Cargo.toml", crate_port)

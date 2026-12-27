@@ -12121,6 +12121,10 @@ let {pair} = {value}[{at}].clone()
                 let computed = self.computed_mutable_slice_index(x)?;
                 let assignment = if let Some((view, _, _, index)) = &computed {
                     format!("{view}[{index}] {op} {rhs}")
+                } else if let E::Unary(hir::UnOp::Deref, reference) = x.kind
+                    && let Some(target) = self.mutable_slice_place_at(reference, Some(&mut lines))?
+                {
+                    format!("{target} {op} {rhs}")
                 } else {
                     format!("{} {op} {rhs}", self.expr(x)?)
                 };

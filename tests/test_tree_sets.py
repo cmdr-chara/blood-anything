@@ -182,6 +182,23 @@ pub fn mex_real(a: i64, b: i64, c: i64) -> i64 {
     mex_using_set(&[a, b, c])
 }
 
+pub fn contains_generic<T: Copy + Ord>(a: T, b: T, needle: T) -> bool {
+    let mut set = BTreeSet::new();
+    set.insert(b);
+    set.insert(a);
+    set.contains(&needle)
+}
+
+pub fn contains_generic_u64(a: u64, b: u64, needle: u64) -> bool {
+    contains_generic(a, b, needle)
+}
+
+pub fn contains_effect(a: u64, needle: u64, log: &mut u64) -> bool {
+    let mut set = BTreeSet::new();
+    set.insert(a);
+    set.contains(&{ *log = *log * 10 + needle; needle })
+}
+
 pub fn generic_first<T: Copy + Ord>(a: T, b: T, c: T) -> T {
     let mut set = BTreeSet::new();
     set.insert(b);
@@ -231,7 +248,8 @@ pub fn tuple_first(a: u64, b: u64) -> (u64, u64) {
             items = {item["name"]: item for item in report["functions"]}
             for name in [
                 "mexish", "edits", "first_after_insert", "last_after_insert",
-                "generic_first", "generic_first_u64", "mex_using_set", "mex_real",
+                "generic_first", "generic_first_u64", "contains_generic", "contains_generic_u64",
+                "contains_effect", "mex_using_set", "mex_real",
                 "Tournament_K__Rng__new", "Tournament_K__Rng__select", "tournament_probe",
             ]:
                 self.assertIsNone(items[name]["todo"], name)
@@ -253,6 +271,15 @@ test "direct generic ordered set" {
     assert generic_first<i32>(5, -9, 1) == -9
     assert generic_first__u64(5, 9, 1) == 1
     assert generic_first_u64(5, 9, 1) == 1
+    assert contains_generic<u64>(5, 9, 5)
+    assert !contains_generic<u64>(5, 9, 1)
+    assert contains_generic__u64(5, 9, 9)
+    assert contains_generic_u64(5, 9, 5)
+    let log: u64 = 2
+    assert contains_effect(7, 7, mut log)
+    assert log == 27
+    assert !contains_effect(7, 3, mut log)
+    assert log == 273
     assert mexish(0, 1, 3) == 2
     assert mexish(7, 0, 1) == 2
     assert mex_real(-1, 0, 1) == 2

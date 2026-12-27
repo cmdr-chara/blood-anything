@@ -1505,7 +1505,7 @@ impl<'tcx> Types<'tcx> {
     // A local Clone for a wrapper can be as inert as a derive. Verify a
     // single record construction, copying or cloning each corresponding
     // field. The caller checks the entire tree for custom field effects.
-    fn structural_clone_body(&self, method: DefId) -> bool {
+    pub(crate) fn structural_clone_body(&self, method: DefId) -> bool {
         let Some(local) = method.as_local() else { return false };
         let body = self.tcx.hir_body_owned_by(local);
         let [param] = body.params else { return false };
@@ -1517,12 +1517,21 @@ impl<'tcx> Types<'tcx> {
         };
         let check = self.tcx.typeck(local);
         let Some(record) = check.expr_ty(tail).ty_adt_def() else { return false };
-        block.stmts.is_empty() && record.is_struct() && fields.iter().all(|field| {
+        let declared = record.all_fields();
+        if !block.stmts.is_empty() || !record.is_struct() || fields.len() != declared.count() {
+            return false;
+        }
+        // Preserve evaluation order. A plain field read must also be inert
+        // under Clone, since even Copy types can customize the operation.
+        fields.iter().zip(record.all_fields()).all(|(field, expected)| {
+            if field.ident.name != expected.name {
+                return false;
+            }
             let value = match field.expr.kind {
                 hir::ExprKind::MethodCall(_, receiver, [], _)
                     if check.type_dependent_def_id(field.expr.hir_id) == self.tcx.lang_items().clone_fn()
                         && check.expr_ty(receiver) == check.expr_ty(field.expr) => receiver,
-                hir::ExprKind::Field(..) => field.expr,
+                hir::ExprKind::Field(..) if check.expr_ty(field.expr).is_primitive() => field.expr,
                 _ => return false,
             };
             matches!(value.kind, hir::ExprKind::Field(base, name)

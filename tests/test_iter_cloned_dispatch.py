@@ -217,7 +217,7 @@ fn main() {
             items = {item["name"]: item for item in report["functions"]}
             self.assertEqual(items["Bad_clone"]["todo"], "call to std::hint::black_box")
             self.assertIsNone(items["cloned_values"]["todo"])
-            self.assertEqual(items["use_bad"]["todo"], "standard trait witness")
+            self.assertEqual(items["use_bad"]["todo"], "concrete trait witness")
             self.assertEqual(items["concrete_bad"]["todo"], "Clone witness implementation")
 
 
