@@ -17,10 +17,19 @@ pub struct FieldSlice<'tcx> {
 pub enum ViewResult {
     Slice,
     Holder(hir::HirId),
+    Fallible { holders: Vec<hir::HirId> },
     Indexed(hir::HirId),
 }
 
 impl<'tcx> FieldSlice<'tcx> {
+    pub fn fallible(&self) -> bool {
+        matches!(self.result, ViewResult::Fallible { .. })
+    }
+
+    pub fn nested_holder(&self, site: hir::HirId) -> bool {
+        matches!(&self.result, ViewResult::Fallible { holders } if holders.contains(&site))
+    }
+
     pub fn constructor(&self) -> Option<hir::HirId> {
         match self.result {
             ViewResult::Holder(site) => Some(site),
@@ -46,17 +55,26 @@ impl<'tcx> FieldSlice<'tcx> {
     }
 
     pub fn output_type(&self, types: &Types<'tcx>, output: Ty<'tcx>) -> Code {
-        if self.constructor().is_none() {
+        if self.fallible()
+            && let Some((value, error)) = result_parts(types.tcx, output)
+        {
+            return Ok(format!(
+                "std.Result<{}, {}>",
+                self.output_type(types, value)?,
+                types.blood(error)?
+            ));
+        }
+        if self.constructor().is_none() && !self.fallible() {
             return types.blood(output);
         }
         let ty::Adt(def, args) = *output.kind() else {
             return Err("expected slice holder".into());
         };
-        Ok(format!(
-            "{}<{}>",
-            types.name(def.did())?,
-            types.blood(args.type_at(0))?
-        ))
+        let params = args
+            .types()
+            .map(|ty| types.blood(ty))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(format!("{}<{}>", types.name(def.did())?, params.join(", ")))
     }
 }
 
@@ -94,23 +112,39 @@ fn lookup_source<'tcx>(
         .then_some(source)
 }
 
-// Trace Some(&[mut] local[range]) to a single immutable binding of
-// the slice reference. Leave the actual range and guards to lowering.
-fn optional_slice_source<'tcx>(
+// Follow an immutable local binding to its initializer and check that
+// all exits before the tail are empty or carry only an owned error.
+fn local_slice_source<'tcx>(
     tcx: TyCtxt<'tcx>,
     check: &TypeckResults<'tcx>,
     block: &'tcx hir::Block<'tcx>,
+    base: &'tcx hir::Expr<'tcx>,
+    fallible: bool,
 ) -> Option<&'tcx hir::Expr<'tcx>> {
     use hir::ExprKind as E;
     use hir::intravisit::Visitor;
     struct Exits<'a, 'tcx> {
         tcx: TyCtxt<'tcx>,
         check: &'a TypeckResults<'tcx>,
+        fallible: bool,
         other: bool,
     }
     impl<'tcx> Visitor<'tcx> for Exits<'_, 'tcx> {
         fn visit_expr(&mut self, e: &'tcx hir::Expr<'tcx>) {
             match e.kind {
+                E::Ret(Some(value)) if self.fallible => {
+                    if let E::Call(fun, [error]) = value.kind
+                        && let ty::FnDef(ctor, _) = *self.check.expr_ty(fun).kind()
+                        && matches!(self.tcx.def_kind(ctor), DefKind::Ctor(..))
+                        && self
+                            .tcx
+                            .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultErr)
+                    {
+                        self.visit_expr(error);
+                    } else {
+                        self.other = true;
+                    }
+                }
                 E::Ret(Some(value)) => self.other |= !loan_option_none(self.tcx, self.check, value),
                 E::Match(head, _, hir::MatchSource::TryDesugar(_)) => {
                     // The ordinary Option ? path returns only None.
@@ -127,6 +161,38 @@ fn optional_slice_source<'tcx>(
             }
         }
     }
+    let local = loan_path_local(check, base)?;
+    let mut exits = Exits {
+        tcx,
+        check,
+        fallible,
+        other: false,
+    };
+    exits.visit_block(block);
+    if exits.other {
+        return None;
+    }
+    block.stmts.iter().find_map(|stmt| {
+        let hir::StmtKind::Let(binding) = stmt.kind else {
+            return None;
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = binding.pat.kind else {
+            return None;
+        };
+        let init = binding.init?;
+        (local == key
+            && check.expr_ty(init) == check.expr_ty(base)
+            && check.expr_ty(base).peel_refs().is_slice())
+        .then_some(init)
+    })
+}
+
+fn optional_slice_source<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    block: &'tcx hir::Block<'tcx>,
+) -> Option<&'tcx hir::Expr<'tcx>> {
+    use hir::ExprKind as E;
     let E::Call(fun, [arg]) = block.expr?.kind else {
         return None;
     };
@@ -156,29 +222,78 @@ fn optional_slice_source<'tcx>(
     {
         return None;
     }
-    let local = loan_path_local(check, base)?;
-    let mut exits = Exits {
-        tcx,
-        check,
-        other: false,
+    local_slice_source(tcx, check, block, base, false)
+}
+
+// Follow the unique loan through Ok(Outer { inner: Inner { ... } }).
+// Every layer holds the same mutable slice parameter. Metadata and
+// errors must be owned Copy values, independent of the loan.
+fn fallible_holder<'tcx>(
+    types: &Types<'tcx>,
+    id: DefId,
+    check: &TypeckResults<'tcx>,
+    block: &'tcx hir::Block<'tcx>,
+    value: Ty<'tcx>,
+    error: Ty<'tcx>,
+) -> Option<(Ty<'tcx>, &'tcx hir::Expr<'tcx>, ViewResult)> {
+    use hir::ExprKind as E;
+    let tcx = types.tcx;
+    let owned = |ty| {
+        !types.borrowed(ty)
+            && tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, id), ty)
     };
-    exits.visit_block(block);
-    if exits.other {
+    let ty::Adt(_, args) = *value.kind() else {
+        return None;
+    };
+    let view = args.types().next()?;
+    if !crate::types::mutable_slice(view) || !owned(error) {
         return None;
     }
-    block.stmts.iter().find_map(|stmt| {
-        let hir::StmtKind::Let(binding) = stmt.kind else {
+    let E::Call(fun, [arg]) = block.expr?.kind else {
+        return None;
+    };
+    let ty::FnDef(ctor, _) = *check.expr_ty(fun).kind() else {
+        return None;
+    };
+    if !matches!(tcx.def_kind(ctor), DefKind::Ctor(..))
+        || !tcx.is_lang_item(tcx.parent(ctor), crate::LangItem::ResultOk)
+    {
+        return None;
+    }
+    let mut holders = Vec::new();
+    let mut current = arg;
+    while let E::Struct(_, fields, hir::StructTailExpr::None) = current.kind {
+        let ty::Adt(def, args) = *check.expr_ty(current).kind() else {
             return None;
         };
-        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = binding.pat.kind else {
+        if !def.is_struct()
+            || !def.did().is_local()
+            || def.has_dtor(tcx)
+            || args.types().count() != args.len()
+            || !crate::types::mutable_slice(args.types().next()?)
+            || !args.types().skip(1).all(owned)
+        {
             return None;
-        };
-        let init = binding.init?;
-        (local == key
-            && check.expr_ty(init) == check.expr_ty(base)
-            && check.expr_ty(base).peel_refs().is_slice())
-        .then_some(init)
-    })
+        }
+        let mut payload = None;
+        for field in fields {
+            let ty = check.expr_ty_adjusted(field.expr);
+            if types.borrowed(ty) {
+                if payload.replace(field.expr).is_some() {
+                    return None;
+                }
+            } else if !owned(ty) {
+                return None;
+            }
+        }
+        holders.push(current.hir_id);
+        current = payload?;
+    }
+    if holders.is_empty() || !crate::types::mutable_slice(check.expr_ty(current)) {
+        return None;
+    }
+    let init = local_slice_source(tcx, check, block, current, true)?;
+    Some((view, init, ViewResult::Fallible { holders }))
 }
 
 // Recheck the bounds after replacing the container. A user-defined
@@ -258,6 +373,9 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
             )
     };
     let (view, expr, result) = match *sig.output().kind() {
+        _ if let Some((value, error)) = result_parts(tcx, sig.output()) => {
+            fallible_holder(types, id, check, block, value, error)?
+        }
         ty::Adt(def, args)
             if tcx.is_lang_item(def.did(), crate::LangItem::Option)
                 && args.type_at(0).peel_refs().is_slice() =>

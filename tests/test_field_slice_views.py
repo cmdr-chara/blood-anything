@@ -104,8 +104,33 @@ pub fn compare(seed: u32) -> u32 {
 }
 
 use std::ops::{Deref, DerefMut};
-pub trait Unit: Copy { type Elem: Copy; }
-impl Unit for u32 { type Elem = u8; }
+pub trait Unit: Copy { type Elem: Copy; const LIMIT: u32; }
+impl Unit for u32 { type Elem = u8; const LIMIT: u32 = 10; }
+pub struct Layer<B, P> { inner: Rows<B>, marker: std::marker::PhantomData<P> }
+impl<B> Rows<B> {
+    pub fn checked<P: Unit>(&mut self) -> Result<Layer<&mut [P::Elem], P>, u32>
+    where B: AsMut<[P::Elem]> {
+        if self.length > P::LIMIT { return Err(1); }
+        let slice = self.data.as_mut();
+        if slice.len() < self.length as usize { return Err(2); }
+        Ok(Layer {
+            inner: Rows { data: slice, length: self.length },
+            marker: std::marker::PhantomData,
+        })
+    }
+}
+pub fn modify(rows: &mut Rows<Vec<u8>>, x: u8) -> u32 {
+    if let Ok(layer) = rows.checked::<u32>() {
+        layer.inner.data[0] = x;
+        return layer.inner.length;
+    }
+    33
+}
+pub fn nested(n: u32) -> u32 {
+    let mut rows = Rows { data: vec![3u8, 7], length: n };
+    let size = modify(&mut rows, 15);
+    size * 100 + rows.data[0] as u32
+}
 pub struct Frame<P: Unit, B> { items: B, count: u32, marker: std::marker::PhantomData<P> }
 impl<P: Unit, B: Deref<Target = [P::Elem]>> Frame<P, B> {
     pub fn advance(&mut self) -> u32 {
@@ -204,6 +229,29 @@ test "views keep the original storage" {
     assert write(mut src, 66) == 4
     assert src.items[0] == 66
     assert src.count == 4
+    let storage = Rows<Vec<u8>> { data: [9u8, 11u8], length: 1 }
+    if Rows_B__checked<u8, u32>(mut storage) is .Ok(layer) {
+        assert layer.inner.length == 1
+        assert layer.inner.data.len() == 2
+        layer.inner.data[0] = 21
+    } else { assert false }
+    assert storage.data[0] == 21
+    if Rows_B__checked__std__vec__Vec_u8__u32(mut storage) is .Ok(concrete_layer) {
+        concrete_layer.inner.data[1] = 23
+    } else { assert false }
+    assert storage.data[1] == 23
+    assert modify(mut storage, 25u8) == 1
+    assert storage.data[0] == 25
+    storage.length = 3
+    if Rows_B__checked<u8, u32>(mut storage) is .Err(short_error) {
+        assert short_error == 2
+    } else { assert false }
+    storage.length = 11
+    if Rows_B__checked__std__vec__Vec_u8__u32(mut storage) is .Err(limit_error) {
+        assert limit_error == 1
+    } else { assert false }
+    assert nested(1) == 115
+    assert nested(11) == 3303
 }
 """
 
@@ -231,6 +279,19 @@ test "optional view precludes a second loan" {
 """
 
 
+RESULT_CONFLICT = r"""namespace baport
+
+test "nested view precludes a second loan" {
+    let rows = Rows<Vec<u8>> { data: [1u8, 2u8], length: 2u32 }
+    if Rows_B__checked<u8, u32>(mut rows) is .Ok(layer) {
+        let second = Rows_B__slice_mut<u8>(mut rows)
+        layer.inner.data[0] = 7
+        second[1] = 9
+    }
+}
+"""
+
+
 @unittest.skipUnless(shutil.which("blood") and shutil.which("rustup"), "requires Blood and rustup")
 class FieldSliceViews(unittest.TestCase):
     def test_lent_slice_and_holder(self):
@@ -243,7 +304,7 @@ class FieldSliceViews(unittest.TestCase):
             subprocess.run([*CLI, source, port, "--verify", "--edges", "--count", "128"],
                            check=True, env=env, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
-            self.assertEqual({"compare", "update", "bounded"}, set(report["verified_symbols"]))
+            self.assertEqual({"compare", "update", "bounded", "nested"}, set(report["verified_symbols"]))
             blocked = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
             self.assertEqual(blocked, {
                 "opaque": "unproven slice container",
@@ -268,7 +329,7 @@ class FieldSliceViews(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertIn("executed=1 passed=1", result.stdout)
 
-            for conflict in (CONFLICT, OPTION_CONFLICT):
+            for conflict in (CONFLICT, OPTION_CONFLICT, RESULT_CONFLICT):
                 direct.write_text(conflict)
                 result = subprocess.run(command, cwd=port, env=env, text=True,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

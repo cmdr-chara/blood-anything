@@ -3135,6 +3135,7 @@ impl<'tcx> Function<'tcx> {
         let mut output = sig.output();
         if let Some(view) = &self.field_slice && view_loan.is_none() {
             self.shared_view_input = Some(0);
+            self.error_value = view.fallible();
             self.output = view.output_type(types, output)?;
             return Ok(());
         }

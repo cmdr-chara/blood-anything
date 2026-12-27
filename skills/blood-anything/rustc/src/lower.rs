@@ -718,6 +718,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     fn constructor_name(&self, expr: &Expr<'tcx>) -> Code {
         let function = &self.program.functions[&self.key];
+        if let Some(view) = &function.field_slice && view.nested_holder(expr.hir_id) {
+            return view.output_type(&self.program.types, self.check.expr_ty(expr));
+        }
         if function.output_constructor == Some(expr.hir_id)
             || function.field_slice.as_ref().is_some_and(|view| view.constructor() == Some(expr.hir_id))
         {
@@ -8010,6 +8013,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         // the name can stand for the place itself.
                         if let Some(init) = local.init
                             && let PatKind::Binding(mode, key, _, None) = local.pat.kind
+                            && !self.program.functions[&self.key].field_slice.as_ref()
+                                .is_some_and(|view| view.fallible() && view.borrow == init.hir_id)
                             && match mode {
                                 hir::BindingMode::REF_MUT => {
                                     !self.check.expr_ty(init).is_ref()
@@ -9847,6 +9852,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 } else {
                     self.expr(arg)?
                 };
+                if let Some(view) = &function.field_slice && view.fallible()
+                    && (view.nested_holder(arg.hir_id) || (!ok && self.result_exits.contains(&e.hir_id)))
+                {
+                    return Ok(format!("{}.{}({value})", function.output, if ok { "Ok" } else { "Err" }));
+                }
                 if self.program.types.text_snapshot(arg_ty)
                     || (!arg_ty.has_param() && !self.program.types.is_copy(arg_ty))
                 {
