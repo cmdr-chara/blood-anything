@@ -71,6 +71,39 @@ VALUES = r"""
     show((&map).deserialize_enum("", &[], Probe));
 """
 
+KEYS = r"""
+    struct Key;
+    impl<'de> DeserializeSeed<'de> for Key {
+        type Value = u32;
+        fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<u32, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Key {
+        type Value = u32;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("key") }
+        fn visit_enum<A: EnumAccess<'de>>(self, a: A) -> Result<u32, A::Error> {
+            let (value, _) = a.variant_seed(self)?;
+            Ok(value)
+        }
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<u32, E> {
+            if s.is_empty() { Err(E::custom("empty key")) } else { Ok(10 + s.len() as u32) }
+        }
+        fn visit_borrowed_str<E: de::Error>(self, s: &'de str) -> Result<u32, E> {
+            Ok(20 + s.len() as u32)
+        }
+        fn visit_string<E: de::Error>(self, s: String) -> Result<u32, E> {
+            if s.is_empty() { Err(E::custom("empty key")) } else { Ok(30 + s.len() as u32) }
+        }
+    }
+    for text in ["key", "a\n\"b", ""] {
+        for key in [Cow::Borrowed(text), Cow::Owned(text.to_owned())] {
+            show(MapKeyDeserializer { key: key.clone() }.deserialize_enum("", &[], Key));
+            show(MapKeyDeserializer { key }.deserialize_any(Key));
+        }
+    }
+"""
+
 
 def oracle(root):
     shutil.copytree(JSON / "src", root / "src")
@@ -82,7 +115,7 @@ def oracle(root):
         "de.rs": "pub(crate) fn probe() {\nlet mut d = Deserializer::from_slice(b\"[]\");"
                  + UNIT.replace("ACCESS", "UnitVariantAccess::new(&mut d)") + "}",
         "value/mod.rs": "pub(crate) use self::de::probe;",
-        "value/de.rs": "pub(crate) fn probe() {" + UNIT.replace("ACCESS", "UnitOnly") + VALUES + "}",
+        "value/de.rs": "pub(crate) fn probe() {" + UNIT.replace("ACCESS", "UnitOnly") + VALUES + KEYS + "}",
     }
     for file, source in additions.items():
         with (root / "src" / file).open("a") as stream:
@@ -117,6 +150,35 @@ def witnesses(port):
                 """
             yield method.replace("Self_Value", "u32") + f" {{ {result} }}"
         yield "}"
+    visitor = "BaTrait_serde_de_Visitor"
+    methods = re.search(r"pub trait " + visitor + r"<Self_Value> \{(.*?)\n\}", source, re.S)[1]
+    yield "struct Key {}"
+    yield f"impl {visitor}<u32> for Key {{"
+    for method in methods.strip().splitlines():
+        body = "assert false"
+        for suffix, tag in (("str", 10), ("borrowed_str", 20), ("string", 30)):
+            if f"fn visit_{suffix}_error__Error(" in method:
+                body = f"let bytes: [u8] = arg1; .Ok({tag} + bytes.len().to_u32())"
+                if tag != 20:
+                    body = """
+        if arg1 == "" {
+            return .Err(Error { err: ErrorImpl { code: ErrorCode.Message { field0: "empty key" },
+                                                line: 0, column: 0 } })
+        }
+""" + body
+        yield method.replace("Self_Value", "u32") + f" {{ {body} }}"
+    yield "}"
+    # The external adapter passes a transient str even for borrowed Cow.
+    yield """
+impl BaForward_value__de__MapKeyDeserializer__de__deserialize_enum_visit_enum<Ext_serde__de__value__CowStrDeserializer<Error>, std.Result<u32, Error>> for Key {
+    fn invoke(move visitor: Key, move input: Ext_serde__de__value__CowStrDeserializer<Error>) -> std.Result<u32, Error> {
+        match move input.value {
+            .Borrowed { field0: s } => BaTrait_serde_de_Visitor.visit_str_error__Error(move visitor, s),
+            .Owned { field0: s } => BaTrait_serde_de_Visitor.visit_string_error__Error(move visitor, move s)
+        }
+    }
+}
+"""
 
 
 def cases():
@@ -136,6 +198,13 @@ def cases():
         for prefix, mode in (("", "move "), ("__de_", "")):
             yield (f"{prefix}map__Map_alloc__string__String__value__Value__deserialize_enum<u32, Probe>"
                    f'({mode}Map<str, Value> {{ map: [{entries}] }}, "", [], move Probe {{}})')
+    for text in ("key", "a\n\"b", ""):
+        for variant in ("Borrowed", "Owned"):
+            key = f"BaCowStr.{variant} {{ field0: {json.dumps(text)} }}"
+            receiver = f"move MapKeyDeserializer {{ key: {key} }}"
+            for method, extra in (("enum", '"", [], '), ("any", "")):
+                yield (f"value__de__MapKeyDeserializer__de__deserialize_{method}<u32, Key>"
+                       f"({receiver}, {extra}move Key {{}})")
 
 
 @unittest.skipUnless((JSON / "Cargo.toml").is_file() and shutil.which("blood"),
@@ -147,7 +216,7 @@ class JsonExpected(unittest.TestCase):
             port = root / "port"
             subprocess.run([*CLI, JSON / "Cargo.toml", port], check=True, stdout=subprocess.PIPE)
             expected = oracle(root)
-            self.assertEqual(len(expected), 16)
+            self.assertEqual(len(expected), 28)
             tests = ["namespace baport", *witnesses(port)]
             for i, (call, result) in enumerate(zip(cases(), expected, strict=True)):
                 if result.isdigit():
@@ -179,4 +248,6 @@ test "variant {i}" {{
                                      text=True, capture_output=True)
                 output = run.stdout + run.stderr
                 self.assertEqual(run.returncode, 0, output)
-            self.assertIn("executed=16 passed=16 failed=0", output, output)
+                if command[0] == "check":
+                    self.assertTrue(json.loads(run.stdout)["ok"], output)
+            self.assertIn("executed=28 passed=28 failed=0", output, output)

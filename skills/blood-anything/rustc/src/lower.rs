@@ -6,6 +6,7 @@ mod clock;
 mod constants;
 mod global_objects;
 pub(crate) use global_objects::static_handle_writer;
+mod byte_append;
 mod cursors;
 mod derived_debug;
 mod integer;
@@ -8443,6 +8444,14 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     lines.push(line);
                 }
                 StmtKind::Expr(x) | StmtKind::Semi(x) => {
+                    if statement_index + 1 == b.stmts.len()
+                        && let Some(tail) = b.expr
+                        && let Some(append) = self.reserved_byte_append(x, tail)?
+                    {
+                        lines.push(append);
+                        self.terminated_blocks.insert(b.hir_id);
+                        break;
+                    }
                     if let Some(write) = self.discarded_byte_write(x)? {
                         lines.push(write);
                         continue;

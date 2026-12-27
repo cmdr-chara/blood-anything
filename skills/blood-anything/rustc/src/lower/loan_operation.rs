@@ -1,7 +1,8 @@
 use super::*;
+use rustc_middle::mir;
 
 // Blood cannot declare a method-generic operation on a trait. When a
-// visitor consumes an exclusive loan, bind the input and result types on a
+// visitor consumes a loan or an owned adapter, bind the input and result on a
 // separate trait at the call site. The visitor still owns the dispatch.
 #[derive(PartialEq)]
 pub struct LoanOperation {
@@ -9,9 +10,253 @@ pub struct LoanOperation {
     pub name: String,
     pub receiver: String,
     pub bound: String,
+    pub owned_input: bool,
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // Prove that dependency MIR only forwards the final argument and the
+    // receiver to a single trait operation, then returns its result. Track
+    // origins through whole-local transfers and arbitrary straight-line
+    // control flow. Reject projections, drops, cleanup edges and other effects.
+    fn forwarded_target(
+        &self,
+        body: &mir::Body<'tcx>,
+        substitutions: ty::GenericArgsRef<'tcx>,
+        visitor: Ty<'tcx>,
+        input: Ty<'tcx>,
+    ) -> Option<(DefId, ty::GenericArgsRef<'tcx>)> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Origin {
+            Visitor,
+            Input,
+            Result,
+        }
+        let tcx = self.tcx;
+        let mut origins = HashMap::from([
+            (mir::Local::from_usize(1), Origin::Input),
+            (mir::Local::from_usize(body.arg_count), Origin::Visitor),
+        ]);
+        let mut called = None;
+        let mut block = mir::BasicBlock::ZERO;
+        let mut seen = HashSet::new();
+        while seen.insert(block) {
+            let data = &body.basic_blocks[block];
+            for stmt in &data.statements {
+                match &stmt.kind {
+                    mir::StatementKind::Assign(assign) => {
+                        let (dest, mir::Rvalue::Use(src, _)) = &**assign else {
+                            return None;
+                        };
+                        let origin = origins.remove(&src.place()?.as_local()?)?;
+                        if origins.insert(dest.as_local()?, origin).is_some() {
+                            return None;
+                        }
+                    }
+                    mir::StatementKind::StorageDead(local)
+                    | mir::StatementKind::StorageLive(local) => {
+                        origins.remove(local);
+                    }
+                    mir::StatementKind::Nop => (),
+                    _ => return None,
+                }
+            }
+            match &data.terminator().kind {
+                mir::TerminatorKind::Goto { target } => block = *target,
+                mir::TerminatorKind::Call {
+                    func,
+                    args,
+                    destination,
+                    target: Some(target),
+                    unwind: mir::UnwindAction::Continue,
+                    ..
+                } if called.is_none() => {
+                    let [recv, arg] = args.as_ref() else {
+                        return None;
+                    };
+                    if origins.get(&recv.node.place()?.as_local()?) != Some(&Origin::Visitor)
+                        || origins.get(&arg.node.place()?.as_local()?) != Some(&Origin::Input)
+                    {
+                        return None;
+                    }
+                    let callee = ty::EarlyBinder::bind(tcx, func.ty(&body.local_decls, tcx))
+                        .instantiate(tcx, substitutions)
+                        .skip_normalization();
+                    let ty::FnDef(method, site) = *callee.kind() else {
+                        return None;
+                    };
+                    let site = site.skip_binder();
+                    let [param] = tcx.generics_of(method).own_params.as_slice() else {
+                        return None;
+                    };
+                    let signature = tcx
+                        .fn_sig(method)
+                        .instantiate_identity()
+                        .skip_normalization()
+                        .skip_binder();
+                    if tcx.trait_of_assoc(method).is_none()
+                        || site.type_at(0) != visitor
+                        || site.get(param.index as usize)?.as_type()? != input
+                        || signature.safety().is_unsafe()
+                        || signature.c_variadic()
+                        || !matches!(signature.inputs(), [this, data] if *this == tcx.types.self_param
+                            && matches!(data.kind(), ty::Param(p) if p.index == param.index))
+                    {
+                        return None;
+                    }
+                    called = Some((method, site));
+                    origins.clear();
+                    origins.insert(destination.as_local()?, Origin::Result);
+                    block = *target;
+                }
+                mir::TerminatorKind::Return
+                    if origins.get(&mir::RETURN_PLACE) == Some(&Origin::Result) =>
+                {
+                    return called;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    // Keep the external receiver's nominal identity. Even structurally
+    // identical adapters can dispatch to different visitor methods.
+    pub(super) fn forwarded_operation(
+        &mut self,
+        target: DefId,
+        substitutions: ty::GenericArgsRef<'tcx>,
+        call: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Option<Code> {
+        let tcx = self.tcx;
+        let (last, unused) = args.split_last()?;
+        let visitor = self.check.expr_ty(last);
+        let input = self.check.expr_ty(receiver);
+        let def = input.ty_adt_def()?;
+        let function = &self.program.functions[&self.key];
+        if !matches!(self.check.raw.expr_ty(last).kind(), ty::Param(_))
+            || !self.is_body_tail(call)
+            || !self.check.expr_adjustments(receiver).is_empty()
+            || !self.check.expr_adjustments(last).is_empty()
+            || def.did().is_local()
+            || !def.is_struct()
+            || def.has_dtor(tcx)
+            || !self.program.types.snapshot_cloneable_data(input)
+            || !matches!(receiver.kind, E::MethodCall(..) | E::Call(..))
+            || !tcx.is_mir_available(target)
+            || tcx.fn_sig(target).skip_binder().safety().is_unsafe()
+            || substitutions.len() != tcx.generics_of(target).count()
+            || unused.iter().any(|arg| {
+                self.parameter_index(arg).is_none()
+                    || !self.check.expr_adjustments(arg).is_empty()
+                    || !matches!(
+                        self.check.expr_ty(arg).kind(),
+                        ty::Ref(_, _, hir::Mutability::Not)
+                    )
+            })
+        {
+            return None;
+        }
+        let slot = self.parameter_index(last)?;
+        let output = self.check.expr_ty(call);
+        let (value, error) = result_parts(tcx, output)?;
+        if error.has_non_region_param()
+            || self.program.types.borrowed(error)
+            || tcx.erase_and_anonymize_regions(normalized_signature(tcx, self.key).ok()?.output())
+                != tcx.erase_and_anonymize_regions(output)
+        {
+            return None;
+        }
+        let body = tcx.optimized_mir(target);
+        if body.arg_count != args.len() + 1 {
+            return None;
+        }
+        let (method, site) = self.forwarded_target(body, substitutions, visitor, input)?;
+        if self.key.args.is_some() {
+            // Reordering an inert Copy parameter load ahead of the input
+            // constructor requires the latter to depend on a different slot.
+            let E::Call(fun, [arg]) = receiver.kind else {
+                return None;
+            };
+            if !matches!(fun.kind, E::Path(_))
+                || !self.program.types.is_copy(visitor)
+                || self.parameter_index(arg)? == slot
+            {
+                return None;
+            }
+            let (implementation, args) = self.resolved(method, site);
+            if !implementation.is_local() || track_caller(tcx, implementation) {
+                return None;
+            }
+            // A generic call here would require an external trait impl
+            // that Blood does not have. Resolve it inside a monomorphic
+            // implementation, limited to non-growing, closed input types.
+            if !matches!(input.kind(), ty::Adt(_, params) if params.is_empty())
+                || !matches!(args.as_slice(), [arg] if arg.as_type() == Some(input))
+                || !matches!(visitor.kind(), ty::Adt(def, params) if def.did().is_local() && params.is_empty())
+            {
+                return None;
+            }
+            let key = Key {
+                id: implementation,
+                args: Some(args),
+                array_views: 0,
+            };
+            return Some(self.invoke_instantiated(
+                key,
+                &[last, receiver],
+                None,
+                Some(args),
+                None,
+                None,
+            ));
+        }
+        let ty::Param(param) = *visitor.kind() else {
+            return None;
+        };
+        let ty::Alias(_, projection) = value.kind() else {
+            return None;
+        };
+        let ty::AliasTyKind::Projection { def_id } = projection.kind else {
+            return None;
+        };
+        let owner = tcx.trait_of_assoc(method)?;
+        if !function.owned.contains(&slot)
+            || !function.traits.contains(&(owner, param.index))
+            || tcx.parent(def_id) != owner
+            || projection.args.type_at(0) != visitor
+        {
+            return None;
+        }
+        let name = format!("BaForward_{}_{}", function.name, tcx.item_name(method));
+        let channel = function.error.as_ref()?.clone();
+        let visitor_name = function.params[slot].0.clone();
+        let input_name = self.program.types.signature_type(input).ok()?;
+        let result = format!(
+            "std.Result<{}, {}>",
+            function.output,
+            self.program.types.signature_type(error).ok()?
+        );
+        if self.unique_local(name.clone()) != name {
+            return None;
+        }
+        self.loan_operations.push(LoanOperation {
+            site: call.hir_id,
+            receiver: type_param_name(param.name, param.index),
+            bound: format!("{name}<{input_name}, {result}>"),
+            name: name.clone(),
+            owned_input: true,
+        });
+        let local = self.unique_local("baForwardInput".into());
+        Some(self.expr(receiver).map(|expr| {
+            block(&[
+                format!("let {local}: {input_name} = {expr}"),
+                format!("match move {name}.invoke(move {visitor_name}, move {local}) {{ .Ok(v) => v, .Err(e) => fail {channel} {{ value: e }} }}")
+            ])
+        }))
+    }
+
     fn parameter_index(&self, expr: &Expr<'tcx>) -> Option<usize> {
         let E::Path(ref path) = expr.kind else {
             return None;
@@ -263,6 +508,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let operation = LoanOperation {
             site: call.hir_id,
+            owned_input: false,
             receiver: type_param_name(param.name, param.index),
             bound: format!(
                 "{name}<{}, std.Result<{}, {}>>",

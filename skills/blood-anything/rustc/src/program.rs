@@ -6865,7 +6865,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                             &operation.bound,
                         );
                         loan_bounds.entry(id).or_default().push((operation.receiver, operation.bound));
-                        loan_operations.insert(operation.name, id);
+                        loan_operations.insert(operation.name, (id, operation.owned_input));
                     }
                     function.concrete_witnesses = final_concrete_witnesses;
                     bodies.insert(id, body);
@@ -6904,10 +6904,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     program.propagate(&ids);
     program.validate_defaults(&ids);
     program.validate_concrete_witnesses(&ids);
-    for (name, id) in loan_operations {
+    for (name, (id, owned_input)) in loan_operations {
         if program.functions[&id].todo.is_none() {
+            let mode = if owned_input { "move" } else { "mut" };
             definitions.push(format!(
-                "pub trait {name}<Input, Output> {{\n    fn invoke(move visitor: Self, mut input: Input) -> Output\n}}"
+                "pub trait {name}<Input, Output> {{\n    fn invoke(move visitor: Self, {mode} input: Input) -> Output\n}}"
             ));
         }
     }

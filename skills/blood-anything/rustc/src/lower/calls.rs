@@ -13151,6 +13151,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
             if !target.is_local() {
+                if let Some(code) = self.forwarded_operation(target, types, e, receiver, args) {
+                    return code;
+                }
                 if let Some(code) = self.external_mir_call(target, types, e, &all)? {
                     return Ok(code);
                 }

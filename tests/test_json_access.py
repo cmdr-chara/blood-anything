@@ -22,12 +22,25 @@ CASES = {
         (True, b' "a":'), (True, b" }"), (True, b"1"),
         (True, b""), (False, b' , "key"'), (False, b" , }"),
         (False, b",x"), (False, b",\n"), (False, b'"no comma"'),
+        (True, br'"a\n\"b":'), (False, br', "x\\\/\b\f\r\t"'),
+        (True, br'"\u0000\u007f\u0080\u07ff"'), (True, br'"\u0800\uffff"'),
+        (True, br'"\ud800\udc00\udbff\udfff"'), (True, br'"\ud83d\ude00"'),
+        (True, br'"a\q"'), (True, b'"abc\\'), (True, br'"\u12'),
+        (True, br'"\uzyxw"'), (True, br'"\ud800"'), (True, br'"\udc00"'),
+        (True, br'"\ud800\n"'), (True, br'"\ud800\u1234"'),
+        (True, br'"\ud800'), (True, br'"pre\u0041post\nend":'),
+        (True, br'"pre\nno end'), (True, b'"a\x01b"'),
     ],
     "value": [
         (False, b" : null,"), (False, b" : truX"), (False, b":"),
         (False, b"\nfalse"), (False, b""), (False, b": [1,2]"),
     ],
 }
+
+# parse_escape begins immediately after the backslash. Byte mode also
+# accepts unpaired surrogates and can recurse into a non-Unicode escape.
+BYTE_ESCAPES = [br"ud800!", br"udc00", br"ud800\n", br"ud800\u0041",
+                br"ud800\ud801\udc00", br"ud800\q"]
 
 PROBE = """
 /// Exercise the original access methods and observe the reader after each call.
@@ -43,9 +56,22 @@ pub fn probe() {
                 let _: serde::de::IgnoredAny = serde::de::Deserialize::deserialize(d)?;
                 Ok(17)
             } else {
-                let key: alloc::string::String = serde::de::Deserialize::deserialize(d)?;
-                Ok(1 + key.len() as u32)
+                d.deserialize_string(self)
             }
+        }
+    }
+    impl<'de> serde::de::Visitor<'de> for Seed {
+        type Value = u32;
+        fn expecting(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+            f.write_str("key")
+        }
+        fn visit_str<E: serde::de::Error>(self, key: &str) -> core::result::Result<u32, E> {
+            Ok(100 + key.len() as u32)
+        }
+        fn visit_borrowed_str<E: serde::de::Error>(self, key: &'de str)
+            -> core::result::Result<u32, E>
+        {
+            Ok(1 + key.len() as u32)
         }
     }
     fn show(result: Result<Option<u32>>, first: bool, at: usize) {
@@ -82,9 +108,26 @@ def oracle(root):
     let mut a = {access} {{ de: &mut d, first: {first} }};
     let result = a.{method}(Seed({consume})){wrap};
     show(result, a.first, a.de.read.byte_offset());
+    std::println!("{{:?}}", a.de.scratch);
 """)
         module.write("}\n")
-    (root / "src/main.rs").write_text("fn main() { serde_json::probe(); }\n")
+    with (root / "src/read.rs").open("a") as module:
+        module.write("\npub(crate) fn byte_escapes() {\n")
+        for data in BYTE_ESCAPES:
+            module.write(f"""
+    let mut r = SliceRead::new(&{list(data)});
+    let mut scratch = alloc::vec![42];
+    let result = parse_escape(&mut r, false, &mut scratch);
+    match result {{
+        Ok(()) => std::println!("{{}} ok", r.index),
+        Err(e) => std::println!("{{}} {{}}", r.index, e),
+    }}
+    std::println!("{{:?}}", scratch);
+""")
+        module.write("}\n")
+    with (root / "src/lib.rs").open("a") as lib:
+        lib.write("\n#[doc(hidden)] pub fn bytes_probe() { read::byte_escapes() }\n")
+    (root / "src/main.rs").write_text("fn main() { serde_json::probe(); serde_json::bytes_probe(); }\n")
     return subprocess.check_output(
         ["cargo", "+nightly-2026-10-01", "run", "--quiet", "--bin", "serde_json"],
         cwd=root, text=True,
@@ -101,10 +144,12 @@ def witnesses(source):
             body = "assert false"
             if "fn visit_borrowed_str_error__Error" in method:
                 body = "let bytes: [u8] = arg1; .Ok(1 + bytes.len().to_u32())"
+            if "fn visit_str_error__Error" in method:
+                body = "let bytes: [u8] = arg1; .Ok(100 + bytes.len().to_u32())"
             yield method.replace("Self_Value", "u32") + f" {{ {body} }}"
         yield "}"
     # Blood rejects mutation of a whole record containing an immutable
-    # slice. Own the input bytes and support only unescaped test keys.
+    # slice. Own the input bytes and call the translated escape parser.
     yield """
 struct Input { bytes: Vec<u8>, index: u64 }
 fn at(r: Input, limit: u64) -> Position {
@@ -132,15 +177,62 @@ impl BaTrait_read_Read for Input {
         .Ok(.Some(ch))
     }
     fn ignore_str(mut r: Input) -> std.Result<(), Error> { assert false }
-    fn decode_hex_escape(mut r: Input) -> std.Result<u16, Error> { assert false }
+    fn decode_hex_escape(mut r: Input) -> std.Result<u16, Error> {
+        let i = r.index
+        if i + 4 > r.bytes.len() {
+            r.index = r.bytes.len()
+            let p = at(r, r.index)
+            return .Err(error__Error_syntax(move ErrorCode.EofWhileParsingString, p.line, p.column))
+        }
+        r.index += 4
+        match decode_four_hex_digits(r.bytes[i], r.bytes[i+1], r.bytes[i+2], r.bytes[i+3]) {
+            .Some(n) => .Ok(n),
+            .None => {
+                let p = at(r, r.index)
+                .Err(error__Error_syntax(move ErrorCode.InvalidEscape, p.line, p.column))
+            }
+        }
+    }
     fn parse_str(mut r: Input, mut scratch: Vec<u8>) -> std.Result<Reference<str>, Error> {
         let start = r.index
-        while r.bytes[r.index] != 34 {
-            assert r.bytes[r.index] >= 32 && r.bytes[r.index] != 92
+        let copied = false
+        while r.index < r.bytes.len() && r.bytes[r.index] != 34 {
+            if r.bytes[r.index] < 32 {
+                r.index += 1
+                let p = at(r, r.index)
+                return .Err(error__Error_syntax(move ErrorCode.ControlCharacterWhileParsingString, p.line, p.column))
+            }
+            if r.bytes[r.index] == 92 {
+                copied = true
+                while start < r.index {
+                    scratch.push(r.bytes[start])
+                    start += 1
+                }
+                r.index += 1
+                match (try parse_escape<Input>(mut r, true, mut scratch)) {
+                    .Ok(_) => { start = r.index },
+                    .Err(e) => { return .Err(e.value) }
+                }
+                continue
+            }
             r.index += 1
+        }
+        if r.index == r.bytes.len() {
+            let p = at(r, r.index)
+            return .Err(error__Error_syntax(move ErrorCode.EofWhileParsingString, p.line, p.column))
         }
         let end = r.index
         r.index += 1
+        if copied {
+            while start < end {
+                scratch.push(r.bytes[start])
+                start += 1
+            }
+            return match (try std.text.from_utf8_slice(scratch[..])) {
+                .Ok(s) => .Ok(Reference<str>.Copied { field0: s }),
+                .Err(_) => { assert false }
+            }
+        }
         match (try std.text.from_utf8_slice(r.bytes[start..end])) {
             .Ok(s) => .Ok(Reference<str>.Borrowed { field0: s }),
             .Err(_) => { assert false }
@@ -181,9 +273,18 @@ class JsonAccess(unittest.TestCase):
                  JSON / "Cargo.toml", port], check=True, stdout=subprocess.PIPE,
             )
             expected = oracle(root)
-            self.assertEqual(len(expected), 24)
+            self.assertEqual(len(expected), 96)
             tests = list(witnesses((port / "port.blood").read_text()))
-            for i, ((access, method, first, data), line) in enumerate(zip(cases(), expected, strict=True)):
+            results = iter(expected)
+
+            def scratch_checks(name):
+                scratch = json.loads(next(results))
+                checks = [f"assert {name}.len() == {len(scratch)}"]
+                checks.extend(f"assert {name}[{j}] == {b}" for j, b in enumerate(scratch))
+                return "\n    ".join(checks)
+
+            for i, (access, method, first, data) in enumerate(cases()):
+                line = next(results)
                 pos, flag, outcome = line.split(" ", 2)
                 if outcome == "none":
                     check = "assert match result { .Ok(.None) => true, _ => false }"
@@ -202,9 +303,24 @@ test "access {i}" {{
     let result = try de__{access}__a__R__{method}<Input, u32, Seed>(mut a, move Seed {{}})
     assert a.de.read.index == {pos}
     assert a.first == {flag}
+    {scratch_checks("a.de.scratch")}
     {check}
 }}
 """)
+            for i, data in enumerate(BYTE_ESCAPES):
+                pos, outcome = next(results).split(" ", 1)
+                tests.append(f"""
+test "byte escape {i}" {{
+    let r = Input {{ bytes: {list(data)}, index: 0 }}
+    let scratch: Vec<u8> = [42]
+    let result = try parse_escape<Input>(mut r, false, mut scratch)
+    let msg: str = match result {{ .Ok(_) => "ok", .Err(e) => error__Error_fmt(e.value) }}
+    assert msg == {json.dumps(outcome)}
+    assert r.index == {pos}
+    {scratch_checks("scratch")}
+}}
+""")
+            self.assertEqual(list(results), [])
             (port / "access_test.blood").write_text("\n".join(tests))
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             for command in (["check", "--json", "--all-errors"], ["test", "--engine", "native"]):
@@ -214,4 +330,4 @@ test "access {i}" {{
                 self.assertEqual(run.returncode, 0, output)
                 if command[0] == "check":
                     self.assertTrue(json.loads(run.stdout)["ok"], output)
-            self.assertIn("executed=24 passed=24 failed=0", output, output)
+            self.assertIn("executed=48 passed=48 failed=0", output, output)
