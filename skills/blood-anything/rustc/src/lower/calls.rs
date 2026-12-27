@@ -5128,6 +5128,63 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&setup))
     }
 
+
+    // An immutable closure input may be passed as a value snapshot when the
+    // referent is finite, immutable data whose structural clone has no user
+    // effects. Overloaded derefs in the coercion are limited to the standard
+    // transparent String/str and Vec/slice representations; a user Deref can
+    // execute arbitrary code and stays unsupported.
+    fn standard_deref_snapshot(&self, source: Ty<'tcx>, target: Ty<'tcx>) -> bool {
+        if target.is_str()
+            && source
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+        {
+            return true;
+        }
+        if let (ty::Adt(def, args), ty::Slice(element)) = (source.kind(), target.kind())
+            && self.tcx.is_diagnostic_item(sym::Vec, def.did())
+        {
+            return args.type_at(0) == *element;
+        }
+        false
+    }
+
+    fn transparent_closure_deref(&self, arg: &'tcx Expr<'tcx>, raw: Ty<'tcx>, adjusted: Ty<'tcx>) -> bool {
+        if raw == adjusted {
+            return true;
+        }
+        if !raw.is_ref() || !adjusted.is_ref() {
+            return false;
+        }
+        let mut current = raw;
+        for adjustment in self.check.expr_adjustments(arg) {
+            match adjustment.kind {
+                Adjust::Deref(DerefAdjustKind::Builtin) => current = adjustment.target,
+                Adjust::Deref(DerefAdjustKind::Overloaded(op))
+                    if op.mutbl == hir::Mutability::Not
+                        && self.standard_deref_snapshot(current, adjustment.target) =>
+                {
+                    current = adjustment.target;
+                }
+                Adjust::Borrow(_) => current = adjustment.target,
+                _ => return false,
+            }
+        }
+        current == adjusted
+    }
+
+    fn closure_snapshot_argument(&self, arg: &'tcx Expr<'tcx>, raw: Ty<'tcx>, adjusted: Ty<'tcx>) -> bool {
+        let ty::Ref(_, inner, hir::Mutability::Not) = adjusted.kind() else {
+            return false;
+        };
+        matches!(raw.kind(), ty::Ref(_, _, hir::Mutability::Not))
+            && self.program.types.snapshot_ref(adjusted)
+            && self.program.types.snapshot_cloneable_data(*inner)
+            && !self.program.types.handwritten_clone_data(*inner)
+            && self.transparent_closure_deref(arg, raw, adjusted)
+    }
+
     pub(super) fn call(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -5145,17 +5202,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mut names = Vec::new();
             for (index, arg) in args.iter().enumerate() {
                 let ty = self.check.expr_ty_adjusted(arg);
-                if !(ty.is_primitive() || self.program.types.is_copy(ty))
-                    || ty != self.check.expr_ty(arg)
-                {
+                let raw = self.check.expr_ty(arg);
+                let scalar = (ty.is_primitive() || self.program.types.is_copy(ty)) && ty == raw;
+                let snapshot = !scalar && self.closure_snapshot_argument(arg, raw, ty);
+                if !scalar && !snapshot {
                     return Err("non-scalar closure argument".into());
                 }
                 let name =
                     self.unique_local(format!("baArg{}_{index}", e.hir_id.local_id.as_u32()));
+                let value = self.expr(arg)?;
+                let value = if snapshot {
+                    format!("({value}).clone()")
+                } else {
+                    value
+                };
                 lines.push(format!(
-                    "let {name}: {} = {}",
-                    self.ty(ty)?,
-                    self.expr(arg)?
+                    "let {name}: {} = {value}",
+                    self.ty(ty)?
                 ));
                 names.push(name);
             }
