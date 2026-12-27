@@ -794,9 +794,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             let parts = self.unique_local(format!("baFilteredParts{n}"));
             let filtered = self.unique_local(format!("baFiltered{n}"));
             let item = self.unique_local(format!("baFilterItem{n}"));
-            let mut lines = Vec::new();
+            let mut lines = vec![format!("let {parts}: Vec<str> = {pieces}")];
+            // The filter closure is constructed after the split receiver and
+            // pattern. Capture setup must therefore see any Copy value already
+            // updated by the separator expression.
             let keep = self.closure(predicate, &[&item], &mut lines)?;
-            lines.push(format!("let {parts}: Vec<str> = {pieces}"));
             lines.push(format!("let {filtered}: Vec<str> = []"));
             lines.push(format!("for {item} in move {parts} {{"));
             lines.push(format!("    if !({keep}) {{ continue }}"));

@@ -44,6 +44,17 @@ pub fn odd<'a>(counter: &mut Counter, s: &'a str) -> Vec<&'a str> {
         .collect()
 }
 
+pub fn capture_order(s: &str) -> Vec<&str> {
+    let mut separator = ',';
+    let _ = separator;
+    s.split({
+        separator = ';';
+        separator
+    })
+    .filter(move |part| !part.is_empty() && separator == ';')
+    .collect()
+}
+
 pub fn stored<'a>(s: &'a str) -> Vec<&'a str> {
     let it = s.split(',');
     it.filter(|c| !c.is_empty()).collect()
@@ -63,6 +74,8 @@ fn main() {
     let mut counter = Counter { value: 0 };
     assert_eq!(odd(&mut counter, "x,,é🙂,"), vec!["x", "é🙂"]);
     assert_eq!(counter.value, 4);
+    assert_eq!(capture_order("a;;b"), vec!["a", "b"]);
+    assert_eq!(capture_order(",a;;é🙂"), vec![",a", "é🙂"]);
 }
 '''
 
@@ -88,7 +101,7 @@ class SplitFilterCollect(unittest.TestCase):
             subprocess.run([*CLI, input_rs, port], check=True)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["nonempty", "separators", "odd"]:
+            for name in ["nonempty", "separators", "odd", "capture_order"]:
                 self.assertIsNone(items[name]["todo"], name)
             self.assertIsNotNone(items["stored"]["todo"])
 
@@ -105,6 +118,8 @@ test "split filter collect" {
     let second = Counter { value: 0u32 }
     assert odd(mut second, "x,,é🙂,") == ["x", "é🙂"]
     assert second.value == 4u32
+    assert capture_order("a;;b") == ["a", "b"]
+    assert capture_order(",a;;é🙂") == [",a", "é🙂"]
 }
 ''')
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
