@@ -563,7 +563,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Result<(), String> {
         let root = pat;
         let mut pat = pat;
+        let mut explicit_refs = 0u32;
         while let PatKind::Ref(inner, ..) = pat.kind {
+            explicit_refs += 1;
             pat = inner;
         }
         // Blood materializes tuple elements, including borrowed rows.
@@ -588,7 +590,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Ok(())
             }
             PatKind::Binding(_, key, _, None) => {
-                self.bindings.insert(key, base.into());
+                // An explicit `&x` pattern copies the referent out of the
+                // shared item; rustc accepts that by-value binding only for
+                // Copy data. Blood iteration otherwise lends the element as
+                // a view, so own the bitwise snapshot before it can escape
+                // into a container or outlive the loop.
+                let ty = self.check.pat_ty(pat);
+                if explicit_refs > 0 && !ty.is_ref() {
+                    let local = self.local_name(key);
+                    locals.push(format!("let {local}: {} = ({base}).clone()", self.ty(ty)?));
+                    self.bindings.insert(key, local);
+                } else {
+                    self.bindings.insert(key, base.into());
+                }
                 Ok(())
             }
             PatKind::Wild => Ok(()),
