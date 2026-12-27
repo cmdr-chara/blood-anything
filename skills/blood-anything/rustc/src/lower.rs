@@ -1346,6 +1346,24 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             {
                 self.exclusive_place(receiver, lines)
             }
+            E::MethodCall(..)
+                if matches!(self.check.expr_ty(expr).kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                    && self.unchecked_slice_method(expr, true).is_some() =>
+            {
+                let Some((table, index)) = self.unchecked_slice_method(expr, true) else {
+                    return Ok(None);
+                };
+                let Some(base) = self.exclusive_place(table, lines)? else {
+                    return Ok(None);
+                };
+                let at = self.unique_local(format!(
+                    "baUncheckedAt{}",
+                    index.hir_id.local_id.as_u32()
+                ));
+                lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
+                lines.push(format!("assert {at} < {base}.len()"));
+                Ok(Some(format!("{base}[{at}]")))
+            }
             E::MethodCall(..) => self.mutable_slice_place_at(expr, Some(lines)),
             _ => Ok(None),
         }

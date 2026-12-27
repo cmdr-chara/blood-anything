@@ -95,6 +95,29 @@ pub(crate) fn unchecked_element<'tcx>(
     Some((table, index))
 }
 
+// An unchecked mutable element access is a real unsafe operation. The
+// lowerer admits it only as a mutable place; materializing, returning, or
+// copying the reference itself remains unsupported. As with the shared read,
+// an invalid index is already Rust UB, so a Blood bounds trap is a sound
+// refinement.
+pub(crate) fn unchecked_mut_element<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    expr: &'tcx Expr<'tcx>,
+) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)> {
+    let E::MethodCall(_, table, [index], _) = expr.kind else {
+        return None;
+    };
+    let method = check.type_dependent_def_id(expr.hir_id)?;
+    if !crate::program::inherent_slice_method(tcx, method, &["get_unchecked_mut"])
+        || check.expr_ty(index) != tcx.types.usize
+        || !matches!(check.expr_ty(expr).kind(), ty::Ref(_, _, hir::Mutability::Mut))
+    {
+        return None;
+    }
+    Some((table, index))
+}
+
 // An unsafe function can use the checked conversion and checked slice
 // ranges or elements. Inspect the source of each conversion recursively,
 // skipping only the casts and dereference that byte_source has already proved.
@@ -138,6 +161,7 @@ pub(super) fn proven(tcx: TyCtxt<'_>, id: DefId) -> bool {
                 {
                     if unchecked_range(tcx, self.check, expr).is_none()
                         && unchecked_element(tcx, self.check, expr).is_none()
+                        && unchecked_mut_element(tcx, self.check, expr).is_none()
                     {
                         self.valid = false;
                     }
