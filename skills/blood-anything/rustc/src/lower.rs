@@ -1479,9 +1479,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let E::Index(base, index, _) = target.kind else {
             return Ok(None);
         };
-        if !self.partial_range(index)
-            || !matches!(index.kind, E::Struct(_, _, hir::StructTailExpr::None))
-        {
+        let direct_range = matches!(index.kind, E::Struct(_, _, hir::StructTailExpr::None))
+            || matches!(index.kind, E::Call(fun, [_, _])
+                if matches!(*self.check.expr_ty(fun).kind(), ty::FnDef(id, _)
+                    if self.tcx.is_lang_item(id, crate::LangItem::RangeInclusiveNew)));
+        if !self.partial_range(index) || !direct_range {
             return Ok(None);
         }
         let base_ty = self.check.expr_ty(base).peel_refs();
@@ -1535,12 +1537,31 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if self.range_full(index) {
             return Ok(Some(("0u64".into(), format!("{base_place}.len()"))));
         }
-        let E::Struct(_, fields, hir::StructTailExpr::None) = index.kind else {
-            return Ok(None);
-        };
         let n = index.hir_id.local_id.as_u32();
         let start = self.unique_local(format!("baDsStart{n}"));
         let end = self.unique_local(format!("baDsEnd{n}"));
+        if let E::Call(fun, [start_bound, end_bound]) = index.kind
+            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+            && self
+                .tcx
+                .is_lang_item(id, crate::LangItem::RangeInclusiveNew)
+        {
+            // RangeInclusive::new is unexhausted. slice::index checks the
+            // inclusive end before incrementing it, so end == usize::MAX can
+            // never reach the increment: end < len implies end < usize::MAX.
+            let start_value = self.expr(start_bound)?;
+            lines.push(format!("let {start}: u64 = {start_value}"));
+            let end_value = self.expr(end_bound)?;
+            lines.push(format!("let {end}: u64 = {end_value}"));
+            lines.push(format!("assert {end} < {base_place}.len()"));
+            let exclusive_end = self.unique_local(format!("baDsEndExclusive{n}"));
+            lines.push(format!("let {exclusive_end}: u64 = {end} + 1"));
+            lines.push(format!("assert {start} <= {exclusive_end}"));
+            return Ok(Some((start, exclusive_end)));
+        }
+        let E::Struct(_, fields, hir::StructTailExpr::None) = index.kind else {
+            return Ok(None);
+        };
         let mut have_start = false;
         let mut have_end = false;
         // Rust evaluates the bound expressions in the order they are written.
@@ -1559,8 +1580,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if ordered != canonical {
             return Ok(None);
         }
-        // Inclusive ends need end < len rather than end <= len and an
-        // overflow-free increment; keep the rare shape a TODO.
         use crate::LangItem::{Range, RangeFrom, RangeTo};
         let Some(range_def) = self.check.expr_ty(index).ty_adt_def() else {
             return Ok(None);
