@@ -2171,6 +2171,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    fn pattern_unused_in_arm(&self, pat: &Pat<'tcx>, arm: &hir::Arm<'tcx>) -> bool {
+        let PatKind::Binding(_, key, _, None) = pat.kind else {
+            return false;
+        };
+        let mut scan = KeyUseScan {
+            check: &self.check,
+            key,
+            found: false,
+        };
+        intravisit::Visitor::visit_expr(&mut scan, arm.body);
+        if let Some(guard) = arm.guard {
+            intravisit::Visitor::visit_expr(&mut scan, guard);
+        }
+        !scan.found
+    }
+
     fn assignment_writebacks(&self, place: &'tcx Expr<'tcx>) -> Vec<String> {
         self.writebacks
             .iter()
@@ -11888,7 +11904,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                                 .tcx
                                 .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultErr)
                             {
-                                matches!(fields, [inner] if matches!(inner.kind, PatKind::Wild))
+                                matches!(fields, [inner]
+                                    if matches!(inner.kind, PatKind::Wild)
+                                        || self.pattern_unused_in_arm(inner, arm))
                             } else {
                                 self.tcx
                                     .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultOk)
@@ -11897,7 +11915,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         _ => false,
                     });
                 let parsed_result = if error_payload_unused {
-                    self.parse_number(head)?
+                    self.parse_number(head)?.or(self.parse_radix(head)?)
                 } else {
                     None
                 };

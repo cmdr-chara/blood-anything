@@ -6484,7 +6484,7 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // u64::from_str_radix(text, radix) and kin collapse to the same Option
     // shape as parse(): error detail is never observable in Blood.
-    fn parse_radix(&mut self, call: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+    pub(super) fn parse_radix(&mut self, call: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
         let E::Call(fun, [text, radix]) = call.kind else {
             return Ok(None);
         };
