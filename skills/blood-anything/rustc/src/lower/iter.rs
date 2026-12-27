@@ -1126,6 +1126,41 @@ impl<'tcx> Lower<'_, 'tcx> {
         )))
     }
 
+    // Destructuring independent character cursors preserves tuple evaluation
+    // order. Materialize every cursor only when all elements are representable;
+    // a partial destructuring would change the order and ownership semantics.
+    pub(super) fn tuple_chars_snapshots(
+        &mut self,
+        pat: &'tcx Pat<'tcx>,
+        init: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let (PatKind::Tuple(fields, rest), E::Tup(items)) = (pat.kind, init.kind) else {
+            return Ok(false);
+        };
+        if rest.as_opt_usize().is_some() || fields.len() != items.len() || fields.is_empty() {
+            return Ok(false);
+        }
+        let mut snapshots = Vec::new();
+        for (field, item) in fields.iter().zip(items) {
+            let PatKind::Binding(hir::BindingMode::MUT, key, _, None) = field.kind else {
+                return Ok(false);
+            };
+            let Some((snapshot_ty, snapshot)) = self.chars_snapshot(item)? else {
+                return Ok(false);
+            };
+            snapshots.push((key, snapshot_ty, snapshot));
+        }
+        for (key, snapshot_ty, snapshot) in snapshots {
+            lines.push(format!(
+                "let {}: {snapshot_ty} = {snapshot}",
+                self.local_name(key)
+            ));
+            self.chars_snapshots.insert(key);
+        }
+        Ok(true)
+    }
+
     fn chars_snapshot_terminal(
         &mut self,
         recv: &'tcx Expr<'tcx>,
