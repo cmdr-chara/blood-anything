@@ -1164,12 +1164,55 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Option<Code> {
         let output = self.check.expr_ty(e).peel_refs();
         let adaptor = crate::types::std_iter_adaptor(self.tcx, output)?;
-        if matches!(adaptor, "cycle" | "fuse" | "enumerate" | "peekable") != args.is_empty()
-            || matches!(adaptor, "skip" | "take") != (args.len() == 1)
+        if matches!(adaptor, "cycle" | "fuse" | "enumerate" | "peekable" | "cloned") != args.is_empty()
+            || matches!(adaptor, "chain" | "skip" | "take") != (args.len() == 1)
         {
             return None;
         }
         let rendered = self.ty(output).ok()?;
+        let chained_input = if adaptor == "chain" {
+            let other = &args[0];
+            let other_ty = self.check.expr_ty(other).peel_refs();
+            let ty::Param(param) = other_ty.kind() else {
+                return None;
+            };
+            let owner = self.tcx.get_diagnostic_item(rustc_span::sym::IntoIterator)?;
+            let into_iter_assoc = self
+                .tcx
+                .associated_items(owner)
+                .in_definition_order()
+                .find(|item| item.name().as_str() == "IntoIter")?;
+            let projected = Ty::new_projection(
+                self.tcx,
+                ty::IsRigid::Yes,
+                into_iter_assoc.def_id,
+                [other_ty],
+            );
+            let ty::Adt(_, output_args) = output.kind() else {
+                return None;
+            };
+            if output_args.len() != 2
+                || self.tcx.erase_and_anonymize_regions(output_args.type_at(1))
+                    != self.tcx.erase_and_anonymize_regions(projected)
+            {
+                return None;
+            }
+            let other_value = self.direct_value(other).ok()?;
+            let other_value = if matches!(other.kind, E::Path(_) | E::Field(..))
+                && !self.program.types.is_copy(other_ty)
+            {
+                format!("move {other_value}")
+            } else {
+                other_value
+            };
+            let implementor = type_param_name(param.name, param.index);
+            let owner_name = trait_name(self.tcx, owner);
+            Some(format!(
+                "{owner_name}.into_iter<{implementor}>({other_value})"
+            ))
+        } else {
+            None
+        };
         let input = self.check.expr_ty(receiver).peel_refs();
         let value = self.direct_value(receiver).ok()?;
         let value = if matches!(receiver.kind, E::Path(_) | E::Field(..))
@@ -1193,6 +1236,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             )));
         }
         let body = match adaptor {
+            "chain" => {
+                let other = chained_input?;
+                format!("a: .Some({value}), b: .Some({other})")
+            }
+            "cloned" => format!("it: {value}"),
             "fuse" => format!("iter: .Some({value})"),
             "peekable" => format!("iter: {value}, peeked: .None"),
             "enumerate" => format!("iter: {value}, count: 0"),
@@ -1936,7 +1984,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
                 && matches!(
                     self.tcx.item_name(method).as_str(),
-                    "cycle" | "fuse" | "enumerate" | "skip" | "take" | "peekable"
+                    "chain" | "cycle" | "fuse" | "enumerate" | "skip" | "take" | "peekable" | "cloned"
                 )
                 && let Some(code) = self.iterator_constructor(e, receiver, args)
             {

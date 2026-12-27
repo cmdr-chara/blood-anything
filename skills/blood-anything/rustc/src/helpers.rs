@@ -1317,14 +1317,10 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baCaseMapping" => &[CASE_MAPPING],
         "baReadCase" => &[CASE_CURSOR],
         "baReadChar" => &[CHAR_WIDTH, CHAR_CURSOR],
-        "baChunkMut" => &["fn baChunkMut<T>(mut source: [T], start: u64, end: u64) -> [T] from { source } {
-    source[start..end]
-}"],
-        "baTryArrayMut" => &["fn baTryArrayMut<T>(start: u64, end: u64, count: u64, mut source: [T]) -> [T] from { source } {
-    assert start <= end
-    assert end <= source.len()
-    assert end - start == count
-    source[start..end]
+        "baChunkMut" => &["priv fn baChunkMut<T>(mut source: [T]) -> [T] from { source } { source }"],
+        "baTryArrayMut" => &["priv fn baTryArrayMut<T>(count: u64, mut source: [T]) -> [T] from { source } {
+    assert source.len() == count
+    source
 }"],
         "baSplit" => &[SPLIT],
         "baSplitOwned" => &[SPLIT, SPLIT_OWNED],
@@ -1343,7 +1339,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baStableOrder" => &[STABLE_ORDER],
         "baStableOrderStr" => &[STABLE_ORDER_STR],
         "baRotate" => &[ROTATE],
-        "baVecLoan" => &["fn baVecLoan<T>(mut v: Vec<T>) -> [T] from { v } { v[..] }"],
+        "baVecLoan" => &["priv fn baVecLoan<T>(mut v: Vec<T>) -> [T] from { v } { v.view_of_mut() }"],
         "baApplyOrder" => &[APPLY_ORDER],
         "baTrim" => &[WHITESPACE, CHAR_WIDTH, TRIM_START, TRIM_END, TRIM],
         "baTrimBy" => &[CHAR_WIDTH, TRIM_BY],

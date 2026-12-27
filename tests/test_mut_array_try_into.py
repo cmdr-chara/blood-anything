@@ -569,7 +569,9 @@ test "range start cannot exceed its end" {
             )
             output = wrong.stdout + wrong.stderr
             self.assertNotEqual(wrong.returncode, 0)
-            self.assertEqual(output.count("blood trap: assertion_failed"), 3, output)
+            # The range is indexed before try_into checks the resulting length.
+            self.assertEqual(output.count("blood trap: bounds_check in baport:baport.bounded_u8"), 2, output)
+            self.assertEqual(output.count("blood trap: assertion_failed in baport:baport.baTryArrayMut"), 1, output)
             self.assertIn("executed=24 passed=21 failed=3 skipped=0 refused=0", output)
 
     def test_indirect_and_unproven_conversions_stay_blocked(self):

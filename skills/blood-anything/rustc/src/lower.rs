@@ -38,6 +38,22 @@ mod vector_tree;
 mod wide;
 mod wide_division;
 
+// Cargo verifies the release tree. Check that the actual definition comes
+// from that same source file, including the hash rustc saw at compile time.
+fn verified_definition(
+    tcx: TyCtxt<'_>, id: DefId, variable: &str, md5: &str, sha256: &str,
+) -> bool {
+    let Some(path) = std::env::var_os(variable) else {
+        return false;
+    };
+    let file = tcx
+        .sess
+        .source_map()
+        .lookup_source_file(tcx.def_span(id).lo());
+    file.name.clone().into_local_path().as_deref() == Some(std::path::Path::new(&path))
+        && [md5, sha256].contains(&file.src_hash.to_string().as_str())
+}
+
 use crate::program::{
     Call, Effects, Key, Program, builtin_derived_impl, normalized_signature, track_caller,
 };
@@ -1562,7 +1578,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             .insert("baChunkMut".to_owned());
         let limit = self.unique_local(format!("baSliceLimit{}", expr.hir_id.local_id.as_u32()));
         lines.push(format!("let {limit}: u64 = {end}"));
-        lines.push(format!("let {view} = baChunkMut(mut {place}, {start}, {limit})"));
+        // Take the cut as a mutable argument. Returning a cut made inside
+        // the helper would give the caller a read-only view.
+        lines.push(format!("let {view} = baChunkMut(mut {place}[{start}..{limit}])"));
         Ok(Some(view))
     }
 

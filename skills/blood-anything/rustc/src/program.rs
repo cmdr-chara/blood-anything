@@ -9811,21 +9811,21 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         let mutable_borrow = tcx.is_diagnostic_item(rustc_span::sym::BorrowMut, id);
         if mutable_borrow {
-            // Blood propagates a mutable slice loan through a function
-            // with an explicit source. Binding a trait call directly
-            // would lose mutability. Dispatch exactly once per loan.
+            // Dispatch exactly once per loan. Blood 0.0.23 needs an explicit
+            // source on the forwarding function to retain the mutable view.
             for op in operations.values() {
                 if !op.declaration.ends_with(" from { arg0 }") {
                     continue;
                 }
                 definitions.push(format!(
-                    "fn baLoan_{name}_{method}<A: {name}>(mut input: A) -> {result} from {{ input }} {{ {name}.{method}(mut input) }}",
+                    "priv fn baLoan_{name}_{method}<A: {name}>(mut input: A) -> {result} from {{ input }} {{ {name}.{method}(mut input) }}",
                     method = op.name, result = op.result,
                 ));
             }
         }
         if mutable_borrow || tcx.is_diagnostic_item(rustc_span::sym::Borrow, id) {
             let mode = if mutable_borrow { "mut " } else { "" };
+            let view = if mutable_borrow { "arg0.view_of_mut()" } else { "arg0[..]" };
             let vectors: BTreeSet<_> = program.functions.values()
                 .filter(|f| f.todo.is_none())
                 .flat_map(|f| &f.concrete_witnesses)
@@ -9834,7 +9834,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 .collect();
             for vector in vectors {
                 let methods = operations.values().map(|op| {
-                    format!("fn {}({mode}arg0: {vector}) -> {} {{ arg0[..] }}", op.name, op.result)
+                    format!("fn {}({mode}arg0: {vector}) -> {} {{ {view} }}", op.name, op.result)
                 }).collect::<Vec<_>>();
                 definitions.push(format!(
                     "impl {name} for {vector} {{\n    {}\n}}",

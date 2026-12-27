@@ -19,8 +19,9 @@ DRIVER = Path(__file__).resolve().parent.parent / "rustc"
 TOOLCHAIN = re.search(r'channel = "([^"]+)"', (DRIVER / "rust-toolchain.toml").read_text())[1]
 
 
-# Audited releases and archive checksums from the driver's Cargo.lock.
+# Audited releases and archive checksums from the pinned Cargo lockfiles.
 INTRINSICS = {
+    "bytemuck": ("1.25.2", "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797", "src/lib.rs"),
     "memchr": ("2.8.4", "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36", "src/memchr.rs"),
     "itoa": ("1.0.19", "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4", "src/lib.rs"),
     "zmij": ("1.0.23", "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b", "src/lib.rs"),

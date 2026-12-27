@@ -20,15 +20,7 @@ fn verified(tcx: TyCtxt<'_>, id: DefId) -> bool {
         ),
         _ => return false,
     };
-    let Some(path) = std::env::var_os(variable) else {
-        return false;
-    };
-    let file = tcx
-        .sess
-        .source_map()
-        .lookup_source_file(tcx.def_span(id).lo());
-    file.name.clone().into_local_path().as_deref() == Some(std::path::Path::new(&path))
-        && [md5, sha256].contains(&file.src_hash.to_string().as_str())
+    verified_definition(tcx, id, variable, md5, sha256)
 }
 
 fn buffer_method<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, buffer: Ty<'tcx>, name: &str) -> bool {
