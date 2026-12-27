@@ -3418,6 +3418,8 @@ impl<'tcx> Function<'tcx> {
             && types.snapshot_borrowed_data(output)
             && (types.static_borrowed_output(output)
                 || crate::lower::returns_static_slice(tcx, body, output)
+                || (crate::types::shared_slice(output)
+                    && crate::lower::returns_regrouped_slice(tcx, key))
                 || (!self.snapshot_text && types.snapshot_borrowed_output(output)))
         {
             types.snapshot_type(output).ok()
@@ -4263,7 +4265,7 @@ fn binding_of_pattern(pattern: &hir::Pat<'_>) -> Option<hir::HirId> {
     }
 }
 
-fn local_path_binding(check: &TypeckResults<'_>, expr: &Expr<'_>) -> Option<hir::HirId> {
+pub(crate) fn local_path_binding(check: &TypeckResults<'_>, expr: &Expr<'_>) -> Option<hir::HirId> {
     let expr = strip_trivial_hir(expr);
     let ExprKind::Path(ref path) = expr.kind else {
         return None;

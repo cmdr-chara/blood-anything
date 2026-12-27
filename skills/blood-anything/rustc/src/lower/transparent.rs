@@ -1,5 +1,5 @@
 use super::{Lower, block};
-use crate::program::strip_trivial_hir;
+use crate::program::{Key, inherent_slice_method, local_path_binding, strip_trivial_hir};
 use crate::types::{array_len, ident};
 use hir::{Expr, ExprKind as E, Mutability, UnOp};
 use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind, PointerCoercion};
@@ -51,7 +51,225 @@ pub(super) fn transparent_array<'tcx>(
     })
 }
 
+struct ArrayRegroup<'tcx> {
+    call: hir::HirId,
+    source: &'tcx Expr<'tcx>,
+    length: &'tcx Expr<'tcx>,
+    layout: TransparentArray<'tcx>,
+    pack: bool,
+}
+
+// A shared view can change element types without changing the underlying
+// storage. Blood cannot lend that storage under the new type. Use the same
+// owned snapshot ABI as other returned shared data, only for Copy elements
+// and an exact whole-array prefix. Mutable casts require a real writeback.
+fn array_regroup<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    key: Key<'tcx>,
+    env: ty::TypingEnv<'tcx>,
+) -> Option<ArrayRegroup<'tcx>> {
+    let body = tcx.hir_maybe_body_owned_by(key.id.as_local()?)?;
+    let check = super::Checked {
+        tcx,
+        raw: tcx.typeck_body(body.id()),
+        args: key.args,
+    };
+    let E::Block(block, _) = body.value.kind else {
+        return None;
+    };
+    let call = strip_trivial_hir(block.expr?);
+    let E::Call(fun, [pointer, length]) = call.kind else {
+        return None;
+    };
+    let ty::FnDef(id, _) = *check.expr_ty(fun).kind() else {
+        return None;
+    };
+    if !matches!(fun.kind, E::Path(_))
+        || !tcx.is_diagnostic_item(rustc_span::sym::slice_from_raw_parts, id)
+    {
+        return None;
+    }
+    let E::Cast(ptr, _) = pointer.kind else {
+        return None;
+    };
+    let E::MethodCall(_, source, [], _) = ptr.kind else {
+        return None;
+    };
+    let input = local_path_binding(&check, source)?;
+    if !body.params.iter().any(|p| {
+        matches!(p.pat.kind,
+        hir::PatKind::Binding(hir::BindingMode::NONE, binding, _, None) if binding == input)
+    }) || !inherent_slice_method(tcx, check.type_dependent_def_id(ptr.hir_id)?, &["as_ptr"])
+    {
+        return None;
+    }
+    let ty::Ref(_, slice, Mutability::Not) = *check.expr_ty(source).kind() else {
+        return None;
+    };
+    let ty::Slice(src) = *slice.kind() else {
+        return None;
+    };
+    let ty::Slice(dst) = *check.expr_ty(call).peel_refs().kind() else {
+        return None;
+    };
+    if !matches!(*check.expr_ty(pointer).kind(), ty::RawPtr(t, Mutability::Not) if t == dst)
+        || !tcx.type_is_copy_modulo_regions(env, src)
+        || !tcx.type_is_copy_modulo_regions(env, dst)
+    {
+        return None;
+    }
+
+    let size = match block.stmts {
+        [] => length,
+        [stmt] => {
+            let hir::StmtKind::Let(local) = stmt.kind else {
+                return None;
+            };
+            let hir::PatKind::Binding(hir::BindingMode::NONE, id, _, None) = local.pat.kind else {
+                return None;
+            };
+            if local_path_binding(&check, length)? != id {
+                return None;
+            }
+            local.init?
+        }
+        _ => return None,
+    };
+    let E::Binary(op, len, width) = strip_trivial_hir(size).kind else {
+        return None;
+    };
+    let E::MethodCall(_, receiver, [], _) = len.kind else {
+        return None;
+    };
+    let E::Lit(lit) = width.kind else { return None };
+    let rustc_ast::LitKind::Int(n, _) = lit.node else {
+        return None;
+    };
+    if local_path_binding(&check, receiver)? != input
+        || !inherent_slice_method(tcx, check.type_dependent_def_id(len.hir_id)?, &["len"])
+    {
+        return None;
+    }
+    let (wrapper, element, pack) = match op.node {
+        hir::BinOpKind::Div => (dst, src, true),
+        hir::BinOpKind::Mul => (src, dst, false),
+        _ => return None,
+    };
+    let layout = transparent_array(tcx, wrapper)?;
+    if layout.element != element || n.get() != u128::from(layout.width) {
+        return None;
+    }
+    Some(ArrayRegroup {
+        call: call.hir_id,
+        source,
+        length,
+        layout,
+        pack,
+    })
+}
+
+pub(crate) fn returns_regrouped_slice<'tcx>(tcx: TyCtxt<'tcx>, key: Key<'tcx>) -> bool {
+    // A caller returning this value cannot declare a borrowed result
+    // either. Follow direct forwarding calls, including resolved trait
+    // methods, and stop on recursive or external definitions.
+    let mut current = key;
+    let mut visited = std::collections::HashSet::new();
+    let env = ty::TypingEnv::post_analysis(tcx, key.id);
+    while visited.insert(current.id) && current.id.is_local() {
+        if array_regroup(tcx, current, env).is_some() {
+            return true;
+        }
+        let Some(body) = tcx.hir_maybe_body_owned_by(current.id.expect_local()) else {
+            break;
+        };
+        let check = super::Checked {
+            tcx,
+            raw: tcx.typeck_body(body.id()),
+            args: current.args,
+        };
+        let E::Block(block, _) = body.value.kind else {
+            break;
+        };
+        let Some(tail) = block.expr.map(strip_trivial_hir) else {
+            break;
+        };
+        let (mut id, mut args) = match tail.kind {
+            E::Call(fun, _) => {
+                let ty::FnDef(id, args) = *check.expr_ty(fun).kind() else {
+                    break;
+                };
+                (id, args.skip_binder())
+            }
+            E::MethodCall(..) => {
+                let Some(id) = check.type_dependent_def_id(tail.hir_id) else {
+                    break;
+                };
+                (id, check.node_args(tail.hir_id))
+            }
+            _ => break,
+        };
+        if tcx.trait_of_assoc(id).is_some() {
+            let Ok(Some(instance)) = ty::Instance::try_resolve(tcx, env, id, args) else {
+                break;
+            };
+            id = instance.def_id();
+            args = instance.args;
+        }
+        current = Key {
+            id,
+            args: Some(args),
+            array_views: 0,
+        };
+    }
+    false
+}
+
 impl<'a, 'tcx> Lower<'a, 'tcx> {
+    pub(super) fn regrouped_slice_return(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let Some(group) = array_regroup(
+            self.tcx,
+            self.key,
+            ty::TypingEnv::post_analysis(self.tcx, self.id),
+        ) else {
+            return Ok(None);
+        };
+        if strip_trivial_hir(expr).hir_id != group.call {
+            return Ok(None);
+        }
+        let src = self.expr(group.source)?;
+        let len = self.expr(group.length)?;
+        let result = self.unique_local("baRegrouped".into());
+        let index = self.unique_local("baRegroupIndex".into());
+        let layout = group.layout;
+        let field = ident(layout.field);
+        let width = layout.width;
+        let limit = self.unique_local("baRegroupLength".into());
+        let push = if group.pack {
+            let wrapper = self.ty(layout.wrapper)?;
+            let values = (0..width)
+                .map(|offset| format!("{src}[{index} * {width} + {offset}]"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{result}.push({wrapper} {{ {field}: [{values}] }})")
+        } else {
+            format!("{result}.push({src}[{index} / {width}].{field}[{index} % {width}].clone())")
+        };
+        let output = &self.program.functions[&self.key].output;
+        Ok(Some(block(&[
+            format!("let {limit}: u64 = {len}"),
+            format!("let {result}: {output} = []"),
+            format!("let {index}: u64 = 0"),
+            format!(
+                "while {index} < {limit} {}",
+                block(&[push, format!("{index} = {index} + 1")])
+            ),
+            result,
+        ])))
+    }
+
     // Recognize `*(slice.as_ptr() as *const Wrapper)` by its memory
     // operation, not by any enclosing function. The inherent slice method,
     // both raw-pointer mutabilities and the transparent field layout carry

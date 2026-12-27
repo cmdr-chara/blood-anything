@@ -17,6 +17,7 @@ mod text;
 mod thread_local;
 mod traits;
 mod transparent;
+pub(crate) use transparent::returns_regrouped_slice;
 mod wide;
 mod wide_division;
 
@@ -8912,6 +8913,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             return Ok(result);
         }
         if let Some(result) = self.mutable_unit_return(expr)? {
+            return Ok(result);
+        }
+        if self.program.functions[&self.key].snapshot_borrows
+            && let Some(result) = self.regrouped_slice_return(expr)?
+        {
             return Ok(result);
         }
         let result = self.direct_value(expr)?;
