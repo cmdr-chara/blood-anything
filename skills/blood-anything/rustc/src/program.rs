@@ -6552,7 +6552,15 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     // independent lengths that can specialize the same function.
     let mut depths = vec![0usize; ids.len()];
     let mut cursor = 0;
-    let mut seed_map: HashMap<Key, Vec<ty::TraitRef<'_>>> = HashMap::new();
+    // Blood cannot declare a generic method on an iterator witness.
+    // Carry the full fold substitution through the same edges as rustc traits.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Witness {
+        Trait(DefId),
+        Fold,
+    }
+    type Requirement<'tcx> = (Witness, ty::GenericArgsRef<'tcx>);
+    let mut seed_map: HashMap<Key, Vec<Requirement<'_>>> = HashMap::new();
     let mut edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
     while cursor < ids.len() {
         let id = ids[cursor];
@@ -6650,7 +6658,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         let propagated_refs: Vec<ty::TraitRef<'_>> = lower.propagated_refs.borrow().clone();
         let propagation_edges: Vec<(DefId, ty::GenericArgsRef<'_>)> =
             lower.propagation_edges.borrow().clone();
-        seed_map.entry(id).or_default().extend(propagated_refs);
+        let seeds = seed_map.entry(id).or_default();
+        seeds.extend(propagated_refs.into_iter().map(|r| (Witness::Trait(r.def_id), r.args)));
+        seeds.extend(lower.fold_witnesses.into_iter().map(|args| (Witness::Fold, args)));
         for (target, args) in propagation_edges {
             edge_list.push((id, Key::original(target), args));
         }
@@ -6732,7 +6742,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     // SCCs included). The proofs compose because rustc typechecked the whole
     // crate: every caller satisfies the callee's Rust-level bounds, so any
     // fact provable in the callee stays provable in the caller.
-    let mut requirements: HashMap<Key, Vec<ty::TraitRef<'_>>> = HashMap::new();
+    let mut requirements: HashMap<Key, Vec<Requirement<'_>>> = HashMap::new();
     for (key, refs) in seed_map {
         let entry = requirements.entry(key).or_default();
         for reference in refs {
@@ -6748,14 +6758,15 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let Some(callee_requirements) = requirements.get(callee).cloned() else {
                 continue;
             };
-            for requirement in callee_requirements {
+            for (kind, requirement) in callee_requirements {
                 let instantiated = ty::EarlyBinder::bind(tcx, requirement)
                     .instantiate(tcx, args)
                     .skip_normalization();
-                if !instantiated.self_ty().has_non_region_param() {
+                if matches!(kind, Witness::Trait(_)) && !instantiated.type_at(0).has_non_region_param() {
                     continue;
                 }
                 let entry = requirements.entry(*caller).or_default();
+                let instantiated = (kind, instantiated);
                 if !entry.contains(&instantiated) {
                     entry.push(instantiated);
                     changed = true;
@@ -6792,11 +6803,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     .to_string()
             })
             .collect();
-        for requirement in refs {
-            let self_ty = requirement.self_ty();
+        for &(kind, args) in refs {
+            let self_ty = args.type_at(0);
             // A concrete self type needs no propagation: the witness is
             // resolved against the concrete implementations of the program.
             if !self_ty.has_non_region_param() {
+                // A concrete call must use the selected Rust body. There is
+                // no blanket Blood fold implementation for arbitrary types.
+                if kind == Witness::Fold {
+                    unwritable.insert(*key);
+                }
                 continue;
             }
             let owner = match self_ty.kind() {
@@ -6813,14 +6829,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 }
                 _ => None,
             };
-            let tr = requirement.def_id;
             let mut writable = owner
                 .as_ref()
                 .is_some_and(|name| heads.iter().any(|head| head == name));
-            let mut bound = trait_name(tcx, tr);
-            if writable && encodes_trait_type_parameters(tcx, tr) {
+            let (mut bound, parameterized) = match kind {
+                Witness::Trait(tr) => (trait_name(tcx, tr), encodes_trait_type_parameters(tcx, tr)),
+                Witness::Fold => ("BaIteratorFold".to_string(), true),
+            };
+            if writable && parameterized {
                 let mut arguments = Vec::new();
-                for arg in requirement.args.iter().skip(1) {
+                for arg in args.iter().skip(1) {
                     if arg.as_region().is_some() {
                         continue;
                     }

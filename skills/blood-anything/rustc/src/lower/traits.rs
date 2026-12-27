@@ -1299,12 +1299,81 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    // The iterator may override fold, even when next is also available.
+    // Dispatch on its actual type and pass the callback itself exactly once.
+    fn forward_fold(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        init: &'tcx Expr<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Option<Code> {
+        let tcx = self.tcx;
+        let site = self.check.node_args(expr.hir_id);
+        let iterator = self.check.expr_ty(receiver);
+        let accumulator = self.check.expr_ty(init);
+        let ty::Param(f) = self.check.expr_ty(callback).kind() else {
+            return None;
+        };
+        let callable = self.program.functions[&self.key].callables.get(&f.index)?;
+        let into_iter = matches!(receiver.kind, E::MethodCall(_, input, [], _)
+            if self.expr_local(input).is_some()
+                && self.check.type_dependent_def_id(receiver.hir_id)
+                    .and_then(|method| tcx.trait_of_assoc(method))
+                    .is_some_and(|owner| tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, owner)));
+        if self.key.args.is_some()
+            || !(self.local_field_place(receiver) || into_iter)
+            || !matches!(iterator.kind(), ty::Param(_) | ty::Alias(..))
+            || !matches!(accumulator.kind(), ty::Param(_))
+            || site.type_at(0) != iterator
+            || site.type_at(1) != accumulator
+            || site.type_at(2) != self.check.expr_ty(callback)
+            || callable.moves != [true, true]
+            || !self.check.expr_adjustments(receiver).is_empty()
+            || !self.check.expr_adjustments(init).is_empty()
+            || !self.check.expr_adjustments(callback).is_empty()
+            || self.expr_local(init).is_none()
+            || self.expr_local(callback).is_none()
+            || self.program.types.is_copy(iterator)
+        {
+            return None;
+        }
+        let item = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)?;
+        let projected = Ty::new_projection(tcx, ty::IsRigid::No, item, [iterator]);
+        let item = tcx.try_normalize_erasing_regions(
+            ty::TypingEnv::post_analysis(tcx, self.id),
+            ty::Unnormalized::new_wip(projected),
+        ).ok()?;
+        if !matches!(item.kind(), ty::Param(_) | ty::Alias(..)) {
+            return None;
+        }
+        let witness = tcx.mk_args(&[iterator.into(), item.into(), accumulator.into()]);
+        self.fold_witnesses.push(witness);
+        self.program.types.witness_declarations.borrow_mut().insert(
+            "BaIteratorFold".into(),
+            "pub trait BaIteratorFold<A, B> {\n    fn fold(move iter: Self, move init: B, f: (move B, move A) -> B) -> B\n}".into(),
+        );
+        Some((|| {
+            let owner = self.ty(iterator)?;
+            let source = self.value(receiver)?;
+            let init = self.value(init)?;
+            let f = self.expr(callback)?;
+            Ok(format!("BaIteratorFold.fold<{owner}>(move {source}, move {init}, {f})"))
+        })())
+    }
+
     pub(super) fn trait_operation(&mut self, e: &'tcx Expr<'tcx>, capture: bool) -> Option<Code> {
         let E::MethodCall(_, receiver, args, _) = e.kind else {
             return None;
         };
         let method = self.check.type_dependent_def_id(e.hir_id)?;
         let receiver_ty = self.check.expr_ty(receiver);
+        if let [init, callback] = args
+            && self.iterator_method(e, "fold")
+            && let Some(code) = self.forward_fold(e, receiver, init, callback)
+        {
+            return Some(code);
+        }
         // A projected trait argument can remain generic even when rustc
         // has selected the concrete impl. Let ordinary method lowering
         // invoke that impl with the resolved method arguments.

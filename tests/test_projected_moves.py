@@ -754,6 +754,132 @@ test "consume the declared input even when caller indices differ" {
 """
 
 
+FORWARD_FOLD = """
+pub trait Drain: Sized {
+    type Iter: Iterator<Item = Self>;
+}
+pub struct Token {
+    pub n: u32,
+}
+pub struct Feed {
+    pub n: u32,
+}
+pub struct Slot<T: Drain> {
+    pub iter: T::Iter,
+}
+impl Drain for Token {
+    type Iter = Feed;
+}
+impl Iterator for Feed {
+    type Item = Token;
+    fn next(&mut self) -> Option<Token> {
+        None
+    }
+    fn fold<B, F>(self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, Token) -> B,
+    {
+        let next = f(init, Token { n: self.n });
+        f(next, Token { n: 5 })
+    }
+}
+pub fn drain<T: Drain, B, F>(x: Slot<T>, init: B, f: F) -> B
+where
+    F: FnMut(B, T) -> B,
+{
+    x.iter.fold(init, f)
+}
+pub fn relay<B, T: Drain, F>(x: Slot<T>, init: B, mut f: F, head: T) -> B
+where
+    F: FnMut(B, T) -> B,
+{
+    let acc = f(init, head);
+    drain(x, acc, f)
+}
+pub struct Guard {
+    pub n: u32,
+}
+impl Drop for Guard {
+    fn drop(&mut self) {
+        panic!()
+    }
+}
+pub fn opaque(x: Slot<Token>) -> u32 {
+    drain(x, 1, |n, _| n + 1)
+}
+pub fn drops(x: Slot<Token>, init: Guard) -> Guard {
+    drain(x, init, |g, _| g)
+}
+pub struct Numbers;
+impl Drain for u32 {
+    type Iter = Numbers;
+}
+impl Iterator for Numbers {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        None
+    }
+    fn fold<B, F>(self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, u32) -> B,
+    {
+        f(init, 5)
+    }
+}
+pub fn specialized<T: Drain>(x: Slot<T>, init: u32) -> u32 {
+    x.iter.fold(init, |n, _| n + 1)
+}
+pub fn after(init: u32) -> u32 {
+    specialized::<u32>(Slot { iter: Numbers }, init) + init
+}
+"""
+
+FORWARD_FOLD_ORACLE = """
+fn main() {
+    let slot = || Slot::<Token> { iter: Feed { n:4 } };
+    assert_eq!(slot().iter.next().is_none(), true);
+    let start = Token { n:1 };
+    let result = drain(slot(), start, |a,b| Token { n:a.n*10+b.n });
+    assert_eq!(result.n,145);
+    let mut c = 0u32;
+    let result = relay(slot(), Token { n:1 }, |a,b| {
+        c += 1;
+        Token { n: a.n*10+b.n+c }
+    }, Token { n:2 });
+    assert_eq!(result.n,1368);
+    assert_eq!(c,3);
+    assert_eq!(specialized::<u32>(Slot { iter:Numbers },1),2);
+    assert_eq!(specialized::<u32>(Slot { iter:Numbers },2),3);
+    assert_eq!(after(3),7);
+    assert_eq!(opaque(slot()),3);
+    assert!(std::panic::catch_unwind(|| drop(drops(slot(), Guard { n:4 }))).is_err());
+}
+"""
+
+FORWARD_FOLD_DIRECT = """
+namespace baport
+impl BaIteratorFold<Token, Token> for Feed {
+    fn fold(move iter: Feed, move init: Token, f: (move Token, move Token) -> Token) -> Token {
+        Feed_fold<Token>(move iter, move init, f)
+    }
+}
+fn step(move a: Token, move b: Token) -> Token { Token { n: a.n * 10 + b.n } }
+test "dispatch to fold" {
+    let x = Slot<Token, Feed> { iter: Feed { n: 4 } }
+    assert drain<Feed, Token, Token>(move x, move Token { n: 1 }, step).n == 145
+    let y = Slot<Token, Feed> { iter: Feed { n: 4 } }
+    let c = 0u32
+    assert relay<Token, Feed, Token>(move y, move Token { n: 1 }, { (move a: Token, move b: Token) -> Token => { c += 1; Token { n: a.n * 10 + b.n + c } } }, move Token { n: 2 }).n == 1368
+    assert c == 3
+    let z = Slot<u32, Numbers> { iter: Numbers {} }
+    assert specialized<Numbers, u32>(move z, 1) == 2
+    let w = Slot<u32, Numbers> { iter: Numbers {} }
+    assert specialized__u32(move w, 2) == 3
+    assert after(3) == 7
+}
+"""
+
+
 @unittest.skipUnless(
     shutil.which("rustup") and shutil.which("blood")
     and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
@@ -837,6 +963,12 @@ class ProjectedMoves(unittest.TestCase):
         self.assertIn("fn state_from_Input(move arg0: Input) -> Self_State", generated)
         self.assertRegex(generated, r"// TODO other .*generic trait operation argument")
         self.assertRegex(generated, r"// TODO drop_input .*Guard")
+
+    def test_forward_fold_keeps_the_override_and_mutable_callback(self):
+        generated = self.compare(FORWARD_FOLD, FORWARD_FOLD_ORACLE, FORWARD_FOLD_DIRECT, 1)
+        self.assertIn("BaIteratorFold.fold<T_Iter>(move x.iter, move init, f)", generated)
+        self.assertRegex(generated, r"// TODO opaque .*propagated trait requirement")
+        self.assertRegex(generated, r"// TODO drops .*Guard")
 
     def test_borrow_mut_dispatches_once_and_keeps_the_subslice(self):
         generated = self.compare(LOANS, LOAN_ORACLE, LOAN_DIRECT, 1)
