@@ -5457,6 +5457,49 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
+    // A newly owned RefCell has no outstanding loans. Use the structural
+    // layout already emitted for external records, checking the flag and
+    // payload by rustc identity before constructing either field.
+    fn owned_refcell(&mut self, cell: Ty<'tcx>, value: &'tcx Expr<'tcx>) -> Code {
+        let tcx = self.tcx;
+        let ty::Adt(def, args) = *cell.kind() else {
+            return Err("RefCell type".into());
+        };
+        let payload = args.type_at(0);
+        if self.program.types.borrowed(payload) || self.check.expr_ty(value) != payload {
+            return Err("RefCell payload".into());
+        }
+        let fields = &def.non_enum_variant().fields;
+        let [flag, data] = fields.raw.as_slice() else {
+            return Err("RefCell layout".into());
+        };
+        let ty::Adt(storage, inner) = *data.ty(tcx, args).skip_normalization().kind() else {
+            return Err("RefCell storage".into());
+        };
+        if !matches!(*flag.ty(tcx, args).skip_normalization().kind(), ty::Adt(d, a)
+                if tcx.is_diagnostic_item(sym::Cell, d.did()) && a.type_at(0) == tcx.types.isize)
+            || !tcx.is_lang_item(storage.did(), LangItem::UnsafeCell)
+            || inner.type_at(0) != payload
+        {
+            return Err("unsupported RefCell layout".into());
+        }
+        let [entry] = storage.non_enum_variant().fields.raw.as_slice() else {
+            return Err("UnsafeCell layout".into());
+        };
+        if entry.ty(tcx, inner).skip_normalization() != payload {
+            return Err("UnsafeCell payload".into());
+        }
+        Ok(format!(
+            "{} {{ {}: 0, {}: {} {{ {}: {} }} }}",
+            self.ty(cell)?,
+            ident(flag.name),
+            ident(data.name),
+            self.ty(data.ty(tcx, args).skip_normalization())?,
+            ident(entry.name),
+            self.value(value)?
+        ))
+    }
+
     // A one-argument constructor whose body is only an adaptor struct with
     // `None` fields and `argument.into_iter()` fields can be specialized at a
     // call site whose input is already an Iterator. Rust's blanket
@@ -7486,11 +7529,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && tcx.trait_of_assoc(id).is_none()
                 && let Some(owner) = tcx.impl_of_assoc(id)
                 && tcx.type_of(owner).skip_binder().ty_adt_def() == Some(*def)
-                && self.program.types.shared_handle_data(self.check.expr_ty(e))
             {
-                // The handle itself is erased only for inert data. Move the
-                // argument exactly once into the shared snapshot.
-                return self.value(arg);
+                if tcx.is_diagnostic_item(sym::RefCell, def.did()) {
+                    return self.owned_refcell(self.check.expr_ty(e), arg);
+                }
+                if self.program.types.shared_handle_data(self.check.expr_ty(e)) {
+                    // The handle itself is erased only for inert data. Move the
+                    // argument exactly once into the shared snapshot.
+                    return self.value(arg);
+                }
             }
             if def.is_box()
                 && tcx.crate_name(id.krate).as_str() == "alloc"
@@ -9081,6 +9128,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("Vec::retain capture".into());
             }
         }
+        if self.program.types.vec_into_iter(element) && !self.program.types.borrowed(element) {
+            return self.retain_cursors(receiver, callback, closure);
+        }
         if !self.program.types.cloneable_data(element) || self.program.types.borrowed(element) {
             return Err("Vec::retain element".into());
         }
@@ -10261,6 +10311,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         let ty = self.check.expr_ty(receiver).peel_refs();
         let output = self.check.expr_ty(e);
+        if let Some(code) = self.indexed_cursor(e, receiver, name, arg, default)? {
+            return Ok(code);
+        }
         // get_mut(i).and_then(Option::take) consumes the loan immediately.
         // Replace the actual slot once, without materializing a mutable reference.
         if name == "and_then"

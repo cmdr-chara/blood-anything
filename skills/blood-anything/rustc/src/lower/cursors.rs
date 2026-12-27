@@ -1,5 +1,7 @@
-use super::{Lower, block, with_setup};
-use hir::{Expr, ExprKind};
+use super::{Code, Lower, block, literal_condition, with_setup};
+use crate::program::{local_path_binding, strip_trivial_hir};
+use hir::{BinOpKind, Expr, ExprKind as E, PatKind, StmtKind};
+use rustc_ast::LitKind;
 use rustc_middle::ty::{self, Ty};
 
 fn shared_ref_to<'tcx>(part: Ty<'tcx>, target: Ty<'tcx>) -> bool {
@@ -13,7 +15,250 @@ fn pair_shape<'tcx>(item: Ty<'tcx>) -> Option<(Ty<'tcx>, Ty<'tcx>)> {
     (fields.len() == 2).then(|| (fields[0], fields[1]))
 }
 
+fn cursor_binding(body: &hir::Body<'_>) -> Option<hir::HirId> {
+    let [param] = body.params else {
+        return None;
+    };
+    match param.pat.kind {
+        PatKind::Binding(hir::BindingMode::NONE, key, _, None) => Some(key),
+        _ => None,
+    }
+}
+
 impl<'a, 'tcx> Lower<'a, 'tcx> {
+    // Keep both kinds of short-lived slice loans at the original index.
+    // The closure cannot stash the reference or redirect it to another slot.
+    pub(super) fn indexed_cursor(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        name: &str,
+        arg: &'tcx Expr<'tcx>,
+        default: Option<&'tcx Expr<'tcx>>,
+    ) -> Result<Option<String>, String> {
+        let (E::MethodCall(_, target, [index], _), E::Closure(closure)) = (receiver.kind, arg.kind)
+        else {
+            return Ok(None);
+        };
+        let Some(get) = self.check.type_dependent_def_id(receiver.hir_id) else {
+            return Ok(None);
+        };
+        let element = match self.check.expr_ty(target).peel_refs().kind() {
+            ty::Array(t, _) => *t,
+            // Blood treats the result of removal through a slice view as
+            // borrowed from that view. Only observe such cursors in place.
+            ty::Slice(t) if name == "map_or" => *t,
+            ty::Adt(def, args)
+                if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                    && self.program.types.global_allocator(args) =>
+            {
+                args.type_at(0)
+            }
+            _ => return Ok(None),
+        };
+        if !self.program.types.vec_into_iter(element)
+            || self.program.types.borrowed(element)
+            || !self.check.expr_ty(index).is_usize()
+            || !self.local_field_place(target)
+            || !self.tcx.closure_captures(closure.def_id).is_empty()
+        {
+            return Ok(None);
+        }
+        let body = self.tcx.hir_body(closure.body);
+        let Some(key) = cursor_binding(body) else {
+            return Ok(None);
+        };
+        let operation = strip_trivial_hir(body.value);
+        let mut lines = Vec::new();
+        let source = match name {
+            "and_then"
+                if self.inherent_slice_method(get, &["get_mut"])
+                    && let E::MethodCall(_, cursor, [], _) = operation.kind
+                    && local_path_binding(&self.check, cursor) == Some(key)
+                    && self
+                        .check
+                        .type_dependent_def_id(operation.hir_id)
+                        .is_some_and(|id| {
+                            self.tcx.is_lang_item(id, crate::LangItem::IteratorNext)
+                        }) =>
+            {
+                self.exclusive_place(target, &mut lines)?
+                    .ok_or("cursor loan")?
+            }
+            "map_or"
+                if self.inherent_slice_method(get, &["get"])
+                    && self.cursor_observation(operation, key) =>
+            {
+                self.collection(target, true, &mut lines)?
+            }
+            _ => return Ok(None),
+        };
+        let n = e.hir_id.local_id.as_u32();
+        let at = self.unique_local(format!("baAt{n}"));
+        lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
+        let ty = self.ty(self.check.expr_ty(e))?;
+        let missing = if let Some(value) = default {
+            let fallback = self.unique_local(format!("baDefault{n}"));
+            lines.push(format!("let {fallback}: {ty} = {}", self.expr(value)?));
+            fallback
+        } else {
+            format!("{ty}.None")
+        };
+        let present = self.closure(arg, &[&format!("{source}[{at}]")], &mut lines)?;
+        lines.push(format!(
+            "if {at} < {source}.len() {{ {present} }} else {{ {missing} }}"
+        ));
+        Ok(Some(block(&lines)))
+    }
+
+    fn cursor_len(&self, e: &Expr<'tcx>, key: hir::HirId) -> bool {
+        let E::MethodCall(_, cursor, [], _) = e.kind else {
+            return false;
+        };
+        local_path_binding(&self.check, cursor) == Some(key)
+            && self
+                .check
+                .type_dependent_def_id(e.hir_id)
+                .is_some_and(|id| {
+                    self.tcx.item_name(id).as_str() == "len"
+                        && self
+                            .tcx
+                            .trait_of_assoc(id)
+                            .is_some_and(|owner| self.exact_size_trait(owner))
+                })
+    }
+
+    fn exact_size_trait(&self, owner: hir::def_id::DefId) -> bool {
+        self.tcx
+            .lang_items()
+            .get(crate::LangItem::Iterator)
+            .is_some_and(|iterator| iterator.krate == owner.krate)
+            && self.tcx.item_name(owner).as_str() == "ExactSizeIterator"
+    }
+
+    fn cursor_observation(&self, e: &Expr<'tcx>, key: hir::HirId) -> bool {
+        match e.kind {
+            E::Binary(op, lhs, rhs) if op.node.is_comparison() => {
+                self.cursor_len(lhs, key) && matches!(rhs.kind, E::Lit(_))
+            }
+            _ => self.cursor_len(e, key),
+        }
+    }
+
+    // Rejected cursors must be empty, even for an opaque associated item
+    // with drop glue. A check of "empty || keep" immediately before returning
+    // the same primitive comparison proves this on every normal path.
+    fn keeps_live_cursors(&self, body: &hir::Body<'tcx>, key: hir::HirId) -> bool {
+        let E::Block(block, None) = body.value.kind else {
+            return false;
+        };
+        let (Some(keep), [effects @ .., last]) = (block.expr, block.stmts) else {
+            return false;
+        };
+        for stmt in effects {
+            let StmtKind::Semi(effect) = stmt.kind else {
+                return false;
+            };
+            if !matches!(effect.kind, E::AssignOp(op, x, y)
+                if op.node.as_str() == "+=" && self.check.expr_ty(x).is_integral()
+                && self.check.type_dependent_def_id(effect.hir_id).is_none()
+                && matches!(x.kind, E::Path(_)) && matches!(y.kind, E::Lit(_)))
+            {
+                return false;
+            }
+        }
+        let StmtKind::Semi(mut assertion) = last.kind else {
+            return false;
+        };
+        // An inactive cfg!(debug_assertions) does not establish a fact.
+        while let E::If(enabled, then, None) = assertion.kind
+            && literal_condition(enabled) == Some(true)
+            && let E::Block(block, None) = then.kind
+            && let [stmt] = block.stmts
+            && block.expr.is_none()
+            && let StmtKind::Semi(inner) = stmt.kind
+        {
+            assertion = inner;
+        }
+        let E::If(condition, panic, None) = assertion.kind else {
+            return false;
+        };
+        let E::Unary(hir::UnOp::Not, check) = strip_trivial_hir(condition).kind else {
+            return false;
+        };
+        let E::Binary(or, empty, predicate) = check.kind else {
+            return false;
+        };
+        let Some(comparison) = self.integer_comparison(keep) else {
+            return false;
+        };
+        if or.node != BinOpKind::Or || self.integer_comparison(predicate) != Some(comparison) {
+            return false;
+        }
+        let E::Call(fun, [message]) = strip_trivial_hir(panic).kind else {
+            return false;
+        };
+        let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+            return false;
+        };
+        if !self.tcx.is_lang_item(id, crate::LangItem::Panic) || !matches!(message.kind, E::Lit(_))
+        {
+            return false;
+        }
+        let E::Binary(eq, len, zero) = empty.kind else {
+            return false;
+        };
+        eq.node == BinOpKind::Eq
+            && self.cursor_len(len, key)
+            && matches!(zero.kind, E::Lit(lit) if matches!(lit.node, LitKind::Int(n, _) if n.get() == 0))
+    }
+
+    fn integer_comparison(&self, e: &Expr<'tcx>) -> Option<(BinOpKind, hir::HirId, hir::HirId)> {
+        let E::Binary(op, a, b) = e.kind else {
+            return None;
+        };
+        if !op.node.is_comparison()
+            || !self.check.expr_ty(a).is_integral()
+            || self.check.expr_ty(a) != self.check.expr_ty(b)
+        {
+            return None;
+        }
+        Some((
+            op.node,
+            local_path_binding(&self.check, a)?,
+            local_path_binding(&self.check, b)?,
+        ))
+    }
+
+    pub(super) fn retain_cursors(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+        closure: &'tcx hir::Closure<'tcx>,
+    ) -> Code {
+        let body = self.tcx.hir_body(closure.body);
+        if !self.local_field_place(receiver)
+            || !cursor_binding(body).is_some_and(|key| self.keeps_live_cursors(body, key))
+        {
+            return Err("unproven cursor removal".into());
+        }
+        let mut lines = Vec::new();
+        let place = self
+            .exclusive_place(receiver, &mut lines)?
+            .ok_or("cursor receiver")?;
+        let n = callback.hir_id.local_id.as_u32();
+        let at = self.unique_local(format!("baAt{n}"));
+        let gone = self.unique_local(format!("baGone{n}"));
+        let predicate = self.closure(callback, &[&format!("{place}[{at}]")], &mut lines)?;
+        // Commit each removal before the next check can panic. This leaves
+        // both the retained prefix and the untouched suffix in Rust order.
+        lines.push(format!("let {at}: u64 = 0"));
+        let step = block(&[format!(
+            "if {predicate} {{ {at} += 1 }} else {{ let {gone}: bool = (try {place}.remove({at})).is_ok() }}"
+        )]);
+        lines.push(format!("while {at} < {place}.len() {step}"));
+        Ok(block(&lines))
+    }
     // Construct the finite remaining-sequence representation of an ordered
     // B-tree cursor. Shared iteration snapshots immutable data; owning
     // iteration moves the backing sequence. Extraction consumes the temporary
@@ -156,12 +401,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             .is_some_and(|iterator| owner == iterator);
         let double_ended = self.tcx.crate_name(owner.krate).as_str() == "core"
             && self.tcx.item_name(owner).as_str() == "DoubleEndedIterator";
-        let exact_size = self.tcx.crate_name(owner.krate).as_str() == "core"
-            && self.tcx.item_name(owner).as_str() == "ExactSizeIterator";
         let expected = match name {
             "next" | "size_hint" => iterator,
             "next_back" => double_ended,
-            "len" => exact_size,
+            "len" => self.exact_size_trait(owner),
             _ => false,
         };
         if !expected {
@@ -189,7 +432,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 // Rust, so mutable `next` may consume it in place. Materialize
                 // that temporary once; places behind references still require
                 // write-through and are rejected above.
-                None if matches!(receiver.kind, ExprKind::Call(..) | ExprKind::MethodCall(..))
+                None if matches!(receiver.kind, E::Call(..) | E::MethodCall(..))
                     && !self.check.expr_ty(receiver).is_ref() =>
                 {
                     let temporary = self.unique_local(format!(
