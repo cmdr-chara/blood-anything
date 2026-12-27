@@ -87,7 +87,7 @@ impl Clone for CloneEffect {
         CloneEffect(self.0 + 1)
     }
 }
-pub fn debug_bad_clone(values: Vec<CloneEffect>) -> String {
+pub fn debug_without_clone(values: Vec<CloneEffect>) -> String {
     format!("{values:?}")
 }
 
@@ -231,6 +231,7 @@ fn main() {
     println!("{}", sample::debug_tree_forward());
     println!("{}", sample::debug_tree_method());
     println!("{}", sample::debug_manual_propagation(42));
+    println!("{}", sample::debug_without_clone(vec![sample::CloneEffect(2), sample::CloneEffect(255)]));
 }
 '''
 
@@ -560,7 +561,7 @@ test "read generic sequences through Debug" {{
             report = json.loads((port / "translation.json").read_text())
             blocked = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
             self.assertIn("debug_float", report["symbols"])
-            self.assertIsNotNone(blocked.get("debug_bad_clone"))
+            self.assertIn("debug_without_clone", report["symbols"])
             self.assertIsNotNone(blocked.get("debug_bad_interior"))
             self.assertIsNotNone(blocked.get("debug_bad_tree_cell"))
             self.assertIsNotNone(blocked.get("debug_bad_tree_clone"))
@@ -579,7 +580,7 @@ test "read generic sequences through Debug" {{
                 check=True,
             )
             oracle = subprocess.check_output([root / "runner"], text=True).splitlines()
-            self.assertEqual(len(oracle), 21)
+            self.assertEqual(len(oracle), 22)
 
             s = "a'\"" + "\\" + "\n\t\r\x00\x07é\u0301\u200d\u200b🦀"
             bs = blood_string(s)
@@ -621,6 +622,8 @@ test "read generic sequences through Debug" {{
             lines.insert(-2, f'    assert debug_tree_forward() == {blood_string(oracle[18])}')
             lines.insert(-2, f'    assert debug_tree_method() == {blood_string(oracle[19])}')
             lines.insert(-2, f'    assert debug_manual_propagation(42u32) == {blood_string(oracle[20])}')
+            lines.insert(-2, '    let values: Vec<CloneEffect> = [CloneEffect { field0: 2 }, CloneEffect { field0: 255 }]')
+            lines.insert(-2, f'    assert debug_without_clone(move values) == {blood_string(oracle[21])}')
             (port / "behavior.blood").write_text("\n".join(lines))
             subprocess.run(["blood", "check"], cwd=port, check=True)
 

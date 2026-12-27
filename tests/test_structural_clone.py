@@ -261,6 +261,72 @@ def check_and_native(port, root, test):
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class StructuralClone(unittest.TestCase):
+    def test_derived_copy_and_generic_clone_dispatch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "records.rs"
+            source.write_text(r'''
+#[derive(Copy)]
+pub struct Value(pub u8);
+impl Clone for Value {
+    fn clone(&self) -> Self { Value(self.0 + 9) }
+}
+#[derive(Clone, Copy)]
+pub struct Record { pub first: Value, pub second: Value }
+#[derive(Clone, Copy)]
+pub struct Generic<T>(pub T);
+pub fn copy_record(r: &Record) -> Record { r.clone() }
+pub fn copy_generic<T: Copy>(r: &Generic<T>) -> Generic<T> { r.clone() }
+pub fn forward<T: Copy>(r: &Generic<T>) -> Generic<T> { copy_generic(r) }
+pub fn concrete(r: &Generic<Value>) -> Generic<Value> { forward(r) }
+pub fn nested(r: &Option<Record>) -> Option<Record> { r.clone() }
+''')
+            oracle = root / "oracle.rs"
+            oracle.write_text(source.read_text() + r'''
+fn main() {
+    for byte in 0..=246 {
+        let r = Record { first: Value(byte), second: Value(246 - byte) };
+        let g = Generic(Value(byte));
+        let c = copy_record(&r);
+        let n = nested(&Some(r)).unwrap();
+        println!("{} {} {} {} {} {} {}", c.first.0, c.second.0, n.first.0, n.second.0,
+                 copy_generic(&g).0.0, forward(&g).0.0, concrete(&g).0.0);
+    }
+}
+''')
+            binary = root / "oracle"
+            subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", oracle, "-o", binary], check=True)
+            rows = subprocess.check_output([binary], text=True).splitlines()
+            self.assertEqual(len(rows), 247)
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            test = port / "record_clone_test.blood"
+            cases = []
+            for byte, row in enumerate(rows):
+                first, second, left, right, generic, forwarded, concrete = row.split()
+                cases.append(f'''test "record clone {byte}" {{
+    let r = Record {{ first: Value {{ field0: {byte} }}, second: Value {{ field0: {246-byte} }} }}
+    let c = copy_record(r)
+    assert c.first.field0 == {first}u8
+    assert c.second.field0 == {second}u8
+    let n = nested(Option<Record>.Some(r))
+    assert match n {{ .Some(v) => v.first.field0 == {left}u8 && v.second.field0 == {right}u8, _ => false }}
+    let g = Generic<Value> {{ field0: Value {{ field0: {byte} }} }}
+    assert copy_generic<Value>(g).field0.field0 == {generic}u8
+    assert copy_generic__Value(g).field0.field0 == {generic}u8
+    assert forward<Value>(g).field0.field0 == {forwarded}u8
+    assert forward__Value(g).field0.field0 == {forwarded}u8
+    assert concrete(g).field0.field0 == {concrete}u8
+    assert g.field0.field0 == {byte}u8
+}}''')
+            test.write_text("namespace baport\n" + "\n".join(cases) + "\n")
+            native, check = check_and_native(port, root, test)
+            self.assertEqual(check.returncode, 0, check.stdout[:1500] + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+            self.assertEqual(native.returncode, 0, native.stdout[:1500] + native.stderr[:1500])
+            self.assertIn("picked=247 executed=247 passed=247 failed=0 skipped=0 refused=0",
+                          native.stdout)
+
     def test_nested_option_array_custom_leaf_and_conservative_negatives(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

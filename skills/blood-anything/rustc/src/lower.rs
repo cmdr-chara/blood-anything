@@ -4520,7 +4520,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-        let by_view = matches!(element.kind(), ty::Param(_) | ty::Alias(..));
+        // A local record's Debug body receives a shared view. Resolve the
+        // implementation below and pass the indexed place directly, even
+        // when the record contains an iterator with an observable Clone.
+        let by_view = matches!(element.kind(), ty::Param(_) | ty::Alias(..))
+            || matches!(element.kind(), ty::Adt(def, _) if def.is_struct() && def.did().is_local());
         if !by_view
             && (!element.is_freeze(self.tcx, env)
                 || !self.program.types.cloneable_data(element)
@@ -4591,7 +4595,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         // type is the concrete one, whose implementation the dynamic
         // dispatch selects anyway.
         let ty = self.check.expr_ty(arg).peel_refs();
-        if matches!(ty.kind(), ty::Param(_))
+        if matches!(ty.kind(), ty::Param(_) | ty::Alias(..))
             || self.program.types.slice_iter_element(ty).is_some()
             || self.program.types.integer_range(ty)
             || self.program.types.shared_text(ty)
@@ -12754,6 +12758,13 @@ let {pair} = {value}[{at}].clone()
                 }) {
                     return Err("stored mutable borrow".into());
                 }
+                // A match inspects the tuple in place. In particular, derived
+                // equality matches two shared references to recursive values.
+                // Copying both trees on each descent changes its cost and can
+                // exhaust the stack before the first unequal variant.
+                let inspected = matches!(self.tcx.parent_hir_node(e.hir_id),
+                    hir::Node::Expr(parent) if matches!(parent.kind,
+                        E::Match(head, _, MatchSource::Normal) if head.hir_id == e.hir_id));
                 let values = xs
                     .iter()
                     .map(|x| {
@@ -12775,16 +12786,14 @@ let {pair} = {value}[{at}].clone()
                         } else {
                             value
                         };
-                        // A literal owns its items, and str items are read views.
-                        // So does a snapshot returned to the caller.
+                        let item_ty = self.check.expr_ty_adjusted(x);
+                        // Stored literals own their elements in Blood. A shared
+                        // borrow can only become a snapshot of inert data.
                         Ok(
                             if crate::types::shared_str(self.check.expr_ty(x))
-                                || (self.program.functions[&self.key].snapshot_text
-                                    || self.option_snapshot)
-                                    && self
-                                        .program
-                                        .types
-                                        .snapshot_ref(self.check.expr_ty_adjusted(x))
+                                || (!inspected
+                                    && self.program.types.snapshot_ref(item_ty)
+                                    && self.program.types.snapshot_cloneable_data(item_ty))
                             {
                                 format!("({value}).clone()")
                             } else {
