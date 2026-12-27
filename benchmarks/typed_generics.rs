@@ -6298,6 +6298,56 @@ fn regex_builders() {
         let (_, fields) = debug.split_once("syntaxc: Config { ").unwrap();
         fields.split_once(" }").unwrap().0.to_owned()
     }
+    fn meta_config(builder: &impl std::fmt::Debug) -> String {
+        let debug = format!("{builder:?}");
+        let (_, fields) = debug.split_once("metac: Config { ").unwrap();
+        fields.split_once(" }").unwrap().0.to_owned()
+    }
+    fn blood_config_value(value: &str) -> String {
+        value.replace("Some(", ".Some(").replace("None", ".None")
+    }
+    fn blood_meta_fields(fields: &str) -> Vec<(String, String)> {
+        fields
+            .split(", ")
+            .filter_map(|option| {
+                let (name, value) = option.split_once(": ")?;
+                (name != "pre").then(|| (name.to_owned(), blood_config_value(value)))
+            })
+            .collect()
+    }
+    {
+        let empty: [&str; 0] = [];
+        let empty_builder = regex::RegexSetBuilder::new(empty);
+        let debug = format!("{empty_builder:?}");
+        assert!(debug.contains("pats: []"));
+        let meta = meta_config(&empty_builder);
+        let meta_fields = blood_meta_fields(&meta);
+        let syntax = config(&empty_builder);
+        println!("test \"regex internal Builder default configuration\" {{");
+        println!("    let default_builder = builders__Builder_default()");
+        println!("    assert default_builder.pats.len() == 0u64");
+        println!(
+            "    let expected_meta = Ext_regex_automata__meta__ConfigView {{ {} }}",
+            meta_fields
+                .iter()
+                .map(|(name, value)| format!("{name}: {value}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        for (name, value) in &meta_fields {
+            if value == ".None" {
+                println!("    assert default_builder.metac.{name}.is_none()");
+            } else {
+                println!("    assert default_builder.metac.{name} == expected_meta.{name}");
+            }
+        }
+        println!("    let expected_syntax = Ext_regex_automata__util__syntax__Config {{ {syntax} }}");
+        for option in syntax.split(", ") {
+            let (name, _) = option.split_once(": ").unwrap();
+            println!("    assert default_builder.syntaxc.{name} == expected_syntax.{name}");
+        }
+        println!("}}");
+    }
     macro_rules! exercise {
         ($builder:expr, $prefix:literal, $view:literal) => {{
             let mut builder = $builder;
@@ -6340,6 +6390,29 @@ fn regex_builders() {
             }
             set!(nest_limit, 0);
             set!(nest_limit, u32::MAX);
+
+            let mut rust_left = $builder;
+            rust_left
+                .case_insensitive(true)
+                .multi_line(true)
+                .nest_limit(17);
+            let changed = config(&rust_left);
+            let rust_right = $builder;
+            let unchanged = config(&rust_right);
+            println!("    let left = {} {{ builder: BuilderView {{ pats: [\"a+\"], metac: {}, syntaxc: cfg }} }}", $view, regex_test_meta_config_expr());
+            println!("    let right = {} {{ builder: BuilderView {{ pats: [\"a+\"], metac: {}, syntaxc: cfg }} }}", $view, regex_test_meta_config_expr());
+            println!("    let independent_case = builders__{}_case_insensitive(mut left, true)", $prefix);
+            println!("    let independent_multi = builders__{}_multi_line(mut left, true)", $prefix);
+            println!("    let independent_nest = builders__{}_nest_limit(mut left, 17)", $prefix);
+            println!("    assert independent_case.len() == 1 && independent_multi.len() == 1 && independent_nest.len() == 1");
+            for option in changed.split(", ") {
+                let (name, _) = option.split_once(": ").unwrap();
+                println!("    assert left.builder.syntaxc.{name} == {value}", value = option.split_once(": ").unwrap().1);
+            }
+            for option in unchanged.split(", ") {
+                let (name, _) = option.split_once(": ").unwrap();
+                println!("    assert right.builder.syntaxc.{name} == {value}", value = option.split_once(": ").unwrap().1);
+            }
             println!("}}");
         }};
     }
