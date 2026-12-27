@@ -95,6 +95,37 @@ pub fn drain_generic<V: Ord + Copy>(values: Vec<V>) -> Vec<V> {
 pub fn drain_u8(values: Vec<u8>) -> Vec<u8> { drain_generic(values) }
 '''
 
+FROM_SOURCE = r'''
+use std::collections::BinaryHeap;
+
+pub fn drain_from(values: Vec<u8>) -> Vec<u8> {
+    let mut heap = BinaryHeap::from(values);
+    let mut out = Vec::new();
+    while let Some(value) = heap.pop() { out.push(value); }
+    out
+}
+pub fn drain_from_generic<V: Ord + Copy>(values: Vec<V>) -> Vec<V> {
+    let mut heap = BinaryHeap::from(values);
+    let mut out = Vec::new();
+    while let Some(value) = heap.pop() { out.push(value); }
+    out
+}
+pub fn drain_from_u8(values: Vec<u8>) -> Vec<u8> { drain_from_generic(values) }
+pub fn interleaved_from(values: Vec<u8>, extra: u8) -> Vec<u8> {
+    let mut heap = BinaryHeap::from(values);
+    heap.push(extra);
+    let mut out = Vec::new();
+    if let Some(first) = heap.pop() { out.push(first); }
+    heap.push(0);
+    while let Some(value) = heap.pop() { out.push(value); }
+    out
+}
+pub fn array_from() -> u8 {
+    let mut heap = BinaryHeap::from([3u8, 1, 4]);
+    heap.pop().unwrap()
+}
+'''
+
 REAL_SOURCE = r'''
 #[path=''' + json.dumps(str(CHECKOUT / "src/greedy/smallest_range.rs")) + r''']
 mod smallest_range;
@@ -188,6 +219,66 @@ fn main() {
     assert baport.drain_generic<u8>([3u8, 1u8, 4u8, 1u8, 5u8, 9u8, 2u8, 6u8, 5u8]) == [9u8, 6u8, 5u8, 5u8, 4u8, 3u8, 2u8, 1u8, 1u8]
     assert baport.drain_generic__u8([7u8, 7u8, 0u8, 2u8]) == [7u8, 7u8, 2u8, 0u8]
     assert baport.drain_u8([7u8, 7u8, 0u8, 2u8]) == [7u8, 7u8, 2u8, 0u8]
+}
+''',
+            )
+
+
+    def test_heap_from_vec_direct_generic_and_negative_array(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = root / "heap_from.rs"
+            fixture.write_text(FROM_SOURCE)
+            port = root / "heap-from-port"
+            self.translate(fixture, port)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["rust"]: item for item in report["functions"]}
+            self.assertIsNone(functions["drain_from"]["todo"])
+            self.assertIsNone(functions["drain_from_generic"]["todo"])
+            self.assertIsNone(functions["drain_from_u8"]["todo"])
+            self.assertIsNone(functions["interleaved_from"]["todo"])
+            self.assertIn("heap source", functions["array_from"]["todo"])
+
+            oracle = root / "oracle.rs"
+            oracle.write_text(FROM_SOURCE + r'''
+fn main() {
+    println!("{:?}", drain_from(vec![3, 1, 4, 1, 5, 9, 2, 6, 5]));
+    println!("{:?}", drain_from(Vec::<u8>::new()));
+    println!("{:?}", drain_from_generic::<u8>(vec![7, 7, 0, 2]));
+    println!("{:?}", interleaved_from(vec![3, 1, 4, 1, 5], 2));
+    println!("{:?}", interleaved_from(vec![3, 1, 4, 1, 5], 9));
+}
+''')
+            binary = root / "oracle-bin"
+            build = subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", "--edition", "2021", oracle, "-o", binary],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr)
+            rust = subprocess.run([binary], capture_output=True, text=True)
+            self.assertEqual(rust.returncode, 0, rust.stderr)
+            self.assertEqual(
+                rust.stdout.splitlines(),
+                [
+                    "[9, 6, 5, 5, 4, 3, 2, 1, 1]",
+                    "[]",
+                    "[7, 7, 2, 0]",
+                    "[5, 4, 3, 2, 1, 1, 0]",
+                    "[9, 5, 4, 3, 1, 1, 0]",
+                ],
+            )
+            self.native(
+                port,
+                "heap_from_test.blood",
+                '''test "heap from vec" {
+    assert baport.drain_from([3u8, 1u8, 4u8, 1u8, 5u8, 9u8, 2u8, 6u8, 5u8]) == [9u8, 6u8, 5u8, 5u8, 4u8, 3u8, 2u8, 1u8, 1u8]
+    assert baport.drain_from([]) == []
+    assert baport.drain_from_generic<u8>([7u8, 7u8, 0u8, 2u8]) == [7u8, 7u8, 2u8, 0u8]
+    assert baport.drain_from_generic__u8([7u8, 7u8, 0u8, 2u8]) == [7u8, 7u8, 2u8, 0u8]
+    assert baport.drain_from_u8([7u8, 7u8, 0u8, 2u8]) == [7u8, 7u8, 2u8, 0u8]
+    assert baport.interleaved_from([3u8, 1u8, 4u8, 1u8, 5u8], 2u8) == [5u8, 4u8, 3u8, 2u8, 1u8, 1u8, 0u8]
+    assert baport.interleaved_from([3u8, 1u8, 4u8, 1u8, 5u8], 9u8) == [9u8, 5u8, 4u8, 3u8, 1u8, 1u8, 0u8]
 }
 ''',
             )

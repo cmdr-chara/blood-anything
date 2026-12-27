@@ -7437,6 +7437,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(value);
         }
+        if let [source] = args
+            && tcx.item_name(id).as_str() == "from"
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::From, tr))
+            && self.structural_heap(self.check.expr_ty(e))
+        {
+            return self.heap_from_vec(e, source);
+        }
         // <String as From<&str>>::from is exactly a text copy, while
         // <String as From<char>>::from encodes exactly one Unicode scalar.
         // Both impls live in alloc and the call resolves to the trait method,
@@ -8639,6 +8648,68 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             _ => None,
         }
+    }
+
+    // Rebuild an owned vector exactly as alloc's BinaryHeap::from: scan the
+    // parents downward and sift each one down. The swaps are a move-for-move
+    // representation of std's hole rotation, so semantic-equal distinct values
+    // keep the same heap arrangement as Rust.
+    fn heap_from_vec(&mut self, e: &'tcx Expr<'tcx>, source: &'tcx Expr<'tcx>) -> Code {
+        let heap_ty = self.check.expr_ty(e);
+        let ty::Adt(_, heap_args) = heap_ty.kind() else {
+            return Err("heap element".into());
+        };
+        let element = heap_args.type_at(0);
+        let source_ty = self.check.expr_ty(source);
+        let ty::Adt(source_def, source_args) = source_ty.kind() else {
+            return Err("heap source".into());
+        };
+        if !self.tcx.is_diagnostic_item(sym::Vec, source_def.did())
+            || !self.program.types.global_allocator(source_args)
+            || source_args.type_at(0) != element
+        {
+            return Err("heap source".into());
+        }
+        let input = self.expr(source)?;
+        let input_ty = self.ty(source_ty)?;
+        let heap = self.ty(heap_ty)?;
+        let n = e.hir_id.local_id.as_u32();
+        let value = self.unique_local(format!("baHeapSource{n}"));
+        let result = self.unique_local(format!("baHeap{n}"));
+        let at = self.unique_local(format!("baHeapAt{n}"));
+        let current = self.unique_local(format!("baHeapCurrent{n}"));
+        let child = self.unique_local(format!("baHeapChild{n}"));
+        let len = self.unique_local(format!("baHeapLen{n}"));
+        let data = format!("{result}.data");
+        let sift = block(&[
+            format!("let {child} = {current} * 2u64 + 1u64"),
+            format!(
+                "if {child} + 1u64 < {len} && {} {{ {child} += 1u64 }}",
+                self.heap_ge(
+                    &format!("{data}[{child} + 1u64]"),
+                    element,
+                    &format!("{data}[{child}]"),
+                )
+                .ok_or("heap ordering")?
+            ),
+            format!(
+                "if {} {{ break }}",
+                self.heap_ge(&format!("{data}[{current}]"), element, &format!("{data}[{child}]"))
+                    .ok_or("heap ordering")?
+            ),
+            format!("{data}.swap({current}, {child})"),
+            format!("{current} = {child}"),
+        ]);
+        Ok(block(&[
+            format!("let {value}: {input_ty} = {input}"),
+            format!("let {result}: {heap} = {heap} {{ data: {value} }}"),
+            format!("let {len} = {data}.len()"),
+            format!("let {at} = {len} / 2u64"),
+            format!(
+                "while {at} > 0 {{\n    {at} -= 1u64\n    let {current} = {at}\n    while {current} < {len} / 2u64 {sift}\n}}"
+            ),
+            result,
+        ]))
     }
 
     fn heap_method(
