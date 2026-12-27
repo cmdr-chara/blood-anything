@@ -19,7 +19,7 @@ fn option_str(value: Option<&str>) -> String {
 use pz_anim::vars::equals_ignore_case;
 include!("action_events.rs");
 
-fn blood_events(events: &[(String, Option<String>)]) -> String {
+pub(crate) fn blood_events(events: &[(String, Option<String>)]) -> String {
     let values = events
         .iter()
         .map(|(name, state)| format!("({name:?}, {})", option_str(state.as_deref())))

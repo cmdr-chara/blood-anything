@@ -28,7 +28,7 @@ fn fields(body: &str) -> impl Iterator<Item = &str> {
 
 // Supply inert values for unrelated fields of the projected character.
 // The tests set all inputs read by the reset methods explicitly.
-fn initial_value(modules: &[String], ns: &str, ty: &str) -> String {
+pub(crate) fn initial_value(modules: &[String], ns: &str, ty: &str) -> String {
     match ty {
         "bool" => return "false".into(),
         "str" => return "\"\"".into(),
@@ -100,14 +100,19 @@ fn check_damage(tests: &mut String, name: &str, damage: FallDamage) {
     .unwrap();
 }
 
-pub fn generate(output: &Path) -> std::io::Result<()> {
-    let modules = fs::read_dir(output)?
+pub(crate) fn workspace_modules(output: &Path) -> std::io::Result<Vec<String>> {
+    let mut paths = fs::read_dir(output)?
         .map(|entry| entry.map(|e| e.path().join("mod.blood")))
         .collect::<std::io::Result<Vec<_>>>()?
         .into_iter()
         .filter(|path| path.is_file())
-        .map(fs::read_to_string)
-        .collect::<std::io::Result<Vec<_>>>()?;
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths.into_iter().map(fs::read_to_string).collect()
+}
+
+pub fn generate(output: &Path) -> std::io::Result<()> {
+    let modules = workspace_modules(output)?;
     let view = initial_value(&modules, "ba_pz_characters", "GameCharacterView");
     let mut damage = FallDamage {
         impact_iso_speed: 7.25,

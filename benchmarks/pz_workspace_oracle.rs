@@ -3651,6 +3651,7 @@ mod pz_clipper_proof;
 mod pz_fall_proof;
 mod pz_lighting_proof;
 mod pz_action_context_proof;
+mod pz_action_callers_proof;
 mod pz_btree_debug;
 mod pz_raknet_control;
 mod pz_core_defaults;
@@ -4598,6 +4599,7 @@ fn main() -> std::io::Result<()> {
     pz_fall_proof::generate(output)?;
     pz_lighting_proof::generate(output)?;
     pz_action_context_proof::generate(output)?;
+    pz_action_callers_proof::generate(output)?;
     pz_btree_debug::generate(output)?;
     pz_raknet_control::generate(output)?;
     pz_core_defaults::generate(output)?;
