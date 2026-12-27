@@ -2456,7 +2456,7 @@ fn loan_field_path<'tcx>(
     }
 }
 
-fn loan_option_none<'tcx>(
+pub(crate) fn loan_option_none<'tcx>(
     tcx: TyCtxt<'tcx>,
     check: &TypeckResults<'tcx>,
     expr: &hir::Expr<'tcx>,
@@ -5664,6 +5664,8 @@ impl<'tcx> Program<'tcx> {
         let dispatch_only = self.functions[&key].repeated_bound;
         let mut code = (if dispatch_only {
             Err(REPEATED_BOUND.into())
+        } else if let Some(drain) = lower.drain_body() {
+            Ok(drain)
         } else if self.functions[&key].state_input || self.functions[&key].state_output {
             lower.state_loan_body(body)
         } else if let Some(fold) = &self.functions[&key].entry_fold {
@@ -5756,6 +5758,10 @@ impl<'tcx> Program<'tcx> {
                 code = Ok(machine);
                 lower = fallback;
             }
+        }
+        if code.is_ok() && !lower.valid_chain_uses(body) {
+            code = Err("unproven access to owned chain".into());
+            lower.fatal = true;
         }
         self.types.nested_projections.replace(previous_nested);
         self.types.typing_env.replace(previous_env);
@@ -7244,6 +7250,7 @@ fn libm_service() -> String {
 pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace>) -> Value {
     let mut types = Types {
         tcx,
+        owned_chains: HashMap::new(),
         views: HashMap::new(),
         enum_views: HashMap::new(),
         imported_crates: HashSet::new(),
@@ -7369,6 +7376,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
     }
     types.collect_global_objects(&body_owners);
+    for &id in &data {
+        if let Some(chain) = types.owned_chain(id) {
+            types.owned_chains.insert(id, chain);
+        }
+    }
     let mut traits: Vec<_> = types.implementations.keys().copied().collect();
     traits.sort_by_key(|&id| tcx.def_path_str(id));
     data.extend(traits);

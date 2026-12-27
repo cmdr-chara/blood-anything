@@ -29,6 +29,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub(crate) mod views;
+pub(crate) mod owned_chain;
 
 pub type Code = Result<String, String>;
 
@@ -918,6 +919,7 @@ pub fn erase_bound_regions<'tcx>(tcx: TyCtxt<'tcx>, value: Ty<'tcx>) -> Ty<'tcx>
 }
 
 pub struct Types<'tcx> {
+    pub owned_chains: HashMap<DefId, owned_chain::Chain<'tcx>>,
     pub views: HashMap<DefId, views::View>,
     pub enum_views: HashMap<DefId, String>,
     pub imported_crates: HashSet<hir::def_id::CrateNum>,
@@ -3595,9 +3597,9 @@ impl<'tcx> Types<'tcx> {
         if def.is_enum() && def.variants().is_empty() {
             return Err(format!("empty enum {name}"));
         }
-        // Rust inserts destructor calls outside the source-level call graph.
-        // Prune the type and its dependents until those calls can be lowered.
-        if def.has_dtor(tcx) {
+        // Implicit destructor calls are outside the source-level call graph.
+        // A proved chain drain is subsumed by dropping its flat storage.
+        if def.has_dtor(tcx) && !self.owned_chains.contains_key(&id) {
             return Err(format!("custom Drop for {name}"));
         }
         let projection_fields = self.adt_projection_fields(id);
@@ -3692,7 +3694,12 @@ impl<'tcx> Types<'tcx> {
                 {
                     return Err(format!("borrowed field {}.{}", name, field.name));
                 }
-                fields.push(format!("{}: {}", ident(field.name), self.field_type(ty)?));
+                let storage = if let Some(chain) = self.owned_chains.get(&id) {
+                    format!("Vec<{}>", self.blood(chain.element)?)
+                } else {
+                    self.field_type(ty)?
+                };
+                fields.push(format!("{}: {storage}", ident(field.name)));
             }
             let fields = fields.join(", ");
             if def.is_struct() {

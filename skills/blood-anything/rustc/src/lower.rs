@@ -22,6 +22,7 @@ mod state_methods;
 pub(crate) use state_methods::{LoanOperation, StateMethod, emit_state_methods, propagate_state_methods};
 mod mir_inline;
 mod num_cast;
+mod owned_chain;
 mod slice_origin;
 mod partial;
 mod range_reader;
@@ -306,6 +307,7 @@ pub struct Lower<'a, 'tcx> {
     or_pattern_depth: std::cell::Cell<u32>,
     bindings: HashMap<hir::HirId, String>,
     expr_substitutions: HashMap<hir::HirId, String>,
+    chain_uses: HashSet<hir::HirId>,
     decimal_buffers: HashSet<hir::HirId>,
     local_names: RefCell<LocalNames>,
     origins: HashMap<hir::HirId, usize>,
@@ -668,6 +670,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             effects: program.functions[&key].effects.clone(),
             bindings,
             expr_substitutions: HashMap::new(),
+            chain_uses: HashSet::new(),
             decimal_buffers: HashSet::new(),
             local_names: RefCell::new(local_names),
             origins,
@@ -10645,6 +10648,9 @@ let {pair} = {value}[{at}].clone()
         }
         if let Some(code) = self.expr_substitutions.get(&e.hir_id) {
             return Ok(code.clone());
+        }
+        if !self.program.types.owned_chains.is_empty() && let Some(code) = self.chain_expr(e) {
+            return code;
         }
         if self.indexed_loan_arms.remove(&e.hir_id) {
             return self.return_value(e);

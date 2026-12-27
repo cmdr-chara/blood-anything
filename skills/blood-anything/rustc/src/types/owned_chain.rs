@@ -1,0 +1,196 @@
+//! A private chain whose destructor only detaches successive links can
+//! store its payloads in a flat buffer, with the head at the back. This
+//! preserves iterative destruction even for chains deeper than the stack.
+use super::Types;
+use crate::LangItem;
+use crate::program::local_path_binding;
+use hir::{Expr, ExprKind as E, HirId, PatKind, StmtKind, def::DefKind, def::Res, def_id::DefId};
+use rustc_middle::ty::{self, Ty, TypeckResults};
+
+#[derive(Clone, Copy)]
+pub(crate) struct Chain<'tcx> {
+    pub element: Ty<'tcx>,
+    pub head: DefId,
+    pub next: DefId,
+    pub payload: DefId,
+    pub destructor: DefId,
+}
+
+pub(crate) fn binding(pat: &hir::Pat<'_>) -> Option<HirId> {
+    match pat.kind {
+        PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, id, _, None) => Some(id),
+        _ => None,
+    }
+}
+
+// A trailing semicolon or a unit tail expression has the same effect.
+pub(crate) fn last<'tcx>(
+    block: &'tcx hir::Block<'tcx>,
+) -> Option<(&'tcx [hir::Stmt<'tcx>], &'tcx Expr<'tcx>)> {
+    if let Some(tail) = block.expr {
+        return Some((block.stmts, tail));
+    }
+    let (last, rest) = block.stmts.split_last()?;
+    match last.kind {
+        StmtKind::Expr(expr) | StmtKind::Semi(expr) => Some((rest, expr)),
+        _ => None,
+    }
+}
+
+impl<'tcx> Types<'tcx> {
+    // Only a direct local or its builtin reference/Box dereference. An
+    // overloaded receiver could run arbitrary code or change the place.
+    pub(crate) fn chain_field(
+        &self,
+        check: &TypeckResults<'tcx>,
+        expr: &Expr<'tcx>,
+        field: DefId,
+    ) -> Option<HirId> {
+        let E::Field(base, _) = expr.kind else {
+            return None;
+        };
+        let ty = check.expr_ty(base).peel_refs();
+        let owner = check.expr_ty_adjusted(base).ty_adt_def()?;
+        if owner.did() != self.tcx.parent(field)
+            || owner.non_enum_variant().fields[check.field_index(expr.hir_id)].did != field
+            || !(ty.ty_adt_def() == Some(owner)
+                || ty
+                    .boxed_ty()
+                    .is_some_and(|inner| inner.ty_adt_def() == Some(owner)))
+            || !matches!(base.kind, E::Path(_))
+        {
+            return None;
+        }
+        local_path_binding(check, base)
+    }
+
+    pub(crate) fn taken_field(
+        &self,
+        check: &TypeckResults<'tcx>,
+        expr: &Expr<'tcx>,
+        field: DefId,
+    ) -> Option<HirId> {
+        let E::MethodCall(_, place, [], _) = expr.kind else {
+            return None;
+        };
+        let method = check.type_dependent_def_id(expr.hir_id)?;
+        if !self.is_option_method(method) || self.tcx.item_name(method).as_str() != "take" {
+            return None;
+        }
+        self.chain_field(check, place, field)
+    }
+
+    pub(crate) fn owned_chain(&self, id: DefId) -> Option<Chain<'tcx>> {
+        let tcx = self.tcx;
+        let owner = tcx.adt_def(id);
+        let destructor = owner.destructor(tcx)?.did;
+        if !owner.is_struct()
+            || owner.non_enum_variant().ctor.is_some()
+            || tcx.generics_of(id).count() != 1
+        {
+            return None;
+        }
+        let [head] = owner.non_enum_variant().fields.raw.as_slice() else {
+            return None;
+        };
+        if head.vis.is_public() {
+            return None;
+        }
+        let link = tcx
+            .type_of(head.did)
+            .instantiate_identity()
+            .skip_normalization();
+        let ty::Adt(boxed, args) = *self.option_payload(link)?.kind() else {
+            return None;
+        };
+        if !boxed.is_box() || !self.global_allocator(args) {
+            return None;
+        }
+        let ty::Adt(node, params) = *args.type_at(0).kind() else {
+            return None;
+        };
+        if !node.did().is_local() || !node.is_struct() || node.has_dtor(tcx) {
+            return None;
+        }
+        let [a, b] = node.non_enum_variant().fields.raw.as_slice() else {
+            return None;
+        };
+        let ty_of = |field| {
+            tcx.type_of(field)
+                .instantiate(tcx, params)
+                .skip_normalization()
+        };
+        let (next, payload) = if ty_of(a.did) == link { (a, b) } else { (b, a) };
+        let element = ty_of(payload.did);
+        if ty_of(next.did) != link || !matches!(element.kind(), ty::Param(_)) {
+            return None;
+        }
+        let chain = Chain {
+            element,
+            head: head.did,
+            next: next.did,
+            payload: payload.did,
+            destructor,
+        };
+        self.prove_drain(chain)?;
+        Some(chain)
+    }
+
+    // Prove a single cursor transfer: take the root, consume Some by
+    // value, take the same link from that node back into the cursor. No
+    // other statements, calls or pattern tests may run along either path.
+    fn prove_drain(&self, chain: Chain<'tcx>) -> Option<()> {
+        let tcx = self.tcx;
+        let body = tcx.hir_body_owned_by(chain.destructor.as_local()?);
+        let check = tcx.typeck_body(body.id());
+        let [param] = body.params else { return None };
+        let E::Block(block, None) = body.value.kind else {
+            return None;
+        };
+        let ([first], drain) = last(block)? else {
+            return None;
+        };
+        let StmtKind::Let(local) = first.kind else {
+            return None;
+        };
+        let cursor = binding(local.pat)?;
+        if local.els.is_some()
+            || self.taken_field(check, local.init?, chain.head)? != binding(param.pat)?
+        {
+            return None;
+        }
+        let E::Loop(loop_body, _, hir::LoopSource::While, _) = drain.kind else {
+            return None;
+        };
+        let ([], condition) = last(loop_body)? else {
+            return None;
+        };
+        let E::If(test, step, _) = condition.kind else {
+            return None;
+        };
+        let E::Let(test) = test.kind else { return None };
+        let PatKind::TupleStruct(ref path, [node], _) = test.pat.kind else {
+            return None;
+        };
+        let Res::Def(DefKind::Ctor(..), ctor) = check.qpath_res(path, test.pat.hir_id) else {
+            return None;
+        };
+        if !tcx.is_lang_item(tcx.parent(ctor), LangItem::OptionSome)
+            || local_path_binding(check, test.init)? != cursor
+        {
+            return None;
+        }
+        let E::Block(step, None) = step.kind else {
+            return None;
+        };
+        let ([], assign) = last(step)? else {
+            return None;
+        };
+        let E::Assign(dest, source, _) = assign.kind else {
+            return None;
+        };
+        (local_path_binding(check, dest)? == cursor
+            && self.taken_field(check, source, chain.next)? == binding(node)?)
+        .then_some(())
+    }
+}
