@@ -112,6 +112,22 @@ pub enum LoanProjectionKind {
     // A one-element slice into the owner's vector. The caller writes
     // through it directly, even when several vectors can supply the loan.
     Indexed(hir::HirId),
+    // A map's storage element is a pair. Only its value is the Rust place.
+    MapValue(hir::HirId),
+}
+
+impl LoanProjectionKind {
+    pub fn is_indexed(&self) -> bool {
+        matches!(self, Self::Indexed(_) | Self::MapValue(_))
+    }
+
+    pub fn slot(&self, binding: &str) -> String {
+        if matches!(self, Self::MapValue(_)) {
+            format!("{binding}[0].1")
+        } else {
+            format!("{binding}[0]")
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2616,6 +2632,73 @@ pub(super) fn optional_loan_field<'tcx>(
     None
 }
 
+// Prove the storage behind a returned map value before choosing its ABI.
+// A literal expect message has no eager effects. No alternative fallback
+// can supply storage, and the lookup must borrow the unique input directly.
+fn map_value_loan<'tcx>(
+    types: &Types<'tcx>,
+    check: &TypeckResults<'tcx>,
+    body: &'tcx hir::Body<'tcx>,
+    root: hir::HirId,
+    output: Ty<'tcx>,
+) -> Option<(hir::HirId, Ty<'tcx>)> {
+    let tcx = types.tcx;
+    let tail = direct_tail(body.value)?;
+    let (lookup, reference) = if let Some(inner) = types.option_payload(output) {
+        (tail, inner)
+    } else {
+        let ExprKind::MethodCall(_, source, args, _) = tail.kind else {
+            return None;
+        };
+        let method = check.type_dependent_def_id(tail.hir_id)?;
+        // Safe, unconstrained Option<T> -> T, optionally with a literal
+        // &str message. A Default bound or a caller-supplied T would allow
+        // the method to return a different place when the entry is absent.
+        let sig = tcx.fn_sig(method).instantiate_identity().skip_binder();
+        if !types.is_option_method(method)
+            || sig.safety().is_unsafe()
+            || tcx.param_env(method).caller_bounds().any(|clause| {
+                clause.as_trait_clause().is_some_and(|bound| {
+                    !tcx.is_lang_item(bound.skip_binder().def_id(), crate::LangItem::Sized)
+                })
+            })
+            || types.option_payload(sig.inputs()[0]) != Some(sig.output())
+            || !matches!(args, [] | [Expr { kind: ExprKind::Lit(_), .. }])
+            || sig.inputs().get(1).is_some_and(|arg| !arg.peel_refs().is_str())
+        {
+            return None;
+        }
+        (source, output)
+    };
+    let ty::Ref(_, value, hir::Mutability::Mut) = *reference.kind() else {
+        return None;
+    };
+    let ExprKind::MethodCall(_, receiver, [query], _) = lookup.kind else {
+        return None;
+    };
+    let method = check.type_dependent_def_id(lookup.hir_id)?;
+    let implementation = tcx.impl_of_assoc(method)?;
+    let map = check.expr_ty(receiver).peel_refs();
+    let (key, stored) = types.tree_map_parts(map)?;
+    // Resolve the inherent BTreeMap lookup by its unique borrow contract
+    // (&mut BTreeMap<K, V>, &Q) -> Option<&mut V>.
+    let payload = types.option_payload(check.expr_ty(lookup))?;
+    if key.has_non_region_param()
+        || !matches!(tcx.def_kind(implementation), DefKind::Impl { of_trait: false })
+        || tcx.type_of(implementation).skip_binder().ty_adt_def() != map.ty_adt_def()
+        || !check.expr_ty_adjusted(receiver).is_mutable_ptr()
+        || !matches!(check.expr_ty_adjusted(query).kind(), ty::Ref(_, _, hir::Mutability::Not))
+        || !matches!(payload.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if *inner == stored)
+        || loan_field_path(check, receiver, root).is_none()
+        || check.expr_ty_adjusted(tail) != check.expr_ty(tail)
+    {
+        return None;
+    }
+    let mut scan = HasReturn { found: false };
+    hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
+    (!scan.found).then(|| (lookup.hir_id, Ty::new_tup(tcx, &[key, value])))
+}
+
 fn loan_projection<'tcx>(
     tcx: TyCtxt<'tcx>,
     types: &Types<'tcx>,
@@ -2649,6 +2732,13 @@ fn loan_projection<'tcx>(
     let PatKind::Binding(_, root, _, None) = param.pat.kind else {
         return None;
     };
+    if let Some((lookup, pair)) = map_value_loan(types, check, body, root, output) {
+        return Some(LoanProjection {
+            input: input_index,
+            payload: pair,
+            kind: LoanProjectionKind::MapValue(lookup),
+        });
+    }
     if let ty::Adt(def, args) = output.kind()
         && tcx.is_lang_item(def.did(), crate::LangItem::Option)
         && (crate::types::mutable_unit(args.type_at(0))
@@ -3438,6 +3528,9 @@ impl<'tcx> Function<'tcx> {
                 payload: view.element(types, view.args).ok_or("unproven slice container")?,
                 kind: LoanProjectionKind::Indexed(root),
             })
+        } else if crate::types::mutable_unit(sig.output()) {
+            loan_projection(tcx, types, key, sig)
+                .filter(|loan| matches!(loan.kind, LoanProjectionKind::MapValue(_)))
         } else if let ty::Adt(def, args) = sig.output().kind()
             && tcx.is_lang_item(def.did(), crate::LangItem::Option)
             && crate::types::mutable_unit(args.type_at(0))
@@ -3951,7 +4044,7 @@ impl<'tcx> Function<'tcx> {
         } else if let Some(snapshot) = snapshot_borrow_type {
             snapshot
         } else if let Some(LoanProjection {
-            kind: LoanProjectionKind::Indexed(_),
+            kind: LoanProjectionKind::Indexed(_) | LoanProjectionKind::MapValue(_),
             payload,
             ..
         }) = &self.loan_projection
@@ -4681,7 +4774,7 @@ impl<'tcx> Function<'tcx> {
         if self.any_type_id.is_some() {
             head.push_str(" from { this }");
         } else if let Some(LoanProjection {
-            kind: LoanProjectionKind::Indexed(_),
+            kind: LoanProjectionKind::Indexed(_) | LoanProjectionKind::MapValue(_),
             input,
             ..
         }) = &self.loan_projection

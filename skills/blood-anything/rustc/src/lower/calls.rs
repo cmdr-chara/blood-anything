@@ -11405,8 +11405,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("computed mutable loan owner".into());
         }
         let loan_name = self.unique_local(format!("baLoan{}", receiver.hir_id.local_id.as_u32()));
-        let direct_place = matches!(loan.kind, crate::program::LoanProjectionKind::Whole(_))
-            .then(|| owner_place.clone());
+        let direct_place = match loan.kind {
+            crate::program::LoanProjectionKind::Whole(_) => Some(owner_place.clone()),
+            crate::program::LoanProjectionKind::MapValue(_) => Some(loan.kind.slot(&loan_name)),
+            _ => None,
+        };
         let writeback = if direct_place.is_some() {
             String::new()
         } else {
@@ -16847,6 +16850,17 @@ let {mapped}: {output_text} = {value}
         if query_ty != key_ty && !text_query {
             return Err("map key type".into());
         }
+        // A view grants write access, so require an identity query or the
+        // String/str Borrow representation, not merely matching Blood types.
+        let loan = matches!(name, "optional_loan" | "required_loan");
+        if loan {
+            let text = key.ty_adt_def().is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::String))
+                && (query.is_str() || matches!(query.kind(), ty::Param(p)
+                    if self.program.functions[&self.key].text_queries.contains(&p.index)));
+            if (key != query && !text) || self.check.expr_ty(&args[0]).peel_refs() != query {
+                return Err("custom map loan query".into());
+            }
+        }
         let recv = self.expr(receiver)?;
         let suffix = receiver.hir_id.local_id.as_u32();
         let [k, v, at, old, pair] = ["Key", "Value", "At", "Old", "Pair"]
@@ -16860,6 +16874,16 @@ let {mapped}: {output_text} = {value}
             "while {at} < {recv}.len() && {recv}[{at}].0 < {k} {{ {at} = {at} + 1 }}"
         ));
         let found = format!("{at} < {recv}.len() && {recv}[{at}].0 == {k}");
+        if loan {
+            let view = format!("{recv}[{at}..{at} + 1]");
+            if name == "optional_loan" {
+                lines.push(format!("if {found} {{ .Some({view}) }} else {{ .None }}"));
+            } else {
+                lines.push(format!("assert {found}"));
+                lines.push(view);
+            }
+            return Ok(block(&lines));
+        }
         if name == "contains_key" {
             lines.push(found);
             return Ok(block(&lines));
