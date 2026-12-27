@@ -4076,17 +4076,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         let hash_rule = if self.order_free_chain(recv) { hash_rule } else { 0 };
         self.hash_reduce = hash_rule;
         let mut opaque_loop = None;
+        let result_collect = name == "collect" && result_parts(self.tcx, out).is_some();
+        let previous_cr = self.closure_result_value;
+        if result_collect {
+            self.closure_result_value = true;
+        }
         let pipelined = if name == "collect" {
-            match self.opaque_map_pipeline(recv, &mut setup, &mut steps, &mut item)? {
-                Some(loopinfo) => {
+            match self.opaque_map_pipeline(recv, &mut setup, &mut steps, &mut item) {
+                Ok(Some(loopinfo)) => {
                     opaque_loop = Some(loopinfo);
                     Ok(("baOpaque".into(), false))
                 }
-                None => self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item),
+                Ok(None) => self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item),
+                Err(error) => Err(error),
             }
         } else {
             self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item)
         };
+        self.closure_result_value = previous_cr;
         self.hash_reduce = 0;
         let (source, indexable) = pipelined?;
         self.seal_positions(&source, &mut steps);
@@ -4256,6 +4263,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty = self.ty(self.check.expr_ty(e))?;
         let mut acc_ty = ty.clone();
         let mut collect_wrap = None;
+        let mut collect_string_result = None;
         let mut captures = Vec::new();
         let (init, update) = match (name, args) {
             // Rust's floating-point Sum preserves -0.0 for empty iterators.
@@ -4504,7 +4512,51 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 let ty::Adt(def, args) = self.check.expr_ty(e).kind() else {
                     return Err("collect target".into());
                 };
-                if self.tcx.is_lang_item(def.did(), crate::LangItem::String) {
+                if let Some((collected, error_ty)) = result_parts(self.tcx, out)
+                    && matches!(collected.kind(), ty::Adt(string_def, _)
+                        if self.tcx.is_lang_item(string_def.did(), crate::LangItem::String))
+                {
+                    // Result::from_iter short-circuits on the first Err and
+                    // does not consume later items. The tuple accumulator keeps
+                    // the text and the first affine error apart until the end.
+                    if self.program.types.borrowed(error_ty) {
+                        return Err("collect result error".into());
+                    }
+                    let id = self
+                        .tcx
+                        .get_diagnostic_item(sym::IteratorItem)
+                        .ok_or("iterator item")?;
+                    let projection = Ty::new_projection(
+                        self.tcx,
+                        ty::IsRigid::No,
+                        id,
+                        [self.check.expr_ty(recv)],
+                    );
+                    let element = self
+                        .tcx
+                        .try_normalize_erasing_regions(
+                            ty::TypingEnv::post_analysis(self.tcx, self.id),
+                            ty::Unnormalized::new_wip(projection),
+                        )
+                        .map_err(|_| "unresolved result iterator item")?;
+                    let Some((piece, item_error)) = result_parts(self.tcx, element) else {
+                        return Err("collect result item".into());
+                    };
+                    if item_error != error_ty || !piece.peel_refs().is_char() {
+                        return Err("collect result item".into());
+                    }
+                    let error_blood = self.ty(error_ty)?;
+                    acc_ty = format!("(str, Option<{error_blood}>)");
+                    collect_string_result = Some(error_blood.clone());
+                    let piece_name = self.unique_local(format!("baCollectPiece{n}"));
+                    let error_name = self.unique_local(format!("baCollectError{n}"));
+                    (
+                        format!("(\"\", Option<{error_blood}>.None)"),
+                        format!(
+                            "match {item} {{ .Ok({piece_name}) => std.text.push_scalar(mut {acc}.0, {piece_name}), .Err({error_name}) => {{{acc} = (({acc}.0).clone(), Option<{error_blood}>.Some({error_name}))\n    break\n}} }}"
+                        ),
+                    )
+                } else if self.tcx.is_lang_item(def.did(), crate::LangItem::String) {
                     // String also implements FromIterator for strings and
                     // string slices. Only char items are Unicode scalars.
                     let id = self
@@ -4672,6 +4724,10 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         setup.extend(captures);
         let result = if let Some((outer, field)) = collect_wrap {
             format!("{outer} {{ {field}: {acc} }}")
+        } else if let Some(error_blood) = collect_string_result.as_ref() {
+            format!(
+                "match move {acc} {{ (baCollectText, .Some(baCollectFailure)) => std.Result<str, {error_blood}>.Err(baCollectFailure), (baCollectText, .None) => std.Result<str, {error_blood}>.Ok(baCollectText) }}"
+            )
         } else {
             acc
         };
@@ -4683,6 +4739,9 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             setup.extend([format!("while true {}", block(&[iteration])), result]);
         } else {
             setup.extend([format!("for {binder} in {source} {}", block(&steps)), result]);
+        }
+        if collect_string_result.is_some() {
+            self.std_results.insert(e.hir_id);
         }
         Ok(block(&setup))
     }
