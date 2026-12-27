@@ -649,6 +649,97 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ));
             }
         }
+        if let Some(result) = self.standard_inherent_callback(expr, names) {
+            return result;
+        }
+        self.closure(expr, names, setup)
+    }
+
+    // `Option::as_ref` only rewraps the same immutable payload. Erasing the
+    // shared reference is exact only when the input and output snapshots have
+    // the same representation and the payload is inert cloneable data.
+    fn option_as_ref_callback(&mut self, expr: &'tcx Expr<'tcx>, names: &[&str]) -> Option<Code> {
+        let ty::FnDef(id, args) = *self.check.expr_ty(expr).kind() else {
+            return None;
+        };
+        let [item] = names else {
+            return None;
+        };
+        let tcx = self.tcx;
+        if tcx.item_name(id).as_str() != "as_ref"
+            || tcx.trait_of_assoc(id).is_some()
+            || tcx.crate_name(id.krate).as_str() != "core"
+        {
+            return None;
+        }
+        let Some(imp) = tcx.impl_of_assoc(id) else {
+            return None;
+        };
+        let owner = tcx.type_of(imp).skip_binder();
+        let ty::Adt(owner_def, _) = owner.kind() else {
+            return None;
+        };
+        if !tcx.is_lang_item(owner_def.did(), crate::LangItem::Option) {
+            return None;
+        }
+        let raw_sig = tcx.fn_sig(id).instantiate(tcx, args.skip_binder());
+        let sig = tcx.instantiate_bound_regions_with_erased(raw_sig.skip_normalization());
+        let [input] = sig.inputs() else {
+            return Some(Err("Option::as_ref callback arity".into()));
+        };
+        let ty::Ref(_, input_option, hir::Mutability::Not) = input.kind() else {
+            return Some(Err("Option::as_ref callback input".into()));
+        };
+        let ty::Adt(input_def, input_args) = input_option.kind() else {
+            return Some(Err("Option::as_ref callback input".into()));
+        };
+        if !tcx.is_lang_item(input_def.did(), crate::LangItem::Option) {
+            return Some(Err("Option::as_ref callback input".into()));
+        }
+        let target = input_args.type_at(0);
+        let output = sig.output();
+        let ty::Adt(output_def, output_args) = output.kind() else {
+            return Some(Err("Option::as_ref callback output".into()));
+        };
+        if !tcx.is_lang_item(output_def.did(), crate::LangItem::Option) {
+            return Some(Err("Option::as_ref callback output".into()));
+        }
+        let ty::Ref(_, output_target, hir::Mutability::Not) = output_args.type_at(0).kind() else {
+            return Some(Err("Option::as_ref callback output".into()));
+        };
+        if *output_target != target {
+            return Some(Err("Option::as_ref callback output".into()));
+        }
+        let input_blood = match self.ty(*input_option) {
+            Ok(value) => value,
+            Err(error) => return Some(Err(error)),
+        };
+        let output_blood = match self.ty(output) {
+            Ok(value) => value,
+            Err(error) => return Some(Err(error)),
+        };
+        if input_blood != output_blood
+            || !self.program.types.cloneable_data(target)
+            || self.handwritten_clone(target)
+        {
+            return Some(Err("Option::as_ref callback representation".into()));
+        }
+        Some(Ok((*item).to_string()))
+    }
+
+    // Function items for these standard inherent methods are pure operations
+    // on their scalar or snapshot input, so they can be used wherever a small
+    // callback is inlined, not only inside iterator pipelines.
+    fn standard_inherent_callback(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        names: &[&str],
+    ) -> Option<Code> {
+        let ty::FnDef(id, args) = *self.check.expr_ty(expr).kind() else {
+            return None;
+        };
+        let tcx = self.tcx;
+        let name = tcx.item_name(id);
         if matches!(tcx.crate_name(id.krate).as_str(), "core" | "std")
             && tcx.trait_of_assoc(id).is_none()
             && let Some(imp) = tcx.impl_of_assoc(id)
@@ -658,14 +749,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             )
         {
             match (name.as_str(), names) {
-                ("floor" | "to_bits", [item]) => return Ok(format!("({item}).{name}()")),
+                ("floor" | "to_bits", [item]) => {
+                    return Some(Ok(format!("({item}).{name}()")));
+                }
                 // Keep the numeric operand on NaN and select the right
                 // operand on ties, including opposite signed zeroes.
                 ("min" | "max", [a, b]) => {
                     let op = if name.as_str() == "min" { "<" } else { ">" };
-                    return Ok(format!(
+                    return Some(Ok(format!(
                         "if {b} != {b} || {a} {op} {b} {{ {a} }} else {{ {b} }}"
-                    ));
+                    )));
                 }
                 _ => {}
             }
@@ -683,9 +776,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || !self.plain_copy_data(element)
                     || self.handwritten_clone(element)
                 {
-                    return Err("unsupported slice clone callback".into());
+                    return Some(Err("unsupported slice clone callback".into()));
                 }
-                return Ok(format!("({item}).to_vec()"));
+                return Some(Ok(format!("({item}).to_vec()")));
             }
             if matches!(name.as_str(), "len" | "is_empty")
                 && (owner.is_slice()
@@ -694,16 +787,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                             || tcx.is_lang_item(def.did(), crate::LangItem::String)
                     }))
             {
-                return Ok(format!("({item}).{name}()"));
+                return Some(Ok(format!("({item}).{name}()")));
             }
             if owner.is_char() && name.as_str() == "len_utf16" {
                 // Rust chars are Unicode scalar values, never surrogates.
-                return Ok(format!("if {item} < 65536 {{ 1u64 }} else {{ 2u64 }}"));
+                return Some(Ok(format!(
+                    "if {item} < 65536 {{ 1u64 }} else {{ 2u64 }}"
+                )));
             }
             if (owner.is_char() || owner == tcx.types.u8)
                 && let Some(predicate) = calls::ascii_predicate(name.as_str())
             {
-                return Ok(calls::ascii_ranges(item, predicate));
+                return Some(Ok(calls::ascii_ranges(item, predicate)));
             }
             if owner.is_char()
                 && let Some(helper) = match name.as_str() {
@@ -712,10 +807,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             {
                 self.helper(helper);
-                return Ok(format!("{helper}({item})"));
+                return Some(Ok(format!("{helper}({item})")));
             }
         }
-        self.closure(expr, names, setup)
+        None
     }
 
     // Blood stores a shared reference inside an aggregate as a value.
@@ -803,6 +898,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ])
                 });
             }
+        }
+        if let Some(result) = self.option_as_ref_callback(expr, names) {
+            return result;
+        }
+        if let Some(result) = self.standard_inherent_callback(expr, names) {
+            return result;
         }
         let E::Closure(closure) = expr.kind else {
             return Err("iterator callback is not a closure".into());

@@ -1,0 +1,16 @@
+namespace baport
+test "font width and height callbacks" {
+    let chars: Vec<Option<CharDef>> = []
+    while chars.len() < 87 { chars.push(Option<CharDef>.None) }
+    chars[32] = Option<CharDef>.Some(CharDef { id: 32i32, x: 0i16, y: 0i16, width: 0i16, height: 0i16, xoffset: 0i16, yoffset: 20i16, xadvance: 4i16, page: 0i16, kerning_second: .None, kerning_amount: [], image: .None })
+    chars[65] = Option<CharDef>.Some(CharDef { id: 65i32, x: 1i16, y: 2i16, width: 8i16, height: 10i16, xoffset: 1i16, yoffset: 3i16, xadvance: 9i16, page: 0i16, kerning_second: .Some([66i16, 86i16]), kerning_amount: [1i16, -2i16], image: .None })
+    chars[66] = Option<CharDef>.Some(CharDef { id: 66i32, x: 10i16, y: 2i16, width: 7i16, height: 11i16, xoffset: 0i16, yoffset: 2i16, xadvance: 8i16, page: 0i16, kerning_second: .None, kerning_amount: [], image: .None })
+    chars[86] = Option<CharDef>.Some(CharDef { id: 86i32, x: 20i16, y: 2i16, width: 9i16, height: 10i16, xoffset: 0i16, yoffset: 3i16, xadvance: 9i16, page: 0i16, kerning_second: .None, kerning_amount: [], image: .None })
+    let font = AngelCodeFont { chars: chars, line_height: 13i32, font_image: .None, pages: Map.new(), image_sizes: Map.new(), fnt_file: .None, sdf: false }
+    assert font__AngelCodeFont_width(font.clone(), "A") == 8i32
+    assert font__AngelCodeFont_width(font.clone(), "AB") == 17i32
+    assert font__AngelCodeFont_width(font.clone(), "AV") == 16i32
+    assert font__AngelCodeFont_height(font.clone(), "A\nB") == 26i32
+    assert font__AngelCodeFont_get_height(font.clone(), [65u16, 66u16], true, false) == 11i32
+    assert font__AngelCodeFont_get_height(font.clone(), [65u16, 66u16], false, true) == 2i32
+}
