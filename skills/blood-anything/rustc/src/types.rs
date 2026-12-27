@@ -922,7 +922,7 @@ pub struct Types<'tcx> {
     pub enum_views: HashMap<DefId, String>,
     pub imported_crates: HashSet<hir::def_id::CrateNum>,
     pub imported_functions: HashSet<DefId>,
-    pub opaque_fields: RefCell<BTreeSet<&'static str>>,
+    pub opaque_error_payloads: RefCell<Option<BTreeMap<String, String>>>,
     pub io_error_used: std::cell::Cell<bool>,
     pub cow_str_used: std::cell::Cell<bool>,
     pub cow_bytes_used: std::cell::Cell<bool>,
@@ -3508,9 +3508,52 @@ impl<'tcx> Types<'tcx> {
         false
     }
 
-    // A carrier may retain a caller-supplied token without inspecting its
-    // external payload. Keep these types unavailable in ordinary signatures
-    // so constructing or using the underlying resource still yields a TODO.
+    pub fn opaque_error_box(&self, ty: Ty<'tcx>) -> bool {
+        matches!(*ty.kind(), ty::Adt(def, args)
+            if def.is_box() && self.global_allocator(args)
+                && matches!(args.type_at(0).kind(), ty::Dynamic(..))
+                && dynamic(args.type_at(0)).is_some_and(|id|
+                    self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("Error"), id)))
+    }
+
+    // Only store complete, owned local values. Neither a borrowed field nor
+    // a projected subset of the error is a substitute for the boxed payload.
+    pub fn opaque_error_payload(&self, ty: Ty<'tcx>) -> Option<String> {
+        let ty::Adt(def, args) = *ty.kind() else { return None };
+        if !def.did().is_local()
+            || !args.is_empty()
+            || !self.is_copy(ty)
+            || self.structural_snapshot_data(ty, 0, &mut Vec::new()) != Some(false)
+        {
+            return None;
+        }
+        self.names.get(&def.did()).cloned()
+    }
+
+    pub fn register_opaque_error(&self, name: String) -> String {
+        let variant = format!("As{}", name.trim_start_matches("r#"));
+        self.opaque_error_payloads
+            .borrow_mut()
+            .get_or_insert_default()
+            .insert(variant.clone(), name);
+        variant
+    }
+
+    pub fn opaque_error_declaration(&self) -> Option<String> {
+        let payloads = self.opaque_error_payloads.borrow();
+        let payloads = payloads.as_ref()?;
+        if payloads.is_empty() {
+            return Some("pub struct BaOpaqueError { handle: u64 }".into());
+        }
+        let mut variants = vec!["Host { handle: u64 }".to_owned()];
+        for (variant, name) in payloads {
+            variants.push(format!("{variant} {{ value: {name} }}"));
+        }
+        Some(format!("pub enum BaOpaqueError {{ {} }}", variants.join(", ")))
+    }
+
+    // A carrier may retain a caller-supplied token or a proven local error.
+    // Keep the trait object unavailable in ordinary signatures.
     fn field_type(&self, ty: Ty<'tcx>) -> Code {
         let ty::Adt(def, args) = *ty.kind() else {
             return self.blood(ty);
@@ -3519,21 +3562,11 @@ impl<'tcx> Types<'tcx> {
         if tcx.is_lang_item(def.did(), crate::LangItem::Option) {
             return Ok(format!("Option<{}>", self.field_type(args.type_at(0))?));
         }
-        let name = if def.is_box()
-            && self.global_allocator(args)
-            && matches!(args.type_at(0).kind(), ty::Dynamic(..))
-            && let Some(id) = dynamic(args.type_at(0))
-            && !id.is_local()
-            && matches!(
-                tcx.def_path_str(id).as_str(),
-                "std::error::Error" | "core::error::Error"
-            ) {
-            "BaOpaqueError"
-        } else {
-            return self.blood(ty);
-        };
-        self.opaque_fields.borrow_mut().insert(name);
-        Ok(name.into())
+        if self.opaque_error_box(ty) {
+            self.opaque_error_payloads.borrow_mut().get_or_insert_default();
+            return Ok("BaOpaqueError".into());
+        }
+        self.blood(ty)
     }
 
     pub fn declaration(&self, id: DefId) -> Code {

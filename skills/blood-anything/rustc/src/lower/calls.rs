@@ -1241,6 +1241,78 @@ impl<'tcx> Lower<'_, 'tcx> {
         .then_some((table, index))
     }
 
+    // Into's blanket impl alone is not proof: it can delegate to a user
+    // From impl. Resolve both steps with the instantiated HIR types, and
+    // require the blanket signatures. By coherence, a user impl cannot
+    // cover an unconstrained source parameter for these foreign types.
+    fn opaque_error_conversion(
+        &self,
+        call: &'tcx Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, String)> {
+        let tcx = self.tcx;
+        let dest = self.check.expr_ty(call);
+        // Instantiating a generic Into bound can retain an unsize adjustment
+        // that only shortens the lifetime of the same trait object.
+        if !self.program.types.opaque_error_box(dest)
+            || tcx.erase_and_anonymize_regions(dest)
+                != tcx.erase_and_anonymize_regions(self.check.expr_ty_adjusted(call))
+            || !self.check.expr_adjustments(call).iter().all(|adj| {
+                matches!(adj.kind, Adjust::Pointer(ty::adjustment::PointerCoercion::Unsize))
+            })
+        {
+            return None;
+        }
+        let (method, args, input) = match call.kind {
+            E::MethodCall(_, receiver, [], _) => (
+                self.check.type_dependent_def_id(call.hir_id)?,
+                self.check.node_args(call.hir_id),
+                receiver,
+            ),
+            E::Call(fun, [arg]) if matches!(fun.kind, E::Path(_)) => {
+                let ty::FnDef(id, args) = *self.check.expr_ty(fun).kind() else {
+                    return None;
+                };
+                (id, args.skip_binder(), arg)
+            }
+            _ => return None,
+        };
+        let source = self.check.expr_ty(input);
+        let name = self.program.types.opaque_error_payload(source)?;
+        if !self.check.expr_adjustments(input).is_empty() {
+            return None;
+        }
+        let owner = tcx.trait_of_assoc(method)?;
+        let from = tcx.get_diagnostic_item(sym::From)?;
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        if tcx.is_diagnostic_item(sym::Into, owner) {
+            let into = ty::Instance::try_resolve(tcx, env, method, args).ok()??;
+            let imp = tcx.trait_impl_of_assoc(into.def_id())?;
+            let blanket = tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization();
+            if !matches!(blanket.self_ty().kind(), ty::Param(_))
+                || !matches!(blanket.args.type_at(1).kind(), ty::Param(_))
+            {
+                return None;
+            }
+        } else if owner != from {
+            return None;
+        }
+        let convert = tcx
+            .associated_items(from)
+            .in_definition_order()
+            .find(|item| item.is_fn())?;
+        let args = tcx.mk_args(&[dest.into(), source.into()]);
+        let boxed = ty::Instance::try_resolve(tcx, env, convert.def_id, args).ok()??;
+        let imp = tcx.trait_impl_of_assoc(boxed.def_id())?;
+        let boxing = tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization();
+        if !matches!(boxing.args.type_at(1).kind(), ty::Param(_))
+            || tcx.erase_and_anonymize_regions(boxing.self_ty())
+                != tcx.erase_and_anonymize_regions(dest)
+        {
+            return None;
+        }
+        Some((input, name))
+    }
+
     pub(super) fn primitive_conversion(&self, id: DefId, arg: &Expr<'tcx>, dest: Ty<'tcx>) -> bool {
         let scalar = |ty: Ty<'tcx>| ty.is_numeric() || ty.is_bool() || ty.is_char();
         if !scalar(self.check.expr_ty(arg)) || !scalar(dest) {
@@ -6831,6 +6903,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Ok(format!("fail {wrapper} {{ value: {value} }}"));
                 }
                 if tcx.is_lang_item(parent, LangItem::OptionSome) {
+                    if matches!(fun.kind, E::Path(_))
+                        && let Some((input, name)) = self.opaque_error_conversion(arg)
+                    {
+                        let value = self.value(input)?;
+                        let variant = self.program.types.register_opaque_error(name);
+                        return Ok(format!(
+                            "Option<BaOpaqueError>.Some(BaOpaqueError.{variant} {{ value: {value} }})"
+                        ));
+                    }
                     if self.program.functions[&self.key].field_slice.as_ref()
                         .is_some_and(|view| view.optional_holder() && view.lender(arg.hir_id))
                     {

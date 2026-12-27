@@ -7251,7 +7251,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         names: HashMap::new(),
         helpers: Default::default(),
         witness_declarations: Default::default(),
-        opaque_fields: Default::default(),
+        opaque_error_payloads: Default::default(),
         io_error_used: false.into(),
         cow_str_used: false.into(),
         fmt_radix_used: false.into(),
@@ -7453,9 +7453,6 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         if size == data.len() {
             break;
         }
-    }
-    for name in types.opaque_fields.borrow().iter() {
-        definitions.push(format!("pub struct {name} {{ handle: u64 }}"));
     }
     for id in data {
         let text = types.declaration(id).unwrap();
@@ -9778,6 +9775,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 definitions.push(definition);
             }
         }
+    }
+    // Concrete payloads are discovered while lowering specialized bodies.
+    if let Some(declaration) = program.types.opaque_error_declaration() {
+        definitions.push(declaration);
     }
     let mut emitted = BTreeSet::new();
     for name in program.types.helpers.borrow().iter() {
