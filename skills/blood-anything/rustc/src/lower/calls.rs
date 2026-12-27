@@ -11018,6 +11018,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.integer(e, integer, id, receiver, args);
         }
         if wide_int(ty) && tcx.trait_of_assoc(id).is_some() {
+            if self.wide_ord_method(id, name) {
+                return self.wide_method(receiver, name, args, id, e.hir_id);
+            }
             return Err("wide integer trait method".into());
         }
         if matches!(name, "min" | "max" | "cmp")

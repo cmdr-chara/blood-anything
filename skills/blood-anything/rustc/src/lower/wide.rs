@@ -293,6 +293,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         || self.check.expr_ty(arg).peel_refs().ty_adt_def()
                             .is_some_and(|def| crate::types::is_duration(self.tcx, def.did()))
                         || self.integer_impl(id).is_some_and(wide_int)
+                        || self.wide_ord_method(id, self.tcx.item_name(id).as_str())
                         || self.iterator_method(expr, "fold")
                         || self.primitive_conversion(id, arg, dest)
                         || (matches!(self.tcx.item_name(id).as_str(), "unwrap" | "expect")
@@ -723,12 +724,95 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
+    // Primitive integer `Ord::min/max` implementations are compiler-known
+    // wrappers around the integer intrinsic. Prove that the resolved method
+    // is exactly one direct intrinsic call consuming both method arguments
+    // once and returning its result; any extra control flow or effect remains
+    // untranslated rather than assuming the primitive implementation.
+    fn wide_ord_intrinsic(&self, target: DefId, ty: Ty<'tcx>, name: &str) -> bool {
+        use rustc_middle::mir::{self, TerminatorKind};
+
+        let tcx = self.tcx;
+        let body = tcx.optimized_mir(target);
+        if body.arg_count != 2 || body.return_ty() != ty {
+            return false;
+        }
+        let wanted = if name == "min" {
+            sym::integer_min
+        } else {
+            sym::integer_max
+        };
+        let mut at = mir::START_BLOCK;
+        let mut called = false;
+        let mut visited = HashSet::new();
+        loop {
+            if !visited.insert(at) || !body[at].statements.is_empty() {
+                return false;
+            }
+            match &body[at].terminator().kind {
+                TerminatorKind::Goto { target } => at = *target,
+                TerminatorKind::Return => return called,
+                TerminatorKind::Call {
+                    func,
+                    args,
+                    destination,
+                    target: Some(next),
+                    ..
+                } if !called && args.len() == 2 => {
+                    let ty::FnDef(callee, nested) = *func.ty(&body.local_decls, tcx).kind() else {
+                        return false;
+                    };
+                    let nested = nested.skip_binder();
+                    let intrinsic = tcx.intrinsic(callee).is_some_and(|intrinsic| {
+                        intrinsic.name == wanted && nested.type_at(0) == ty
+                    });
+                    if !intrinsic {
+                        return false;
+                    }
+                    if destination.local != mir::RETURN_PLACE || !destination.projection.is_empty() {
+                        return false;
+                    }
+                    for (index, arg) in args.iter().enumerate() {
+                        let matches_input = match &arg.node {
+                            mir::Operand::Move(place) | mir::Operand::Copy(place) => {
+                                place.local.as_usize() == index + 1 && place.projection.is_empty()
+                            }
+                            _ => false,
+                        };
+                        if !matches_input {
+                            return false;
+                        }
+                    }
+                    called = true;
+                    at = *next;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    pub(super) fn wide_ord_method(&self, id: DefId, name: &str) -> bool {
+        matches!(name, "min" | "max") && {
+            let tr = self.tcx.trait_of_assoc(id).or_else(|| {
+                self.tcx.trait_impl_of_assoc(id).map(|imp| {
+                    self.tcx
+                        .impl_trait_ref(imp)
+                        .instantiate_identity()
+                        .skip_normalization()
+                        .def_id
+                })
+            });
+            tr.is_some_and(|tr| self.tcx.is_diagnostic_item(sym::Ord, tr))
+        }
+    }
+
     pub(super) fn wide_method(
         &mut self,
         receiver: &'tcx Expr<'tcx>,
         name: &str,
         args: &'tcx [Expr<'tcx>],
         id: DefId,
+        site: hir::HirId,
     ) -> Code {
         let ty = self.check.expr_ty(receiver);
         if !wide_int(ty) {
@@ -773,6 +857,37 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ty.is_signed(),
                     self.tcx.sess.overflow_checks()
                 ),
+            ]));
+        }
+        if matches!(name, "min" | "max")
+            && let [rhs] = args
+            && self.check.expr_ty(rhs) == ty
+        {
+                let (target, _) = self.resolved(id, self.check.node_args(site));
+            if !self.wide_ord_method(id, name) || !self.wide_ord_intrinsic(target, ty, name) {
+                return Err("overloaded wide integer ordering".into());
+            }
+            let left = self.wide_value(receiver)?;
+            let right = self.wide_value(rhs)?;
+            let x = self.unique_local(format!("baLhs{}", receiver.hir_id.local_id.as_u32()));
+            let y = self.unique_local(format!("baRhs{}", rhs.hir_id.local_id.as_u32()));
+            let high = |name: &str| {
+                if ty.is_signed() {
+                    format!("{name}.1.to_i64()")
+                } else {
+                    format!("{name}.1")
+                }
+            };
+            let op = if name == "min" { "<=" } else { ">=" };
+            let ordered = format!(
+                "if {x}.1 == {y}.1 {{ {x}.0 {op} {y}.0 }} else {{ {} {op} {} }}",
+                high(&x),
+                high(&y)
+            );
+            return Ok(block(&[
+                format!("let {x}: (u64, u64) = {left}"),
+                format!("let {y}: (u64, u64) = {right}"),
+                format!("if {ordered} {{ ({x}.0, {x}.1) }} else {{ ({y}.0, {y}.1) }}"),
             ]));
         }
         if let [rhs] = args
