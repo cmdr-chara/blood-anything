@@ -5345,6 +5345,65 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                     });
                 }
                 ("checked_add" | "checked_sub" | "checked_mul", 2) => {
+                    let wide = wide_int(inputs[0].ty.peel_refs())
+                        && inputs[0].ty.peel_refs() == inputs[1].ty.peel_refs();
+                    if wide && terminal == "checked_mul" {
+                        return Err("mir wide checked multiplication".into());
+                    }
+                    if wide {
+                        let x = self.lower.unique_local("baWideCx".to_string());
+                        let y = self.lower.unique_local("baWideCy".to_string());
+                        let low = self.lower.unique_local("baWideCLow".to_string());
+                        let carry = self.lower.unique_local("baWideCCarry".to_string());
+                        let high0 = self.lower.unique_local("baWideCHigh0".to_string());
+                        let high = self.lower.unique_local("baWideCHigh".to_string());
+                        let overflow = self.lower.unique_local("baWideCOverflow".to_string());
+                        let signed = inputs[0].ty.peel_refs().is_signed();
+                        let (combine, carry_test, overflow_test) = if terminal == "checked_add" {
+                            (
+                                format!("let {low}: u64 = {x}.0.wrapping_add({y}.0)"),
+                                format!("let {carry}: u64 = if {low} < {x}.0 {{ 1u64 }} else {{ 0u64 }}"),
+                                if signed {
+                                    format!("let {overflow}: bool = (({x}.1 >> 63) == ({y}.1 >> 63)) && (({x}.1 >> 63) != ({high} >> 63))")
+                                } else {
+                                    format!("let {overflow}: bool = ({high0} < {x}.1) || ({carry} != 0 && {high0} == 18446744073709551615u64)")
+                                },
+                            )
+                        } else {
+                            (
+                                format!("let {low}: u64 = {x}.0.wrapping_sub({y}.0)"),
+                                format!("let {carry}: u64 = if {x}.0 < {y}.0 {{ 1u64 }} else {{ 0u64 }}"),
+                                if signed {
+                                    format!("let {overflow}: bool = (({x}.1 >> 63) != ({y}.1 >> 63)) && (({x}.1 >> 63) != ({high} >> 63))")
+                                } else {
+                                    format!("let {overflow}: bool = ({x}.1 < {y}.1) || ({carry} != 0 && {high0} == 0u64)")
+                                },
+                            )
+                        };
+                        let combine_high = if terminal == "checked_add" {
+                            format!("let {high}: u64 = {high0}.wrapping_add({carry})")
+                        } else {
+                            format!("let {high}: u64 = {high0}.wrapping_sub({carry})")
+                        };
+                        let text = format!(
+                            "{{ let {x}: (u64, u64) = {}
+let {y}: (u64, u64) = {}
+{combine}
+{carry_test}
+let {high0}: u64 = {x}.1.wrapping_{}({y}.1)
+{combine_high}
+{overflow_test}
+if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({low}, {high})) }} }}",
+                            inputs[0].text,
+                            inputs[1].text,
+                            if terminal == "checked_add" { "add" } else { "sub" },
+                        );
+                        return Ok(MirValue {
+                            text,
+                            ty: dest_ty,
+                            shape: MirShape::Plain,
+                        });
+                    }
                     return Ok(MirValue {
                         text: format!(
                             "(try {}.{}({})).ok()",

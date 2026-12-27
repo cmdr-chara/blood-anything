@@ -11005,9 +11005,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(integer) = self.integer_impl(id) {
             return self.integer(e, integer, id, receiver, args);
         }
-        if wide_int(ty) && tcx.trait_of_assoc(id).is_some() {
-            return Err("wide integer trait method".into());
-        }
         if matches!(name, "min" | "max" | "cmp")
             && let [right] = args
             && tcx
