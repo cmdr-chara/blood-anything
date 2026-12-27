@@ -11536,7 +11536,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     } else if wide_int(self.check.expr_ty(field.expr)) {
                         self.direct_value(field.expr)?
                     } else if self.program.functions[&self.key].field_slice.as_ref()
-                        .is_some_and(|view| view.borrow == field.expr.hir_id)
+                        .is_some_and(|view| view.borrow == field.expr.hir_id || view.moved_payload(field.expr.hir_id))
                     {
                         self.expr(field.expr)?
                     } else if self.constructor_param_slice(ty, field)

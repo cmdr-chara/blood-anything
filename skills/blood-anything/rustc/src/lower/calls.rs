@@ -3021,13 +3021,34 @@ impl<'tcx> Lower<'_, 'tcx> {
         let name = read_name.as_ref().unwrap_or(&function.name);
         let mut generic_suffix = String::new();
         if key.args.is_none() && let Some(view) = &function.field_slice {
-            if view.element.has_aliases() {
+            if view.consumed() {
+                let site = instantiation.ok_or("missing holder substitution")?;
+                let storage = self.tcx.try_normalize_erasing_regions(
+                    ty::TypingEnv::post_analysis(self.tcx, self.id),
+                    ty::Unnormalized::new_wip(site.type_at(view.container)),
+                ).map_err(|_| "unresolved slice holder")?;
+                let ty::Slice(element) = *storage.peel_refs().kind() else {
+                    return Err("unproven slice holder".into());
+                };
+                let projected = self.tcx.try_normalize_erasing_regions(
+                    ty::TypingEnv::post_analysis(self.tcx, self.id),
+                    ty::EarlyBinder::bind(self.tcx, view.element).instantiate(self.tcx, site),
+                ).map_err(|_| "unresolved slice element")?;
+                if bound_args.is_none() || !crate::types::shared_slice(storage)
+                    || projected != element || function.generics.len() != 2
+                {
+                    return Err("unproven slice element".into());
+                }
+                let param = site.type_at(1 - view.container);
+                generic_suffix = format!("<{}, {}>", self.ty(element)?, self.ty(param)?);
+            } else if view.element.has_aliases() {
                 return Err("projected field slice requires specialization".into());
+            } else {
+                let element = instantiation
+                    .and_then(|args| view.element(&self.program.types, args))
+                    .ok_or("unproven slice container")?;
+                generic_suffix = format!("<{}>", self.ty(element)?);
             }
-            let element = instantiation
-                .and_then(|args| view.element(&self.program.types, args))
-                .ok_or("unproven slice container")?;
-            generic_suffix = format!("<{}>", self.ty(element)?);
         } else if key.args.is_none()
             && !function.generics.is_empty()
             && let Some(instantiation) = instantiation
@@ -9243,6 +9264,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
         let function = &self.program.functions[&self.key];
+        if function.field_slice.as_ref().is_some_and(|view| view.forwards(e.hir_id)) {
+            let target = self.check.type_dependent_def_id(e.hir_id).ok_or("slice holder call")?;
+            let key = Key::original(target);
+            if !self.program.functions.get(&key)
+                .and_then(|f| f.field_slice.as_ref()).is_some_and(|v| v.consumed())
+            {
+                return Err("unproven slice holder".into());
+            }
+            let local = self.unique_local(format!("baHolder{}", e.hir_id.local_id.as_u32()));
+            let init = self.expr(receiver)?;
+            let site = self.check.node_args(e.hir_id);
+            let call = self.invoke_instantiated(
+                key, &[receiver], None, Some(site), Some(&[&local]), Some(e.span),
+            )?;
+            return Ok(block(&[format!("let {local} = {init}"), call]));
+        }
         if function.field_slice.as_ref().is_some_and(|view| view.borrow == e.hir_id) {
             // The proven conversion may include the standard Vec to slice
             // deref. Project the field directly, before trait dispatch.

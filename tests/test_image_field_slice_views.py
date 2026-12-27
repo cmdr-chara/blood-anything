@@ -142,15 +142,18 @@ fn main() {
     assert_eq!(src.samples[1], 23);
 
     src.layout = SampleLayout::row_major_packed(1, 2, 1);
+    assert_eq!(src.as_view::<Luma<u8>>().unwrap().image_slice(), &[29, 23]);
     src.as_view_mut::<Luma<u8>>().unwrap().image_mut_slice()[1] = 33;
     assert_eq!(src.samples, [29, 33]);
     let upgraded = src.as_view_with_mut_samples::<Luma<u8>>().unwrap().try_upgrade().unwrap();
     assert_eq!(upgraded.image_slice(), &[29, 33]);
     assert_eq!(src.clone().try_into_buffer::<Luma<u8>>().unwrap().as_raw(), &[29, 33]);
     src.layout = SampleLayout::row_major_packed(1, 3, 1);
+    assert!(matches!(src.as_view::<Luma<u8>>(), Err(Error::TooLarge)));
     assert!(matches!(src.as_view_mut::<Luma<u8>>(), Err(Error::TooLarge)));
     assert!(matches!(src.clone().try_into_buffer::<Luma<u8>>(), Err((Error::TooLarge, _))));
     src.layout = SampleLayout::row_major_packed(2, 3, 1);
+    assert!(matches!(src.as_view::<Luma<u8>>(), Err(Error::ChannelCountMismatch(2, 1))));
     assert!(matches!(src.as_view_mut::<Luma<u8>>(), Err(Error::ChannelCountMismatch(2, 1))));
     src.layout.width_stride = 1;
     assert!(matches!(src.as_view_mut::<Luma<u8>>(), Err(Error::NormalFormRequired(PixelPacked))));
@@ -314,6 +317,10 @@ test "mutate pixels" {
 test "normal form, channels, capacity and ownership" {
     let layout = SampleLayout { channels: 1, channel_stride: 1, width: 2, width_stride: 1, height: 1, height_stride: 2 }
     let src = FlatSamples_2<Vec<u8>> { samples: [29u8, 23u8], layout: layout, color_hint: .None }
+    if images__flat__FlatSamples_Buffer__as_view<u8, Luma<u8>>(src) is .Ok(shared) {
+        assert shared.inner.samples[0] == 29u8
+        assert shared.inner.samples[1] == 23u8
+    } else { assert false }
     if images__flat__FlatSamples_Buffer__as_view_mut<u8, Luma<u8>>(mut src) is .Ok(view) {
         view.inner.samples[1] = 33u8
     } else { assert false }
@@ -330,6 +337,9 @@ test "normal form, channels, capacity and ownership" {
     } else { assert false }
     src.layout.width = 3u32
     src.layout.height_stride = 3u64
+    if images__flat__FlatSamples_Buffer__as_view<u8, Luma<u8>>(src) is .Err(tiny) {
+        assert tiny is .TooLarge
+    } else { assert false }
     if images__flat__FlatSamples_Buffer__as_view_mut<u8, Luma<u8>>(mut src) is .Err(short) {
         assert short is .TooLarge
     } else { assert false }
@@ -342,6 +352,12 @@ test "normal form, channels, capacity and ownership" {
     src.layout.channels = 2u8
     src.layout.width_stride = 2u64
     src.layout.height_stride = 6u64
+    if images__flat__FlatSamples_Buffer__as_view<u8, Luma<u8>>(src) is .Err(channels) {
+        if channels is .ChannelCountMismatch { field0: a, field1: b } {
+            assert a == 2u8
+            assert b == 1u8
+        } else { assert false }
+    } else { assert false }
     if images__flat__FlatSamples_Buffer__as_view_mut<u8, Luma<u8>>(mut src) is .Err(wrong) {
         if wrong is .ChannelCountMismatch { field0: a, field1: b } {
             assert a == 2u8

@@ -2946,6 +2946,14 @@ impl<'tcx> Function<'tcx> {
                 name
             };
             if index == 0
+                && let Some(view) = &self.field_slice
+                && view.consumed()
+            {
+                self.owned.insert(index);
+                self.params.push((name, view.output_type(types, ty)?));
+                continue;
+            }
+            if index == 0
                 && sig.output().is_unit()
                 && let Some((mapped, setter)) = types.cell_setter(body)
             {

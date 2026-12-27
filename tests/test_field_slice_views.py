@@ -187,6 +187,30 @@ impl<B: Restricted> Rows<B> {
         Rows { data: self.data.as_mut(), length: self.length }
     }
 }
+
+pub trait Format: Copy { type Elem: Copy; fn limit() -> u32; }
+impl Format for u32 { type Elem = u8; fn limit() -> u32 { 10 } }
+impl<B> Rows<B> {
+    pub fn lend_read<P: Format>(&self) -> Result<Layer<&[P::Elem], P>, u32>
+    where B: AsRef<[P::Elem]> {
+        Rows { data: self.data.as_ref(), length: self.length }.validate()
+    }
+    pub fn validate<P: Format>(self) -> Result<Layer<B, P>, u32>
+    where B: AsRef<[P::Elem]> {
+        if self.length > P::limit() { return Err(1); }
+        if self.data.as_ref().len() < self.length as usize { return Err(2); }
+        Ok(Layer { inner: self, marker: std::marker::PhantomData })
+    }
+}
+pub fn inspect(rows: &Rows<Vec<u8>>) -> u32 {
+    if let Ok(layer) = rows.lend_read::<u32>() {
+        return layer.inner.data[0] as u32;
+    }
+    42
+}
+pub fn reading(n: u32) -> u32 {
+    inspect(&Rows { data: vec![7u8, 8], length: n })
+}
 """
 
 DIRECT = r"""namespace baport
@@ -285,11 +309,28 @@ test "views keep the original storage" {
     assert storage.data[1] == 23
     assert modify(mut storage, 25u8) == 1
     assert storage.data[0] == 25
+    if Rows_B__lend_read<u8, u32>(storage) is .Ok(shared) {
+        assert shared.inner.data[0] == 25u8
+    } else { assert false }
+    if Rows_B__lend_read__std__vec__Vec_u8__u32(storage) is .Ok(concrete) {
+        assert concrete.inner.data[1] == 23u8
+    } else { assert false }
+    assert inspect(storage) == 25u32
+    let shared_input = Rows<[u8]> { data: storage.data[..], length: 1 }
+    if Rows_B__validate<u8, u32>(move shared_input) is .Ok(accepted) {
+        assert accepted.inner.data[0] == 25u8
+    } else { assert false }
     storage.length = 3
+    if Rows_B__lend_read<u8, u32>(storage) is .Err(short_read) {
+        assert short_read == 2u32
+    } else { assert false }
     if Rows_B__checked<u8, u32>(mut storage) is .Err(short_error) {
         assert short_error == 2
     } else { assert false }
     storage.length = 11
+    if Rows_B__lend_read__std__vec__Vec_u8__u32(storage) is .Err(invalid) {
+        assert invalid == 1u32
+    } else { assert false }
     if Rows_B__checked__std__vec__Vec_u8__u32(mut storage) is .Err(limit_error) {
         assert limit_error == 1
     } else { assert false }
@@ -307,6 +348,16 @@ test "views keep the original storage" {
     assert trim(mut outer, 17) == 1
     assert outer.inner.data[0] == 17
     assert outer.inner.data[1] == 8
+}
+"""
+
+SHARED_CONFLICT = r"""namespace baport
+test "shared view through move blocks writes" {
+    let rows = Rows<Vec<u8>> { data: [1u8, 2u8], length: 2 }
+    if Rows_B__lend_read<u8, u32>(rows) is .Ok(view) {
+        rows.data[0] = 3u8
+        assert view.inner.data[0] == 1u8
+    }
 }
 """
 
@@ -359,7 +410,7 @@ class FieldSliceViews(unittest.TestCase):
             subprocess.run([*CLI, source, port, "--verify", "--edges", "--count", "128"],
                            check=True, env=env, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
-            self.assertEqual({"compare", "update", "bounded", "nested", "cropped"},
+            self.assertEqual({"compare", "update", "bounded", "nested", "cropped", "reading"},
                              set(report["verified_symbols"]))
             blocked = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
             self.assertEqual(blocked, {
@@ -403,6 +454,20 @@ fn main() {
 """)
             subprocess.run(["rustc", "--edition=2024", oracle, "-o", root / "check"], check=True)
             subprocess.run([root / "check"], check=True, stderr=subprocess.PIPE)
+            oracle.write_text(SOURCE + r"""
+fn main() {
+    let mut rows = Rows { data: vec![1u8, 2], length: 2 };
+    if let Ok(view) = rows.lend_read::<u32>() {
+        let other = rows.slice_mut::<u8>();
+        other[0] = 3;
+        assert_eq!(view.inner.data[0], 1);
+    }
+}
+""")
+            rejected = subprocess.run(["rustc", "--edition=2024", oracle, "-o", root / "check"],
+                                      text=True, capture_output=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("E0502", rejected.stderr)
             for count, reason in [(3, "bounds_check"), (11, "assertion_failed")]:
                 direct.write_text(f"""namespace baport
 test "invalid length" {{
@@ -416,7 +481,7 @@ test "invalid length" {{
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(f"blood trap: {reason} in baport:baport.Frame_P__B__clip", result.stdout)
 
-            for conflict in (CONFLICT, OPTION_CONFLICT, RESULT_CONFLICT):
+            for conflict in (CONFLICT, OPTION_CONFLICT, RESULT_CONFLICT, SHARED_CONFLICT):
                 direct.write_text(conflict)
                 result = subprocess.run(command, cwd=port, env=env, text=True,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
