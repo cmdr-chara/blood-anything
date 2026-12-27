@@ -619,7 +619,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             ("next_multiple_of", [_]) if !integer.is_signed() => {
                 let remainder = self.unique_local(format!("baRemainder{suffix}"));
                 lines.push(format!("let {remainder}: {ty} = {x} % {y}"));
-                format!("if {remainder} == 0 {{ {x} }} else {{ {x} + ({y} - {remainder}) }}")
+                let add = if self.tcx.sess.overflow_checks() {
+                    format!("{x} + ({y} - {remainder})")
+                } else {
+                    format!("{x}.wrapping_add({y} - {remainder})")
+                };
+                format!("if {remainder} == 0 {{ {x} }} else {{ {add} }}")
             }
             ("wrapping_div", [_]) => {
                 lines.push(format!("assert {y} != 0"));
