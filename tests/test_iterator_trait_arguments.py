@@ -273,6 +273,141 @@ test "caller projected iterator" {{
 """)
             self.check_native(root, port, 3)
 
+    def test_two_fused_inputs_keep_distinct_item_types_in_a_tuple_result(self):
+        source_text = r"""
+use std::iter::Fuse;
+pub trait Join<L,R> {
+    type Out;
+    fn combine(&mut self, a: L, b: R) -> (Option<(L, R)>, Self::Out);
+    fn hint(left: usize, right: usize) -> usize;
+}
+pub struct Slot<I: Iterator> { pub iter: I, pub value: Option<I::Item> }
+impl<I: Iterator> Slot<I> {
+    pub fn read(&mut self) -> Option<I::Item> { self.iter.next() }
+    pub fn lower(&self) -> usize { self.iter.size_hint().0 }
+}
+pub struct Pair<I: Iterator, J: Iterator, F> {
+    pub left: Slot<Fuse<I>>, pub right: Slot<Fuse<J>>, pub op: F,
+}
+impl<I: Iterator, J: Iterator, F: Join<I::Item, J::Item>> Pair<I, J, F> {
+    pub fn read_pair(&mut self) -> Option<F::Out> {
+        let a = self.left.read()?;
+        let b = self.right.read()?;
+        let (unused, out) = self.op.combine(a, b);
+        if let Some((a, b)) = unused {
+            self.left.value = Some(a);
+            self.right.value = Some(b);
+        }
+        Some(out)
+    }
+    pub fn lower_pair(&self) -> usize { F::hint(self.left.lower(), self.right.lower()) }
+}
+#[derive(Copy, Clone)]
+pub struct Counter { pub n: i32 }
+impl Iterator for Counter {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.n == 0 { return None; }
+        self.n -= 1;
+        Some(self.n)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) { (self.n as usize, None) }
+}
+#[derive(Copy, Clone)]
+pub struct Short { pub n: i16 }
+impl Iterator for Short {
+    type Item = i16;
+    fn next(&mut self) -> Option<i16> {
+        if self.n == 0 { return None; }
+        self.n -= 1;
+        Some(self.n)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) { (self.n as usize, None) }
+}
+#[derive(Copy, Clone)]
+pub struct Mix { pub value: i32 }
+impl Join<i32, i16> for Mix {
+    type Out = i64;
+    fn combine(&mut self, a: i32, b: i16) -> (Option<(i32, i16)>, i64) {
+        self.value += a * 10 + b as i32;
+        (Some((a, b)), self.value as i64)
+    }
+    fn hint(left: usize, right: usize) -> usize { left * 10 + right }
+}
+pub fn run(p: &mut Pair<Counter, Short, Mix>) -> Option<i64> { p.read_pair() }
+pub fn check(p: &Pair<Counter, Short, Mix>) -> usize { p.lower_pair() }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "dual.rs"
+            source.write_text(source_text)
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            self.assertFalse(any(f["todo"] for f in report["functions"] + report["instances"]))
+            self.assertNotIn("BaTrait_std_clone_Clone", (port / "port.blood").read_text())
+            oracle = root / "oracle.rs"
+            oracle.write_text(source_text + r"""
+fn main() {
+    let mut p = Pair {
+        left: Slot { iter: Counter { n: 2 }.fuse(), value: None },
+        right: Slot { iter: Short { n: 4 }.fuse(), value: None },
+        op: Mix { value: 9 },
+    };
+    for _ in 0..4 {
+        let hint = check(&p);
+        let value = run(&mut p).unwrap_or(-1);
+        println!("{} {} {} {} {}", hint, value, p.left.value.unwrap(),
+                 p.right.value.unwrap(), p.op.value);
+    }
+}
+""")
+            subprocess.run(
+                ["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", root / "oracle"],
+                check=True,
+            )
+            rows = subprocess.check_output([root / "oracle"], text=True).splitlines()
+            with (port / "port.blood").open("a") as out:
+                out.write(r"""
+impl BaTrait_Join<i32, i16, i64> for Mix {
+    fn combine_L_R(mut arg0: Self, move arg1: i32, move arg2: i16) -> (Option<(i32, i16)>, i64) {
+        Mix_combine(mut arg0, arg1, arg2)
+    }
+    fn hint_L_R(move arg0: u64, move arg1: u64) -> u64 { Mix_hint(arg0, arg1) }
+}
+""")
+                for label, suffix in [
+                    ("generic", "<i32, Counter, i16, Short, i64, Mix>"),
+                    ("specialized", "__Counter_Short_Mix"),
+                    ("caller", ""),
+                ]:
+                    read = "Pair_I__J__F__read_pair" + suffix if suffix else "run"
+                    hint = "Pair_I__J__F__lower_pair" + suffix if suffix else "check"
+                    out.write(f'test "{label} distinct fused items" {{\n')
+                    out.write(r"""
+    let p = Pair<Counter, Short, Mix, i32, i16> {
+        left: Slot<Ext_std__iter__Fuse<Counter>, i32> {
+            iter: Ext_std__iter__Fuse<Counter> { iter: .Some(Counter { n: 2 }) }, value: .None
+        },
+        right: Slot<Ext_std__iter__Fuse<Short>, i16> {
+            iter: Ext_std__iter__Fuse<Short> { iter: .Some(Short { n: 4 }) }, value: .None
+        },
+        op: Mix { value: 9 }
+    }
+""")
+                    for row in rows:
+                        size, value, left, right, trace = row.split()
+                        expected = ".None" if value == "-1" else f".Some({value})"
+                        out.write(f"""
+    assert {hint}(p) == {size}u64
+    assert {read}(mut p) == Option<i64>{expected}
+    assert p.left.value == Option<i32>.Some({left})
+    assert p.right.value == Option<i16>.Some({right})
+    assert p.op.value == {trace}
+""")
+                    out.write("}\n")
+            self.check_native(root, port, 3)
+
     def test_cached_item_is_taken_once_before_resuming_iteration(self):
         source_text = r"""
 pub struct Data { pub n: i32 }

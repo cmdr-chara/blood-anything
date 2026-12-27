@@ -1598,7 +1598,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         found && crate::types::encodes_trait_type_parameters(tcx, owner)
     }
 
-    fn caller_param_has_trait(&self, index: u32, tr: DefId) -> bool {
+    pub(crate) fn caller_param_has_trait(&self, index: u32, tr: DefId) -> bool {
         self.tcx.param_env(self.id).caller_bounds().any(|clause| {
             let Some(bound) = clause.as_trait_clause() else {
                 return false;
@@ -1610,7 +1610,8 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     // The generated Fuse witness is structural: `Fuse<I>: Iterator` is
-    // available when the inner iterator and its clone witness are available.
+    // available when the inner iterator witness is available. Only cloning
+    // the adapter itself requires Clone on the iterator.
     // The synthetic Iterator trait also carries item operations in ports that
     // use them, so the caller is strengthened with the corresponding item
     // bound after lowering.
@@ -1625,9 +1626,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return false;
         };
         let iterator = self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
-            && self.caller_param_has_trait(param.index, tr)
-            && self
-                .caller_param_has_trait(param.index, self.tcx.lang_items().clone_trait().unwrap());
+            && self.caller_param_has_trait(param.index, tr);
         let clone = self.tcx.is_lang_item(tr, crate::LangItem::Clone)
             && self.caller_param_has_trait(param.index, tr);
         if iterator {

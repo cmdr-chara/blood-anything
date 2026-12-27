@@ -2325,17 +2325,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("borrowed trait operation result".into());
             }
-            output(
-                if owner == tr
-                    && iterator_related_trait(tcx, owner)
-                    && has_owner_projection(tcx, owner, implementor, sig.output())
-                {
-                    declaration_sig.output()
-                } else {
-                    sig.output()
-                },
-                true,
-            )?
+            let projected = owner == tr
+                && has_owner_projection(tcx, owner, implementor, sig.output());
+            if projected
+                && owner.is_local()
+                && !method_own_generics
+                && encodes_trait_type_parameters(tcx, owner)
+                && matches!(declaration_sig.output().kind(), ty::Tuple(_))
+                && !self.nested_implementor(sig.output(), implementor)
+            {
+                // The entire tuple belongs to the trait declaration. Keep
+                // both its formal inputs and Self's associated types in scope.
+                self.program
+                    .types
+                    .in_trait(owner, |types| types.signature_type(declaration_sig.output()))?
+            } else if projected && iterator_related_trait(tcx, owner) {
+                output(declaration_sig.output(), true)?
+            } else {
+                output(sig.output(), true)?
+            }
         };
         if let Some(key) = conversion_call {
             self.calls.push(crate::program::Call {

@@ -3745,6 +3745,7 @@ impl<'tcx> Function<'tcx> {
                         if matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if tcx.parent(def_id) == owner)
                             && is_param(alias.args.type_at(0)))
                 }) || uses_trait_projection(tcx, ty, owner, param.index)
+                    || types.uses_iterator_item_field(ty, owner, param.index)
             });
             let needed = needed_traits.contains(&(owner, param.index));
             // A local bound such as M: Map<I::Item> can reuse the item
@@ -6447,6 +6448,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut cursor = 0;
     let mut seed_map: HashMap<Key, Vec<ty::TraitRef<'_>>> = HashMap::new();
     let mut edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
+    let mut fused_items = Vec::new();
     while cursor < ids.len() {
         let id = ids[cursor];
         if program.functions[&id].todo.is_some() {
@@ -6534,11 +6536,14 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     })
             });
         let storable = lower.storable.clone();
-        let fused_iterator_params: Vec<u32> = lower
+        let fused_iterator_params: Vec<_> = lower
             .fused_iterator_params
             .borrow()
             .iter()
-            .copied()
+            .map(|&index| {
+                let clone = tcx.lang_items().clone_trait().expect("Clone is a lang item");
+                (index, lower.caller_param_has_trait(index, clone))
+            })
             .collect();
         let propagated_refs: Vec<ty::TraitRef<'_>> = lower.propagated_refs.borrow().clone();
         let propagation_edges: Vec<(DefId, ty::GenericArgsRef<'_>)> =
@@ -6577,7 +6582,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     .clone_trait()
                     .expect("Clone is a lang item"),
             );
-            for index in fused_iterator_params {
+            for (index, cloneable) in fused_iterator_params {
                 let generics = tcx.generics_of(id.id);
                 let Some(param) = (0..generics.count())
                     .map(|i| generics.param_at(i, tcx))
@@ -6593,14 +6598,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     .get(&item_name)
                     .cloned()
                     .unwrap_or_else(|| item_name.clone());
-                ensure_generic_bound(&mut f.generics, &owner, &clone_name);
+                if cloneable {
+                    ensure_generic_bound(&mut f.generics, &owner, &clone_name);
+                }
                 ensure_generic_bound(
                     &mut f.generics,
                     &owner,
                     &format!("{iterator_name}<{item_argument}>"),
                 );
                 if item_argument == item_name {
-                    ensure_generic_bound(&mut f.generics, &item_name, &clone_name);
+                    fused_items.push((id, item_name));
                 }
             }
         }
@@ -6934,6 +6941,20 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         .lang_items()
         .clone_trait()
         .map(|id| crate::types::trait_name(tcx, id));
+    // Only item_clone in the final Iterator operation set makes the
+    // generated Fuse implementation require a Clone witness on the item.
+    if let Some(clone_name) = &clone_witness_name
+        && program.functions.values().any(|f| {
+            f.todo.is_none() && f.operations.iter().any(|op| {
+                tcx.is_lang_item(op.owner, crate::LangItem::Iterator) && op.name == "item_clone"
+            })
+        })
+    {
+        for (key, item) in fused_items {
+            let f = program.functions.get_mut(&key).unwrap();
+            ensure_generic_bound(&mut f.generics, &item, clone_name);
+        }
+    }
     let mut clone_needing = HashSet::new();
     for &id in &ids {
         if bodies

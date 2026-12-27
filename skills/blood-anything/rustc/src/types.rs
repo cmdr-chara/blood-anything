@@ -3245,6 +3245,33 @@ impl<'tcx> Types<'tcx> {
         self.adt_projection_fields_at(id, 0)
     }
 
+    // A nested adapter such as Fuse<I> contributes I::Item to its
+    // enclosing aggregate's layout even when the signature omits I::Item.
+    pub(crate) fn uses_iterator_item_field(
+        &self,
+        ty: Ty<'tcx>,
+        owner: DefId,
+        index: u32,
+    ) -> bool {
+        let ty::Adt(def, args) = ty.peel_refs().kind() else {
+            return false;
+        };
+        if !def.did().is_local() || !self.tcx.is_lang_item(owner, crate::LangItem::Iterator) {
+            return false;
+        }
+        self.adt_projection_fields(def.did()).into_iter().any(|field| {
+            let ty::Alias(_, alias) = field.kind() else {
+                return false;
+            };
+            let ty::Param(p) = alias.args.type_at(0).kind() else {
+                return false;
+            };
+            matches!(alias.kind, ty::AliasTyKind::Projection { def_id }
+                if self.tcx.parent(def_id) == owner)
+                && matches!(args.type_at(p.index as usize).kind(), ty::Param(p) if p.index == index)
+        })
+    }
+
     fn adt_projection_fields_at(&self, id: DefId, depth: u32) -> Vec<Ty<'tcx>> {
         let tcx = self.tcx;
         let def = tcx.adt_def(id);
