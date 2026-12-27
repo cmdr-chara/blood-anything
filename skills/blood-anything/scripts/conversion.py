@@ -10,17 +10,25 @@ import tempfile
 
 from ba import execute, package_manifest, read, require, verify, write
 
+EXECUTABLE = "run.exe" if os.name == "nt" else "run"
+
 
 def build(root, source):
     manifest = package_manifest("converted", '    entry: "converted.main"\n')
     (root / "package.blood").write_text(manifest)
-    (root / "main.blood").write_text("namespace converted\n\n" + source, encoding="utf-8")
-    for command in (["check", "--all-errors"], ["build", "-o", "run"]):
+    (root / "main.blood").write_text(
+        "namespace converted\n\n" + source, encoding="utf-8"
+    )
+    for command in (["check", "--all-errors"], ["build", "-o", EXECUTABLE]):
         result = subprocess.run(
-            ["blood", *command], cwd=root, text=True, capture_output=True, timeout=120
+            ["blood", *command, "--db", root.parent / (command[0] + "-db")],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            timeout=120,
         )
         require(result.returncode == 0, result.stdout + result.stderr)
-    return root / "run"
+    return root / EXECUTABLE
 
 
 def application(args, root):
@@ -71,7 +79,9 @@ def dispatch(args):
         else:
             from scalar_worker import convert, export
 
-            report = convert(args, root) if args.action == "convert" else export(args, root)
+            report = (
+                convert(args, root) if args.action == "convert" else export(args, root)
+            )
         write(root / "report.json", report)
         root.rename(dest)
     return report
@@ -89,7 +99,9 @@ def main(argv):
         parser.add_argument("function")
         parser.add_argument("--port", type=Path)
     if action in ("plan", "convert"):
-        parser.add_argument("--types", help="scalar signature, e.g. i64,i64->bool")
+        parser.add_argument(
+            "--types", help="signature, e.g. i64,i64->bool or str,i64->str (Ruby/Go)"
+        )
     if action != "plan":
         parser.add_argument("destination", type=Path)
     if app or action == "convert":

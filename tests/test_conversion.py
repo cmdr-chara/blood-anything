@@ -24,6 +24,84 @@ class Conversion(unittest.TestCase):
     def source(self, name, contents):
         (self.root / name).write_text(dedent(contents), encoding="utf-8")
 
+    def native(self, assertion):
+        for condition, failures in [(assertion, 0), (f"!({assertion})", 1)]:
+            (self.root / "out/probe_test.blood").write_text(
+                'namespace converted\ntest "check port" { assert ' + condition + ' }\n'
+            )
+            run = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", self.root / f"test-{failures}.db", "--json"],
+                cwd=self.root / "out", capture_output=True, text=True, timeout=120,
+                env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
+            )
+            self.assertEqual(run.returncode, failures, run.stdout + run.stderr)
+            report = json.loads(run.stdout)
+            self.assertEqual(report["executed"], 1)
+            self.assertEqual(report["cached"], 0)
+            self.assertEqual(report["failed"], failures)
+            self.assertEqual(report["passed"], 1 - failures)
+
+    @unittest.skipUnless(shutil.which("ruby") and importlib.util.find_spec("tree_sitter_ruby"),
+                         "Ruby and grammar")
+    def test_ruby(self):
+        self.source("cost.rb", """
+            def cost(s, limit)
+              n = s.length
+              while n < limit
+                n += 1
+              end
+              if n > 3
+                "long:" + s
+              else
+                "short:" + s
+              end
+            end
+            def floor(n)
+              n -= 2
+              n / 4 + n % 3
+            end
+            def effect(n)
+              puts n
+            end
+        """)
+        info = self.cli("plan", "cost.rb", "--function", "effect")
+        self.assertEqual(info["functions"][0]["decision"], "manual")
+        self.source("cases", json.dumps([["é🍁", 3], ["x\ny", 0], ["", 4]]))
+        opts = ("--types", "str,i64->str", "--cases", "cases")
+        self.assertEqual(self.cli("convert", "cost.rb", "cost", "out", *opts)["matched"], 3)
+        self.native('port("é🍁", 2) == "short:é🍁"')
+        self.source("wrong.blood", 'pub fn port(s: str, n: i64) -> str { "bad" }')
+        result = self.cli("convert", "cost.rb", "cost", "bad", *opts, "--port", "wrong.blood",
+                          success=False)
+        self.assertIn("mismatch", result["error"])
+        self.assertFalse((self.root / "bad").exists())
+        self.source("cases", "[[-5], [5], [-4], [0]]")
+        self.assertEqual(self.cli("convert", "cost.rb", "floor", "numbers", "--cases", "cases")["matched"], 4)
+
+    @unittest.skipUnless(shutil.which("go") and importlib.util.find_spec("tree_sitter_go"),
+                         "Go and grammar")
+    def test_go(self):
+        self.source("cost.go", """
+            package rates
+            func Cost(s string, a,b int64) int64 {
+                s += "!"
+                var n int64 = int64(len(s))
+                for i := 0; i < 3; i++ { n += a; a-- }
+                if n > b { return b }
+                return n
+            }
+            func bad(s []int) int { return len(s) }
+        """)
+        info = self.cli("plan", "cost.go")
+        self.assertEqual([f["decision"] for f in info["functions"]], ["automatic", "manual"])
+        self.source("cases", json.dumps([["é🍁", 3, 100], ["", -5, 3], ["abc", 9, 1]]))
+        result = self.cli("convert", "cost.go", "Cost", "out", "--cases", "cases")
+        self.assertEqual(result["matched"], 3)
+        self.native('port("é🍁", 3, 100) == 13')
+        self.source("cases", '[[true, 3, 1]]')
+        result = self.cli("convert", "cost.go", "Cost", "bad", "--cases", "cases", success=False)
+        self.assertIn("case 0", result["error"])
+
     def cli(self, *args, success=True):
         run = subprocess.run(
             [sys.executable, BA, *args, "--json"],
@@ -281,5 +359,5 @@ class Conversion(unittest.TestCase):
         self.assertFalse((self.root / "audit").exists())
         self.source("budget.blood", "pub fn port(a: i64, b: i64) -> bool { a + b <= 100 }")
         self.assertEqual(self.cli(*command)["matched"], 3)
-        (self.root / "audit/run").write_bytes(b"edited")
+        (self.root / "audit" / ("run.exe" if os.name == "nt" else "run")).write_bytes(b"edited")
         self.assertIn("changed", self.cli("export", "audit", "bundle", success=False)["error"])

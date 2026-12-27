@@ -50,6 +50,19 @@ def block(lines):
     return "{\n" + indent("\n".join(lines), "    ") + "\n}"
 
 
+def binary(op, left, right):
+    a, at = left
+    b, bt = right
+    require(at == bt, "mixed operand types")
+    if op in ("==", "!=", "<", ">", "<=", ">=") or (at == "bool" and op in ("&&", "||")):
+        return f"({a} {op} {b})", "bool"
+    if at == "i64" and op in ("+", "-", "*"):
+        return f"({a} {op} {b})", at
+    if at == "str" and op == "+":
+        return f"{{ let joined: str = ({a}).clone()\njoined.push({b})\njoined }}", at
+    raise ValueError(f"unsupported {at} operator {op}")
+
+
 @dataclass
 class Function:
     module: dict
@@ -281,15 +294,7 @@ class Emitter:
                     )
                 return f"(std.sys.Env.arg({index}) ?? {fallback})", "str"
             op = {"===": "==", "!==": "!=", "and": "&&", "or": "||"}.get(op, op)
-            a, at = self.expr(left)
-            b, bt = self.expr(right)
-            require(at == bt, "mixed operand types")
-            if op in ("==", "!=", "<", ">", "<=", ">=") or (at == "bool" and op in ("&&", "||")):
-                return f"({a} {op} {b})", "bool"
-            if at == "i64" and op in ("+", "-", "*"):
-                return f"({a} {op} {b})", at
-            if at == "str" and op == "+":
-                return f"{{ let joined: str = ({a}).clone()\njoined.push({b})\njoined }}", at
+            return binary(op, self.expr(left), self.expr(right))
         if kind in ("conditional_expression", "ternary_expression"):
             a, cond, b = parts if self.program.python else [parts[1], parts[0], parts[2]]
             yes, ty = self.expr(a)

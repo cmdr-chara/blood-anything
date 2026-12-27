@@ -4,12 +4,16 @@
 | --- | --- | --- |
 | [Native CLI conversion](../tests/test_conversion.py) | 14 input cases across Python and JS/TS commands, including UTF-16 lengths, nonzero exits and stderr. A mismatching numeric input rejects the conversion. | Linux x86-64, Blood 0.0.23 and Node.js 24.13.1, UTF-8 and bounded integer operations |
 | [Function workers](../skills/blood-anything/references/conversion.md) | Two C functions, one Bash predicate, 2,002 calls on one exported worker, a separate 64-bit boundary batch and rejection of a changed executable | Signed 64-bit inputs, Boolean or signed 64-bit result, manual Bash port |
+| [Ruby and Go conversion](../tests/test_conversion.py) | Differential runs on Ruby 3.0.2 and Go 1.18.1, native Blood length assertions, signed division and a rejected wrong port | Blood 0.0.23, Linux x86-64, bounded arithmetic, scalar UTF-8 subset |
+| [Function protocol](../tests/test_function_protocol.py) | Python, Node.js 24 JS/TS, Ruby, PHP 8.1, Perl, Lua 5.4, Bash and argv wrapper. [Caller tests](../tests/test_caller_link.py) cover drift, edits, digest failure and rollback | Linux, single function per process. [Runtime limits](../skills/blood-anything/references/conversion.md#compare-named-functions-over-json) |
+| [Verification](../tests/test_verification.py) | Native mutation runs, calibration, contracts, frozen cases, direct Rust comparisons and per-body probes | Blood 0.0.22 and 0.0.23 on Linux |
+| [Build targets](../tests/test_cli.py) | Native Linux and WASI execution, Windows x64 LLVM target | Windows native execution remains untested |
 | CLI | 65 tests across CLI, bridges, MCP and Blood examples | Small trusted programs on Linux |
 | Rust → Blood | Two compiled programs, seven matching inputs | Newline counting only |
 | Language notes | Written guidance | Guidance alone does not provide an adapter |
 | [Blood patterns](../skills/blood-anything/references/idioms.md) | Three executable examples for list clipping, validation and parsing | Isolated tests with Blood 0.0.23 on Linux |
 | Benchmarking | Wall, CPU and peak RSS with a 32 MiB allocation regression test | See also [per-export timings](../benchmarks/README.md) |
-| Native FFI | Rust scaffold and Blood exports compiled for Rust, C, Python, Go and Node.js | Linux x86-64, scalar results and byte buffers |
+| Native FFI | Rust scaffold and Blood exports compiled for Rust, C, Python, Go and Node.js. [Binding tests](../tests/test_bridge.py) exercise Java 11, Kotlin 2.1.21 and C# with Mono 6.8 | Linux x86-64, scalar results and byte buffers |
 | MCP | SDK client, access modes, resource discovery, generation, compilation, replay and mismatch detection | stdio with Python MCP 1.29.0 |
 | Translation | Four functions, 128 generated comparisons and a separate MCP translation test | Numeric subset only |
 | Typed Rust translation | 16 generated functions, 192 comparisons across six numeric exports, native Blood tests for mutation and error handling | macOS arm64, Python 3.12, Blood 0.0.19, rustc 1.101.0-nightly (2026-10-01 toolchain) |

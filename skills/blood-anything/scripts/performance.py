@@ -1,10 +1,12 @@
-"""Per-export native timing and trusted Python adapter profiling."""
+"""Per-export native timing and trusted Python and Node adapter profiling."""
 
 import json
 from pathlib import Path
 import statistics
 import subprocess
 import tempfile
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 from ba import execute, read, require, verify, write
 
 
@@ -108,45 +110,66 @@ def measure(pkg, source, functions, prefix, vectors, workspace=False, edition="2
     )
 
 
+def v8_frames(profile, root):
+    frames = {}
+    for node in profile["nodes"]:
+        frame = node["callFrame"]
+        url = urlsplit(frame["url"])
+        if url.scheme != "file" or url.netloc:
+            continue
+        path = Path(url2pathname(url.path)).resolve()
+        if not path.is_relative_to(root):
+            continue
+        relative = path.relative_to(root)
+        if "node_modules" in relative.parts:
+            continue
+        frames[node["id"]] = dict(
+            file=relative.as_posix(),
+            line=frame["lineNumber"] + 1,
+            function=frame["functionName"] or "<anonymous>",
+            samples=0,
+            self_s=0.0,
+        )
+    for node_id, micros in zip(profile["samples"], profile["timeDeltas"], strict=True):
+        if node_id in frames:
+            frames[node_id]["samples"] += 1
+            frames[node_id]["self_s"] += micros / 1_000_000
+    return frames.values()
+
+
 def hotspots(root, state, name, unit, timeout):
     cmd = unit["original"]
+    executable = Path(cmd[0]).stem.lower()
+    node = executable in ("node", "nodejs")
     require(
-        len(cmd) >= 2 and Path(cmd[0]).name.lower().startswith("python") and cmd[1].endswith(".py"),
-        "hotspots expects a Python original adapter, python file.py [args]",
+        len(cmd) >= 2 and not cmd[1].startswith("-") and (
+            (executable.startswith("python") and cmd[1].endswith(".py"))
+            or (node and cmd[1].endswith((".js", ".mjs", ".cjs")))
+        ),
+        "hotspots expects python file.py [args] or node file.js [args]",
     )
     totals = {}
     baseline = read(state / (name + ".record.json"))["results"]
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "stats.json"
+        if node:
+            flags = ["--cpu-prof", f"--cpu-prof-dir={tmp}", f"--cpu-prof-name={report.name}"]
+            metrics = ("samples", "self_s")
+        else:
+            flags = [str(Path(__file__).with_name("profile_python.py")), str(report)]
+            metrics = ("calls", "self_s", "cumulative_s")
         for case in unit["cases"]:
             report.unlink(missing_ok=True)
-            out, _ = execute(
-                root,
-                [
-                    cmd[0],
-                    str(Path(__file__).with_name("profile_python.py")),
-                    str(report),
-                    *cmd[1:],
-                ],
-                case,
-                timeout,
-            )
+            out, _ = execute(root, [cmd[0], *flags, *cmd[1:]], case, timeout)
             verify(out, baseline[case["id"]], f"{name}: profiled output drift")
-            for row in read(report):
+            profile = read(report)
+            for row in (v8_frames(profile, root) if node else profile):
                 key = (row["file"], row["line"], row["function"])
-                item = totals.setdefault(
-                    key,
-                    dict(
-                        file=key[0],
-                        line=key[1],
-                        function=key[2],
-                        calls=0,
-                        self_s=0.0,
-                        cumulative_s=0.0,
-                    ),
-                )
-                for k in ("calls", "self_s", "cumulative_s"):
-                    item[k] += row[k]
+                if key not in totals:
+                    totals[key] = row
+                else:
+                    for metric in metrics:
+                        totals[key][metric] += row[metric]
     require(totals, "no project functions measured")
     result = sorted(totals.values(), key=lambda x: -x["self_s"])[:50]
     write(state / (name + ".hotspots.json"), result)

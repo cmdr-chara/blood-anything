@@ -13,11 +13,13 @@ LANG = {
     ".mjs": "javascript",
     ".jsx": "javascript",
     ".go": "go",
+    ".rb": "ruby",
     ".sh": "bash",
     ".bash": "bash",
 }
 DEFS = {
     "function_item",
+    "method",
     "function_definition",
     "function_declaration",
     "method_declaration",
