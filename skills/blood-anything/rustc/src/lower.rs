@@ -4492,7 +4492,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         match ty.kind() {
             ty::Slice(element) | ty::Array(element, _) => Some(*element),
             ty::Adt(def, args)
-                if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                if (self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                    || self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did()))
                     && self.program.types.global_allocator(args) =>
             {
                 Some(args.type_at(0))
@@ -4521,7 +4522,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-        let by_view = matches!(element.kind(), ty::Param(_));
+        // A local record's Debug body receives a shared view. Resolve the
+        // implementation below and pass the indexed place directly, even
+        // when the record contains an iterator with an observable Clone.
+        let by_view = matches!(element.kind(), ty::Param(_) | ty::Alias(..))
+            || matches!(element.kind(), ty::Adt(def, _) if def.is_struct() && def.did().is_local());
         if !by_view
             && (!element.is_freeze(self.tcx, env)
                 || !self.program.types.cloneable_data(element)
@@ -4592,7 +4597,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         // type is the concrete one, whose implementation the dynamic
         // dispatch selects anyway.
         let ty = self.check.expr_ty(arg).peel_refs();
-        if matches!(ty.kind(), ty::Param(_))
+        if matches!(ty.kind(), ty::Param(_) | ty::Alias(..))
             || self.program.types.slice_iter_element(ty).is_some()
             || self.program.types.integer_range(ty)
             || self.program.types.shared_text(ty)
@@ -4617,7 +4622,14 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         if matches!(ty.kind(), ty::Adt(..))
             && self.fmt_debug_derived_struct_shape(ty).is_some()
         {
-            let text = self.expr(arg)?;
+            let mut text = self.expr(arg)?;
+            if crate::types::std_iter_adaptor(self.tcx, ty).is_some()
+                && !Self::fmt_repeatable_through_refs(arg)
+            {
+                let bind = self.unique_local(format!("baFmtAdapter{}", arg.hir_id.local_id.as_u32()));
+                lines.push(format!("let {bind} = {text}"));
+                text = bind;
+            }
             return self
                 .fmt_debug_push_derived_struct(buf, ty, text, lines)
                 .map(|_| ());
@@ -12748,6 +12760,13 @@ let {pair} = {value}[{at}].clone()
                 }) {
                     return Err("stored mutable borrow".into());
                 }
+                // A match inspects the tuple in place. In particular, derived
+                // equality matches two shared references to recursive values.
+                // Copying both trees on each descent changes its cost and can
+                // exhaust the stack before the first unequal variant.
+                let inspected = matches!(self.tcx.parent_hir_node(e.hir_id),
+                    hir::Node::Expr(parent) if matches!(parent.kind,
+                        E::Match(head, _, MatchSource::Normal) if head.hir_id == e.hir_id));
                 let values = xs
                     .iter()
                     .map(|x| {
@@ -12769,16 +12788,14 @@ let {pair} = {value}[{at}].clone()
                         } else {
                             value
                         };
-                        // A literal owns its items, and str items are read views.
-                        // So does a snapshot returned to the caller.
+                        let item_ty = self.check.expr_ty_adjusted(x);
+                        // Stored literals own their elements in Blood. A shared
+                        // borrow can only become a snapshot of inert data.
                         Ok(
                             if crate::types::shared_str(self.check.expr_ty(x))
-                                || (self.program.functions[&self.key].snapshot_text
-                                    || self.option_snapshot)
-                                    && self
-                                        .program
-                                        .types
-                                        .snapshot_ref(self.check.expr_ty_adjusted(x))
+                                || (!inspected
+                                    && self.program.types.snapshot_ref(item_ty)
+                                    && self.program.types.snapshot_cloneable_data(item_ty))
                             {
                                 format!("({value}).clone()")
                             } else {

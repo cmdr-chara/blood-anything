@@ -13035,6 +13035,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ]))
             }
             ty::Adt(def, args) if self.structural_clone_struct(ty) => {
+                // A derived Clone can copy the entire record even when a
+                // field has a custom Clone. Follow rustc's proof for the
+                // enclosing type before dispatching to the field witnesses.
+                if self.trivial_clone(ty) && self.program.types.cloneable_data(ty) {
+                    return Ok(format!("({value}).clone()"));
+                }
                 let variant = def.non_enum_variant();
                 if variant.fields.is_empty() {
                     return Err("derived unit struct Clone".into());
@@ -14373,13 +14379,24 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let source = self.expr(receiver)?;
                 return self.structural_witness_clone(source, ty, 0);
             }
+            // Preserve calls to local handwritten implementations when their
+            // generic fields have their own representation-preserving Clone.
+            let instance = ty::Instance::try_resolve(tcx, env, id, tcx.mk_args(&[ty.into()]))
+                .ok()
+                .flatten();
+            let local_clone = instance.filter(|instance| {
+                instance.def_id().is_local()
+                    && !self.program.types.is_partial_view(ty)
+                    && tcx.impl_of_assoc(instance.def_id())
+                        .is_some_and(|imp| !tcx.is_automatically_derived(imp))
+            });
             // std's Option and array Clone implementations are structural:
             // each payload/element clone happens in order, and only for an
             // occupied Option. Reproduce that structure recursively so nested
             // generic options and const-length arrays use the leaf witness.
             if ((matches!(ty.kind(), ty::Adt(def, _) if tcx.is_lang_item(def.did(), LangItem::Option))
                 || matches!(ty.kind(), ty::Array(..)))
-                || (!inert_structural_copy
+                || ((!inert_structural_copy || (ty.has_non_region_param() && local_clone.is_none()))
                     && (self.structural_clone_struct(ty)
                         || crate::types::is_std_iter_fuse(tcx, ty)
                         || crate::types::is_std_iter_peekable(tcx, ty))))
@@ -14395,16 +14412,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let source = self.expr(receiver)?;
                 return self.structural_witness_clone(source, ty, 0);
             }
-            let instance = ty::Instance::try_resolve(tcx, env, id, tcx.mk_args(&[ty.into()]))
-                .ok()
-                .flatten();
-            if let Some(instance) = instance
-                && instance.def_id().is_local()
-                && !self.program.types.is_partial_view(ty)
-                && tcx
-                    .impl_of_assoc(instance.def_id())
-                    .is_some_and(|imp| !tcx.is_automatically_derived(imp))
-            {
+            if let Some(instance) = local_clone {
                 return self.invoke_instantiated(
                     self.call_key(instance.def_id(), instance.args)?,
                     &[receiver],
@@ -15585,7 +15593,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("pop_front of a non-place".into());
                 };
                 let target = self.check.expr_ty(e);
-                if self.program.types.borrowed(target) {
+                if self.program.types.borrowed(target)
+                    && !self.program.types.snapshot_cloneable_data(target)
+                {
                     return Err("pop_front of a borrowed element".into());
                 }
                 lines.push(format!("(try {place}.remove(0u64)).ok()"));

@@ -26,7 +26,8 @@ function decode(line) {
 }
 
 export function openSession() {
-  const child = spawn(fileURLToPath(new URL("run", import.meta.url)), ["--serve"], {
+  const binary = process.platform === "win32" ? "run.exe" : "run";
+  const child = spawn(fileURLToPath(new URL(binary, import.meta.url)), ["--serve"], {
     stdio: ["pipe", "pipe", "inherit"],
   });
   const requests = [];

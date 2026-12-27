@@ -245,17 +245,39 @@ def compare(args, name, unit, root, state):
             for s, v in raw.items()
         }
         report["cases"][case["id"]] = times
+        ratios = [x / y for x, y in zip(raw["original"], raw["blood"], strict=True)]
+        times["paired_speedup"] = {"samples": ratios, "median": statistics.median(ratios)}
         print(case["id"], *(f"{s}={times[s]['median_ns'] / 1e6:.3f}ms" for s in order))
     write(state / (name + ".bench.json"), report)
 
 
 def main():
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    if sys.argv[1:2] == ["body-coverage"]:
+        from body_coverage import main as body_coverage
+
+        return body_coverage(sys.argv[2:])
+    if sys.argv[1:2] == ["build"]:
+        from targets import build
+
+        return build(sys.argv[2:])
+    if sys.argv[1:2] in (["verify"], ["mutate"], ["calibrate"], ["infer"], ["approve"], ["freeze"]):
+        from verification import main as verify_port
+
+        return verify_port(sys.argv[1:])
+    if sys.argv[1:2] in (["activate"], ["restore"]):
+        from caller_link import main as link
+
+        return link(sys.argv[1:])
+    if sys.argv[1:2] == ["function"]:
+        from function_protocol import main as function
+
+        return function(sys.argv[2:])
     if sys.argv[1:3] == ["app", "convert"] or sys.argv[1:2] in (["plan"], ["convert"], ["export"]):
         from conversion import main as convert
 
         return convert(sys.argv[1:])
     if sys.argv[1:2] == ["workspace"]:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
         from workspace import workspace
 
         p = argparse.ArgumentParser(
@@ -279,7 +301,6 @@ def main():
     ):
         import runpy
 
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
         name = {
             "bridge": "bridge.py",
             "lab": "lab.py",
@@ -291,12 +312,11 @@ def main():
         }[sys.argv.pop(1)]
         runpy.run_path(str(Path(__file__).with_name(name)), run_name="__main__")
         return
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
     import workflow
 
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Conversion: app convert, plan, convert, export. See also app (React), lab, workspace, migrate, translate, live-http, bridge (FFI), mcp (stdio). Use COMMAND --help.",
+        epilog="Conversion: app convert, plan, convert, export, function, build, activate, restore. Verification: verify, mutate, calibrate, infer, approve, freeze, body-coverage. See also app (React), lab, workspace, migrate, translate, live-http, bridge (FFI), mcp (stdio). Use COMMAND --help.",
     )
     parser.add_argument(
         "action",

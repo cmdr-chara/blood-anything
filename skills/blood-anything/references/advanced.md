@@ -43,3 +43,5 @@ Gate failure writes NAME.failure.json for replay when a fresh comparison fails. 
 ## Function profiling
 
 For an original command of the form python script.py [args], run hotspots PROJECT --unit NAME after record. The command uses cProfile on every recorded input, checks output parity and saves up to 50 project frames by self time to NAME.hotspots.json. Cumulative times include callees and overlap. Import, profiler and wrapper overhead may affect results. Native extension internals are excluded. For Rust and Blood exports use translate --bench or migrate --bench. For complete CLI processes use profile.
+
+For `node script.js [args]`, including .cjs and .mjs files, the same command collects a V8 CPU profile per case. It verifies stdout, stderr and exit status against the recording and sums sample intervals by project file, line and function. The report gives sample counts and estimated self time in seconds. Short functions can receive zero samples. Files in node_modules and frames outside the project are excluded.

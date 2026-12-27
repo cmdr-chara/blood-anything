@@ -1,4 +1,6 @@
 import json
+import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -45,7 +47,59 @@ class Workflow(unittest.TestCase):
         self.call("bench", "--runs", "2")
         report = json.loads((self.state / "example.bench.json").read_text())
         self.assertEqual(len(report["cases"]["sample"]["blood"]["samples_ns"]), 2)
+        pair = report["cases"]["sample"]
+        self.assertEqual(pair["paired_speedup"]["samples"], [
+            x / y for x, y in zip(pair["original"]["samples_ns"], pair["blood"]["samples_ns"])
+        ])
         self.assertIn("GATE PASS", self.call("gate"))
+
+    def cli_package(self):
+        sys.path.insert(0, str(BA.parent))
+        try:
+            from ba import package_manifest
+        finally:
+            sys.path.pop(0)
+        (self.root / "package.blood").write_text(package_manifest("probe"))
+        (self.root / "main.blood").write_text(r'''namespace probe
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("hello\n")?
+}
+''')
+
+    @unittest.skipUnless(shutil.which("blood") and shutil.which("node")
+                         and (os.getenv("BLOOD_WASM_LD") or shutil.which("wasm-ld")),
+                         "Blood, wasm-ld and Node required")
+    def test_wasi_command(self):
+        self.cli_package()
+        output = str(self.root / "test command.wasm")
+        args = ["--entry", "probe.main", "--target", "wasi", "--output", output]
+        self.unit["blood"] = json.loads(self.call("build", *args))["blood"]
+        self.assertIn("already exists", self.call("build", *args, fail=True))
+        (self.root / "original.py").write_text('import sys; sys.stdout.buffer.write(b"hello\\n")')
+        self.save()
+        self.call("record")
+        self.call("diff")
+        self.call("bench", "--runs", "2")
+        self.unit["blood"][-1] = str(self.root / "missing.wasm")
+        self.save()
+        self.call("diff", fail=True)
+
+    @unittest.skipUnless(shutil.which("blood"), "Blood required")
+    def test_windows_target(self):
+        self.cli_package()
+        output = self.root / "program.exe"
+        args = ["--entry", "probe.main", "--target", "windows-x64", "--output", str(output)]
+        if os.name == "nt":
+            argv = json.loads(self.call("build", *args))["blood"]
+            self.assertEqual(subprocess.check_output(argv), b"hello\\n")
+        else:
+            report = json.loads(self.call("build", *args, "--emit-ir"))
+            self.assertNotIn("blood", report)
+            modules = list(output.glob("*.ll"))
+            self.assertTrue(modules)
+            for module in modules:
+                self.assertIn('target triple = "x86_64-pc-windows-msvc"', module.read_text())
 
     def test_analysis(self):
         (self.root / "Cargo.toml").touch()
@@ -246,6 +300,35 @@ class Workflow(unittest.TestCase):
         self.call("hotspots")
         results = json.loads((self.state / "example.hotspots.json").read_text())
         self.assertEqual(next(r for r in results if r["function"] == "transform")["calls"], 2)
+
+    @unittest.skipUnless(shutil.which("node"), "Node required for CPU profiling")
+    def test_v8_hotspots(self):
+        script = self.root / "work load.mjs"
+        script.write_text("""
+import fs from "node:fs";
+function transform(text) {
+    const end = performance.now() + 80;
+    let n = 0;
+    while (performance.now() < end) n++;
+    return text + process.argv[2] + (n >= 0);
+}
+process.stdout.write(transform(fs.readFileSync(0, "utf8")));
+""")
+        self.unit["original"] = ["node", script.name, "arg"]
+        self.save()
+        self.call("record")
+        self.call("hotspots")
+        path = self.state / "example.hotspots.json"
+        rows = json.loads(path.read_text())
+        row = next(r for r in rows if r["function"] == "transform")
+        self.assertEqual(row["line"], 3)
+        self.assertEqual({r["file"] for r in rows}, {script.name})
+        self.assertGreater(row["samples"], 0)
+        self.assertGreater(row["self_s"], 0)
+        self.assertNotIn("calls", row)
+        script.write_text(script.read_text() + '\nif (process.execArgv.length) console.log("drift");')
+        self.assertIn("profiled output drift", self.call("hotspots", fail=True))
+        self.assertEqual(json.loads(path.read_text()), rows)
 
     def test_all_unseen_errors(self):
         code = "import sys; sys.exit(0 if sys.stdin.read() in ('','42\\n') else 1)"

@@ -71,6 +71,79 @@ python3 "$BA" plan limits.sh --function inside
 python3 "$BA" convert limits.sh inside checked-shell --types 'i64,i64->bool' --port limits.blood --cases pairs.json
 ```
 
+## Generate a Ruby or Go function
+
+Use a standalone file of top-level functions, Ruby 3 or Go on a 64-bit host. Planning uses the syntax tree. Conversion runs the original and the generated Blood executable on the same argument rows, then publishes the directory only on agreement.
+
+```sh
+echo 'def width(s, n); s.length + n; end' > width.rb
+printf 'package size\nfunc Width(s string, n int) int { return len(s) + n }\n' > width.go
+echo '[["é", 2], ["🍁", -1], ["", 0]]' > widths.json
+python3 "$BA" plan width.rb --function width --types 'str,i64->i64'
+python3 "$BA" convert width.rb width ruby-port --types 'str,i64->i64' --cases widths.json
+python3 "$BA" plan width.go
+python3 "$BA" convert width.go Width go-port --cases widths.json
+ruby-port/run é 2  # 3
+go-port/run é 2    # 4
+```
+
+Ruby defaults to i64 parameters and an inferred result. Supply `--types` for strings, Booleans or a reviewed Ruby `--port`. Go uses the declared int, int64, bool and string types. Supported bodies use scalar locals, arithmetic, comparisons, string concatenation, if/else, Ruby while and Go condition or counting loops. Ruby accepts implicit final expressions and counts UTF-8 code points with length/size. Ruby bytesize and Go len count bytes. Use defined inputs with nonzero divisors, signed 64-bit intermediates and valid UTF-8 strings without NUL. Imports, effects, general method calls, interpolation, shadowing and collections are outside the subset. Inspect manual reasons in the plan.
+
+Integer-only inputs with integer or Boolean output use the persistent worker below. Other signatures use one process per call, take arguments in order and write the result without a trailing newline. These commands don't support session export.
+
+## Compare named functions over JSON
+
+Run a trusted module in a fresh process for each argument row. Use one request on stdin or a JSON array of rows with `--cases`. A comparison includes the value or exception, stdout and stderr. A nonzero CLI exit indicates a difference or an adapter failure.
+
+```sh
+echo '{"args":["é", 2]}' | python3 "$BA" function width.rb width
+python3 "$BA" function width.rb width --cases widths.json --against ruby-port
+python3 "$BA" function width.rb width --cases widths.json --against other.py --target-function measure
+```
+
+The reply is `{"value":3,"stdout":"","stderr":""}` or contains `"error":{"type":"ValueError","message":"bad"}` in place of value. Both streams use base64. Use this command as an argv adapter for record/diff with a request string in each stdin case. Verified worker directories expose `port` and require a matching executable digest. The original source must be independently callable.
+
+Send JSON null, Booleans, safe numbers, strings, arrays and records. Reserve the key `$` for tagged values. For example:
+
+```json
+{"args":[{"$":"float","v":"NaN"},{"$":"float","v":"-0"},{"$":"int","v":"9007199254740993"},{"$":"bytes","v":"AP8="},{"$":"map","v":[[1,"one"],["1",true]]}]}
+```
+
+Float tags also accept Infinity and -Infinity. Use decimal strings for large integers, canonical base64 for bytes and ordered key/value pairs for maps. Map keys are distinct integers, text or Booleans with no collisions under Python equality. Record key order is ignored. Error names and messages must match exactly.
+
+| Runtime | Entry point and limits |
+| --- | --- |
+| Python | Top-level def, bytes or bytearray, dict with non-text keys for a map |
+| Node.js 24+ | Named JS/TS export, async supported, BigInt, Uint8Array and Map |
+| Ruby 3 | Top-level method, binary strings for bytes, Hash for maps |
+| PHP 8.1+ | Global function, native integer range, JSON objects become stdClass, associative arrays return maps |
+| Perl | Main package subroutine in scalar context, JSON::PP and Math::BigInt |
+| Lua 5.4 | Global or returned table function, dkjson and LuaSocket mime for bytes, native integers, JSON null sentinel, one result |
+| Bash | Named function with text, integer or Boolean argv. Set REPLY for a text result. A failing status becomes ExitStatus |
+
+PHP, Perl and Lua reject map arguments. Their byte strings lack a distinct binary type. PHP and Lua return invalid UTF-8 as bytes, Perl returns non-ASCII octets as bytes. Use a wrapper when the native runtime cannot preserve a distinction.
+
+For another runtime pass a JSON file such as `{"argv":["java","Probe"]}` as the source. The command runs directly in that file's directory, receives `{"function":"width","args":["é",2]}` on stdin and writes one reply to stdout. Omitted stdout defaults to empty. Omitted stderr comes from the process. Supply either the encoded stderr field or actual stderr. Exit successfully for a represented exception and fail the process for a broken adapter.
+
+## Switch a caller and roll back
+
+Use a verified worker with a pure Python function or a Node.js 24+ named ES module function. Start with a shadow comparison.
+
+```sh
+echo 'def width(s, n): return len(s) + n' > caller.py
+python3 "$BA" activate caller.py width ruby-port --cases widths.json --shadow
+python3 -c 'from caller import width; print(width("é", 2))'
+python3 "$BA" restore caller.py
+echo 'export function width(s, n) { return Buffer.byteLength(s) + n; }' > caller.mjs
+python3 "$BA" activate caller.mjs width go-port --cases widths.json
+node --input-type=module -e 'import {width} from "./caller.mjs"; console.log(width("é", 2))'
+python3 "$BA" restore caller.mjs
+```
+
+Activation checks the executable digest and compares both the existing and generated functions with the worker before replacing the file. Each live call checks the digest and starts a subprocess. Shadow mode returns the original result and logs a mismatch or worker failure on stderr. Active mode returns the worker result. Only supplied rows are verified.
+
+Use one synchronous top-level def or export function per switch with simple parameters and no defaults, decorators, recursion or side effects. Reserve names starting with `_ba_`. Keep the worker at the same relative path. The hidden sibling `.NAME.ba-link.json` contains the original source. Keep it private until restoration. Restore before switching modes. Restoration checks both digests and refuses to overwrite subsequent edits.
+
 ## Call the worker from Node.js
 
 The comparison streams all rows to one Blood process. Export checks the executable digest and packages the executable, report and binding for the same platform. Each session starts `run --serve` once. A request contains space-separated signed decimal integers and a newline. Each reply contains a Boolean or integer followed by a newline.
