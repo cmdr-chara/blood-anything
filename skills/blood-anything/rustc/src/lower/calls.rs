@@ -8877,7 +8877,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return false;
         };
         def.did().is_local()
-            && def.is_enum()
+            && (def.is_enum() || def.is_struct())
             && !def.has_dtor(self.tcx)
             && ty.is_structural_eq_shallow(self.tcx)
             && def.all_fields().all(|field| {
@@ -8917,7 +8917,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             E::Binary(op, x, y)
                 if matches!(op.node, Eq | Ne)
                     && self.check.expr_ty(x) == self.check.expr_ty(y)
-                    && self.retain_enum(self.check.expr_ty(x)) =>
+                    && self.retain_enum(self.check.expr_ty(x).peel_refs()) =>
             {
                 self.retain_value(x) && self.retain_value(y)
             }
