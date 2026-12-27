@@ -684,6 +684,121 @@ test "fallible affine" {
 }
 """
 
+LOAN_SOURCE = r"""
+pub fn adjust<F: Fn(&[i32]) -> Vec<i32>>(f: F, data: &mut Vec<i32>, n: usize) -> &mut Vec<i32> {
+    let mut last = vec![1; data.len()];
+    for _ in 0..n {
+        let work = f(data);
+        for ((x, y), z) in data.iter_mut().zip(last.iter_mut()).zip(work.iter()) {
+            *y += *z;
+            *x -= *y;
+        }
+    }
+    data
+}
+pub fn use_adjust(data: &mut Vec<i32>, delta: i32) {
+    adjust(|x| vec![x[0] + delta, 2], data, 2);
+    data.push(99);
+}
+pub fn small(a: &mut [i32], b: &mut [i32], c: &[i32], n: usize) {
+    for (x, (y, z)) in a.iter_mut().zip(b.iter_mut().zip(c.iter())).take(n) {
+        *x += *z;
+        *y += *x;
+    }
+}
+pub fn computed(a: &mut [i32], b: &mut [i32], c: &[i32]) {
+    for ((x, y), z) in a[1..].iter_mut().zip(b.iter_mut()).zip(c.iter()) {
+        *x += *z;
+        *y += *x;
+    }
+}
+pub fn different<'a, F: Fn(i32) -> i32>(
+    f: F,
+    a: &'a mut Vec<i32>,
+    b: &'a mut Vec<i32>,
+) -> &'a mut Vec<i32> {
+    if f(3) > 0 { a } else { b }
+}
+pub fn adjust_then_write(data: &mut Vec<i32>) {
+    adjust(|x| vec![x[0], 2], data, 1).push(42);
+}
+pub fn apply_delta<U: Into<i32> + Copy>(a: &mut [i32], b: &mut [i32], c: &[i32], delta: U) {
+    for (x, (y, z)) in a.iter_mut().zip(b.iter_mut().zip(c.iter())) {
+        *x += *z + delta.into();
+        *y += *x;
+    }
+}
+pub fn call_delta(a: &mut [i32], b: &mut [i32], c: &[i32]) {
+    apply_delta(a, b, c, 3u8);
+}
+"""
+
+LOAN_ORACLE = r"""
+fn main() {
+    let mut x = vec![5, 12, 7];
+    assert_eq!(adjust(|x| vec![x[0] + 2, 2], &mut x, 2), &[-10, 4, 7]);
+    assert_eq!(x, vec![-10, 4, 7]);
+    let mut y = vec![5, 12, 7];
+    use_adjust(&mut y, 2);
+    assert_eq!(y, vec![-10, 4, 7, 99]);
+    let mut z = vec![5, 12, 7];
+    adjust_then_write(&mut z);
+    assert_eq!(z, vec![-1, 9, 7, 42]);
+    let mut a = [1, 2, 3];
+    let mut b = [4, 5];
+    small(&mut a, &mut b, &[8, 9, 10], 1);
+    assert_eq!(a, [9, 2, 3]);
+    assert_eq!(b, [13, 5]);
+    small(&mut a, &mut b, &[], 3);
+    assert_eq!(a, [9, 2, 3]);
+    assert_eq!(b, [13, 5]);
+    apply_delta(&mut a, &mut b, &[8, 9, 10], 3u8);
+    assert_eq!(a, [20, 14, 3]);
+    assert_eq!(b, [33, 19]);
+    call_delta(&mut a, &mut b, &[8, 9, 10]);
+    assert_eq!(a, [31, 26, 3]);
+    assert_eq!(b, [64, 45]);
+}
+"""
+
+LOAN_NATIVE = r"""
+test "direct whole loan and captured callback" {
+    let x = [5i32,12,7].to_vec()
+    let result = adjust({(p: [i32]) -> Vec<i32> => [p[0]+2, 2].to_vec()}, mut x, 2)
+    assert x[0] == -10 && x[1] == 4 && x[2] == 7
+    assert result[0][0] == -10 && result[0][1] == 4
+    let y = [5i32,12,7].to_vec()
+    use_adjust(mut y, 2)
+    assert y[0] == -10 && y[1] == 4 && y[2] == 7 && y[3] == 99
+    let z = [5i32,12,7].to_vec()
+    adjust_then_write(mut z)
+    assert z[0] == -1 && z[1] == 9 && z[2] == 7 && z[3] == 42
+}
+
+impl BaTrait_std_convert_Into<i32> for u8 {
+    fn into_T(move x: Self) -> i32 { x.to_i32() }
+}
+
+test "nested mutable zip and take" {
+    let a = [1i32,2,3].to_vec()
+    let b = [4i32,5].to_vec()
+    let c = [8i32,9,10].to_vec()
+    let empty: Vec<i32> = []
+    small(mut a, mut b, c, 1)
+    assert a[0] == 9 && a[1] == 2 && a[2] == 3 && b[0] == 13 && b[1] == 5
+    small(mut a, mut b, empty, 3)
+    assert a[0] == 9 && a[1] == 2 && a[2] == 3 && b[0] == 13 && b[1] == 5
+    apply_delta<u8>(mut a, mut b, c, 3u8)
+    assert a[0] == 20 && a[1] == 14 && a[2] == 3 && b[0] == 33 && b[1] == 19
+    call_delta(mut a, mut b, c)
+    assert a[0] == 31 && a[1] == 26 && a[2] == 3 && b[0] == 64 && b[1] == 45
+    let u = [9i32,2,3].to_vec()
+    let v = [13i32,5].to_vec()
+    @APPLY_DELTA@(mut u, mut v, c, 3u8)
+    assert u[0] == 20 && u[1] == 14 && u[2] == 3 && v[0] == 33 && v[1] == 19
+}
+"""
+
 
 @unittest.skipUnless(
     shutil.which("blood") and shutil.which("rustup")
@@ -707,6 +822,11 @@ class FieldCallbacks(unittest.TestCase):
     def test_fallible_callbacks(self):
         self.compare(
             FALLIBLE_SOURCE, FALLIBLE_ORACLE, FALLIBLE_NATIVE, {"bad"}, ("via",), 5,
+        )
+
+    def test_whole_loan_and_nested_mutable_zip(self):
+        self.compare(
+            LOAN_SOURCE, LOAN_ORACLE, LOAN_NATIVE, {"computed", "different"}, ("apply_delta",), 2,
         )
 
     def compare(self, rust, main, native, rejected, instances, count):

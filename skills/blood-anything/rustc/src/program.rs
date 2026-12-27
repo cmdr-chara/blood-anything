@@ -2201,7 +2201,10 @@ fn loan_projection<'tcx>(
             kind: LoanProjectionKind::Indexed(root),
         });
     }
-    if sig.inputs_and_output.iter().any(|ty| ty.has_non_region_param()) {
+    // Generic arguments unrelated to the loan (for example a callback)
+    // cannot change the identity of a directly returned concrete owner.
+    let generic = sig.inputs_and_output.iter().any(|ty| ty.has_non_region_param());
+    if generic && (owner.has_non_region_param() || output.has_non_region_param()) {
         return None;
     }
     let (payload, optional) = if let ty::Ref(_, inner, hir::Mutability::Mut) = *output.kind()
@@ -2234,7 +2237,7 @@ fn loan_projection<'tcx>(
         hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
         // Candidate forwarding calls must also pass the resolved callee's
         // whole-loan proof during lowering, after signatures are collected.
-        let forwarded = matches!(tail.kind, hir::ExprKind::MethodCall(_, receiver, _, _)
+        let forwarded = !generic && matches!(tail.kind, hir::ExprKind::MethodCall(_, receiver, _, _)
             if !types.is_partial_view(owner)
                 && loan_path_local(check, receiver) == Some(root)
                 && check.expr_ty_adjusted(receiver).peel_refs() == owner);
@@ -2245,6 +2248,9 @@ fn loan_projection<'tcx>(
                 kind: LoanProjectionKind::Whole(tail.hir_id),
             });
         }
+    }
+    if generic {
+        return None;
     }
     // Preserve the normal statement and branch lowering for lookups with
     // early returns. Lower checks the source of each returned slice.

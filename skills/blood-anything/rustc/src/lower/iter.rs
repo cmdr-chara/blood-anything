@@ -5208,6 +5208,47 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         valid && inserts > 0
     }
 
+    // A tree of slice iterators has no per-item effects. Match each leaf
+    // against the corresponding binding so a mutable element remains a
+    // write through to its own slice, even inside nested pairs.
+    fn slice_zip_places(
+        &self,
+        source: &'tcx Expr<'tcx>,
+        pat: &'tcx Pat<'tcx>,
+        places: &mut Vec<(hir::HirId, &'tcx Expr<'tcx>)>,
+    ) -> bool {
+        if let E::MethodCall(_, left, [right], _) = source.kind
+            && self.iterator_method(source, "zip")
+            && let PatKind::Tuple([first, second], dots) = pat.kind
+            && dots.as_opt_usize().is_none()
+        {
+            return self.slice_zip_places(left, first, places)
+                && self.slice_zip_places(right, second, places);
+        }
+        let E::MethodCall(_, place, [], _) = source.kind else {
+            return false;
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = pat.kind else {
+            return false;
+        };
+        let ty = self.check.expr_ty(place).peel_refs();
+        if !self
+            .check
+            .type_dependent_def_id(source.hir_id)
+            .is_some_and(|id| self.inherent_slice_method(id, &["iter", "iter_mut"]))
+            || !self.local_field_place(place)
+            || !(ty.is_array()
+                || ty.is_slice()
+                || ty.ty_adt_def()
+                    .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did())))
+            || !matches!(self.check.pat_ty(pat).kind(), ty::Ref(_, item, _) if item.is_primitive())
+        {
+            return false;
+        }
+        places.push((key, place));
+        true
+    }
+
     fn zip_length(
         &mut self,
         source: &'tcx Expr<'tcx>,
@@ -6020,6 +6061,23 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         {
             zip_source = inner;
             zip_take = Some(limit);
+        }
+        let mut places = Vec::new();
+        if self.slice_zip_places(zip_source, field.pat, &mut places) && places.len() > 2 {
+            let mut length = zip_take.map(|limit| self.expr(limit)).transpose()?;
+            for (key, expr) in places {
+                let place = self.expr(expr)?;
+                self.bindings.insert(key, format!("{place}[{binder}]"));
+                let next = format!("{place}.len()");
+                length = Some(match length {
+                    Some(previous) => self.zip_length(expr, &previous, &next, None, &mut setup)?,
+                    None => next,
+                });
+            }
+            let len = length.ok_or("empty zip")?;
+            steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
+            setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
+            return Ok(block(&setup));
         }
         if let E::MethodCall(zip, left, [right], _) = zip_source.kind
             && zip.ident.name.as_str() == "zip"
