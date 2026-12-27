@@ -205,6 +205,55 @@ fn main() {
 
 
 
+ESCAPE_ORACLE = r'''
+
+fn esc(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
+fn row(out: &mut Vec<String>, symbol: &str, body: String) {
+    out.push(format!(
+        r#"{{"symbol":"{symbol}","kind":"value","body":"{}"}}"#,
+        esc(&body)
+    ));
+}
+
+fn main() {
+    // Each input is the four hex digit sequence following a \u escape.
+    // Expectations are observed through the public parse of the full JSON
+    // string literal "\uXXXX": a valid escape yields the character whose
+    // code point is exactly the u16 the hex digits denote, an invalid one
+    // is rejected by serde_json.
+    let inputs = [
+        "0041", "00e9", "4e2d", "0000", "ffff", "abcd",
+        "12", "zzzz", "004g", "", "000",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    for input in inputs {
+        let lit = esc(input);
+        let full = format!("\"\\u{}\"", input);
+        match serde_json::from_str::<String>(&full) {
+            Ok(parsed) => {
+                let mut chars = parsed.chars();
+                let value = chars.next().map(|c| c as u32).unwrap_or(0);
+                assert!(chars.next().is_none() && value <= 0xffff);
+                row(&mut out, "read__StrRead__a__decode_hex_escape", format!(
+                    "let baR = read__StrRead__a__new(\"{lit}\")\nmatch (try read__StrRead__a__decode_hex_escape(mut baR)) {{ .Ok(v) => {{\n    assert v == {value}u16\n    assert read__StrRead__a__byte_offset(baR) == 4u64\n}}, .Err(e) => {{ assert false }} }}"
+                ));
+            }
+            Err(_) => {
+                row(&mut out, "read__StrRead__a__decode_hex_escape", format!(
+                    "let baR = read__StrRead__a__new(\"{lit}\")\nmatch (try read__StrRead__a__decode_hex_escape(mut baR)) {{ .Ok(v) => {{ assert false }}, .Err(e) => {{\n    assert error__Error_line(e.value) == 1u64\n}} }}"
+                ));
+            }
+        }
+    }
+    print!("[{}]", out.join(","));
+}
+'''
+
+
+
 @unittest.skipUnless((JSON / "Cargo.toml").is_file() and shutil.which("blood"),
                      "requires pinned serde_json and native Blood")
 class JsonNumberCoverage(unittest.TestCase):
@@ -304,6 +353,20 @@ class JsonNumberCoverage(unittest.TestCase):
                     self.assertEqual(comparison["samples"], 1, (symbol, label))
             reached = bodies["number__Number_from_str"]["reached_by"]
             self.assertEqual(len(reached), 33, reached)
+
+    def test_unicode_escape_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rows, report = self.coverage(Path(tmp), ESCAPE_ORACLE, "read__StrRead__a__decode_hex_escape")
+            self.assertEqual(len(rows), 11)
+            symbols = {row["symbol"] for row in rows}
+            self.assertEqual(symbols, {"read__StrRead__a__decode_hex_escape"})
+            bodies = report["bodies"]
+            for symbol in symbols:
+                self.assertTrue(bodies[symbol]["comparisons"], symbol)
+                for label, comparison in bodies[symbol]["comparisons"].items():
+                    self.assertEqual(comparison["samples"], 1, (symbol, label))
+            reached = bodies["read__StrRead__a__decode_hex_escape"]["reached_by"]
+            self.assertEqual(len(reached), 11, reached)
 
 
 if __name__ == "__main__":
