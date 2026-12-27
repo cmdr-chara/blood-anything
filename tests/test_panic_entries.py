@@ -54,6 +54,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static DISPLAYS: AtomicU64 = AtomicU64::new(0);
 static DROPS: AtomicU64 = AtomicU64::new(0);
+static REORDERED_DISPLAYS: AtomicU64 = AtomicU64::new(0);
+static DEBUGS: AtomicU64 = AtomicU64::new(0);
 
 #[inline(never)]
 pub fn bump(calls: &mut u64) -> u32 {
@@ -72,6 +74,16 @@ pub fn prefix_bump(calls: &mut u64, x: u32) -> u8 {
 pub fn zero_divisor(x: u32) -> u8 {
     panic!("{}", 100u32 / x)
 }
+pub fn reordered_scalars(calls: &mut u64) -> u8 {
+    panic!("{1:?} {0}", { *calls += 1; 3u32 }, { *calls += 1; 4u32 })
+}
+pub fn repeated_effect(calls: &mut u64) -> u8 {
+    panic!("{0} {0}", { *calls += 1; 5u32 })
+}
+pub fn two_panics(mode: bool) -> u8 {
+    if mode { panic!("{}", 1u32) }
+    panic!("{1} {0}", 2u32, 3u32)
+}
 pub fn closure_mixed(calls: &mut u64, mode: bool) -> u8 {
     let mut f = || { *calls += 1; panic!("closure {}", 7u32) };
     if mode { panic!("ok {}", 3u32) } else { f() }
@@ -85,6 +97,27 @@ impl fmt::Display for Custom {
     }
 }
 pub fn custom_display() -> u8 { panic!("{}", Custom) }
+
+#[derive(Copy, Clone, Debug)]
+pub struct ReorderedCustom { n: u8 }
+impl fmt::Display for ReorderedCustom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        REORDERED_DISPLAYS.fetch_add(1, Ordering::SeqCst);
+        write!(f, "reordered")
+    }
+}
+pub fn reordered_custom(c: ReorderedCustom, s: u32) -> u8 {
+    panic!("{1:?} {0}", c, s)
+}
+
+pub struct ManualDebug;
+impl fmt::Debug for ManualDebug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        DEBUGS.fetch_add(1, Ordering::SeqCst);
+        write!(f, "manual")
+    }
+}
+pub fn manual_debug() -> u8 { panic!("{:?}", ManualDebug) }
 
 pub struct Droppable;
 impl fmt::Display for Droppable {
@@ -116,7 +149,16 @@ fn main() {
     let prefix_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prefix_bump(&mut prefix_calls, 9))).is_err();
     println!("prefix {} {}", prefix_panicked, prefix_calls);
     println!("zero_divisor {}", std::panic::catch_unwind(|| zero_divisor(0)).is_err());
+    let mut reordered_calls = 0;
+    let reordered_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reordered_scalars(&mut reordered_calls))).is_err();
+    println!("reordered {} {}", reordered_panicked, reordered_calls);
+    let mut repeated_calls = 0;
+    let repeated_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| repeated_effect(&mut repeated_calls))).is_err();
+    println!("repeated {} {}", repeated_panicked, repeated_calls);
+    println!("two_panics {}", std::panic::catch_unwind(|| two_panics(true)).is_err());
     println!("custom {} {}", std::panic::catch_unwind(|| custom_display()).is_err(), DISPLAYS.load(Ordering::SeqCst));
+    println!("reordered_custom {} {}", std::panic::catch_unwind(|| reordered_custom(ReorderedCustom { n: 7 }, 3)).is_err(), REORDERED_DISPLAYS.load(Ordering::SeqCst));
+    println!("manual_debug {} {}", std::panic::catch_unwind(|| manual_debug()).is_err(), DEBUGS.load(Ordering::SeqCst));
     println!("drop {} {}", std::panic::catch_unwind(|| drop_payload()).is_err(), DROPS.load(Ordering::SeqCst));
     let mut nested_calls = 0;
     let nested_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nested_effect(&mut nested_calls))).is_err();
@@ -251,7 +293,12 @@ test "panic generic" { let _ = generic_checked<u8>(7u8, false) }
             self.assertEqual(rows["direct"], "true 1")
             self.assertEqual(rows["prefix"], "true 1")
             self.assertEqual(rows["zero_divisor"], "true")
+            self.assertEqual(rows["reordered"], "true 2")
+            self.assertEqual(rows["repeated"], "true 1")
+            self.assertEqual(rows["two_panics"], "true")
             self.assertEqual(rows["custom"], "true 1")
+            self.assertEqual(rows["reordered_custom"], "true 1")
+            self.assertEqual(rows["manual_debug"], "true 1")
             self.assertEqual(rows["drop"], "true 1")
             self.assertEqual(rows["nested"], "true 1")
 
@@ -260,9 +307,18 @@ test "panic generic" { let _ = generic_checked<u8>(7u8, false) }
             self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["rust"]: item for item in report["functions"]}
-            for rust in ["effectful", "direct_bump", "prefix_bump", "zero_divisor", "nested_effect"]:
+            for rust in [
+                "effectful",
+                "direct_bump",
+                "prefix_bump",
+                "zero_divisor",
+                "nested_effect",
+                "reordered_scalars",
+                "repeated_effect",
+                "two_panics",
+            ]:
                 self.assertIsNone(items[rust]["todo"], rust)
-            for rust in ["custom_display", "drop_payload", "closure_mixed"]:
+            for rust in ["custom_display", "reordered_custom", "manual_debug", "drop_payload", "closure_mixed"]:
                 self.assertIsNotNone(items[rust]["todo"], rust)
             self.assertEqual(items["custom_display"]["todo"], "panic display payload")
 
@@ -275,18 +331,36 @@ test "panic generic" { let _ = generic_checked<u8>(7u8, false) }
             self.assertLess(blood.index("bump(mut calls)", prefix_pos), blood.index("assert false", prefix_pos))
             nested_pos = blood.index("pub fn nested_effect")
             self.assertLess(blood.index("inner_effect(mut calls)", nested_pos), blood.index("assert false", nested_pos))
+            def generated_function(name):
+                start = blood.index(f"pub fn {name}")
+                end = blood.find("\npub fn ", start + 1)
+                return blood[start:end if end >= 0 else len(blood)]
+
+            reordered_body = generated_function("reordered_scalars")
+            first_input = re.search(r"baPanicArg\d+_0", reordered_body)
+            second_input = re.search(r"baPanicArg\d+_1", reordered_body)
+            self.assertIsNotNone(first_input)
+            self.assertIsNotNone(second_input)
+            self.assertLess(first_input.start(), second_input.start())
+            self.assertLess(second_input.start(), reordered_body.index("assert false"))
+            repeated_body = generated_function("repeated_effect")
+            self.assertEqual(repeated_body.count("calls +="), 1)
+            two_body = generated_function("two_panics")
+            self.assertEqual(two_body.count("assert false"), 2)
 
             (port / "ordered_negative.blood").write_text('''namespace baport
 test "division happens before panic" { let _ = zero_divisor(0u32) }
 test "direct bump panic" { let calls = 0u64; let _ = direct_bump(mut calls) }
 test "prefix bump panic" { let calls = 0u64; let _ = prefix_bump(mut calls, 9u32) }
+test "reordered panic" { let calls = 0u64; let _ = reordered_scalars(mut calls) }
+test "repeated panic" { let calls = 0u64; let _ = repeated_effect(mut calls) }
 ''')
             negative = blood_test(port, "ordered_negative.blood", root / "ordered-db")
             self.assertNotEqual(negative.returncode, 0)
             output = negative.stdout + negative.stderr
-            self.assertIn("listed=0 picked=3 executed=3 passed=0 failed=3 skipped=0 refused=0", output)
+            self.assertIn("listed=0 picked=5 executed=5 passed=0 failed=5 skipped=0 refused=0", output)
             self.assertEqual(output.count("blood trap: division_by_zero"), 1)
-            self.assertEqual(output.count("blood trap: assertion_failed"), 2)
+            self.assertEqual(output.count("blood trap: assertion_failed"), 4)
 
     @unittest.skipUnless((IMAGE / "Cargo.toml").is_file(), "requires pinned image checkout")
     def test_real_image_rect_assert_and_panic(self):

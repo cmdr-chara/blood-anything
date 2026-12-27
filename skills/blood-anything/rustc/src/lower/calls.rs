@@ -9863,32 +9863,82 @@ impl<'tcx> Lower<'_, 'tcx> {
         let E::Array(constructor_calls) = constructor_array.kind else {
             return None;
         };
-        if values.is_empty() || values.len() != constructor_calls.len() {
+        if values.is_empty() {
             return None;
         }
-        values
-            .iter()
-            .zip(constructor_calls)
-            .map(|(arg, constructor_call)| {
-                let E::Call(constructor, [_]) = constructor_call.kind else {
-                    return None;
-                };
-                let ty::FnDef(constructor_id, _) = *self.check.expr_ty(constructor).kind() else {
-                    return None;
-                };
-                let debug = match self.tcx.item_name(constructor_id).as_str() {
-                    "new_display" => false,
-                    "new_debug" => true,
-                    _ => return None,
-                };
-                let mut value = arg;
-                while let E::AddrOf(_, _, inner) = value.kind {
-                    value = inner;
-                }
-                let ty = self.check.expr_ty(value);
-                self.inert_format_data(ty, debug).then_some(value)
-            })
-            .collect()
+        let PatKind::Binding(_, inputs_key, _, None) = inputs_local.pat.kind else {
+            return None;
+        };
+        let mut referenced = vec![false; values.len()];
+        for constructor_call in constructor_calls {
+            let E::Call(constructor, [argument]) = constructor_call.kind else {
+                return None;
+            };
+            let ty::FnDef(constructor_id, constructor_args) =
+                *self.check.expr_ty(constructor).kind()
+            else {
+                return None;
+            };
+            if self.tcx.crate_name(constructor_id.krate).as_str() != "core" {
+                return None;
+            }
+            let Some(owner) = self.tcx.inherent_impl_of_assoc(constructor_id) else {
+                return None;
+            };
+            let owner_ty = self.tcx.type_of(owner).instantiate_identity().skip_normalization();
+            if !owner_ty
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::FormatArgument))
+            {
+                return None;
+            }
+            let debug = match self.tcx.item_name(constructor_id).as_str() {
+                "new_display" => false,
+                "new_debug" => true,
+                _ => return None,
+            };
+            let Some(formatted) = constructor_args.skip_binder().get(1).and_then(|arg| arg.as_type()) else {
+                return None;
+            };
+            let E::Field(base, field) = argument.kind else {
+                return None;
+            };
+            let E::Path(path) = base.kind else {
+                return None;
+            };
+            if self.check.qpath_res(&path, base.hir_id) != Res::Local(inputs_key) {
+                return None;
+            }
+            let Ok(index) = field.name.as_str().parse::<usize>() else {
+                return None;
+            };
+            if index >= values.len() {
+                return None;
+            }
+            let ty::Ref(_, actual, hir::Mutability::Not) = *self.check.expr_ty(argument).kind()
+            else {
+                return None;
+            };
+            if actual != formatted || !self.inert_format_data(formatted, debug) {
+                return None;
+            }
+            referenced[index] = true;
+        }
+        if referenced.iter().any(|seen| !seen) {
+            return None;
+        }
+        Some(
+            values
+                .iter()
+                .map(|arg| {
+                    let mut value = arg;
+                    while let E::AddrOf(_, _, inner) = value.kind {
+                        value = inner;
+                    }
+                    value
+                })
+                .collect(),
+        )
     }
 
     // A mutable method through an owned Box runs on the unique payload while
