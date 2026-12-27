@@ -408,6 +408,79 @@ impl BaTrait_Join<i32, i16, i64> for Mix {
                     out.write("}\n")
             self.check_native(root, port, 3)
 
+    def test_into_iter_bound_survives_generic_forwarding(self):
+        source_text = r"""
+pub trait Reduce<V>: Iterator {
+    fn reduce_values(self) -> V;
+}
+#[derive(Copy, Clone)]
+pub struct Start { pub x: i32 }
+#[derive(Copy, Clone)]
+pub struct Cursor { pub x: i32 }
+impl Iterator for Cursor {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.x == 0 { None } else { self.x -= 1; Some(self.x) }
+    }
+}
+impl IntoIterator for Start {
+    type Item = i32;
+    type IntoIter = Cursor;
+    fn into_iter(self) -> Cursor { Cursor { x: self.x + 1 } }
+}
+impl Reduce<i64> for Cursor {
+    fn reduce_values(mut self) -> i64 {
+        let mut t = 1i64;
+        while let Some(n) = self.next() {
+            t = t * 10 + n as i64;
+        }
+        t
+    }
+}
+pub fn dispatch<V, I: IntoIterator>(start: I) -> V
+where I::IntoIter: Reduce<V>
+{
+    start.into_iter().reduce_values()
+}
+pub fn forward<R, J: IntoIterator>(start: J) -> R
+where J::IntoIter: Reduce<R> { dispatch(start) }
+pub fn run(s: Start) -> i64 { forward(s) }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "projected.rs"
+            source.write_text(source_text)
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            oracle = root / "oracle.rs"
+            oracle.write_text(source_text + r"""
+fn main() {
+    for x in [-1, 0, 4] { println!("{}", run(Start { x })); }
+}
+""")
+            subprocess.run(
+                ["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", root / "oracle"],
+                check=True,
+            )
+            expected = subprocess.check_output([root / "oracle"], text=True).splitlines()
+            with (port / "port.blood").open("a") as out:
+                out.write(r"""
+impl BaTrait_Reduce<i64> for Cursor {
+    fn reduce_values_V(move arg0: Self) -> i64 { Cursor_reduce_values(arg0) }
+}
+""")
+                for label, function in [
+                    ("generic", "dispatch<i64, i32, Cursor, Start>"),
+                    ("generic forwarder", "forward<i64, i32, Cursor, Start>"),
+                    ("specialization", "dispatch__i64_Start"),
+                    ("caller", "run"),
+                ]:
+                    out.write(f'test "{label} into iterator bound" {{\n')
+                    for x, value in zip([-1, 0, 4], expected, strict=True):
+                        out.write(f"    assert {function}(Start {{ x: {x} }}) == {value}i64\n")
+                    out.write("}\n")
+            self.check_native(root, port, 4)
+
     def test_static_item_mapper_at_tail_loop_exit(self):
         source_text = r"""
 pub trait Convert<T> {

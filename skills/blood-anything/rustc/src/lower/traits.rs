@@ -1558,7 +1558,36 @@ impl<'tcx> Lower<'_, 'tcx> {
         let method_has_receiver = tcx
             .opt_associated_item(method)
             .is_some_and(|item| item.is_method());
+        // A bound on I::IntoIter may itself take caller type parameters.
+        // Attach that bound to the synthetic iterator parameter and dispatch
+        // through its own witness, so these parameters remain in scope.
+        let projected_bound = if tr.is_local()
+            && method_has_receiver
+            && !method_own_generics
+            && encodes_trait_type_parameters(tcx, tr)
+            && crate::types::associated_types(tcx, tr).is_empty()
+            && let ty::Alias(_, alias) = site.type_at(0).kind()
+            && let ty::AliasTyKind::Projection { def_id } = alias.kind
+            && tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tcx.parent(def_id))
+            && tcx.item_name(def_id).as_str() == "IntoIter"
+            && matches!(alias.args.type_at(0).kind(), ty::Param(_))
+            && site.len() > 1
+            && site.iter().skip(1).all(|arg| {
+                arg.as_type().is_some_and(|ty| matches!(ty.kind(), ty::Param(_)))
+            })
+        {
+            tcx.param_env(self.id).caller_bounds().find_map(|clause| {
+                let bound = clause.as_trait_clause()?.skip_binder().trait_ref;
+                (bound.def_id == tr && bound.args == site).then_some(bound)
+            })
+        } else {
+            None
+        };
+        if let Some(bound) = projected_bound {
+            self.propagated_refs.borrow_mut().push(bound);
+        }
         if method_has_receiver
+            && projected_bound.is_none()
             && let Some(receiver) = args.first()
             && let ty::Alias(_, alias) = self.check.expr_ty(receiver).peel_refs().kind()
             && let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
