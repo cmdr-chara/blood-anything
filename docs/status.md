@@ -63,6 +63,16 @@ cp benchmarks/pz_structural_zero.rs "$oracle_dir/src/"
 cp benchmarks/pz_fall_proof.rs "$oracle_dir/src/"
 cp "$pz_crates/pz-clipper/src/cxxsort.rs" "$oracle_dir/src/clipper64_cxxsort.rs"
 cp "$pz_crates/pz-clipper6/src/cxxsort.rs" "$oracle_dir/src/clipper6_cxxsort.rs"
+mkdir "$oracle_dir/src/copied"
+cat > "$oracle_dir/src/copied/mod.rs" <<'EOC'
+pub mod data;
+pub mod regions;
+pub use pz_world::isoregion::{get_opposite_dir, hash};
+EOC
+sed -e 's/crate::java::JavaIntHashMap/pz_world::java::JavaIntHashMap/g' "$pz_crates/pz-world/src/isoregion/data.rs" > "$oracle_dir/src/copied/data.rs"
+sed -e 's/crate::defs::BuildingIdx/pz_world::defs::BuildingIdx/g' "$pz_crates/pz-world/src/isoregion/regions.rs" > "$oracle_dir/src/copied/regions.rs"
+cat benchmarks/pz_constructor_accessors.rs >> "$oracle_dir/src/copied/data.rs"
+cp benchmarks/pz_constructor_proof.rs "$oracle_dir/src/"
 sh benchmarks/pz_slice_ends.sh "$pz_crates" "$oracle_dir/src"
 sh benchmarks/pz_lookup_tables.sh "$pz_crates" "$oracle_dir/src"
 sh benchmarks/pz_bytes.sh "$pz_crates" "$oracle_dir/src"

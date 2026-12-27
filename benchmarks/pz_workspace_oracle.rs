@@ -3644,7 +3644,9 @@ mod pz_writes;
 mod pz_operations;
 mod pz_display;
 mod pz_slice_ends;
+mod copied;
 mod pz_clipper_proof;
+mod pz_constructor_proof;
 mod pz_structural_zero;
 mod pz_fall_proof;
 mod pz_lookup_tables;
@@ -4201,6 +4203,9 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("presets_test.blood"), presets())?;
     std::fs::write(output.join("wire_test.blood"), writers())?;
     for (name, text) in pz_clipper_proof::tests() {
+        std::fs::write(output.join(name), text)?;
+    }
+    for (name, text) in pz_constructor_proof::tests() {
         std::fs::write(output.join(name), text)?;
     }
     for (name, text) in pz_fall_proof::tests(output) {
