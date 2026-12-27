@@ -115,6 +115,23 @@ pub fn build<T: Copy, F: Fn(T, T) -> T>(src: &[T], initial: T, merge: F) -> Buil
 pub fn use_build(src: &[i32], combine: fn(i32, i32) -> i32) -> Built<i32, fn(i32, i32) -> i32> {
     build(src, 0, combine)
 }
+pub struct Pending<T> {
+    pub values: Vec<T>,
+    pub pending: Option<T>,
+    pub merge: fn(T, T) -> T,
+}
+pub fn apply<T: Copy + Default + std::ops::Add<Output=T>>(p: &mut Pending<T>, inc: T) -> T {
+    let delta = p.pending.unwrap_or_default();
+    p.pending = None;
+    p.values[0] = (p.merge)(p.values[1], inc + delta);
+    p.values[0]
+}
+pub fn apply_next<T: Copy + Default + std::ops::Add<Output=T>>(p: &mut Pending<T>, inc: T) -> T {
+    apply(p, inc)
+}
+pub fn apply_i32(p: &mut Pending<i32>) -> i32 { apply(p, 3) }
+pub fn choose<T: Copy + Default>(x: Option<T>) -> T { Option::unwrap_or_default(x) }
+pub fn chosen(x: Option<i32>) -> i32 { choose(x) }
 """
 
 ORACLE = r"""
@@ -123,6 +140,13 @@ struct Item(i32);
 impl Clone for Item {
     fn clone(&self) -> Self { Item(self.0 + 100) }
     fn clone_from(&mut self, other: &Self) { self.0 += other.0; }
+}
+impl Default for Item {
+    fn default() -> Self { Item(7) }
+}
+impl std::ops::Add for Item {
+    type Output = Item;
+    fn add(self, other: Self) -> Self { Item(self.0 * 2 + other.0) }
 }
 fn main() {
     fn op(k: i32) -> impl Fn(i32, i32) -> i32 { move |x, y| k*x - y }
@@ -169,6 +193,19 @@ fn main() {
     let built = use_build(&[11, 5], |x, y| x-y);
     assert_eq!(built.values, vec![6, 11, 5]);
     assert_eq!((built.merge)(1, 4), -3);
+
+    let mut p = Pending { values: vec![Item(0), Item(21)], pending: Some(Item(4)),
+                          merge: |x, y| Item(x.0 - y.0) };
+    assert_eq!(apply(&mut p, Item(3)).0, 11);
+    assert!(p.pending.is_none());
+    assert_eq!(apply_next(&mut p, Item(3)).0, 8);
+    assert_eq!(p.values[0].0, 8);
+    assert_eq!(choose::<Item>(None).0, 7);
+    let mut q = Pending { values: vec![0, 21], pending: Some(4), merge: |x,y| x-y };
+    assert_eq!(apply(&mut q, 3), 14);
+    assert_eq!(apply_i32(&mut q), 18);
+    assert_eq!(chosen(Some(9)), 9);
+    assert_eq!(chosen(None), 0);
 }
 """
 
@@ -271,6 +308,30 @@ test "invoke before storing and preserve custom Clone" {
     let f = b.merge
     assert f(1, 4) == -3
 }
+impl BaTrait_std_default_Default for Item {
+    fn default() -> Self { Item { n: 7 } }
+}
+impl BaTrait_std_ops_Add<Item> for Item {
+    fn add(move x: Self, move y: Self) -> Self { Item { n: x.n * 2 + y.n } }
+}
+impl BaTrait_std_marker_Copy for Item {
+    fn copy_value(move value: Self) -> Self { value }
+}
+fn diff(x: Item, y: Item) -> Item { Item { n: x.n - y.n } }
+test "copy callback result, dispatch Default and preserve implicit Copy" {
+    let p = Pending<Item> { values: [Item { n: 0 }, Item { n: 21 }].to_vec(),
+                            pending: Option<Item>.Some(Item { n: 4 }), merge: diff }
+    assert apply<Item>(mut p, move Item { n: 3 }).n == 11
+    assert p.pending.is_none()
+    assert apply_next<Item>(mut p, move Item { n: 3 }).n == 8
+    assert p.values[0].n == 8
+    assert choose<Item>(move Option<Item>.None).n == 7
+    let q = Pending<i32> { values: [0i32,21].to_vec(), pending: Option<i32>.Some(4), merge: sub }
+    assert @APPLY@(mut q, 3) == 14
+    assert apply_i32(mut q) == 18
+    assert @CHOOSE@(Option<i32>.Some(9)) == 9
+    assert chosen(Option<i32>.None) == 0
+}
 """
 
 
@@ -303,8 +364,8 @@ class FieldCallbacks(unittest.TestCase):
                 {"once", "temporary", "drop_capture"},
             )
             native = NATIVE
-            for name in ("run", "merge", "build"):
-                rust_name = "build" if name == "build" else f"Ops::<T, F>::{name}"
+            for name in ("run", "merge", "build", "apply", "choose"):
+                rust_name = f"Ops::<T, F>::{name}" if name in ("run", "merge") else name
                 instance, = [
                     item for item in report["instances"]
                     if item["rust"] == rust_name and not item["todo"]
@@ -319,4 +380,4 @@ class FieldCallbacks(unittest.TestCase):
             )
             log = result.stdout + result.stderr
             self.assertEqual(result.returncode, 0, log)
-            self.assertIn("executed=5 passed=5", log)
+            self.assertIn("executed=6 passed=6 failed=0 skipped=0 refused=0", log)

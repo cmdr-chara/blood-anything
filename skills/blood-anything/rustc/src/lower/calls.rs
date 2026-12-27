@@ -3922,7 +3922,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             })
             .collect();
-        lines.push(format!("{callee}({})", final_args.join(", ")));
+        let call = format!("{callee}({})", final_args.join(", "));
+        let result = self.check.expr_ty(e);
+        // A stored pointer has no borrow contract in Blood. Its result may
+        // otherwise be tied to the argument temporaries even for Rust Copy
+        // values. Transfer the returned value before their scope ends.
+        if matches!(fun.kind, E::Field(..))
+            && matches!(result.kind(), ty::Param(_))
+            && self.tcx.type_is_copy_modulo_regions(
+                ty::TypingEnv::post_analysis(self.tcx, self.id),
+                result,
+            )
+        {
+            let owner = self.tcx.lang_items().copy_trait().ok_or("Copy trait")?;
+            self.propagated_refs.borrow_mut().push(ty::TraitRef::new(self.tcx, owner, [result]));
+            let witness = crate::types::trait_name(self.tcx, owner);
+            lines.push(format!("{witness}.copy_value(move {call})"));
+        } else {
+            lines.push(call);
+        }
         Ok(block(&lines))
     }
 
@@ -7737,6 +7755,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             "Set.new()".into()
         } else if types.tree_map(payload) {
             "[]".into()
+        } else if matches!(payload.kind(), ty::Param(_))
+            && self.tcx.type_is_copy_modulo_regions(
+                ty::TypingEnv::post_analysis(self.tcx, self.id),
+                payload,
+            )
+            && let Some(method) = self.tcx.get_diagnostic_item(sym::default_fn)
+            && let Some(owner) = self.bound_trait(method, payload)
+        {
+            // Default belongs to the payload, not Option. Keep dispatch in
+            // the None arm so the implementation only runs on that path.
+            let site = self.tcx.mk_args(&[payload.into()]);
+            self.call_operation_with_site(e, owner, method, &[], false, Some(site))?
         } else {
             self.derived_default(payload)
                 .ok_or("Option::unwrap_or_default custom Default")?

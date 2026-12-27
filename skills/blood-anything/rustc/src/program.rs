@@ -941,6 +941,22 @@ pub(crate) fn inherent_slice_method(tcx: TyCtxt<'_>, id: DefId, names: &[&str]) 
 }
 
 impl<'tcx> TraitUseScan<'_, 'tcx> {
+    // Option::unwrap_or_default uses the payload's Default implicitly.
+    // Record the same bound for method syntax and UFCS.
+    fn option_default(&mut self, method: DefId, output: Ty<'tcx>) {
+        if matches!(output.kind(), ty::Param(_))
+            && self.tcx.opt_item_name(method).is_some_and(|name| name.as_str() == "unwrap_or_default")
+            && self.tcx.trait_of_assoc(method).is_none()
+            && let Some(implementation) = self.tcx.impl_of_assoc(method)
+            && let Some(def) = self.tcx.type_of(implementation).skip_binder().ty_adt_def()
+            && self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+            && let Some(default) = self.tcx.get_diagnostic_item(rustc_span::sym::default_fn)
+            && let Some(owner) = self.tcx.trait_of_assoc(default)
+        {
+            self.record(output, owner);
+        }
+    }
+
     fn record(&mut self, self_ty: ty::Ty<'_>, method_trait: DefId) {
         let peeled = self_ty.peel_refs();
         if crate::types::is_std_iter_fuse(self.tcx, peeled)
@@ -1287,6 +1303,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                 if let Some(method) = self.check.type_dependent_def_id(expr.hir_id) {
                     let input = self.check.expr_ty(receiver).peel_refs();
                     let output = self.check.expr_ty(expr);
+                    self.option_default(method, output);
                     let sequence_element = match input.kind() {
                         ty::Slice(element) => Some(*element),
                         ty::Adt(def, args) if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
@@ -1372,6 +1389,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
             }
             hir::ExprKind::Call(fun, call_args) => {
                 if let ty::FnDef(method, args) = *self.check.expr_ty(fun).kind() {
+                    self.option_default(method, self.check.expr_ty(expr));
                     // The FromIterator contract itself requires the input to be
                     // an IntoIterator. Even when rustc resolves a concrete
                     // external implementation, lowering that consumption needs
@@ -8089,6 +8107,21 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             || (clock_used && matches!(name.as_str(), "BaDuration" | "BaDurationError"))
         {
             definitions.push(declaration.clone());
+        }
+    }
+    if let Some(copy) = tcx.lang_items().copy_trait()
+        && used_external.contains(&format!("{}.copy_value(", trait_name(tcx, copy)))
+    {
+        // Only concrete owned values can satisfy this borrow contract.
+        // A Rust Copy does not dispatch through a user Clone implementation.
+        let name = trait_name(tcx, copy);
+        definitions.push(format!(
+            "pub trait {name} {{ fn copy_value(move value: Self) -> Self from {{}} }}"
+        ));
+        for scalar in ["bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"] {
+            definitions.push(format!(
+                "impl {name} for {scalar} {{ fn copy_value(move value: Self) -> Self {{ value }} }}"
+            ));
         }
     }
     if used_external.contains("baTryArrayMut(") {

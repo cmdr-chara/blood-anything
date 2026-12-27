@@ -2119,7 +2119,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && !owned_root
                 && self.program.types.is_copy(site_ty)
             {
-                if matches!(site_ty.peel_refs().kind(), ty::Param(_) | ty::Alias(..))
+                if matches!(arg.kind, E::Path(_))
+                    && matches!(site_ty.kind(), ty::Param(_))
+                    && self.tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                        site_ty,
+                    )
+                {
+                    // An implicit Rust Copy must not call a custom Clone.
+                    values.push(format!("move ({value}).clone()"));
+                } else if matches!(site_ty.peel_refs().kind(), ty::Param(_) | ty::Alias(..))
                     && let Some(clone_trait) = self.clone_witness()
                 {
                     values.push(format!("move {clone_trait}.clone_op({value})"));
