@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -88,7 +89,8 @@ test "or pattern tuple error" {
     assert match (try finish(.Err((101, "bad".clone())))) { .Ok(_) => false, .Err(e) => match e.value { .TooMany => true, _ => false } }
 }
 """)
-        env = dict(**__import__("os").environ, BLOOD_NO_VERDICT_CACHE="1")
+        env = dict(os.environ)
+        env["BLOOD_NO_VERDICT_CACHE"] = "1"
         native = subprocess.run(
             ["blood", "test", "--engine", "native", "--db", root / "db", "finish_test.blood"],
             cwd=port,
