@@ -13,6 +13,7 @@ struct Uses<'a, 'tcx> {
     env: ty::TypingEnv<'tcx>,
     method: Option<(Option<rustc_span::Symbol>, DefId, String)>,
     sites: Vec<hir::HirId>,
+    forwarded_only: bool,
     invalid: bool,
 }
 
@@ -31,7 +32,7 @@ impl<'tcx> Uses<'_, 'tcx> {
             return None;
         };
         if let E::Call(fun, args) = parent.kind {
-            if fun.hir_id != base.hir_id {
+            if self.forwarded_only || fun.hir_id != base.hir_id {
                 return None;
             }
             return self.callable_object(fun, parent, args);
@@ -61,6 +62,37 @@ impl<'tcx> Uses<'_, 'tcx> {
         // Do not replace user-defined Deref, field extraction or an inherent
         // method on the handle with a call through the object's vtable.
         let stored = self.check.expr_ty(field);
+        if self.types.is_partial_view(stored) && args.is_empty() {
+            let method = self.check.type_dependent_def_id(call.hir_id)?;
+            let output = self.check.expr_ty(call);
+            let ty::Ref(_, record, hir::Mutability::Not) = *output.kind() else {
+                return None;
+            };
+            if name.is_none()
+                || record.ty_adt_def().is_none()
+                || !matches!(
+                    self.check.expr_ty(base).kind(),
+                    ty::Ref(_, _, hir::Mutability::Not)
+                )
+                || !matches!(*self.check.expr_ty_adjusted(receiver).kind(),
+                    ty::Ref(_, owner, hir::Mutability::Not) if owner == stored)
+                || !self
+                    .check
+                    .expr_adjustments(receiver)
+                    .iter()
+                    .all(|a| matches!(a.kind, Adjust::Borrow(_)))
+                || !self.types.snapshot_cloneable_data(record)
+                || !record.is_freeze(tcx, self.env)
+            {
+                return None;
+            }
+            forwarded_virtual_getter(self.types, method)?;
+            let signature = format!("() -> {}", self.types.blood(record).ok()?);
+            return self.record(call, name, method, signature);
+        }
+        if self.forwarded_only {
+            return None;
+        }
         let object = match *stored.kind() {
             ty::Ref(_, inner, _) => inner,
             _ => self.types.shared_handle_target(stored)?,
@@ -238,7 +270,11 @@ impl<'tcx> Visitor<'tcx> for Uses<'_, 'tcx> {
         }
         match expr.kind {
             E::Closure(closure) => {
-                self.invalid = self.types.tcx.closure_captures(closure.def_id).iter()
+                self.invalid = self
+                    .types
+                    .tcx
+                    .closure_captures(closure.def_id)
+                    .iter()
                     .any(|capture| capture.get_root_variable() == self.binding);
             }
             E::Path(ref path)
@@ -256,6 +292,7 @@ pub(super) fn callback<'tcx>(
     body: &'tcx hir::Body<'tcx>,
     index: usize,
     input: Ty<'tcx>,
+    forwarded_only: bool,
 ) -> Option<(String, Vec<hir::HirId>)> {
     // The adapter keeps the original shared or exclusive borrow alive.
     let ty::Ref(_, owner, _) = *input.kind() else {
@@ -275,6 +312,7 @@ pub(super) fn callback<'tcx>(
         env: ty::TypingEnv::post_analysis(types.tcx, body.value.hir_id.owner.def_id),
         method: None,
         sites: Vec::new(),
+        forwarded_only,
         invalid: false,
     };
     uses.visit_expr(body.value);
@@ -282,4 +320,98 @@ pub(super) fn callback<'tcx>(
         return None;
     }
     Some((uses.method?.2, uses.sites))
+}
+
+// A dependency can hide its trait object behind shared handles. Bind only
+// the virtual method, and only if the entire forwarding path consists of
+// shared field projections, standard handle derefs and an unchanged return.
+fn forwarded_virtual_getter<'tcx>(types: &Types<'tcx>, method: DefId) -> Option<()> {
+    use rustc_middle::mir::{self, Operand, Rvalue, StatementKind, TerminatorKind};
+    let tcx = types.tcx;
+    if method.is_local()
+        || tcx.generics_of(method).count() != 0
+        || !tcx.is_mir_available(method)
+        || tcx.fn_sig(method).skip_binder().safety().is_unsafe()
+    {
+        return None;
+    }
+    let body = tcx.optimized_mir(method);
+    if body.arg_count != 1 {
+        return None;
+    }
+    let mut sources = HashSet::from([body.args_iter().next()?]);
+    let mut block = mir::START_BLOCK;
+    let mut seen = HashSet::new();
+    let mut returned = None;
+    while seen.insert(block) {
+        let data = &body.basic_blocks[block];
+        for statement in &data.statements {
+            match &statement.kind {
+                StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::Nop => {}
+                StatementKind::Assign(assign) if returned.is_none() => {
+                    let (dest, Rvalue::Ref(_, mir::BorrowKind::Shared, place)) = &**assign else {
+                        return None;
+                    };
+                    let [mir::ProjectionElem::Deref, fields @ ..] = place.projection.as_ref()
+                    else {
+                        return None;
+                    };
+                    if !sources.contains(&place.local)
+                        || !fields
+                            .iter()
+                            .all(|p| matches!(p, mir::ProjectionElem::Field(..)))
+                    {
+                        return None;
+                    }
+                    sources.insert(dest.as_local()?);
+                }
+                _ => return None,
+            }
+        }
+        match &data.terminator().kind {
+            TerminatorKind::Goto { target } => block = *target,
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target: Some(target),
+                unwind: mir::UnwindAction::Continue,
+                ..
+            } if returned.is_none() && args.len() == 1 => {
+                let (Operand::Move(place) | Operand::Copy(place)) = &args[0].node else {
+                    return None;
+                };
+                if !sources.contains(&place.as_local()?) {
+                    return None;
+                }
+                let ty::FnDef(id, args) = *func.ty(&body.local_decls, tcx).kind() else {
+                    return None;
+                };
+                let args = args.skip_binder();
+                let receiver = args.types().next()?;
+                if tcx.trait_of_assoc(id) == Some(tcx.lang_items().deref_trait()?)
+                    && types.shared_handle_target(receiver).is_some()
+                {
+                    sources.insert(destination.as_local()?);
+                } else {
+                    let principal = crate::types::dynamic(receiver)?;
+                    let env = ty::TypingEnv::fully_monomorphized();
+                    let instance = ty::Instance::try_resolve(tcx, env, id, args).ok()??;
+                    if tcx.trait_of_assoc(id) != Some(principal)
+                        || !matches!(instance.def, ty::InstanceKind::Virtual(..))
+                        || tcx.fn_sig(id).skip_binder().safety().is_unsafe()
+                    {
+                        return None;
+                    }
+                    returned = Some(destination.as_local()?);
+                }
+                block = *target;
+            }
+            TerminatorKind::Return if returned == Some(mir::RETURN_PLACE) => return Some(()),
+            _ => return None,
+        }
+    }
+    None
 }

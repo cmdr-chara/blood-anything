@@ -3046,15 +3046,17 @@ impl<'tcx> Function<'tcx> {
                     continue;
                 }
                 _ => match types.input_type(body, index, ty, view_tail) {
-                    Ok(mapped) => mapped,
-                    Err(_) if key.args.is_none() && !self.copy_relaxed
-                        && let Some((signature, sites)) = virtual_input::callback(types, body, index, ty) =>
+                    ref mapped if key.args.is_none() && !self.copy_relaxed
+                        && (mapped.is_err() || types.is_partial_view(ty.peel_refs()))
+                        && let Some((signature, sites)) =
+                            virtual_input::callback(types, body, index, ty, mapped.is_ok()) =>
                     {
                         self.erased_borrows = true;
                         self.virtual_calls.extend(sites.into_iter().map(|site| (site, index)));
                         self.params.push((name, signature));
                         continue;
                     }
+                    Ok(mapped) => mapped,
                     Err(_) if !self.copy_relaxed && unused_borrow(body, param.pat, ty) => {
                         self.erased_borrows = true;
                         self.params.push((name, "()".into()));
