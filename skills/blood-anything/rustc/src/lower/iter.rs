@@ -3687,6 +3687,86 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(step)
     }
 
+    // `Vec::into_iter().rfold` consumes an already materialized vector from
+    // the back. Popping the owned vector is therefore exact, including for
+    // generic element data: no lazy iterator state or shared element view is
+    // involved. Restrict the callback to an already evaluated local/reborrow
+    // so receiver, initial accumulator and callback keep Rust's order.
+    fn owned_vec_rfold(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        recv: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
+        if name != "rfold" {
+            return Ok(None);
+        }
+        let [init, callback] = args else {
+            return Ok(None);
+        };
+        let E::MethodCall(_, vector, [], _) = recv.kind else {
+            return Ok(None);
+        };
+        let Some(into_iter) = self.check.type_dependent_def_id(recv.hir_id) else {
+            return Ok(None);
+        };
+        if !self.tcx.is_lang_item(into_iter, crate::LangItem::IntoIterIntoIter) {
+            return Ok(None);
+        }
+        let vector_ty = self.check.expr_ty(vector);
+        if vector_ty != self.check.expr_ty_adjusted(vector) {
+            return Ok(None);
+        }
+        let ty::Adt(def, vec_args) = vector_ty.kind() else {
+            return Ok(None);
+        };
+        if !self.tcx.is_diagnostic_item(sym::Vec, def.did()) {
+            return Ok(None);
+        }
+        let element = vec_args.type_at(0);
+        if self.program.types.borrowed(element) {
+            return Ok(None);
+        }
+        let mut callback_root = callback;
+        loop {
+            match callback_root.kind {
+                E::DropTemps(inner) | E::Use(inner, _) | E::AddrOf(_, _, inner) => {
+                    callback_root = inner;
+                }
+                _ => break,
+            }
+        }
+        if self.expr_local(callback_root).is_none() {
+            return Ok(None);
+        }
+
+        let n = e.hir_id.local_id.as_u32();
+        let input = self.unique_local(format!("baRFoldInput{n}"));
+        let acc = self.unique_local(format!("baRFoldAcc{n}"));
+        let item = self.unique_local(format!("baRFoldItem{n}"));
+        let mut captures = Vec::new();
+        let step = self.iterator_callback(callback, &[&acc, &item], &mut captures)?;
+        let input_ty = self.ty(vector_ty)?;
+        let acc_ty = self.ty(self.check.expr_ty(e))?;
+        if self.check.expr_ty(init) != self.check.expr_ty(e) {
+            return Ok(None);
+        }
+        let mut lines = vec![
+            format!("let {input}: {input_ty} = {}", self.value(vector)?),
+            format!("let {acc}: {acc_ty} = {}", self.expr(init)?),
+        ];
+        lines.extend(captures);
+        lines.extend([
+            format!("while {input}.len() > 0 {{"),
+            format!("    let {item} = match (try {input}.pop()) {{ .Ok(baRFoldValue) => baRFoldValue, .Err(_) => {{ assert false }} }}"),
+            format!("    {acc} = {step}"),
+            "}".to_string(),
+            acc,
+        ]);
+        Ok(Some(block(&lines)))
+    }
+
     fn wide_product_step(&mut self, out: Ty<'tcx>, acc: &str, item: &str, n: u32) -> String {
         let helper = if out.is_signed() {
             "baWideMulI128"
@@ -4513,6 +4593,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(value);
         }
         if let Some(value) = self.integer_range_terminal(recv, name, args)? {
+            return Ok(value);
+        }
+        if let Some(value) = self.owned_vec_rfold(e, recv, name, args)? {
             return Ok(value);
         }
         if let Some(value) = self.wide_inclusive_range_product(e, recv, name, args)? {

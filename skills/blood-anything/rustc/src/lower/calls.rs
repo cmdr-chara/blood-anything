@@ -7335,6 +7335,76 @@ impl<'tcx> Lower<'_, 'tcx> {
             && (!self.program.types.borrowed(output) || self.program.types.owned_text(output))
     }
 
+    // A then_some payload is prebuilt before the boolean selects it. That is
+    // exact only for data whose Blood representation owns every field: any
+    // hidden reference would become a view that could escape the Option, and
+    // an unresolved generic has no such proof. cloneable_data separately
+    // rejects interior mutability, unions and destructors after normalizing
+    // the aliases it can prove; unresolved aliases stay rejected here.
+    fn owned_then_some_payload(&self, output: Ty<'tcx>) -> bool {
+        // Blood materializes shared text as owned strings in a plain tuple.
+        // Check each component explicitly so a record cannot hide a borrow.
+        if let ty::Adt(def, args) = output.kind()
+            && self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+            && let ty::Tuple(fields) = args.type_at(0).kind()
+            && fields
+                .iter()
+                .all(|field| field.is_primitive() || crate::types::shared_str(field))
+        {
+            return true;
+        }
+        self.owned_then_some_data_at(output, 0, &mut Vec::new())
+    }
+
+    fn owned_then_some_data_at(
+        &self,
+        ty: Ty<'tcx>,
+        depth: u32,
+        visiting: &mut Vec<Ty<'tcx>>,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        if visiting.contains(&ty) {
+            return true;
+        }
+        if self.borrowed_ty(ty) || ty.has_non_region_param() || ty.has_aliases() {
+            return false;
+        }
+        if !self.program.types.cloneable_data(ty) {
+            return false;
+        }
+        visiting.push(ty);
+        let result = match ty.kind() {
+            ty::Tuple(fields) => fields
+                .iter()
+                .all(|field| self.owned_then_some_data_at(field, depth + 1, visiting)),
+            ty::Array(inner, _) | ty::Slice(inner) => {
+                self.owned_then_some_data_at(*inner, depth + 1, visiting)
+            }
+            ty::Adt(def, args) => {
+                let args_owned = args.iter().filter_map(|arg| arg.as_type()).all(|part| {
+                    self.owned_then_some_data_at(part, depth + 1, visiting)
+                });
+                let structural = def.did().is_local()
+                    || self.program.types.external_type(def.did()).is_ok();
+                args_owned
+                    && (!structural
+                        || def.all_fields().all(|field| {
+                            let field_ty = self
+                                .tcx
+                                .type_of(field.did)
+                                .instantiate(self.tcx, args)
+                                .skip_normalization();
+                            self.owned_then_some_data_at(field_ty, depth + 1, visiting)
+                        }))
+            }
+            _ => true,
+        };
+        visiting.pop();
+        result
+    }
+
     fn slice_view_can_escape(&self) -> Result<bool, String> {
         let sig = normalized_signature(self.tcx, self.key)?;
         let can_hold_view = |ty: Ty<'tcx>| {
@@ -12474,7 +12544,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if tcx.trait_of_assoc(id).is_some_and(|tr| {
             tcx.is_lang_item(tr, LangItem::Iterator)
-                || (matches!(name, "rfind" | "next_back" | "nth_back")
+                || (matches!(name, "rfind" | "next_back" | "nth_back" | "rfold")
                     && tcx.crate_name(tr.krate).as_str() == "core"
                     && tcx.item_name(tr).as_str() == "DoubleEndedIterator")
                 || (name == "len"
@@ -13585,7 +13655,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let [value] = args
         {
             let output = self.check.expr_ty(e);
-            if !self.program.types.snapshot_output(output) && !self.plain_then_output(output) {
+            // Owned payloads can be moved into the prebuilt Option and dropped
+            // with it on the false arm. Borrowed payloads still need the
+            // snapshot/copy forms below so views cannot escape improperly.
+            if !self.program.types.snapshot_output(output) && !self.owned_then_some_payload(output) {
                 return Err("then_some payload".into());
             }
             // Rust evaluates the payload even when the condition is false.
