@@ -8852,6 +8852,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                     _ => return Err("Option::as_deref box representation".into()),
                 }
             }
+            // Rc/Arc records admitted by shared_handle_data already have the
+            // same immutable value representation as their deref target, and
+            // the standard deref itself runs no user code.
+            ty::Adt(..) if self.program.types.shared_handle_data(payload) => {
+                let Some(target) = self.program.types.shared_handle_target(payload) else {
+                    return Err("Option::as_deref shared target".into());
+                };
+                let ty::Adt(output_def, output_args) = self.check.expr_ty(e).kind() else {
+                    return Err("Option::as_deref shared output".into());
+                };
+                if !self.tcx.is_lang_item(output_def.did(), LangItem::Option) {
+                    return Err("Option::as_deref shared output".into());
+                }
+                let output_target = output_args.type_at(0).peel_refs();
+                if output_target != target || self.ty(payload)? != self.ty(output_target)? {
+                    return Err("Option::as_deref shared representation".into());
+                }
+                None
+            }
             _ => return Err("Option::as_deref payload".into()),
         };
         if let Some(element) = element {
