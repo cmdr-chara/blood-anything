@@ -211,7 +211,7 @@ pub struct Operation<'tcx> {
     // associated Rust type is a fixed MaybeUninit<u8> array.
     pub byte_buffer_args: Vec<(usize, DefId)>,
     // Projection path and root parameter needed by this operation signature.
-    pub nested_witness: Option<(NestedProjection, u32)>,
+    pub nested_witness: Option<crate::program::NestedWitness>,
 }
 
 fn self_type_token(ty: &str) -> bool {
@@ -2199,7 +2199,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             // Copies are only inserted for operands behind a read or an
             // index, where Blood cannot move the value out.
             let temporary_operand = !matches!(arg.kind, E::Path(_) | E::Field(..) | E::Index(..));
+            // An owned Copy local passed after its slice scope needs no
+            // Clone dispatch. Rust Copy must never run a custom Clone here.
+            let slice_owner = matches!(arg.kind, E::Path(_))
+                && self
+                    .place_root(arg)
+                    .is_some_and(|id| self.slice_owners.contains(&id));
             if call_mode == "move "
+                && !slice_owner
                 && !temporary_operand
                 && !owned_root
                 && self.program.types.is_copy(site_ty)
@@ -2613,7 +2620,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             method_types,
             concrete_witness: implementor
                 .is_some_and(|implementor| !implementor.has_non_region_param()),
-            nested_witness: nested,
+            nested_witness: nested.map(|(path, index)| crate::program::NestedWitness {
+                path,
+                index,
+                slice: None,
+            }),
             byte_buffer_args,
         };
         // Keep the generic call virtual even when all local impls inherit

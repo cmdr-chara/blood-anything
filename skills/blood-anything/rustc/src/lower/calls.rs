@@ -9879,6 +9879,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(code);
         }
+        if args.is_empty()
+            && let Some(code) = self.nested_to_f64(id, receiver)
+        {
+            return code;
+        }
         if let Some((tr, target)) = self.projected_deref_read(e) {
             let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
             if self.key.args.is_none() {

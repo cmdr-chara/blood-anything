@@ -12,6 +12,7 @@ mod integer;
 mod iter;
 mod mir_inline;
 mod num_cast;
+mod projected_slice;
 mod text;
 mod thread_local;
 mod traits;
@@ -271,6 +272,7 @@ pub struct Lower<'a, 'tcx> {
     local_names: RefCell<LocalNames>,
     origins: HashMap<hir::HirId, usize>,
     owned_arrays: HashMap<hir::HirId, usize>,
+    slice_owners: HashSet<hir::HirId>,
     aliases: HashMap<hir::HirId, hir::HirId>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     byte_buffer_casts: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
@@ -623,6 +625,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             local_names: RefCell::new(local_names),
             origins,
             owned_arrays,
+            slice_owners: HashSet::new(),
             aliases: HashMap::new(),
             local_closures: HashMap::new(),
             byte_buffer_casts: HashMap::new(),
@@ -7570,7 +7573,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 }
             }
         }
+        let mut scope: Option<projected_slice::SliceScope> = None;
         for (statement_index, stmt) in b.stmts.iter().enumerate() {
+            if scope.as_ref().is_some_and(|s| s.end == statement_index) {
+                scope.take().unwrap().finish(&mut lines);
+            }
             match stmt.kind {
                 StmtKind::Let(local) => {
                     if let (Some(init), Some(fallback)) = (local.init, local.els)
@@ -8107,6 +8114,18 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             {
                                 return Err("mutable array view".into());
                             }
+                            if let Some(projected) = self.projected_slice_scope(
+                                b,
+                                statement_index,
+                                key,
+                                init,
+                                lines.len(),
+                            )? {
+                                if scope.replace(projected).is_some() {
+                                    return Err("overlapping projected slices".into());
+                                }
+                                continue;
+                            }
                             let local_ty = self.program.types.mutable_view_type(ty)?;
                             let value = self.expr(init)?;
                             lines.push(format!(
@@ -8433,6 +8452,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 }
                 StmtKind::Item(_) => (),
             }
+        }
+        if let Some(s) = scope {
+            s.finish(&mut lines);
         }
         Ok(lines)
     }

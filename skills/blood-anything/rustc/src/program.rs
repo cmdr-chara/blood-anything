@@ -908,6 +908,28 @@ pub(crate) struct NestedProjection {
     owner: Option<DefId>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct NestedWitness {
+    pub path: NestedProjection,
+    pub index: u32,
+    // A scoped slice operation dispatches on the intermediate type,
+    // independently of ordinary methods on the root implementor.
+    pub slice: Option<DefId>,
+}
+
+impl NestedWitness {
+    pub fn name(self, tcx: TyCtxt<'_>) -> String {
+        match self.slice {
+            Some(method) => format!(
+                "BaSlice_{}_{}",
+                trait_name(tcx, tcx.parent(method)),
+                ident(tcx.item_name(method))
+            ),
+            None => self.path.witness(tcx),
+        }
+    }
+}
+
 impl NestedProjection {
     pub(crate) fn from_type(ty: Ty<'_>) -> Option<(Self, u32)> {
         fn projection(ty: Ty<'_>) -> Option<(DefId, Ty<'_>)> {
@@ -1303,6 +1325,35 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                 if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
                     && let Some(tr) = self.tcx.trait_of_assoc(method)
                 {
+                    // A projected slice may live entirely in local bindings.
+                    if let ty::Ref(_, slice, hir::Mutability::Mut) =
+                        *self.check.expr_ty(expr).kind()
+                        && let ty::Slice(element) = *slice.kind()
+                        && let Some((path, _)) = NestedProjection::from_type(element)
+                        && path.prefix.is_none()
+                        && self.tcx.parent(path.second) == tr
+                    {
+                        // Use the element's unique local scalar bound as the
+                        // conversion witness, even without a constant read.
+                        let tcx = self.tcx;
+                        let identity = ty::GenericArgs::identity_for_item(tcx, path.second);
+                        let mut owners = tcx.explicit_item_bounds(path.second)
+                            .iter_instantiated_copied(tcx, identity)
+                            .filter_map(|bound| {
+                                let (clause, _) = bound.skip_norm_wip();
+                                let bound = clause.as_trait_clause()?.skip_binder();
+                                let id = bound.def_id();
+                                (matches!(bound.self_ty().kind(), ty::Alias(_, a)
+                                    if matches!(a.kind, ty::AliasTyKind::Projection { def_id } if def_id == path.second))
+                                    && id.is_local() && tcx.generics_of(id).count() == 1
+                                    && associated_types(tcx, id).is_empty()
+                                    && self.all_trait_impls.get(&id).is_some_and(|impls| !impls.is_empty()
+                                        && impls.iter().all(|&imp| tcx.type_of(imp).instantiate_identity().skip_normalization().is_numeric()))
+                                ).then_some(id)
+                            });
+                        let owner = owners.next().filter(|_| owners.next().is_none());
+                        self.record_nested_projection(element, owner);
+                    }
                     let ty = self.check.expr_ty(receiver);
                     if self.tcx.is_lang_item(method, crate::LangItem::IteratorNext)
                         && let ty::Param(param) = ty.peel_refs().kind()
@@ -2037,6 +2088,36 @@ fn direct_tail<'a, 'tcx>(expr: &'a hir::Expr<'tcx>) -> Option<&'a hir::Expr<'tcx
         tail = inner;
     }
     Some(tail)
+}
+
+// Only the builtin array-to-slice coercion on a direct receiver field
+// is transparent. A user Deref or even a prologue may have side effects.
+pub(crate) fn projected_slice_field(tcx: TyCtxt<'_>, method: DefId) -> Option<String> {
+    let body = tcx.hir_body_owned_by(method.as_local()?);
+    let [param] = body.params else { return None };
+    let PatKind::Binding(_, root, _, None) = param.pat.kind else {
+        return None;
+    };
+    let tail = direct_tail(body.value)?;
+    let hir::ExprKind::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = tail.kind else {
+        return None;
+    };
+    let hir::ExprKind::Field(base, field) = place.kind else {
+        return None;
+    };
+    let check = tcx.typeck_body(body.id());
+    if loan_path_local(check, base) != Some(root)
+        || !matches!(
+            check.expr_ty(base).kind(),
+            ty::Ref(_, _, hir::Mutability::Mut)
+        )
+        || !matches!(check.expr_adjustments(base), [adjustment]
+            if matches!(adjustment.kind, ty::adjustment::Adjust::Deref(ty::adjustment::DerefAdjustKind::Builtin)))
+        || !check.expr_ty(place).is_array()
+    {
+        return None;
+    }
+    Some(ident(field))
 }
 
 fn loan_path_local<'tcx>(
@@ -7061,7 +7142,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     // Nested operations have a separate witness so methods using only
     // the first projection keep their original trait arity. Forward its
     // bound along generic calls that carry the same projection path.
-    let mut nested_users = HashMap::<Key, HashSet<(NestedProjection, u32)>>::new();
+    let mut nested_users = HashMap::<Key, HashSet<NestedWitness>>::new();
     for &id in &ids {
         let f = &program.functions[&id];
         if f.todo.is_none() {
@@ -7079,16 +7160,19 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             if program.functions[&caller].todo.is_some() {
                 continue;
             }
-            for (path, index) in paths {
+            for witness in paths {
                 if let Some(ty::Param(param)) = args
-                    .get(index as usize)
+                    .get(witness.index as usize)
                     .and_then(|arg| arg.as_type())
                     .map(|ty| ty.kind())
                 {
                     grew |= nested_users
                         .entry(caller)
                         .or_default()
-                        .insert((path, param.index));
+                        .insert(NestedWitness {
+                            index: param.index,
+                            ..witness
+                        });
                 }
             }
         }
@@ -7103,7 +7187,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let Some((path, index)) = NestedProjection::from_type(term) else {
                 continue;
             };
-            if paths.contains(&(path, index)) {
+            for &witness in paths.iter().filter(|w| w.path == path && w.index == index) {
                 let param = tcx.generics_of(key.id).param_at(index as usize, tcx);
                 let root = if path.prefix.is_some() {
                     path.implementor_name(tcx, param)
@@ -7111,7 +7195,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     type_param_name(param.name, index)
                 };
                 let first = path.first_name(tcx, param);
-                bounds.insert((root, format!("{}<{first}, {name}>", path.witness(tcx))));
+                if witness.slice.is_some() {
+                    bounds.insert((first, format!("{}<{name}>", witness.name(tcx))));
+                } else {
+                    bounds.insert((root, format!("{}<{first}, {name}>", witness.name(tcx))));
+                }
             }
         }
         for (root, bound) in bounds {
@@ -7210,7 +7298,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let (_, operations) = traits
                 .entry(
                     op.nested_witness
-                        .map_or_else(|| trait_name(tcx, op.owner), |(path, _)| path.witness(tcx)),
+                        .map_or_else(|| trait_name(tcx, op.owner), |w| w.name(tcx)),
                 )
                 .or_insert_with(|| (op.owner, BTreeMap::new()));
             operations.insert(op.name.clone(), op.clone());
@@ -7277,9 +7365,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 .iter()
                 .map(|&item| projection_name(tcx, "Self", item)),
         );
-        let nested = operations
-            .values()
-            .find_map(|op| op.nested_witness.map(|(path, _)| path));
+        let nested = operations.values().find_map(|op| {
+            op.nested_witness
+                .filter(|w| w.slice.is_none())
+                .map(|w| w.path)
+        });
         if let Some(path) = nested {
             params.push(path.parameter(tcx));
         }
@@ -7300,6 +7390,40 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             "pub trait {name}{params} {{\n    {}\n}}",
             declarations.join("\n    ")
         ));
+        if let Some(method) = operations.values().find_map(|op| op.nested_witness?.slice) {
+            let mut implementations = BTreeSet::new();
+            for &imp in program.types.all_trait_impls.get(&id).into_iter().flatten() {
+                let Some(&target) = tcx.impl_item_implementor_ids(imp).get(&method) else {
+                    continue;
+                };
+                let Some(field) = projected_slice_field(tcx, target) else {
+                    continue;
+                };
+                let Some(f) = program.functions.get(&Key::original(target)) else {
+                    continue;
+                };
+                if f.todo.is_some() {
+                    continue;
+                }
+                let [(_, ty)] = f.params.as_slice() else {
+                    continue;
+                };
+                let Some(element) = f.output.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                else {
+                    continue;
+                };
+                let params = if f.generics.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", f.generics.join(", "))
+                };
+                implementations.insert(format!(
+                    "impl{params} {name}<{element}> for {ty} {{\n    fn with_slice(mut arg0: Self, action: (mut [{element}]) -> ()) -> () {{ action(mut arg0.{field}) }}\n}}"
+                ));
+            }
+            definitions.extend(implementations);
+            continue;
+        }
         let partial_eq = tcx.is_lang_item(id, crate::LangItem::PartialEq);
         let local_impls = if partial_eq && operations.is_empty() {
             Vec::new()
