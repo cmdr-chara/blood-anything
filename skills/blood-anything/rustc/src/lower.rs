@@ -8211,6 +8211,12 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         continue;
                     }
                     if let Some(init) = local.init
+                        && local.els.is_none()
+                        && self.tuple_chars_snapshots(local.pat, init, &mut lines)?
+                    {
+                        continue;
+                    }
+                    if let Some(init) = local.init
                         && let PatKind::Binding(hir::BindingMode::MUT, key, _, None) =
                             local.pat.kind
                         && local.els.is_none()
