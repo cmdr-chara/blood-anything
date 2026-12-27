@@ -7045,21 +7045,50 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 || matches!(sub.kind, PatKind::Or(parts) if parts.iter().any(structural)))
     }
 
+    fn range_pattern_bound(&self, bound: &hir::PatExpr<'_>) -> Result<String, String> {
+        match bound.kind {
+            PatExprKind::Lit { ref lit, negated } => Ok(format!(
+                "{}{}",
+                if negated { "-" } else { "" },
+                literal(lit)?
+            )),
+            PatExprKind::Path(ref path) => {
+                let Res::Def(DefKind::Const | DefKind::AssocConst, id) =
+                    self.check.qpath_res(path, bound.hir_id)
+                else {
+                    return Err("non-constant range pattern".into());
+                };
+                let args = self.check.node_args(bound.hir_id);
+                if args.len() != self.tcx.generics_of(id).count()
+                    || args.has_non_region_param()
+                    || args.has_escaping_bound_vars()
+                {
+                    return Err("generic range constant".into());
+                }
+                let constant = rustc_middle::mir::UnevaluatedConst::new(id, args);
+                let value = self
+                    .tcx
+                    .const_eval_resolve(
+                        ty::TypingEnv::fully_monomorphized(),
+                        constant,
+                        bound.span,
+                    )
+                    .map_err(|_| "unevaluated range constant".to_string())?;
+                let ty = self.check.instantiate(self.check.node_type(bound.hir_id));
+                if !ty.is_integral() && !ty.is_char() {
+                    return Err("non-integral range constant".into());
+                }
+                self.render_constant(ty, value)
+            }
+        }
+    }
+
     // Guard test for a name bound against literal or inclusive/exclusive
     // range alternatives. Exactness matches the arm-level range lowering:
     // comparisons on the already evaluated subject, unsigned or signed as
     // the pattern type dictates, inclusive upper bound never incremented.
-    fn range_alternative_tests(&self, name: &str, parts: &[&hir::Pat<'tcx>]) -> Result<String, String> {
-        let bound = |bound: &hir::PatExpr<'_>| {
-            let PatExprKind::Lit { ref lit, negated } = bound.kind else {
-                return Err("non-literal range pattern".to_string());
-            };
-            Ok(format!(
-                "{}{}",
-                if negated { "-" } else { "" },
-                literal(lit)?
-            ))
-        };
+    fn range_alternative_tests(&self, name: &str, parts: &[hir::Pat<'tcx>]) -> Result<String, String> {
+        let bound = |bound: &hir::PatExpr<'_>| self.range_pattern_bound(bound);
         let mut choices = Vec::new();
         for part in parts {
             choices.push(match part.kind {
@@ -7103,50 +7132,15 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             let ty = self.check.pat_ty(pat);
             if rangeish && (ty.is_integral() || ty.is_char()) {
                 let name = self.local_name(key);
-                let bound = |bound: &hir::PatExpr<'_>| {
-                    let PatExprKind::Lit { ref lit, negated } = bound.kind else {
-                        return Err("non-literal range pattern".to_string());
-                    };
-                    Ok(format!(
-                        "{}{}",
-                        if negated { "-" } else { "" },
-                        literal(lit)?
-                    ))
+                let alternatives = match sub.kind {
+                    PatKind::Or(parts) => parts,
+                    _ => std::slice::from_ref(sub),
                 };
-                let mut alternatives: Vec<&hir::Pat<'_>> = Vec::new();
-                match sub.kind {
-                    PatKind::Or(parts) => alternatives.extend(parts.iter()),
-                    _ => alternatives.push(sub),
-                }
-                let mut choices = Vec::new();
-                for part in alternatives {
-                    choices.push(match part.kind {
-                        PatKind::Expr(value) => format!("{name} == {}", bound(value)?),
-                        PatKind::Range(lo, hi, end) => {
-                            let upper = match end {
-                                hir::RangeEnd::Included => "<=",
-                                hir::RangeEnd::Excluded => "<",
-                            };
-                            let mut tests = Vec::new();
-                            for (limit, op) in [(lo, ">="), (hi, upper)] {
-                                if let Some(limit) = limit {
-                                    tests.push(format!("{name} {op} {}", bound(limit)?));
-                                }
-                            }
-                            tests.join(" && ")
-                        }
-                        _ => return Err("range alternative".into()),
-                    });
-                }
                 // Route the test through the implicit-guard channel so the
                 // arm joins it correctly with user guards and other implicit
                 // ones: the binding itself is the user name, not ba-prefixed,
                 // and guard detection keys on generated names.
-                let test = if let [only] = &choices[..] {
-                    only.clone()
-                } else {
-                    format!("(({}))", choices.join(") || ("))
-                };
+                let test = self.range_alternative_tests(&name, alternatives)?;
                 self.pattern_guards.borrow_mut().push(test);
                 return Ok(name);
             }
@@ -7236,41 +7230,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         // Blood guards bind the already evaluated subject. Keep the original
         // bound so an inclusive maximum never requires adding one.
         let name = self.unique_local(format!("baRange{}", pat.hir_id.local_id.as_u32()));
-        let bound = |bound: &hir::PatExpr<'_>| {
-            let PatExprKind::Lit { ref lit, negated } = bound.kind else {
-                return Err("non-literal range pattern".to_string());
-            };
-            Ok(format!(
-                "{}{}",
-                if negated { "-" } else { "" },
-                literal(lit)?
-            ))
-        };
-        let mut choices = Vec::new();
-        for part in ranges {
-            choices.push(match part.kind {
-                PatKind::Expr(value) => format!("{name} == {}", bound(value)?),
-                PatKind::Range(lo, hi, end) => {
-                    let upper = match end {
-                        hir::RangeEnd::Included => "<=",
-                        hir::RangeEnd::Excluded => "<",
-                    };
-                    let mut tests = Vec::new();
-                    for (limit, op) in [(lo, ">="), (hi, upper)] {
-                        if let Some(limit) = limit {
-                            tests.push(format!("{name} {op} {}", bound(limit)?));
-                        }
-                    }
-                    tests.join(" && ")
-                }
-                _ => return Err("range alternative".into()),
-            });
-        }
-        Ok(if let [only] = &choices[..] {
-            format!("{name} if {only}")
-        } else {
-            format!("{name} if (({}))", choices.join(") || ("))
-        })
+        let test = self.range_alternative_tests(&name, ranges)?;
+        Ok(format!("{name} if {test}"))
     }
 
     fn pattern(&mut self, pat: &'tcx Pat<'tcx>) -> Code {
@@ -7345,7 +7306,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     return Err("non-integral range pattern".into());
                 }
                 let name = self.unique_local(format!("baRange{}", pat.hir_id.local_id.as_u32()));
-                let test = self.range_alternative_tests(&name, &[pat])?;
+                let test = self.range_alternative_tests(&name, std::slice::from_ref(pat))?;
                 self.pattern_guards.borrow_mut().push(test);
                 Ok(name)
             }
@@ -7364,7 +7325,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     return Err("non-integral range pattern".into());
                 }
                 let name = self.unique_local(format!("baRange{}", pat.hir_id.local_id.as_u32()));
-                let test = self.range_alternative_tests(&name, alternatives.iter().collect::<Vec<_>>().as_slice())?;
+                let test = self.range_alternative_tests(&name, alternatives)?;
                 self.pattern_guards.borrow_mut().push(test);
                 Ok(name)
             }
@@ -12467,17 +12428,23 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         _ => false,
                     }
                 }
-                if arms.iter().any(|arm| match arm.pat.kind {
-                    PatKind::Range(..) => true,
-                    PatKind::Or(parts) => {
-                        parts.iter().any(|p| matches!(p.kind, PatKind::Range(..)))
+                fn rangeish(pat: &hir::Pat<'_>) -> bool {
+                    match pat.kind {
+                        PatKind::Range(..) => true,
+                        PatKind::Or(parts) => parts.iter().any(rangeish),
+                        PatKind::Binding(_, _, _, Some(sub)) => rangeish(sub),
+                        _ => false,
                     }
-                    _ => false,
-                }) && !arms
-                    .iter()
-                    .any(|arm| arm.guard.is_none() && unconditional_fallback(arm.pat))
-                {
-                    return Err("range match without fallback".into());
+                }
+                let range_without_fallback = arms.iter().any(|arm| rangeish(arm.pat))
+                    && !arms.iter().any(|arm| {
+                        arm.guard.is_none() && unconditional_fallback(arm.pat)
+                    });
+                if range_without_fallback {
+                    let scrutinee = self.check.expr_ty(head).peel_refs();
+                    if !(scrutinee.is_integral() || scrutinee.is_char()) {
+                        return Err("range match without fallback".into());
+                    }
                 }
                 let parts = result_parts(self.tcx, self.check.expr_ty(head));
                 let result = parts.is_some();
@@ -12840,6 +12807,15 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         if matches!(guard.kind, E::Let(_)) {
                             return Err("match guard".into());
                         }
+                        // Blood requires read-only guards. A call can mutate
+                        // through an implicit reborrow, even without an assignment.
+                        if range_without_fallback {
+                            let mut scan = EffectScan::new(&self.check);
+                            intravisit::Visitor::visit_expr(&mut scan, guard);
+                            if scan.effects {
+                                return Err("effectful range match guard".into());
+                            }
+                        }
                         let joint = if has_guard { "&&" } else { "if" };
                         let guard = self.expr(guard)?;
                         let guard = match &slice_plan {
@@ -12968,6 +12944,12 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     } else {
                         cases.push(format!("{pattern} => {body}"));
                     }
+                }
+                if range_without_fallback {
+                    // rustc's exhaustiveness proof makes this arm unreachable;
+                    // it exists only because Blood does not infer coverage
+                    // from arithmetic guards.
+                    cases.push("_ => { assert false }".into());
                 }
                 let move_subject = arms.iter().any(|arm| self.pattern_moves_value(arm.pat))
                     && self.temporary_match_subject(head);

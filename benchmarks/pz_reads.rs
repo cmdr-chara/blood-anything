@@ -12,6 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 include!("save_version.rs");
+include!("read_db_extracted.rs");
 
 pub(super) fn input(path: &Path) -> String {
     format!(
@@ -344,10 +345,77 @@ layer File{case}: BaPathMetadata {{
     fs::write(output.join("reads_radio_test.blood"), tests)
 }
 
+fn string_fixture(tests: &mut String, case: usize, path: &Path, body: &str) {
+    let result = match fs::read_to_string(path) {
+        Ok(text) => format!(".Ok({text:?})"),
+        Err(e) => format!(
+            ".Err(BaIoError {{ kind: BaIoErrorKind.{:?}, message: {:?} }})",
+            e.kind(),
+            e.to_string()
+        ),
+    };
+    let mut checks = String::new();
+    check_items(&mut checks, "path", path.as_os_str().as_encoded_bytes());
+    writeln!(
+        tests,
+        r#"
+service StringReads{case} {{ fn total() -> u64; }}
+layer StringReader{case}: BaFileRead, StringReads{case} {{
+    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn total() -> u64 {{ seen.load(std.sync.Ordering.Acquire) }}
+    fn read(path: [u8]) -> std.Result<Vec<u8>, BaIoError> {{ assert false }}
+    fn read_to_string(path: [u8]) -> std.Result<str, BaIoError> {{
+        assert seen.fetch_add(1u64, std.sync.Ordering.AcqRel) == 0
+{checks}
+        {result}
+    }}
+}}
+test "gamecontroller db lines {case}" {{
+    provide {{ StringReader{case} }} {{
+{body}
+        assert StringReads{case}.total() == 1
+    }}
+}}"#
+    )
+    .unwrap();
+}
+
+fn gamepads(output: &Path) -> io::Result<()> {
+    let mut tests = String::from("namespace ba_pz_input\n");
+    let path = Path::new("gamecontrollerdb.txt");
+    for (case, data) in [
+        None,
+        Some(&b""[..]),
+        Some(&b"#comment\nline1\n\n#last\n"[..]),
+        Some(&b"#c\r\na\r\nb\r"[..]),
+        Some("猫\n#x\n".as_bytes()),
+        Some(&b" #keep\r\nname#keep\n#omit\nlast"[..]),
+        Some(&b"bad=\xff"[..]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(data) = data {
+            fs::write(path, data)?;
+        }
+        let expected = read_db(path);
+        let call = format!("read_db({})", input(path));
+        let body = match expected {
+            Some(text) => {
+                format!("    assert match {call} {{ .Some(v) => v == {text:?}, .None => false }}\n")
+            }
+            None => format!("    assert {call}.is_none()\n"),
+        };
+        string_fixture(&mut tests, case, path, &body);
+    }
+    fs::write(output.join("reads_gamepads_test.blood"), tests)
+}
+
 pub fn generate(output: &Path) -> io::Result<()> {
     binary(output)?;
     config(output)?;
     mods(output)?;
     tiles(output)?;
-    radio(output)
+    radio(output)?;
+    gamepads(output)
 }

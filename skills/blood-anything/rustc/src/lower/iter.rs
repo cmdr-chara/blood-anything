@@ -720,6 +720,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let name = self.tcx.item_name(id);
         let (helper, set) = match (name.as_str(), args) {
             ("split_whitespace", []) => ("baSplitWhitespace", None),
+            ("lines", []) if self.str_method(id, "lines") => ("baLines", None),
             ("split_inclusive", [by])
                 if let ty::FnDef(fun, _) = *self.check.expr_ty(by).kind()
                     && self
