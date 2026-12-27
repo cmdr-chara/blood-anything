@@ -899,14 +899,14 @@ pub(crate) fn option_ref_copy_param<'tcx>(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct NestedProjection {
+pub(crate) struct NestedProjection {
     first: DefId,
     second: DefId,
     owner: Option<DefId>,
 }
 
 impl NestedProjection {
-    fn from_type(ty: Ty<'_>) -> Option<(Self, u32)> {
+    pub(crate) fn from_type(ty: Ty<'_>) -> Option<(Self, u32)> {
         fn projection(ty: Ty<'_>) -> Option<(DefId, Ty<'_>)> {
             if let ty::Alias(_, alias) = ty.kind()
                 && let ty::AliasTyKind::Projection { def_id } = alias.kind
@@ -930,6 +930,20 @@ impl NestedProjection {
             },
             param.index,
         ))
+    }
+
+    pub(crate) fn root(self, tcx: TyCtxt<'_>) -> DefId {
+        tcx.parent(self.first)
+    }
+
+    pub(crate) fn parameter(self, tcx: TyCtxt<'_>) -> String {
+        projection_name(tcx, projection_name(tcx, "Self", self.first), self.second)
+    }
+
+    pub(crate) fn witness(self, tcx: TyCtxt<'_>) -> String {
+        let first = tcx.def_path_str(self.first).replace("::", "_");
+        let second = tcx.def_path_str(self.second).replace("::", "_");
+        format!("BaNested_{first}_{second}")
     }
 
     fn first_name(self, tcx: TyCtxt<'_>, param: &ty::GenericParamDef) -> String {
@@ -4467,6 +4481,7 @@ impl<'tcx> Program<'tcx> {
             projection: None,
             method_types: Vec::new(),
             concrete_witness: false,
+            nested_witness: None,
             byte_buffer_args: Vec::new(),
         };
         Some((operation, call))
@@ -6986,6 +7001,62 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             break;
         }
     }
+    // Nested operations have a separate witness so methods using only
+    // the first projection keep their original trait arity. Forward its
+    // bound along generic calls that carry the same projection path.
+    let mut nested_users = HashMap::<Key, HashSet<(NestedProjection, u32)>>::new();
+    for &id in &ids {
+        let f = &program.functions[&id];
+        if f.todo.is_none() {
+            for requirement in f.operations.iter().filter_map(|op| op.nested_witness) {
+                nested_users.entry(id).or_default().insert(requirement);
+            }
+        }
+    }
+    loop {
+        let mut grew = false;
+        for &(caller, callee, args) in &edge_list {
+            let Some(paths) = nested_users.get(&callee).cloned() else {
+                continue;
+            };
+            if program.functions[&caller].todo.is_some() {
+                continue;
+            }
+            for (path, index) in paths {
+                if let Some(ty::Param(param)) = args
+                    .get(index as usize)
+                    .and_then(|arg| arg.as_type())
+                    .map(|ty| ty.kind())
+                {
+                    grew |= nested_users
+                        .entry(caller)
+                        .or_default()
+                        .insert((path, param.index));
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    for (key, paths) in nested_users {
+        let f = program.functions.get_mut(&key).unwrap();
+        let mut bounds = BTreeSet::new();
+        for (&term, (_, name)) in &f.nested_projections {
+            let Some((path, index)) = NestedProjection::from_type(term) else {
+                continue;
+            };
+            if paths.contains(&(path, index)) {
+                let param = tcx.generics_of(key.id).param_at(index as usize, tcx);
+                let root = type_param_name(param.name, index);
+                let first = path.first_name(tcx, param);
+                bounds.insert((root, format!("{}<{first}, {name}>", path.witness(tcx))));
+            }
+        }
+        for (root, bound) in bounds {
+            ensure_generic_bound(&mut f.generics, &root, &bound);
+        }
+    }
     let mut items = Vec::new();
     let mut derived = Vec::new();
     let mut instances = Vec::new();
@@ -7076,7 +7147,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         for op in &f.operations {
             let (_, operations) = traits
-                .entry(trait_name(tcx, op.owner))
+                .entry(
+                    op.nested_witness
+                        .map_or_else(|| trait_name(tcx, op.owner), |(path, _)| path.witness(tcx)),
+                )
                 .or_insert_with(|| (op.owner, BTreeMap::new()));
             operations.insert(op.name.clone(), op.clone());
         }
@@ -7142,6 +7216,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 .iter()
                 .map(|&item| projection_name(tcx, "Self", item)),
         );
+        let nested = operations
+            .values()
+            .find_map(|op| op.nested_witness.map(|(path, _)| path));
+        if let Some(path) = nested {
+            params.push(path.parameter(tcx));
+        }
         let declarations: Vec<_> = operations
             .values()
             .map(|operation| {
@@ -7663,6 +7743,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             if !supported {
                 continue;
             }
+            if let Some(path) = nested {
+                let Some(term) = implemented_type(tcx, implementor_ty, path.first)
+                    .and_then(|first| implemented_type(tcx, first, path.second))
+                    .and_then(|ty| program.types.blood(ty).ok())
+                else {
+                    continue;
+                };
+                trait_substitutions.push((path.parameter(tcx), term.clone()));
+                arguments.push(term);
+            }
             let mut methods = Vec::new();
             for operation in operations.values() {
                 if let Some(method) = crate::lower::num_cast_impl(tcx, operation, implementor_ty) {
@@ -7899,6 +7989,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         .position(|&item| projection_name(tcx, "Self", item) == name)
                     {
                         arguments[index].clone()
+                    } else if nested.is_some_and(|path| path.parameter(tcx) == name) {
+                        arguments[associated.len()].clone()
                     } else if let Some((_, actual)) = operation
                         .method_types
                         .iter()

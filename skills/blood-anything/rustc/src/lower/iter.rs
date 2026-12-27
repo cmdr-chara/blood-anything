@@ -330,6 +330,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 projection: None,
                 method_types: Vec::new(),
                 concrete_witness: false,
+                nested_witness: None,
                 byte_buffer_args: Vec::new(),
             });
             // The iterator item binding is produced for this single call and
@@ -2871,6 +2872,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 projection: Some(projection),
                 method_types: Vec::new(),
                 concrete_witness: false,
+                nested_witness: None,
                 byte_buffer_args: Vec::new(),
             });
         }
@@ -3084,6 +3086,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             projection: None,
             method_types: Vec::new(),
             concrete_witness: false,
+            nested_witness: None,
             byte_buffer_args: Vec::new(),
         });
         setup.push(format!("let {count}: u64 = {}", self.expr(limit)?));

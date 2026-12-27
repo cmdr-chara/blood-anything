@@ -85,6 +85,112 @@ fn main() {
 """
 
 
+DISPATCH = r"""
+pub trait Component: Copy {
+    type Word: Copy;
+    fn remap<F: FnMut(Self::Word) -> Self::Word>(&self, f: F) -> Self;
+}
+impl Component for i32 {
+    type Word = u16;
+    fn remap<F: FnMut(u16) -> u16>(&self, mut f: F) -> Self {
+        f(*self as u16) as i32
+    }
+}
+impl Component for i64 {
+    type Word = u32;
+    fn remap<F: FnMut(u32) -> u32>(&self, mut f: F) -> Self {
+        f(*self as u32) as i64
+    }
+}
+pub trait Source: Copy {
+    type Item: Component;
+    fn size(&self) -> u32;
+    fn build(&self, _n: u32) -> Vec<<Self::Item as Component>::Word> {
+        vec![]
+    }
+    fn same(&self) -> Vec<<Self::Item as Component>::Word> {
+        self.build(self.size())
+    }
+}
+impl Source for u8 {
+    type Item = i32;
+    fn size(&self) -> u32 {
+        *self as u32
+    }
+    fn build(&self, n: u32) -> Vec<u16> {
+        vec![n as u16]
+    }
+}
+impl Source for u16 {
+    type Item = i64;
+    fn size(&self) -> u32 {
+        *self as u32
+    }
+}
+pub fn make<T: Source>(r: T) -> Vec<<T::Item as Component>::Word> {
+    r.build(17)
+}
+pub fn narrow(r: u8) -> Vec<u16> {
+    make(r)
+}
+pub fn wide(r: u16) -> Vec<u32> {
+    make(r)
+}
+
+pub fn fix<T: Source>(_r: T, item: T::Item, _word: <T::Item as Component>::Word) -> T::Item {
+    item.remap(|w| w)
+}
+pub fn first(x: u16) -> i32 {
+    fix(0u8, 65541, x)
+}
+pub fn second(x: u32) -> i64 {
+    fix(0u16, 4294967302, x)
+}
+pub fn relay<J: Source>(v: J) -> Vec<<J::Item as Component>::Word> {
+    make(v)
+}
+"""
+
+DISPATCH_ORACLE = r"""
+fn main() {
+    println!("namespace baport");
+    macro_rules! run {
+        ($src:ty, $item:ty, $word:ty, $value:expr, $make:ident, $fix:ident) => {{
+            let t = stringify!($src);
+            let args = concat!(stringify!($item), ", ", stringify!($src), ", ", stringify!($word));
+            let same = (37 as $src).same();
+            let expected = $make(37);
+            let narrowed = $fix(12);
+            println!("test \"nested operation {t}\" {{");
+            println!("    let sized = same<{args}>(37)");
+            println!("    assert sized.len() == {}", same.len());
+            for (i, x) in same.iter().enumerate() {
+                println!("    assert sized[{i}] == {x}");
+            }
+            for (i, call) in [
+                format!("make<{args}>(move 37)"),
+                format!("relay<{args}>(move 37)"),
+                format!("make__{t}(37)"),
+                format!("{}(37)", stringify!($make)),
+            ].iter().enumerate() {
+                println!("    let v{i} = {call}");
+                println!("    assert v{i}.len() == {}", expected.len());
+                for (j, x) in expected.iter().enumerate() {
+                    println!("    assert v{i}[{j}] == {x}");
+                }
+            }
+            println!("    assert fix<{args}>(move 0, move {}, move 12) == {narrowed}", $value);
+            println!("    assert fix__{t}(0, {}, 12) == {narrowed}", $value);
+            println!("    assert {}(12) == {narrowed}", stringify!($fix));
+            println!("}}");
+        }}
+    }
+    run!(u8, i32, u16, 65541, narrow, first);
+    run!(u16, i64, u32, 4294967302i64, wide, second);
+}
+"""
+
+
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class NestedProjections(unittest.TestCase):
     def translate(self, source):
@@ -100,10 +206,16 @@ class NestedProjections(unittest.TestCase):
         return json.loads((self.port / "translation.json").read_text())
 
     def test_nested_result_and_equality(self):
-        report = self.translate(SOURCE)
+        self.check_native(SOURCE, ORACLE, 9)
+
+    def test_default_override_and_projected_callback(self):
+        self.check_native(DISPATCH, DISPATCH_ORACLE, 2)
+
+    def check_native(self, rust, oracle, count):
+        report = self.translate(rust)
         self.assertEqual(report["blocked"], 0, report["functions"])
         source = self.root / "oracle.rs"
-        source.write_text(SOURCE + ORACLE)
+        source.write_text(rust + oracle)
         exe = self.root / "oracle"
         subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024",
                         source, "-o", exe], check=True)
@@ -114,7 +226,7 @@ class NestedProjections(unittest.TestCase):
         )
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
-        self.assertIn("executed=9 passed=9 failed=0 skipped=0 refused=0", output)
+        self.assertIn(f"executed={count} passed={count} failed=0 skipped=0 refused=0", output)
 
     def test_colliding_associated_names(self):
         report = self.translate(SOURCE + r"""

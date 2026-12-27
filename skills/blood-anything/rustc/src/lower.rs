@@ -3511,6 +3511,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             projection: Some((assoc, alias.args)),
             method_types: Vec::new(),
             concrete_witness: false,
+            nested_witness: None,
             byte_buffer_args: Vec::new(),
         });
         let parameter = type_param_name(param.name, param.index);
@@ -5789,6 +5790,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 projection: None,
                 method_types: Vec::new(),
                 concrete_witness: false,
+                nested_witness: None,
                 byte_buffer_args: Vec::new(),
             });
             let name = crate::types::trait_name(self.tcx, owner);
@@ -5882,6 +5884,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 projection: None,
                 method_types: Vec::new(),
                 concrete_witness: false,
+                nested_witness: None,
                 byte_buffer_args: Vec::new(),
             });
             let name = crate::types::trait_name(self.tcx, owner);

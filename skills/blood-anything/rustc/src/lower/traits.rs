@@ -1,4 +1,5 @@
 use super::*;
+use crate::program::NestedProjection;
 use crate::types::{
     encodes_trait_type_parameters, projection_name, projection_owner_name, result_parts,
     trait_includes, trait_name, type_param_name,
@@ -209,6 +210,8 @@ pub struct Operation<'tcx> {
     // Mutable inputs passed as mutable byte slices because their
     // associated Rust type is a fixed MaybeUninit<u8> array.
     pub byte_buffer_args: Vec<(usize, DefId)>,
+    // Projection path and root parameter needed by this operation signature.
+    pub nested_witness: Option<(NestedProjection, u32)>,
 }
 
 fn self_type_token(ty: &str) -> bool {
@@ -499,6 +502,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             projection: None,
             method_types: Vec::new(),
             concrete_witness: false,
+            nested_witness: None,
             byte_buffer_args: Vec::new(),
         });
         Some(trait_name(self.tcx, owner))
@@ -509,10 +513,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         owner: DefId,
         ty: Ty<'tcx>,
         replacements: &mut Vec<(String, String)>,
+        nested: &mut Option<(NestedProjection, u32)>,
     ) -> bool {
         let tcx = self.tcx;
         let function = &self.program.functions[&self.key];
         if !ty.has_non_region_param() {
+            return true;
+        }
+        if let Some((path, index)) = NestedProjection::from_type(ty)
+            && path.root(tcx) == owner
+            && function.traits.contains(&(owner, index))
+            && let Some((_, caller)) = function.nested_projections.get(&ty)
+        {
+            if nested.is_some_and(|other| other != (path, index)) {
+                return false;
+            }
+            *nested = Some((path, index));
+            if !replacements.iter().any(|(from, _)| from == caller) {
+                replacements.push((caller.clone(), path.parameter(tcx)));
+            }
             return true;
         }
         let mut exact = function.projection_terms.iter().filter(|(name, term)| {
@@ -556,14 +575,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 true
             }
             ty::Array(inner, _) | ty::Slice(inner) => {
-                self.projection_operands(owner, *inner, replacements)
+                self.projection_operands(owner, *inner, replacements, nested)
             }
             // A shared slice lowers to a view. Mapping its element projection
             // does not require copying the referent into the operation.
             ty::Ref(_, inner, hir::Mutability::Not)
                 if inner.is_slice() || self.program.types.is_copy(*inner) =>
             {
-                self.projection_operands(owner, *inner, replacements)
+                self.projection_operands(owner, *inner, replacements, nested)
             }
             ty::Param(param) if function.traits.contains(&(owner, param.index)) => {
                 let caller = if param.name == rustc_span::kw::SelfUpper {
@@ -620,10 +639,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             ty::Tuple(fields) => fields
                 .iter()
-                .all(|field| self.projection_operands(owner, field, replacements)),
+                .all(|field| self.projection_operands(owner, field, replacements, nested)),
             ty::Adt(_, args) => args
                 .types()
-                .all(|field| self.projection_operands(owner, field, replacements)),
+                .all(|field| self.projection_operands(owner, field, replacements, nested)),
             _ => false,
         }
     }
@@ -640,6 +659,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         implementor: Option<Ty<'tcx>>,
         ty: Ty<'tcx>,
         symbolic_associations: bool,
+        nested: &mut Option<(NestedProjection, u32)>,
     ) -> Code {
         let rebound = if symbolic_associations {
             rebind_owner_projection_to_self(self.tcx, owner, implementor, ty)
@@ -673,7 +693,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(mapped);
         }
         let mut replacements = Vec::new();
-        if !self.projection_operands(owner, ty, &mut replacements) || replacements.is_empty() {
+        if !self.projection_operands(owner, ty, &mut replacements, nested)
+            || replacements.is_empty()
+        {
             return Err("generic trait operation".into());
         }
         let mut declarations = std::collections::HashSet::new();
@@ -704,13 +726,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         projection_type: Option<Ty<'tcx>>,
         projection_parameter: Option<&str>,
         ty: Ty<'tcx>,
+        nested: &mut Option<(NestedProjection, u32)>,
     ) -> Option<String> {
         let tcx = self.tcx;
         let ty::Closure(_, parts) = ty.peel_refs().kind() else {
             return None;
         };
         let sig = parts.as_closure().sig().skip_binder();
-        let render = |part: Ty<'tcx>| -> Option<String> {
+        let mut render = |part: Ty<'tcx>| -> Option<String> {
             let direct_projection = if let ty::Alias(_, alias) = part.peel_refs().kind()
                 && let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
                 && trait_includes(tcx, owner, tcx.parent(assoc))
@@ -732,7 +755,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else if projection_type.is_some_and(|projection| part.peel_refs() == projection) {
                 projection_parameter.map(str::to_owned)
             } else if part.has_non_region_param() {
-                self.projected_operation_type(owner, implementor, part, true).ok()
+                self.projected_operation_type(owner, implementor, part, true, nested)
+                    .ok()
             } else {
                 self.program
                     .types
@@ -923,6 +947,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             projection: projection.map(|assoc| (assoc, args)),
             method_types: Vec::new(),
             concrete_witness: false,
+            nested_witness: None,
             byte_buffer_args: Vec::new(),
         });
         let owner = trait_name(tcx, owner);
@@ -1045,6 +1070,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     projection: None,
                     method_types: Vec::new(),
                     concrete_witness: false,
+                    nested_witness: None,
                     byte_buffer_args: Vec::new(),
                 });
             }
@@ -1148,6 +1174,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         projection: None,
                         method_types: Vec::new(),
                         concrete_witness: false,
+                        nested_witness: None,
                         byte_buffer_args: Vec::new(),
                     });
                     format!("{owner_name}.{}(move {{value}})", method_name.as_str())
@@ -1182,6 +1209,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         projection: None,
                         method_types: Vec::new(),
                         concrete_witness: false,
+                        nested_witness: None,
                         byte_buffer_args: Vec::new(),
                     });
                     format!("{owner_name}.next(mut {{value}})")
@@ -1218,6 +1246,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         projection: None,
                         method_types: Vec::new(),
                         concrete_witness: false,
+                        nested_witness: None,
                         byte_buffer_args: Vec::new(),
                     });
                     format!("{owner_name}.size_hint({{value}})")
@@ -1809,6 +1838,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 normal
             }
         };
+        let mut nested = None;
         for (index, (&arg, (&actual_ty, &declaration_ty))) in args
             .iter()
             .zip(sig.inputs().iter().zip(declaration_sig.inputs()))
@@ -1830,6 +1860,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 projection_type,
                 projection_parameter.as_deref(),
                 raw_ty,
+                &mut nested,
             ) {
                 params.push(format!("arg{index}: {text}"));
                 values.push(lowered[index].take().unwrap());
@@ -1943,7 +1974,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .types
                     .in_trait(tr, |types| types.signature_type(ty))?
             } else if ty.has_non_region_param() {
-                self.projected_operation_type(owner, implementor, ty, true)
+                self.projected_operation_type(owner, implementor, ty, true, &mut nested)
                     .map_err(|_| "generic trait operation argument".to_string())?
             } else if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind() {
                 if self.program.types.is_partial_view(*inner)
@@ -2098,7 +2129,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 values.push(format!("{call_mode}{value}"));
             }
         }
-        let output = |ty: Ty<'tcx>, symbolic_associations: bool| {
+        let mut output = |ty: Ty<'tcx>, symbolic_associations: bool| {
             // Keep the target in Deref's own witness. A caller's [T] is a
             // substitution, and its element parameter is out of scope here.
             if tcx.lang_items().deref_trait() == Some(owner)
@@ -2143,7 +2174,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .types
                     .in_trait(tr, |types| types.signature_type(ty))
             } else if ty.has_non_region_param() {
-                self.projected_operation_type(owner, implementor, ty, symbolic_associations)
+                self.projected_operation_type(
+                    owner,
+                    implementor,
+                    ty,
+                    symbolic_associations,
+                    &mut nested,
+                )
             } else {
                 self.program
                     .types
@@ -2315,6 +2352,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                             projection_type,
                             projection_parameter.as_deref(),
                             raw,
+                            &mut nested,
                         ) {
                             text
                         } else if let Some(projection) = owner_projection(ty) {
@@ -2392,7 +2430,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Some((type_param_name(param.name, param.index), actual))
             })
             .collect();
-        let owner_name = trait_name(tcx, owner);
+        // A projected receiver (e.g. a callback consuming T::A::B)
+        // dispatches on T just like a method returning that nested type.
+        // Only the proven path used to render the operation may contribute
+        // a parameter to the witness.
+        if let Some((_, index)) = nested {
+            let root = projection_outer_type.or(implementor);
+            if !owner.is_local()
+                || !method_has_receiver
+                || crate::types::associated_types(tcx, owner).len() != 1
+                || !matches!(root.map(|t| t.kind()), Some(ty::Param(p)) if p.index == index)
+            {
+                return Err("unsupported nested trait operation".into());
+            }
+        }
+        let owner_name =
+            nested.map_or_else(|| trait_name(tcx, owner), |(path, _)| path.witness(tcx));
         // A shared slice returned by a trait method borrows its sole shared
         // input. Blood must see that provenance in the witness row; otherwise
         // correct implementations look like escaping views. `Deref` is the
@@ -2459,6 +2512,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             method_types,
             concrete_witness: implementor
                 .is_some_and(|implementor| !implementor.has_non_region_param()),
+            nested_witness: nested,
             byte_buffer_args,
         };
         // Keep the generic call virtual even when all local impls inherit
@@ -2516,6 +2570,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 projection: None,
                 method_types: Vec::new(),
                 concrete_witness: false,
+                nested_witness: None,
                 byte_buffer_args: Vec::new(),
             });
         }
