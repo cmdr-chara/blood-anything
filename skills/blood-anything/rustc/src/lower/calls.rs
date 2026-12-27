@@ -15066,6 +15066,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ]))
             })());
         }
+        if name == "fract" && args.is_empty() {
+            return Some((|| {
+                // core::f32/f64::math::fract is exactly `x - trunc(x)`. Keep
+                // the subtraction in Blood rather than approximating it with
+                // a host routine, preserving signs, infinities and NaNs.
+                let n = e.hir_id.local_id.as_u32();
+                let x = self.unique_local(format!("baFract{n}"));
+                let mapped = self.ty(ty)?;
+                let receiver = self.expr(receiver)?;
+                Ok(block(&[
+                    format!("let {x}: {mapped} = {receiver}"),
+                    format!("{x} - {x}.trunc()"),
+                ]))
+            })());
+        }
         // Rust std calls the platform libm for these, so binding the same
         // symbols keeps every bit identical on the same system.
         let c_symbol = match (name, args.len()) {
