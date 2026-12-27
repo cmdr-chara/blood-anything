@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -99,6 +100,81 @@ pub fn ordered(n: i32) -> i32 {
         self.assertEqual(report["blocked"], 0)
         self.assertEqual(report["verified_symbols"], ["ordered"])
         self.assertEqual(report["verified_samples"], 32)
+
+    def test_unary_neg_and_not_dispatch_differentially(self):
+        source = self.root / "unary_ops.rs"
+        source.write_text("""
+use std::ops::{Neg, Not};
+#[derive(Copy, Clone)]
+pub struct V(pub i32);
+impl Neg for V {
+    type Output = V;
+    fn neg(self) -> V { V(self.0.wrapping_neg()) }
+}
+impl Not for V {
+    type Output = V;
+    fn not(self) -> V { V(!self.0) }
+}
+fn generic_neg<T: Neg<Output = T>>(value: T) -> T { -value }
+fn generic_not<T: Not<Output = T>>(value: T) -> T { !value }
+pub fn direct(n: i32) -> i32 {
+    (-V(n)).0.wrapping_add((!V(n)).0)
+}
+pub fn generic_caller(n: i32) -> i32 {
+    generic_neg(V(n)).0.wrapping_add(generic_not(V(n)).0)
+}
+pub fn effect_once(n: i32) -> i32 {
+    let mut order = 1i32;
+    let value = -({ order = order.wrapping_mul(10).wrapping_add(2); V(n) });
+    order.wrapping_mul(100000).wrapping_add(value.0)
+}
+pub struct G<T>(pub T);
+impl<T> Neg for G<T> {
+    type Output = G<T>;
+    fn neg(self) -> G<T> { panic!("unused") }
+}
+pub fn generic_impl(n: i32) -> i32 {
+    (-G(n)).0
+}
+""")
+        port = self.root / "unary_port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        blocked = {name: f["todo"] for name, f in items.items() if f["todo"]}
+        self.assertEqual(blocked, {"generic_impl": "generic unary operation"})
+        symbols = ["direct", "generic_caller", "effect_once"]
+        self.assertCountEqual(report["verified_symbols"], symbols)
+        self.assertEqual(report["verified_samples"], len(symbols) * 32)
+        with (port / "module.blood").open("a") as module:
+            module.write("""
+namespace baport
+
+test "direct generic unary operator bodies" {
+    assert generic_neg<i32>(7) == -7
+    assert generic_not<i32>(7) == ~7
+    assert generic_neg<i32>(2147483647) == -2147483647
+}
+""")
+        checked = subprocess.run(
+            ["blood", "check", "--json", "--all-errors", "--db", self.root / "check.db"],
+            cwd=port,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        check_report = json.loads(checked.stdout)
+        self.assertTrue(check_report["ok"])
+        self.assertEqual(check_report["diagnostics"], [])
+        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+        result = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=port,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("failed=0", result.stdout)
+        self.assertIn("refused=0", result.stdout)
 
     def test_custom_index_is_not_emitted_as_builtin_indexing(self):
         source = self.root / "custom_index.rs"

@@ -10659,7 +10659,19 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         return self.call_operation(e, owner, id, &[x], false);
                     }
                     if !receiver.peel_refs().is_primitive() {
-                        return Err("overloaded unary operation".into());
+                        let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
+                        if !target.is_local() {
+                            if let Some(code) = self.external_mir_call(target, types, e, &[x])? {
+                                return Ok(code);
+                            }
+                            return Err("overloaded unary operation".into());
+                        }
+                        // A generic impl can require witnesses that the
+                        // caller does not yet propagate through the operator.
+                        if self.tcx.generics_of(target).count() > 0 {
+                            return Err("generic unary operation".into());
+                        }
+                        return self.invoke(self.call_key(target, types)?, &[x], None);
                     }
                 }
                 let op = if op == UnOp::Not && ty.is_integral() {
