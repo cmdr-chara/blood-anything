@@ -171,6 +171,25 @@ test "unwrap captures original slot and ends before replacement" {
 '''
 
 GRAPH_ORACLE = r'''
+mod data_structures {
+    #[path = "ALGO_ROOT/src/data_structures/graph.rs"]
+    pub mod graph;
+    pub use graph::{DirectedGraph, UndirectedGraph};
+}
+mod cycles {
+    include!("ALGO_ROOT/src/graph/detect_cycle.rs");
+    pub fn check() {
+        let mut graph = UndirectedGraph::new();
+        graph.add_edge(("root", "a", 1));
+        graph.add_edge(("root", "b", 2));
+        let u = "root".to_string();
+        let mut seen = HashSet::new();
+        assert!(!undirected_graph_detect_cycle_bfs(&graph, &mut seen, &u));
+        assert_eq!(seen.len(), 3);
+        graph.add_edge(("a", "b", 3));
+        assert!(undirected_graph_detect_cycle_bfs(&graph, &mut HashSet::new(), &u));
+    }
+}
 #[path = "ALGO_ROOT/src/graph/bipartite_matching.rs"]
 mod matching;
 use matching::BipartiteMatching;
@@ -196,6 +215,7 @@ mod scoring {
 
 
 fn main() {
+    cycles::check();
     scoring::check();
     let mut graph = BipartiteMatching::new(4, 3);
     for (u, v) in [(1, 1), (1, 2), (2, 1), (3, 3), (4, 3)] {
@@ -211,6 +231,20 @@ fn main() {
 '''
 
 GRAPH_BLOOD = r'''
+test "BFS retains shared text in queued nodes and optional parents" {
+    let graph = data_structures__graph__UndirectedGraph_new()
+    graph.adjacency_table.insert("root", [("a", 1i32), ("b", 2i32)])
+    graph.adjacency_table.insert("a", [("root", 1i32)])
+    graph.adjacency_table.insert("b", [("root", 2i32)])
+    let seen: Set<str> = Set.new()
+    assert !undirected_graph_detect_cycle_bfs(graph, mut seen, "root")
+    assert seen.len() == 3
+    graph.adjacency_table.insert("a", [("root", 1i32), ("b", 3i32)])
+    graph.adjacency_table.insert("b", [("root", 2i32), ("a", 3i32)])
+    seen.clear()
+    assert undirected_graph_detect_cycle_bfs(graph, mut seen, "root")
+}
+
 test "minimax keeps tied best positions and replaces inferior candidates" {
     let x = Players.PlayerX
     let o = Players.PlayerO
@@ -261,7 +295,7 @@ class GraphVectors(unittest.TestCase):
         rust = self.root / "oracle.rs"
         rust.write_text(oracle)
         binary = self.root / "oracle"
-        subprocess.run(["rustc", "+" + TOOLCHAIN, "--edition=2024", rust, "-o", binary], check=True)
+        subprocess.run(["rustc", "+" + TOOLCHAIN, "--edition=2021", rust, "-o", binary], check=True)
         output = subprocess.run([binary], check=True, capture_output=True, text=True)
         port = self.root / "port"
         subprocess.run([*CLI, source, port], check=True, stdout=subprocess.PIPE)
@@ -278,6 +312,33 @@ class GraphVectors(unittest.TestCase):
         self.assertIn(f"executed={count} passed={count}", native)
         report = json.loads((port / "translation.json").read_text())
         return output.stdout, {f["name"]: f["todo"] for f in report["functions"]}
+
+    def test_queued_borrows(self):
+        source = self.root / "text.rs"
+        program = r'''
+use std::collections::VecDeque;
+pub fn lengths(a: &String, b: &String) -> usize {
+    let mut q: VecDeque<(&String, Option<&String>)> = VecDeque::new();
+    q.push_back((a, None));
+    q.push_back((b, Some(a)));
+    let mut n = 0;
+    while let Some((node, parent)) = q.pop_front() {
+        n = n * 10 + node.len();
+        if let Some(p) = parent { n = n * 10 + p.len(); }
+    }
+    n
+}
+pub fn other(q: &mut VecDeque<&i32>) -> bool { q.pop_front().is_some() }
+'''
+        source.write_text(program)
+        _, todos = self.compare(source, program + r'''
+fn main() { assert_eq!(lengths(&"é".to_string(), &"xyz".to_string()), 232); }
+''', r'''
+test "front removal preserves node and parent" {
+    assert lengths("é", "xyz") == 232
+}
+''')
+        self.assertIsNotNone(todos["other"])
 
     def test_unwrap_payload_stores_and_aliases(self):
         source = self.root / "payload.rs"
@@ -308,10 +369,10 @@ test "missing payload panics" {
         self.compare(source, WINDOW + WINDOW_ORACLE, WINDOW_BLOOD)
 
     @unittest.skipUnless(os.getenv("BA_ALGORITHMS_SOURCE"), "requires pinned TheAlgorithms/Rust")
-    def test_bipartite_matching_and_minimax(self):
+    def test_graph_algorithms(self):
         source = Path(os.environ["BA_ALGORITHMS_SOURCE"]).resolve()
         pin = json.loads((ROOT / "benchmarks/sources.json").read_text())["TheAlgorithms/Rust"]
         sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True)
         self.assertEqual(sha.strip(), pin)
         oracle = GRAPH_ORACLE.replace("ALGO_ROOT", source.as_posix())
-        self.compare(source / "Cargo.toml", oracle, GRAPH_BLOOD, count=2)
+        self.compare(source / "Cargo.toml", oracle, GRAPH_BLOOD, count=3)

@@ -12533,7 +12533,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("pop_front of a non-place".into());
                 };
                 let target = self.check.expr_ty(e);
-                if self.program.types.borrowed(target) {
+                // A deque of shared strings (including tuple and Option
+                // components) already contains owned Blood text. Removing
+                // the front element transfers that text without a live view.
+                if self.program.types.borrowed(target)
+                    && !self.program.types.borrowed_text_tree(target)
+                {
                     return Err("pop_front of a borrowed element".into());
                 }
                 lines.push(format!("(try {place}.remove(0u64)).ok()"));

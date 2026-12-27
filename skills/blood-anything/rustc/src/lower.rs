@@ -11551,7 +11551,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         // A literal owns its items, and str items are read views.
                         // So does a snapshot returned to the caller.
                         Ok(
-                            if crate::types::shared_str(self.check.expr_ty(x))
+                            if self.check.expr_ty(x).is_ref()
+                                && self.program.types.borrowed_text_tree(self.check.expr_ty(x))
                                 || (self.program.functions[&self.key].snapshot_text
                                     || self.option_snapshot)
                                     && self

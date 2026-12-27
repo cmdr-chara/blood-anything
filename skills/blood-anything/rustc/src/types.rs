@@ -1849,6 +1849,20 @@ impl<'tcx> Types<'tcx> {
         })
     }
 
+    // Rust copies these shared borrows. The corresponding Blood values
+    // own all text bytes, including those in tuple and Option payloads.
+    pub fn borrowed_text_tree(&self, ty: Ty<'tcx>) -> bool {
+        match ty.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) => {
+                inner.is_str() || inner.ty_adt_def().is_some_and(|def| {
+                    self.tcx.is_lang_item(def.did(), crate::LangItem::String)
+                })
+            }
+            ty::Tuple(fields) => fields.iter().all(|field| self.borrowed_text_tree(field)),
+            _ => self.option_payload(ty).is_some_and(|item| self.borrowed_text_tree(item)),
+        }
+    }
+
     // Values whose only references are text, which Blood stores as owned copies.
     pub fn owned_text(&self, ty: Ty<'tcx>) -> bool {
         if self.format_arguments(ty) || self.panic_location(ty) {
