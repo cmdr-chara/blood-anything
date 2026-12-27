@@ -54,6 +54,7 @@ cp benchmarks/pz_workspace_oracle.rs "$oracle_dir/src/main.rs"
 cp benchmarks/pz_geometry.rs "$oracle_dir/src/"
 cp benchmarks/pz_slice_ends.rs "$oracle_dir/src/"
 cp benchmarks/pz_worldmap.rs "$oracle_dir/src/"
+cp benchmarks/pz_constructors.rs "$oracle_dir/src/"
 cp benchmarks/pz_bytes.rs "$oracle_dir/src/"
 cp benchmarks/pz_metadata.rs "$oracle_dir/src/"
 cp benchmarks/pz_reads.rs "$oracle_dir/src/"
@@ -100,6 +101,7 @@ pz-anim = { path = "$pz_crates/pz-anim" }
 pz-animals = { path = "$pz_crates/pz-animals" }
 pz-model = { path = "$pz_crates/pz-model" }
 pz-bullet = { path = "$pz_crates/pz-bullet" }
+pz-character-model = { path = "$pz_crates/pz-character-model" }
 pz-characters = { path = "$pz_crates/pz-characters" }
 pz-classfile = { path = "$pz_crates/pz-classfile" }
 pz-clipper = { path = "$pz_crates/pz-clipper" }
