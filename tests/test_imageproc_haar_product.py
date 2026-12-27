@@ -169,7 +169,7 @@ class ImageprocHaarProduct(unittest.TestCase):
             items = {item["name"]: item for item in report["functions"]}
             for name in ["block_sizes", "feature_positions", "haar_features_of_type"]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
-            self.assertEqual(items["morphology__Mask_square"]["todo"], "cartesian product range")
+            self.assertIsNone(items["morphology__Mask_square"]["todo"], items["morphology__Mask_square"]["todo"])
 
             oracle_crate = root / "oracle"
             (oracle_crate / "src").mkdir(parents=True)

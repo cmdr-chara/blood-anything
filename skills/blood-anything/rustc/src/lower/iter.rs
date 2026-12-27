@@ -2509,6 +2509,74 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 return Ok((format!("{mode}{source}"), mode.is_empty()));
             }
+            if op.as_str() == "tuple_windows"
+                && args.is_empty()
+                && self
+                    .tcx
+                    .trait_of_assoc(id)
+                    .is_some_and(|tr| self.tcx.def_path_str(tr).as_str() == "itertools::Itertools")
+            {
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                let output_item = recv_item(self.tcx, env, self.check.expr_ty(x))
+                    .ok_or("tuple windows item")?;
+                let ty::Tuple(parts) = output_item.kind() else {
+                    return Err("tuple windows item".into());
+                };
+                if parts.len() != 2 {
+                    return Err("tuple windows item".into());
+                }
+                let mut element = None;
+                for part in parts.iter() {
+                    let ty::Ref(_, inner, hir::Mutability::Not) = part.kind() else {
+                        return Err("tuple windows item".into());
+                    };
+                    if element.is_some_and(|known| known != *inner)
+                        || inner.is_ref()
+                        || inner.has_non_region_param()
+                        || !self.tcx.type_is_copy_modulo_regions(env, *inner)
+                    {
+                        return Err("tuple windows item".into());
+                    }
+                    element = Some(*inner);
+                }
+                let E::MethodCall(_, collection, [], _) = recv.kind else {
+                    return Err("tuple windows receiver".into());
+                };
+                let Some(iter_method) = self.check.type_dependent_def_id(recv.hir_id) else {
+                    return Err("tuple windows receiver".into());
+                };
+                if !self.standard_collection_iter_method(iter_method, "iter") {
+                    return Err("tuple windows receiver".into());
+                }
+                let Some(iter_impl) = self.tcx.impl_of_assoc(iter_method) else {
+                    return Err("tuple windows receiver".into());
+                };
+                if !self.tcx.type_of(iter_impl).skip_binder().is_slice() {
+                    return Err("tuple windows receiver".into());
+                }
+                let Some(element) = element else {
+                    return Err("tuple windows item".into());
+                };
+                let raw_source = self.expr(collection)?;
+                let n = x.hir_id.local_id.as_u32();
+                let source = self.unique_local(format!("baTupleWindowSource{n}"));
+                setup.push(format!(
+                    "let {source}: [{}] = {raw_source}[..]",
+                    self.ty(element)?
+                ));
+                let len = self.unique_local(format!("baTupleWindowLen{n}"));
+                let left = self.unique_local(format!("baTupleWindowLeft{n}"));
+                let right = self.unique_local(format!("baTupleWindowRight{n}"));
+                let pair = self.unique_local(format!("baTupleWindowPair{n}"));
+                setup.push(format!(
+                    "let {len}: u64 = if {source}.len() < 2 {{ 0 }} else {{ {source}.len() - 1 }}"
+                ));
+                steps.push(format!("let {left} = {source}[{item}]"));
+                steps.push(format!("let {right} = {source}[({item} + 1)]"));
+                steps.push(format!("let {pair} = ({left}, {right})"));
+                *item = pair;
+                return Ok((format!("0..{len}"), false));
+            }
             if op.as_str() == "cartesian_product"
                 && let [other] = args
                 && self
@@ -2518,7 +2586,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 let range_element = |ty: Ty<'tcx>| {
                     if let ty::Adt(def, args) = ty.kind()
-                        && self.tcx.is_lang_item(def.did(), crate::LangItem::Range)
+                        && (self.tcx.is_lang_item(def.did(), crate::LangItem::Range)
+                            || self
+                                .tcx
+                                .is_lang_item(def.did(), crate::LangItem::RangeInclusiveStruct))
                     {
                         Some(args.type_at(0))
                     } else {
@@ -2535,42 +2606,98 @@ impl<'tcx> Lower<'_, 'tcx> {
                         ty::Uint(ty::UintTy::U8)
                             | ty::Uint(ty::UintTy::U16)
                             | ty::Uint(ty::UintTy::U32)
+                            | ty::Int(ty::IntTy::I8)
+                            | ty::Int(ty::IntTy::I16)
+                            | ty::Int(ty::IntTy::I32)
                     )
                 };
                 if !small(left_element) || !small(right_element) {
                     return Err("cartesian product range".into());
                 }
-                let Some((left_start, left_end, left_inclusive)) =
-                    self.range_bounds(recv, setup)?
-                else {
-                    return Err("cartesian product range".into());
+                let (left_start, left_end, left_inclusive, left_exhausted) =
+                    match self.range_bounds(recv, setup)? {
+                        Some((start, end, inclusive)) => (start, end, inclusive, None),
+                        None => match self.stored_inclusive_range_bounds(recv, setup)? {
+                            Some((start, end, exhausted)) => {
+                                (start, end, true, Some(exhausted))
+                            }
+                            None => return Err("cartesian product range".into()),
+                        },
+                    };
+                let (right_start, right_end, right_inclusive, right_exhausted) =
+                    match self.range_bounds(other, setup)? {
+                        Some((start, end, inclusive)) => (start, end, inclusive, None),
+                        None => match self.stored_inclusive_range_bounds(other, setup)? {
+                            Some((start, end, exhausted)) => {
+                                (start, end, true, Some(exhausted))
+                            }
+                            None => return Err("cartesian product range".into()),
+                        },
+                    };
+                let wide_inclusive = |element: Ty<'tcx>| {
+                    matches!(
+                        element.kind(),
+                        ty::Uint(ty::UintTy::U32) | ty::Int(ty::IntTy::I32)
+                    )
                 };
-                let Some((right_start, right_end, right_inclusive)) =
-                    self.range_bounds(other, setup)?
-                else {
-                    return Err("cartesian product range".into());
-                };
-                if left_inclusive || right_inclusive {
+                if (left_inclusive && wide_inclusive(left_element))
+                    || (right_inclusive && wide_inclusive(right_element))
+                {
                     return Err("cartesian product inclusive range".into());
                 }
                 let n = x.hir_id.local_id.as_u32();
                 let left_len = self.unique_local(format!("baProductLeftLen{n}"));
                 let right_len = self.unique_local(format!("baProductRightLen{n}"));
                 let total = self.unique_local(format!("baProductLen{n}"));
-                let length = |start: &str, end: &str| {
-                    let start64 = format!("({start}).to_u64()");
-                    let end64 = format!("({end}).to_u64()");
-                    format!(
-                        "if {start64} >= {end64} {{ 0 }} else {{ {end64} - {start64} }}"
-                    )
+                let wide_ty = |element: Ty<'tcx>| {
+                    if element.is_signed() { "i64" } else { "u64" }
+                };
+                let length = |start: &str,
+                              end: &str,
+                              element: Ty<'tcx>,
+                              inclusive: bool,
+                              exhausted: Option<&String>| {
+                    let wide = wide_ty(element);
+                    let start_wide = format!("({start}).to_{wide}()");
+                    let end_wide = format!("({end}).to_{wide}()");
+                    if inclusive {
+                        let span = format!("({end_wide} - {start_wide}) + 1");
+                        let span = if wide == "i64" {
+                            format!("({span}).to_u64()")
+                        } else {
+                            span
+                        };
+                        let empty = if let Some(exhausted) = exhausted {
+                            format!("{exhausted} || {start_wide} > {end_wide}")
+                        } else {
+                            format!("{start_wide} > {end_wide}")
+                        };
+                        format!("if {empty} {{ 0 }} else {{ {span} }}")
+                    } else {
+                        format!(
+                            "if {start_wide} >= {end_wide} {{ 0 }} else {{ {end_wide} - {start_wide} }}"
+                        )
+                    }
                 };
                 setup.push(format!(
                     "let {left_len}: u64 = {}",
-                    length(&left_start, &left_end)
+                    length(
+                        &left_start,
+                        &left_end,
+                        left_element,
+                        left_inclusive,
+                        left_exhausted.as_ref(),
+                    )
                 ));
                 setup.push(format!(
                     "let {right_len}: u64 = {}",
-                    length(&right_start, &right_end)
+                    length(
+                        &right_start,
+                        &right_end,
+                        right_element,
+                        right_inclusive,
+                        right_exhausted.as_ref(),
+                    )
                 ));
                 setup.push(format!("let {total}: u64 = {left_len} * {right_len}"));
                 let left_pos = self.unique_local(format!("baProductLeft{n}"));
@@ -2582,12 +2709,27 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let pair = self.unique_local(format!("baProductPair{n}"));
                 let left_ty = self.ty(left_element)?;
                 let right_ty = self.ty(right_element)?;
+                let left_wide = wide_ty(left_element);
+                let right_wide = wide_ty(right_element);
                 steps.push(format!("let {left_pos}: u64 = {item} / {right_len}"));
                 steps.push(format!("let {right_pos}: u64 = {item} % {right_len}"));
-                steps.push(format!("let {left_offset}: {left_ty} = {left_pos}.to_{left_ty}()"));
-                steps.push(format!("let {right_offset}: {right_ty} = {right_pos}.to_{right_ty}()"));
-                steps.push(format!("let {left_value} = {left_start} + {left_offset}"));
-                steps.push(format!("let {right_value} = {right_start} + {right_offset}"));
+                let wide_position = |pos: &str, wide: &str| {
+                    if wide == "u64" {
+                        pos.to_owned()
+                    } else {
+                        format!("{pos}.to_{wide}()")
+                    }
+                };
+                let left_position = wide_position(&left_pos, left_wide);
+                let right_position = wide_position(&right_pos, right_wide);
+                steps.push(format!(
+                    "let {left_offset}: {left_wide} = ({left_start}).to_{left_wide}() + {left_position}"
+                ));
+                steps.push(format!(
+                    "let {right_offset}: {right_wide} = ({right_start}).to_{right_wide}() + {right_position}"
+                ));
+                steps.push(format!("let {left_value}: {left_ty} = {left_offset}.to_{left_ty}()"));
+                steps.push(format!("let {right_value}: {right_ty} = {right_offset}.to_{right_ty}()"));
                 steps.push(format!("let {pair} = ({left_value}, {right_value})"));
                 *item = pair;
                 return Ok((format!("0..{total}"), false));
@@ -4041,6 +4183,44 @@ impl<'tcx> Lower<'_, 'tcx> {
             "}".to_string(),
             acc,
         ])))
+    }
+
+    // A stored inclusive range keeps its current start/end and an exhausted
+    // bit. Cloning it copies that state without observable effects for the
+    // primitive integer indices admitted by the cartesian-product rule.
+    fn stored_inclusive_range_bounds(
+        &mut self,
+        x: &'tcx Expr<'tcx>,
+        setup: &mut Vec<String>,
+    ) -> Result<Option<(String, String, String)>, String> {
+        let ty = self.check.expr_ty(x);
+        let advances = matches!(
+            self.check.expr_ty_adjusted(x).kind(),
+            ty::Ref(_, _, hir::Mutability::Mut)
+        );
+        if advances {
+            return Ok(None);
+        }
+        let ty::Adt(def, args) = ty.kind() else {
+            return Ok(None);
+        };
+        if !self
+            .tcx
+            .is_lang_item(def.did(), crate::LangItem::RangeInclusiveStruct)
+        {
+            return Ok(None);
+        }
+        let n = x.hir_id.local_id.as_u32();
+        let value = self.unique_local(format!("baInclusiveRange{n}"));
+        let start = self.unique_local(format!("baRange{n}_start"));
+        let end = self.unique_local(format!("baRange{n}_end"));
+        let exhausted = self.unique_local(format!("baRange{n}_exhausted"));
+        setup.push(format!("let {value}: {} = {}", self.ty(ty)?, self.expr(x)?));
+        let bound = self.ty(args.type_at(0))?;
+        setup.push(format!("let {start}: {bound} = {value}.start"));
+        setup.push(format!("let {end}: {bound} = {value}.end"));
+        setup.push(format!("let {exhausted}: bool = {value}.exhausted"));
+        Ok(Some((start, end, exhausted)))
     }
 
     pub(super) fn range_bounds(
