@@ -1514,8 +1514,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         index: &'tcx Expr<'tcx>,
         lines: &mut Vec<String>,
     ) -> Result<Option<(String, String)>, String> {
+        let len = format!("{base_place}.len()");
+        self.checked_edit_range_with_len(index, lines, &len)
+    }
+
+    fn checked_edit_range_with_len(
+        &mut self,
+        index: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+        len: &str,
+    ) -> Result<Option<(String, String)>, String> {
         if self.range_full(index) {
-            return Ok(Some(("0u64".into(), format!("{base_place}.len()"))));
+            return Ok(Some(("0u64".into(), len.to_owned())));
         }
         let E::Struct(_, fields, hir::StructTailExpr::None) = index.kind else {
             return Ok(None);
@@ -1575,12 +1585,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let end_expr = if have_end {
             end.clone()
         } else {
-            format!("{base_place}.len()")
+            len.to_owned()
         };
         if have_start {
             lines.push(format!("assert {start} <= {end_expr}"));
         }
-        lines.push(format!("assert {end_expr} <= {base_place}.len()"));
+        lines.push(format!("assert {end_expr} <= {len}"));
         Ok(Some((start_expr, end_expr)))
     }
 
@@ -2085,6 +2095,35 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         let root = self.place_root(expr)?;
         self.mutable_range_aliases.get(&root).cloned()
+    }
+
+    // `slice.chunks_exact_mut(width)` used directly as an iterator. The
+    // dynamic width is evaluated once by the caller; every yielded chunk then
+    // has exactly that width, so indexing can remain arithmetic on the
+    // original write-through storage.
+    pub(super) fn direct_mutable_exact_chunks_parts(
+        &self,
+        expr: &Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>, Ty<'tcx>)> {
+        let E::MethodCall(_, base, [width], _) = expr.kind else {
+            return None;
+        };
+        let id = self.check.type_dependent_def_id(expr.hir_id)?;
+        if !self.inherent_slice_method(id, &["chunks_exact_mut"]) {
+            return None;
+        }
+        let receiver_ty = self.check.expr_ty(base).peel_refs();
+        let element = match receiver_ty.kind() {
+            ty::Slice(element) | ty::Array(element, _) => *element,
+            ty::Adt(def, args) if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
+                args.type_at(0)
+            }
+            _ => return None,
+        };
+        if wide_int(element) || !(element.is_numeric() || element.is_bool() || element.is_char()) {
+            return None;
+        }
+        Some((base, width, element))
     }
 
     pub(super) fn direct_mutable_array_chunks_parts(

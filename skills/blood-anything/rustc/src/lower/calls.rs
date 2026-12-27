@@ -10854,6 +10854,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(crate::lower::block(&lines))
     }
 
+    fn mutable_slice_chunk_copy_target(
+        &self,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> Option<(crate::lower::MutableSliceChunk, Option<&'tcx Expr<'tcx>>)> {
+        let mut target = receiver;
+        while let E::Use(inner, _) | E::DropTemps(inner) | E::AddrOf(_, _, inner) = target.kind {
+            target = inner;
+        }
+        if let E::Index(base, index, _) = target.kind {
+            return self
+                .mutable_slice_chunk(base)
+                .map(|chunk| (chunk, Some(index)));
+        }
+        self.mutable_slice_chunk(target).map(|chunk| (chunk, None))
+    }
+
     // `TrivialClone` is rustc's internal unsafe proof that cloning is a
     // bitwise copy. The standard library specializes slice filling on that
     // exact proof; consulting trait selection here preserves the same
@@ -12026,28 +12042,43 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if name == "copy_from_slice"
             && let [source_arg] = args
-            && let Some(chunk) = self.mutable_slice_chunk(receiver)
+            && let Some((chunk, range)) = self.mutable_slice_chunk_copy_target(receiver)
         {
             let n = e.hir_id.local_id.as_u32();
             let copied = self.unique_local(format!("baCopySliceSrc{n}"));
             let at = self.unique_local(format!("baCopySliceAt{n}"));
-            return Ok(block(&[
-                format!("let {copied} = {}", self.expr(source_arg)?),
-                format!("assert {copied}.len() == {}", chunk.width),
-                format!("let {at}: u64 = 0"),
-                format!(
-                    "while {at} < {} {}",
-                    chunk.width,
-                    block(&[
-                        format!(
-                            "{}[{} * {} + {at}] = {copied}[{at}]",
-                            chunk.source, chunk.at, chunk.width
-                        ),
-                        format!("{at} += 1"),
-                    ])
-                ),
-                "()".into(),
-            ]));
+            let mut lines = Vec::new();
+            let (start, end) = if let Some(index) = range {
+                if !self.partial_range(index) {
+                    return Err("copy_from_slice chunk range".into());
+                }
+                self.checked_edit_range_with_len(index, &mut lines, &chunk.width)?
+                    .ok_or("copy_from_slice chunk range")?
+            } else {
+                ("0u64".into(), chunk.width.clone())
+            };
+            let count = if start == "0u64" {
+                end.clone()
+            } else {
+                format!("({end} - {start})")
+            };
+            let offset = if start == "0u64" {
+                format!("{} * {} + {at}", chunk.at, chunk.width)
+            } else {
+                format!("{} * {} + ({start}) + {at}", chunk.at, chunk.width)
+            };
+            lines.push(format!("let {copied} = {}", self.expr(source_arg)?));
+            lines.push(format!("assert {copied}.len() == {count}"));
+            lines.push(format!("let {at}: u64 = 0"));
+            lines.push(format!(
+                "while {at} < {count} {}",
+                block(&[
+                    format!("{}[{offset}] = {copied}[{at}]", chunk.source),
+                    format!("{at} += 1"),
+                ])
+            ));
+            lines.push("()".into());
+            return Ok(block(&lines));
         }
         if matches!(name, "push" | "push_back" | "push_front" | "insert")
             && !id.is_local()

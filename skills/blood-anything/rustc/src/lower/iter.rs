@@ -7954,6 +7954,114 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && let PatKind::Tuple([first, second], dots) = field.pat.kind
             && dots.as_opt_usize().is_none()
         {
+            let lazy = |expr: &'tcx Expr<'tcx>| {
+                if let E::Path(ref path) = expr.kind
+                    && let Res::Local(key) = self.check.qpath_res(path, expr.hir_id)
+                {
+                    return self
+                        .lazy_iterators
+                        .get(&key)
+                        .copied()
+                        .map(|init| (key, init));
+                }
+                None
+            };
+            let left_lazy = lazy(left);
+            let right_lazy = lazy(right);
+            let left_expr = left_lazy.map_or(left, |(_, init)| init);
+            let right_expr = right_lazy.map_or(right, |(_, init)| init);
+            let left_chunks = self.direct_mutable_exact_chunks_parts(left_expr);
+            let right_chunks = self.direct_mutable_exact_chunks_parts(right_expr);
+            if left_chunks.is_some() != right_chunks.is_some() {
+                let mutable_left = left_chunks.is_some();
+                if let Some((lazy_key, _)) = if mutable_left { left_lazy } else { right_lazy } {
+                    self.lazy_iterators.remove(&lazy_key);
+                }
+                let (base, width, _element) = left_chunks.or(right_chunks).unwrap();
+                let mutable_pat = if mutable_left { first } else { second };
+                let other_pat = if mutable_left { second } else { first };
+                let other = if mutable_left { right } else { left };
+                let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = mutable_pat.kind
+                else {
+                    return Err("mutable exact chunk zip pattern".into());
+                };
+                if !matches!(
+                    self.check.instantiate(self.check.node_type(key)).kind(),
+                    ty::Ref(_, _, hir::Mutability::Mut)
+                ) {
+                    return Err("mutable exact chunk zip pattern".into());
+                }
+                let mut receiver_setup = Vec::new();
+                let Some(source_place) = self.exclusive_iteration_place(base, &mut receiver_setup)?
+                else {
+                    return Err("mutable exact chunks place".into());
+                };
+                let width_name = self.unique_local(format!(
+                    "baZipChunkWidth{}",
+                    source.hir_id.local_id.as_u32()
+                ));
+                receiver_setup.push(format!("let {width_name}: u64 = {}", self.expr(width)?));
+                receiver_setup.push(format!("assert {width_name} > 0"));
+                let mut other_steps = Vec::new();
+                // Method-call order evaluates the zip receiver before its
+                // argument. Keep the chunk receiver and width on that side of
+                // the other iterable's construction.
+                let (other_source, indexable) = if mutable_left {
+                    setup.extend(receiver_setup);
+                    self.pipeline(other, true, &mut setup, &mut other_steps, &mut item)?
+                } else {
+                    let pipelined =
+                        self.pipeline(other, true, &mut setup, &mut other_steps, &mut item)?;
+                    setup.extend(receiver_setup);
+                    pipelined
+                };
+                let positional_other = self.active_positional(&other_source, &mut other_steps);
+                if !(indexable || positional_other.is_some())
+                    || (!other_steps.is_empty() && positional_other.is_none())
+                {
+                    return Err("zip iterable".into());
+                }
+                steps.extend(other_steps);
+                let other_value = if positional_other.is_some() {
+                    item.clone()
+                } else {
+                    format!("{other_source}[{binder}]")
+                };
+                self.mutable_slice_chunks.insert(
+                    key,
+                    crate::lower::MutableSliceChunk {
+                        source: source_place.clone(),
+                        width: width_name.clone(),
+                        at: binder.clone(),
+                    },
+                );
+                self.bind_pattern(other_pat, &other_value, &mut steps)?;
+                let lowered = self.labeled(head.hir_id, false, |this| this.expr(some.body));
+                self.mutable_slice_chunks.remove(&key);
+                steps.push(lowered?);
+                let chunk_len = self.unique_local(format!(
+                    "baZipExactChunksLen{}",
+                    source.hir_id.local_id.as_u32()
+                ));
+                setup.push(format!(
+                    "let {chunk_len}: u64 = {source_place}.len() / {width_name}"
+                ));
+                let other_len = positional_other
+                    .map(|positional| positional.len)
+                    .unwrap_or_else(|| format!("{other_source}.len()"));
+                let len = self.zip_length(
+                    source, &chunk_len, &other_len, zip_take, &mut setup,
+                )?;
+                setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
+                return Ok(block(&setup));
+            }
+        }
+        if let E::MethodCall(zip, left, [right], _) = zip_source.kind
+            && zip.ident.name.as_str() == "zip"
+            && self.iterator_method(zip_source, "zip")
+            && let PatKind::Tuple([first, second], dots) = field.pat.kind
+            && dots.as_opt_usize().is_none()
+        {
             // Either side may be a mutable slice iterator. Whether it is
             // written as iter_mut() or as the mutable slice itself, Rust has
             // already proven its elements disjoint; lower them as direct
