@@ -5784,6 +5784,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let [iter] = args
             && matches!(fun.kind, E::Path(_))
+            && tcx.item_name(id).as_str() == "collect"
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Iterator))
+        {
+            // UFCS passes the iterator receiver as the first and only ordinary
+            // argument. Once the source itself is one of the pipelines proven
+            // below, this is the same receiver-first evaluation as method
+            // syntax; no user override can participate in those sources.
+            return self.reduce(e, iter, "collect", &[]);
+        }
+        if let [iter] = args
+            && matches!(fun.kind, E::Path(_))
             && matches!(tcx.item_name(id).as_str(), "collect" | "count")
             && let Some(value) = self.split_terminal(e, id, iter, &[])?
         {

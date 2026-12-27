@@ -2007,6 +2007,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             let init = self.lazy_iterators.remove(&key).expect("lazy iterator");
             return self.pipeline_mode(init, before_args, setup, steps, item, prefer_indexed);
         }
+        if let E::Call(fun, [input]) = x.kind
+            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+            && self.tcx.item_name(id).as_str() == "into_iter"
+            && self
+                .tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| self.tcx.is_diagnostic_item(sym::IntoIterator, tr))
+        {
+            // UFCS into_iter is the same receiver conversion as method syntax.
+            // Re-entering the pipeline restricts it to the standard sources
+            // whose conversion semantics are already proven there; custom
+            // IntoIterator implementations remain unsupported sources.
+            return self.pipeline_mode(input, before_args, setup, steps, item, prefer_indexed);
+        }
         if let ty::Adt(def, params) = self.check.expr_ty(x).kind()
             && self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
             && let element = params.type_at(0)
@@ -5833,6 +5847,51 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     (
                         "[]".into(),
                         self.ordered_map_insert_step(key, value, &acc, &item, n)?,
+                    )
+                } else if self.program.types.hash_map(out) {
+                    // HashMap collection is a left-to-right sequence of
+                    // insertions; duplicate keys keep the later value. Blood's
+                    // Map insertion has the same replacement behavior and the
+                    // final map does not expose hash iteration order here.
+                    let id = self
+                        .tcx
+                        .get_diagnostic_item(sym::IteratorItem)
+                        .ok_or("iterator item")?;
+                    let projection = Ty::new_projection(
+                        self.tcx,
+                        ty::IsRigid::No,
+                        id,
+                        [self.check.expr_ty(recv)],
+                    );
+                    let element = self
+                        .tcx
+                        .try_normalize_erasing_regions(
+                            ty::TypingEnv::post_analysis(self.tcx, self.id),
+                            ty::Unnormalized::new_wip(projection),
+                        )
+                        .map_err(|_| "unresolved hash map iterator item")?;
+                    let key = args.type_at(0);
+                    let value = args.type_at(1);
+                    let erase = |part| self.tcx.erase_and_anonymize_regions(part);
+                    let pair_matches = matches!(element.kind(), ty::Tuple(fields)
+                        if fields.len() == 2
+                            && erase(fields[0]) == erase(key)
+                            && erase(fields[1]) == erase(value));
+                    // Copy insertion cannot move borrowed affine data out of
+                    // the pipeline item and has no drop or interior-mutation
+                    // effects. Wider ownership stays conservative.
+                    if !pair_matches
+                        || !self.program.types.hash_key(key)
+                        || !self.program.types.is_copy(key)
+                        || !self.program.types.is_copy(value)
+                        || !self.program.types.snapshot_cloneable_data(key)
+                        || !self.program.types.snapshot_cloneable_data(value)
+                    {
+                        return Err("collect hash map item".into());
+                    }
+                    (
+                        "Map.new()".into(),
+                        format!("{acc}.insert(({item}.0).clone(), ({item}.1).clone())"),
                     )
                 } else if self.program.types.hash_set(out) {
                     // A set collect is order-independent. Keys use the exact
