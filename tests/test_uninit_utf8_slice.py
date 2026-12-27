@@ -133,6 +133,10 @@ fn blood_text(text: &str) -> String {
 
 fn main() {
     println!("test \"validated uninit byte conversion\" {{");
+    println!(
+        "    assert pure_unsafe() == {}u8",
+        unsafe { probe::pure_unsafe() }
+    );
     for (bytes, offset) in [
         (&b"xhello"[..], 2usize),
         (&[104u8, 195, 169][..], 0usize),
@@ -208,6 +212,42 @@ def run_blood(port, root):
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class UninitUtf8Slice(unittest.TestCase):
+    def test_safe_homonym_in_unsafe_body_uses_dependency_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "Cargo.toml").write_text(MANIFEST + '[dependencies]\ncore = { path = "fakecore" }\n')
+            (root / "fakecore/src").mkdir(parents=True)
+            (root / "fakecore/Cargo.toml").write_text(FAKE_CORE_MANIFEST)
+            (root / "fakecore/src/lib.rs").write_text(
+                "pub mod hint { pub fn unreachable_unchecked() -> u8 { 73 } }"
+            )
+            (root / "src/lib.rs").write_text("""
+pub unsafe fn fake_hint() -> u8 { core::hint::unreachable_unchecked() }
+pub fn safe_caller() -> u8 { unsafe { fake_hint() } }
+""")
+            (root / "src/main.rs").write_text('fn main() { println!("{}", probe::safe_caller()); }')
+            expected = int(subprocess.check_output(
+                ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"], cwd=root, text=True
+            ))
+            port = root / "port"
+            subprocess.run([*CLI, root / "Cargo.toml", port], check=True, capture_output=True)
+            (port / "hint_test.blood").write_text(f"""namespace baport
+test "ordinary function in a dependency named core" {{
+    assert fake_hint() == {expected}u8
+    assert safe_caller() == {expected}u8
+}}
+""")
+            env, check, report = run_blood(port, root)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(report["diagnostics"], [])
+            native = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "test-db"],
+                cwd=port, env=env, capture_output=True, text=True, timeout=600,
+            )
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
+
     def test_checked_initialized_byte_conversion(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -229,13 +269,12 @@ class UninitUtf8Slice(unittest.TestCase):
             )
             report = json.loads((port / "translation.json").read_text())
             functions = {item["name"]: item for item in report["functions"]}
-            for name in ["slice_tail", "slice_whole", "checked_tail", "unchecked_len"]:
+            for name in ["slice_tail", "slice_whole", "checked_tail", "unchecked_len", "pure_unsafe"]:
                 self.assertIsNone(functions[name]["todo"], functions[name])
             for name in [
                 "raw_read",
                 "write_unchecked",
                 "mutable_unchecked_read",
-                "pure_unsafe",
                 "closure_conversion",
                 "returned_callee",
                 "foreign_cast",

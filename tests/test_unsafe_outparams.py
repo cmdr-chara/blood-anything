@@ -192,11 +192,11 @@ pub fn valid_caller() {
             "escaped_target",
             "repeated_target",
             "conditional_target",
-            "fake_target",
             "read_target",
             "early_return_target",
         ]:
             self.assertEqual(todos[name], "unsafe or variadic function", name)
+        self.assertEqual(todos["fake_target"], "unsupported type *mut u64")
 
     def test_maybeuninit_stays_option_and_premature_read_traps(self):
         port, report = self.translate("""

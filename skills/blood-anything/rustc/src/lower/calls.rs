@@ -6612,7 +6612,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(search);
         }
         if args.is_empty()
-            && !id.is_local()
+            && tcx.lang_items().sized_trait().is_some_and(|sized| sized.krate == id.krate)
             && matches!(
                 tcx.def_path_str(id).as_str(),
                 "core::hint::unreachable_unchecked" | "std::hint::unreachable_unchecked"
