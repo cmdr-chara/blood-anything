@@ -12469,6 +12469,14 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         _ => false,
                     }
                 }
+                fn rangeish(pat: &hir::Pat<'_>) -> bool {
+                    match pat.kind {
+                        PatKind::Range(..) => true,
+                        PatKind::Or(parts) => parts.iter().any(rangeish),
+                        PatKind::Binding(_, _, _, Some(sub)) => rangeish(sub),
+                        _ => false,
+                    }
+                }
                 let range_without_fallback = arms.iter().any(|arm| match arm.pat.kind {
                     PatKind::Range(..) => true,
                     PatKind::Or(parts) => {
@@ -12847,6 +12855,16 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     if let Some(guard) = arm.guard {
                         if matches!(guard.kind, E::Let(_)) {
                             return Err("match guard".into());
+                        }
+                        if rangeish(arm.pat) {
+                            let mut scan = MutationScan {
+                                check: &self.check,
+                                found: false,
+                            };
+                            intravisit::Visitor::visit_expr(&mut scan, guard);
+                            if scan.found {
+                                return Err("effectful range match guard".into());
+                            }
                         }
                         let joint = if has_guard { "&&" } else { "if" };
                         let guard = self.expr(guard)?;
@@ -13518,6 +13536,31 @@ impl<'tcx> intravisit::Visitor<'tcx> for LoanBindingScan<'_, 'tcx> {
             )
         {
             self.violation = true;
+        }
+        intravisit::walk_expr(self, e);
+    }
+}
+
+struct MutationScan<'a, 'tcx> {
+    check: &'a Checked<'tcx>,
+    found: bool,
+}
+
+impl<'tcx> intravisit::Visitor<'tcx> for MutationScan<'_, 'tcx> {
+    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        match e.kind {
+            E::Assign(..) | E::AssignOp(..) | E::AddrOf(_, hir::Mutability::Mut, _) => {
+                self.found = true;
+            }
+            E::MethodCall(_, receiver, ..)
+                if matches!(
+                    self.check.expr_ty_adjusted(receiver).kind(),
+                    ty::Ref(_, _, hir::Mutability::Mut)
+                ) =>
+            {
+                self.found = true;
+            }
+            _ => {}
         }
         intravisit::walk_expr(self, e);
     }

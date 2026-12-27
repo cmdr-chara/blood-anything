@@ -5110,10 +5110,37 @@ pub fn ranges(n: i32) -> i32 {
 pub fn complete(n: u8) -> i32 {
     match n { 0..=127 => 1, 128..=255 => 2 }
 }
+struct Wrapper<T>(T);
+impl<T> Wrapper<T> { const K: u8 = 3; }
+pub fn assoc(n: u8) -> u8 {
+    match n { 0..=Wrapper::<u8>::K => 1, 4..=255 => 2 }
+}
+pub fn guarded_effect(n: u8) -> u8 {
+    let mut calls = 0u8;
+    (match { calls += 1; n } {
+        x @ 0..=127 if x < 100 => 1,
+        0..=127 => 2,
+        128..=255 => 3,
+    }) + calls
+}
+pub fn mutating_guard(n: u8) -> u8 {
+    let mut calls = 0u8;
+    (match { calls += 1; n } {
+        0..=127 if { calls += 10; false } => 1,
+        0..=127 => 2,
+        128..=255 => 3,
+    }) + calls
+}
 """)
         report, items = self.translate(source, self.root / "port", "--verify")
-        self.assertEqual(report["verified_symbols"], ["ranges"])
-        self.assertIn("range match without fallback", items["complete"]["todo"])
+        self.assertCountEqual(
+            report["verified_symbols"],
+            ["ranges", "complete", "assoc", "guarded_effect"],
+        )
+        self.assertIsNone(items["complete"]["todo"])
+        self.assertIsNone(items["assoc"]["todo"])
+        self.assertIsNone(items["guarded_effect"]["todo"])
+        self.assertIn("effectful range match guard", items["mutating_guard"]["todo"])
 
     def test_tuple_bindings_and_boolean_assignments(self):
         source = self.root / "tuples.rs"
