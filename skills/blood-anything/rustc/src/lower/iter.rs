@@ -575,6 +575,70 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return self.scalar_constructor(id, sig, item);
         }
+        if self.tcx.trait_of_assoc(id).is_some() {
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            if let Ok(Some(instance)) =
+                ty::Instance::try_resolve(self.tcx, env, id, args.skip_binder())
+                && instance.def_id() != id
+                && self.tcx.generics_of(instance.def_id()).count() == 0
+                && !instance.args.has_non_region_param()
+                && !instance.args.has_escaping_bound_vars()
+                && (instance.def_id().is_local()
+                    || self.program.types.imported_functions.contains(&instance.def_id()))
+            {
+                return self.callback(instance.def_id(), instance.args, names, true);
+            }
+        }
+        if let Some(tr) = self.tcx.trait_of_assoc(id)
+            && let [item] = names
+        {
+            let site = args.skip_binder();
+            let implementor = site.first().and_then(|arg| arg.as_type());
+            let exact_bound = implementor.is_some_and(|implementor| {
+                matches!(implementor.kind(), ty::Param(param)
+                    if self.program.functions[&self.key]
+                        .traits
+                        .contains(&(tr, param.index)))
+            }) && self.tcx.param_env(self.id).caller_bounds().any(|clause| {
+                clause.as_trait_clause().is_some_and(|bound| {
+                    let no_vars = bound.no_bound_vars();
+                    no_vars.is_some_and(|bound| {
+                        bound.polarity == ty::ClausePolarity::Positive
+                            && bound.def_id() == tr
+                            && bound.trait_ref.args == site
+                    })
+                })
+            });
+            let method_shape = self
+                .tcx
+                .opt_associated_item(id)
+                .is_some_and(|item| !item.is_method())
+                && !self.tcx.generics_of(id).own_params.iter().any(|param| {
+                    matches!(
+                        param.kind,
+                        ty::GenericParamDefKind::Type { .. } | ty::GenericParamDefKind::Const { .. }
+                    )
+                })
+                && !track_caller(self.tcx, id);
+            if exact_bound && method_shape {
+                let sig = self.tcx.instantiate_bound_regions_with_erased(
+                    self.tcx
+                        .fn_sig(id)
+                        .instantiate(self.tcx, site)
+                        .skip_normalization(),
+                );
+                if sig.safety().is_safe()
+                    && sig.inputs().len() == 1
+                    && !sig.inputs()[0].is_ref()
+                    && !sig.output().is_ref()
+                {
+                    return self.lower_operation(expr, tr, id, &[], false, Some(site), Some(item));
+                }
+            }
+        }
+        if id.is_local() || self.program.types.imported_functions.contains(&id) {
+            return self.callback(id, args.skip_binder(), names, true);
+        }
         if id.is_local() || self.program.types.imported_functions.contains(&id) {
             return self.callback(id, args.skip_binder(), names, true);
         }

@@ -2054,7 +2054,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
-    fn lower_operation(
+    pub(super) fn lower_operation(
         &mut self,
         e: &'tcx Expr<'tcx>,
         tr: DefId,
