@@ -3671,6 +3671,10 @@ mod pz_digit_escapes;
 mod pz_camera_frame;
 mod pz_controller_input;
 mod pz_float_text;
+mod pz_bullet_impulses;
+mod pz_bullet_vehicle;
+mod pz_bullet_velocity;
+mod pz_bullet_pose;
 mod pz_bullet_transforms;
 mod pz_file_names;
 mod pz_hearing;
@@ -4638,6 +4642,25 @@ mod language_file {
     }
 }
 
+include!("split_lines_extracted.rs");
+
+fn split_line_tests(output: &Path) -> std::io::Result<()> {
+    let mut test = String::from("namespace ba_pz_lua_api\ntest \"split lines with CR lookahead\" {\n");
+    for (i, input) in [
+        "", "\r", "\n", "\r\n", "a\r\nb\rc\n", "雪\r猫", "\r\r\n", "a\n\nb",
+        "𐍈\r\n\nè", "last\r", "\r\n\r\n", "\r\t\n", "a\r\"b\\c",
+    ].iter().enumerate() {
+        let expected = split_lines(input);
+        writeln!(test, "    let lines{i} = split_lines({input:?})").unwrap();
+        writeln!(test, "    assert lines{i}.len() == {}u64", expected.len()).unwrap();
+        for (j, line) in expected.iter().enumerate() {
+            writeln!(test, "    assert lines{i}[{j}] == {line:?}").unwrap();
+        }
+    }
+    test.push_str("}\n");
+    std::fs::write(output.join("split_lines_test.blood"), test)
+}
+
 fn main() -> std::io::Result<()> {
     let output = std::env::args_os()
         .nth(1)
@@ -4676,7 +4699,12 @@ fn main() -> std::io::Result<()> {
     pz_camera_frame::generate(output)?;
     pz_controller_input::generate(output)?;
     pz_float_text::generate(output)?;
+    pz_bullet_impulses::generate(output)?;
+    pz_bullet_vehicle::generate(output)?;
+    pz_bullet_velocity::generate(output)?;
+    pz_bullet_pose::generate(output)?;
     pz_bullet_transforms::generate(output)?;
+    split_line_tests(output)?;
     pz_file_names::generate(output)?;
     pz_hearing::generate(output)?;
     pz_lighting_levels::generate(output)?;

@@ -3,6 +3,7 @@ use crate::helpers::char_predicate;
 use calls::{ascii_predicate, ascii_ranges};
 
 pub(super) enum CharCursor {
+    Chars { text: String, index: String },
     CharIndices { text: String, index: String },
     Utf16 { units: String, index: String },
     Bytes { text: String, index: String },
@@ -202,11 +203,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         let E::MethodCall(_, text, [], _) = receiver.kind else {
             return Ok(false);
         };
-        if !self
-            .check
-            .type_dependent_def_id(receiver.hir_id)
-            .is_some_and(|id| self.str_method(id, "char_indices"))
-        {
+        let Some(method) = self.check.type_dependent_def_id(receiver.hir_id) else {
+            return Ok(false);
+        };
+        let chars = self.str_method(method, "chars");
+        if !chars && !self.str_method(method, "char_indices") {
             return Ok(false);
         }
         // Rebinding the input must not affect an existing cursor.
@@ -216,8 +217,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         // A whole-range slice copies as str even when the input is view str.
         lines.push(format!("let {text}: str = ({input})[0..].clone()"));
         lines.push(format!("let {index}: u64 = 0"));
-        self.char_cursors
-            .insert(key, CharCursor::CharIndices { text, index });
+        let cursor = if chars {
+            CharCursor::Chars { text, index }
+        } else {
+            CharCursor::CharIndices { text, index }
+        };
+        self.char_cursors.insert(key, cursor);
         Ok(true)
     }
 
@@ -262,15 +267,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "    Option<str>.Some(baSplitValue)".into(),
                 "}".into(),
             ]))),
-            CharCursor::CharIndices { text, index }
+            CharCursor::Chars { text, index } | CharCursor::CharIndices { text, index }
                 if next
                     || (name == "peek"
                         && tcx.crate_name(id.krate).as_str() == "core"
                         && tcx.trait_of_assoc(id).is_none()) =>
             {
                 self.helper("baReadChar");
-                Ok(Some(format!("baReadChar({text}, mut {index}, {next})")))
+                let read = format!("baReadChar({text}, mut {index}, {next})");
+                if matches!(cursor, CharCursor::CharIndices { .. }) {
+                    return Ok(Some(read));
+                }
+                Ok(Some(format!(
+                    "(match {read} {{ .Some(baChar) => Option<u32>.Some(baChar.1), .None => Option<u32>.None }})"
+                )))
             }
+            CharCursor::Chars { .. } => Err("unsupported char cursor operation".into()),
             CharCursor::Case { .. } => Err("unsupported case iterator operation".into()),
             CharCursor::Utf16 { .. } => Err("unsupported UTF-16 cursor operation".into()),
             CharCursor::Split { .. } => Err("unsupported split cursor operation".into()),
