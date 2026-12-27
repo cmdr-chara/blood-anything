@@ -12372,6 +12372,61 @@ impl<'tcx> Lower<'_, 'tcx> {
             .map(|item| item.def_id)
     }
 
+
+    pub(super) fn overloaded_text_deref(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        if !crate::types::shared_str(self.check.expr_ty_adjusted(e)) {
+            return Ok(None);
+        }
+        let E::AddrOf(_, hir::Mutability::Not, receiver) = e.kind else {
+            return Ok(None);
+        };
+        let adjustments = self.check.expr_adjustments(e);
+        let Some(overloaded_at) = adjustments.iter().position(|adjustment| {
+            matches!(
+                adjustment.kind,
+                Adjust::Deref(DerefAdjustKind::Overloaded(ref overloaded))
+                    if overloaded.mutbl == hir::Mutability::Not
+            )
+        }) else {
+            return Ok(None);
+        };
+        if adjustments[..overloaded_at].iter().any(|adjustment| {
+            !matches!(adjustment.kind, Adjust::Deref(DerefAdjustKind::Builtin))
+        }) || adjustments.len() != overloaded_at + 2
+            || !matches!(adjustments[overloaded_at + 1].kind, Adjust::Borrow(_))
+            || !adjustments[overloaded_at].target.is_str()
+        {
+            return Ok(None);
+        }
+        let self_ty = self.check.expr_ty(receiver).peel_refs();
+        let overloaded_input = if overloaded_at == 0 {
+            self.check.expr_ty(e).peel_refs()
+        } else {
+            adjustments[overloaded_at - 1].target.peel_refs()
+        };
+        let erase = |ty| self.tcx.erase_and_anonymize_regions(ty);
+        if erase(overloaded_input) != erase(self_ty)
+            || self_ty.is_str()
+            || !self.program.types.snapshot_cloneable_data(self_ty)
+        {
+            return Ok(None);
+        }
+        let Some(method) = self.deref_method() else {
+            return Ok(None);
+        };
+        let site = self.tcx.mk_args(&[self_ty.into()]);
+        let (target, types) = self.resolved(method, site);
+        if target == method || !target.is_local() {
+            return Ok(None);
+        }
+        let key = self.call_key(target, types)?;
+        self.invoke_instantiated(key, &[receiver], None, Some(types), None, None)
+            .map(Some)
+    }
+
     pub(super) fn param_deref_witness(
         &mut self,
         e: &'tcx Expr<'tcx>,
