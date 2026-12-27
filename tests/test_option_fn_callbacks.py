@@ -237,5 +237,104 @@ test "option function callbacks" {
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
 
 
+    def test_effectful_blocks_and_trait_items_remain_untranslated(self):
+        source = r'''
+pub struct Counter {
+    value: u32,
+}
+
+fn inc(n: u32) -> u32 {
+    n + 1
+}
+
+pub fn none_block(counter: &mut Counter) -> Option<u32> {
+    None.map({
+        counter.value += 1;
+        inc
+    })
+}
+
+pub fn some_block(counter: &mut Counter) -> Option<u32> {
+    Some(1).map({
+        counter.value += 1;
+        inc
+    })
+}
+
+trait FromU32 {
+    fn from_u32(n: u32) -> Self;
+}
+
+pub struct Wrap(u32);
+
+impl FromU32 for Wrap {
+    fn from_u32(n: u32) -> Self {
+        Wrap(n + 10)
+    }
+}
+
+pub fn trait_callback(n: u32) -> Option<Wrap> {
+    Some(n).map(Wrap::from_u32)
+}
+
+trait CharFromU32 {
+    fn from_u32(n: u32) -> Self;
+}
+
+impl CharFromU32 for char {
+    fn from_u32(_n: u32) -> Self {
+        'x'
+    }
+}
+
+pub fn char_trait_callback(n: u32) -> Option<char> {
+    Some(n).map(<char as CharFromU32>::from_u32)
+}
+'''
+        oracle = source + r'''
+fn main() {
+    let mut counter = Counter { value: 0 };
+    assert_eq!(none_block(&mut counter), None);
+    assert_eq!(counter.value, 1);
+    assert_eq!(some_block(&mut counter), Some(2));
+    assert_eq!(counter.value, 2);
+    assert_eq!(trait_callback(5).map(|w| w.0), Some(15));
+    assert_eq!(char_trait_callback(0), Some('x'));
+    assert_eq!(char_trait_callback(0x110000), Some('x'));
+}
+'''
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            oracle_path = root / "oracle.rs"
+            oracle_path.write_text(oracle)
+            compile_result = subprocess.run(
+                ["rustc", "+" + TOOLCHAIN, "--edition", "2024", oracle_path, "-o", root / "oracle-bin"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(compile_result.returncode, 0, compile_result.stderr)
+            subprocess.run([root / "oracle-bin"], check=True)
+
+            input_rs = root / "input.rs"
+            input_rs.write_text(source)
+            port = root / "port"
+            subprocess.run([*CLI, input_rs, port], check=True)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            for name in ["none_block", "some_block", "trait_callback", "char_trait_callback"]:
+                self.assertIsNotNone(items[name]["todo"], name)
+
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            check = subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
