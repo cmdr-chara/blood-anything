@@ -801,6 +801,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     fn constructor_ty(&self, ty: Ty<'tcx>) -> Code {
+        if self.program.types.recursive_generic(ty) {
+            return Err("recursive generic type".into());
+        }
         let function = &self.program.functions[&self.key];
         if function.snapshot_borrows && self.program.types.shared_borrowed_output(ty) {
             return self.program.types.snapshot_type(ty);

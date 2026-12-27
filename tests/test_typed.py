@@ -4822,9 +4822,9 @@ pub fn recursive(n: u32) -> u32 { children::<u8>(n as usize).len() as u32 }
         self.assertIsNone(items["nested"]["todo"])
         self.assertIsNone(items["alphabetic"]["todo"])
         self.assertIsNone(items["other"]["todo"])
-        self.assertEqual(items["children"]["todo"], "recursive generic vector capacity")
+        self.assertEqual(items["children"]["todo"], "recursive generic type")
         instances = {f["name"]: f for f in report["instances"]}
-        self.assertEqual(instances["children__u8"]["todo"], "recursive generic vector capacity")
+        self.assertEqual(instances["children__u8"]["todo"], "recursive generic type")
         self.assertEqual(items["recursive"]["todo"], "blocked by children__u8")
 
     def test_specialized_associated_constants_and_float_signs(self):

@@ -111,6 +111,50 @@ fn main() {
 }
 '''
 
+
+GENERIC_RECURSIVE_SOURCE = r"""
+struct TreeNode<T> {
+    value: T,
+    left: Option<Box<TreeNode<T>>>,
+    right: Option<Box<TreeNode<T>>>,
+}
+impl<T> TreeNode<T> {
+    fn new(value: T) -> Self { TreeNode { value, left: None, right: None } }
+}
+struct BinarySearchTree<T> { root: Option<Box<TreeNode<T>>> }
+impl<T: Ord + Clone> BinarySearchTree<T> {
+    fn new() -> Self { BinarySearchTree { root: None } }
+    fn insert(&mut self, value: T) { self.root = Some(Self::insert_recursive(self.root.take(), value)); }
+    fn insert_recursive(root: Option<Box<TreeNode<T>>>, value: T) -> Box<TreeNode<T>> {
+        match root {
+            None => Box::new(TreeNode::new(value)),
+            Some(mut node) => {
+                if value <= node.value { node.left = Some(Self::insert_recursive(node.left.take(), value)); }
+                else { node.right = Some(Self::insert_recursive(node.right.take(), value)); }
+                node
+            }
+        }
+    }
+    fn in_order_traversal(&self, result: &mut Vec<T>) { Self::in_order_recursive(&self.root, result); }
+    fn in_order_recursive(root: &Option<Box<TreeNode<T>>>, result: &mut Vec<T>) {
+        if let Some(node) = root {
+            Self::in_order_recursive(&node.left, result);
+            result.push(node.value.clone());
+            Self::in_order_recursive(&node.right, result);
+        }
+    }
+}
+pub fn tree_sort<T: Ord + Clone>(arr: &mut Vec<T>) {
+    let mut tree = BinarySearchTree::new();
+    for elem in arr.iter().cloned() { tree.insert(elem); }
+    let mut result = Vec::new();
+    tree.in_order_traversal(&mut result);
+    *arr = result;
+}
+
+pub fn concrete_tree_sort(arr: &mut Vec<u8>) { tree_sort(arr); }
+"""
+
 NEGATIVE_SOURCE = r'''
 use std::cell::Cell;
 
@@ -227,6 +271,29 @@ class BoxFieldWriteback(unittest.TestCase):
             for name in ["computed", "borrowed", "replace_left"]:
                 self.assertEqual(todos[name], "mutable Box dereference", name)
             self.assertEqual(todos["interior"], "unsupported box std::boxed::Box<Interior>")
+
+    def test_generic_recursive_tree_stays_blocked_even_when_instantiated(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "generic_tree.rs"
+            source.write_text(GENERIC_RECURSIVE_SOURCE)
+            report = self.translate(source, root / "port")
+            todos = {item["name"]: item["todo"] for item in report["functions"]}
+            for name in [
+                "TreeNode_T__new",
+                "BinarySearchTree_T__new",
+                "BinarySearchTree_T__insert",
+                "BinarySearchTree_T__insert_recursive",
+                "BinarySearchTree_T__in_order_traversal",
+                "BinarySearchTree_T__in_order_recursive",
+                "tree_sort",
+            ]:
+                self.assertEqual(todos[name], "recursive generic type", name)
+            self.assertEqual(todos["concrete_tree_sort"], "blocked by tree_sort__u8")
+            instances = {item["name"]: item["todo"] for item in report["instances"]}
+            self.assertEqual(instances["tree_sort__u8"], "recursive generic type")
+            self.assertEqual(instances["BinarySearchTree_T__new__u8"], "recursive generic type")
+
 
 
 if __name__ == "__main__":

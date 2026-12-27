@@ -1349,21 +1349,46 @@ impl<'tcx> Types<'tcx> {
     // fails to link it when Node<T> recursively contains itself.
     pub fn recursive_generic(&self, element: Ty<'tcx>) -> bool {
         element.walk().filter_map(|a| a.as_type()).any(|ty| {
-            let ty::Adt(def, args) = ty.kind() else {
+            let ty::Adt(def, _) = ty.kind() else {
                 return false;
             };
-            def.did().is_local()
-                && args.types().next().is_some()
-                && def.all_fields().any(|field| {
-                    let field_ty = self
-                        .tcx
-                        .type_of(field.did)
-                        .instantiate_identity()
-                        .skip_normalization();
-                    field_ty
-                        .walk()
-                        .filter_map(|a| a.as_type())
-                        .any(|t| t.ty_adt_def() == Some(*def))
+            def.did().is_local() && self.recursive_generic_definition(*def, &mut HashSet::new())
+        })
+    }
+
+    // Whether values of this local declaration require a recursive type
+    // declaration with type parameters, either directly or through a nested
+    // local declaration. Blood's concrete linker rejects that declaration
+    // class even for a fully instantiated use.
+    fn recursive_generic_definition(
+        &self,
+        def: ty::AdtDef<'tcx>,
+        seen: &mut HashSet<DefId>,
+    ) -> bool {
+        if !seen.insert(def.did()) {
+            return false;
+        }
+        let has_type_param = self
+            .tcx
+            .generics_of(def.did())
+            .own_params
+            .iter()
+            .any(|param| matches!(param.kind, ty::GenericParamDefKind::Type { .. }));
+        if has_type_param && self.recursive_declaration(def) {
+            return true;
+        }
+        def.all_fields().any(|field| {
+            let field_ty = self
+                .tcx
+                .type_of(field.did)
+                .instantiate_identity()
+                .skip_normalization();
+            field_ty
+                .walk()
+                .filter_map(|arg| arg.as_type()?.ty_adt_def())
+                .any(|child| {
+                    child.did().is_local()
+                        && self.recursive_generic_definition(child, seen)
                 })
         })
     }
@@ -1890,7 +1915,26 @@ impl<'tcx> Types<'tcx> {
         mapped
     }
 
+    // Blood 0.0.23 cannot lay out a user-defined recursive type declaration
+    // with type parameters in a concrete native/VM link, even when every use
+    // is instantiated concretely. Reject the type itself rather than letting
+    // check-only output become an untestable body.
+    pub fn recursive_generic_adt(&self, id: DefId) -> bool {
+        if !id.is_local()
+            || !matches!(
+                self.tcx.def_kind(id),
+                hir::def::DefKind::Struct | hir::def::DefKind::Enum | hir::def::DefKind::Union
+            )
+        {
+            return false;
+        }
+        self.recursive_generic_definition(self.tcx.adt_def(id), &mut HashSet::new())
+    }
+
     pub fn name(&self, id: DefId) -> Code {
+        if self.recursive_generic_adt(id) {
+            return Err("recursive generic type".into());
+        }
         if self.tcx.lang_items().ordering_enum() == Some(id) {
             // Constructor paths and signature types must share one declaration.
             return self.external_type(id);
@@ -2595,6 +2639,9 @@ impl<'tcx> Types<'tcx> {
                 if is_io_error_kind(tcx, id) {
                     self.io_error_used.set(true);
                     return Ok("BaIoErrorKind".into());
+                }
+                if self.recursive_generic_adt(id) {
+                    return Err("recursive generic type".into());
                 }
                 let name = if id.is_local() {
                     self.name(id)?
