@@ -543,9 +543,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         while let PatKind::Ref(inner, ..) = pat.kind {
             pat = inner;
         }
-        // Blood materializes tuple elements, including borrowed rows.
+        // Match ergonomics can borrow each field of an affine pair. These
+        // bindings are projections into the pair, with no materialized copy.
         let ty = self.check.pat_ty(root);
         if matches!(ty.peel_refs().kind(), ty::Tuple(_))
+            && !matches!(pat.kind, PatKind::Tuple(parts, _) if parts.iter().all(|part| {
+                match part.kind {
+                    PatKind::Wild => true,
+                    PatKind::Binding(_, key, _, None) =>
+                        self.check.pat_binding_modes().get(key) == Some(&hir::BindingMode::REF),
+                    _ => false,
+                }
+            }))
             && !self.plain_copy_data(ty)
             && !self.program.types.cloneable_data(ty)
         {
@@ -1704,13 +1713,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         &mut self,
         expr: &'tcx Expr<'tcx>,
         setup: &mut Vec<String>,
-    ) -> Result<Option<String>, String> {
-        if self.contains_partial_slice(expr) {
-            let view = self.mutable_subslice_view(expr, setup)?
-                .ok_or("mutable iteration over partial slice")?;
-            return Ok(Some(view));
+        index: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        // Sibling windows share an owner. Use the checked offsets directly
+        // to avoid borrowing the whole buffer twice in the generated loop.
+        if matches!(expr.kind, E::Path(_))
+            && let Some(alias) = self.mutable_range_alias(expr)
+        {
+            let access = format!("{}[{} + {index}]", alias.base, alias.start);
+            return Ok(Some((access, alias.length())));
         }
-        self.exclusive_place(expr, setup)
+        let place = if self.contains_partial_slice(expr) {
+            self.mutable_subslice_view(expr, setup)?
+                .ok_or("mutable iteration over partial slice")?
+        } else if let Some(place) = self.exclusive_place(expr, setup)? {
+            place
+        } else {
+            return Ok(None);
+        };
+        Ok(Some((format!("{place}[{index}]"), format!("{place}.len()"))))
     }
 
     fn owned_array_input(&self, expr: &Expr<'tcx>) -> Option<usize> {
@@ -3731,17 +3752,32 @@ impl<'tcx> Lower<'_, 'tcx> {
             if prefer_indexed
                 && !inclusive
                 && let ty::Adt(_, args) = ty.kind()
-                && args.type_at(0).is_usize()
+                && {
+                    let element = args.type_at(0);
+                    matches!(element.kind(), ty::Uint(_))
+                        && !wide_int(element)
+                }
             {
+                let element = args.type_at(0);
+                let element_ty = self.ty(element)?;
                 let n = x.hir_id.local_id.as_u32();
                 let len = self.unique_local(format!("baRangeLen{n}"));
-                setup.push(format!(
-                    "let {len}: u64 = if {start} >= {end} {{ 0 }} else {{ {end} - {start} }}"
-                ));
+                let span = format!("if {start} >= {end} {{ 0 }} else {{ {end} - {start} }}");
+                let span = if element_ty == "u64" {
+                    span
+                } else {
+                    format!("({span}).to_u64()")
+                };
+                setup.push(format!("let {len}: u64 = {span}"));
                 let token = self.unique_local(format!("baRangeIndex{n}"));
                 let ordinal = item.clone();
                 let value = self.unique_local(format!("baRangeValue{n}"));
-                steps.push(format!("let {value} = {start} + {token}"));
+                let offset = if element_ty == "u64" {
+                    token.clone()
+                } else {
+                    format!("{token}.to_{element_ty}()")
+                };
+                steps.push(format!("let {value} = {start} + {offset}"));
                 *item = value;
                 let indexed = format!("0..{len}");
                 self.pipeline_positions.insert(
@@ -4238,6 +4274,87 @@ impl<'tcx> Lower<'_, 'tcx> {
             byte_buffer_args: Vec::new(),
         });
         crate::types::trait_name(self.tcx, owner)
+    }
+
+    // `enumerate` on a mutable reborrow of a generic iterator is guaranteed
+    // to use the blanket `&mut I` implementation rather than an enumerate
+    // override on I. Poll the reborrowed iterator in place and run the proven
+    // Enumerate adapter inside the loop. The reduction operation is recorded
+    // as a witness obligation: if a concrete implementor overrides try_fold,
+    // specialization validation rejects it instead of silently using next.
+    fn reborrowed_enumerate_find(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        recv: &'tcx Expr<'tcx>,
+        predicate: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        if !self.iterator_method(e, "find") {
+            return Ok(None);
+        }
+        let E::MethodCall(_, base, [], _) = recv.kind else {
+            return Ok(None);
+        };
+        if !self.iterator_method(recv, "enumerate") || !matches!(base.kind, E::Path(_)) {
+            return Ok(None);
+        }
+        let ty = self.check.expr_ty(base);
+        let ty::Ref(_, inner, hir::Mutability::Mut) = ty.kind() else {
+            return Ok(None);
+        };
+        let ty::Param(param) = inner.kind() else {
+            return Ok(None);
+        };
+        let iterator = self.tcx.lang_items().iterator_trait().ok_or("Iterator")?;
+        let Some(next) = self
+            .tcx
+            .associated_items(iterator)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "next")
+            .map(|item| item.def_id)
+        else {
+            return Err("Iterator::next".into());
+        };
+        let site = self.tcx.mk_args(&[ty.into()]);
+        let next = self.call_operation_with_site(
+            base,
+            iterator,
+            next,
+            &[base],
+            false,
+            Some(site),
+        )?;
+        let output_ty = self.check.expr_ty(e);
+        let ty::Adt(_, output_args) = output_ty.kind() else {
+            return Err("enumerate find output".into());
+        };
+        let pair_ty = output_args.type_at(0);
+        let pair_blood = self.ty(pair_ty)?;
+        let output_blood = self.ty(output_ty)?;
+        let n = e.hir_id.local_id.as_u32();
+        let count = self.unique_local(format!("baEnumerate{n}"));
+        let pair = self.unique_local(format!("baEnumerated{n}"));
+        let found = self.unique_local(format!("baFound{n}"));
+        let binder = self.unique_local(format!("baItem{n}"));
+        let mut captures = Vec::new();
+        let test = self.iterator_callback(predicate, &[&pair], &mut captures)?;
+        let hit = block(&[
+            format!("{found} = .Some({pair})"),
+            "break".into(),
+        ]);
+        let steps = vec![
+            format!("let {pair}: {pair_blood} = ({count}, {binder})"),
+            format!("{count} += 1"),
+            format!("if {test} {hit}"),
+        ];
+        let mut lines = vec![
+            format!("let {count}: u64 = 0"),
+            format!("let {found}: {output_blood} = .None"),
+        ];
+        lines.extend(captures);
+        lines.push(Self::opaque_loop(&next, &binder, &steps));
+        lines.push(found);
+        self.default_reductions.insert((iterator, param.index));
+        Ok(Some(block(&lines)))
     }
 
     // Vec::extend consumes each owned item directly. For a bounded reborrow
@@ -5717,6 +5834,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             setup.push(format!("let {len}: u64 = {source_place}.len() / {width}"));
             setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
             return Ok(block(&setup));
+        }
+        if let ("find", [predicate]) = (name, args)
+            && let Some(value) = self.reborrowed_enumerate_find(e, recv, predicate)?
+        {
+            return Ok(value);
         }
         let before_args =
             matches!(name, "fold" | "rposition" | "nth") || self.captures_by_value(args);
@@ -8280,16 +8402,18 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 {
                     let mut left_setup = Vec::new();
                     let mut right_setup = Vec::new();
-                    if let Some(left_place) = self.mutable_iteration_place(left_place_expr, &mut left_setup)?
-                        && let Some(right_place) = self.mutable_iteration_place(right_place_expr, &mut right_setup)?
+                    if let Some((left_access, left_len)) =
+                            self.mutable_iteration_place(left_place_expr, &mut left_setup, &binder)?
+                        && let Some((right_access, right_len)) =
+                            self.mutable_iteration_place(right_place_expr, &mut right_setup, &binder)?
                     {
                         setup.extend(left_setup);
                         setup.extend(right_setup);
-                        self.bindings.insert(left_key, format!("{left_place}[{binder}]"));
-                        self.bindings.insert(right_key, format!("{right_place}[{binder}]"));
+                        self.bindings.insert(left_key, left_access);
+                        self.bindings.insert(right_key, right_access);
                         steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
                         let len = self.zip_length(
-                            source, &format!("{left_place}.len()"), &format!("{right_place}.len()"), zip_take, &mut setup,
+                            source, &left_len, &right_len, zip_take, &mut setup,
                         )?;
                         setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
                         return Ok(block(&setup));
@@ -8308,7 +8432,9 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     )
                 {
                     let mut place_setup = Vec::new();
-                    if let Some(place) = self.mutable_iteration_place(place_expr, &mut place_setup)? {
+                    if let Some((access, len)) =
+                        self.mutable_iteration_place(place_expr, &mut place_setup, &binder)?
+                    {
                         // Rust evaluates the receiver before the zip argument.
                         // Index the mutable place once, on its own side of zip.
                         if mutable_left {
@@ -8316,7 +8442,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         }
                         let mut other_steps = Vec::new();
                         let (other_source, indexable) =
-                            self.pipeline(other, true, &mut setup, &mut other_steps, &mut item)?;
+                            self.pipeline_mode(other, true, &mut setup, &mut other_steps, &mut item, true)?;
                         setup.extend(place_setup);
                         let positional_other = self.active_positional(&other_source, &mut other_steps);
                         if !(indexable || positional_other.is_some())
@@ -8330,14 +8456,14 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         } else {
                             format!("{other_source}[{binder}]")
                         };
-                        self.bindings.insert(key, format!("{place}[{binder}]"));
+                        self.bindings.insert(key, access);
                         self.bind_pattern(other_pat, &other_value, &mut steps)?;
                         steps.push(self.expr(some.body)?);
                         let other_len = positional_other
                             .map(|positional| positional.len)
                             .unwrap_or_else(|| format!("{other_source}.len()"));
                         let len = self.zip_length(
-                            source, &format!("{place}.len()"), &other_len, zip_take, &mut setup,
+                            source, &len, &other_len, zip_take, &mut setup,
                         )?;
                         setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
                         return Ok(block(&setup));
@@ -8363,7 +8489,8 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && let PatKind::Tuple([target, value], dots) = field.pat.kind
             && dots.as_opt_usize().is_none()
             && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = target.kind
-            && let Some(left) = self.mutable_iteration_place(place, &mut setup)?
+            && let Some((left_access, left_len)) =
+                self.mutable_iteration_place(place, &mut setup, &binder)?
         {
             // Write through the left element. A tuple would hold a copy.
             let (right, indexable) =
@@ -8372,11 +8499,11 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             if !indexable || !steps.is_empty() {
                 return Err("zip iterable".into());
             }
-            self.bindings.insert(key, format!("{left}[{binder}]"));
+            self.bindings.insert(key, left_access);
             self.bind_pattern(value, &format!("{right}[{binder}]"), &mut steps)?;
             steps.push(self.expr(some.body)?);
             let len = self.unique_local(format!("baZipLen{}", source.hir_id.local_id.as_u32()));
-            setup.push(format!("let {len} = if {left}.len() < {right}.len() {{ {left}.len() }} else {{ {right}.len() }}"));
+            setup.push(format!("let {len} = if {left_len} < {right}.len() {{ {left_len} }} else {{ {right}.len() }}"));
             setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
             return Ok(block(&setup));
         }

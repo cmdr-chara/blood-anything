@@ -1612,13 +1612,17 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     // native ordering even without an explicit comparison.
                     if let ty::Adt(def, args) = input.kind()
                         && let Some(key) = args.types().next()
-                        && let ty::Param(param) = key.kind()
                     {
                         let name = self.tcx.item_name(method);
                         let owner = self.tcx.trait_of_assoc(method);
                         let set_edit = self.tcx.is_diagnostic_item(
                             rustc_span::Symbol::intern("BTreeSet"), def.did(),
-                        ) && owner.is_none() && matches!(name.as_str(), "insert" | "remove" | "contains");
+                        )
+                        && owner.is_none()
+                        && matches!(
+                            name.as_str(),
+                            "insert" | "remove" | "contains" | "pop_first"
+                        );
                         let map_cursor = self.tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did())
                             && match name.as_str() {
                                 "iter" | "keys" | "values" | "into_values" | "insert" | "remove"
@@ -1632,7 +1636,14 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                                 _ => false,
                             };
                         if set_edit || map_cursor {
-                            self.comparisons.insert(param.index);
+                            // Structural tuple keys order each leaf; a generic
+                            // leaf is a hidden native comparison just like a
+                            // directly generic key.
+                            for part in key.walk().filter_map(|arg| arg.as_type()) {
+                                if let ty::Param(param) = part.kind() {
+                                    self.comparisons.insert(param.index);
+                                }
+                            }
                         }
                     }
                     self.option_default(method, output);
@@ -8443,6 +8454,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut loan_forwards = HashMap::new();
     let mut generic_calls = Vec::new();
     let mut iterator_methods = HashMap::new();
+    let mut composite_indices: HashMap<Key, HashSet<(DefId, u32)>> = HashMap::new();
     for &id in &ids {
         if program.functions[&id].todo.is_none() {
             let (initial_body, initial_lower) = program.body(id);
@@ -8454,6 +8466,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let mut calls = initial_lower.calls;
             let mut methods = initial_lower.iterator_methods;
             let mut final_concrete_witnesses = initial_lower.concrete_witnesses;
+            let mut reductions = initial_lower.default_reductions;
             if lowered.is_err() && program.functions[&id].copy_relaxed && !fatal {
                 let name = program.functions[&id].name.clone();
                 let mut retry = Function {
@@ -8477,6 +8490,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     calls = retried_lower.calls;
                     methods = retried_lower.iterator_methods;
                     final_concrete_witnesses = retried_lower.concrete_witnesses;
+                    reductions = retried_lower.default_reductions;
                 }
             }
             match lowered {
@@ -8487,6 +8501,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     // from the trait declaration even though the body uses it.
                     let function = program.functions.get_mut(&id).unwrap();
                     function.operations = final_operations;
+                    if !reductions.is_empty() {
+                        composite_indices.insert(id, reductions);
+                    }
                     if let [call] = calls.as_slice()
                         && forward == Some(call.target)
                         && final_loans.is_empty()
@@ -8619,7 +8636,6 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     // travels through generic forwarders with the substituted parameter.
     // Exact specialization keys are kept separate so a concrete array body
     // lowered as a direct loop does not inherit the generic witness proof.
-    let mut composite_indices: HashMap<Key, HashSet<(DefId, u32)>> = HashMap::new();
     let into_iterator = tcx.get_diagnostic_item(rustc_span::sym::IntoIterator);
     let iterator = tcx.lang_items().iterator_trait();
     for &id in &ids {
