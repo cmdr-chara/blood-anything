@@ -1579,6 +1579,19 @@ fn needed_trait_uses<'tcx>(
         let sig = tcx
             .liberate_late_bound_regions(id, tcx.fn_sig(id).instantiate_identity().skip_norm_wip());
         let absent = direct_tail(body.value).is_some_and(|tail| loan_option_none(tcx, check, tail));
+        // In an impl, Self::Item may normalize to a chain rooted at
+        // one of the impl type parameters.
+        if sig.has_aliases()
+            && let Ok(normal) = normalized_signature(tcx, Key::original(id))
+        {
+            for (index, ty) in normal.inputs_and_output.iter().enumerate() {
+                if index < normal.inputs().len() || !absent {
+                    for part in ty.walk().filter_map(|arg| arg.as_type()) {
+                        scan.record_nested_projection(part, None);
+                    }
+                }
+            }
+        }
         for (index, ty) in sig.inputs_and_output.iter().enumerate() {
             for part in ty.walk().filter_map(|arg| arg.as_type()) {
                 // A direct None already has a tag-only representation if its

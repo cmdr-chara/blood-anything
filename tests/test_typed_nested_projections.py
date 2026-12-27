@@ -191,6 +191,80 @@ fn main() {
 """
 
 
+DEREF = r"""
+use std::ops::Deref;
+pub trait Read {
+    type Item: Copy;
+    fn get(&self, x: u32) -> Self::Item;
+}
+pub struct Wrapper<I> { pub inner: I, pub offset: u32 }
+impl<I: Deref> Read for Wrapper<I> where I::Target: Read {
+    type Item = <I::Target as Read>::Item;
+    fn get(&self, x: u32) -> Self::Item {
+        self.inner.get(x + self.offset)
+    }
+}
+#[derive(Copy, Clone)]
+pub struct A { pub value: u8 }
+#[derive(Copy, Clone)]
+pub struct B { pub value: u16 }
+impl Read for A {
+    type Item = u16;
+    fn get(&self, x: u32) -> u16 { self.value as u16 + x as u16 }
+}
+impl Read for B {
+    type Item = u32;
+    fn get(&self, x: u32) -> u32 { self.value as u32 + 3*x }
+}
+#[derive(Copy, Clone)]
+pub struct PtrA { pub node: A }
+#[derive(Copy, Clone)]
+pub struct PtrB { pub node: B }
+impl Deref for PtrA {
+    type Target = A;
+    fn deref(&self) -> &A { &self.node }
+}
+impl Deref for PtrB {
+    type Target = B;
+    fn deref(&self) -> &B { &self.node }
+}
+pub fn read<I: Deref>(p: &Wrapper<I>, x: u32) -> <I::Target as Read>::Item where I::Target: Read {
+    p.get(x)
+}
+pub fn one(w: &Wrapper<PtrA>, x: u32) -> u16 { read(w, x) }
+pub fn two(w: &Wrapper<PtrB>, x: u32) -> u32 { read(w, x) }
+"""
+
+DEREF_ORACLE = r"""
+fn main() {
+    println!("namespace baport");
+    macro_rules! run {
+        ($ptr:ident, $target:ident, $item:ty, $caller:ident, $n:expr) => {{
+            let w = Wrapper { inner: $ptr { node: $target { value: $n } }, offset: 11 };
+            let p = stringify!($ptr);
+            let t = stringify!($target);
+            let args = format!("{t}, {p}, {}", stringify!($item));
+            for x in [0, 5, 217] {
+                let value = w.get(x);
+                assert_eq!(value, read(&w, x));
+                assert_eq!(value, $caller(&w, x));
+                println!("test \"deref {p} {x}\" {{");
+                println!("    let w = Wrapper<{p}> {{ inner: {p} {{ node: {t} {{ value: {} }} }}, offset: 11 }}", $n);
+                println!("    assert Wrapper_I__get<{args}>(w, {x}) == {value}");
+                println!("    assert Wrapper_I__get__{p}(w, {x}) == {value}");
+                println!("    assert read<{args}>(w, {x}) == {value}");
+                println!("    assert read__{p}(w, {x}) == {value}");
+                println!("    assert {}(w, {x}) == {value}", stringify!($caller));
+                println!("}}");
+            }
+        }}
+    }
+    run!(PtrA, A, u16, one, 91);
+    run!(PtrB, B, u32, two, 45919);
+}
+"""
+
+
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class NestedProjections(unittest.TestCase):
     def translate(self, source):
@@ -210,6 +284,21 @@ class NestedProjections(unittest.TestCase):
 
     def test_default_override_and_projected_callback(self):
         self.check_native(DISPATCH, DISPATCH_ORACLE, 2)
+
+    def test_projected_deref_read(self):
+        self.check_native(DEREF, DEREF_ORACLE, 6)
+
+    def test_mutable_deref_is_not_a_shared_view(self):
+        report = self.translate(DEREF + r"""
+pub trait Edit: Read {
+    fn set(&mut self, x: u32, value: Self::Item);
+}
+pub fn write<I: std::ops::DerefMut>(w: &mut Wrapper<I>, x: u32, v: <I::Target as Read>::Item)
+where I::Target: Edit {
+    w.inner.set(x + w.offset, v)
+}
+""")
+        self.assertEqual([f["name"] for f in report["functions"] if f["todo"]], ["write"])
 
     def check_native(self, rust, oracle, count):
         report = self.translate(rust)

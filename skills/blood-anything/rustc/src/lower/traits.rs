@@ -1389,6 +1389,51 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(self.call_operation(e, tr, method, &all, capture))
     }
 
+    // The method uses a shared autoref of exactly one overloaded deref.
+    // Keep the view internal to this call and only let a Copy result escape.
+    pub(super) fn projected_deref_read(&self, e: &'tcx Expr<'tcx>) -> Option<(DefId, Ty<'tcx>)> {
+        let E::MethodCall(_, receiver, _, _) = e.kind else {
+            return None;
+        };
+        let tcx = self.tcx;
+        let method = self.check.type_dependent_def_id(e.hir_id)?;
+        let tr = tcx.trait_of_assoc(method)?;
+        if !tr.is_local() || tcx.generics_of(method).count() != 1 {
+            return None;
+        }
+        let [deref, borrow] = self.check.expr_adjustments(receiver) else {
+            return None;
+        };
+        use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
+        let ty::Ref(_, target, hir::Mutability::Not) = *borrow.target.kind() else {
+            return None;
+        };
+        let ty::Alias(_, alias) = target.kind() else {
+            return None;
+        };
+        let ty::AliasTyKind::Projection { def_id } = alias.kind else {
+            return None;
+        };
+        let output = self.check.raw.expr_ty(e);
+        let ty::Alias(_, result) = output.kind() else {
+            return None;
+        };
+        let ty::AliasTyKind::Projection { def_id: item } = result.kind else {
+            return None;
+        };
+        (matches!(deref.kind, Adjust::Deref(DerefAdjustKind::Overloaded(ref op)) if op.mutbl == hir::Mutability::Not)
+            && matches!(borrow.kind, Adjust::Borrow(_))
+            && deref.target == target
+            && tcx.lang_items().deref_trait() == Some(tcx.parent(def_id))
+            && alias.args.type_at(0) == self.check.raw.expr_ty(receiver)
+            && self.check.raw.node_args(e.hir_id).type_at(0) == target
+            && tcx.parent(item) == tr
+            && result.args.type_at(0) == target
+            && crate::types::projection_copy(tcx, item)
+            && NestedProjection::from_type(output).is_some()
+        ).then_some((tr, self.check.instantiate(target)))
+    }
+
     pub(super) fn call_operation(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -1762,14 +1807,33 @@ impl<'tcx> Lower<'_, 'tcx> {
         if self.overwritten_argument(args) {
             return Err("argument changed by a later argument".into());
         }
-        let compound_assign = tcx.item_name(method).as_str().ends_with("_assign");
         let mut lowered: Vec<Option<String>> = vec![None; args.len()];
+        let mut view_binding = None;
+        if site_override.is_none()
+            && let Some((reader, target)) = self.projected_deref_read(e)
+            && reader == tr
+        {
+            let view = self
+                .param_deref_witness(e, args[0])?
+                .ok_or("missing deref witness")?;
+            let name = self.unique_local(format!("baView{}", e.hir_id.local_id.as_u32()));
+            let target = self.ty(target)?;
+            view_binding = Some(format!("let {name}: view {target} = {view}"));
+            projection_implementor = Some(target);
+            lowered[0] = Some(name);
+        }
+        let compound_assign =
+            view_binding.is_none() && tcx.item_name(method).as_str().ends_with("_assign");
         let mut byte_buffer_args = Vec::new();
         if compound_assign && args.len() == 2 {
             lowered[1] = Some(self.direct_value(args[1])?);
             lowered[0] = Some(self.direct_value(args[0])?);
         } else {
-            for (index, arg) in args.iter().enumerate() {
+            for (index, arg) in args
+                .iter()
+                .enumerate()
+                .skip(usize::from(view_binding.is_some()))
+            {
                 let mut function_arg: &'tcx Expr<'tcx> = *arg;
                 while let E::Use(inner, _) | E::DropTemps(inner) = function_arg.kind {
                     function_arg = inner;
@@ -2275,6 +2339,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         } else {
             if self.program.types.borrowed(normalized_output)
+                && !(site_override.is_some()
+                    && tcx.lang_items().deref_trait() == Some(owner)
+                    && self
+                        .projected_deref_read(e)
+                        .is_some_and(|(_, target)| target == normalized_output.peel_refs()))
                 && !self.program.types.snapshot_ref(normalized_output)
                 && !self.program.types.snapshot_borrowed_output(normalized_output)
             {
@@ -2621,6 +2690,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 format!("{owner_name}.{name}({})", values.join(", "))
             };
+        if let Some(binding) = view_binding {
+            call = format!("{{ {binding}; {call} }}");
+        }
         if let Some((rhs, value)) = compound_rhs {
             call = format!("{{ let {rhs} = {value}; {call} }}");
         }

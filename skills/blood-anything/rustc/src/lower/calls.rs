@@ -9502,6 +9502,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         true
     }
 
+    fn deref_method(&self) -> Option<DefId> {
+        let tr = self.tcx.lang_items().deref_trait()?;
+        self.tcx
+            .associated_items(tr)
+            .in_definition_order()
+            .find(|item| item.is_method() && item.name().as_str() == "deref")
+            .map(|item| item.def_id)
+    }
+
     pub(super) fn param_deref_witness(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -9543,25 +9552,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(None);
         }
-        let Some(method) = tcx
-            .associated_items(deref_tr)
-            .in_definition_order()
-            .find(|item| item.name().as_str() == "deref")
-        else {
+        let Some(method) = self.deref_method() else {
             return Ok(None);
         };
         let self_ty = self.check.expr_ty(receiver).peel_refs();
         let args = tcx.mk_args(&[self_ty.into()]);
         let previous = self.suppress_deref_adjust_error;
         self.suppress_deref_adjust_error = true;
-        let code = self.call_operation_with_site(
-            e,
-            deref_tr,
-            method.def_id,
-            &[receiver],
-            false,
-            Some(args),
-        );
+        let code =
+            self.call_operation_with_site(e, deref_tr, method, &[receiver], false, Some(args));
         self.suppress_deref_adjust_error = previous;
         Ok(Some(code?))
     }
@@ -9879,6 +9878,37 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(code) = self.char_cursor_read(receiver, id, name)?
         {
             return Ok(code);
+        }
+        if let Some((tr, target)) = self.projected_deref_read(e) {
+            let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
+            if self.key.args.is_none() {
+                return self.call_operation(e, tr, id, &all, false);
+            }
+            // Once specialized, neither projection remains in the signature.
+            // Resolve the implicit Deref before invoking the concrete method.
+            let source = self.check.expr_ty(receiver);
+            let deref = self.deref_method().ok_or("missing Deref method")?;
+            let (reader, site) = self.resolved(id, self.check.node_args(e.hir_id));
+            let (access, access_site) = self.resolved(deref, tcx.mk_args(&[source.into()]));
+            if !reader.is_local()
+                || reader == id
+                || !access.is_local()
+                || !self.program.types.is_copy(target)
+            {
+                return Err("unproven specialized deref read".into());
+            }
+            let key = self.call_key(access, access_site)?;
+            let value =
+                self.invoke_instantiated(key, &[receiver], None, Some(access_site), None, None)?;
+            let key = self.call_key(reader, site)?;
+            return self.invoke_instantiated(
+                key,
+                &all,
+                None,
+                Some(site),
+                Some(&[&value]),
+                Some(e.span),
+            );
         }
         if let Some(witness) = self.param_deref_witness(e, receiver)? {
             // The method resolved on the deref target of a bounded parameter.
