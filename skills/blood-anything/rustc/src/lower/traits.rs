@@ -416,6 +416,51 @@ pub(super) fn iterator_try_fold_overridden<'tcx>(
     true
 }
 
+// Resolve <T as Outer<I>>::Assoc: From<I> against the declaration of
+// Outer. The source parameter can have another name and rustc index at
+// each call, so neither belongs in the shared witness signature.
+fn projection_from_parameter<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner: DefId,
+    target: Ty<'tcx>,
+    source: Ty<'tcx>,
+) -> Option<String> {
+    let ty::Alias(_, alias) = target.kind() else {
+        return None;
+    };
+    let ty::AliasTyKind::Projection { def_id } = alias.kind else {
+        return None;
+    };
+    if tcx.parent(def_id) != owner
+        || !tcx.generics_of(def_id).own_params.is_empty()
+        || !encodes_trait_type_parameters(tcx, owner)
+        || !matches!(source.kind(), ty::Param(_))
+        || source == alias.args.type_at(0)
+    {
+        return None;
+    }
+    let identity = ty::GenericArgs::identity_for_item(tcx, def_id);
+    let mut params = tcx
+        .explicit_item_bounds(def_id)
+        .iter_instantiated_copied(tcx, identity)
+        .filter_map(|clause| {
+            let bound = clause.skip_norm_wip().0.as_trait_clause()?.skip_binder();
+            if !tcx.is_diagnostic_item(rustc_span::sym::From, bound.def_id())
+                || !matches!(bound.self_ty().kind(),
+                    ty::Alias(_, ty) if ty.kind == alias.kind && ty.args == identity)
+            {
+                return None;
+            }
+            let ty::Param(param) = *bound.trait_ref.args.type_at(1).kind() else {
+                return None;
+            };
+            (param.index > 0 && alias.args.type_at(param.index as usize) == source)
+                .then(|| type_param_name(param.name, param.index))
+        });
+    let name = params.next()?;
+    params.next().is_none().then_some(name)
+}
+
 // The witness is shared by all uses of the outer trait. A caller-local
 // equality on its iterator cannot justify returning Option<Self> there.
 fn iterator_yields_owner<'tcx>(tcx: TyCtxt<'tcx>, iterator: Ty<'tcx>) -> bool {
@@ -1603,6 +1648,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             .find_map(|arg| arg.as_type())
             .map(|ty| ty.peel_refs());
         let identity = ty::GenericArgs::identity_for_item(tcx, method);
+        let projection_from = if tcx.is_diagnostic_item(rustc_span::sym::From, tr)
+            && let Some(target) = projection_type
+            && implementor == Some(target)
+        {
+            projection_from_parameter(tcx, owner, target, site.type_at(1))
+        } else {
+            None
+        };
         let formal_trait_parameter = |index: usize| {
             owner == tr
                 && encodes_trait_type_parameters(tcx, tr)
@@ -1979,7 +2032,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mut value = lowered[index].clone().unwrap();
             let self_input = implementor_is_contextual_self
                 && implementor.is_some_and(|implementor| ty.peel_refs() == implementor);
-            let mapped = if byte_buffer_input {
+            let mapped = if let Some(name) = &projection_from {
+                name.clone()
+            } else if byte_buffer_input {
                 "[Option<u8>]".into()
             } else if let Some(projection) = owner_projection(ty) {
                 projection
@@ -2400,7 +2455,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     |ty| {
                         let raw = ty;
                         let ty = ty.peel_refs();
-                        if let Some(text) = self.closure_operation_type(
+                        if let Some(name) = &projection_from {
+                            name.clone()
+                        } else if let Some(text) = self.closure_operation_type(
                             tr,
                             owner,
                             implementor,

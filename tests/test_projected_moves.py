@@ -694,6 +694,66 @@ test "the iterator yields the owner of its projection" {
 """
 
 
+PROJECTED_FROM = r"""
+pub trait Build<Marker, Input> {
+    type State: From<Input>;
+}
+pub fn start<T: Build<M, S>, S, M>(x: S) -> T::State { T::State::from(x) }
+pub fn relay<Src, Tag, Dst: Build<Tag, Src>>(x: Src) -> Dst::State {
+    start::<Dst, Src, Tag>(x)
+}
+pub struct Source { pub n: u32 }
+pub struct Token { pub n: u32 }
+pub struct State { pub left: u32 }
+impl From<Source> for State {
+    fn from(input: Source) -> Self { State { left: input.n + 1 } }
+}
+impl From<u32> for State {
+    fn from(input: u32) -> Self { State { left: input + 2 } }
+}
+impl Build<u8, Source> for Token { type State = State; }
+impl Build<u8, u32> for u32 { type State = State; }
+pub fn scalar(x: u32) -> State { start::<u32, u32, u8>(x) }
+pub fn other<T: Build<M, S>, S, M>(x: M) -> T::State
+where T::State: From<M> { T::State::from(x) }
+pub struct Guard { pub n: u32 }
+impl Drop for Guard { fn drop(&mut self) { panic!() } }
+impl From<Guard> for State {
+    fn from(input: Guard) -> Self { State { left: input.n } }
+}
+impl Build<u8, Guard> for u64 { type State = State; }
+pub fn drop_input(x: Guard) -> State { start::<u64, Guard, u8>(x) }
+pub fn again(x: u32) -> u32 { scalar(x).left + x }
+"""
+
+PROJECTED_FROM_ORACLE = """
+fn main() {
+    assert_eq!(start::<Token, Source, u8>(Source { n: 3 }).left, 4);
+    assert_eq!(relay::<Source, u8, Token>(Source { n: 4 }).left, 5);
+    assert_eq!(start::<u32, u32, u8>(3).left, 5);
+    assert_eq!(scalar(4).left, 6);
+    assert_eq!(again(4), 10);
+    assert!(std::panic::catch_unwind(|| drop_input(Guard { n: 4 })).is_err());
+}
+"""
+
+PROJECTED_FROM_DIRECT = """
+namespace baport
+impl BaTrait_Build<u8, Source, State> for Token {
+    fn state_from_Input(move arg0: Source) -> State { State_from(move arg0) }
+}
+test "consume the declared input even when caller indices differ" {
+    let a = start<State, Token, Source, u8>(move Source { n: 3 })
+    let b = relay<Source, u8, State, Token>(move Source { n: 4 })
+    assert a.left == 4
+    assert b.left == 5
+    assert start__u32_u32_u8(3).left == 5
+    assert scalar(4).left == 6
+    assert again(4) == 10
+}
+"""
+
+
 @unittest.skipUnless(
     shutil.which("rustup") and shutil.which("blood")
     and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
@@ -771,6 +831,12 @@ class ProjectedMoves(unittest.TestCase):
         self.assertIn("BaTrait_Drain.iter_next<T>(mut this.values)", generated)
         self.assertRegex(generated, r"// TODO borrowed_only_here .*uninferable static")
         self.assertRegex(generated, r"// TODO caller .*concrete trait witness")
+
+    def test_projected_from_uses_the_declared_trait_parameter(self):
+        generated = self.compare(PROJECTED_FROM, PROJECTED_FROM_ORACLE, PROJECTED_FROM_DIRECT, 1)
+        self.assertIn("fn state_from_Input(move arg0: Input) -> Self_State", generated)
+        self.assertRegex(generated, r"// TODO other .*generic trait operation argument")
+        self.assertRegex(generated, r"// TODO drop_input .*Guard")
 
     def test_borrow_mut_dispatches_once_and_keeps_the_subslice(self):
         generated = self.compare(LOANS, LOAN_ORACLE, LOAN_DIRECT, 1)
