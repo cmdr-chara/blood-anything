@@ -12585,7 +12585,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let [mid] = args
             && tcx.trait_of_assoc(id).is_none()
             && matches!(tcx.crate_name(id.krate).as_str(), "core" | "std" | "alloc")
-            && ty.is_str()
+            && (ty.is_str()
+                || ty
+                    .ty_adt_def()
+                    .is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::String)))
         {
             let suffix = e.hir_id.local_id.as_u32();
             let text = self.unique_local(format!("baSplitText{suffix}"));
