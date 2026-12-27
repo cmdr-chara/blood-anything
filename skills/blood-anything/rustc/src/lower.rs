@@ -13,6 +13,7 @@ mod iter;
 mod loan_operation;
 mod mir_inline;
 mod num_cast;
+mod slice_origin;
 mod text;
 mod thread_local;
 mod traits;
@@ -279,6 +280,8 @@ pub struct Lower<'a, 'tcx> {
     byte_cursors: HashMap<hir::HirId, ByteCursor>,
     byte_const_sources: HashMap<hir::HirId, (String, String)>,
     raw_byte_slices: HashMap<hir::HirId, RawByteSlice<'tcx>>,
+    chunk_starts: HashMap<hir::HirId, String>,
+    chunk_origins: HashMap<hir::HirId, slice_origin::ChunkOrigin<'tcx>>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     char_cursors: HashMap<hir::HirId, text::CharCursor>,
     text_splits: HashSet<hir::HirId>,
@@ -631,6 +634,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             byte_cursors,
             byte_const_sources: HashMap::new(),
             raw_byte_slices: HashMap::new(),
+            chunk_starts: HashMap::new(),
+            chunk_origins: HashMap::new(),
             lazy_iterators: HashMap::new(),
             char_cursors: HashMap::new(),
             text_splits: HashSet::new(),

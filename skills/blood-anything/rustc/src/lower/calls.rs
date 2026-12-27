@@ -9224,6 +9224,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if !self.chunk_origins.is_empty()
+            && let [base] = args
+            && let Some(offset) = self.chunk_offset(e, receiver, base)
+        {
+            return offset;
+        }
         let function = &self.program.functions[&self.key];
         if let Some(read) = self.program.types.optional_rc_member(self.check.raw, e) {
             let slot = format!("{}.{}", self.expr(read.base)?, read.name);

@@ -10,7 +10,7 @@ pub(super) struct ByteCursor {
     pub cursor: String,
 }
 
-fn inherent_raw_pointer_method(tcx: TyCtxt<'_>, method: DefId, name: &str) -> bool {
+pub(super) fn inherent_raw_pointer_method(tcx: TyCtxt<'_>, method: DefId, name: &str) -> bool {
     if tcx.item_name(method).as_str() != name {
         return false;
     }

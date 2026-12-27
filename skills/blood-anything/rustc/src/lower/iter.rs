@@ -1666,6 +1666,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     vec![format!("let {chunk} = {base}[{start}..{start} + {size}]")]
                 };
                 steps.extend(construction);
+                if op.as_str() == "chunks_exact" {
+                    self.chunk_starts.insert(x.hir_id, start);
+                }
                 let ordinal = item.clone();
                 *item = chunk;
                 let source = format!("0..{count}");
@@ -6304,6 +6307,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         self.hash_reduce = if order_free { 6 } else { 0 };
         let pipelined = self.pipeline(source, false, &mut setup, &mut steps, &mut item);
         self.hash_reduce = 0;
+        let chunk_source = source;
         let (source, _) = match pipelined {
             Ok(pipelined) => pipelined,
             Err(error) => {
@@ -6319,7 +6323,12 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         };
         self.seal_positions(&source, &mut steps);
         self.bind_pattern(field.pat, &item, &mut steps)?;
-        let mut body = self.labeled(head.hir_id, false, |this| this.expr(some.body))?;
+        if let Some(origin) = self.chunk_origin(head, chunk_source, field.pat) {
+            self.chunk_origins.insert(field.pat.hir_id, origin);
+        }
+        let body = self.labeled(head.hir_id, false, |this| this.expr(some.body));
+        self.chunk_origins.remove(&field.pat.hir_id);
+        let mut body = body?;
         if !steps.is_empty() {
             steps.push(body);
             body = block(&steps);
