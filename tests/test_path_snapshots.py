@@ -23,6 +23,15 @@ pub fn replace(c: &mut Cache, dir: PathBuf) -> PathBuf {
 pub fn view(dir: &PathBuf) -> &Path { dir }
 pub fn explicit(dir: &PathBuf) -> &Path { dir.as_path() }
 pub fn duplicate(dir: &Path) -> PathBuf { Path::to_path_buf(dir) }
+pub fn empty(calls: &mut u32) -> PathBuf { ({ *calls += 1; PathBuf::new })() }
+#[cfg(unix)]
+pub fn rooted<T>(dir: &Path, _: T) -> bool { dir.is_absolute() }
+#[cfg(unix)]
+pub fn rooted_wrapper(dir: &PathBuf) -> bool { rooted(dir, 0u8) }
+#[cfg(unix)]
+pub fn relative_path(dir: &PathBuf, calls: &mut u32) -> bool {
+    ({ *calls += 1; Path::is_relative })({ *calls *= 2; dir })
+}
 pub fn optional(dir: &Option<PathBuf>) -> Option<&Path> { dir.as_deref() }
 pub fn selected(dir: &PathBuf, calls: &mut u32) -> PathBuf {
     ({ *calls += 1; Path::to_path_buf })({ *calls *= 2; dir })
@@ -48,6 +57,7 @@ impl std::ops::Deref for Wrapped {
 }
 pub fn custom(p: &Wrapped) -> &Path { p }
 pub fn custom_copy(p: &Wrapped) -> PathBuf { p.to_path_buf() }
+pub fn custom_root(p: &Wrapped) -> bool { p.is_absolute() }
 """
 
 ORACLE = r"""
@@ -72,6 +82,9 @@ fn main() {
         let mut calls = 0;
         let picked = selected(&c.dir, &mut calls);
         println!("    assert calls == {calls}");
+        let blank = empty(&mut calls);
+        println!("    assert empty(mut calls).encoded.len() == {}",blank.as_os_str().len());
+        println!("    assert calls == {calls}");
         println!("    let owned = duplicate(before)");
         let owned = duplicate(&before);
         println!("    let present: Option<Ext_std__path__PathBuf> = .Some(c.dir.clone())");
@@ -91,6 +104,12 @@ fn main() {
         }
         #[cfg(unix)] {
             let decoded = lossy(&before);
+            let absolute = rooted_wrapper(&before);
+            println!("    assert rooted<u8>(before, 0u8) == {absolute}");
+            println!("    assert rooted__u8(before, 0u8) == {absolute}");
+            println!("    assert rooted_wrapper(c.dir) == {absolute}");
+            println!("    assert relative_path(c.dir, mut calls) == {}",relative_path(&before,&mut calls));
+            println!("    assert calls == {calls}");
             let borrowed = matches!(decoded, std::borrow::Cow::Borrowed(_));
             println!("    let decoded = lossy(before)");
             println!("    assert baCowStrIsBorrowed(decoded) == {borrowed}");
@@ -143,7 +162,7 @@ class PathSnapshots(unittest.TestCase):
             subprocess.run([*CLI, source, port], check=True, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
             todos = {f["name"]: f["todo"] for f in report["functions"]}
-            for name in ("mutable", "unproven", "custom", "custom_copy"):
+            for name in ("mutable", "unproven", "custom", "custom_copy", "custom_root"):
                 self.assertTrue(todos[name], name)
             for name in ("join", "joined", "relative"):
                 self.assertEqual(todos[name], None if os.name == "posix" else "join receiver", name)

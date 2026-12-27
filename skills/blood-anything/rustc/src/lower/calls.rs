@@ -296,7 +296,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if args.is_empty()
             && !id.is_local()
             && let Some(name) = self.tcx.opt_item_name(id)
-            && matches!(name.as_str(), "new" | "as_path" | "to_path_buf" | "exists" | "is_dir" | "is_file")
+            && matches!(name.as_str(), "new" | "as_path" | "to_path_buf" | "exists" | "is_dir" | "is_file" | "is_absolute" | "is_relative")
             && self.tcx.trait_of_assoc(id).is_none()
             && let Some(owner) = self.tcx.impl_of_assoc(id)
             && let Some(def) = self.tcx.type_of(owner).skip_binder().ty_adt_def()
@@ -311,6 +311,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             let source = self.check.expr_ty(receiver).peel_refs().ty_adt_def()?;
             if source != def && !crate::types::is_std_path_buf(self.tcx, source.did()) {
                 return Some(Err("custom Path coercion".into()));
+            }
+            if matches!(name.as_str(), "is_absolute" | "is_relative") {
+                if !self.tcx.sess.target.options.families.iter().any(|family| family == "unix") {
+                    return Some(Err("non-Unix path root".into()));
+                }
+                let held = self.unique_local("baRootPath".into());
+                let negate = if name.as_str() == "is_relative" { "!" } else { "" };
+                return Some(self.expr(receiver).map(|base| block(&[
+                    format!("let {held} = {base}"),
+                    format!("{negate}(!{held}.encoded.is_empty() && {held}.encoded[0] == 47u8)"),
+                ])));
             }
             if matches!(name.as_str(), "exists" | "is_dir" | "is_file") {
                 self.program.types.witness_declarations.borrow_mut().insert(
@@ -4347,6 +4358,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         if !id.is_local() {
+            if args.is_empty()
+                && tcx.def_kind(id) == DefKind::AssocFn
+                && tcx.item_name(id).as_str() == "new"
+                && tcx.trait_of_assoc(id).is_none()
+                && let Some(owner) = tcx.impl_of_assoc(id)
+                && let Some(def) = tcx.type_of(owner).skip_binder().ty_adt_def()
+                && crate::types::is_std_path_buf(tcx, def.did())
+                && self.check.expr_ty(e).ty_adt_def() == Some(def)
+            {
+                let dest = self.ty(self.check.expr_ty(e))?;
+                return Ok(format!("{dest} {{ encoded: [] }}"));
+            }
             if tcx.def_kind(id) == DefKind::Fn
                 && tcx.crate_name(id.krate).as_str() == "std"
                 && tcx.def_path_str(tcx.parent(id)) == "std::fs"

@@ -62,12 +62,73 @@ fn layout(call: &str, input: &Path, expected: &Path) -> String {
     body
 }
 
+fn absolute_paths(tests: &mut String) {
+    for (case, (path, cwd)) in [
+        ("", "/keep//"),
+        ("/", "/ignored"),
+        ("///a//b/", "/other"),
+        ("a//b/", "/base///"),
+        (".././file", "/"),
+        ("猫/λ", "/家"),
+        ("a\0b", ""),
+        (r"C:\folder", "/base"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expected = jfile::absolute(path, cwd);
+        writeln!(tests, "test \"absolute path {case}\" {{\n    assert absolute({path:?}, {cwd:?}) == {expected:?}\n}}").unwrap();
+    }
+}
+
+fn lot_headers(tests: &mut String) {
+    for (x, y) in [(0, 0), (-23, 17), (i32::MAX, -1)] {
+        let h = pz_world::LotHeader::new(x, y);
+        writeln!(
+            tests,
+            "test \"lot header {x} {y}\" {{\n    let h = map_files__LotHeader_new({x}, {y})"
+        )
+        .unwrap();
+        for (field, value) in [
+            ("cell_x", h.cell_x),
+            ("cell_y", h.cell_y),
+            ("width", h.width),
+            ("height", h.height),
+            ("min_level", h.min_level),
+            ("max_level", h.max_level),
+            ("version", h.version),
+        ] {
+            writeln!(tests, "    assert h.{field} == {value}").unwrap();
+        }
+        writeln!(tests, "    assert h.fixed2x == {}", h.fixed2x).unwrap();
+        writeln!(tests, "    assert h.map_files == {}", h.map_files).unwrap();
+        writeln!(tests, "    assert h.file_name == {:?}", h.file_name).unwrap();
+        writeln!(
+            tests,
+            "    assert h.tiles_used.len() == {}",
+            h.tiles_used.len()
+        )
+        .unwrap();
+        super::pz_bytes::check_items(
+            tests,
+            "h.absolute_file_path.encoded",
+            bytes(&h.absolute_file_path),
+        );
+        super::pz_bytes::check_items(tests, "h.adjacent_cells", &h.adjacent_cells);
+        let first = h.get_zombie_intensity(0);
+        assert!((1..1024).all(|i| h.get_zombie_intensity(i) == first));
+        writeln!(tests, "    for i in 0u64..1024u64 {{\n        assert map_files__LotHeader_get_zombie_intensity(h, i) == {first}\n    }}\n}}").unwrap();
+    }
+}
+
 fn examples(output: &Path) -> std::io::Result<()> {
     let mut audio = String::from("namespace ba_pz_audio\n");
     let mut world = String::from("namespace ba_pz_world\n");
     let mut render = String::from("namespace ba_pz_render\n");
     let mut paths = String::from("namespace ba_pz_fs\n");
     let mut saves = String::from("namespace ba_pz_lua_api\n");
+    absolute_paths(&mut paths);
+    lot_headers(&mut world);
 
     let game = Path::new("game");
     let media = game.join("media");
