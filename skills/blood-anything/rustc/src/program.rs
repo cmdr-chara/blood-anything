@@ -14,6 +14,7 @@ use rustc_span::kw;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod direct_result;
+mod field_slice;
 mod unsafe_bytes;
 pub(crate) mod unsafe_outparams;
 pub(crate) mod unsafe_utf8;
@@ -113,6 +114,7 @@ pub struct LoanProjection<'tcx> {
 #[derive(Default)]
 pub struct Function<'tcx> {
     pub name: String,
+    pub field_slice: Option<field_slice::FieldSlice<'tcx>>,
     // A direct constructor can return one fully represented variant even
     // when other variants have opaque owners. This is an output-only ABI.
     pub output_constructor: Option<hir::HirId>,
@@ -2499,7 +2501,11 @@ impl<'tcx> Function<'tcx> {
         } else {
             Some(ty::TypingEnv::post_analysis(tcx, id))
         });
-        let sig = normalized_signature(tcx, key)?;
+        let mut sig = normalized_signature(tcx, key)?;
+        self.field_slice = field_slice::prove(types, key);
+        if let Some(view) = &self.field_slice {
+            sig = normalized_signature(tcx, Key { args: Some(view.args), ..key })?;
+        }
         let unsafe_outparams = if key.args.is_none() {
             types.unsafe_outparams.get(&id).cloned().unwrap_or_default()
         } else {
@@ -2577,6 +2583,9 @@ impl<'tcx> Function<'tcx> {
         let whole = |index| whole_parameter(sig, index);
         for i in 0..generics.count() {
             let param = generics.param_at(i, tcx);
+            if self.field_slice.as_ref().is_some_and(|view| view.container == i) {
+                continue;
+            }
             match param.kind {
                 ty::GenericParamDefKind::Type { .. } if key.args.is_some() => (),
                 ty::GenericParamDefKind::Type { .. }
@@ -3116,6 +3125,11 @@ impl<'tcx> Function<'tcx> {
             self.params.push((name, "BaLocation".into()));
         }
         let mut output = sig.output();
+        if let Some(view) = &self.field_slice {
+            self.shared_view_input = Some(0);
+            self.output = view.output_type(types, output)?;
+            return Ok(());
+        }
         if types.static_handle(output).is_some() {
             self.output = types.blood(output)?;
             return Ok(());

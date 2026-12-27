@@ -1334,7 +1334,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 snapshot = args.get(param.index as usize).and_then(|arg| arg.as_type());
             }
-            if crate::types::mutable_view(self.tcx, output) || crate::types::mutable_unit(output) {
+            // A proven Vec field projection remains a slice of its lender
+            // even after specialization. Arrays still take the generic path.
+            if (crate::types::mutable_view(self.tcx, output) || crate::types::mutable_unit(output))
+                && self.program.functions.get(&Key::original(target))
+                    .and_then(|f| f.field_slice.as_ref())
+                    .and_then(|view| view.element(&self.program.types, args))
+                    .is_none()
+            {
                 return Ok(Key::original(target));
             }
         }
@@ -3013,7 +3020,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         });
         let name = read_name.as_ref().unwrap_or(&function.name);
         let mut generic_suffix = String::new();
-        if key.args.is_none()
+        if key.args.is_none() && let Some(view) = &function.field_slice {
+            let element = instantiation
+                .and_then(|args| view.element(&self.program.types, args))
+                .ok_or("unproven slice container")?;
+            generic_suffix = format!("<{}>", self.ty(element)?);
+        } else if key.args.is_none()
             && !function.generics.is_empty()
             && let Some(instantiation) = instantiation
         {
@@ -10440,6 +10452,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             if output_element.is_some()
                 && slice_element(ty).is_some_and(|element| Some(element) == output_element)
             {
+                if self.program.functions[&self.key].field_slice.as_ref()
+                    .is_some_and(|view| view.borrow == e.hir_id)
+                {
+                    return Ok(format!("{}[..]", self.expr(receiver)?));
+                }
                 return self.expr(receiver);
             }
         }

@@ -615,7 +615,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             check: Checked {
                 raw: tcx.typeck(id.expect_local()),
                 tcx,
-                args: key.args,
+                args: key.args.or_else(|| {
+                    program.functions[&key].field_slice.as_ref().map(|view| view.args)
+                }),
             },
             effects: program.functions[&key].effects.clone(),
             bindings,
@@ -716,7 +718,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     fn constructor_name(&self, expr: &Expr<'tcx>) -> Code {
         let function = &self.program.functions[&self.key];
-        if function.output_constructor == Some(expr.hir_id) {
+        if function.output_constructor == Some(expr.hir_id)
+            || function.field_slice.as_ref().is_some_and(|view| view.constructor == Some(expr.hir_id))
+        {
             return Ok(function.output.clone());
         }
         self.constructor_ty(self.check.expr_ty(expr))
@@ -8369,7 +8373,18 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     let mut line = if let Some(else_block) = local.els {
                         format!("let {pat} = {value} else {}", self.statements(else_block)?)
                     } else {
-                        let local_ty = if self.program.types.is_partial_view(ty) {
+                        // Preserve a returned slice holder as a live view. A
+                        // snapshot type would detach writes from the lender.
+                        let local_ty = if let Some(init) = local.init
+                            && let E::MethodCall(..) = init.kind
+                            && let Some(target) = self.check.type_dependent_def_id(init.hir_id)
+                            && let Some(function) = self.program.functions.get(&Key::original(target))
+                            && let Some(view) = &function.field_slice
+                            && view.constructor.is_some()
+                            && view.element(&self.program.types, self.check.node_args(init.hir_id)).is_some()
+                        {
+                            view.output_type(&self.program.types, ty)?
+                        } else if self.program.types.is_partial_view(ty) {
                             self.program.types.partial_view_type(ty)?
                         } else {
                             self.program.types.signature_type(ty)?
@@ -11469,6 +11484,10 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         ".None".into()
                     } else if wide_int(self.check.expr_ty(field.expr)) {
                         self.direct_value(field.expr)?
+                    } else if self.program.functions[&self.key].field_slice.as_ref()
+                        .is_some_and(|view| view.borrow == field.expr.hir_id)
+                    {
+                        self.expr(field.expr)?
                     } else if self.constructor_param_slice(ty, field)
                         && crate::types::shared_slice_through_refs(
                             self.check.expr_ty_adjusted(field.expr),
