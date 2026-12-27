@@ -2968,6 +2968,12 @@ impl<'tcx> Function<'tcx> {
                     inputs.get(index).is_some_and(|(mode, _)| *mode == "mut ")
                 })
             });
+        let display_adapter = self.display_fmt && operation.result == "str";
+        let arity_matches = if display_adapter {
+            self.params.len() == operation.arg_count + 1
+        } else {
+            self.params.len() == operation.arg_count
+        };
         self.todo.is_none()
             && !self.erased_borrows
             && self.output_constructor.is_none()
@@ -2976,7 +2982,7 @@ impl<'tcx> Function<'tcx> {
             && self.any_type_id.is_none()
             && self.static_object.is_none()
             && self.effects.needs.is_empty()
-            && self.params.len() == operation.arg_count
+            && arity_matches
             && error_matches
             && mutable_compatible
     }
@@ -9257,10 +9263,19 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 let mut byte_prologues = Vec::new();
                 let mut byte_writebacks = Vec::new();
                 let operation_inputs = operation_input_parts(&operation.declaration);
+                let display_adapter = function.display_fmt && operation.result == "str";
                 for (index, (param, ty)) in function.params.iter().enumerate() {
+                    if display_adapter && index == 1 {
+                        continue;
+                    }
+                    let operation_index = if display_adapter && index > 1 {
+                        index - 1
+                    } else {
+                        index
+                    };
                     let operation_input = operation_inputs
                         .as_ref()
-                        .and_then(|inputs| inputs.get(index));
+                        .and_then(|inputs| inputs.get(operation_index));
                     let operation_move = operation_input.is_some_and(|(mode, _)| *mode == "move ");
                     let operation_mut = operation_input.is_some_and(|(mode, _)| *mode == "mut ");
                     let mode = if operation_mut || function.effects.mutable.contains(&index) {

@@ -2423,15 +2423,36 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         use rustc_middle::traits::ObligationCause;
         use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
 
-        if self.tcx().generics_of(owner).count() != 1 {
+        let generics = self.tcx().generics_of(owner);
+        if generics
+            .own_params
+            .iter()
+            .filter(|param| matches!(param.kind, ty::GenericParamDefKind::Type { .. }))
+            .count()
+            != 1
+            || generics
+                .own_params
+                .iter()
+                .any(|param| matches!(param.kind, ty::GenericParamDefKind::Const { .. }))
+        {
             return false;
+        }
+        let mut args: Vec<ty::GenericArg<'tcx>> = Vec::new();
+        for param in &generics.own_params {
+            match param.kind {
+                ty::GenericParamDefKind::Type { .. } => args.push(actual.into()),
+                ty::GenericParamDefKind::Lifetime => {
+                    args.push(self.tcx().lifetimes.re_erased.into())
+                }
+                ty::GenericParamDefKind::Const { .. } => return false,
+            }
         }
         let infcx = self.tcx().infer_ctxt().build(ty::TypingMode::PostAnalysis);
         let obligation = Obligation::new(
             self.tcx(),
             ObligationCause::dummy(),
             self.tcx().param_env(self.lower.id),
-            ty::TraitRef::new(self.tcx(), owner, [actual]),
+            ty::TraitRef::new(self.tcx(), owner, args),
         );
         infcx.predicate_must_hold_modulo_regions(&obligation)
     }
@@ -2450,13 +2471,26 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             return Ok(None);
         };
         // Only a plain Self instantiation is representable without the HIR
-        // call-site type argument recovery. This still covers the standard
-        // projection traits and pixel-like associated-type traits.
-        if method_args.len() != 1 {
+        // call-site type argument recovery. Erased trait-object lifetimes do
+        // not affect the data representation of the single fmt protocol
+        // receiver, so those calls may carry additional region arguments.
+        let fmt_protocol = self.fmt_signature(method).is_some();
+        let mut type_args = method_args.types();
+        let Some(first_type) = type_args.next() else {
+            return Ok(None);
+        };
+        if type_args.next().is_some()
+            || method_args.iter().any(|arg| arg.as_const().is_some())
+            || (!fmt_protocol && method_args.len() != 1)
+        {
             return Ok(None);
         }
-        let implementor_ty = self.normalize_ty(method_args.type_at(0));
-        let method_args = self.tcx().mk_args(&[implementor_ty.into()]);
+        let implementor_ty = self.normalize_ty(first_type);
+        let operation_args = if fmt_protocol {
+            method_args
+        } else {
+            self.tcx().mk_args(&[implementor_ty.into()])
+        };
         // A Rust predicate alone does not ensure a matching Blood
         // operation, e.g. the built-in Ord bound carries no synthetic impl.
         let hidden_param_bound = matches!(implementor_ty.kind(), ty::Param(param)
@@ -2483,6 +2517,11 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         {
             let peeled = implementor_ty.peel_refs();
             let direct = if peeled.is_slice() {
+                Some(inputs[0].text.clone())
+            } else if peeled
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx().is_lang_item(def.did(), LangItem::String))
+            {
                 Some(inputs[0].text.clone())
             } else if peeled.ty_adt_def().is_some_and(|def| {
                 self.tcx().is_diagnostic_item(rustc_span::sym::Vec, def.did())
@@ -2519,7 +2558,10 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         let identity_sig = self
             .tcx()
             .instantiate_bound_regions_with_erased(identity_raw.skip_normalization());
-        let raw_sig = self.tcx().fn_sig(method).instantiate(self.tcx(), method_args);
+        let raw_sig = self
+            .tcx()
+            .fn_sig(method)
+            .instantiate(self.tcx(), operation_args);
         let sig = self
             .tcx()
             .instantiate_bound_regions_with_erased(raw_sig.skip_normalization());
@@ -2527,6 +2569,66 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             || sig.inputs().iter().any(|input| input.is_raw_ptr())
         {
             return Ok(None);
+        }
+        let render_ty = |ty: Ty<'tcx>| {
+            self.lower
+                .program
+                .types
+                .in_trait(owner, |types| types.signature_type(ty))
+                .map(|mapped| super::traits::replace_type_token(&mapped, "BaSelf", "Self"))
+                .map_err(|error| format!("trait operation type {ty}: {error}"))
+        };
+        // A fmt protocol method invoked inside an append-only formatter is
+        // exactly the text it would write. The formatter object itself has
+        // no representable state in Blood, so expose only the shared receiver
+        // as the trait operation input. The witness adapter is limited to
+        // implementations already proved to be infallible append-only fmt
+        // bodies, which prevents custom formatter-state observations from
+        // being erased.
+        if fmt_protocol
+            && inputs.len() == 2
+            && inputs[1].text == "()"
+        {
+            if !implementor_ty.has_non_region_param() {
+                let env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
+                if let Ok(Some(instance)) = ty::Instance::try_resolve(
+                    self.tcx(),
+                    env,
+                    method,
+                    operation_args,
+                ) && let Ok(text) = self.eval_single_write_fmt(instance, &inputs[0])
+                {
+                    return Ok(Some(MirValue {
+                        text,
+                        ty: self.tcx().types.str_,
+                        shape: MirShape::FormattedText,
+                    }));
+                }
+            }
+            let receiver_ty = render_ty(identity_sig.inputs()[0])?;
+            let method_name = self.tcx().item_name(method).as_str().to_owned();
+            self.lower.operations.push(Operation {
+                owner,
+                method,
+                name: method_name.clone(),
+                declaration: format!("fn {method_name}(arg0: {receiver_ty}) -> str"),
+                result: "str".into(),
+                arg_count: 1,
+                fallible: false,
+                error_value: false,
+                constant: false,
+                projection: None,
+                method_types: Vec::new(),
+                concrete_witness: false,
+                nested_witness: None,
+                byte_buffer_args: Vec::new(),
+            });
+            let owner_name = trait_name(self.tcx(), owner);
+            return Ok(Some(MirValue {
+                text: format!("{owner_name}.{method_name}({})", inputs[0].text),
+                ty: self.tcx().types.str_,
+                shape: MirShape::FormattedText,
+            }));
         }
         if inputs.is_empty() && sig.output() == implementor_ty
             && let ty::Alias(_, alias) = implementor_ty.kind()
@@ -2572,7 +2674,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                 fallible: false,
                 error_value: false,
                 constant: false,
-                projection: Some((item, method_args)),
+                projection: Some((item, operation_args)),
                 method_types: Vec::new(),
                 concrete_witness: false,
                 nested_witness: None,
@@ -2602,20 +2704,17 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         if matches!(sig.output().kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
             return Ok(None);
         }
-        let render_ty = |ty: Ty<'tcx>| {
-            self.lower
-                .program
-                .types
-                .in_trait(owner, |types| types.signature_type(ty))
-                .map(|mapped| super::traits::replace_type_token(&mapped, "BaSelf", "Self"))
-                .map_err(|error| format!("trait operation type {ty}: {error}"))
-        };
         let mut params = Vec::new();
         for (index, input) in identity_sig.inputs().iter().enumerate() {
             let mode = if mutable_inputs.contains(&index) { "mut " } else { "" };
-            params.push(format!("{mode}arg{index}: {}", render_ty(*input)?));
+            let Ok(rendered) = render_ty(*input) else {
+                return Ok(None);
+            };
+            params.push(format!("{mode}arg{index}: {rendered}"));
         }
-        let result = render_ty(identity_sig.output())?;
+        let Ok(result) = render_ty(identity_sig.output()) else {
+            return Ok(None);
+        };
         let method_symbol = self.tcx().item_name(method);
         let method_name = method_symbol.as_str();
         if method_name == "clone" && !self.tcx().is_lang_item(owner, LangItem::Clone) {
@@ -7056,14 +7155,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         // A local formatter adapter with an unrepresentable dyn parameter
         // can be specialized at a direct call with inert, closed inputs.
         // Only return an actual translated consumer of the resulting text.
-        let local_variant = if id.is_local() {
-            let [variant, description] = hir_args else { return Ok(None) };
-            if recovered_inputs[1].1.is_none()
-                || !matches!(description.kind, E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, text)
-                     if matches!(text.kind, E::Lit(lit) if matches!(lit.node, LitKind::Str(..))))
-            {
-                return Ok(None);
-            }
+        let local_variant = if id.is_local()
+            && let [variant, description] = hir_args
+            && recovered_inputs[1].1.is_some()
+            && matches!(description.kind, E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, text)
+                 if matches!(text.kind, E::Lit(lit) if matches!(lit.node, LitKind::Str(..))))
+        {
             self.unit_constructor(variant)
         } else {
             None
@@ -7101,17 +7198,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if matches!(path.res, Res::Local(_)))
         };
         if mutable_input_count > 1
-            || input_types.iter().zip(hir_args).any(|(input, arg)| match input.kind() {
-                _ if shared_local(*input, arg) => false,
-                ty::Ref(_, _, hir::Mutability::Mut) => false,
-                ty::Ref(_, _, hir::Mutability::Not) => !self.program.types.snapshot_ref(*input),
-                _ if input.has_escaping_bound_vars() => true,
-                _ => {
-                    !self.program.types.is_copy(*input)
-                        && !self.program.types.cloneable_data(*input)
-                        && !self.mir_partial_view_mirror(*input)
-                }
-            })
+            || input_types
+                .iter()
+                .zip(&recovered_inputs)
+                .zip(hir_args)
+                .any(|((input, (_, recovered)), arg)| match input.kind() {
+                    // The erased value was reached through a shared borrow before
+                    // the unsize coercion. It is an input to the implementation
+                    // selected for the object, not a move of the implementor.
+                    _ if recovered.is_some() => false,
+                    _ if shared_local(*input, arg) => false,
+                    ty::Ref(_, _, hir::Mutability::Mut) => false,
+                    ty::Ref(_, _, hir::Mutability::Not) => !self.program.types.snapshot_ref(*input),
+                    _ if input.has_escaping_bound_vars() => true,
+                    _ => {
+                        !self.program.types.is_copy(*input)
+                            && !self.program.types.cloneable_data(*input)
+                            && !self.mir_partial_view_mirror(*input)
+                    }
+                })
         {
             return Ok(None);
         }
@@ -7148,12 +7253,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             mutable_targets[index] = Some((place, setup));
         }
+        let erased_input = recovered_inputs.iter().any(|(_, recovered)| recovered.is_some());
+        let snapshot_shared = |input: Ty<'tcx>| {
+            erased_input && matches!(input.kind(), ty::Ref(_, _, hir::Mutability::Not))
+        };
         let suffix = e.hir_id.local_id.as_u32();
         let mut names = Vec::new();
         let mut env = HashMap::new();
         for (index, arg) in hir_args.iter().enumerate() {
             let input_ty = input_types[index];
-            let name = if shared_local(input_ty, arg) {
+            let name = if shared_local(input_ty, arg) && !snapshot_shared(input_ty) {
                 self.expr(arg)?
             } else {
                 self.unique_local(format!("baMirArg{suffix}_{index}"))
@@ -7278,7 +7387,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut lines = Vec::new();
         for (index, arg) in hir_args.iter().enumerate() {
             let input_ty = input_types[index];
-            if shared_local(input_ty, arg) {
+            if shared_local(input_ty, arg) && !snapshot_shared(input_ty) {
                 continue;
             }
             let name = &names[index];
@@ -7293,6 +7402,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 Some(_) => "()".into(),
                 None => self.expr(arg)?,
+            };
+            let value = if snapshot_shared(input_ty) {
+                format!("({value}).clone()")
+            } else {
+                value
             };
             // A borrowed input cannot bind a composite expression directly:
             // the owner inside the block would die at the block end. Rust

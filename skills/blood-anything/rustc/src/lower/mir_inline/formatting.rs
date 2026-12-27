@@ -17,9 +17,27 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         methods.next().is_none().then_some(method)
     }
 
-    fn fmt_signature(&self, method: DefId) -> Option<DefId> {
+    pub(super) fn fmt_signature(&self, method: DefId) -> Option<DefId> {
         let tcx = self.tcx();
-        if tcx.generics_of(method).count() != 1 {
+        let owner = tcx.trait_of_assoc(method)?;
+        let owner_data = tcx.generics_of(owner);
+        if owner_data
+            .own_params
+            .iter()
+            .filter(|param| matches!(param.kind, ty::GenericParamDefKind::Type { .. }))
+            .count()
+            != 1
+            || owner_data
+                .own_params
+                .iter()
+                .any(|param| matches!(param.kind, ty::GenericParamDefKind::Const { .. }))
+            || tcx.generics_of(method).own_params.iter().any(|param| {
+                matches!(
+                    param.kind,
+                    ty::GenericParamDefKind::Type { .. } | ty::GenericParamDefKind::Const { .. }
+                )
+            })
+        {
             return None;
         }
         let sig = tcx.instantiate_bound_regions_with_erased(
@@ -71,7 +89,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         let method = self
             .fmt_protocol_method(trait_id)
             .ok_or("fmt protocol method")?;
-        let env = ty::TypingEnv::fully_monomorphized();
+        let env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
         ty::Instance::try_resolve(
             self.tcx(),
             env,
@@ -315,7 +333,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     // discriminant can select a branch or a delegated Display impl. The
     // resulting text is the exact byte content that would have been appended
     // to the string formatter.
-    fn eval_single_write_fmt(
+    pub(super) fn eval_single_write_fmt(
         &mut self,
         instance: ty::Instance<'tcx>,
         receiver: &MirValue<'tcx>,

@@ -2308,6 +2308,38 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    fn reused_snapshot_match_scrutinee(
+        &self,
+        head: &'tcx Expr<'tcx>,
+        arms: &'tcx [hir::Arm<'tcx>],
+    ) -> bool {
+        let E::Path(hir::QPath::Resolved(_, path)) = head.kind else {
+            return false;
+        };
+        let Res::Local(key) = path.res else {
+            return false;
+        };
+        let head_ty = self.check.expr_ty_adjusted(head);
+        if head_ty.is_ref()
+            || self.program.types.is_copy(head_ty)
+            || !self.program.types.snapshot_cloneable_data(head_ty)
+        {
+            return false;
+        }
+        arms.iter().any(|arm| {
+            let mut scan = KeyUseScan {
+                check: &self.check,
+                key,
+                found: false,
+            };
+            intravisit::Visitor::visit_expr(&mut scan, arm.body);
+            if let Some(guard) = arm.guard {
+                intravisit::Visitor::visit_expr(&mut scan, guard);
+            }
+            scan.found
+        })
+    }
+
     fn pattern_unused_in_arm(&self, pat: &Pat<'tcx>, arm: &hir::Arm<'tcx>) -> bool {
         let PatKind::Binding(_, key, _, None) = pat.kind else {
             return false;
@@ -12803,7 +12835,17 @@ let {pair} = {value}[{at}].clone()
                 } else if let Some((_, _, _, subject)) = &loan_match {
                     subject.clone()
                 } else {
-                    self.value(head)?
+                    let code = self.value(head)?;
+                    if self.reused_snapshot_match_scrutinee(head, arms) {
+                        // Matching an owned value moves it in Rust. Snapshot
+                        // data has no destructor or interior mutability, so a
+                        // structural copy preserves that behavior while still
+                        // leaving the original available to fallback arms that
+                        // inspect it after non-moving patterns.
+                        format!("({code}).clone()")
+                    } else {
+                        code
+                    }
                 };
                 if !result
                     && let [guarded, fallback] = arms

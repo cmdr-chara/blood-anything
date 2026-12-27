@@ -1,0 +1,244 @@
+"""serde_json visitors recovered through dyn Expected format real error text."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills/blood-anything"
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
+JSON_ROOT = Path(os.environ.get("BLOOD_ANYTHING_SERDE_JSON", ROOT.parent / "clones/json"))
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+PROBE = r'''
+
+/// Probe.
+pub fn ba_probe_bool_ref(value: &Value) -> Result<bool, Error> {
+    value.deserialize_bool(BaProbeBoolVisitor)
+}
+/// Probe.
+pub fn ba_probe_bool_owned(value: Value) -> Result<bool, Error> {
+    value.deserialize_bool(BaProbeBoolVisitor)
+}
+/// Probe.
+pub fn ba_probe_i8_ref(value: &Value) -> Result<i8, Error> {
+    value.deserialize_i8(BaProbeI8Visitor)
+}
+/// Probe.
+pub fn ba_probe_string_owned(value: Value) -> Result<String, Error> {
+    value.deserialize_string(BaProbeStringVisitor)
+}
+/// Probe.
+pub fn ba_probe_key_bool(key: &'static str) -> Result<bool, Error> {
+    let de = MapKeyDeserializer { key: Cow::Borrowed(key) };
+    de.deserialize_bool(BaProbeBoolVisitor)
+}
+
+/// Probe.
+pub struct BaProbeBoolVisitor;
+impl<'de> Visitor<'de> for BaProbeBoolVisitor {
+    type Value = bool;
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("bool witness")
+    }
+    fn visit_bool<E>(self, value: bool) -> Result<bool, E> {
+        Ok(value)
+    }
+}
+
+/// Probe.
+pub struct BaProbeI8Visitor;
+impl<'de> Visitor<'de> for BaProbeI8Visitor {
+    type Value = i8;
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("i8 witness")
+    }
+    fn visit_i64<E>(self, value: i64) -> Result<i8, E> {
+        Ok(value as i8)
+    }
+    fn visit_u64<E>(self, value: u64) -> Result<i8, E> {
+        Ok(value as i8)
+    }
+    fn visit_f64<E>(self, _value: f64) -> Result<i8, E> {
+        Ok(0)
+    }
+}
+
+/// Probe.
+pub struct BaProbeStringVisitor;
+impl<'de> Visitor<'de> for BaProbeStringVisitor {
+    type Value = String;
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("string witness")
+    }
+    fn visit_string<E>(self, value: String) -> Result<String, E> {
+        Ok(value)
+    }
+}
+'''
+
+REEXPORT = "\npub use self::de::{ba_probe_bool_owned, ba_probe_bool_ref, ba_probe_i8_ref, ba_probe_key_bool, ba_probe_string_owned};\n"
+
+ORACLE = r'''
+use serde_json::Value;
+use serde_json::value::{ba_probe_bool_owned, ba_probe_bool_ref, ba_probe_i8_ref, ba_probe_key_bool, ba_probe_string_owned};
+fn show<T: std::fmt::Debug>(label: &str, r: Result<T, serde_json::Error>) {
+    match r {
+        Ok(v) => println!("{label}: ok {v:?}"),
+        Err(e) => println!("{label}: err {} line {} col {}", e, e.line(), e.column()),
+    }
+}
+fn main() {
+    show("bool_ref_true", ba_probe_bool_ref(&Value::Bool(true)));
+    show("bool_ref_null", ba_probe_bool_ref(&Value::Null));
+    show("bool_owned_false", ba_probe_bool_owned(Value::Bool(false)));
+    show("bool_owned_str", ba_probe_bool_owned(Value::String("abc".into())));
+    show("i8_ref_num", ba_probe_i8_ref(&Value::from(7i64)));
+    show("i8_ref_bool", ba_probe_i8_ref(&Value::Bool(true)));
+    show("string_owned", ba_probe_string_owned(Value::String("abc".into())));
+    show("string_owned_bool", ba_probe_string_owned(Value::Bool(false)));
+    show("key_bool_true", ba_probe_key_bool("true"));
+    show("key_bool_false", ba_probe_key_bool("false"));
+    show("key_bool_x", ba_probe_key_bool("x"));
+}
+'''
+
+
+def installed():
+    if not shutil.which("rustup") or not shutil.which("blood") or not shutil.which("cargo"):
+        return False
+    return TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True)
+
+
+@unittest.skipUnless(
+    (JSON_ROOT / "Cargo.toml").exists() and installed(),
+    "requires serde_json, Blood, cargo and the pinned rustc-dev nightly",
+)
+class JsonExpectedDynamic(unittest.TestCase):
+    def test_dyn_expected_recovers_concrete_visitor_error_text(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "serde_json"
+            shutil.copytree(
+                JSON_ROOT,
+                source,
+                ignore=shutil.ignore_patterns("target", ".git"),
+                symlinks=True,
+            )
+            de = source / "src/value/de.rs"
+            de.write_text(de.read_text() + PROBE)
+            value_mod = source / "src/value/mod.rs"
+            value_mod.write_text(value_mod.read_text() + REEXPORT)
+
+            oracle_crate = root / "oracle"
+            (oracle_crate / "src").mkdir(parents=True)
+            (oracle_crate / "Cargo.toml").write_text(
+                '[package]\nname="jsonexpectedoracle"\nversion="0.1.0"\nedition="2021"\n'
+                '[dependencies]\nserde_json={path="' + str(source) + '"}\n'
+            )
+            (oracle_crate / "src/main.rs").write_text(ORACLE)
+            oracle_output = subprocess.check_output(
+                ["cargo", f"+{TOOLCHAIN}", "run", "--quiet"], cwd=oracle_crate, text=True
+            ).splitlines()
+            self.assertEqual(len(oracle_output), 11)
+            oracle = {}
+            for line in oracle_output:
+                label, result = line.split(": ", 1)
+                oracle[label] = result
+            self.assertEqual(oracle["bool_ref_true"], "ok true")
+            self.assertEqual(oracle["i8_ref_num"], "ok 7")
+            self.assertEqual(
+                oracle["key_bool_x"],
+                'err invalid type: string "x", expected bool witness line 0 col 0',
+            )
+
+            port = root / "port"
+            translated = subprocess.run(
+                [*CLI, source / "Cargo.toml", port], text=True, capture_output=True
+            )
+            self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {f["name"]: f for f in report["functions"]}
+            for name in [
+                "ba_probe_bool_ref",
+                "ba_probe_bool_owned",
+                "ba_probe_i8_ref",
+                "ba_probe_string_owned",
+                "ba_probe_key_bool",
+            ]:
+                self.assertIsNone(functions[name]["todo"], name)
+            instances = {f["name"]: f for f in report["instances"]}
+            for name in [
+                "__de_value__Value_deserialize_bool__value__de__BaProbeBoolVisitor",
+                "value__Value_deserialize_bool__value__de__BaProbeBoolVisitor",
+                "__de_value__Value_deserialize_i8__value__de__BaProbeI8Visitor",
+                "value__Value_deserialize_string__value__de__BaProbeStringVisitor",
+                "value__de__MapKeyDeserializer__de__deserialize_bool__value__de__BaProbeBoolVisitor",
+            ]:
+                self.assertIsNone(instances[name]["todo"], name)
+            generated = (port / "port.blood").read_text()
+            self.assertIn("value__de__BaProbeBoolVisitor_expecting", generated)
+
+            def error_text(call):
+                return (
+                    "match (try " + call + ") { .Ok(_) => { assert false }, .Err(e) => "
+                    "error__Error_fmt(e.value) }"
+                )
+
+            lines = [
+                "namespace baport",
+                "",
+                'test "expected dynamic visitors" {',
+                "    assert (ba_probe_bool_ref(Value.Bool { field0: true }))? == true",
+                "    assert (ba_probe_bool_owned(move Value.Bool { field0: false }))? == false",
+                "    assert (ba_probe_i8_ref(value__Value_from_4(7i64)))? == 7i8",
+                '    assert (ba_probe_string_owned(move Value.String { field0: "abc" }))? == "abc"',
+                '    assert (ba_probe_key_bool("true"))? == true',
+                '    assert (ba_probe_key_bool("false"))? == false',
+                "    assert (__de_value__Value_deserialize_bool__value__de__BaProbeBoolVisitor(Value.Bool { field0: true }, move BaProbeBoolVisitor {}))? == true",
+                "    assert (value__Value_deserialize_bool__value__de__BaProbeBoolVisitor(move Value.Bool { field0: false }, move BaProbeBoolVisitor {}))? == false",
+                '    assert (value__Value_deserialize_string__value__de__BaProbeStringVisitor(move Value.String { field0: "abc" }, move BaProbeStringVisitor {}))? == "abc"',
+                '    let keyde = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "true" } }',
+                "    assert (value__de__MapKeyDeserializer__de__deserialize_bool__value__de__BaProbeBoolVisitor(move keyde, move BaProbeBoolVisitor {}))? == true",
+            ]
+            errors = [
+                ("ba_probe_bool_ref(Value.Null)", oracle["bool_ref_null"]),
+                ('ba_probe_bool_owned(move Value.String { field0: "abc" })', oracle["bool_owned_str"]),
+                ("ba_probe_i8_ref(Value.Bool { field0: true })", oracle["i8_ref_bool"]),
+                ("ba_probe_string_owned(move Value.Bool { field0: false })", oracle["string_owned_bool"]),
+                ('ba_probe_key_bool("x")', oracle["key_bool_x"]),
+            ]
+            for call, result in errors:
+                prefix = "err "
+                self.assertTrue(result.startswith(prefix), result)
+                expected = result[len(prefix):].removesuffix(" line 0 col 0")
+                lines.append(
+                    "    assert " + error_text(call) + " == " + json.dumps(expected)
+                )
+            lines.append("}")
+            (port / "behavior.blood").write_text("\n".join(lines) + "\n")
+
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            check = subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
+                cwd=port, env=env, text=True, capture_output=True,
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+            native = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "native.db"],
+                cwd=port, env=env, text=True, capture_output=True,
+            )
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("executed=1 passed=1 failed=0", native.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

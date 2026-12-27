@@ -12959,6 +12959,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
         if self.program.functions.contains_key(&Key::original(target)) || target.is_local() {
+            let original = self.program.functions.get(&Key::original(target));
+            if target.is_local()
+                && all.len() == 2
+                && crate::types::dynamic(self.check.expr_ty_adjusted(&all[1])).is_some()
+                && original.is_none_or(|f| f.todo.is_some())
+                && let Some(code) = self.inline_mir_call(target, types, e, &all)?
+            {
+                return Ok(code);
+            }
             return self.invoke_at(e, target, types, &all);
         }
         if ty.is_floating_point()
