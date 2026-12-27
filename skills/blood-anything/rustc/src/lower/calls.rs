@@ -6042,7 +6042,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 },
                 ty::Float(ty::FloatTy::F32) => 4,
                 ty::Float(ty::FloatTy::F64) => 8,
-                _ => return Err("size_of of a non-scalar type".into()),
+                _ => {
+                    let env = ty::TypingEnv::post_analysis(tcx, self.id);
+                    let Ok(layout) = tcx.layout_of(env.as_query_input(target)) else {
+                        return Err("size_of of a non-scalar type".into());
+                    };
+                    layout.size.bytes()
+                }
             };
             return Ok(format!("{bytes}u64"));
         }
