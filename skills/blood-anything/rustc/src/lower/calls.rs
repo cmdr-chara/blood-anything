@@ -3737,12 +3737,49 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("fn pointer callee".into());
         };
         let n = e.hir_id.local_id.as_u32();
-        let callee = self.unique_local(format!("baCallee{n}"));
-        let mut lines = vec![format!(
-            "let {callee}: {} = {}",
-            self.ty(callee_ty)?,
+        // A Copy element read from built-in storage can be detached before
+        // the next index is evaluated. Stage the entire argument list in
+        // order so bounds checks and index effects also happen in order.
+        let output = self.check.expr_ty(e);
+        let indexed = !args.is_empty()
+            && !self.program.types.borrowed(output)
+            && self.program.types.is_copy(output)
+            && args.iter().all(|arg| {
+                let ty = self.check.expr_ty(arg);
+                matches!(arg.kind, E::Index(base, index, _)
+                    if self.local_field_place(base) && self.builtin_index(base, index))
+                    && ty == self.check.expr_ty_adjusted(arg)
+                    && !ty.is_ref()
+                    && !self.program.types.borrowed(ty)
+                    && self.program.types.is_copy(ty)
+            });
+        // A local alias of a function parameter loses its borrow contract
+        // in Blood. Only an immutable parameter can be read directly after
+        // evaluating the indices without changing which function is called.
+        let mut lines = Vec::new();
+        let callee = if indexed && output.has_non_region_param() {
+            let E::Path(path) = &fun.kind else {
+                return Err("fn pointer projection argument".into());
+            };
+            let Res::Local(key) = self.check.qpath_res(path, fun.hir_id) else {
+                return Err("fn pointer projection argument".into());
+            };
+            let body = self.tcx.hir_body_owned_by(self.id.expect_local());
+            if !body.params.iter().any(|p| {
+                matches!(p.pat.kind, PatKind::Binding(hir::BindingMode::NONE, id, _, None) if id == key)
+            }) {
+                return Err("fn pointer projection argument".into());
+            }
             self.expr(fun)?
-        )];
+        } else {
+            let callee = self.unique_local(format!("baCallee{n}"));
+            lines.push(format!(
+                "let {callee}: {} = {}",
+                self.ty(callee_ty)?,
+                self.expr(fun)?
+            ));
+            callee
+        };
         // Inlined locals are read at the call, after every bound argument has
         // run: a bound argument could have changed them by then.
         let by_value = |arg: &Expr<'tcx>| !self.check.expr_ty(arg).is_ref();
@@ -3790,13 +3827,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 while let E::Use(inner, _) | E::DropTemps(inner) = cursor.kind {
                     cursor = inner;
                 }
-                if matches!(cursor.kind, E::Field(..) | E::Index(..)) {
+                if !indexed && matches!(cursor.kind, E::Field(..) | E::Index(..)) {
                     // A projection temporary would borrow its owner across the
                     // call and clash with the owner's mutation in the same body.
                     return Err("fn pointer projection argument".into());
                 }
                 immediate.push(String::new());
-                let text = self.expr(arg)?;
+                let text = if indexed && let E::Index(base, at, _) = arg.kind {
+                    format!(
+                        "{}[{}].clone()",
+                        self.slice_operand(base)?,
+                        self.slice_bound(at)?
+                    )
+                } else {
+                    self.expr(arg)?
+                };
                 let name = self.unique_local(format!("baFpArg{n}_{index}"));
                 lines.push(format!(
                     "let {name}: {} = {text}",
@@ -3820,7 +3865,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             })
             .collect();
-        lines.push(format!("{callee}({})", final_args.join(", ")));
+        // Blood can infer a view of the argument temporaries for a generic
+        // return. Detach the Copy result before those temporaries expire.
+        let call = format!("{callee}({})", final_args.join(", "));
+        lines.push(if indexed && output.has_non_region_param() {
+            format!("({call}).clone()")
+        } else {
+            call
+        });
         Ok(block(&lines))
     }
 
