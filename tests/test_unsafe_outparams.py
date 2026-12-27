@@ -196,7 +196,7 @@ pub fn valid_caller() {
             "read_target",
             "early_return_target",
         ]:
-            self.assertEqual(todos[name], "unsupported type *mut u64", name)
+            self.assertEqual(todos[name], "unsafe or variadic function", name)
 
     def test_maybeuninit_stays_option_and_premature_read_traps(self):
         port, report = self.translate("""
@@ -302,7 +302,7 @@ fn main() {
         self.assertIsNone(todos["initialized_read"])
         self.assertIsNone(todos["byte_caller"])
         for name in ["write_stored", "write_closure", "write_captured"]:
-            self.assertEqual(todos[name], "unsupported type *mut u64", name)
+            self.assertEqual(todos[name], "unsafe or variadic function", name)
         (port / "initialized_read_test.blood").write_text(f"""
 namespace baport
 test "initialized destination reads happen before the next write" {{

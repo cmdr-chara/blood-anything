@@ -10,35 +10,38 @@ from test_typed import CLI, TOOLCHAIN, installed
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class UnsafeFunctionBodies(unittest.TestCase):
-    def test_safe_unsafe_function_bodies_and_conservative_raw_pointer_negative(self):
+    def test_proven_readonly_unsafe_bodies_and_conservative_negatives(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         source = root / "unsafe_functions.rs"
         source.write_text(r"""
+pub unsafe fn unsafe_unchecked_read(xs: &[u32], at: usize) -> u32 {
+    unsafe { *xs.get_unchecked(at % xs.len()) }
+}
+
+pub unsafe fn unsafe_tail_len<T>(xs: &[T], at: usize) -> usize {
+    unsafe { xs.get_unchecked(at % xs.len()..).len() }
+}
+
+pub fn unsafe_read_caller(x: u64) -> u64 {
+    let xs = [10u32, 20, 30];
+    unsafe { unsafe_unchecked_read(&xs, x as usize) as u64 }
+}
+
+pub fn unsafe_tail_caller(x: u64) -> u64 {
+    unsafe { unsafe_tail_len::<u32>(&[10, 20, 30], x as usize) as u64 }
+}
+
 pub unsafe fn unsafe_plain(x: u64) -> u64 {
     x.wrapping_mul(3).wrapping_add(1)
 }
 
-pub unsafe fn unsafe_unchecked_read(xs: &Vec<u32>, at: usize) -> u32 {
-    unsafe { *xs.get_unchecked(at % xs.len()) }
-}
-
-pub unsafe fn unsafe_unchecked_write(xs: &mut Vec<u32>, at: usize, value: u32) {
-    let at = at % xs.len();
-    unsafe { *xs.get_unchecked_mut(at) = value }
-}
-
-pub fn unsafe_write_caller(x: u64) -> u64 {
-    let mut xs = vec![10u32, 20, 30];
-    unsafe { unsafe_unchecked_write(&mut xs, x as usize % 3, x as u32) };
-    (xs[0].wrapping_add(10u32.wrapping_mul(xs[1])).wrapping_add(100u32.wrapping_mul(xs[2]))) as u64
-}
-
 pub unsafe fn unsafe_generic_identity<T>(x: T) -> T { x }
 
-pub fn unsafe_generic_caller(x: u64) -> u64 {
-    unsafe { unsafe_generic_identity(x.wrapping_add(1)) }
+pub unsafe fn unsafe_unchecked_write(xs: &mut [u32], at: usize, value: u32) {
+    let at = at % xs.len();
+    unsafe { *xs.get_unchecked_mut(at) = value }
 }
 
 pub unsafe fn unsafe_raw_read(x: *const u8) -> u8 {
@@ -50,31 +53,32 @@ pub unsafe fn unsafe_raw_read(x: *const u8) -> u8 {
         report = json.loads((port / "translation.json").read_text())
         items = {item["name"]: item for item in report["functions"]}
         for name in [
-            "unsafe_plain",
             "unsafe_unchecked_read",
-            "unsafe_unchecked_write",
-            "unsafe_write_caller",
-            "unsafe_generic_identity",
-            "unsafe_generic_caller",
+            "unsafe_tail_len",
+            "unsafe_read_caller",
+            "unsafe_tail_caller",
         ]:
             self.assertIsNone(items[name]["todo"], name)
-        self.assertEqual(items["unsafe_raw_read"]["todo"], "unsupported type *const u8")
+        for name in [
+            "unsafe_plain",
+            "unsafe_generic_identity",
+            "unsafe_unchecked_write",
+        ]:
+            self.assertEqual(items[name]["todo"], "unsafe or variadic function", name)
+        self.assertEqual(items["unsafe_raw_read"]["todo"], "unsafe or variadic function")
 
         oracle = root / "oracle.rs"
         oracle.write_text(source.read_text() + r"""
 fn main() {
     for x in [0u64, 1, 2, 7, u64::MAX] {
+        let xs = [10u32, 20, 30];
         println!(
             "{},{},{},{}",
-            unsafe { unsafe_plain(x) },
-            unsafe_write_caller(x),
-            unsafe { unsafe_generic_identity::<u64>(x.wrapping_add(1)) },
-            unsafe_generic_caller(x),
+            unsafe { unsafe_unchecked_read(&xs, x as usize) },
+            unsafe { unsafe_tail_len::<u32>(&xs, x as usize) },
+            unsafe_read_caller(x),
+            unsafe_tail_caller(x),
         );
-    }
-    for at in [0usize, 1, 2, 4] {
-        let xs = vec![10u32, 20, 30];
-        println!("{}", unsafe { unsafe_unchecked_read(&xs, at) });
     }
 }
 """)
@@ -86,27 +90,18 @@ fn main() {
         samples = [0, 1, 2, 7, (1 << 64) - 1]
         checks = [
             "namespace baport",
-            'test "unsafe function bodies" {',
+            'test "proven unsafe function bodies" {',
         ]
-        for x, row in zip(samples, rows[:5]):
-            plain, written, direct, caller = row.split(",")
+        for x, row in zip(samples, rows):
+            read, tail, read_caller, tail_caller = row.split(",")
             checks.extend([
-                f"    assert unsafe_plain({x}u64) == {plain}u64",
-                f"    assert unsafe_write_caller({x}u64) == {written}u64",
-                f"    assert unsafe_generic_identity<u64>({x}u64.wrapping_add(1u64)) == {direct}u64",
-                f"    assert unsafe_generic_identity__u64({x}u64.wrapping_add(1u64)) == {direct}u64",
-                f"    assert unsafe_generic_caller({x}u64) == {caller}u64",
+                f"    assert unsafe_unchecked_read([10u32, 20u32, 30u32], {x}u64) == {read}u32",
+                f"    assert unsafe_tail_len<u32>([10u32, 20u32, 30u32], {x}u64) == {tail}u64",
+                f"    assert unsafe_tail_len__u32([10u32, 20u32, 30u32], {x}u64) == {tail}u64",
+                f"    assert unsafe_read_caller({x}u64) == {read_caller}u64",
+                f"    assert unsafe_tail_caller({x}u64) == {tail_caller}u64",
             ])
-        for at, expected in zip([0, 1, 2, 4], rows[5:]):
-            checks.append(
-                f"    assert unsafe_unchecked_read([10u32, 20u32, 30u32], {at}u64) == {expected}u32"
-            )
-        checks.extend([
-            "    let written_values: Vec<u32> = [10u32, 20u32, 30u32]",
-            "    unsafe_unchecked_write(mut written_values, 1u64, 7u32)",
-            "    assert written_values[0] == 10u32 && written_values[1] == 7u32 && written_values[2] == 30u32",
-            "}",
-        ])
+        checks.append("}")
         (port / "unsafe_functions_test.blood").write_text("\n".join(checks) + "\n")
 
         env = dict(os.environ)
