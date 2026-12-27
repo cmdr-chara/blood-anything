@@ -5848,6 +5848,19 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         }
     }
 
+    // Copying a vector of shared references is exact only for immutable
+    // concrete data. Copy generic parameters can still be instantiated with
+    // references to interior mutability, whose shared updates a detached
+    // snapshot would lose.
+    fn immutable_reference_snapshot(&self, ty: Ty<'tcx>) -> bool {
+        self.plain_copy_data(ty)
+            && !ty.walk().any(|arg| {
+                arg.as_type().is_some_and(|part| {
+                    matches!(part.kind(), ty::Param(_) | ty::Alias(..))
+                })
+            })
+    }
+
     // The handwritten propagation shape of serde's tri! macro:
     // `match e { Ok(v) => v, Err(err) => return Err(err) }` with no
     // conversion and no payload use beyond the identity arm.

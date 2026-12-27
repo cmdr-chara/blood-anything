@@ -6085,7 +6085,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         ("[]".into(), format!("{acc}.push({item})"))
                     } else if mapped_text {
                         ("[]".into(), format!("{acc}.push(move {item})"))
-                    } else if refers {
+                    } else if refers && !self.immutable_reference_snapshot(element) {
                         return Err("collect element".into());
                     } else if fresh || copied_owned || self.filter_map_output(recv) {
                         ("[]".into(), format!("{acc}.push(move {item})"))
