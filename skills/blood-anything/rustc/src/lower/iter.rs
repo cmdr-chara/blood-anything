@@ -6131,18 +6131,37 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         .type_dependent_def_id(expr.hir_id)
                         .is_some_and(|id| self.inherent_slice_method(id, &["iter_mut"]))
                 {
-                    return Some(place);
+                    let owner = self.check.expr_ty(place).peel_refs();
+                    let direct = owner.is_array()
+                        || owner.is_slice()
+                        || owner
+                            .ty_adt_def()
+                            .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()));
+                    if direct {
+                        return Some((place, None));
+                    }
+                    // rustc's MIR proves whether an overloaded mutable deref
+                    // is just a borrow of one Vec field. Use that field as
+                    // the live mutable place rather than copying the view.
+                    return self
+                        .deref_vec_field(owner, true)
+                        .map(|field| (place, Some(field)));
                 }
                 if let ty::Ref(_, inner, hir::Mutability::Mut) = self.check.expr_ty(expr).kind()
                     && matches!(inner.kind(), ty::Array(..) | ty::Slice(..))
                 {
-                    return Some(expr);
+                    return Some((expr, None));
                 }
                 None
             };
+            let deref_place = |place: String, field: &Option<String>| {
+                field.as_ref().map_or(place.clone(), |field| format!("{place}.{field}"))
+            };
             let left_mutable = mutable_place(left);
             let right_mutable = mutable_place(right);
-            if let (Some(left_place_expr), Some(right_place_expr)) = (left_mutable, right_mutable) {
+            if let (Some((left_place_expr, left_field)), Some((right_place_expr, right_field))) =
+                (left_mutable.as_ref(), right_mutable.as_ref())
+            {
                 // Rust has already proven the two mutable iterators disjoint.
                 // Both are therefore exact as indexed write-through places;
                 // neither iterator has per-item effects to materialize.
@@ -6159,11 +6178,20 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 {
                     let mut left_setup = Vec::new();
                     let mut right_setup = Vec::new();
-                    if let Some(left_place) = self.exclusive_place(left_place_expr, &mut left_setup)?
-                        && let Some(right_place) = self.exclusive_place(right_place_expr, &mut right_setup)?
+                    let suppress = self.suppress_deref_adjust_error;
+                    self.suppress_deref_adjust_error |= left_field.is_some() || right_field.is_some();
+                    let left_probe = self.exclusive_place(left_place_expr, &mut left_setup);
+                    let right_probe = self.exclusive_place(right_place_expr, &mut right_setup);
+                    self.suppress_deref_adjust_error = suppress;
+                    if let Some(left_place) = left_probe?
+                        && let Some(right_place) = right_probe?
+                        && self.local_field_place(left_place_expr)
+                        && self.local_field_place(right_place_expr)
                         && left_setup.is_empty()
                         && right_setup.is_empty()
                     {
+                        let left_place = deref_place(left_place, &left_field);
+                        let right_place = deref_place(right_place, &right_field);
                         self.bindings.insert(left_key, format!("{left_place}[{binder}]"));
                         self.bindings.insert(right_key, format!("{right_place}[{binder}]"));
                         steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
@@ -6176,7 +6204,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 }
             } else if left_mutable.is_some() != right_mutable.is_some() {
                 let mutable_left = left_mutable.is_some();
-                let place_expr = left_mutable.or(right_mutable).unwrap();
+                let (place_expr, deref_field) = left_mutable.or(right_mutable).unwrap();
                 let mutable_pat = if mutable_left { first } else { second };
                 let other_pat = if mutable_left { second } else { first };
                 let other = if mutable_left { right } else { left };
@@ -6187,7 +6215,13 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     )
                 {
                     let mut place_setup = Vec::new();
-                    if let Some(place) = self.exclusive_place(place_expr, &mut place_setup)?
+                    let suppress = self.suppress_deref_adjust_error;
+                    self.suppress_deref_adjust_error |= deref_field.is_some();
+                    let zip_place_probe = self.exclusive_place(place_expr, &mut place_setup);
+                    self.suppress_deref_adjust_error = suppress;
+                    let zip_place_probe = zip_place_probe?;
+                    if let Some(place) = zip_place_probe
+                        && self.local_field_place(place_expr)
                         && place_setup.is_empty()
                     {
                         let mut other_steps = Vec::new();
@@ -6205,6 +6239,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         } else {
                             format!("{other_source}[{binder}]")
                         };
+                        let place = deref_place(place, &deref_field);
                         self.bindings.insert(key, format!("{place}[{binder}]"));
                         self.bind_pattern(other_pat, &other_value, &mut steps)?;
                         steps.push(self.expr(some.body)?);

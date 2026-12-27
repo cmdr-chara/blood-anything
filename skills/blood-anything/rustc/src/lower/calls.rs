@@ -12579,7 +12579,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ty::Array(elem, _) => *elem,
                 _ => return Err("copy_from_slice source".into()),
             };
-            if !elem.is_numeric() && !elem.is_bool() && !elem.is_char() || wide_int(elem) {
+            let scalar = elem.is_numeric() && !wide_int(elem) || elem.is_bool() || elem.is_char();
+            if !scalar && !(self.trivial_clone(elem) && self.closed_copy(elem)) {
                 return Err("copy_from_slice element".into());
             }
             let mut source_expr = source;
