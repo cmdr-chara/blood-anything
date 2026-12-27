@@ -560,7 +560,7 @@ fn geometry() {
 }
 
 fn ipv4_addresses() {
-    use the_algorithms_rust::conversions::{Ipv4Error, ipv4_to_decimal};
+    use the_algorithms_rust::conversions::{Ipv4Error, alt_ipv4_to_decimal, ipv4_to_decimal};
 
     println!("test \"IPv4 octets and parse errors\" {{");
     for address in [
@@ -569,14 +569,19 @@ fn ipv4_addresses() {
         "0.0.0.256", "4294967295.2.3.4", "4294967296.2.3.4",
         "é.2.3.4", "-1.2.3.4", "1. 2.3.4", "256.x.1.2", "x.256.1.2",
     ] {
-        let arm = match ipv4_to_decimal(address) {
-            Ok(value) => format!(".Ok(n) => n == {value}u32"),
-            Err(Ipv4Error::InvalidOctet(value)) => format!(
-                ".Err(e) => match e.value {{ .InvalidOctet {{ field0: n }} => n == {value}u32, _ => false }}"
-            ),
-            Err(error) => format!(".Err(e) => e.value is .{error:?}"),
-        };
-        println!("    assert match (try ipv4_to_decimal({address:?})) {{ {arm}, _ => false }}");
+        for (name, result) in [
+            ("ipv4_to_decimal", ipv4_to_decimal(address)),
+            ("alt_ipv4_to_decimal", alt_ipv4_to_decimal(address)),
+        ] {
+            let arm = match result {
+                Ok(value) => format!(".Ok(n) => n == {value}u32"),
+                Err(Ipv4Error::InvalidOctet(value)) => format!(
+                    ".Err(e) => match e.value {{ .InvalidOctet {{ field0: n }} => n == {value}u32, _ => false }}"
+                ),
+                Err(error) => format!(".Err(e) => e.value is .{error:?}"),
+            };
+            println!("    assert match (try {name}({address:?})) {{ {arm}, _ => false }}");
+        }
     }
     println!("}}");
 }

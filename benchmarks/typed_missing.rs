@@ -1708,6 +1708,15 @@ pub fn itertools() {
     println!("    fn size_hint(arg0: Self) -> (u64, Option<u64>) {{ let remaining = if arg0.at >= 2 {{ 0 }} else {{ 2 - arg0.at }}\n        (remaining, Option<u64>.Some(remaining)) }}");
     println!("}}");
     println!("impl BaTrait_Itertools<u32> for PairIter {{  }}");
+    println!("impl BaTrait_std_iter_DoubleEndedIterator<u32> for PairIter {{");
+    println!("    fn next_back(mut arg0: Self) -> Option<u32> {{");
+    println!("        if arg0.at >= 2 {{ return Option<u32>.None }}");
+    println!("        let last = arg0.values[1]");
+    println!("        if arg0.at == 0 {{ arg0.values[1] = arg0.values[0] }}");
+    println!("        arg0.at += 1");
+    println!("        Option<u32>.Some(last)");
+    println!("    }}");
+    println!("}}");
     println!("test \"interleave and zip_eq constructors\" {{");
     use itertools::Itertools as _;
     for case in 0..2 {
@@ -1730,6 +1739,19 @@ pub fn itertools() {
         println!("    let zq{case} = zip_eq_2<u32, PairIter, u32, PairIter, PairIter>(move zq{case}a, move zq{case}b)");
         println!("    assert zq{case}.a.at == 0 && zq{case}.a.values == [{}u32, {}u32]", left.values[0], left.values[1]);
         println!("    assert zq{case}.b.at == 0 && zq{case}.b.values == [{}u32, {}u32]", right.values[0], right.values[1]);
+        let mut pairs = left.values.into_iter().zip_eq(right.values);
+        for back in [case == 0, case != 0, case == 0] {
+            let (method, result) = if back {
+                ("next_back", pairs.next_back())
+            } else {
+                ("next", pairs.next())
+            };
+            let expected = match result {
+                Some((a, b)) => format!("Some(({a}u32, {b}u32))"),
+                None => "None".to_string(),
+            };
+            println!("    assert zip_eq_impl__ZipEq_I__J__{method}<u32, PairIter, u32, PairIter>(mut zq{case}) == Option<(u32, u32)>.{expected}");
+        }
         let oracle_product = left.clone().cartesian_product(right.clone());
         let product_debug = format!("{oracle_product:?}");
         assert!(product_debug.contains("a_cur: None"));
