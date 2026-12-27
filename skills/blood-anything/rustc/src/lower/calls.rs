@@ -16870,6 +16870,49 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
+    // The receiver of an inner ordered-map edit built as
+    // `outer.entry(key).or_default()`. Accept only the standard BTreeMap
+    // entry methods; the inner map's Default construction is the standard
+    // empty BTreeMap, so no user code is hidden in the default.
+    fn tree_entry_map_place(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> Result<Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)>, String> {
+        let E::MethodCall(or_seg, entry_call, [], _) = receiver.kind else {
+            return Ok(None);
+        };
+        if or_seg.ident.as_str() != "or_default" {
+            return Ok(None);
+        }
+        let Some(or_id) = self.check.type_dependent_def_id(receiver.hir_id) else {
+            return Ok(None);
+        };
+        if !matches!(self.tcx.crate_name(or_id.krate).as_str(), "std" | "alloc")
+            || self.tcx.trait_of_assoc(or_id).is_some()
+        {
+            return Ok(None);
+        }
+        let E::MethodCall(entry_seg, map_receiver, [key], _) = entry_call.kind else {
+            return Ok(None);
+        };
+        if entry_seg.ident.as_str() != "entry" {
+            return Ok(None);
+        }
+        let Some(entry_id) = self.check.type_dependent_def_id(entry_call.hir_id) else {
+            return Ok(None);
+        };
+        if !matches!(self.tcx.crate_name(entry_id.krate).as_str(), "std" | "alloc")
+            || self.tcx.trait_of_assoc(entry_id).is_some()
+        {
+            return Ok(None);
+        }
+        let map_ty = self.check.expr_ty(map_receiver).peel_refs();
+        if !self.program.types.tree_map(map_ty) {
+            return Ok(None);
+        }
+        Ok(Some((map_receiver, key)))
+    }
+
     // Keep pairs in ascending key order, as BTreeMap iteration requires.
     pub(super) fn edit_map(
         &mut self,
@@ -16886,6 +16929,78 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("map edit receiver".into());
         };
         let (key, value) = (params.type_at(0), params.type_at(1));
+        if name == "insert"
+            && let Some((map_receiver, outer_key)) = self.tree_entry_map_place(receiver)?
+        {
+            let outer_ty = self.check.expr_ty(map_receiver).peel_refs();
+            let ty::Adt(_, outer_params) = outer_ty.kind() else {
+                return Err("map entry edit receiver".into());
+            };
+            let outer_key_ty = outer_params.type_at(0);
+            let outer_value_ty = outer_params.type_at(1);
+            if outer_value_ty != map
+                || !self.blood_ordered(outer_key_ty)
+                || !self.blood_ordered(key)
+                || wide_int(outer_key_ty)
+                || wide_int(key)
+                || !self.program.types.is_copy(outer_key_ty)
+                || !self.program.types.snapshot_cloneable_data(map)
+            {
+                return Err("map entry edit requires ordered snapshot data".into());
+            }
+            let mut lines = Vec::new();
+            let Some(place) = self.exclusive_place(map_receiver, &mut lines)? else {
+                return Err("map entry edit receiver".into());
+            };
+            let outer_key_blood = self.ty(outer_key_ty)?;
+            let key_blood = self.ty(key)?;
+            let value_blood = self.ty(value)?;
+            let inner_blood = self.ty(map)?;
+            let suffix = receiver.hir_id.local_id.as_u32();
+            let ok = self.unique_local(format!("baOuterKey{suffix}"));
+            let at = self.unique_local(format!("baOuterAt{suffix}"));
+            let empty = self.unique_local(format!("baOuterEmpty{suffix}"));
+            let ik = self.unique_local(format!("baInnerKey{suffix}"));
+            let iv = self.unique_local(format!("baInnerValue{suffix}"));
+            let cur = self.unique_local(format!("baInnerMap{suffix}"));
+            let iat = self.unique_local(format!("baInnerAt{suffix}"));
+            let old = self.unique_local(format!("baInnerOld{suffix}"));
+            let pair = self.unique_local(format!("baInnerPair{suffix}"));
+            lines.push(format!("let {ok}: {outer_key_blood} = {}", self.expr(outer_key)?));
+            lines.push(format!("let {at}: u64 = 0"));
+            lines.push(format!(
+                "while {at} < {place}.len() && {place}[{at}].0 < {ok} {{ {at} = {at} + 1 }}"
+            ));
+            lines.push(format!(
+                "if !({at} < {place}.len() && {place}[{at}].0 == {ok}) {{
+    let {empty}: {inner_blood} = []
+    match (try {place}.insert({at}, ({ok}, {empty}))) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}
+}}"
+            ));
+            // or_default inserts before the inner key and value expressions.
+            // If either expression exits early, that empty inner map remains,
+            // exactly as in the Rust entry chain.
+            lines.push(format!("let {ik}: {key_blood} = {}", self.expr(&args[0])?));
+            lines.push(format!("let {iv}: {value_blood} = {}", self.expr(&args[1])?));
+            lines.push(format!("let {cur}: {inner_blood} = ({place}[{at}].1).clone()"));
+            lines.push(format!("let {iat}: u64 = 0"));
+            lines.push(format!(
+                "while {iat} < {cur}.len() && {cur}[{iat}].0 < {ik} {{ {iat} = {iat} + 1 }}"
+            ));
+            lines.push(format!("let {old} = Option<{value_blood}>.None"));
+            lines.push(format!(
+                "if {iat} < {cur}.len() && {cur}[{iat}].0 == {ik} {{
+    let {pair} = match (try {cur}.remove({iat})) {{ .Ok(p) => p, .Err(_) => {{ assert false }} }}
+    {old} = Option<{value_blood}>.Some({pair}.1)
+}}"
+            ));
+            lines.push(format!(
+                "match (try {cur}.insert({iat}, ({ik}, move {iv}))) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}"
+            ));
+            lines.push(format!("{place}[{at}] = ({ok}, {cur})"));
+            lines.push(old);
+            return Ok(block(&lines));
+        }
         if name == "append" {
             if map.has_param() || wide_int(key) || !self.program.types.snapshot_cloneable_data(value) {
                 return Err("map append requires inert comparisons and drops".into());
