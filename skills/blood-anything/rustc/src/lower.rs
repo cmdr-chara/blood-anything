@@ -10659,7 +10659,20 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         return self.call_operation(e, owner, id, &[x], false);
                     }
                     if !receiver.peel_refs().is_primitive() {
-                        return Err("overloaded unary operation".into());
+                        let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
+                        if !target.is_local() {
+                            return Err("overloaded unary operation".into());
+                        }
+                        // Type parameters can require trait witnesses that the
+                        // operator caller does not propagate. Const arguments
+                        // use the ordinary call substitutions.
+                        let implementation = self.tcx.generics_of(self.tcx.parent(target));
+                        if implementation.own_params.iter().any(|param| {
+                            matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                        }) {
+                            return Err("generic unary operation".into());
+                        }
+                        return self.invoke(self.call_key(target, types)?, &[x], None);
                     }
                 }
                 let op = if op == UnOp::Not && ty.is_integral() {
