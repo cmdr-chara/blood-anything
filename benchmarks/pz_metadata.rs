@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use pz_fs::jfile;
 use pz_lua_api::savefile;
+use pz_lua_api::savefile::exists;
 use pz_render::tile_depth::TilesetDepthTexture;
 
 include!("path_layouts.rs");
@@ -157,13 +158,151 @@ fn examples(output: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+// Replay the ordered effects. mkdirs queries existence and ignores the
+// creation error, whereas ensure_subdirectories_exist propagates it.
+fn directory_case(
+    tests: &mut String,
+    case: usize,
+    lookup: Option<(&Path, bool)>,
+    paths: &[PathBuf],
+    error: Option<&std::io::Error>,
+    body: &str,
+) {
+    let op = "seen.fetch_add(1u64, std.sync.Ordering.AcqRel)";
+    let mut checks = String::new();
+    let mut metadata = "";
+    if let Some((path, exists)) = lookup {
+        metadata = ", BaPathMetadata";
+        writeln!(
+            checks,
+            "    fn is_file(path: [u8]) -> bool {{ assert false }}
+    fn is_dir(path: [u8]) -> bool {{ assert false }}
+    fn exists(path: [u8]) -> bool {{
+        assert {op} == 0"
+        )
+        .unwrap();
+        super::pz_bytes::check_items(&mut checks, "path", bytes(path));
+        writeln!(checks, "        {exists}\n    }}").unwrap();
+    }
+    let offset = usize::from(lookup.is_some());
+    let count = paths.len() + offset;
+    writeln!(
+        tests,
+        r#"
+service Steps{case} {{ fn total() -> u64; }}
+layer Directories{case}: BaDirectoryCreate, Steps{case}{metadata} {{
+    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn total() -> u64 {{ seen.load(std.sync.Ordering.Acquire) }}
+{checks}
+    fn create_dir(path: [u8]) -> std.Result<(), BaIoError> {{ assert false }}
+    fn create_dir_all(path: [u8]) -> std.Result<(), BaIoError> {{
+        let step = {op}"#
+    )
+    .unwrap();
+    for (index, path) in paths.iter().enumerate() {
+        writeln!(tests, "        if step == {} {{", index + offset).unwrap();
+        super::pz_bytes::check_items(tests, "path", bytes(path));
+        if let Some(e) = error.filter(|_| index + 1 == paths.len()) {
+            writeln!(tests,"            return std.Result<(), BaIoError>.Err(BaIoError {{ kind: BaIoErrorKind.{:?}, message: {:?} }})", e.kind(),e.to_string()).unwrap();
+        } else {
+            tests.push_str("            return std.Result<(), BaIoError>.Ok(())\n");
+        }
+        tests.push_str("        }\n");
+    }
+    writeln!(
+        tests,
+        r#"        assert false
+    }}
+}}
+test "save directories {case}" {{
+    provide {{ Directories{case} }} {{
+{body}
+        assert Steps{case}.total() == {count}
+    }}
+}}"#
+    )
+    .unwrap();
+}
+
+fn directories(output: &Path) -> std::io::Result<()> {
+    let mut tests = String::from("namespace ba_pz_lua_api\n");
+    fs::write("regular", [])?;
+    for (case, name) in ["owner//猫", "owner/猫", "regular", "regular/child"]
+        .into_iter()
+        .enumerate()
+    {
+        let path = PathBuf::from(jfile::normalize(name));
+        let exists = savefile::exists(name);
+        mkdirs(name);
+        let paths = if exists {
+            &[][..]
+        } else {
+            std::slice::from_ref(&path)
+        };
+        let error = if !exists && !path.is_dir() {
+            Some(fs::create_dir_all(&path).unwrap_err())
+        } else {
+            None
+        };
+        directory_case(
+            &mut tests,
+            case,
+            Some((&path, exists)),
+            paths,
+            error.as_ref(),
+            &format!("        mkdirs({name:?})"),
+        );
+    }
+
+    let children = ["apop", "chunkdata", "map", "zpop", "metagrid"];
+    for (case, blocked) in [None, Some(0), Some(2), Some(4)].into_iter().enumerate() {
+        let root = PathBuf::from(format!("world{case}"));
+        if let Some(index) = blocked {
+            fs::create_dir(&root)?;
+            fs::write(root.join(children[index]), [])?;
+        }
+        let result = pz_lua_api::world_save::ensure_subdirectories_exist(&root);
+        assert_eq!(result.is_err(), blocked.is_some());
+        let completed = blocked.unwrap_or(children.len());
+        let mut paths = Vec::new();
+        for (index, child) in children.iter().enumerate() {
+            let path = root.join(child);
+            assert_eq!(path.is_dir(), index < completed);
+            if index <= completed {
+                paths.push(path);
+            }
+        }
+        let call = format!(
+            "ensure_subdirectories_exist(Ext_std__path__Path {{ encoded: {:?} }})",
+            bytes(&root)
+        );
+        let body = match &result {
+            Ok(()) => format!("        {call}?"),
+            Err(e) => format!("        let err = match (try {call}) {{ .Ok(_) => {{ assert false }}, .Err(e) => e.value }}
+        assert err.kind == BaIoErrorKind.{:?}
+        assert err.message == {:?}",e.kind(),e.to_string()),
+        };
+        directory_case(
+            &mut tests,
+            case + 4,
+            None,
+            &paths,
+            result.as_ref().err(),
+            &body,
+        );
+    }
+    fs::write(output.join("save_dirs_test.blood"), tests)
+}
+
 pub fn generate(output: &Path) -> std::io::Result<()> {
     let output = output.canonicalize()?;
     let cwd = std::env::current_dir()?;
     let sandbox = output.join(format!("metadata-{}", std::process::id()));
     fs::create_dir(&sandbox)?;
     std::env::set_current_dir(&sandbox)?;
-    let result = examples(&output).and_then(|()| super::pz_reads::generate(&output));
+    let result = examples(&output)
+        .and_then(|()| directories(&output))
+        .and_then(|()| super::pz_reads::generate(&output));
     std::env::set_current_dir(cwd)?;
     fs::remove_dir_all(sandbox)?;
     result

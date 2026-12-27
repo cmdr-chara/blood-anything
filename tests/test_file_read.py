@@ -118,28 +118,102 @@ fn main() {
 """
 
 
+DIR_SOURCE = r"""
+use std::{fs, io, path::Path};
+pub fn one<T>(path: &Path, _: T) -> io::Result<()> { fs::create_dir(path) }
+pub fn wrapper(path: &Path) -> io::Result<()> { one(path, 0u8) }
+pub fn all(path: &str, n: &mut u32) -> io::Result<()> {
+    ({ *n += 1; fs::create_dir_all })({ *n *= 2; path })
+}
+pub fn ignored(path: String) { let _ = fs::create_dir_all(path); }
+pub struct Custom;
+impl AsRef<Path> for Custom { fn as_ref(&self) -> &Path { panic!() } }
+pub fn custom() -> io::Result<()> { fs::create_dir_all(Custom) }
+"""
+
+DIR_ORACLE = r"""
+fn main() {
+    fs::create_dir("exists").unwrap();
+    fs::write("file", []).unwrap();
+    for (i, name) in ["", "exists", "file", "file/x", "nested/猫", "new", "a\0b"].iter().enumerate() {
+        let path = Path::new(name);
+        let single = wrapper(path);
+        if single.is_ok() { fs::remove_dir(path).unwrap(); }
+        let mut calls = 2;
+        let recursive = all(name, &mut calls);
+        println!("service Count{i} {{ fn calls() -> u64; }}");
+        println!("layer Directories{i}: BaDirectoryCreate, Count{i} {{");
+        println!("    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)");
+        println!("    fn calls() -> u64 {{ seen.load(std.sync.Ordering.Acquire) }}");
+        for (method, result) in [("create_dir", &single), ("create_dir_all", &recursive)] {
+            println!("    fn {method}(path: [u8]) -> std.Result<(), BaIoError> {{");
+            println!("        let n = seen.fetch_add(1u64, std.sync.Ordering.AcqRel)");
+            println!("        assert {}", if method == "create_dir" { "n < 3" } else { "n >= 3" });
+            println!("        assert path.len() == {}", name.len());
+            for (j,b) in name.bytes().enumerate() {
+                println!("        assert path[{j}] == {b}");
+            }
+            match result {
+                Ok(()) => println!("        .Ok(())"),
+                Err(e) => println!("        .Err(BaIoError {{ kind: BaIoErrorKind.{:?}, message: \"{}\" }})", e.kind(),e.to_string().escape_unicode()),
+            }
+            println!("    }}");
+        }
+        println!("}}\ntest \"directories {i}\" {{\n    provide {{ Directories{i} }} {{");
+        println!("        let p = Ext_std__path__Path {{ encoded: {:?} }}", name.as_bytes());
+        println!("        let n: u32 = 2");
+        let arg = name.escape_unicode();
+        let deep = format!("all(\"{arg}\", mut n)");
+        for (j, call) in ["one<u8>(p, 0u8)", "one__u8(p, 0u8)", "wrapper(p)", &deep].iter().enumerate() {
+            match if j == 3 { &recursive } else { &single } {
+                Ok(()) => println!("        {call}?"),
+                Err(e) => {
+                    println!("        let err{j} = match (try {call}) {{ .Ok(_) => {{ assert false }}, .Err(e) => e.value }}");
+                    println!("        assert err{j}.kind == BaIoErrorKind.{:?}", e.kind());
+                    println!("        assert err{j}.message == \"{}\"", e.to_string().escape_unicode());
+                }
+            }
+        }
+        println!("        assert n == {calls}");
+        println!("        ignored(\"{arg}\")");
+        println!("        assert Count{i}.calls() == 5");
+        println!("    }}\n}}");
+    }
+}
+"""
+
+
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
-class FileRead(unittest.TestCase):
+class FilesystemCalls(unittest.TestCase):
     def test_bytes_text_and_errors(self):
+        names = ("bytes", "bytes__u8", "wrapper", "present", "maybe", "selected", "owned")
+        self.check_service(SOURCE, ORACLE, "BaFileRead", names)
+
+    def test_individual_and_recursive_creation(self):
+        names = ("one", "one__u8", "wrapper", "all", "ignored")
+        self.check_service(DIR_SOURCE, DIR_ORACLE, "BaDirectoryCreate", names)
+
+    def check_service(self, functions, oracle, service, names):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "files.rs"
-            source.write_text(SOURCE)
+            source.write_text(functions)
             port = root / "port"
             subprocess.run([*CLI, source, port], check=True, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
             items = {f["name"]: f for f in report["functions"] + report["instances"]}
             self.assertTrue(items["custom"]["todo"])
-            for name in ("bytes", "bytes__u8", "wrapper", "present", "maybe", "selected", "owned"):
+            for name in names:
                 self.assertIsNone(items[name]["todo"])
-                self.assertEqual(items[name]["needs"], ["BaFileRead"])
-            source.write_text(SOURCE + ORACLE)
+                self.assertEqual(items[name]["needs"], [service])
+            source.write_text(functions + oracle)
             exe = root / "oracle"
             subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024",
                             source, "-o", exe], check=True)
             cases = subprocess.check_output([exe], cwd=root, text=True)
             self.assertIn("BaIoErrorKind.NotFound", cases)
-            self.assertIn("BaIoErrorKind.InvalidData", cases)
+            if service == "BaFileRead":
+                self.assertIn("BaIoErrorKind.InvalidData", cases)
             if (root / "denied").exists() and not os.access(root / "denied", os.R_OK):
                 self.assertIn("BaIoErrorKind.PermissionDenied", cases)
             (port / "files_test.blood").write_text("namespace baport\n" + cases)
@@ -147,5 +221,6 @@ class FileRead(unittest.TestCase):
             subprocess.run(["blood", "check", "--db", root / "check"], cwd=port, env=env, check=True)
             out = subprocess.check_output(["blood", "test", "--engine", "native", "--db",
                                            root / "test"], cwd=port, env=env, text=True)
-            n = cases.count('test "read ')
+            n = cases.count('test "')
+            self.assertGreaterEqual(n, 5)
             self.assertIn(f"executed={n} passed={n} failed=0 skipped=0 refused=0", out)

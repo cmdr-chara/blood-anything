@@ -21,6 +21,7 @@ audio=$crates/pz-audio/src
 {
     sed -n '/^pub fn game_bank_dir(/,/^}/p' "$audio/lib.rs"
     sed -n '/^pub(crate) fn tile_definition_dir(/,/^}/p' "$crates/pz-world/src/tiledef.rs"
+    sed -n '/^fn mkdirs(/,/^}/p' "$crates/pz-lua-api/src/player_db.rs"
 } > "$out/path_layouts.rs"
 {
     echo 'struct Save { save_dir: PathBuf }'
