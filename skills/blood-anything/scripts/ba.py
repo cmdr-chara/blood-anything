@@ -251,6 +251,7 @@ def compare(args, name, unit, root, state):
 
 def main():
     if sys.argv[1:3] == ["app", "convert"] or sys.argv[1:2] in (["plan"], ["convert"], ["export"]):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
         from conversion import main as convert
 
         return convert(sys.argv[1:])

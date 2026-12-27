@@ -121,6 +121,10 @@ def discover(args):
 
 
 def plan(args):
+    if args.source.suffix in (".go", ".rb"):
+        from function_source import plan_source
+
+        return plan_source(args)
     functions = [
         info for info, _ in discover(args) if not args.function or info["name"] == args.function
     ]
@@ -171,7 +175,7 @@ def observe(command, case, bash_predicate):
     return int(run.stdout)
 
 
-def runner(arity):
+def runner(arity, result):
     inputs = ", ".join(f"std.num.parse_i64(fields[{i}])?" for i in range(arity))
     return (
         """
@@ -187,7 +191,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio }
             if byte == 10 {
                 let fields = line.to_str()?.split(" ")
                 if fields.len() != ARITY { return 2 }
-                let answer = port(INPUTS)
+                let answer: RESULT = port(INPUTS)
                 std.sys.Stdio.write_out("$answer\\n")?
                 line.clear()
             } else {
@@ -200,11 +204,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio }
 }
 """.replace("INPUTS", inputs)
         .replace("ARITY", str(arity))
+        .replace("RESULT", result)
         .replace("LIMIT", str(arity * 21))
     )
 
 
 def convert(args, root):
+    if args.source.suffix in (".go", ".rb"):
+        from function_source import convert_source
+
+        return convert_source(args, root)
     matches = [(info, code) for info, code in discover(args) if info["name"] == args.function]
     require(len(matches) == 1, "expected one function definition")
     info, generated = matches[0]
@@ -235,7 +244,7 @@ def convert(args, root):
             and all(type(x) is int and -(2**63) <= x < 2**63 for x in row),
             f"expected {arity} i64 inputs",
         )
-    binary = build(root, port + "\n" + runner(arity))
+    binary = build(root, port + "\n" + runner(arity, result))
     command = original(args, root, arity)
     expected = [observe(command, row, bash and result == "bool") for row in cases]
     requests = "".join(" ".join(map(str, row)) + "\n" for row in cases)
@@ -261,6 +270,7 @@ def convert(args, root):
 def export(args, root):
     report = read(args.source / "report.json")
     require(report["status"] == "PASS" and "binary" in report, "expected verified worker")
+    require(report.get("transport") != "argv", "export requires an integer-input scalar worker")
     binary = root / "run"
     shutil.copy2(args.source / "run", binary)
     require(digest(binary.read_bytes()) == report["binary"], "worker changed since comparison")

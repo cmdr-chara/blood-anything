@@ -71,6 +71,26 @@ python3 "$BA" plan limits.sh --function inside
 python3 "$BA" convert limits.sh inside checked-shell --types 'i64,i64->bool' --port limits.blood --cases pairs.json
 ```
 
+## Generate a Ruby or Go function
+
+Use a standalone file of top-level functions, Ruby 3 or Go on a 64-bit host. Planning uses the syntax tree. Conversion runs the original and the generated Blood executable on the same argument rows, then publishes the directory only on agreement.
+
+```sh
+echo 'def width(s, n); s.length + n; end' > width.rb
+printf 'package size\nfunc Width(s string, n int) int { return len(s) + n }\n' > width.go
+echo '[["é", 2], ["🍁", -1], ["", 0]]' > widths.json
+python3 "$BA" plan width.rb --function width --types 'str,i64->i64'
+python3 "$BA" convert width.rb width ruby-port --types 'str,i64->i64' --cases widths.json
+python3 "$BA" plan width.go
+python3 "$BA" convert width.go Width go-port --cases widths.json
+ruby-port/run é 2  # 3
+go-port/run é 2    # 4
+```
+
+Ruby defaults to i64 parameters and an inferred result. Supply `--types` for strings, Booleans or a reviewed Ruby `--port`. Go uses the declared int, int64, bool and string types. Supported bodies use scalar locals, arithmetic, comparisons, string concatenation, if/else, Ruby while and Go condition or counting loops. Ruby accepts implicit final expressions and counts UTF-8 code points with length/size. Ruby bytesize and Go len count bytes. Use defined inputs with nonzero divisors, signed 64-bit intermediates and valid UTF-8 strings without NUL. Imports, effects, general method calls, interpolation, shadowing and collections are outside the subset. Inspect manual reasons in the plan.
+
+Integer-only inputs with integer or Boolean output use the persistent worker below. Other signatures use one process per call, take arguments in order and write the result without a trailing newline. These commands don't support session export.
+
 ## Call the worker from Node.js
 
 The comparison streams all rows to one Blood process. Export checks the executable digest and packages the executable, report and binding for the same platform. Each session starts `run --serve` once. A request contains space-separated signed decimal integers and a newline. Each reply contains a Boolean or integer followed by a newline.
