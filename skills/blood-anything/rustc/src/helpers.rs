@@ -69,6 +69,64 @@ const WIDE_MUL_I128: &str = r#"fn baWideMulI128(x: (u64, u64), y: (u64, u64)) ->
 
 // Mirror core::num::checked_pow: multiply into the accumulator for each set
 // bit, square between bits, and skip the unnecessary final square.
+const WIDE_DIV_REM_SMALL: &str = r#"fn baWideDivRemSmall(x: (u64, u64), divisor: u64) -> ((u64, u64), u64) {
+    assert divisor != 0
+    let quotient_low: u64 = 0
+    let quotient_high: u64 = 0
+    let rem_low: u64 = 0
+    let rem_high: u64 = 0
+    let index: u64 = 0
+    while index < 128 {
+        let position: u64 = 127 - index
+        let bit: u64 = if position < 64 { (x.0 >> position) & 1 } else { (x.1 >> (position - 64)) & 1 }
+        let carry: u64 = rem_low >> 63
+        rem_low = (rem_low << 1) | bit
+        rem_high = (rem_high << 1) | carry
+        if rem_high != 0 || rem_low >= divisor {
+            let borrow: u64 = if rem_low < divisor { 1u64 } else { 0u64 }
+            rem_low = rem_low.wrapping_sub(divisor)
+            rem_high = rem_high.wrapping_sub(borrow)
+            if position < 64 { quotient_low |= 1u64 << position } else { quotient_high |= 1u64 << (position - 64) }
+        }
+        index += 1
+    }
+    ((quotient_low, quotient_high), rem_low)
+}"#;
+
+const WIDE_U128_TEXT: &str = r#"fn baWideU128Text(x: (u64, u64)) -> str {
+    if x.0 == 0 && x.1 == 0 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    let value: (u64, u64) = x
+    while value.0 != 0 || value.1 != 0 {
+        let parts: ((u64, u64), u64) = baWideDivRemSmall(value, 10)
+        value = parts.0
+        digits.push((48 + parts.1).to_u8())
+    }
+    let out: str = ""
+    let index: u64 = digits.len()
+    while index > 0 {
+        index -= 1
+        std.text.push_scalar(mut out, digits[index].to_u32())
+    }
+    out
+}"#;
+
+const WIDE_I128_TEXT: &str = r#"fn baWideI128Text(x: (u64, u64)) -> str {
+    let negative: bool = (x.1 >> 63) == 1
+    let low: u64 = if negative { 0u64.wrapping_sub(x.0) } else { x.0 }
+    let high0: u64 = if negative { 0u64.wrapping_sub(x.1) } else { x.1 }
+    let high: u64 = if negative && x.0 != 0 { high0.wrapping_sub(1) } else { high0 }
+    let magnitude: str = baWideU128Text((low, high))
+    let out: str = ""
+    if negative {
+        out.push("-")
+    }
+    out.push(magnitude)
+    out
+}"#;
+
 const WIDE_POW128: &str = r#"fn baWidePow128(x: (u64, u64), exponent: u32, signed: bool, checked: bool) -> (u64, u64) {
     let base: (u64, u64) = x
     let acc: (u64, u64) = (1u64, 0u64)
@@ -1124,6 +1182,8 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baWideMulU128" => &[WIDE_MUL_U128],
         "baWideMulI128" => &[WIDE_MUL_U128, WIDE_NEG128, WIDE_ABS_I128, WIDE_MUL_I128],
         "baWidePow128" => &[WIDE_MUL_U128, WIDE_NEG128, WIDE_ABS_I128, WIDE_MUL_I128, WIDE_POW128],
+        "baWideU128Text" => &[WIDE_DIV_REM_SMALL, WIDE_U128_TEXT],
+        "baWideI128Text" => &[WIDE_DIV_REM_SMALL, WIDE_U128_TEXT, WIDE_I128_TEXT],
         "baOptionSlice" => &[OPTION_SLICE],
         "baSeqCursor" => &[SEQ_CURSOR],
         "baReplace" => &[REPLACE],

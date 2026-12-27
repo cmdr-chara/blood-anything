@@ -12887,7 +12887,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             if ty.is_char() {
                 return Ok(format!("std.text.from_scalar({value})"));
             }
-            if ty.is_integral() && !wide_int(ty) {
+            if ty.is_integral() {
                 return self.integer_text(ty, value, e.hir_id.local_id.as_u32());
             }
         }
@@ -13100,6 +13100,14 @@ impl<'tcx> Lower<'_, 'tcx> {
     pub(super) fn integer_text(&mut self, ty: Ty<'tcx>, value: String, n: u32) -> Code {
         let out = self.unique_local(format!("baToString{n}"));
         let signed = matches!(ty.kind(), ty::Int(_));
+        if wide_int(ty) {
+            let helper = if signed { "baWideI128Text" } else { "baWideU128Text" };
+            self.helper(helper);
+            return Ok(block(&[
+                format!("let {out}: (u64, u64) = {value}"),
+                format!("{helper}({out})"),
+            ]));
+        }
         let target = if signed { "i64" } else { "u64" };
         let source = self.ty(ty)?;
         let scalar = if source == target {
