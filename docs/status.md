@@ -59,6 +59,7 @@ pz_crates=$(realpath ../pz-rs/crates)
 sh benchmarks/pz_slice_ends.sh "$pz_crates" "$oracle_dir/src"
 sh benchmarks/pz_bytes.sh "$pz_crates" "$oracle_dir/src"
 sed '/^\/\/!/d' "$pz_crates/pz-anim/src/xml.rs" > "$oracle_dir/src/xml.rs"
+sed '/^\/\/!/d' "$pz_crates/pz-text/src/json.rs" > "$oracle_dir/src/json.rs"
 sed -n '/^fn trim_trailing_number(/,/^}/p' "$pz_crates/pz-input/src/bindings.rs" > "$oracle_dir/src/numeric.rs"
 sed -n '/^fn java_div(/,/^}/p' "$pz_crates/pz-lua-api/src/bind_radio.rs" >> "$oracle_dir/src/numeric.rs"
 sed -n '/^fn residual(/,/^}/p; /^fn fit(/,/^}/p; /^fn solve3(/,/^}/p' "$pz_crates/pz-render/src/tile_depth/plane.rs" > "$oracle_dir/src/plane.rs"
