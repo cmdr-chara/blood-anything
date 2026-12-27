@@ -901,6 +901,169 @@ test "shared element projections respect the current field and argument order" {
 """
 
 
+FOLD_SOURCE = r"""
+pub fn go<I: Iterator<Item = Option<i32>>, F: FnMut(i32, i32) -> i32>(
+    iter: &mut I,
+    mut v: i32,
+    mut f: F,
+) -> Option<i32> {
+    for n in iter {
+        v = f(v, n?);
+    }
+    Some(v)
+}
+pub fn invoke<I: Iterator<Item = Option<i32>>>(iter: &mut I) -> Option<i32> {
+    go(iter, 7, |a, b| a * 10 + b)
+}
+pub struct Steps {
+    pub n: i32,
+}
+impl Iterator for Steps {
+    type Item = Option<i32>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.n += 1;
+        match self.n {
+            1 => Some(Some(2)),
+            2 => Some(Some(3)),
+            3 => Some(None),
+            4 => Some(Some(5)),
+            5 => Some(Some(8)),
+            _ => None,
+        }
+    }
+}
+pub fn call(s: &mut Steps) -> Option<i32> {
+    go(s, 7, |a, b| a * 10 + b)
+}
+pub fn relay<T: Into<i32>>(s: &mut Steps, v: T) -> Option<i32> {
+    go(s, v.into(), |a, b| a * 10 + b)
+}
+pub fn entry(s: &mut Steps) -> Option<i32> {
+    relay(s, 7u8)
+}
+pub struct Errors {
+    pub n: i32,
+}
+impl Iterator for Errors {
+    type Item = Result<i32, i32>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.n += 1;
+        match self.n {
+            1 => Some(Ok(2)),
+            2 => Some(Ok(3)),
+            3 => Some(Err(42)),
+            4 => Some(Ok(5)),
+            5 => Some(Ok(8)),
+            _ => None,
+        }
+    }
+}
+pub trait Ops: Iterator {
+    fn probe(&mut self) -> Option<Self::Item> {
+        self.next()
+    }
+    fn combine<A, E, B, F>(&mut self, mut start: B, mut f: F) -> Result<B, E>
+    where
+        Self: Iterator<Item = Result<A, E>>,
+        F: FnMut(B, A) -> B,
+    {
+        for elt in self {
+            start = f(start, elt?);
+        }
+        Ok(start)
+    }
+    fn accumulate<A, B, F>(&mut self, mut start: B, mut f: F) -> Option<B>
+    where
+        Self: Iterator<Item = Option<A>>,
+        F: FnMut(B, A) -> B,
+    {
+        for elt in self {
+            start = f(start, elt?);
+        }
+        Some(start)
+    }
+}
+"""
+
+FOLD_ORACLE = r"""
+impl Ops for Steps {}
+impl Ops for Errors {}
+fn digit(a: i32, b: i32) -> i32 { a * 10 + b }
+fn main() {
+    let mut s = Steps { n: 0 };
+    assert_eq!(s.accumulate(7, digit), None);
+    assert_eq!(s.n, 3);
+    assert_eq!(s.accumulate(7, digit), Some(758));
+    assert_eq!(s.n, 6);
+    assert_eq!(s.accumulate(7, digit), Some(7));
+    assert_eq!(s.n, 7);
+
+    let mut e = Errors { n: 0 };
+    assert_eq!(e.combine(7, digit), Err(42));
+    assert_eq!(e.n, 3);
+    assert_eq!(e.combine(7, digit), Ok(758));
+    assert_eq!(e.n, 6);
+    assert_eq!(e.combine(7, digit), Ok(7));
+    assert_eq!(e.n, 7);
+
+    let mut s = Steps { n: 0 };
+    assert_eq!(go(&mut s, 7, digit), None);
+    assert_eq!(s.n, 3);
+    assert_eq!(relay(&mut s, 7u8), Some(758));
+    assert_eq!(relay(&mut Steps { n: 3 }, 7u8), Some(758));
+    let mut u = Steps { n: 0 };
+    assert_eq!(entry(&mut u), None);
+    assert_eq!(u.n, 3);
+    assert_eq!(call(&mut u), Some(758));
+    assert_eq!(invoke(&mut Steps { n: 3 }), Some(758));
+}
+"""
+
+FOLD_NATIVE = r"""
+impl BaTrait_Ops<Option<i32>> for Steps {}
+impl BaTrait_Ops<std.Result<i32,i32>> for Errors {}
+fn digit(move a:i32, move b:i32) -> i32 { a * 10 + b }
+test "stop after None and resume" {
+    let s = Steps { n:0 }
+    assert accumulate<Option<i32>,Steps,i32,i32>(mut s, move 7, digit).is_none()
+    assert s.n == 3
+    assert accumulate<Option<i32>,Steps,i32,i32>(mut s, move 7, digit) == Option<i32>.Some(758)
+    assert s.n == 6
+    assert accumulate<Option<i32>,Steps,i32,i32>(mut s, move 7, digit) == Option<i32>.Some(7)
+    assert s.n == 7
+}
+test "stop after Err and resume" {
+    let s = Errors { n:0 }
+    let a = combine<std.Result<i32,i32>,Errors,i32,i32,i32>(mut s, move 7, digit)
+    assert match a { .Err(e) => e == 42, .Ok(_) => false }
+    assert s.n == 3
+    let b = combine<std.Result<i32,i32>,Errors,i32,i32,i32>(mut s, move 7, digit)
+    assert match b { .Ok(v) => v == 758, .Err(_) => false }
+    assert s.n == 6
+    let c = combine<std.Result<i32,i32>,Errors,i32,i32,i32>(mut s, move 7, digit)
+    assert match c { .Ok(v) => v == 7, .Err(_) => false }
+    assert s.n == 7
+}
+impl BaTrait_std_convert_Into<i32> for u8 {
+    fn into_T(move x: Self) -> i32 { x.to_i32() }
+}
+test "specialization and callers reuse the same cursor" {
+    let s = Steps { n:0 }
+    assert go<Steps>(mut s, 7, { (a:i32, b:i32) -> i32 => a*10+b }).is_none()
+    assert s.n == 3
+    assert relay<u8>(mut s, move 7u8) == Option<i32>.Some(758)
+    let t = Steps { n:3 }
+    assert @RELAY@(mut t, 7u8) == Option<i32>.Some(758)
+    let u = Steps { n:0 }
+    assert entry(mut u).is_none()
+    assert u.n == 3
+    assert call(mut u) == Option<i32>.Some(758)
+    let v = Steps { n:3 }
+    assert invoke<Steps>(mut v) == Option<i32>.Some(758)
+}
+"""
+
+
 @unittest.skipUnless(
     shutil.which("blood") and shutil.which("rustup")
     and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
@@ -935,6 +1098,11 @@ class FieldCallbacks(unittest.TestCase):
             SHARED_SOURCE, SHARED_ORACLE, SHARED_NATIVE,
             {"interior", "concrete_cell", "effect", "select"},
             ("sort_pair", "next", "reverse_if"), 1,
+        )
+
+    def test_short_circuit_borrowed_iterator(self):
+        self.compare(
+            FOLD_SOURCE, FOLD_ORACLE, FOLD_NATIVE, set(), ("relay",), 3,
         )
 
     def compare(self, rust, main, native, rejected, instances, count):

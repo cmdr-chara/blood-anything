@@ -3016,6 +3016,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             })
     }
 
+    fn iterator_next_witness(&mut self, owner: DefId, next: DefId) -> String {
+        self.operations.push(Operation {
+            owner,
+            method: next,
+            name: "next".into(),
+            declaration: "fn next(mut arg0: Self) -> Option<Self_Item>".into(),
+            result: "Option<Self_Item>".into(),
+            arg_count: 1,
+            fallible: false,
+            error_value: false,
+            constant: false,
+            projection: None,
+            method_types: Vec::new(),
+            concrete_witness: false,
+            byte_buffer_args: Vec::new(),
+        });
+        crate::types::trait_name(self.tcx, owner)
+    }
+
     // Vec::extend consumes each owned item directly. For a bounded reborrow
     // of Fuse<I>, restore the advanced iterator before pushing and never poll
     // past the limit. The first None permanently exhausts the Fuse.
@@ -3070,22 +3089,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let inner = self.unique_local(format!("baInner{n}"));
         let current = self.unique_local(format!("baCurrent{n}"));
         let item = self.unique_local(format!("baElement{n}"));
-        let witness = crate::types::trait_name(tcx, owner);
-        self.operations.push(Operation {
-            owner,
-            method: next,
-            name: "next".into(),
-            declaration: "fn next(mut arg0: Self) -> Option<Self_Item>".into(),
-            result: "Option<Self_Item>".into(),
-            arg_count: 1,
-            fallible: false,
-            error_value: false,
-            constant: false,
-            projection: None,
-            method_types: Vec::new(),
-            concrete_witness: false,
-            byte_buffer_args: Vec::new(),
-        });
+        let witness = self.iterator_next_witness(owner, next);
         setup.push(format!("let {count}: u64 = {}", self.expr(limit)?));
         setup.push(format!(
             "while {count} > 0 {{
@@ -6329,7 +6333,19 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             // itself is not one of the directly representable sources.
             let local_into_iterator = source_ty != iterator_ty
                 && matches!(iterator_ty.kind(), ty::Adt(def, _) if def.did().is_local());
-            if generic_into || local_iterator || local_into_iterator {
+            // For &mut I where I: Iterator, IntoIterator is the identity and
+            // Iterator::next forwards to the original mutable state.
+            let next = if source_ty == iterator_ty
+                && self.fixed_local(source)
+                && let ty::Ref(_, inner, hir::Mutability::Mut) = source_ty.kind()
+                && matches!(inner.kind(), ty::Param(_))
+                && self.stream_item(*inner).is_none()
+                && let Some(next) = self.tcx.lang_items().get(crate::LangItem::IteratorNext)
+                && let Some(owner) = self.bound_trait(next, *inner)
+            {
+                let witness = self.iterator_next_witness(owner, next);
+                Some(format!("{witness}.next(mut {})", self.expr(source)?))
+            } else if generic_into || local_iterator || local_into_iterator {
                 let suffix = head.hir_id.local_id.as_u32();
                 let iterator = self.unique_local(format!("baIterator{suffix}"));
                 let ty = self.ty(iterator_ty)?;
@@ -6338,9 +6354,13 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 } else {
                     self.expr(head)?
                 };
-                self.bindings.insert(iter_key, iterator.clone());
-                let next = self.expr(scrutinee)?;
                 setup.push(format!("let {iterator}: {ty} = {value}"));
+                self.bindings.insert(iter_key, iterator);
+                Some(self.expr(scrutinee)?)
+            } else {
+                None
+            };
+            if let Some(next) = next {
                 let mut loop_steps = Vec::new();
                 self.bind_pattern(field.pat, &item, &mut loop_steps)?;
                 let body = self.labeled(head.hir_id, false, |this| this.expr(some.body))?;

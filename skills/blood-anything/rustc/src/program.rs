@@ -1400,6 +1400,22 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
             }
             hir::ExprKind::Call(fun, call_args) => {
                 if let ty::FnDef(method, args) = *self.check.expr_ty(fun).kind() {
+                    // The for-loop conversion on &mut I returns the very
+                    // same reference. Its implicit next records Iterator on I.
+                    // Peeling &mut and recording IntoIterator on I would demand
+                    // an unrelated consuming implementation from callers.
+                    if self.tcx.is_lang_item(method, crate::LangItem::IntoIterIntoIter)
+                        && let [source] = call_args
+                        && let ty::Ref(_, inner, hir::Mutability::Mut) = self.check.expr_ty(source).kind()
+                        && matches!(inner.kind(), ty::Param(_))
+                        && self.check.expr_ty(expr) == self.check.expr_ty(source)
+                        && matches!(self.tcx.parent_hir_node(expr.hir_id),
+                            hir::Node::Expr(parent)
+                                if matches!(parent.kind, hir::ExprKind::Match(_, _, hir::MatchSource::ForLoopDesugar)))
+                    {
+                        self.visit_expr(source);
+                        return;
+                    }
                     self.option_default(method, self.check.expr_ty(expr));
                     // The FromIterator contract itself requires the input to be
                     // an IntoIterator. Even when rustc resolves a concrete
