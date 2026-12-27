@@ -9779,7 +9779,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 body?
             } else {
-                self.closure(arg, &[&payload], &mut lines)?
+                self.iterator_callback(arg, &[&payload], &mut lines)?
             };
             match name {
                 "filter" => (

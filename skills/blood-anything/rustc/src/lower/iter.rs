@@ -281,10 +281,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if id.is_local()
             && matches!(self.tcx.def_kind(id), hir::def::DefKind::Ctor(..))
-            && args.skip_binder().is_empty()
+            && matches!(expr.kind, E::Path(_))
+            && args.skip_binder().iter().all(|a| a.as_region().is_some())
             && let [item] = names
         {
             let sig = normalized_signature(self.tcx, Key::original(id))?;
+            if matches!(sig.inputs(), [ty] if crate::types::shared_str(*ty)) {
+                // Blood owns the text even when Rust stores a borrowed
+                // string. The source may still be read after this call.
+                return self.tuple_constructor(id, sig.output(), &format!("({item}).clone()"));
+            }
             return self.scalar_constructor(id, sig, item);
         }
         if id.is_local() || self.program.types.imported_functions.contains(&id) {
@@ -409,14 +415,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Ok(calls::ascii_ranges(item, predicate));
             }
-            if owner.is_char()
-                && let Some(helper) = match name.as_str() {
+            if owner.is_char() {
+                if name.as_str() == "from_u32" {
+                    self.helper("baCharFromU32");
+                    return Ok(format!("baCharFromU32({item})"));
+                }
+                if let Some(helper) = match name.as_str() {
                     "len_utf8" => Some("baCharWidth"),
                     _ => crate::helpers::char_predicate(name.as_str()).map(|(helper, _)| helper),
+                } {
+                    self.helper(helper);
+                    return Ok(format!("{helper}({item})"));
                 }
-            {
-                self.helper(helper);
-                return Ok(format!("{helper}({item})"));
             }
         }
         self.closure(expr, names, setup)
