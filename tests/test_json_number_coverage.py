@@ -1,13 +1,14 @@
-"""Repeatable body-coverage comparisons for serde_json Number scalar conversions.
+"""Repeatable body-coverage comparisons for serde_json Number scalar conversions
+and Value predicate/observers.
 
-A trusted Rust oracle linked against the pinned serde_json evaluates
-Number::from, as_u64/as_i64/as_f64 and the Value::from caller chain on scalar
-boundary inputs, then emits body-coverage cases whose Blood assertions carry
-the observed Rust expectations. The negative observations cover the None
-outcomes: u64::MAX has no i64 view, negative i64 has no u64 view, and a
-fractional f64 has no integer view. The caller row enters value::Value::from
-through number::Number::from, and --probe proves the conversion bodies are
-genuinely reached by the comparisons rather than vacuously translated.
+A trusted Rust oracle linked against the pinned serde_json evaluates the
+covered bodies on scalar boundary inputs and emits body-coverage cases whose
+Blood assertions carry the observed Rust expectations. Negative observations
+cover the None/false outcomes: u64::MAX has no i64 view, negative i64 has no
+u64 view, fractional f64 has no integer view, numbers are never booleans and
+null is never a number. Caller rows enter value::Value::from through
+number::Number::from, and --probe proves the conversion bodies are genuinely
+reached by the comparisons rather than vacuously translated.
 """
 import json
 import os
@@ -91,32 +92,116 @@ fn main() {
 }
 '''
 
+VALUE_ORACLE = r'''
+fn esc(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
+fn row(out: &mut Vec<String>, symbol: &str, body: String) {
+    out.push(format!(
+        r#"{{"symbol":"{symbol}","kind":"value","body":"{}"}}"#,
+        esc(&body)
+    ));
+}
+
+fn main() {
+    let mut out: Vec<String> = Vec::new();
+    for v in [true, false] {
+        let value = serde_json::Value::from(v);
+        let boolean = value.is_boolean();
+        let number = value.is_number();
+        let back = value.as_bool().map(|x| format!(".Some({x})")).unwrap_or(".None".into());
+        row(&mut out, "value__Value_from_13", format!(
+            "assert value__Value_is_boolean(value__Value_from_13({v})) == {boolean}"
+        ));
+        row(&mut out, "value__Value_as_bool", format!(
+            "assert value__Value_as_bool(value__Value_from_13({v})) == {back}"
+        ));
+        row(&mut out, "value__Value_is_number", format!(
+            "assert value__Value_is_number(value__Value_from_13({v})) == {number}"
+        ));
+    }
+    for v in [0u64, 1, u64::MAX] {
+        let value = serde_json::Value::from(v);
+        row(&mut out, "value__Value_is_u64", format!(
+            "assert value__Value_is_u64(value__Value_from_9({v}u64)) == {}", value.is_u64()
+        ));
+        row(&mut out, "value__Value_is_boolean", format!(
+            "assert value__Value_is_boolean(value__Value_from_9({v}u64)) == {}", value.is_boolean()
+        ));
+        row(&mut out, "value__Value_as_bool", format!(
+            "assert value__Value_as_bool(value__Value_from_9({v}u64)) == .None"
+        ));
+    }
+    for v in [-1i64, i64::MIN + 1] {
+        let lit = format!("{v}");
+        let value = serde_json::Value::from(v);
+        row(&mut out, "value__Value_is_u64", format!(
+            "assert value__Value_is_u64(value__Value_from_4({lit}i64)) == {}", value.is_u64()
+        ));
+        row(&mut out, "value__Value_is_i64", format!(
+            "assert value__Value_is_i64(value__Value_from_4({lit}i64)) == {}", value.is_i64()
+        ));
+    }
+    let null = serde_json::Value::Null;
+    row(&mut out, "value__Value_is_null", format!(
+        "assert value__Value_is_null(Value.Null) == {}", null.is_null()
+    ));
+    row(&mut out, "value__Value_is_number", format!(
+        "assert value__Value_is_number(Value.Null) == {}", null.is_number()
+    ));
+    print!("[{}]", out.join(","));
+}
+'''
+
 
 @unittest.skipUnless((JSON / "Cargo.toml").is_file() and shutil.which("blood"),
                      "requires pinned serde_json and native Blood")
 class JsonNumberCoverage(unittest.TestCase):
-    def test_coverage(self):
+    def coverage(self, root, source, probe):
+        port = root / "port"
+        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+        subprocess.run(
+            [sys.executable, SCRIPTS / "ba.py", "translate", "--rustc",
+             JSON / "Cargo.toml", port], check=True, stdout=subprocess.PIPE,
+        )
+        # Trusted oracle crate linked against the pinned serde_json.
+        oracle = root / "oracle"
+        (oracle / "src").mkdir(parents=True)
+        (oracle / "Cargo.toml").write_text(
+            "[package]\nname = \"oracle\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+            f"[dependencies]\nserde_json = {{ path = {json.dumps(str(JSON))} }}\n"
+            "[workspace]\n"
+        )
+        (oracle / "src/main.rs").write_text(source)
+        subprocess.run(["cargo", f"+{TOOLCHAIN}", "build", "--quiet"],
+                       cwd=oracle, check=True)
+        binary = oracle / "target/debug/oracle"
+        rows = json.loads(subprocess.check_output([binary], text=True))
+        # Blood bodies must match the protocol before running it.
+        for row in rows:
+            self.assertIn(row["symbol"] + "(", row["body"], row["symbol"])
+        run = subprocess.run(
+            [sys.executable, SCRIPTS / "ba.py", "body-coverage", port,
+             "--rust-tests", binary, "--probe", probe],
+            capture_output=True, text=True, env=env, timeout=600,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        report = json.loads(run.stdout.splitlines()[-1])
+        # Negative protocol behaviour: probing a blocked or unknown
+        # symbol is rejected instead of fabricating coverage.
+        bad = subprocess.run(
+            [sys.executable, SCRIPTS / "ba.py", "body-coverage", port,
+             "--probe", "de__Deserializer_R__deserialize_number"],
+            capture_output=True, text=True, env=env, timeout=120,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("unknown or blocked", bad.stderr + bad.stdout)
+        return rows, report
+
+    def test_number_coverage(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            port = root / "port"
-            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
-            subprocess.run(
-                [sys.executable, SCRIPTS / "ba.py", "translate", "--rustc",
-                 JSON / "Cargo.toml", port], check=True, stdout=subprocess.PIPE,
-            )
-            # Trusted oracle crate linked against the pinned serde_json.
-            oracle = root / "oracle"
-            (oracle / "src").mkdir(parents=True)
-            (oracle / "Cargo.toml").write_text(
-                "[package]\nname = \"oracle\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
-                f"[dependencies]\nserde_json = {{ path = {json.dumps(str(JSON))} }}\n"
-                "[workspace]\n"
-            )
-            (oracle / "src/main.rs").write_text(ORACLE)
-            subprocess.run(["cargo", f"+{TOOLCHAIN}", "build", "--quiet"],
-                           cwd=oracle, check=True)
-            binary = oracle / "target/debug/oracle"
-            rows = json.loads(subprocess.check_output([binary], text=True))
+            rows, report = self.coverage(Path(tmp), ORACLE, "number__Number_from_5")
             self.assertEqual(len(rows), 32)
             symbols = {row["symbol"] for row in rows}
             self.assertEqual(symbols, {
@@ -125,35 +210,36 @@ class JsonNumberCoverage(unittest.TestCase):
                 "number__Number_as_u64", "number__Number_as_f64",
                 "value__Value_from_9",
             })
-            # Blood bodies must match the protocol before running it.
-            for row in rows:
-                self.assertIn(row["symbol"] + "(", row["body"])
-            run = subprocess.run(
-                [sys.executable, SCRIPTS / "ba.py", "body-coverage", port,
-                 "--rust-tests", binary, "--probe", "number__Number_from_5"],
-                capture_output=True, text=True, env=env, timeout=600,
-            )
-            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
-            report = json.loads(run.stdout.splitlines()[-1])
             bodies = report["bodies"]
             for symbol in symbols:
                 self.assertTrue(bodies[symbol]["comparisons"], symbol)
-            reached = bodies["number__Number_from_5"]["reached_by"]
-            self.assertEqual(len(reached), 13, reached)
-            # Every comparison label entered its target body exactly once.
-            for symbol in symbols:
                 for label, comparison in bodies[symbol]["comparisons"].items():
                     self.assertEqual(comparison["kind"], "value", (symbol, label))
                     self.assertEqual(comparison["samples"], 1, (symbol, label))
-            # Negative protocol behaviour: probing a blocked or unknown
-            # symbol is rejected instead of fabricating coverage.
-            bad = subprocess.run(
-                [sys.executable, SCRIPTS / "ba.py", "body-coverage", port,
-                 "--probe", "de__Deserializer_R__deserialize_number"],
-                capture_output=True, text=True, env=env, timeout=120,
-            )
-            self.assertNotEqual(bad.returncode, 0)
-            self.assertIn("unknown or blocked", bad.stderr + bad.stdout)
+            reached = bodies["number__Number_from_5"]["reached_by"]
+            # Ten direct conversion observations plus the three caller rows
+            # entering through value::Value::from.
+            self.assertEqual(len(reached), 13, reached)
+
+    def test_value_predicate_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rows, report = self.coverage(Path(tmp), VALUE_ORACLE, "value__Value_from_13")
+            self.assertEqual(len(rows), 21)
+            symbols = {row["symbol"] for row in rows}
+            self.assertEqual(symbols, {
+                "value__Value_from_13", "value__Value_as_bool",
+                "value__Value_is_boolean", "value__Value_is_number",
+                "value__Value_is_u64", "value__Value_is_i64",
+                "value__Value_is_null",
+            })
+            bodies = report["bodies"]
+            for symbol in symbols:
+                self.assertTrue(bodies[symbol]["comparisons"], symbol)
+                for label, comparison in bodies[symbol]["comparisons"].items():
+                    self.assertEqual(comparison["kind"], "value", (symbol, label))
+                    self.assertEqual(comparison["samples"], 1, (symbol, label))
+            reached = bodies["value__Value_from_13"]["reached_by"]
+            self.assertEqual(len(reached), 6, reached)
 
 
 if __name__ == "__main__":
