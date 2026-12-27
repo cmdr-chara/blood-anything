@@ -4650,6 +4650,296 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(block(&lines)))
     }
 
+    // Evaluate a closure while binding the pieces of its sole tuple
+    // parameter directly. This is required for mutable iterator items:
+    // materializing `(index, &mut element)` in Blood would detach the
+    // mutable view from its backing slice.
+    fn closure_with_tuple_pieces(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        pieces: &[(&'tcx Pat<'tcx>, String)],
+        setup: &mut Vec<String>,
+    ) -> Code {
+        let expr = match expr.kind {
+            E::Path(ref path)
+                if let Res::Local(key) = self.check.qpath_res(path, expr.hir_id)
+                    && let Some(&local) = self.local_closures.get(&key) =>
+            {
+                local
+            }
+            _ => expr,
+        };
+        let E::Closure(closure) = expr.kind else {
+            return Err("mutable enumerate callback is not a closure".into());
+        };
+        let body = self.tcx.hir_body(closure.body);
+        if result_parts(self.tcx, self.check.expr_ty(body.value)).is_some()
+            && !self.closure_result_value
+        {
+            return Err("Result-valued iterator callback".into());
+        }
+        if body.params.len() != 1 {
+            return Err("closure arity".into());
+        }
+        let outer = self.bindings.clone();
+        for (i, capture) in self.tcx.closure_captures(closure.def_id).iter().enumerate() {
+            let ty = capture.place.base_ty;
+            if self.has_interior_borrow(ty.peel_refs()) {
+                return Err("iterator capture with interior borrow".into());
+            }
+            if capture.is_by_ref() {
+                continue;
+            }
+            if let ty::Param(param) = ty.kind()
+                && self.program.functions[&self.key].callables.contains_key(&param.index)
+            {
+                return Err("owned iterator callback capture".into());
+            }
+            if !capture.place.projections.is_empty() {
+                return Err("projected iterator capture by value".into());
+            }
+            let key = capture.get_root_variable();
+            let source = outer
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| self.local_name(key));
+            if ty.is_ref() && !self.program.types.cloneable_data(ty) {
+                self.bindings.insert(key, source);
+            } else {
+                let name =
+                    self.unique_local(format!("baCapture{}_{i}", expr.hir_id.local_id.as_u32()));
+                setup.push(format!("let {name}: {} = {source}", self.ty(ty)?));
+                self.bindings.insert(key, name);
+            }
+        }
+        let mut locals = Vec::new();
+        for (pat, base) in pieces {
+            self.bind_pattern(pat, base, &mut locals)?;
+        }
+        let previous = self.in_closure;
+        self.in_closure = true;
+        let result = if let E::Block(closure_block, None) = body.value.kind
+            && self.closure_has_guard_return(closure_block)
+        {
+            self.closure_guard_value_parts(closure_block.stmts, closure_block.expr)
+        } else {
+            self.expr(body.value)
+        };
+        self.in_closure = previous;
+        self.bindings = outer;
+        if locals.is_empty() {
+            return result;
+        }
+        locals.push(result?);
+        Ok(block(&locals))
+    }
+
+    fn enumerate_tuple_pieces(
+        &self,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Result<(&'tcx Pat<'tcx>, &'tcx Pat<'tcx>), String> {
+        let expr = match callback.kind {
+            E::Path(ref path)
+                if let Res::Local(key) = self.check.qpath_res(path, callback.hir_id)
+                    && let Some(&local) = self.local_closures.get(&key) =>
+            {
+                local
+            }
+            _ => callback,
+        };
+        let E::Closure(closure) = expr.kind else {
+            return Err("mutable enumerate callback is not a closure".into());
+        };
+        let body = self.tcx.hir_body(closure.body);
+        if body.params.len() != 1 {
+            return Err("mutable enumerate callback pattern".into());
+        }
+        let PatKind::Tuple([index_pat, value], dots) = body.params[0].pat.kind else {
+            return Err("mutable enumerate callback pattern".into());
+        };
+        if dots.as_opt_usize().is_some() {
+            return Err("mutable enumerate callback pattern".into());
+        }
+        let plain = |pat: &'tcx Pat<'tcx>| {
+            matches!(
+                pat.kind,
+                PatKind::Binding(hir::BindingMode::NONE, _, _, None) | PatKind::Wild
+            )
+        };
+        if !plain(index_pat) || !plain(value) {
+            return Err("mutable enumerate callback pattern".into());
+        }
+        Ok((index_pat, value))
+    }
+
+    // `iter_mut().enumerate().for_each` over a contiguous mutable slice is
+    // an indexed write-through scan. Bind the tuple pieces directly: a
+    // materialized Blood tuple would detach the mutable element view.
+    fn mutable_enumerate_slice_for_each(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
+        if name != "for_each" || args.len() != 1 {
+            return Ok(None);
+        }
+        let E::MethodCall(_, iter, [], _) = recv.kind else {
+            return Ok(None);
+        };
+        if !self.iterator_method(recv, "enumerate") {
+            return Ok(None);
+        }
+        let E::MethodCall(_, base, [], _) = iter.kind else {
+            return Ok(None);
+        };
+        let Some(iter_id) = self.check.type_dependent_def_id(iter.hir_id) else {
+            return Ok(None);
+        };
+        if !self.inherent_slice_method(iter_id, &["iter_mut"]) {
+            return Ok(None);
+        }
+        let base_ty = self.check.expr_ty(base).peel_refs();
+        let element = match base_ty.kind() {
+            ty::Array(element, _) | ty::Slice(element) => *element,
+            ty::Adt(def, params)
+                if self.tcx.is_diagnostic_item(sym::Vec, def.did()) =>
+            {
+                params.type_at(0)
+            }
+            _ => return Ok(None),
+        };
+        if wide_int(element)
+            || !(element.is_numeric() || element.is_bool() || element.is_char())
+        {
+            return Ok(None);
+        }
+        let mut setup = Vec::new();
+        let Some(source_place) = self.exclusive_place(base, &mut setup)? else {
+            return Ok(None);
+        };
+        if self.contains_partial_slice(base) {
+            return Ok(None);
+        }
+        let n = recv.hir_id.local_id.as_u32();
+        let len = self.unique_local(format!("baEnumLen{n}"));
+        let index = self.unique_local(format!("baEnumIndex{n}"));
+        let (index_pat, value_pat) = self.enumerate_tuple_pieces(&args[0])?;
+        setup.push(format!("let {len}: u64 = {source_place}.len()"));
+        let body = self.closure_with_tuple_pieces(
+            &args[0],
+            &[
+                (index_pat, index.clone()),
+                (value_pat, format!("{source_place}[{index}]")),
+            ],
+            &mut setup,
+        )?;
+        setup.push(format!("for {index} in 0..{len} {}", block(&[body])));
+        Ok(Some(block(&setup)))
+    }
+
+    // A mutable `chunks_mut(width).enumerate().for_each` terminal is a
+    // write-through scan over disjoint contiguous windows. Materialize each
+    // chunk as a mutable view only inside its iteration; the final chunk may
+    // be short, exactly like `chunks_mut`.
+    fn mutable_chunks_for_each(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
+        if name != "for_each" || args.len() != 1 {
+            return Ok(None);
+        }
+        let E::MethodCall(_, chunks, [], _) = recv.kind else {
+            return Ok(None);
+        };
+        if !self.iterator_method(recv, "enumerate") {
+            return Ok(None);
+        }
+        let E::MethodCall(_, base, [width], _) = chunks.kind else {
+            return Ok(None);
+        };
+        let Some(chunks_id) = self.check.type_dependent_def_id(chunks.hir_id) else {
+            return Ok(None);
+        };
+        if !self.inherent_slice_method(chunks_id, &["chunks_mut"]) {
+            return Ok(None);
+        }
+        let base_ty = self.check.expr_ty(base).peel_refs();
+        let element = match base_ty.kind() {
+            ty::Array(element, _) | ty::Slice(element) => *element,
+            ty::Adt(def, params)
+                if self.tcx.is_diagnostic_item(sym::Vec, def.did()) =>
+            {
+                params.type_at(0)
+            }
+            _ => return Ok(None),
+        };
+        if wide_int(element)
+            || !(element.is_numeric() || element.is_bool() || element.is_char())
+        {
+            return Ok(None);
+        }
+        let mut place_setup = Vec::new();
+        let n = recv.hir_id.local_id.as_u32();
+        let source_place = if let Some((root, start, end)) = self.subslice_dest(base, &mut place_setup)? {
+            let view = self.unique_local(format!("baChunkOuter{n}"));
+            place_setup.push(format!(
+                "let {view} = baChunkMut(mut {root}, {start}, {end})"
+            ));
+            view
+        } else {
+            let Some(place) = self.exclusive_place(base, &mut place_setup)? else {
+                return Ok(None);
+            };
+            if !place_setup.is_empty() || self.contains_partial_slice(base) {
+                return Ok(None);
+            }
+            place
+        };
+        let width_name = self.unique_local(format!("baChunkWidth{n}"));
+        let total = self.unique_local(format!("baChunksLen{n}"));
+        let at = self.unique_local(format!("baChunksAt{n}"));
+        let current = self.unique_local(format!("baChunkIndex{n}"));
+        let start = self.unique_local(format!("baChunkStart{n}"));
+        let end = self.unique_local(format!("baChunkEnd{n}"));
+        let chunk = self.unique_local(format!("baChunk{n}"));
+        let len = format!("{source_place}.len()");
+        self.program
+            .types
+            .helpers
+            .borrow_mut()
+            .insert("baChunkMut".to_owned());
+        let mut setup = place_setup;
+        setup.extend([
+            format!("let {width_name}: u64 = {}", self.expr(width)?),
+            format!("assert {width_name} > 0"),
+            format!(
+                "let {total}: u64 = if {len} == 0 {{ 0 }} else {{ ({len} - 1) / {width_name} + 1 }}"
+            ),
+            format!("let {at}: u64 = 0"),
+        ]);
+        let (index_pat, value_pat) = self.enumerate_tuple_pieces(&args[0])?;
+        let body = self.closure_with_tuple_pieces(
+            &args[0],
+            &[(index_pat, current.clone()), (value_pat, chunk.clone())],
+            &mut setup,
+        )?;
+        let steps = vec![
+            format!("let {current}: u64 = {at}"),
+            format!("{at} = {at} + 1"),
+            format!("let {start} = {current} * {width_name}"),
+            format!(
+                "let {end} = if {width_name} > {len} - {start} {{ {len} }} else {{ {start} + {width_name} }}"
+            ),
+            format!("let {chunk} = baChunkMut(mut {source_place}, {start}, {end})"),
+            body,
+        ];
+        setup.push(format!("while {at} < {total} {}", block(&steps)));
+        Ok(Some(block(&setup)))
+    }
+
     // State machine operations of the primitive unsigned integer range
     // iterator. The range itself is already represented as its `(start, end)`
     // payload, so advancing it is exact when the receiver is an exclusive
@@ -5005,6 +5295,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(value);
         }
         if let Some(value) = self.enumerate_slice_terminal(recv, name, args)? {
+            return Ok(value);
+        }
+        if let Some(value) = self.mutable_enumerate_slice_for_each(recv, name, args)? {
+            return Ok(value);
+        }
+        if let Some(value) = self.mutable_chunks_for_each(recv, name, args)? {
             return Ok(value);
         }
         if let Some(value) = self.integer_range_terminal(recv, name, args)? {
