@@ -278,8 +278,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     }
 
     // Evaluate a concrete fmt-like implementation only when its normal control
-    // flow is a single infallible `write_str` tail write. Any branch, panic
-    // edge, formatter use, or other call is rejected by fmt_tail mode. The
+    // flow leads to a single infallible `write_str` tail write. A known
+    // discriminant can select a branch or a delegated Display impl. The
     // resulting text is the exact byte content that would have been appended
     // to the string formatter.
     fn eval_single_write_fmt(
@@ -288,7 +288,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         receiver: &MirValue<'tcx>,
     ) -> Result<String, String> {
         let tcx = self.tcx();
-        if !tcx.is_mir_available(instance.def_id()) {
+        if self.depth >= 7 || !tcx.is_mir_available(instance.def_id()) {
             return Err("fmt concrete dispatch metadata".into());
         }
         let body = tcx.optimized_mir(instance.def_id());
@@ -315,7 +315,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             MirValue {
                 text: receiver.text.clone(),
                 ty: receiver_ty,
-                shape: MirShape::Plain,
+                shape: match &receiver.shape {
+                    shape @ MirShape::Adt { .. } => shape.clone(),
+                    _ => MirShape::Plain,
+                },
             },
         );
         env.insert(
@@ -333,6 +336,20 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             return Err("fmt write value type".into());
         }
         Ok(result.text)
+    }
+
+    pub(super) fn adt_display_text(&mut self, value: &MirValue<'tcx>) -> Code {
+        let ty = value.ty.peel_refs();
+        if !matches!(value.shape, MirShape::Adt { .. })
+            || !ty.is_adt()
+            || ty.has_non_region_param()
+            || ty.has_escaping_bound_vars()
+        {
+            return Err("fmt unproven receiver".into());
+        }
+        let display = self.tcx().get_diagnostic_item(sym::Display).ok_or("Display")?;
+        let instance = self.resolve_fmt_instance(display, ty)?;
+        self.eval_single_write_fmt(instance, value)
     }
 
     fn mir_dyn_display_text(
@@ -388,6 +405,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             }
         }
         let ty = value.ty.peel_refs();
+        if matches!(value.shape, MirShape::Adt { .. }) {
+            let text = self.adt_display_text(value)?;
+            lines.push(format!("{buf}.push({text})"));
+            return Ok(());
+        }
         if self.lower.program.types.format_arguments(ty) {
             lines.push(format!("{buf}.push((({}).text).clone())", value.text));
             return Ok(());

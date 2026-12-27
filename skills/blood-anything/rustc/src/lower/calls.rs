@@ -5937,10 +5937,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         let (target, types) = self.resolved(id, generic_args.skip_binder());
-        if !target.is_local()
-            && !self.program.functions.contains_key(&Key::original(target))
+        let original = self.program.functions.get(&Key::original(target));
+        let can_inline = if target.is_local() {
+            matches!(fun.kind, E::Path(_)) && args.len() == 2
+                && crate::types::dynamic(self.check.expr_ty_adjusted(&args[1])).is_some()
+                && original.is_none_or(|f| f.todo.is_some())
+        } else {
+            original.is_none()
+        };
+        if can_inline
             && let Some(code) =
-                self.external_mir_call(target, types, e, &args.iter().collect::<Vec<_>>())?
+                self.inline_mir_call(target, types, e, &args.iter().collect::<Vec<_>>())?
         {
             return Ok(code);
         }

@@ -93,8 +93,7 @@ struct MirInline<'a, 'b, 'tcx> {
     closure_refs: std::cell::RefCell<HashMap<mir::Local, mir::Local>>,
     machine: bool,
     has_bounds_check: bool,
-    // Specialized proof mode for fmt-like trait methods: admit only straight-line
-    // evaluation that ends in one infallible Formatter::write_str tail call.
+    // Follow only a statically determined path to an infallible tail write.
     fmt_tail: bool,
 }
 
@@ -1366,6 +1365,13 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     return Err("mir discriminant base".into());
                 };
                 let ty = base.ty.discriminant_ty(self.tcx());
+                if self.fmt_tail
+                    && def.is_enum()
+                    && let MirShape::Adt { variant, .. } = base.shape
+                {
+                    let tag = def.discriminant_for_variant(self.tcx(), variant);
+                    return self.scalar_const_value(ty, tag.val);
+                }
                 let width = self.lower.scalar_width(ty).ok_or("mir discriminant type")?;
                 let suffix = self.lower.ty(ty)?;
                 let mut arms = Vec::new();
@@ -2363,6 +2369,10 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         path: &mut HashSet<mir::BasicBlock>,
     ) -> Result<MirValue<'tcx>, String> {
         let discr = self.eval_operand(discr, env)?;
+        if self.fmt_tail {
+            let tag = Self::scalar_const(&discr.shape).ok_or("fmt dynamic branch")?;
+            return self.eval_block(targets.target_for_value(tag), env.clone(), gas, path);
+        }
         if Self::shape_has_box_address(&discr.shape) {
             return Err("mir observable box address switch".into());
         }
@@ -2740,6 +2750,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             && !matches!(
                 data.terminator().kind,
                 mir::TerminatorKind::Goto { .. }
+                    | mir::TerminatorKind::SwitchInt { .. }
                     | mir::TerminatorKind::Call { .. }
                     | mir::TerminatorKind::Return
             )
@@ -2829,27 +2840,35 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     return Ok(self.diverging(self.instantiate(self.local_ty(destination.local))));
                 }
                 if self.fmt_tail {
-                    let mut inputs = Vec::new();
-                    for operand in args.iter() {
-                        let input = self.eval_operand(&operand.node, &env)?;
-                    if Self::shape_has_box_address(&input.shape) {
+                    if destination.as_local() != Some(mir::RETURN_PLACE)
+                        || !target.is_some_and(|next| self.tail_returns(self.body, next))
+                    {
+                        return Err("fmt non-tail call".into());
+                    }
+                    let [first, second] = args.as_ref() else {
+                        return Err("fmt call arity".into());
+                    };
+                    let first = self.eval_operand(&first.node, &env)?;
+                    let mut write = self.eval_operand(&second.node, &env)?;
+                    if Self::shape_has_box_address(&first.shape) || Self::shape_has_box_address(&write.shape) {
                         return Err("mir observable box address call".into());
                     }
-                    inputs.push(input);
+                    if !self.is_formatter_write_str(id) {
+                        // Delegation must forward the original formatter directly.
+                        if !self.tcx().trait_of_assoc(id)
+                            .is_some_and(|tr| self.tcx().is_diagnostic_item(sym::Display, tr))
+                            || second.node.place().and_then(|p| p.as_local()) != Some(mir::Local::from_usize(2))
+                            || !first.ty.is_ref()
+                            || nested_args.type_at(0) != first.ty.peel_refs()
+                        {
+                            return Err("fmt write or effect".into());
+                        }
+                        let text = self.adt_display_text(&first)?;
+                        write = self.value(text, self.tcx().types.str_);
                     }
-                    if self.is_formatter_write_str(id)
-                        && inputs.len() == 2
-                        && destination.local == mir::Local::ZERO
-                        && destination.projection.is_empty()
-                        && target.is_some_and(|next| self.tail_returns(self.body, next))
-                    {
-                        let mut write = inputs[1].clone();
-                        write.shape = MirShape::FormattedText;
-                        path.remove(&start);
-                        return Ok(write);
-                    }
+                    write.shape = MirShape::FormattedText;
                     path.remove(&start);
-                    return Err("fmt write or effect".into());
+                    return Ok(write);
                 }
                 if let [source, pattern] = args.as_ref()
                     && self.place_ty_of(&source.node).peel_refs().is_str()
@@ -5696,8 +5715,39 @@ impl<'tcx> Lower<'_, 'tcx> {
         e: &'tcx Expr<'tcx>,
         hir_args: &[&'tcx Expr<'tcx>],
     ) -> Result<Option<String>, String> {
-        if id.is_local()
-            || !self.tcx.is_mir_available(id)
+        if id.is_local() {
+            return Ok(None);
+        }
+        self.inline_mir_call(id, args, e, hir_args)
+    }
+
+    // The enum path must name the unit constructor itself. Constants and
+    // expressions with the same type do not establish a discriminant.
+    fn unit_constructor(&self, arg: &Expr<'tcx>) -> Option<rustc_abi::VariantIdx> {
+        let E::Path(ref path) = arg.kind else { return None };
+        let Res::Def(_, ctor) = self.check.qpath_res(path, arg.hir_id) else { return None };
+        let input = self.check.expr_ty(arg);
+        let def = input.ty_adt_def()?;
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        if !def.is_enum() || !self.check.expr_adjustments(arg).is_empty()
+            || !self.tcx.type_is_copy_modulo_regions(env, input)
+        {
+            return None;
+        }
+        def.variants().iter_enumerated().find_map(|(index, variant)| {
+            (variant.fields.is_empty() && variant.ctor.is_some_and(|(_, id)| id == ctor))
+                .then_some(index)
+        })
+    }
+
+    pub(super) fn inline_mir_call(
+        &mut self,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        e: &'tcx Expr<'tcx>,
+        hir_args: &[&'tcx Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
+        if !self.tcx.is_mir_available(id)
             || self.tcx.intrinsic(id).is_some()
             || self.tcx.fn_sig(id).skip_binder().safety().is_unsafe()
         {
@@ -5777,6 +5827,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                 (adjusted, None)
             })
             .collect();
+        // A local formatter adapter with an unrepresentable dyn parameter
+        // can be specialized at a direct call with inert, closed inputs.
+        // Only return an actual translated consumer of the resulting text.
+        let local_variant = if id.is_local() {
+            let [variant, description] = hir_args else { return Ok(None) };
+            let Some(index) = self.unit_constructor(variant) else { return Ok(None) };
+            if recovered_inputs[1].1.is_none()
+                || !matches!(description.kind, E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, text)
+                     if matches!(text.kind, E::Lit(lit) if matches!(lit.node, LitKind::Str(..))))
+            {
+                return Ok(None);
+            }
+            Some(index)
+        } else {
+            None
+        };
         let closure_inputs: Vec<Option<(rustc_span::def_id::DefId, ty::GenericArgsRef<'tcx>)>> =
             hir_args
                 .iter()
@@ -5871,6 +5937,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             names.push(name.clone());
             let (text, shape) = if let Some((place, _)) = &mutable_targets[index] {
                 (place.clone(), MirShape::MutablePlace)
+            } else if index == 0 && let Some(variant) = local_variant {
+                (name.clone(), MirShape::Adt { variant, fields: Vec::new() })
             } else {
                 (
                     name.clone(),
@@ -5916,6 +5984,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             inline.eval_block(mir::BasicBlock::ZERO, env.clone(), &mut gas, &mut path)
         };
         let result = match structured_result {
+                Ok(result) if id.is_local() && !matches!(result.shape, MirShape::LocalTail(_)) => {
+                    return Ok(None);
+                }
+                Err(_) if id.is_local() => return Ok(None),
                 Ok(result) => result,
                 Err(_structured_error) => {
                     // Cyclic bodies cannot be structured expressions, but the
