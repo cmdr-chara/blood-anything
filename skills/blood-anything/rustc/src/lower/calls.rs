@@ -2917,7 +2917,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .get(&param)
                         .map(|callable| callable.moves.clone())
                 });
-                self.function_value(arg, moves.as_deref())?
+                // A borrowed formal forwards the same callback object. An
+                // instantiation of a by-value formal with &mut F is different:
+                // it may retain the reference or call through a blanket impl.
+                if let ty::Ref(_, inner, hir::Mutability::Mut) = declared[index].kind()
+                    && matches!(inner.kind(), ty::Param(_))
+                    && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, local) = arg.kind
+                    && self.check.expr_ty_adjusted(arg) == self.check.expr_ty(arg)
+                    && let E::Path(ref path) = local.kind
+                    && let Res::Local(_) = self.check.qpath_res(path, local.hir_id)
+                    && let ty::Param(param) = self.check.expr_ty(local).kind()
+                    && let Some(callback) = self.program.functions[&self.key]
+                        .callables
+                        .get(&param.index)
+                    && moves.as_ref() == Some(&callback.moves)
+                {
+                    self.function_value(local, moves.as_deref())?
+                } else {
+                    self.function_value(arg, moves.as_deref())?
+                }
             } else if key.array_view(index) && self.byte_buffer_cast_key(arg).is_some() {
                 self.byte_buffer_cast_arg(arg)?
             } else if key.array_view(index)

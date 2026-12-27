@@ -4922,6 +4922,16 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         Ok(true)
     }
 
+    fn none_pattern(&self, pat: &'tcx Pat<'tcx>) -> bool {
+        if let PatKind::Expr(p) = pat.kind
+            && let PatExprKind::Path(ref path) = p.kind
+            && let Res::Def(DefKind::Ctor(..), ctor) = self.check.qpath_res(path, p.hir_id)
+        {
+            return self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionNone);
+        }
+        false
+    }
+
     fn some_binding(&self, pat: &'tcx Pat<'tcx>) -> Option<hir::HirId> {
         let PatKind::TupleStruct(ref path, [inner], dots) = pat.kind else {
             return None;
@@ -5081,10 +5091,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         }
         match fallback.pat.kind {
             PatKind::Wild => {}
-            PatKind::Expr(p) if some.guard.is_none()
-                && let PatExprKind::Path(ref path) = p.kind
-                && let Res::Def(DefKind::Ctor(..), ctor) = self.check.qpath_res(path, p.hir_id)
-                && self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionNone) => {}
+            _ if some.guard.is_none() && self.none_pattern(fallback.pat) => {}
             _ => return Ok(None),
         }
         let mut scan = PayloadUses::new(self, key);
@@ -11812,7 +11819,13 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 }) {
                     return Err("range match without fallback".into());
                 }
-                let result = result_parts(self.tcx, self.check.expr_ty(head)).is_some();
+                let parts = result_parts(self.tcx, self.check.expr_ty(head));
+                let result = parts.is_some();
+                let option_error = parts.is_some_and(|(_, err)| {
+                    err.ty_adt_def().is_some_and(|def| {
+                        self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                    })
+                });
                 let error_payload_unused = result
                     && arms.iter().all(|arm| match arm.pat.kind {
                         PatKind::Wild => true,
@@ -11960,6 +11973,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                                     destructured_error = Some(format!(".Err({outer})"));
                                 }
                                 PatKind::Expr(_) if self.check.pat_ty(inner).is_integral() => (),
+                                _ if option_error && arm.guard.is_none()
+                                    && (self.none_pattern(inner) || self.some_binding(inner).is_some()) => (),
                                 _ => return Err("destructured error".into()),
                             }
                         }

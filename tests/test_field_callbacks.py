@@ -1064,6 +1064,116 @@ test "specialization and callers reuse the same cursor" {
 """
 
 
+RECURSIVE_SOURCE = r"""
+pub fn cascade<T, F: FnMut(T, T) -> T>(
+    start: T,
+    mut rest: Vec<Result<T, Option<T>>>,
+    f: &mut F,
+) -> T {
+    let Some(item) = rest.pop() else { return start };
+    match item {
+        Ok(x) => cascade(f(start, x), rest, f),
+        Err(None) => start,
+        Err(Some(x)) => f(start, x),
+    }
+}
+pub fn twice<T, F: FnMut(T, T) -> T>(a: T, b: T, c: T, d: T, mut f: F) -> T {
+    let v = cascade(a, vec![Err(Some(c)), Ok(b)], &mut f);
+    cascade(v, vec![Err(None), Ok(d)], &mut f)
+}
+pub fn digits<T: Into<i32>>(a: T) -> i32 {
+    let mut calls = 0;
+    let out = twice(a.into(), 3, 4, 5, |x, y| {
+        calls += 1;
+        x * 10 + y + calls
+    });
+    out + calls * 10000
+}
+pub fn example() -> i32 {
+    digits(2u8)
+}
+pub fn forward_by_value<F: FnMut(i32) -> i32>(mut f: F) -> i32 {
+    f(42)
+}
+pub fn unproven<F: FnMut(i32) -> i32>(mut f: F) -> i32 {
+    forward_by_value(&mut f)
+}
+pub fn guarded(x: Result<i32, Option<i32>>) -> i32 {
+    match x {
+        Ok(x) => x,
+        Err(Some(v)) if v > 0 => v,
+        _ => 0,
+    }
+}
+pub enum Other { None, Some(i32) }
+pub fn unrelated(x: Result<i32, Other>) -> i32 {
+    match x {
+        Ok(x) => x,
+        Err(Other::Some(v)) => v,
+        Err(Other::None) => 0,
+    }
+}
+"""
+
+RECURSIVE_ORACLE = r"""
+fn main() {
+    let mut calls = 0;
+    let v = cascade(vec![1], vec![Err(Some(vec![3])), Ok(vec![2])], &mut |mut a, b| {
+        calls += 1;
+        a.extend(b);
+        a
+    });
+    assert_eq!(v, [1, 2, 3]);
+    assert_eq!(calls, 2);
+    let mut calls = 0;
+    assert_eq!(twice(2, 3, 4, 5, |a, b| {
+        calls += 1;
+        a * 10 + b + calls
+    }), 2468);
+    assert_eq!(calls, 3);
+    assert_eq!(digits(2u8), 32468);
+    assert_eq!(example(), 32468);
+}
+"""
+
+RECURSIVE_NATIVE = r"""
+impl BaTrait_std_convert_Into<i32> for u8 {
+    fn into_T(move x: Self) -> i32 { x.to_i32() }
+}
+test "move vector out of nested error" {
+    let calls:i32 = 0
+    let start:Vec<i32> = [1]
+    let rest:Vec<std.Result<Vec<i32>,Option<Vec<i32>>>> = [
+        std.Result<Vec<i32>,Option<Vec<i32>>>.Err(Option<Vec<i32>>.Some([3])),
+        std.Result<Vec<i32>,Option<Vec<i32>>>.Ok([2])
+    ]
+    let v = cascade<Vec<i32>>(move start, move rest, {
+        (move a:Vec<i32>, move b:Vec<i32>) -> Vec<i32> => {
+            calls += 1
+            for x in b { a.push(x) }
+            a
+        }
+    })
+    assert v == [1i32, 2, 3]
+    assert calls == 2
+}
+test "reuse a callback after recursion" {
+    let calls:i32 = 0
+    let v = twice<i32>(move 2, move 3, move 4, move 5, {
+        (move a:i32, move b:i32) -> i32 => {
+            calls += 1
+            a * 10 + b + calls
+        }
+    })
+    assert v == 2468
+    assert calls == 3
+    assert digits<u8>(move 2u8) == 32468
+    assert @DIGITS@(2u8) == 32468
+    assert example() == 32468
+}
+"""
+
+
 @unittest.skipUnless(
     shutil.which("blood") and shutil.which("rustup")
     and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
@@ -1103,6 +1213,12 @@ class FieldCallbacks(unittest.TestCase):
     def test_short_circuit_borrowed_iterator(self):
         self.compare(
             FOLD_SOURCE, FOLD_ORACLE, FOLD_NATIVE, set(), ("relay",), 3,
+        )
+
+    def test_recursive_callback_and_nested_error(self):
+        self.compare(
+            RECURSIVE_SOURCE, RECURSIVE_ORACLE, RECURSIVE_NATIVE,
+            {"guarded", "unrelated", "unproven"}, ("digits",), 2,
         )
 
     def compare(self, rust, main, native, rejected, instances, count):
