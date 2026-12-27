@@ -6852,11 +6852,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(value);
         }
-        // <String as From<&str>>::from is exactly a text copy: the impl in
-        // alloc clones the bytes. Both std and alloc spellings appear.
-        // The call resolves to the trait method, so the implementing type
-        // is the first generic argument. For String the only impl in scope
-        // is alloc's, which copies the bytes exactly.
+        // <String as From<&str>>::from is exactly a text copy, while
+        // <String as From<char>>::from encodes exactly one Unicode scalar.
+        // Both impls live in alloc and the call resolves to the trait method,
+        // so the implementing type is the first generic argument.
         if let [source] = args
             && tcx.item_name(id).as_str() == "from"
             && tcx
@@ -6866,9 +6865,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self_ty
                 .ty_adt_def()
                 .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String))
-            && self.check.expr_ty(source).peel_refs().is_str()
         {
-            return Ok(format!("({}).clone()", self.expr(source)?));
+            let source_ty = self.check.expr_ty(source);
+            if source_ty.peel_refs().is_str() {
+                return Ok(format!("({}).clone()", self.expr(source)?));
+            }
+            if source_ty.is_char() {
+                return Ok(format!("std.text.from_scalar({})", self.expr(source)?));
+            }
         }
         if !id.is_local()
             && tcx.item_name(id).as_str() == "new"

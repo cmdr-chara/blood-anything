@@ -14,6 +14,8 @@ CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
 TOOLCHAIN = re.search(
     r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
 )[1]
+ALGORITHMS = Path(os.environ.get("BA_ALGORITHMS_CHECKOUT", ROOT.parent / "clones" / "Rust"))
+PALINDROME = ALGORITHMS / "src/string/palindrome.rs"
 
 
 def installed():
@@ -114,6 +116,12 @@ pub fn effectful(s: &str, calls: &mut u64) -> bool {
 '''
 
 
+
+def is_palindrome_python(text):
+    chars = [c for c in text if c.isalnum()]
+    chars = [chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in chars]
+    return chars == chars[::-1]
+
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class CharsSnapshot(unittest.TestCase):
     def translate(self, root: Path, source: str, name: str) -> Path:
@@ -185,6 +193,87 @@ test "double ended chars snapshots" {
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
 
+    @unittest.skipUnless(PALINDROME.is_file(), "requires the pinned TheAlgorithms/Rust checkout")
+    def test_real_palindrome_unicode_and_caller_match_rust(self):
+        cases = [
+            "",
+            "!!!",
+            "A man, a plan, a canal: Panama",
+            "0P",
+            "ÉÉ",
+            "Éé",
+            "é-é",
+            "é-É",
+            "ẞß",
+            "A😊a",
+            "。",
+        ]
+        real_source = PALINDROME.read_text().split("#[cfg(test)]", 1)[0]
+        source_text = real_source + "\npub fn caller_probe(s: &str) -> bool { is_palindrome(s) }\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "input.rs"
+            source.write_text(source_text)
+            main = ["fn main() {"]
+            for index, text in enumerate(cases):
+                literal = json.dumps(text, ensure_ascii=False)
+                main.append(f' println!("P{index}|{{}}", is_palindrome({literal}));')
+                main.append(f' println!("C{index}|{{}}", caller_probe({literal}));')
+            main.append("}")
+            oracle_source = root / "oracle.rs"
+            oracle_source.write_text(source_text + "\n" + "\n".join(main) + "\n")
+            oracle_bin = root / "oracle"
+            built = subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", oracle_source, "-o", oracle_bin],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr)
+            run = subprocess.run([oracle_bin], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            oracle = run.stdout.splitlines()
+            self.assertEqual(len(oracle), len(cases) * 2)
+
+            port = self.translate(root, source_text, "real_palindrome")
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertIsNone(items["is_palindrome"]["todo"])
+            self.assertIsNone(items["caller_probe"]["todo"])
+
+            lines = ["namespace baport", 'test "real palindrome unicode rust oracle" {']
+            for index, text in enumerate(cases):
+                expected = oracle[index * 2].split("|", 1)[1]
+                self.assertEqual(expected, str(is_palindrome_python(text)).lower())
+                literal = json.dumps(text, ensure_ascii=False)
+                prefix = "" if expected == "true" else "!"
+                lines.append(f"    assert {prefix}is_palindrome({literal})")
+                caller_expected = oracle[index * 2 + 1].split("|", 1)[1]
+                self.assertEqual(caller_expected, expected)
+                lines.append(f"    assert {prefix}caller_probe({literal})")
+            lines.append("}")
+            test = port / "real_palindrome_test.blood"
+            test.write_text("\n".join(lines) + "\n")
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            native = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "native.db", test],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout + native.stderr)
+            check = subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+
+
     def test_captured_or_effectful_filters_stay_todo(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -193,6 +282,7 @@ test "double ended chars snapshots" {
                 report = json.loads((port / "translation.json").read_text())
                 item = report["functions"][0]
                 self.assertIsNotNone(item["todo"], item)
+
 
 
 if __name__ == "__main__":

@@ -3507,9 +3507,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
         let mut fields = Vec::with_capacity(operands.values.len());
+        let mut escaped_scalars = vec![false; operands.values.len()];
+        let mut display_only = vec![true; operands.values.len()];
+        for (ctor, &field) in ctors.iter().zip(&operands.field_by_ctor) {
+            display_only[field] &= *ctor == FmtCtor::Display;
+        }
         for (index, value) in operands.values.into_iter().enumerate() {
-            let ty = self.check.expr_ty_adjusted(value).peel_refs();
-            let text = if Self::fmt_repeatable(value) {
+            let mut ty = self.check.expr_ty_adjusted(value).peel_refs();
+            let text = if display_only[index]
+                && let Some(escaped) = self.fmt_char_escape_debug(value)?
+            {
+                escaped_scalars[index] = true;
+                ty = self.tcx.types.str_;
+                let name = self.unique_local(format!("baFmtArg{index}"));
+                lines.push(format!("let {name}: str = {escaped}"));
+                name
+            } else if Self::fmt_repeatable(value) {
                 self.expr(value)?
             } else {
                 let name = self.unique_local(format!("baFmtArg{index}"));
@@ -3529,8 +3542,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         let bound: Vec<_> = operands
             .field_by_ctor
-            .into_iter()
-            .map(|field| fields[field].clone())
+            .iter()
+            .map(|&field| fields[field].clone())
             .collect();
         // Argument::from_usize checks dynamic counts before formatting starts.
         for (ctor, (_, value, _)) in ctors.iter().zip(&bound) {
@@ -3549,6 +3562,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 FmtToken::Hole { position, spec } => {
                     let at = *position as usize;
                     let (ty, text, arg) = bound.get(at).ok_or("fmt hole count")?;
+                    // EscapeDebug writes scalars directly to the formatter,
+                    // ignoring width and alignment even for a single char.
+                    if escaped_scalars[operands.field_by_ctor[at]] {
+                        lines.push(format!("{buf}.push({text})"));
+                        continue;
+                    }
                     let ctor = ctors.get(at).copied().unwrap_or(FmtCtor::Display);
                     self.fmt_push_typed(
                         buf,
@@ -3595,6 +3614,31 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::Field(base, _) => matches!(base.kind, E::Path(_)),
             _ => false,
         }
+    }
+
+    // The Display impl of char::escape_debug is exactly the concatenation of
+    // the escaped scalar. Render that text directly; the iterator itself is a
+    // lazy standard type with no observable state beyond the input char.
+    fn fmt_char_escape_debug(&mut self, e: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let mut value = e;
+        while let E::DropTemps(inner) | E::Use(inner, _) = value.kind {
+            value = inner;
+        }
+        let E::MethodCall(_, receiver, [], _) = value.kind else {
+            return Ok(None);
+        };
+        let Some(id) = self.check.type_dependent_def_id(value.hir_id) else {
+            return Ok(None);
+        };
+        if self.tcx.item_name(id).as_str() != "escape_debug"
+            || !self.inherent_char_method(id)
+            || !self.check.expr_ty(receiver).peel_refs().is_char()
+        {
+            return Ok(None);
+        }
+        let input = self.expr(receiver)?;
+        self.helper("baCharEscapeDebug");
+        Ok(Some(format!("baCharEscapeDebug({input})")))
     }
 
     fn fmt_lower_hex_text(&mut self, ty: Ty<'tcx>, arg: &'tcx Expr<'tcx>, value: &str) -> Code {
@@ -12410,18 +12454,23 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         format!("if {present} {{ {some} }} else {{ {none} }}"),
                     ]));
                 }
+                fn unconditional_fallback(pat: &hir::Pat<'_>) -> bool {
+                    match pat.kind {
+                        PatKind::Wild | PatKind::Binding(_, _, _, None) => true,
+                        PatKind::Or(parts) => parts.iter().any(unconditional_fallback),
+                        _ => false,
+                    }
+                }
                 if arms.iter().any(|arm| match arm.pat.kind {
                     PatKind::Range(..) => true,
                     PatKind::Or(parts) => {
                         parts.iter().any(|p| matches!(p.kind, PatKind::Range(..)))
                     }
                     _ => false,
-                }) && !arms.iter().any(|arm| {
-                    matches!(
-                        arm.pat.kind,
-                        PatKind::Wild | PatKind::Binding(_, _, _, None)
-                    )
-                }) {
+                }) && !arms
+                    .iter()
+                    .any(|arm| arm.guard.is_none() && unconditional_fallback(arm.pat))
+                {
                     return Err("range match without fallback".into());
                 }
                 let parts = result_parts(self.tcx, self.check.expr_ty(head));

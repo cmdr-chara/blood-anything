@@ -23,6 +23,8 @@ pub fn u128_text(x: u128) -> String { x.to_string() }
 pub fn i128_text(x: i128) -> String { x.to_string() }
 pub fn parse_unwrap_u(text: &str) -> u128 { text.parse().unwrap() }
 pub fn parse_unwrap_i(text: &str) -> i128 { text.parse().unwrap() }
+pub fn direct_multiply_probe(a: i128, b: i128) -> i128 { _multiply(a, b) }
+pub fn normalize_probe(a: String, n: usize) -> String { normalize(a, n) }
 '''
 
 
@@ -78,6 +80,10 @@ class WideIntegerText(unittest.TestCase):
                 main.append(f' println!("P{{}}", {function}({json.dumps(text)}));')
             for a, b in products:
                 main.append(f' println!("M{{}}", multiply({a}i128, {b}i128));')
+            for a, b in products:
+                main.append(f' println!("D{{}}", direct_multiply_probe({a}i128, {b}i128));')
+            for text, width in [("", 0), ("12", 5), ("123", 2), ("", 3), ("00012", 5)]:
+                main.append(f' println!("N{{}}", normalize_probe({json.dumps(text)}.to_string(), {width}));')
             main.append("}")
             oracle_source = root / "oracle.rs"
             oracle_source.write_text(rust_source + "\n" + "\n".join(main) + "\n")
@@ -101,7 +107,7 @@ class WideIntegerText(unittest.TestCase):
             items = {item["rust"]: item for item in report["functions"]}
             for name in (
                 "multiply", "_multiply", "normalize", "u128_text", "i128_text",
-                "parse_unwrap_u", "parse_unwrap_i",
+                "parse_unwrap_u", "parse_unwrap_i", "direct_multiply_probe", "normalize_probe",
             ):
                 self.assertIsNone(items[name]["todo"], name)
 
@@ -122,12 +128,24 @@ class WideIntegerText(unittest.TestCase):
                 function = "parse_unwrap_u" if kind == "u" else "parse_unwrap_i"
                 lines.append(f"    assert baport.{function}({json.dumps(text)}) == {pair(expected)}")
                 cursor += 1
+            direct_lines = ["namespace baport", 'test "direct private karatsuba bodies" {']
             for a, b in products:
                 expected = int(oracle[cursor][1:])
                 self.assertEqual(expected, a * b)
                 lines.append(f"    assert baport.multiply({pair(a)}, {pair(b)}) == {pair(expected)}")
                 cursor += 1
+            for a, b in products:
+                expected = int(oracle[cursor][1:])
+                self.assertEqual(expected, a * b)
+                direct_lines.append(f"    assert _multiply({pair(a)}, {pair(b)}) == {pair(expected)}")
+                cursor += 1
+            for text, width in [("", 0), ("12", 5), ("123", 2), ("", 3), ("00012", 5)]:
+                expected = oracle[cursor][1:]
+                self.assertEqual(expected, text.rjust(width, "0"))
+                direct_lines.append(f"    assert normalize(move {json.dumps(text)}, {width}) == {json.dumps(expected)}")
+                cursor += 1
             lines.append("}")
+            direct_lines.append("}")
             test = port / "wide_text_test.blood"
             test.write_text("\n".join(lines) + "\n")
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
@@ -149,6 +167,20 @@ class WideIntegerText(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", result.stdout)
+            direct_test = port / "wide_text_direct_test.blood"
+            direct_test.write_text("\n".join(direct_lines) + "\n")
+            direct_result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "direct-db", direct_test],
+                cwd=port,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(direct_result.returncode, 0, direct_result.stdout + direct_result.stderr)
+            self.assertIn(
+                "listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0",
+                direct_result.stdout,
+            )
             self.assertEqual(cursor, len(oracle))
 
             panic_source = root / "panic_oracle.rs"
