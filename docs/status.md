@@ -8,6 +8,7 @@
 | Rust → Blood | Two compiled programs, seven matching inputs | Newline counting only |
 | Language notes | Written guidance | Guidance alone does not provide an adapter |
 | [Blood patterns](../skills/blood-anything/references/idioms.md) | Three executable examples for list clipping, validation and parsing | Isolated tests with Blood 0.0.23 on Linux |
+| [Port verification](../tests/test_verification.py) | Native mutation replay, induced failures, approved contracts, exhaustive domains, frozen CLI and function examples, stale reports and a second compiler invocation | Linux x86-64, Blood 0.0.23, Python 3.10 and Rust 1.100.0. The compiler comparison used separate installations of the same release. |
 | Benchmarking | Wall, CPU and peak RSS with a 32 MiB allocation regression test | See also [per-export timings](../benchmarks/README.md) |
 | Native FFI | Rust scaffold and Blood exports compiled for Rust, C, Python, Go and Node.js | Linux x86-64, scalar results and byte buffers |
 | MCP | SDK client, access modes, resource discovery, generation, compilation, replay and mismatch detection | stdio with Python MCP 1.29.0 |
