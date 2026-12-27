@@ -3644,6 +3644,7 @@ mod pz_writes;
 mod pz_operations;
 mod pz_display;
 mod pz_slice_ends;
+mod pz_lookup_tables;
 
 // Extract the private functions from the same checkout as the translation.
 include!("numeric.rs");
@@ -3908,6 +3909,7 @@ fn main() -> std::io::Result<()> {
     pz_metadata::generate(output)?;
     pz_display::generate(output)?;
     pz_slice_ends::generate(output)?;
+    pz_lookup_tables::generate(output)?;
     optional_vectors(output)?;
     cached_revision(output)?;
     indexed_loans(output)?;
