@@ -12423,16 +12423,14 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         } else {
                             value
                         };
-                        // A literal owns its items, and str items are read views.
-                        // So does a snapshot returned to the caller.
+                        // A literal owns its items, while str items and immutable
+                        // reference snapshots are read views of their owners.
                         Ok(
                             if crate::types::shared_str(self.check.expr_ty(x))
-                                || (self.program.functions[&self.key].snapshot_text
-                                    || self.option_snapshot)
-                                    && self
-                                        .program
-                                        .types
-                                        .snapshot_ref(self.check.expr_ty_adjusted(x))
+                                || self
+                                    .program
+                                    .types
+                                    .snapshot_ref(self.check.expr_ty_adjusted(x))
                             {
                                 format!("({value}).clone()")
                             } else {

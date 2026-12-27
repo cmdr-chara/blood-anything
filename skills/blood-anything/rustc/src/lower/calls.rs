@@ -14666,7 +14666,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("pop_front of a non-place".into());
                 };
                 let target = self.check.expr_ty(e);
-                if self.program.types.borrowed(target) {
+                if self.program.types.borrowed(target)
+                    && !self.program.types.snapshot_cloneable_data(target)
+                {
                     return Err("pop_front of a borrowed element".into());
                 }
                 lines.push(format!("(try {place}.remove(0u64)).ok()"));
