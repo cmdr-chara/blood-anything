@@ -2474,12 +2474,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         let owner = tcx.parent(def_id);
         let actual = self.check.expr_ty(receiver);
         let env = ty::TypingEnv::post_analysis(tcx, self.id);
-        if !owner.is_local()
-            || tcx.trait_of_assoc(method) != Some(owner)
+        if tcx.trait_of_assoc(method) != Some(owner)
             || tcx.generics_of(method).count() != 1
             || alias.args.len() != 1
             || alias.args.type_at(0) != tcx.types.self_param
-            || !matches!(actual.kind(), ty::Param(_))
+        {
+            return false;
+        }
+        // External providers implement the trait operation in Blood. Its
+        // borrowed result must be tied to the receiver and its element type
+        // must be the provider's own associated type.
+        if !owner.is_local() {
+            return matches!(actual.peel_refs().kind(), ty::Param(_))
+                && tcx.type_is_copy_modulo_regions(env, actual.peel_refs())
+                && crate::types::projection_copy(tcx, def_id);
+        }
+        if !matches!(actual.kind(), ty::Param(_))
             || !self.fixed_local(receiver)
             || !matches!(self.check.expr_adjustments(receiver), [borrow]
                 if matches!(borrow.kind, Adjust::Borrow(_)))
@@ -3273,6 +3283,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 source.clone()
             } else if let Some(name) = &projection_from {
                 name.clone()
+            } else if formal_input(declaration_ty.peel_refs()) {
+                self.program.types.in_trait(tr, |types| types.signature_type(declaration_ty))?
             } else if byte_buffer_input {
 
                 "[Option<u8>]".into()
@@ -3672,6 +3684,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.program
                     .types
                     .in_trait(owner, |types| types.signature_type(declaration_sig.output()))?
+            } else if projected && !owner.is_local()
+                && matches!(declaration_sig.output().kind(),
+                    ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice())
+            {
+                self.program.types.in_trait(owner, |types| {
+                    types.signature_type(declaration_sig.output())
+                })?
             } else if projected && iterator_related_trait(tcx, owner) {
                 output(declaration_sig.output(), true)?
             } else {

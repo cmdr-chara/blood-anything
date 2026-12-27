@@ -146,13 +146,14 @@ pub(super) fn proven(types: &Types<'_>, id: DefId) -> bool {
                         return;
                     }
                 }
-                E::MethodCall(..)
+                E::MethodCall(_, receiver, ..)
                     if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
                         && tcx.fn_sig(method).skip_binder().safety().is_unsafe() =>
                 {
                     if unchecked_range(tcx, self.check, expr).is_none()
                         && unchecked_element(tcx, self.check, expr).is_none()
-                        && !(self.shared_inputs
+                        && !((self.shared_inputs
+                            || matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, _, Not)))
                             && crate::lower::shared_read_call(self.types, self.check, self.env, expr))
                     {
                         self.valid = false;

@@ -328,9 +328,9 @@ pub struct Lower<'a, 'tcx> {
     char_cursors: HashMap<hir::HirId, text::CharCursor>,
     text_splits: HashSet<hir::HirId>,
     pipeline_positions: HashMap<String, PipelinePosition>,
-    // Reverse pipelines that consume an owned vector by moving every item
-    // out through pop(). Their item is owned rather than a copied view.
-    owned_reverse_items: HashSet<hir::HirId>,
+    // Pipelines that consume owned vector items by moving every item out.
+    // Their item is owned rather than a copied view.
+    owned_move_items: HashSet<hir::HirId>,
     // Set while a reduce() terminal consumes an iterator chain: hash
     // container iteration is only exact when the consuming terminal is
     // provably independent of iteration order. The for-loop path never sets
@@ -695,7 +695,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             char_cursors: HashMap::new(),
             text_splits: HashSet::new(),
             pipeline_positions: HashMap::new(),
-            owned_reverse_items: HashSet::new(),
+            owned_move_items: HashSet::new(),
             hash_reduce: 0,
             sealed_positions: HashMap::new(),
             array_chunks: HashMap::new(),
@@ -2032,7 +2032,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
         }
         let map_ty = self.check.expr_ty(map_receiver).peel_refs();
-        if !self.program.types.hash_map(map_ty) {
+        if !self.program.types.hash_map(map_ty) && !self.program.types.tree_map(map_ty) {
             return None;
         }
         Some((map_receiver, key, default))
@@ -4461,6 +4461,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             && !matches!(ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
             && !self.program.types.tree_map(ty)
             && !self.program.types.integer_range(ty)
+            && self.program.types.sequence_cursor_item(ty).is_none()
             && self.fmt_debug_sequence_element(ty).is_none()
         {
             return Err("fmt forward".into());
@@ -4488,7 +4489,10 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             let text = self.expr(arg)?;
             return self.fmt_debug_push_typed(buf, ty, text, lines);
         }
-        if self.program.types.tree_map(ty) || self.fmt_debug_sequence_element(ty).is_some() {
+        if self.program.types.tree_map(ty)
+            || self.program.types.sequence_cursor_item(ty).is_some()
+            || self.fmt_debug_sequence_element(ty).is_some()
+        {
             let text = self.expr(arg)?;
             let value = if Self::fmt_repeatable(arg) {
                 text
@@ -4682,6 +4686,12 @@ let {pair} = {value}[{at}].clone()
                 value_lines.join("\n")
             ));
             return Ok(());
+        }
+        if let Some(item) = self.program.types.sequence_cursor_item(ty) {
+            // Ordered map cursors expose only the remaining entries to Debug.
+            let cursor = self.unique_local("baFmtCursor".into());
+            lines.push(format!("let {cursor} = ({value}).clone()"));
+            return self.fmt_debug_push_sequence(buf, item, format!("{cursor}.items"), lines);
         }
         if let Some(element) = self.fmt_debug_sequence_element(ty) {
             return self.fmt_debug_push_sequence(buf, element, value, lines);
@@ -11968,9 +11978,29 @@ let {pair} = {value}[{at}].clone()
                     };
                     lines.push(format!("let {k}: {kt} = {}", self.expr(key)?));
                     lines.push(format!("let {d}: {vt} = {}", self.expr(default)?));
-                    lines.push(format!("let {cur}: {vt} = ({map}.lookup({k})).unwrap_or({d})"));
                     let plain = &op.node.as_str()[..op.node.as_str().len() - 1];
-                    lines.push(format!("{map}.insert({k}, {cur} {plain} {rhs})"));
+                    let map_ty = self.check.expr_ty(map_receiver).peel_refs();
+                    if self.program.types.tree_map(map_ty) {
+                        if !self.blood_ordered(key_ty) || wide_int(key_ty) {
+                            return Err("entry mutation key".into());
+                        }
+                        let at = self.unique_local(format!("baEntryAt{n}"));
+                        lines.push(format!("let {at}: u64 = 0"));
+                        lines.push(format!(
+                            "while {at} < {map}.len() && {map}[{at}].0 < {k} {{ {at} = {at} + 1 }}"
+                        ));
+                        // or_insert installs the default before the arithmetic can trap.
+                        lines.push(format!(
+                            "if !({at} < {map}.len() && {map}[{at}].0 == {k}) {{
+    match (try {map}.insert({at}, ({k}, {d}))) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}
+}}"
+                        ));
+                        lines.push(format!("let {cur}: {vt} = {map}[{at}].1"));
+                        lines.push(format!("{map}[{at}] = ({k}, {cur} {plain} {rhs})"));
+                    } else {
+                        lines.push(format!("let {cur}: {vt} = ({map}.lookup({k})).unwrap_or({d})"));
+                        lines.push(format!("{map}.insert({k}, {cur} {plain} {rhs})"));
+                    }
                     lines.push("()".into());
                     return Ok(block(&lines));
                 }

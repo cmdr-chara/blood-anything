@@ -99,6 +99,59 @@ impl<'tcx> Lower<'_, 'tcx> {
         scan.valid
     }
 
+    fn owned_vec_into_iter(
+        &self,
+        expr: &'tcx Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, Ty<'tcx>)> {
+        let call = crate::program::strip_trivial_hir(expr);
+        let E::MethodCall(_, receiver, [], _) = call.kind else {
+            return None;
+        };
+        let method = self.check.type_dependent_def_id(call.hir_id)?;
+        let owner = self.tcx.trait_of_assoc(method)?;
+        let ty = self.check.expr_ty(receiver);
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if !self.tcx.is_diagnostic_item(sym::IntoIterator, owner)
+            || self.tcx.item_name(method).as_str() != "into_iter"
+            || !self.tcx.is_diagnostic_item(sym::Vec, def.did())
+            || !self.program.types.global_allocator(args)
+            || self.check.expr_ty_adjusted(receiver) != ty
+        {
+            return None;
+        }
+        Some((crate::program::strip_trivial_hir(receiver), args.type_at(0)))
+    }
+
+    // Both conversions must consume the original vectors. Only the standard
+    // iterator conversion may run ahead of a short-circuiting consumer.
+    fn flattened_vec_element(
+        &self,
+        source: &'tcx Expr<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Option<Ty<'tcx>> {
+        let (_, row) = self.owned_vec_into_iter(source)?;
+        let E::Closure(closure) = callback.kind else {
+            return None;
+        };
+        let body = self.tcx.hir_body(closure.body);
+        let [param] = body.params else {
+            return None;
+        };
+        let PatKind::Binding(_, key, _, None) = param.pat.kind else {
+            return None;
+        };
+        let (operand, element) = self.owned_vec_into_iter(body.value)?;
+        if !self.tcx.closure_captures(closure.def_id).is_empty()
+            || self.check.pat_ty(param.pat) != row
+            || crate::program::local_path_binding(&self.check, operand) != Some(key)
+        {
+            return None;
+        }
+        Some(element)
+    }
+
     // A flat_map whose callback is exactly the resolved primitive
     // to_*_bytes method is pure. Over a fixed array source the whole
     // expansion is bounded, so materializing it cannot observe the laziness
@@ -2371,7 +2424,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         "let {value} = match (try {storage}.pop()) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
                     ));
                     *item = value;
-                    self.owned_reverse_items.insert(x.hir_id);
+                    self.owned_move_items.insert(x.hir_id);
                     return Ok((format!("0..{len}"), false));
                 }
             }
@@ -3055,12 +3108,33 @@ impl<'tcx> Lower<'_, 'tcx> {
                         *item = cloned;
                     }
                     ("flat_map", [f]) => {
-                        if !indexable
+                        let vec_rows = self.flattened_vec_element(recv, f);
+                        if (vec_rows.is_none() && (!indexable || source.starts_with("move ")))
                             || !steps.is_empty()
                             || source.starts_with("mut ")
-                            || source.starts_with("move ")
                         {
                             return Err("flat_map source".into());
+                        }
+                        if let Some(element) = vec_rows {
+                            if !self.program.types.cloneable_data(element) {
+                                return Err("flat_map element".into());
+                            }
+                            self.seal_positions(&source, steps);
+                            let n = x.hir_id.local_id.as_u32();
+                            let values = self.unique_local(format!("baFlatRows{n}"));
+                            let inner = self.unique_local(format!("baFlatRowValue{n}"));
+                            let element_ty = self.ty(element)?;
+                            setup.push(format!("let {values}: Vec<{element_ty}> = []"));
+                            let outer = source.strip_prefix("move ").unwrap_or(&source);
+                            setup.push(format!(
+                                "for {item} in move {outer} {{
+    for {inner} in move {item} {{
+        {values}.push({inner})
+    }}
+}}"
+                            ));
+                            self.owned_move_items.insert(x.hir_id);
+                            return Ok((format!("move {values}"), true));
                         }
                         let Some(source_len) = self.fixed_array_iter_len(recv) else {
                             return Err("flat_map source".into());
@@ -6450,7 +6524,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     } else if fresh
                         || copied_owned
                         || self.filter_map_output(recv)
-                        || self.owned_reverse_items.contains(&recv.hir_id)
+                        || self.owned_move_items.contains(&recv.hir_id)
                     {
                         ("[]".into(), format!("{acc}.push(move {item})"))
                     } else if element.has_non_region_param() {

@@ -4086,7 +4086,9 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                     };
                     if !matches!(source.ty.kind(), ty::Ref(_, _, hir::Mutability::Not))
                         || !matches!(self.normalize_ty(source.ty.peel_refs()).kind(),
-                            ty::Slice(t) if t.is_primitive() && !wide_int(*t))
+                            ty::Slice(t) if self.lower.program.types.is_copy(*t)
+                                && !self.lower.program.types.borrowed(*t)
+                                && self.lower.program.types.blood(*t).is_ok())
                     {
                         return Err("mir unchecked slice source".into());
                     }

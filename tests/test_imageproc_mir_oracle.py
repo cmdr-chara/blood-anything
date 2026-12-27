@@ -389,6 +389,7 @@ impl BaTrait_std_clone_Clone for Ext_image__Rgb<u8> {
 
 impl BaTrait_image_Pixel<u8> for Ext_image__Rgb<u8> {
     fn CHANNEL_COUNT() -> u8 { 3u8 }
+    fn channels(p: Self) -> [u8] { p.field0[..] }
     fn from_slice(data: [u8]) -> Self {
         Ext_image__Rgb<u8> { field0: [data[0], data[1], data[2]] }
     }
@@ -402,6 +403,7 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Rgb<u8> {
         Ext_image__Rgb<u8> { field0: [f(move a0, move b0), f(move a1, move b1), f(move a2, move b2)] }
     }
     fn subpixel_clamp_f32(move x: f32) -> u8 { BaTrait_definitions_Clamp.clamp_T<u8>(move x) }
+    fn subpixel_from_P_Subpixel(move x: u8) -> f32 { BaTrait_std_convert_Into.into_T<u8>(move x) }
     fn subpixel_into_f32(move x: u8) -> f32 { BaTrait_std_convert_Into.into_T<u8>(move x) }
 }
 
@@ -419,6 +421,7 @@ impl BaIndex_BaTrait_image_Pixel_channels_mut<f32> for Ext_image__Rgb<f32> {
 }
 impl BaTrait_image_Pixel<f32> for Ext_image__Rgb<f32> {
     fn CHANNEL_COUNT() -> u8 { 3u8 }
+    fn channels(p: Self) -> [f32] { p.field0[..] }
     fn from_slice(data: [f32]) -> Self {
         Ext_image__Rgb<f32> { field0: [data[0], data[1], data[2]] }
     }
@@ -426,6 +429,7 @@ impl BaTrait_image_Pixel<f32> for Ext_image__Rgb<f32> {
         Ext_image__Rgb<f32> { field0: [f(move p.field0[0], move b.field0[0]), f(move p.field0[1], move b.field0[1]), f(move p.field0[2], move b.field0[2])] }
     }
     fn subpixel_clamp_f32(move x: f32) -> f32 { x }
+    fn subpixel_from_P_Subpixel(move x: f32) -> f32 { x }
     fn subpixel_into_f32(move x: f32) -> f32 { x }
 }
 

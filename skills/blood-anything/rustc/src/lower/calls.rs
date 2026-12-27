@@ -4107,9 +4107,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                         self.concrete_witnesses.push((owner, actual));
                         continue;
                     }
-                    // A trait and implementor that both come from dependency
-                    // crates still have a real impl there: register it so the
-                    // witness can be emitted from the impl's actual bodies.
+                    // Resolving a dependency impl proves Rust dispatch only.
+                    // Require the emitted Blood witness to cover the live
+                    // operations as well, just as for a local implementor.
                     // External enum implementors (Cow and similar) erase to
                     // representations whose inner standard witnesses Blood
                     // cannot provide, so their emitted bodies would not pass
@@ -4127,6 +4127,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         if !impls.contains(&key) {
                             impls.push(key);
                         }
+                        self.concrete_witnesses.push((owner, actual));
                         continue;
                     }
                     return Err("standard trait witness".into());

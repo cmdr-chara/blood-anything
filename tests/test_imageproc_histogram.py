@@ -1,0 +1,202 @@
+"""Direct Rust/Blood comparisons for Pixel::channels histogram readers."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from test_imageproc_mir_oracle import CLI, IMAGEPROC, ROOT, installed
+
+
+WITNESS = '''
+impl BaTrait_std_clone_Clone for Ext_image__Luma<u8> {
+    fn clone_op(p: Self) -> Self { p }
+}
+impl BaTrait_image_Pixel<u8> for Ext_image__Luma<u8> {
+    fn CHANNEL_COUNT() -> u8 { 1u8 }
+    fn channels(p: Self) -> [u8] { p.field0[..] }
+    fn from_slice(data: [u8]) -> Self {
+        assert data.len() == 1
+        Ext_image__Luma<u8> { field0: [data[0]] }
+    }
+    fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move u8, move u8) -> u8) -> Self {
+        Ext_image__Luma<u8> { field0: [f(move p.field0[0], move b.field0[0])] }
+    }
+    fn subpixel_clamp_f32(move x: f32) -> u8 {
+        if x < 255.0f32 {
+            if x > 0.0f32 { x.to_u8() } else { 0u8 }
+        } else {
+            255u8
+        }
+    }
+    fn subpixel_from_P_Subpixel(move x: u8) -> f32 { x.to_f32() }
+    fn subpixel_into_f32(move x: u8) -> f32 { x.to_f32() }
+}
+'''
+
+
+@unittest.skipUnless(installed(), "requires Blood, pinned rustc and BA_IMAGEPROC_CHECKOUT")
+class ImageprocHistogram(unittest.TestCase):
+    def test_histset_and_channel_histograms_match_rust(self):
+        checkout = IMAGEPROC.resolve()
+        pinned = json.loads((ROOT / "benchmarks/sources.json").read_text())
+        actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip()
+        self.assertEqual(actual, pinned["image-rs/imageproc"])
+        median = (checkout / "src/filter/median.rs").read_text()
+        # Exercise the pinned crate's private methods alongside the public API.
+        hist_set = median[median.index("struct HistSet {"):median.index("#[cfg(not(miri))]")]
+        start = median.index("fn initialise_histogram_for_top_left_pixel")
+        windows = median[start:median.index("\n}", median.index("fn slide_right", start)) + 2]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            port = root / "port"
+            subprocess.run([*CLI, checkout / "Cargo.toml", port], check=True, stdout=subprocess.DEVNULL)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            for name in [
+                "filter__median__HistSet_incr",
+                "filter__median__HistSet_decr",
+                "initialise_histogram_for_top_left_pixel",
+                "slide_right",
+                "histogram",
+                "cumulative_histogram",
+                "filter__bilateral__GaussianEuclideanColorDistance_color_distance",
+            ]:
+                self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
+
+            (root / "src").mkdir()
+            (root / "Cargo.toml").write_text(f'''
+[package]
+name = "imageproc-histogram-oracle"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
+''')
+            (root / "src/main.rs").write_text(r'''
+use imageproc::definitions::Image;
+use imageproc::image::{GenericImageView, Luma, Pixel};
+use imageproc::filter::bilateral::{ColorDistance, GaussianEuclideanColorDistance};
+use imageproc::stats::{cumulative_histogram, histogram};
+use std::cmp::{max, min};
+
+''' + hist_set + '\n' + windows + r'''
+
+fn blood_bytes(image: &Image<Luma<u8>>) -> String {
+    image.as_raw().iter().map(|value| format!("{value}u8")).collect::<Vec<_>>().join(", ")
+}
+
+fn main() {
+    let image = Image::<Luma<u8>>::from_fn(4, 3, |x, y| {
+        Luma([((x * 47 + y * 29 + x * y * 11 + 5) % 251) as u8])
+    });
+    println!("namespace baport");
+    println!("test \u{22}histset and channel histograms\u{22} {{");
+    println!(
+        "    let image: Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> = Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> {{ width: 4u32, height: 3u32, _phantom: (), color: Ext_image__metadata__cicp__CicpRgb {{ primaries: .SRgb, transfer: .Bt709, luminance: .Constant }}, data: [{}] }}",
+        blood_bytes(&image)
+    );
+
+    let hist = histogram(&image);
+    println!("    let public_hist = histogram<Ext_image__Luma<u8>>(image)");
+    println!("    assert public_hist.channels.len() == {}", hist.channels.len());
+    for value in 0..=255u8 {
+        println!(
+            "    assert public_hist.channels[0][{}] == {}u32",
+            value, hist.channels[0][value as usize]
+        );
+    }
+    let cumulative = cumulative_histogram(&image);
+    println!("    let public_cumulative = cumulative_histogram<Ext_image__Luma<u8>>(image)");
+    for value in 0..=255u8 {
+        println!(
+            "    assert public_cumulative.channels[0][{}] == {}u32",
+            value, cumulative.channels[0][value as usize]
+        );
+    }
+
+    let mut direct = HistSet::new(1, 4);
+    unsafe {
+        direct.incr(&image, 0, 0);
+        direct.incr(&image, 1, 0);
+        direct.incr(&image, 2, 1);
+        direct.incr(&image, 3, 2);
+        direct.decr(&image, 1, 0);
+    }
+    println!("    let direct = filter__median__HistSet_new(1u8, 4u32)");
+    println!("    filter__median__HistSet_incr<Ext_image__Luma<u8>>(mut direct, image, 0u32, 0u32)");
+    println!("    filter__median__HistSet_incr<Ext_image__Luma<u8>>(mut direct, image, 1u32, 0u32)");
+    println!("    filter__median__HistSet_incr<Ext_image__Luma<u8>>(mut direct, image, 2u32, 1u32)");
+    println!("    filter__median__HistSet_incr<Ext_image__Luma<u8>>(mut direct, image, 3u32, 2u32)");
+    println!("    filter__median__HistSet_decr<Ext_image__Luma<u8>>(mut direct, image, 1u32, 0u32)");
+    println!("    assert direct.expected_count == {}u32", direct.expected_count);
+    for value in 0..=255u8 {
+        println!(
+            "    assert direct.data[0][{}] == {}u32",
+            value, direct.data[0][value as usize]
+        );
+    }
+
+    let mut initial = initialise_histogram_for_top_left_pixel(&image, 1, 1);
+    println!("    let initial = initialise_histogram_for_top_left_pixel<Ext_image__Luma<u8>>(image, 1u32, 1u32)");
+    println!("    assert initial.expected_count == {}u32", initial.expected_count);
+    for value in 0..=255u8 {
+        println!(
+            "    assert initial.data[0][{}] == {}u32",
+            value, initial.data[0][value as usize]
+        );
+    }
+    slide_right(&mut initial, &image, 1, 0, 1, 1);
+    println!("    slide_right<Ext_image__Luma<u8>>(mut initial, image, 1u32, 0u32, 1u32, 1u32)");
+    println!("    assert initial.expected_count == {}u32", initial.expected_count);
+    for value in 0..=255u8 {
+        println!(
+            "    assert initial.data[0][{}] == {}u32",
+            value, initial.data[0][value as usize]
+        );
+    }
+    let distance = GaussianEuclideanColorDistance::new(10.0);
+    println!("    let distance = filter__bilateral__GaussianEuclideanColorDistance_new(10.0f32)");
+    for (left, right) in [(5u8, 5u8), (5, 52), (93, 216), (250, 5)] {
+        let expected = distance.color_distance(&Luma([left]), &Luma([right]));
+        println!(
+            "    assert filter__bilateral__GaussianEuclideanColorDistance_color_distance<u8, Ext_image__Luma<u8>>(distance, Ext_image__Luma<u8> {{ field0: [{}u8] }}, Ext_image__Luma<u8> {{ field0: [{}u8] }}) == {:?}f32",
+            left, right, expected
+        );
+    }
+    println!("}}");
+}
+''')
+            oracle = subprocess.run(
+                ["cargo", "run", "--quiet"], cwd=root, capture_output=True, text=True
+            )
+            self.assertEqual(oracle.returncode, 0, oracle.stderr)
+            (port / "histogram_test.blood").write_text(oracle.stdout)
+            with (port / "port.blood").open("a") as output:
+                output.write(WITNESS)
+
+            env = dict(os.environ)
+            env["BLOOD_NO_VERDICT_CACHE"] = "1"
+            check = subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check.db", "."],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+            native = subprocess.run(
+                ["blood", "test", "histogram_test.blood", "--engine", "native", "--db", root / "native.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            output = native.stdout + native.stderr
+            self.assertEqual(native.returncode, 0, output[-2500:])
+            self.assertIn(
+                "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0",
+                output,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5554,6 +5554,19 @@ impl<'tcx> Program<'tcx> {
 
     fn concrete_local_witness_supported(&self, owner: DefId, actual: Ty<'tcx>) -> bool {
         let tcx = self.types.tcx;
+        if tcx.lang_items().iterator_trait() == Some(owner)
+            && crate::types::is_std_iter_fuse(tcx, actual)
+            && let ty::Adt(_, args) = actual.kind()
+        {
+            let operations = self.functions.values()
+                .filter(|f| f.todo.is_none())
+                .flat_map(|f| &f.operations)
+                .filter(|op| op.owner == owner)
+                .map(|op| (op.name.clone(), op.clone()))
+                .collect();
+            return fuse_iterator_implementation(tcx, &trait_name(tcx, owner), &operations).is_some()
+                && self.concrete_local_witness_supported(owner, args.type_at(0));
+        }
         if (tcx.is_diagnostic_item(rustc_span::sym::Borrow, owner)
             || tcx.is_diagnostic_item(rustc_span::sym::BorrowMut, owner))
             && let ty::Adt(def, args) = actual.kind()

@@ -25,6 +25,7 @@ impl BaTrait_num_ToPrimitive for u32 {
 
 impl BaTrait_image_Pixel<u32> for Ext_image__Luma<u32> {
     fn CHANNEL_COUNT() -> u8 { 1u8 }
+    fn channels(p: Self) -> [u32] { p.field0[..] }
     fn from_slice(data: [u32]) -> Self {
         Ext_image__Luma<u32> { field0: [data[0]] }
     }
@@ -38,6 +39,7 @@ impl BaTrait_image_Pixel<u32> for Ext_image__Luma<u32> {
             4294967295u32
         }
     }
+    fn subpixel_from_P_Subpixel(move x: u32) -> f32 { x.to_f32() }
     fn subpixel_into_f32(move x: u32) -> f32 { x.to_f32() }
 }
 
