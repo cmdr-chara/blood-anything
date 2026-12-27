@@ -119,6 +119,12 @@ fn assert_cfg_state(tests: &mut String, var: &str, cfg: &DebugLogCfgFile) {
         cfg.aliases.len()
     )
     .unwrap();
+    writeln!(
+        tests,
+        "    assert {var}.alias_map.len() == {}u64",
+        cfg.alias_map.len()
+    )
+    .unwrap();
     for (index, alias) in cfg.aliases.iter().enumerate() {
         writeln!(tests, "    assert {var}.aliases[{index}] == {}", q(alias)).unwrap();
         if let Some(command) = cfg.alias_map.get(alias) {
@@ -259,6 +265,12 @@ fn constructors(tests: &mut String) {
         symbols.symbol_count()
     )
     .unwrap();
+    writeln!(
+        tests,
+        "    assert symbols.by_id.len() == {}u64",
+        symbols.symbol_count()
+    )
+    .unwrap();
     tests.push_str("}\n");
 }
 
@@ -280,6 +292,13 @@ fn number_map(tests: &mut String) {
     tests.push_str("    let numbers = NumberMap { values: move values }\n");
     let taken = map.take_for_gc();
     tests.push_str("    let taken = pool_statistics__NumberMap_take_for_gc(mut numbers)\n");
+    writeln!(tests, "    assert taken.len() == {}u64", taken.len()).unwrap();
+    writeln!(
+        tests,
+        "    assert numbers.values.len() == {}u64",
+        map.values.len()
+    )
+    .unwrap();
     for (key, value) in &taken {
         writeln!(
             tests,
