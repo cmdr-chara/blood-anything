@@ -8114,7 +8114,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         }
                         return Err("local mutable reference alias".into());
                     }
-                    if crate::types::shared_str(ty)
+                    if crate::types::nested_shared_str(ty)
                         && let PatKind::Binding(hir::BindingMode::MUT, key, _, None) =
                             local.pat.kind
                         && let Some(init) = local.init
@@ -8130,7 +8130,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     }
                     if ty.is_ref()
                         && matches!(local.pat.kind, PatKind::Binding(hir::BindingMode::MUT, ..))
-                        && !crate::types::shared_str(ty)
+                        && !crate::types::nested_shared_str(ty)
                         && !crate::types::shared_slice(ty)
                     {
                         return Err("reassignable reference".into());

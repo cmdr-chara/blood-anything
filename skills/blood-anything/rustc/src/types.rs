@@ -165,6 +165,17 @@ pub fn shared_str(ty: Ty<'_>) -> bool {
     matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str())
 }
 
+// Nested immutable references to immutable text carry no extra mutable state.
+// Rebinding such a local can be represented by replacing the owned text copy,
+// just as for the direct &str representation.
+pub fn nested_shared_str(ty: Ty<'_>) -> bool {
+    match ty.kind() {
+        ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str() => true,
+        ty::Ref(_, inner, hir::Mutability::Not) => nested_shared_str(*inner),
+        _ => false,
+    }
+}
+
 pub fn shared_slice(ty: Ty<'_>) -> bool {
     matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if matches!(inner.kind(), ty::Slice(element) if !element.walk().any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))))
 }

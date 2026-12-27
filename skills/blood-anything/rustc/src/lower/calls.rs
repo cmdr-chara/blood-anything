@@ -7381,7 +7381,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             || scalar
                 .ty_adt_def()
                 .is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::String));
-        if !(scalar.is_integral() && !wide_int(scalar) || scalar.is_char() || text_key) {
+        fn copy_key<'a>(key: Ty<'a>, depth: u32) -> bool {
+            if depth > 16 {
+                return false;
+            }
+            key.is_integral() && !wide_int(key)
+                || key.is_char()
+                || matches!(key.kind(), ty::Tuple(fields)
+                    if !fields.is_empty() && fields.iter().all(|field| copy_key(field, depth + 1)))
+        }
+        if !(copy_key(scalar, 0) || text_key) {
             return Err("sort key".into());
         }
         let mut lines = Vec::new();

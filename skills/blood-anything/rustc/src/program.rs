@@ -2860,7 +2860,7 @@ impl<'tcx> Function<'tcx> {
             let rebindable_shared = matches!(
                 param.pat.kind,
                 PatKind::Binding(hir::BindingMode::MUT, _, _, None)
-            ) && (crate::types::shared_str(ty)
+            ) && (crate::types::nested_shared_str(ty)
                 || crate::types::shared_slice(ty));
             let name = match param.pat.kind {
                 PatKind::Binding(hir::BindingMode::MUT, _, _, _)
