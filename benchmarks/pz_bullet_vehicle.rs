@@ -1,13 +1,16 @@
 //! Differential proofs for pinned pz-bullet vehicle and constraint bodies.
 
+use std::cell::RefCell;
 use std::fmt::Write;
 use std::path::Path;
 
 use pz_bullet::bt::collision_object::{CollisionObject, DefaultMotionState, RigidBody};
 use pz_bullet::bt::dynamics::hinge::HingeConstraint;
 use pz_bullet::bt::dynamics::raycast_vehicle::{
-    resolve_single_bilateral, RaycastVehicle, VehicleTuning, WheelInfo,
+    resolve_single_bilateral, RaycastVehicle, VehicleRaycasterResult, VehicleTuning, VehicleWorld,
+    WheelInfo,
 };
+use pz_bullet::bt::dynamics::typed_constraint::{BodyAccess, BodyArena};
 use pz_bullet::bt::linear_math::{Mat3, Transform, Vec3};
 
 #[path = "pz_bullet_vehicle_extracted.rs"]
@@ -496,11 +499,188 @@ fn suspension_tests(types: &str) -> String {
     out
 }
 
+
+struct RayOracleWorld {
+    objects: Vec<CollisionObject>,
+    hit: Option<VehicleRaycasterResult>,
+    calls: RefCell<Vec<(Vec3, Vec3)>>,
+}
+
+impl BodyAccess for RayOracleWorld {
+    fn obj(&self, id: usize) -> &CollisionObject {
+        &self.objects[id]
+    }
+}
+
+impl BodyArena for RayOracleWorld {
+    fn obj_mut(&mut self, id: usize) -> &mut CollisionObject {
+        &mut self.objects[id]
+    }
+}
+
+impl VehicleWorld for RayOracleWorld {
+    fn cast_ray(&self, from: &Vec3, to: &Vec3) -> Option<VehicleRaycasterResult> {
+        self.calls.borrow_mut().push((*from, *to));
+        self.hit
+    }
+}
+
+fn ray_world_blood_prelude() -> &'static str {
+    r#"struct RayWorld {
+    objects: Vec<CollisionObject>,
+    expected_from: Vec3,
+    expected_to: Vec3,
+    has_hit: bool,
+    hit_point: Vec3,
+    hit_normal: Vec3,
+    fraction: f64,
+}
+
+impl BaTrait_bt_dynamics_typed_constraint_BodyAccess for RayWorld {
+    fn obj(this: RayWorld, move id: u64) -> CollisionObject { (this.objects[id]).clone() }
+}
+
+impl BaTrait_bt_dynamics_raycast_vehicle_VehicleWorld for RayWorld {
+    fn cast_ray(this: RayWorld, from: Vec3, to: Vec3) -> Option<VehicleRaycasterResult> {
+        let exact = from.x.to_bits() == this.expected_from.x.to_bits() && from.y.to_bits() == this.expected_from.y.to_bits() && from.z.to_bits() == this.expected_from.z.to_bits() && to.x.to_bits() == this.expected_to.x.to_bits() && to.y.to_bits() == this.expected_to.y.to_bits() && to.z.to_bits() == this.expected_to.z.to_bits()
+        if exact && this.has_hit {
+            Option<VehicleRaycasterResult>.Some(VehicleRaycasterResult { hit_point_in_world: this.hit_point, hit_normal_in_world: this.hit_normal, dist_fraction: this.fraction, hit_object: 0u64 })
+        } else {
+            Option<VehicleRaycasterResult>.None
+        }
+    }
+}
+
+"#
+}
+
+fn write_raycast_result_asserts(
+    out: &mut String,
+    wheel_expression: &str,
+    expected_depth: f64,
+    expected: &WheelInfo,
+) {
+    write_f64_assert(out, "depth", expected_depth);
+    write_raycast_state_asserts(out, wheel_expression, expected);
+    write_vec3_assert(
+        out,
+        &format!("{wheel_expression}.raycast_info.contact_point_ws"),
+        expected.raycast_info.contact_point_ws,
+    );
+    writeln!(
+        out,
+        "    assert {wheel_expression}.raycast_info.is_in_contact == {}",
+        expected.raycast_info.is_in_contact
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    assert {wheel_expression}.raycast_info.ground_object == {}",
+        expected.raycast_info.ground_object
+    )
+    .unwrap();
+}
+
+fn ray_cast_tests(types: &str) -> String {
+    let world_transform = Transform::IDENTITY;
+    let mut chassis = rigid_object(
+        world_transform,
+        Vec3::new(0.2, 0.3, 0.4),
+        0.5,
+        Vec3::new(1.25, -0.5, 0.75),
+        Vec3::new(-0.2, 0.6, 0.35),
+    );
+    chassis.world_transform = transform(
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        Vec3::new(2.0, 3.0, -1.0),
+    );
+    let base_wheel = {
+        let mut wheel = wheel_input(0);
+        wheel.chassis_connection_point_cs = Vec3::new(0.75, -0.5, 1.25);
+        wheel.wheel_direction_cs = Vec3::new(0.0, -1.0, 0.0);
+        wheel.wheel_axle_cs = Vec3::new(1.0, 0.0, 0.0);
+        wheel.suspension_rest_length1 = 0.65;
+        wheel.max_suspension_travel_cm = 12.5;
+        wheel.wheels_radius = 0.31;
+        wheel
+    };
+
+    let mut cases = Vec::new();
+    for (label, normal_mode, fraction, hit) in [
+        ("negative denominator", -1.0f64, 0.625f64, true),
+        ("nonnegative denominator", 1.0f64, 0.4f64, true),
+        ("minimum clamp", -1.0f64, 0.01f64, true),
+        ("miss resets suspension", -1.0f64, 0.0f64, false),
+    ] {
+        let mut vehicle = vehicle_with_wheels(0, vec![base_wheel]);
+        let objects = vec![chassis.clone()];
+        let mut probe = vehicle.clone();
+        probe.update_wheel_transforms_ws(&objects, 0, false);
+        let wheel_after_update = probe.wheel_info[0];
+        let raylen = wheel_after_update.get_suspension_rest_length() + wheel_after_update.wheels_radius;
+        let source = wheel_after_update.raycast_info.hard_point_ws;
+        let target = source + wheel_after_update.raycast_info.wheel_direction_ws * raylen;
+        let hit_result = if hit {
+            let normal = wheel_after_update.raycast_info.wheel_direction_ws * normal_mode;
+            Some(VehicleRaycasterResult {
+                hit_point_in_world: source + (target - source) * fraction,
+                hit_normal_in_world: normal,
+                dist_fraction: fraction,
+                hit_object: 0,
+            })
+        } else {
+            None
+        };
+        let world = RayOracleWorld {
+            objects,
+            hit: hit_result,
+            calls: RefCell::new(Vec::new()),
+        };
+        let depth = vehicle.ray_cast_in(&world, 0);
+        let expected = vehicle.wheel_info[0];
+        let (recorded_from, recorded_to) = world.calls.borrow()[0];
+        cases.push((label, vehicle, world_hit_value(hit_result), recorded_from, recorded_to, depth, expected));
+    }
+
+    fn world_hit_value(hit: Option<VehicleRaycasterResult>) -> (bool, Vec3, Vec3, f64) {
+        hit.map(|value| {
+            (
+                true,
+                value.hit_point_in_world,
+                value.hit_normal_in_world,
+                value.dist_fraction,
+            )
+        })
+        .unwrap_or((false, Vec3::ZERO, Vec3::ZERO, 0.0))
+    }
+
+    let mut out = String::new();
+    for (label, vehicle_before, (has_hit, hit_point, hit_normal, fraction), from, to, depth, expected) in cases {
+        let initial = vehicle_with_wheels(0, vec![base_wheel]);
+        let _ = vehicle_before;
+        writeln!(out, "test \"ray cast in {label}\" {{").unwrap();
+        emit_collision_object(&mut out, types, "chassis", &chassis);
+        emit_vehicle(&mut out, types, "vehicle", &initial);
+        writeln!(out, "    let world = RayWorld {{ objects: [], expected_from: {}, expected_to: {}, has_hit: {}, hit_point: {}, hit_normal: {}, fraction: {} }}", blood_vec3(from), blood_vec3(to), has_hit, blood_vec3(hit_point), blood_vec3(hit_normal), blood_f64(fraction)).unwrap();
+        writeln!(out, "    world.objects.push(chassis)").unwrap();
+        writeln!(
+            out,
+            "    let depth = bt__dynamics__raycast_vehicle__RaycastVehicle_ray_cast_in<RayWorld>(mut vehicle, world, 0u64)"
+        )
+        .unwrap();
+        write_raycast_result_asserts(&mut out, "vehicle.wheel_info[0]", depth, &expected);
+        out.push_str("}\n");
+    }
+    out
+}
+
 pub fn generate(output: &Path) -> std::io::Result<()> {
     let types = std::fs::read_to_string(output.join("pz_bullet/mod.blood"))?;
     let mut blood = String::from("namespace ba_pz_bullet\n");
+    blood.push_str(ray_world_blood_prelude());
     blood.push_str(&jacobian_tests(&types));
     blood.push_str(&hinge_tests());
     blood.push_str(&suspension_tests(&types));
+    blood.push_str(&ray_cast_tests(&types));
     std::fs::write(output.join("bullet_vehicle_test.blood"), blood)
 }
