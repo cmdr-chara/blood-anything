@@ -10607,6 +10607,34 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         && place.is_numeric()
                         && (place == operand || shift && operand.is_integral()))
                 {
+                    if let E::Index(base, index, _) = x.kind
+                        && let ty::Adt(def, _) = self.check.expr_ty(base).peel_refs().kind()
+                        && self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                        && self.builtin_index(base, index)
+                        && self.local_field_place(base)
+                        && place == operand
+                        && self.program.types.is_copy(place)
+                        && !self.program.types.borrowed(place)
+                        && self.assignment_writebacks(x).is_empty()
+                    {
+                        if let Some(owner) = self.bound_trait(id, place) {
+                            return self.call_operation(e, owner, id, &[x, y], false);
+                        }
+                        if self.key.args.is_some() && place.is_numeric() && !wide_int(place) {
+                            // A specialized overloaded operator still evaluates the
+                            // receiver (and checks bounds) before its operand.
+                            let mut lines = Vec::new();
+                            let lhs = self.stable_compound_place(x, &mut lines, true)?;
+                            let rhs = self.unique_local(format!(
+                                "baOperand{}", e.hir_id.local_id.as_u32()
+                            ));
+                            lines.push(format!(
+                                "let {rhs}: {} = {}", self.ty(place)?, self.expr(y)?
+                            ));
+                            lines.push(format!("{lhs} {op} {rhs}"));
+                            return Ok(block(&lines));
+                        }
+                    }
                     if matches!(x.kind, E::Path(_)) {
                         if let Some(owner) = self.bound_trait(id, place) {
                             return self.call_operation(e, owner, id, &[x, y], false);

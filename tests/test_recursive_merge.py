@@ -80,20 +80,81 @@ test "recursive function pointer" {
 """
 
 
+UPDATES = """
+use std::ops::AddAssign;
+pub struct Rows<T> { data: Vec<T> }
+impl<T: Copy + AddAssign> Rows<T> {
+    pub fn adjust(&mut self, i: usize, value: T) {
+        self.data[i] += value;
+        self.data[i+1] += value;
+    }
+}
+pub fn sequenced<T: Copy + AddAssign>(vals: &mut Vec<T>, value: T, record: &mut u32) {
+    vals[{ *record = *record * 10 + 1; 0 }] += { *record = *record * 10 + 2; value };
+}
+pub fn run(row: &mut Rows<i32>, record: &mut u32) {
+    row.adjust(0, 4);
+    sequenced(&mut row.data, 7, record);
+}
+"""
+
+UPDATE_RUST = """
+fn main() {
+    let mut row = Rows { data: vec![4,7] };
+    let mut trace = 0;
+    row.adjust(0, 2);
+    assert_eq!(row.data, [6,9]);
+    row.adjust(0, -3);
+    assert_eq!(row.data, [3,6]);
+    sequenced(&mut row.data, 6, &mut trace);
+    assert_eq!((trace, row.data[0]), (12, 9));
+    sequenced(&mut row.data, 1, &mut trace);
+    assert_eq!((trace, row.data[0]), (1212, 10));
+    run(&mut row, &mut trace);
+    assert_eq!(trace, 121212);
+    assert_eq!(row.data, [21,10]);
+}
+"""
+
+UPDATE_BLOOD = """
+namespace baport
+test "indexed trait assignment" {
+    let row = Rows<i32> { data: [4,7] }
+    let trace: u32 = 0
+    Rows_T__adjust<i32>(mut row, 0, move 2i32)
+    assert row.data[0] == 6 && row.data[1] == 9
+    Rows_T__adjust__i32(mut row, 0, -3)
+    assert row.data[0] == 3 && row.data[1] == 6
+    sequenced<i32>(mut row.data, move 6i32, mut trace)
+    assert trace == 12 && row.data[0] == 9
+    sequenced__i32(mut row.data, 1, mut trace)
+    assert trace == 1212 && row.data[0] == 10
+    run(mut row, mut trace)
+    assert trace == 121212 && row.data[0] == 21 && row.data[1] == 10
+}
+"""
+
+
 class RecursiveMerge(unittest.TestCase):
     def test_indexed_copy_arguments(self):
+        port = self.check_native(SOURCE, RUST, BLOOD)
+        self.assertIn("TODO borrowed", port)
+
+    def test_indexed_trait_assignment(self):
+        self.check_native(UPDATES, UPDATE_RUST, UPDATE_BLOOD)
+
+    def check_native(self, functions, rust, blood):
         with tempfile.TemporaryDirectory() as tmp:
             source, port = Path(tmp) / "probe.rs", Path(tmp) / "port"
-            source.write_text(SOURCE + RUST)
+            source.write_text(functions + rust)
             subprocess.run(["rustc", "--edition=2021", source], cwd=tmp, check=True)
             subprocess.run([Path(tmp) / "probe"], check=True)
-            source.write_text(SOURCE)
+            source.write_text(functions)
             subprocess.run([sys.executable, CLI, "translate", "--rustc", source, port],
                            check=True, stdout=subprocess.PIPE)
-            self.assertIn("TODO borrowed", (port / "port.blood").read_text())
             subprocess.run(["blood", "check", "--json", "--all-errors"], cwd=port,
                            check=True, stdout=subprocess.PIPE)
-            (port / "merge_test.blood").write_text(BLOOD)
+            (port / "merge_test.blood").write_text(blood)
             result = subprocess.run(
                 ["blood", "test", "--engine", "native", "merge_test.blood"],
                 env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"), cwd=port,
@@ -101,3 +162,4 @@ class RecursiveMerge(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertIn("executed=1 passed=1", result.stdout)
+            return (port / "port.blood").read_text()

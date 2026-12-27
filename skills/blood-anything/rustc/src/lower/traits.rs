@@ -1736,7 +1736,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         let compound_assign = tcx.item_name(method).as_str().ends_with("_assign");
         let mut lowered: Vec<Option<String>> = vec![None; args.len()];
         let mut byte_buffer_args = Vec::new();
-        if compound_assign && args.len() == 2 {
+        let mut receiver_setup = Vec::new();
+        if compound_assign && args.len() == 2 && matches!(e.kind, E::AssignOp(..))
+            && matches!(args[0].kind, E::Index(..))
+        {
+            // The overloaded operator borrows its receiver before the RHS.
+            // Retain the checked index for the later in-place trait call.
+            lowered[0] = Some(self.stable_compound_place(args[0], &mut receiver_setup, true)?);
+            lowered[1] = Some(self.direct_value(args[1])?);
+        } else if compound_assign && args.len() == 2 {
             lowered[1] = Some(self.direct_value(args[1])?);
             lowered[0] = Some(self.direct_value(args[0])?);
         } else {
@@ -1881,6 +1889,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 peeled = inner;
             }
             let place = byte_buffer_input
+                || (index == 0 && !receiver_setup.is_empty())
                 || match peeled.kind {
                     E::Path(_) | E::Field(..) => true,
                     // A full slice of a local array or slice lowers directly to
@@ -2568,6 +2577,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
         if let Some((rhs, value)) = compound_rhs {
             call = format!("{{ let {rhs} = {value}; {call} }}");
+            if !receiver_setup.is_empty() {
+                receiver_setup.push(call);
+                call = block(&receiver_setup);
+            }
         }
         if let Some(implementor) = static_implementor {
             let local = self.unique_local(format!("baTrait{}", e.hir_id.local_id.as_u32()));
