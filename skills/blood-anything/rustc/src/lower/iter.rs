@@ -1327,6 +1327,57 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(parts))
     }
 
+    // Binary-search a sorted sequence with the same branchless midpoint
+    // update as the standard library. The ordering is restricted to the
+    // native order, so comparisons have no observable user effects and only
+    // the deterministic resulting index matters.
+    pub(super) fn binary_search(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        slice: &'tcx Expr<'tcx>,
+        needle: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let element = match self.check.expr_ty(slice).peel_refs().kind() {
+            ty::Slice(element) | ty::Array(element, _) => *element,
+            ty::Adt(def, args) if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
+                args.type_at(0)
+            }
+            _ => return Err("binary search receiver".into()),
+        };
+        if wide_int(element) || !self.blood_ordered(element) {
+            return Err("binary search element".into());
+        }
+        let mut lines = Vec::new();
+        let source = self.collection(slice, true, &mut lines)?;
+        let n = e.hir_id.local_id.as_u32();
+        let [target, size, base, half, mid] = ["baSearch", "baSize", "baBase", "baHalf", "baMid"]
+            .map(|name| self.unique_local(format!("{name}{n}")));
+        let element_ty = self.ty(element)?;
+        self.std_results.insert(e.hir_id);
+        lines.push(format!("let {target}: {element_ty} = {}", self.expr(needle)?));
+        lines.push(format!("let {size}: u64 = {source}.len()"));
+        let result_ty = self.ty(self.check.expr_ty(e))?;
+        let found = block(&[
+            format!("let {base}: u64 = 0"),
+            format!(
+                "while {size} > 1 {}",
+                block(&[
+                    format!("let {half}: u64 = {size} / 2"),
+                    format!("let {mid}: u64 = {base} + {half}"),
+                    format!("if !({source}[{mid}] > {target}) {{ {base} = {mid} }}"),
+                    format!("{size} = {size} - {half}"),
+                ])
+            ),
+            format!(
+                "if {source}[{base}] == {target} {{ {result_ty}.Ok({base}) }} else {{ {result_ty}.Err({base} + (if {source}[{base}] < {target} {{ 1u64 }} else {{ 0u64 }})) }}"
+            ),
+        ]);
+        lines.push(format!(
+            "if {size} == 0 {{ {result_ty}.Err(0u64) }} else {found}"
+        ));
+        Ok(block(&lines))
+    }
+
     // Probe the same elements as the standard library, so a slice that is not
     // partitioned gives the same index and a predicate runs as many times.
     pub(super) fn partition_point(

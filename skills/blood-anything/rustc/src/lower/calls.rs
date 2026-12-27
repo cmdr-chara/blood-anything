@@ -13261,8 +13261,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.range_contains(receiver, value);
         }
-        if name == "partition_point"
-            && let [predicate] = args
+        if matches!(name, "partition_point" | "binary_search")
+            && let [argument] = args
             && let Some(imp) = tcx.impl_of_assoc(id)
             && tcx.crate_name(imp.krate).as_str() == "core"
             && tcx
@@ -13271,7 +13271,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .skip_normalization()
                 .is_slice()
         {
-            return self.partition_point(e, receiver, predicate);
+            return if name == "partition_point" {
+                self.partition_point(e, receiver, argument)
+            } else {
+                self.binary_search(e, receiver, argument)
+            };
         }
         if let ty::Array(element, _) = *ty.kind()
             && name == "map"

@@ -1626,6 +1626,15 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     let clone_method = self.tcx.trait_of_assoc(method).is_some_and(|tr| {
                         self.tcx.is_lang_item(tr, crate::LangItem::Clone)
                     }) && self.tcx.item_name(method).as_str() == "clone";
+                    if self.tcx.item_name(method).as_str() == "binary_search"
+                        && let Some(element) = sequence_element
+                        && let ty::Param(param) = element.kind()
+                    {
+                        // The slice implementation compares the needle with
+                        // elements even though no ordering syntax appears in
+                        // the caller.
+                        self.comparisons.insert(param.index);
+                    }
                     if (copy_method || clone_method)
                         && let Some(element) = sequence_element
                         && let ty::Param(param) = element.kind()
