@@ -4104,7 +4104,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         && let Some(imp) = self.resolve_cross_impl(owner, actual)
                     {
                         let mut impls = self.program.cross_impls.borrow_mut();
-                        let key = (owner, imp, format!("{actual}"));
+                        let key = (owner, imp, actual);
                         if !impls.contains(&key) {
                             impls.push(key);
                         }

@@ -3148,6 +3148,36 @@ impl<'tcx> Function<'tcx> {
             && mutable_compatible
     }
 
+    // Same contract as supports_operation minus the arity comparison: an
+    // imported workspace function carries its effects and error behavior in
+    // the interface but no parameter list, which only exists in the defining
+    // crate's module. The forwarding row is verified against the real
+    // signature by `blood check` on the linked package.
+    fn supports_imported_operation(&self, operation: &Operation) -> bool {
+        let forwards_error = self.effects.fails.len() == 1
+            && self
+                .error
+                .as_ref()
+                .is_some_and(|error| self.effects.fails.contains(error));
+        let error_matches = if operation.error_value {
+            self.error_value || forwards_error
+        } else if operation.fallible {
+            forwards_error
+        } else {
+            self.error.is_none() && self.effects.fails.is_empty()
+        };
+        self.todo.is_none()
+            && !self.erased_borrows
+            && self.output_constructor.is_none()
+            && !self.state_input && !self.state_output
+            && self.cell_setter.is_none()
+            && self.any_type_id.is_none()
+            && self.static_object.is_none()
+            && self.shared_operation.is_none()
+            && self.effects.needs.is_empty()
+            && error_matches
+    }
+
     fn signature(
         &mut self,
         types: &Types<'tcx>,
@@ -5011,7 +5041,7 @@ pub struct Program<'tcx> {
     // Dependency-crate impls required by concrete instantiations:
     // (trait, impl block, self type).
     pub cross_impls:
-        std::cell::RefCell<Vec<(rustc_span::def_id::DefId, rustc_span::def_id::DefId, String)>>,
+        std::cell::RefCell<Vec<(rustc_span::def_id::DefId, rustc_span::def_id::DefId, Ty<'tcx>)>>,
 }
 
 const REPEATED_BOUND: &str = "two instances of one parameterized trait";
@@ -5239,6 +5269,21 @@ impl<'tcx> Program<'tcx> {
             let ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
             if ty.has_non_region_param() || wide_int(ty) || crate::types::uninhabited_ty(tcx, ty, 0)
             {
+                continue;
+            }
+            if let Ok(name) = self.types.blood(ty) {
+                rows.push((imp, ty, name));
+            }
+        }
+        // Dependency-crate impls demanded by concrete instantiations in this
+        // crate join the same witness surface: their methods enter the program
+        // through the workspace interface or not at all, and unsupported rows
+        // are filtered exactly like local ones downstream.
+        for &(owner, imp, ty) in self.cross_impls.borrow().iter() {
+            if owner != tr || ty.has_non_region_param() {
+                continue;
+            }
+            if rows.iter().any(|&(_, row_ty, _)| row_ty == ty) {
                 continue;
             }
             if let Ok(name) = self.types.blood(ty) {
@@ -5673,11 +5718,19 @@ impl<'tcx> Program<'tcx> {
                 continue;
             }
             let key = self.witness_key(operation, imp, implementor_ty);
-            if !self
-                .functions
-                .get(&key)
-                .is_some_and(|target| target.supports_operation(operation))
-            {
+            // Imported workspace functions carry no parameter list in the
+            // interface, so the arity check cannot run here; the final linked
+            // `blood check` verifies the forwarding row against the real
+            // signature. Everything else (effects, errors, state) is part of
+            // the export and keeps its exact check.
+            let supported = self.functions.get(&key).is_some_and(|target| {
+                target.supports_operation(operation)
+                    || self.types.imported_functions.contains(&key.id)
+                        && target.params.is_empty()
+                        && operation.projection.is_none()
+                        && target.supports_imported_operation(operation)
+            });
+            if !supported {
                 return false;
             }
         }
@@ -9577,6 +9630,85 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 }
             }
             if !supported {
+                continue;
+            }
+            if !imp.is_local() {
+                // Dependency-crate impl demanded by a concrete instantiation:
+                // forward every live operation to the method exported by the
+                // defining crate. Rows cover only plain operations — loans,
+                // projections, byte buffers or methods with their own type
+                // parameters need the full local pipeline and stay TODO.
+                let mut methods = Vec::new();
+                let mut cross_supported = true;
+                for operation in operations.values() {
+                    if operation.projection.is_some() || !operation.byte_buffer_args.is_empty() {
+                        cross_supported = false;
+                        break;
+                    }
+                    let Some(&method_id) = tcx.impl_item_implementor_ids(imp).get(&operation.method) else {
+                        cross_supported = false;
+                        break;
+                    };
+                    let key = Key::original(method_id);
+                    let Some(target) = program.functions.get(&key) else {
+                        cross_supported = false;
+                        break;
+                    };
+                    if !program.types.imported_functions.contains(&method_id) || target.todo.is_some()
+                    {
+                        cross_supported = false;
+                        break;
+                    }
+                    let mut substitutions: Vec<(String, String)> = vec![
+                        ("Self".to_owned(), implementor.clone()),
+                    ];
+                    for (item, implemented) in associated.iter().zip(&arguments) {
+                        substitutions.push((
+                            format!("Self_{}", tcx.item_name(*item)),
+                            implemented.clone(),
+                        ));
+                    }
+                    substitutions.extend(trait_substitutions.iter().cloned());
+                    let declaration = replace_type_tokens(&operation.declaration, &substitutions);
+                    if declaration.contains(" from ") {
+                        cross_supported = false;
+                        break;
+                    }
+                    let header = declaration.trim_end();
+                    let mut forward = Vec::new();
+                    for index in 0..operation.arg_count {
+                        let mode = if target.effects.mutable.contains(&index) {
+                            "mut "
+                        } else if target.owned.contains(&index) {
+                            "move "
+                        } else {
+                            ""
+                        };
+                        forward.push(format!("{mode}arg{index}"));
+                    }
+                    methods.push(format!(
+                        "{} {{ {}({}) }}",
+                        header.trim_end(),
+                        target.name,
+                        forward.join(", ")
+                    ));
+                }
+                if cross_supported && !methods.is_empty() {
+                    let mut witness_arguments = trait_arguments.clone();
+                    witness_arguments.extend(arguments.iter().cloned());
+                    let arguments_text = if witness_arguments.is_empty() {
+                        String::new()
+                    } else {
+                        format!("<{}>", witness_arguments.join(", "))
+                    };
+                    let definition = format!(
+                        "impl {name}{arguments_text} for {implementor} {{\n    {}\n}}",
+                        methods.join("\n    ")
+                    );
+                    if !definitions.contains(&definition) {
+                        definitions.push(definition);
+                    }
+                }
                 continue;
             }
             if let Some(path) = nested {

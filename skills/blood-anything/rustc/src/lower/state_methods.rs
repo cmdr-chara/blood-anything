@@ -540,7 +540,9 @@ pub(crate) fn emit_state_methods<'tcx>(
                 "pub trait {name}<F, W> {{ fn run(mut receiver: F, mut writer: W{flag}) -> {result} }}"
             ));
             for (imp, ty, implementor) in program.witness_impls(method.owner) {
-                if !ty.is_adt() {
+                // Cross-crate rows forward through the workspace interface and
+                // cannot carry this mutable state-method ABI.
+                if !ty.is_adt() || !imp.is_local() {
                     continue;
                 }
                 let target = tcx
