@@ -3653,6 +3653,7 @@ mod pz_lighting_proof;
 mod pz_action_context_proof;
 mod pz_action_callers_proof;
 mod pz_btree_debug;
+mod pz_private_state;
 mod pz_raknet_control;
 mod pz_core_defaults;
 mod pz_translator_credits;
@@ -3663,6 +3664,7 @@ mod pz_text_case;
 mod pz_client_spawn;
 mod pz_audio_guid;
 mod pz_path_filters;
+mod pz_option_callbacks;
 #[path = "pz_worldmap.rs"]
 mod worldmap_probe;
 
@@ -3889,6 +3891,7 @@ fn indexed_loans(output: &Path) -> std::io::Result<()> {
 #[allow(dead_code)]
 mod xml_probe {
     include!("xml.rs");
+    pub mod pz_char_patterns;
     use std::fmt::Write;
 
     pub fn prologs() -> String {
@@ -4250,6 +4253,42 @@ mod bytes {
 mod util {
     include!("pathfind_util.rs");
 }
+mod chunk_level {
+    use super::pool::Id;
+    use pz_pathfind::high_level::{RegionId, TransId};
+    use pz_pathfind::square::Square;
+    use pz_pathfind::world::Chunk;
+    use std::fmt::Write;
+
+    include!("hl_chunk_level.rs");
+    include!("chunk_level.rs");
+
+    pub fn cases() -> String {
+        let mut tests = String::from("namespace ba_pz_pathfind\n");
+        for (raw, z) in [(0, 0), (37, 32), (u32::MAX, -1)] {
+            let level = ChunkLevel::new(Id::new(raw), z);
+            writeln!(tests, "test \"pathfinder chunk level {raw}\" {{").unwrap();
+            writeln!(tests, "    let chunk = Id<BaMarker_Chunk> {{ raw: {raw}u32, _marker: () }}").unwrap();
+            writeln!(tests, "    let level = world__ChunkLevel_new(chunk, {z}i32)").unwrap();
+            writeln!(tests, "    assert level.chunk.raw == {}u32", level.chunk.raw()).unwrap();
+            writeln!(tests, "    assert level.z == {}i32", level.z).unwrap();
+            for (x, column) in level.squares.iter().enumerate() {
+                for (y, square) in column.iter().enumerate() {
+                    writeln!(tests, "    assert level.squares[{x}][{y}].is_none() == {}", square.is_none()).unwrap();
+                }
+            }
+            let hl = level.hl;
+            writeln!(tests, "    assert level.hl.modification_count == {}i32", hl.modification_count).unwrap();
+            writeln!(tests, "    assert level.hl.modification_count_stairs == {}i32", hl.modification_count_stairs).unwrap();
+            writeln!(tests, "    assert level.hl.regions.len() == {}u64", hl.regions.len()).unwrap();
+            writeln!(tests, "    assert level.hl.stairs.len() == {}u64", hl.stairs.len()).unwrap();
+            writeln!(tests, "    assert level.hl.sloped_surfaces.len() == {}u64", hl.sloped_surfaces.len()).unwrap();
+            tests.push_str("}\n");
+        }
+        tests
+    }
+}
+
 mod pool {
     include!("pathfind_pool.rs");
 }
@@ -4601,6 +4640,8 @@ fn main() -> std::io::Result<()> {
     pz_action_context_proof::generate(output)?;
     pz_action_callers_proof::generate(output)?;
     pz_btree_debug::generate(output)?;
+    pz_private_state::generate(output)?;
+    std::fs::write(output.join("chunk_level_test.blood"), chunk_level::cases())?;
     pz_raknet_control::generate(output)?;
     pz_core_defaults::generate(output)?;
     pz_translator_credits::generate(output)?;
@@ -4611,6 +4652,8 @@ fn main() -> std::io::Result<()> {
     pz_client_spawn::generate(output)?;
     pz_audio_guid::generate(output)?;
     pz_path_filters::generate(output)?;
+    pz_option_callbacks::generate(output)?;
+    xml_probe::pz_char_patterns::generate(output)?;
     worldmap_probe::generate(output)?;
     optional_vectors(output)?;
     cached_revision(output)?;
