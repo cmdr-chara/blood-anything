@@ -1,0 +1,82 @@
+namespace baport
+
+struct Tail { items: Vec<str> }
+
+impl BaTrait_std_iter_Iterator<str> for Tail {
+    fn all_G(mut arg0: Self, arg1: (move str) -> bool) -> bool {
+        let acc: bool = true
+        while arg0.items.len() > 0 {
+            let item = match (try arg0.items.pop()) { .Ok(v) => v, .Err(_) => { assert false } }
+            if !arg1(move item) { acc = false
+            break }
+        }
+        acc
+    }
+    fn count(move arg0: Self) -> u64 { arg0.items.len() }
+    fn find__Self_Item_____bool(mut arg0: Self, arg1: (str) -> bool) -> Option<str> {
+        let found: Option<str> = .None
+        while arg0.items.len() > 0 {
+            let item = match (try arg0.items.pop()) { .Ok(v) => v, .Err(_) => { assert false } }
+            if arg1(item.clone()) { found = .Some(item)
+            break }
+        }
+        found
+    }
+    fn item_clone(arg0: str) -> str { arg0.clone() }
+    fn item_cmp(arg0: str, arg1: str) -> Ext_std__cmp__Ordering {
+        if arg0 < arg1 { Ext_std__cmp__Ordering.Less } else if arg0 == arg1 { Ext_std__cmp__Ordering.Equal } else { Ext_std__cmp__Ordering.Greater }
+    }
+    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<str> {
+        let out: Vec<str> = []
+        while arg0.items.len() > 0 {
+            let item = match (try arg0.items.pop()) { .Ok(v) => v, .Err(_) => { assert false } }
+            out.push(move item)
+        }
+        out
+    }
+    fn item_lt(arg0: str, arg1: str) -> bool { arg0 < arg1 }
+    fn last(move arg0: Self) -> Option<str> {
+        let found: Option<str> = .None
+        while arg0.items.len() > 0 {
+            let item = match (try arg0.items.pop()) { .Ok(v) => v, .Err(_) => { assert false } }
+            found = .Some(item)
+        }
+        found
+    }
+    fn next(mut arg0: Self) -> Option<str> {
+        if arg0.items.len() == 0 { .None } else {
+            let item = match (try arg0.items.pop()) { .Ok(v) => v, .Err(_) => { assert false } }
+            .Some(item)
+        }
+    }
+    fn nth(mut arg0: Self, move arg1: u64) -> Option<str> {
+        let i: u64 = 0
+        let found: Option<str> = .None
+        while arg0.items.len() > 0 {
+            let item = match (try arg0.items.pop()) { .Ok(v) => v, .Err(_) => { assert false } }
+            if i == arg1 { found = .Some(item)
+            break }
+            i += 1
+        }
+        found
+    }
+    fn size_hint(arg0: Self) -> (u64, Option<u64>) { (arg0.items.len(), .Some(arg0.items.len())) }
+}
+
+impl BaIteratorFold<str, str> for Tail {
+    fn fold(move iter: Self, move init: str, f: (move str, move str) -> str) -> str {
+        let acc: str = init
+        while iter.items.len() > 0 {
+            let item = match (try iter.items.pop()) { .Ok(v) => v, .Err(_) => { assert false } }
+            acc = f(move acc, move item)
+        }
+        acc
+    }
+}
+
+fn combine(move acc: str, move item: str) -> str {
+    acc.push("|")
+    acc.push(item)
+    acc
+}
+
