@@ -12405,14 +12405,28 @@ impl<'tcx> Lower<'_, 'tcx> {
         owner: rustc_span::def_id::DefId,
         actual: rustc_middle::ty::Ty<'tcx>,
     ) -> bool {
-        // Local conditional impls forward to locally translated methods and
-        // need no workspace interface; dependency-crate impls do.
+        // Local conditional impls forward to locally translated methods.
+        // Dependency-crate impls forward either through the workspace
+        // interface or, in a single-crate translation, to their generic MIR
+        // bodies lowered on demand: rustc always encodes them and the rows
+        // are validated against the lowered result before rendering.
         let workspace = !self.program.types.imported_crates.is_empty();
         let Some((imp, map)) = self.resolve_impl_mapped(owner, actual, true) else {
             return false;
         };
         if !imp.is_local() && !workspace {
-            return false;
+            for item in self.tcx.associated_items(imp).in_definition_order() {
+                if matches!(item.kind, ty::AssocKind::Fn { .. }) {
+                    let mut demands = self.program.external_method_demands.borrow_mut();
+                    if !demands.contains(&item.def_id) {
+                        demands.push(item.def_id);
+                    }
+                }
+            }
+            self.program
+                .conditional_dependents
+                .borrow_mut()
+                .push((imp, self.key.id));
         }
         // A local impl forwards to locally translated methods. Accepting the
         // requirement before those bodies are lowered cannot be corrected
