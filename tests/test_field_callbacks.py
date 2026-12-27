@@ -499,6 +499,191 @@ test "consume once" {
 }
 """
 
+FALLIBLE_SOURCE = r"""
+pub trait Predicate<Item, T> {
+    fn combine(&mut self, x: T, y: Item) -> Result<T, (T, T)>;
+}
+impl<F, Item, T> Predicate<Item, T> for F
+where
+    F: FnMut(T, Item) -> Result<T, (T, T)>,
+{
+    fn combine(&mut self, x: T, y: Item) -> Result<T, (T, T)> {
+        self(x, y)
+    }
+}
+pub fn invoke<F, T, E>(f: &mut F, x: T) -> Result<T, E>
+where
+    F: FnMut(T) -> Result<T, E>,
+{
+    f(x)
+}
+pub fn relay<F, T, E>(f: &mut F, x: T) -> Result<T, E>
+where
+    F: FnMut(T) -> Result<T, E>,
+{
+    invoke(f, x)
+}
+pub struct Mapper<F> {
+    pub op: F,
+}
+pub fn apply<F, T, E>(m: &mut Mapper<F>, x: T) -> Result<T, E>
+where
+    F: FnMut(T) -> Result<T, E>,
+{
+    (m.op)(x)
+}
+pub fn concrete<F: FnMut(i32) -> Result<i32, i32>>(f: &mut F, x: i32) -> Result<i32, i32> {
+    f(x)
+}
+pub fn run<F: FnMut(i32) -> Result<i32, i32>>(f: &mut F, x: i32) -> i32 {
+    match concrete(f, x) {
+        Ok(n) => n,
+        Err(n) => n + 21,
+    }
+}
+pub fn via<F: FnMut(i32) -> Result<i32, i32>>(f: &mut F, x: i32) -> i32 {
+    match f(x) {
+        Ok(n) => n,
+        Err(n) => n + 21,
+    }
+}
+pub fn called(f: &mut fn(i32) -> Result<i32, i32>) -> i32 {
+    via(f, 8)
+}
+pub fn bad<'a, F: FnMut(&'a i32) -> Result<i32, &'a i32>>(
+    f: &mut F,
+    x: &'a i32,
+) -> Result<i32, &'a i32> {
+    f(x)
+}
+pub fn thrown<F: FnMut(i32) -> Result<i32, i32>>(f: &mut F, x: i32) -> Result<i32, i32> {
+    Ok(f(x)? + 1)
+}
+"""
+
+FALLIBLE_ORACLE = r"""
+fn main() {
+    let mut count = 0;
+    let mut combine = |x, y| {
+        count += 1;
+        if x == y { Ok(x + count) } else { Err((x, y)) }
+    };
+    assert_eq!(combine.combine(4, 4), Ok(5));
+    assert_eq!(combine.combine(6, 7), Err((6, 7)));
+    assert_eq!(count, 2);
+
+    fn counter(n: &mut i32) -> impl FnMut(i32) -> Result<i32, i32> + '_ {
+        move |x| {
+            *n += 1;
+            if x > 0 { Ok(x + *n) } else { Err(*n - x) }
+        }
+    }
+    let mut count = 0;
+    {
+        let mut f = counter(&mut count);
+        assert_eq!(invoke(&mut f, 4), Ok(5));
+        assert_eq!(relay(&mut f, -1), Err(3));
+        let mut m = Mapper { op: f };
+        assert_eq!(apply(&mut m, -2), Err(5));
+    }
+    assert_eq!(count, 3);
+
+    let mut count = 0;
+    {
+        let mut f = counter(&mut count);
+        assert_eq!(run(&mut f, 4), 5);
+        assert_eq!(run(&mut f, -1), 24);
+        assert_eq!(via(&mut f, -2), 26);
+        assert_eq!(via(&mut f, 3), 7);
+        assert_eq!(thrown(&mut f, 6), Ok(12));
+        assert_eq!(thrown(&mut f, -4), Err(10));
+    }
+    assert_eq!(count, 6);
+    let mut p: fn(i32) -> Result<i32, i32> = |x| if x > 0 { Ok(x * x) } else { Err(9) };
+    assert_eq!(via(&mut p, -1), 30);
+    assert_eq!(called(&mut p), 64);
+
+    let mut calls = 0;
+    let mut take = |x: Vec<i32>, y: Vec<i32>| {
+        calls += 1;
+        Err((x, y))
+    };
+    assert_eq!(take.combine(vec![3], vec![9]), Err((vec![3], vec![9])));
+    assert_eq!(calls, 1);
+}
+"""
+
+FALLIBLE_NATIVE = r"""
+pub struct Count { n: i32 }
+impl BaFnMutVV<i32,i32,std.Result<i32,(i32,i32)>> for Count {
+    fn invoke(mut this: Self, move x: i32, move y: i32) -> std.Result<i32,(i32,i32)> {
+        this.n += 1
+        if x == y { std.Result<i32,(i32,i32)>.Ok(x + this.n) }
+        else { std.Result<i32,(i32,i32)>.Err((x,y)) }
+    }
+}
+impl BaFnMutV<i32,std.Result<i32,i32>> for Count {
+    fn invoke(mut this: Self, move x: i32) -> std.Result<i32,i32> {
+        this.n += 1
+        if x > 0 { std.Result<i32,i32>.Ok(x + this.n) }
+        else { std.Result<i32,i32>.Err(this.n - x) }
+    }
+}
+test "mutating pair" {
+    let c = Count { n: 0 }
+    let a = F_combine<Count,i32,i32>(mut c, 4, 4)
+    assert match a { .Ok(x) => x == 5, .Err(_) => false }
+    let b = F_combine<Count,i32,i32>(mut c, 6, 7)
+    assert match b { .Ok(_) => false, .Err(t) => t.0 == 6 && t.1 == 7 }
+    assert c.n == 2
+}
+test "result value" {
+    let c = Count { n: 0 }
+    let a = invoke<Count,i32,i32>(mut c, 4)
+    assert match a { .Ok(x) => x == 5, .Err(_) => false }
+    let b = relay<Count,i32,i32>(mut c, -1)
+    assert match b { .Ok(_) => false, .Err(x) => x == 3 }
+    let m = Mapper { op: c }
+    let z = apply<Count,i32,i32>(mut m, -2)
+    assert match z { .Ok(_) => false, .Err(x) => x == 5 }
+    assert m.op.n == 3
+}
+test "result channel" {
+    let c = Count { n: 0 }
+    assert run<Count>(mut c, 4) == 5
+    assert run<Count>(mut c, -1) == 24
+    assert via<Count>(mut c, -2) == 26
+    assert via<Count>(mut c, 3) == 7
+    let ok = try thrown<Count>(mut c, 6)
+    assert match ok { .Ok(x) => x == 12, .Err(_) => false }
+    let err = try thrown<Count>(mut c, -4)
+    assert match err { .Ok(_) => false, .Err(e) => e.value == 10 }
+    assert c.n == 6
+}
+fn squareOrErr(x: i32) -> std.Result<i32,i32> {
+    if x > 0 { std.Result<i32,i32>.Ok(x * x) }
+    else { std.Result<i32,i32>.Err(9) }
+}
+test "fallible pointer" {
+    let f: fn(i32) -> std.Result<i32,i32> = squareOrErr
+    assert @VIA@(mut f, -1) == 30
+    assert called(mut f) == 64
+}
+pub struct Take { n: i32 }
+impl BaFnMutVV<Vec<i32>,Vec<i32>,std.Result<Vec<i32>,(Vec<i32>,Vec<i32>)>> for Take {
+    fn invoke(mut this: Self, move x: Vec<i32>, move y: Vec<i32>) -> std.Result<Vec<i32>,(Vec<i32>,Vec<i32>)> {
+        this.n += 1
+        std.Result<Vec<i32>,(Vec<i32>,Vec<i32>)>.Err((x,y))
+    }
+}
+test "fallible affine" {
+    let pred = Take { n: 0 }
+    let out = F_combine<Take,Vec<i32>,Vec<i32>>(mut pred, move [3i32].to_vec(), move [9i32].to_vec())
+    assert match out { .Ok(_) => false, .Err(t) => t.0[0] == 3 && t.1[0] == 9 }
+    assert pred.n == 1
+}
+"""
+
 
 @unittest.skipUnless(
     shutil.which("blood") and shutil.which("rustup")
@@ -517,6 +702,11 @@ class FieldCallbacks(unittest.TestCase):
             OWNER_SOURCE, OWNER_ORACLE, OWNER_NATIVE,
             {"guard", "twocalls", "extra", "drop_temp", "borrowed", "return_ref", "dtor"},
             ("once", "temporary"), 3,
+        )
+
+    def test_fallible_callbacks(self):
+        self.compare(
+            FALLIBLE_SOURCE, FALLIBLE_ORACLE, FALLIBLE_NATIVE, {"bad"}, ("via",), 5,
         )
 
     def compare(self, rust, main, native, rejected, instances, count):

@@ -3789,7 +3789,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         let reference = ty::TraitRef::new(self.tcx, owner, self.check.node_args(e.hir_id));
         let (name, kind, inputs) = crate::program::field_callback::witness(self.tcx, reference)
             .ok_or("unsupported callback field")?;
-        if reference.self_ty() != self.check.expr_ty(fun) || inputs.len() != args.len() {
+        let receiver_ty = self.check.expr_ty(fun);
+        // With a fixed &mut F binding rustc can select F::call_mut through
+        // builtin deref. Blood's mut parameter already names the same slot.
+        let forwarded = kind == ty::ClosureKind::FnMut
+            && self.fixed_local(fun)
+            && matches!(receiver_ty.kind(), ty::Ref(_, inner, hir::Mutability::Mut)
+                if *inner == reference.self_ty() && matches!(inner.kind(), ty::Param(_)));
+        if (!forwarded && reference.self_ty() != receiver_ty) || inputs.len() != args.len() {
             return Err("callback receiver adjustment".into());
         }
         let mode = match kind {
@@ -3856,6 +3863,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             values.push(value);
         }
         self.propagated_refs.borrow_mut().push(reference);
+        // The witness transports the Rust error as data. The enclosing
+        // result conversion handles channel returns and the ? operator.
+        if result_parts(self.tcx, self.check.expr_ty(e)).is_some() {
+            self.std_results.insert(e.hir_id);
+        }
         let call = format!("{name}.invoke({})", values.join(", "));
         if lines.is_empty() {
             return Ok(call);
@@ -3890,7 +3902,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         fun: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
-        let callee_ty = self.check.expr_ty(fun);
+        let callee_ty = self.check.expr_ty(fun).peel_refs();
         let ty::FnPtr(..) = callee_ty.kind() else {
             return Err("fn pointer callee".into());
         };
@@ -4002,6 +4014,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             .collect();
         let call = format!("{callee}({})", final_args.join(", "));
         let result = self.check.expr_ty(e);
+        if result_parts(self.tcx, result).is_some() {
+            self.std_results.insert(e.hir_id);
+        }
         // A stored pointer has no borrow contract in Blood. Its result may
         // otherwise be tied to the argument temporaries even for Rust Copy
         // values. Transfer the returned value before their scope ends.
@@ -4288,6 +4303,28 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .collect::<Result<Vec<_>, _>>()?;
             let callee = explicit_deref_path.unwrap_or(fun);
             return Ok(format!("{}({})", self.expr(callee)?, args.join(", ")));
+        }
+        // Fallible callbacks require a value-returning witness. The concrete
+        // function pointer specialization uses the same std.Result value ABI.
+        if self.fixed_local(fun)
+            && let ty::Ref(_, inner, hir::Mutability::Mut) = self.check.expr_ty(fun).kind()
+            && result_parts(self.tcx, self.check.expr_ty(e)).is_some()
+        {
+            match inner.kind() {
+                ty::Param(_) => return self.stored_callback(e, fun, args),
+                ty::FnPtr(..)
+                    if !self.program.types.borrowed(self.check.expr_ty(e))
+                        && args.iter().all(|arg| {
+                            let ty = self.check.expr_ty(arg);
+                            ty == self.check.expr_ty_adjusted(arg)
+                                && !ty.is_ref()
+                                && self.program.types.is_copy(ty)
+                        }) =>
+                {
+                    return self.fn_pointer_call(e, fun, args);
+                }
+                _ => {}
+            }
         }
         // A constructor can invoke a callback before moving it into its
         // result. This parameter still has the owner's generic type F.

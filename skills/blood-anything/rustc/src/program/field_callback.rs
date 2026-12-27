@@ -42,7 +42,7 @@ pub(super) fn bound<'tcx>(
                 == tcx.erase_and_anonymize_regions(reference.args))
         .then(|| projection.term.as_type())?
     })?;
-    if types.borrowed(output) || result_parts(tcx, output).is_some() {
+    if types.borrowed(output) {
         return None;
     }
     let render = |ty: Ty<'tcx>| {
