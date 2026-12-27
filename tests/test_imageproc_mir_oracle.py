@@ -47,6 +47,7 @@ class ImageprocMirOracle(unittest.TestCase):
                 "image__ImageBuffer_P__std__vec__Vec__P_as_image__Pixel___Subpixel___get_pixel_or_extend",
                 "inside",
                 "sum_image_pixels",
+                "blend_cubic",
                 "image__Luma_T__data",
                 "image__Rgb_T__data",
                 "image__Rgba_T__data",
@@ -247,7 +248,28 @@ pub fn unused_output<P: Pixel, F: Fn(u8) -> P::Subpixel>(_f: F) -> u8 { 0 }
                     f"/// Test visibility for the private interpolation helper.\npub fn {name}<",
                     1,
                 )
-            geometry.write_text(geometry_text)
+            geometry.write_text(geometry_text + """
+
+/// Concrete caller for the native interpolation oracle.
+pub fn cubic_rgb(a: image::Rgb<f32>, b: image::Rgb<f32>, c: image::Rgb<f32>, d: image::Rgb<f32>, x: f32) -> image::Rgb<f32> {
+    blend_cubic(&a, &b, &c, &d, x)
+}
+
+/// Concrete caller for byte saturation.
+pub fn cubic_u8(a: image::Rgb<u8>, b: image::Rgb<u8>, x: f32) -> image::Rgb<u8> {
+    blend_cubic(&a, &b, &b, &a, x)
+}
+
+/// The method has to run before the index.
+fn effect_index<P: Pixel>(p: &mut P, i: &mut usize, v: P::Subpixel) {
+    p.channels_mut()[{ *i += 1; *i }] = v;
+}
+
+/// The method has to run before the index.
+fn read_index<P: Pixel>(p: &P, i: &mut usize) -> f32 where P::Subpixel: Into<f32> {
+    p.channels()[{ *i += 1; *i }].into()
+}
+""")
 
             oracle = root / "oracle"
             (oracle / "src").mkdir(parents=True)
@@ -265,10 +287,17 @@ image = { version = "0.25.8", default-features = false }
             )
             (oracle / "src/main.rs").write_text(
                 """use image::Rgb;
-use imageproc::geometric_transformations::{blend_bilinear, interpolate_bilinear, interpolate_nearest, Border};
+use imageproc::geometric_transformations::{blend_bilinear, cubic_rgb, cubic_u8, interpolate_bilinear, interpolate_nearest, Border};
 use imageproc::pixelops::{interpolate, weighted_sum};
 
 fn main() {
+    let a = Rgb([-1.125, 10000.25, -0.0]);
+    let b = Rgb([0.3, -0.013, -0.0]);
+    let c = Rgb([1.4, 31.5, -0.0]);
+    let d = Rgb([0.0003, 10.8, 0.0]);
+    let weights = [0.0, 0.1, 0.625, 1.0, 1.25, -0.35];
+    println!("cubic={:?}", weights.map(|x| cubic_rgb(a, b, c, d, x).0.map(f32::to_bits)));
+    println!("cubic_byte={:?}", cubic_u8(Rgb([0, 255, 5]), Rgb([250, 5, 70]), 0.5).0);
     let left = Rgb([10u8, 20, 30]);
     let right = Rgb([100u8, 80, 60]);
     println!("ws={:?}", weighted_sum(left, right, 0.7, 0.3).0);
@@ -320,17 +349,19 @@ fn main() {
                 values[name] = data.strip()
             self.assertEqual(
                 set(values),
-                {"ws", "it", "bb", "bbx", "wshi", "wslo", "ithi", "itlo", "ib", "in", "out", "ibr", "inw"},
+                {"cubic", "cubic_byte", "ws", "it", "bb", "bbx", "wshi", "wslo", "ithi", "itlo", "ib", "in", "out", "ibr", "inw"},
             )
 
             port = root / "port"
             result = subprocess.run(
-                [*CLI, IMAGEPROC / "Cargo.toml", port], capture_output=True, text=True
+                [*CLI, patched / "Cargo.toml", port], capture_output=True, text=True
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["weighted_sum", "interpolate", "blend_bilinear"]:
+            for name in ["effect_index", "read_index"]:
+                self.assertEqual(items[name]["todo"], "effectful projected slice index", name)
+            for name in ["weighted_sum", "interpolate", "blend_bilinear", "blend_cubic", "cubic_rgb", "cubic_u8"]:
                 self.assertIsNone(items[name]["todo"], name)
 
             blood = """
@@ -358,6 +389,7 @@ impl BaTrait_std_clone_Clone for Ext_image__Rgb<u8> {
 
 impl BaTrait_image_Pixel<u8> for Ext_image__Rgb<u8> {
     fn CHANNEL_COUNT() -> u8 { 3u8 }
+    fn channels(p: Self) -> [u8] { p.field0[..] }
     fn from_slice(data: [u8]) -> Self {
         Ext_image__Rgb<u8> { field0: [data[0], data[1], data[2]] }
     }
@@ -371,7 +403,58 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Rgb<u8> {
         Ext_image__Rgb<u8> { field0: [f(move a0, move b0), f(move a1, move b1), f(move a2, move b2)] }
     }
     fn subpixel_clamp_f32(move x: f32) -> u8 { BaTrait_definitions_Clamp.clamp_T<u8>(move x) }
+    fn subpixel_from_P_Subpixel(move x: u8) -> f32 { BaTrait_std_convert_Into.into_T<u8>(move x) }
     fn subpixel_into_f32(move x: u8) -> f32 { BaTrait_std_convert_Into.into_T<u8>(move x) }
+}
+
+impl BaIndex_BaTrait_image_Pixel_channels<u8> for Ext_image__Rgb<u8> {
+    fn get(p: Self, at: u64) -> u8 { p.field0[at] }
+}
+impl BaIndex_BaTrait_image_Pixel_channels_mut<u8> for Ext_image__Rgb<u8> {
+    fn put(mut p: Self, at: u64, move value: u8) -> () { p.field0[at] = value }
+}
+impl BaIndex_BaTrait_image_Pixel_channels<f32> for Ext_image__Rgb<f32> {
+    fn get(p: Self, at: u64) -> f32 { p.field0[at] }
+}
+impl BaIndex_BaTrait_image_Pixel_channels_mut<f32> for Ext_image__Rgb<f32> {
+    fn put(mut p: Self, at: u64, move value: f32) -> () { p.field0[at] = value }
+}
+impl BaTrait_image_Pixel<f32> for Ext_image__Rgb<f32> {
+    fn CHANNEL_COUNT() -> u8 { 3u8 }
+    fn channels(p: Self) -> [f32] { p.field0[..] }
+    fn from_slice(data: [f32]) -> Self {
+        Ext_image__Rgb<f32> { field0: [data[0], data[1], data[2]] }
+    }
+    fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move f32, move f32) -> f32) -> Self {
+        Ext_image__Rgb<f32> { field0: [f(move p.field0[0], move b.field0[0]), f(move p.field0[1], move b.field0[1]), f(move p.field0[2], move b.field0[2])] }
+    }
+    fn subpixel_clamp_f32(move x: f32) -> f32 { x }
+    fn subpixel_from_P_Subpixel(move x: f32) -> f32 { x }
+    fn subpixel_into_f32(move x: f32) -> f32 { x }
+}
+
+fn rgb_bits(p: Ext_image__Rgb<f32>) -> [u32; 3] {
+    [p.field0[0].to_bits(), p.field0[1].to_bits(), p.field0[2].to_bits()]
+}
+
+test "cubic generic, specializations and callers match Rust channel bits" {
+    let a = Ext_image__Rgb<f32> { field0: [-1.125f32, 10000.25f32, -0.0f32] }
+    let b = Ext_image__Rgb<f32> { field0: [0.3f32, -0.013f32, -0.0f32] }
+    let c = Ext_image__Rgb<f32> { field0: [1.4f32, 31.5f32, -0.0f32] }
+    let d = Ext_image__Rgb<f32> { field0: [0.0003f32, 10.8f32, 0.0f32] }
+    let weights = [0.0f32, 0.1f32, 0.625f32, 1.0f32, 1.25f32, -0.35f32]
+    let expected: [[u32; 3]; 6] = %(cubic)s
+    for i in 0..6 {
+        let x = weights[i]
+        assert rgb_bits(blend_cubic<f32, Ext_image__Rgb<f32>>(a, b, c, d, x)) == expected[i]
+        assert rgb_bits(blend_cubic__image__Rgb_f32_(a, b, c, d, x)) == expected[i]
+        assert rgb_bits(cubic_rgb(a, b, c, d, x)) == expected[i]
+    }
+    let low = Ext_image__Rgb<u8> { field0: [0, 255, 5] }
+    let high = Ext_image__Rgb<u8> { field0: [250, 5, 70] }
+    assert blend_cubic<u8, Ext_image__Rgb<u8>>(low, high, high, low, 0.5f32).field0 == %(cubic_byte)s
+    assert blend_cubic__image__Rgb_u8_(low, high, high, low, 0.5f32).field0 == %(cubic_byte)s
+    assert cubic_u8(low, high, 0.5f32).field0 == %(cubic_byte)s
 }
 
 test "weighted sum and interpolate direct generics" {
@@ -458,7 +541,7 @@ test "interpolate bilinear and nearest direct generics" {
                 text=True,
             )
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("executed=4 passed=4 failed=0", native.stdout + native.stderr)
+            self.assertIn("executed=5 passed=5 failed=0", native.stdout + native.stderr)
 
 
     def test_operation_closure_capture_hardening(self):

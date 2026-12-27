@@ -62,13 +62,13 @@ fn main() {
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class ProjectedSlices(unittest.TestCase):
-    def translate(self, dependency):
+    def translate(self, dependency, app=APP):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         self.port = root / "port"
         self.app = root / "viewapp"
-        for name, code in [("viewdep", dependency), ("viewapp", APP)]:
+        for name, code in [("viewdep", dependency), ("viewapp", app)]:
             crate = root / name
             (crate / "src").mkdir(parents=True)
             manifest = f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2021"\n'
@@ -78,7 +78,8 @@ class ProjectedSlices(unittest.TestCase):
             (crate / "src/lib.rs").write_text(code)
         subprocess.run([*CLI, self.app / "Cargo.toml", self.port],
                        check=True, stdout=subprocess.DEVNULL)
-        subprocess.run(["blood", "check", "--json", "--all-errors"], cwd=self.port,
+        subprocess.run(["blood", "check", "--json", "--all-errors", "--db", root / "check"],
+                       cwd=self.port, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
                        check=True, stdout=subprocess.DEVNULL)
         report = json.loads((self.port / "translation.json").read_text())
         return [f["name"] for f in report["functions"] if f["todo"]]
@@ -111,6 +112,109 @@ test "last value" {{
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         self.assertIn("executed=2 passed=2 failed=0 skipped=0 refused=0", output)
+
+    def test_mutable_zip_with_projected_input(self):
+        app = r"""
+use viewdep::{Small, Read};
+use std::ops::{Add, Mul};
+pub fn weighted<S, N>(out: &mut [N], input: &S, scale: N)
+where
+    S: Read + Copy,
+    S::Word: Into<N> + Copy,
+    N: Copy + Add<Output=N> + Mul<Output=N>,
+{
+    out.iter_mut().zip(input.values()).for_each(|(dst, &value)| {
+        *dst = *dst + value.into() * scale;
+    });
+}
+pub fn caller(out: &mut [i32], input: &Small<u8>, scale: i32) {
+    weighted(out, input, scale)
+}
+pub fn ordered(out: &mut [[i32; 3]], input: &[i32], t: &mut i32) {
+    out[{ *t = *t * 10 + 1; 0 }].iter_mut()
+        .zip({ *t = *t * 10 + 2; input })
+        .for_each(|(dst, &digit)| {
+            assert!(digit != 9);
+            *t = *t * 10 + digit;
+            *dst += *t;
+        });
+}
+pub fn retain(out: &mut [i32], input: &[i32]) {
+    let mut saved = None;
+    out.iter_mut().zip(input).for_each(|(dst, &v)| {
+        if v > 0 { saved = Some(dst); }
+    });
+    if let Some(slot) = saved { *slot = 99; }
+}
+pub fn owned(out: &mut [i32], input: &[i32], data: Vec<i32>) {
+    out.iter_mut().zip(input).for_each(move |(dst, &v)| *dst = data[0] + v);
+}
+"""
+        self.assertCountEqual(self.translate(DEPENDENCY, app), ["retain", "owned"])
+        (self.app / "src/main.rs").write_text(r"""
+fn main() {
+    let mut values = [2, -8, 50];
+    viewapp::caller(&mut values, &viewdep::Small([201, 55]), -3);
+    let mut out = [[1, 2, 3]];
+    let mut trace = 0;
+    viewapp::ordered(&mut out, &[3, 4, 5, 9], &mut trace);
+    println!("{values:?}\n{out:?}\n{trace}");
+    let failed = std::panic::catch_unwind(|| {
+        viewapp::ordered(&mut [[1, 2, 3]], &[3, 9], &mut 0);
+    });
+    assert!(failed.is_err());
+}
+""")
+        values, out, trace = subprocess.check_output(
+            ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"], cwd=self.app,
+            text=True, stderr=subprocess.PIPE,
+        ).splitlines()
+        (self.port / "weighted_test.blood").write_text(f"""namespace baport
+impl BaTrait_viewdep_Read<u8> for Ext_viewdep__Small<u8> {{}}
+impl BaOwned_BaTrait_viewdep_Read_values<u8> for Ext_viewdep__Small<u8> {{
+    fn snapshot(x: Self) -> Vec<u8> {{ [x.field0[0], x.field0[1]] }}
+}}
+impl BaTrait_std_convert_Into<i32> for u8 {{
+    fn into_T(move x: u8) -> i32 {{ x.to_i32() }}
+}}
+test "weighted input" {{
+    let p = Ext_viewdep__Small<u8> {{ field0: [201, 55] }}
+    let a: [i32; 3] = [2, -8, 50]
+    let b = a.clone()
+    let c = a.clone()
+    weighted<u8, Ext_viewdep__Small<u8>, i32>(mut a[..], p, move -3i32)
+    weighted__viewdep__Small_u8__i32(mut b[..], p, -3)
+    caller(mut c[..], p, -3)
+    assert a == {values}
+    assert b == {values}
+    assert c == {values}
+    let rows: [[i32; 3]; 1] = [[1, 2, 3]]
+    let t = 0i32
+    ordered(mut rows[..], [3, 4, 5, 9], mut t)
+    assert rows == {out}
+    assert t == {trace}
+}}
+test "panic in shared input" {{
+    let rows: [[i32; 3]; 1] = [[1, 2, 3]]
+    let t = 0i32
+    ordered(mut rows[..], [3, 9], mut t)
+}}
+""")
+        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+        subprocess.run(
+            ["blood", "check", "--json", "--all-errors", "--db", self.app / "check"],
+            cwd=self.port, check=True, env=env, stdout=subprocess.DEVNULL,
+        )
+        for name, failed in [("weighted input", 0), ("panic in shared input", 1)]:
+            result = subprocess.run(
+                ["blood", "test", name, "--engine", "native", "--db", self.app / name],
+                cwd=self.port, text=True, env=env, capture_output=True,
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, failed, output)
+            self.assertIn(f"executed=1 passed={1-failed} failed={failed} skipped=0 refused=0", output)
+            if failed:
+                self.assertIn("blood trap:", output)
 
     def test_distinct_impl_for_same_wrapper(self):
         self.assertEqual(self.translate(DEPENDENCY + OTHER_IMPL), ["head"])

@@ -313,7 +313,7 @@ const FMT_FLOAT_DIGITS: &str = r#"fn baFmtFloatDigits(mut out: str, shortest: st
     std.text.push_u64(mut mantissa, digits)
     // Display uses the same shortest digits as LowerExp and UpperExp,
     // with an empty marker selecting fixed-point notation.
-    if marker.is_empty() {
+    if marker.is_empty() || marker == "?" {
         let point = mantissa.len().to_i64() + scale
         if point <= 0 {
             out.push("0.")
@@ -322,6 +322,7 @@ const FMT_FLOAT_DIGITS: &str = r#"fn baFmtFloatDigits(mut out: str, shortest: st
         } else if scale >= 0 {
             out.push(mantissa)
             while scale > 0 { out.push("0"); scale -= 1 }
+            if marker == "?" { out.push(".0") }
         } else {
             out.push(mantissa[0..point.to_u64()])
             out.push(".")
@@ -342,17 +343,19 @@ const FMT_FLOAT: &str = r#"fn baFmtFloat(mut out: str, x: f64, marker: str) {
     if x.is_infinite() { out.push("inf"); return }
     if x == 0.0 {
         out.push("0")
-        if !marker.is_empty() { out.push(marker); out.push("0") }
+        if marker == "?" { out.push(".0") } else if !marker.is_empty() { out.push(marker); out.push("0") }
         return
     }
 
+    // Rust selects Debug notation at the original precision before rounding.
+    let mode = if marker == "?" && (x.abs() < 0.0001f64 || x.abs() >= 10000000000000000.0f64) { "e" } else { marker }
     let shortest: str = ""
     std.text.push_f64_shortest_compact(mut shortest, x.abs())
     let exp = ((bits >> 52) & 2047).to_i64()
     let significand = bits & 0x000fffffffffffffu64
     if exp != 0 { significand |= 1u64 << 52 }
     let exponent = (if exp == 0 { 1i64 } else { exp }) - 1075
-    baFmtFloatDigits(mut out, shortest, marker, significand, exponent)
+    baFmtFloatDigits(mut out, shortest, mode, significand, exponent)
 }"#;
 
 const FMT_FLOAT32: &str = r#"fn baFmtFloat32(mut out: str, x: f32, marker: str) {
@@ -362,17 +365,19 @@ const FMT_FLOAT32: &str = r#"fn baFmtFloat32(mut out: str, x: f32, marker: str) 
     if x.is_infinite() { out.push("inf"); return }
     if x == 0.0 {
         out.push("0")
-        if !marker.is_empty() { out.push(marker); out.push("0") }
+        if marker == "?" { out.push(".0") } else if !marker.is_empty() { out.push(marker); out.push("0") }
         return
     }
 
+    // Rust selects Debug notation at the original precision before rounding.
+    let mode = if marker == "?" && (x.abs() < 0.0001f32 || x.abs() >= 10000000000000000.0f32) { "e" } else { marker }
     let shortest: str = ""
     std.text.push_f32_shortest(mut shortest, x.abs())
     let exp = ((bits >> 23) & 255).to_i64()
     let significand = bits & 0x007fffffu32
     if exp != 0 { significand |= 1u32 << 23 }
     let exponent = (if exp == 0 { 1i64 } else { exp }) - 150
-    baFmtFloatDigits(mut out, shortest, marker, significand.to_u64(), exponent)
+    baFmtFloatDigits(mut out, shortest, mode, significand.to_u64(), exponent)
 }"#;
 
 // Blood 0.0.19 canonicalizes -NaN to positive NaN. Rust preserves the sign.
@@ -1355,8 +1360,9 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baFmtFloat" => &[FMT_FLOAT_DIGITS, FMT_FLOAT],
         "baFmtFloat32" => &[FMT_FLOAT_DIGITS, FMT_FLOAT32],
         "baDecimal128" => &[WIDE_NEG128, DECIMAL_DIGITS, DECIMAL_128],
-        "baFloatDecimal" => &[WIDE_MUL_U128, include_str!("helpers/float_decimal.blood")],
-        "baFloatFormat" => &[WIDE_MUL_U128, include_str!("helpers/float_decimal.blood")],
+        "baFloatDecimal" | "baFloatFormat" => {
+            &[WIDE_MUL_U128, include_str!("helpers/float_decimal.blood")]
+        }
         "baParseF32" => &[PARSE_F32],
         "baParseUnsigned" => &[PARSE_UNSIGNED],
         "baParseWide" => &[PARSE_WIDE],

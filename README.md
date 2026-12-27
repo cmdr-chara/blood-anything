@@ -89,10 +89,22 @@ These results come from the [workspace preview](docs/status.md). â€œTranslatedâ€
 
 | Project | Translated | TODOs | Native tests passed |
 | --- | ---: | ---: | ---: |
-| [Ten libraries](docs/status.md#typed-library-inventory) | 4,745 / 6,692 (70.91%) | 1,947 | 2,591 / 2,591 |
-| [pz-rs workspace](docs/status.md#cargo-workspace-translation) | 13,283 / 29,796 (44.58%) | 16,513 | 1,358 / 1,358 |
+| [Ten libraries](docs/status.md#typed-library-inventory) | 4,969 / 6,692 (74.25%) | 1,723 | 2,600 / 2,600 |
+| [pz-rs workspace](docs/status.md#cargo-workspace-translation) | 13,357 / 29,796 (44.83%) | 16,439 | 1,358 / 1,358 |
 
 Native tests cover a subset of the generated code. For example, the [array tests](tests/test_mut_array_try_into.py) check both the return value and the bytes written back to the caller. Before switching, compare both versions on inputs your app uses, including empty inputs and values near a limit. [How verification works](skills/blood-anything/references/verification.md)
+
+## Convert a command or a scalar function
+
+The Python CLI can compile small Python, JavaScript and TypeScript commands with local imports to standalone Blood programs. Install the syntax parsers in your Python environment and supply cases to compare both programs.
+
+~~~sh
+python3 -m pip install -r skills/blood-anything/requirements-ast.txt
+BA=skills/blood-anything/scripts/ba.py
+python3 "$BA" app convert invoice.py invoice-port --cases inputs.json
+~~~
+
+For C or Bash functions, use `plan` to inspect the file, `convert` to compare results and `export` to reuse a native process from Node.js. Clang supplies the C syntax tree. Bash comparisons require a Blood implementation. [Examples, supported syntax and worker API](skills/blood-anything/references/conversion.md)
 
 ## Use a coding agent
 

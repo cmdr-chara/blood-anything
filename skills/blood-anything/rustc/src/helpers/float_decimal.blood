@@ -136,7 +136,7 @@ fn baFloatDecimal(bits: u64, small: bool) -> str {
 
 // zmij::Buffer::format handles the all-ones exponent before using the
 // finite shortest-decimal writer. NaN signs and payloads are not printed.
-fn baFloatFormat(bits: u64, small: bool) -> str {
+priv fn baFloatFormat(bits: u64, small: bool) -> str {
     let width = if small { 23u32 } else { 52u32 }
     let mask = if small { 255u64 } else { 2047u64 }
     let sign = if small { 31u32 } else { 63u32 }

@@ -297,6 +297,11 @@ pub fn try_ref_all_case() -> i32 {
 }
 pub fn inclusive_range_all_case() -> i32 { if generic_all(1..=5, small) { 1 } else { 0 } }
 pub fn try_find_case() -> i32 { match generic_find(TryCustom::new(), three) { Some(x) => x, None => 0 } }
+pub fn forward_any<I: Iterator<Item = i32>>(it: I) -> bool { generic_any(it, hundred) }
+pub fn relay_any<I: Iterator<Item = i32>>(it: I) -> bool { forward_any(it) }
+pub fn forward_find<I: Iterator<Item = i32>>(it: I) -> Option<i32> { generic_find(it, three) }
+pub fn via_any() -> bool { relay_any(TryCustom::new()) }
+pub fn via_find() -> Option<i32> { forward_find(TryCustom::new()) }
 pub fn try_fused_all_case() -> i32 {
     let mut fused = TryCustom::new().fuse();
     if fused.all(small) { 1 } else { 0 }
@@ -305,6 +310,8 @@ pub fn try_fused_all_case() -> i32 {
             oracle = root / "oracle.rs"
             oracle.write_text(source.read_text() + r"""
 fn main() {
+    assert!(via_any());
+    assert_eq!(via_find(), None);
     let mut continuing = TryCustom::new().fuse();
     assert!(continuing.all(hundred));
     assert_eq!(continuing.next(), None);
@@ -354,6 +361,10 @@ fn main() {
                 functions["try_find_case"]["todo"], "iterator try_fold witness"
             )
             self.assertEqual(functions["try_fused_all_case"]["todo"], "fused try_fold override")
+            for name in ("forward_any", "relay_any", "forward_find"):
+                self.assertIsNone(functions[name]["todo"], name)
+            for name in ("via_any", "via_find"):
+                self.assertEqual(functions[name]["todo"], "concrete trait witness", name)
             self.assertIn(
                 "pub fn generic_all<I_Item, I: BaTrait_std_iter_Iterator<I_Item>>",
                 text,

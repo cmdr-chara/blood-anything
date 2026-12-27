@@ -128,11 +128,6 @@ pub fn borrowed_items<'a>(parts: &'a [&'a str]) -> Result<Vec<&'a str>, Failure>
     parts.iter().map(|part| Ok(*part)).collect()
 }
 ''',
-    "borrowed_error": r'''
-pub fn borrowed_error<'a>(parts: &[u64], error: &'a str) -> Result<Vec<u64>, &'a str> {
-    parts.iter().map(|part| if *part == 0 { Err(error) } else { Ok(*part) }).collect()
-}
-''',
     "skip_can_drop_error": r'''
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Failure { BadDigits }

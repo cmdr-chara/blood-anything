@@ -153,6 +153,214 @@ test "direct generic sequence cursor" {
             self.assertIn("executed=1", runtime.stdout + runtime.stderr)
             self.assertIn("passed=1", runtime.stdout + runtime.stderr)
 
+    def test_indexed_cursor_loans(self):
+        source = r"""
+use std::cell::RefCell;
+use std::vec::IntoIter;
+
+pub struct Queues<T> { pub slots: Vec<IntoIter<T>> }
+impl<T> Queues<T> {
+    pub fn pull(&mut self, i: usize) -> Option<T> {
+        self.slots.get_mut(i).and_then(|cursor| cursor.next())
+    }
+    pub fn exhausted(&self, i: usize) -> bool {
+        self.slots.get(i).map_or(false, |cursor| cursor.len() == 0)
+    }
+    pub fn trim(&mut self, n: usize) {
+        let mut seen = 0;
+        self.slots.retain(|cursor| {
+            seen += 1;
+            assert!(cursor.len() == 0 || seen > n);
+            seen > n
+        });
+    }
+}
+
+pub fn read(q: &mut Queues<u32>, i: usize) -> Option<u32> { q.pull(i) }
+pub fn empty(q: &Queues<u32>, i: usize) -> bool { q.exhausted(i) }
+pub fn prune(q: &mut Queues<u32>, n: usize) { q.trim(n); }
+
+pub fn trace(q: &mut Queues<u32>, i: usize, log: &mut u32) -> Option<u32> {
+    let item = q.slots.get_mut({ *log += 1; i }).and_then(|c| c.next());
+    let len = q.slots.get({ *log *= 10; i }).map_or({ *log += 2; 0 }, |c| c.len());
+    *log += len as u32;
+    item
+}
+
+pub fn park<T>(q: Queues<T>, log: &mut u32) -> RefCell<Queues<T>> {
+    RefCell::new({ *log += 1; q })
+}
+pub fn store(q: Queues<u32>, log: &mut u32) -> RefCell<Queues<u32>> { park(q, log) }
+pub fn borrowed(q: &mut u32) -> RefCell<&mut u32> { RefCell::new(q) }
+pub fn escaping(q: &RefCell<u32>) -> std::cell::RefMut<'_, u32> { q.borrow_mut() }
+pub fn pull_slice<T>(q: &mut [IntoIter<T>]) -> Option<T> {
+    q.get_mut(0).and_then(|cursor| cursor.next())
+}
+pub fn unchecked<T>(q: &mut Vec<IntoIter<T>>) { q.retain(|_| false); }
+pub fn mismatch<T>(q: &mut Vec<IntoIter<T>>, n: usize) {
+    let mut seen = 0;
+    q.retain(|cursor| {
+        seen += 1;
+        assert!(cursor.len() == 0 || seen >= n);
+        seen > n
+    });
+}
+pub fn inactive<T>(q: &mut Vec<IntoIter<T>>, n: usize) {
+    let mut seen = 0;
+    q.retain(|cursor| {
+        seen += 1;
+        if false { assert!(cursor.len() == 0 || seen > n); }
+        seen > n
+    });
+}
+pub fn redirect<T>(q: &mut Vec<IntoIter<T>>, other: &mut IntoIter<T>) -> Option<T> {
+    q.get_mut(0).and_then(|_| other.next())
+}
+pub fn computed<T>(q: &mut Vec<IntoIter<T>>, log: &mut usize) -> Option<T> {
+    { *log += 1; q }.get_mut(0).and_then(|cursor| cursor.next())
+}
+pub struct Guard;
+impl Drop for Guard { fn drop(&mut self) { panic!("drop") } }
+pub fn drop_item(q: &mut Queues<Guard>) -> Option<Guard> { q.pull(0) }
+pub fn drop_state(x: Guard) -> RefCell<Guard> { RefCell::new(x) }
+"""
+        oracle = r"""
+fn main() {
+    let mut q = Queues {
+        slots: vec![vec![4u32].into_iter(), vec![7, 9].into_iter(), vec![11].into_iter()]
+    };
+    assert_eq!(q.pull(0), Some(4));
+    assert!(q.exhausted(0));
+    q.trim(1);
+    assert_eq!(read(&mut q, 1), Some(11));
+    assert!(!empty(&q, 2));
+    let mut log = 0;
+    assert_eq!(trace(&mut q, 0, &mut log), Some(7));
+    assert_eq!(log, 13);
+    assert_eq!(trace(&mut q, 2, &mut log), None);
+    assert_eq!(log, 142);
+    assert_eq!(read(&mut q, 0), Some(9));
+    assert!(empty(&q, 0));
+    prune(&mut q, 2);
+    assert!(q.slots.is_empty());
+
+    let mut data = Queues { slots: vec![vec![vec![6u32, 8]].into_iter()] };
+    assert_eq!(data.pull(0), Some(vec![6, 8]));
+    assert!(data.exhausted(0));
+    data.trim(1);
+    assert!(data.slots.is_empty());
+
+    let mut count = 0;
+    let cell = park(data, &mut count);
+    assert!(cell.try_borrow_mut().unwrap().slots.is_empty());
+    let cell = park(Queues { slots: vec![vec![7u32].into_iter()] }, &mut count);
+    assert_eq!(cell.borrow().slots[0].as_slice(), &[7]);
+    let cell = store(q, &mut count);
+    assert!(cell.borrow().slots.is_empty());
+    assert_eq!(count, 3);
+
+    let mut bad = Queues { slots: vec![vec![].into_iter(), vec![5].into_iter()] };
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| bad.trim(2))).is_err());
+    assert_eq!(bad.slots.len(), 1);
+    assert_eq!(bad.pull(0), Some(5));
+}
+"""
+        behavior = """namespace baport
+test "generic cursors move affine payloads and remove exhausted slots" {
+    let q = Queues<Vec<u32>> { slots: [[[6, 8]]] }
+    match move Queues_T__pull<Vec<u32>>(mut q, 0) {
+        .Some(row) => assert row.len() == 2 && row[0] == 6 && row[1] == 8,
+        .None => assert false,
+    }
+    assert Queues_T__exhausted<Vec<u32>>(q, 0)
+    Queues_T__trim<Vec<u32>>(mut q, 1)
+    assert q.slots.is_empty()
+}
+
+test "fresh cells take ownership of cursor state exactly once" {
+    let count: u32 = 0
+    let direct = park<Vec<u32>>(move Queues<Vec<u32>> { slots: [] }, mut count)
+    assert direct.borrow == 0 && direct.value.value.slots.is_empty()
+    let concrete = park__u32(move Queues<u32> { slots: [[7]] }, mut count)
+    assert concrete.borrow == 0 && concrete.value.value.slots[0][0] == 7
+    let caller = store(move Queues<u32> { slots: [] }, mut count)
+    assert caller.borrow == 0 && caller.value.value.slots.is_empty()
+    assert count == 3
+}
+
+test "specializations and callers keep the index and eager default effects" {
+    let q = Queues<u32> { slots: [[4], [7, 9], [11]] }
+    assert Queues_T__pull__u32(mut q, 0) == Option<u32>.Some(4)
+    assert Queues_T__exhausted__u32(q, 0)
+    Queues_T__trim__u32(mut q, 1)
+    assert read(mut q, 1) == Option<u32>.Some(11)
+    assert !empty(q, 2)
+    let log: u32 = 0
+    assert trace(mut q, 0, mut log) == Option<u32>.Some(7)
+    assert log == 13
+    assert trace(mut q, 2, mut log) == Option<u32>.None
+    assert log == 142
+    assert read(mut q, 0) == Option<u32>.Some(9)
+    assert empty(q, 0)
+    prune(mut q, 2)
+    assert q.slots.is_empty()
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rust = root / "queues.rs"
+            rust.write_text(source)
+            main = root / "oracle.rs"
+            main.write_text(source + oracle)
+            subprocess.run(["rustc", "+" + TOOLCHAIN, main, "-o", root / "oracle"], check=True)
+            subprocess.run([root / "oracle"], check=True, capture_output=True)
+            port = root / "port"
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            result = subprocess.run([*CLI, rust, port], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            todos = {item["name"] for item in report["functions"] if item["todo"]}
+            negatives = {
+                "unchecked", "mismatch", "inactive", "redirect", "computed",
+                "drop_item", "drop_state", "borrowed", "escaping", "pull_slice",
+            }
+            self.assertFalse(negatives - todos, negatives - todos)
+            self.assertFalse(todos & {"read", "empty", "prune", "trace", "park", "store"})
+            self.assertEqual(len(report["instances"]), 4)
+
+            def blood(db, *args):
+                return subprocess.run(
+                    ["blood", "--db", root / db, *args], cwd=port,
+                    env=env, capture_output=True, text=True,
+                )
+
+            (port / "loans.blood").write_text(behavior)
+            check = blood("check", "check", "--json", "--all-errors")
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+            run = blood("native", "test", "--engine", "native")
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn(
+                "listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0",
+                run.stdout + run.stderr,
+            )
+            (port / "panic.blood").write_text("""namespace baport
+test "live cursor blocks removal" {
+    let q = Queues<u32> { slots: [[], [5]] }
+    Queues_T__trim<u32>(mut q, 2)
+}
+""")
+            trap_check = blood("check-trap", "check", "--json", "--all-errors")
+            self.assertEqual(trap_check.returncode, 0, trap_check.stdout + trap_check.stderr)
+            self.assertEqual(json.loads(trap_check.stdout)["diagnostics"], [])
+            trap = blood("trap", "test", "live cursor blocks removal", "--engine", "native")
+            self.assertNotEqual(trap.returncode, 0)
+            self.assertIn("blood trap: assertion_failed", trap.stdout + trap.stderr)
+            self.assertIn(
+                "listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0",
+                trap.stdout + trap.stderr,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

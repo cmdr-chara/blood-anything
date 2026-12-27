@@ -84,6 +84,10 @@ impl<'tcx> FieldSlice<'tcx> {
         )
     }
 
+    pub fn returns_slice(&self) -> bool {
+        matches!(self.result, ViewResult::Slice)
+    }
+
     pub fn nested_holder(&self, site: hir::HirId) -> bool {
         matches!(&self.result, ViewResult::Fallible { holders } | ViewResult::Consumed { holders, .. } if holders.contains(&site))
             || matches!(self.result, ViewResult::Forward { holder, .. } if holder == site)
@@ -1084,6 +1088,14 @@ fn prove_view<'tcx>(
         return None;
     }
     let receiver = match expr.kind {
+        E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, field)
+            if mode == hir::Mutability::Mut
+                && matches!(result, ViewResult::Slice)
+                && check.expr_adjustments(field).is_empty()
+                && matches!(field.kind, E::Field(..)) =>
+        {
+            field
+        }
         E::MethodCall(_, receiver, [], _) => {
             let tr = tcx.trait_of_assoc(check.type_dependent_def_id(expr.hir_id)?)?;
             let expected = if mode == hir::Mutability::Mut {
@@ -1144,6 +1156,19 @@ fn prove_view<'tcx>(
     // Do not erase a deref chain. A Vec may borrow itself directly, or
     // dereference once to its own slice for the slice's AsRef/AsMut.
     let standard_receiver = match check.expr_adjustments(receiver) {
+        // For &mut owner.field rustc adjusts the borrow, not the field:
+        // unwrap the reference, apply DerefMut once, then reborrow the slice.
+        [] if matches!(expr.kind, E::AddrOf(..)) => {
+            matches!(check.expr_adjustments(expr), [first, deref, borrow]
+                if matches!(first.kind, Adjust::Deref(DerefAdjustKind::Builtin))
+                && first.target == storage
+                && matches!(deref.kind, Adjust::Deref(DerefAdjustKind::Overloaded(ref op))
+                    if op.mutbl == hir::Mutability::Mut)
+                && deref.target == target
+                && matches!(borrow.kind, Adjust::Borrow(_))
+                && matches!(*borrow.target.kind(), ty::Ref(_, slice, hir::Mutability::Mut)
+                    if slice == target))
+        }
         [borrow] => matches!(borrow.kind, Adjust::Borrow(_)),
         [deref, borrow] => {
             matches!(deref.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_)))

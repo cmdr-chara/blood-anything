@@ -63,6 +63,9 @@ fn main() {
     let tuple = (Cell::new(1u32),);
     cell_tuple_set(&tuple);
     println!("cell={}", tuple.0.get());
+    let a = Heavy { text: "é".into(), n: 1 };
+    let b = Heavy { text: "rust".into(), n: 2 };
+    println!("pair={}:{}", local_pair(&a, &b), local_pair(&a, &a));
 }
 '''
 
@@ -82,7 +85,7 @@ class TypedTupleParameters(unittest.TestCase):
             oracle = subprocess.run([oracle_bin], check=True, capture_output=True, text=True).stdout
             self.assertEqual(
                 oracle,
-                'before=("xb", 7)\nowned=("changed", 9)\nafter=(("ab", 1), 3)\ncell=3\n',
+                'before=("xb", 7)\nowned=("changed", 9)\nafter=(("ab", 1), 3)\ncell=3\npair=6:4\n',
             )
 
             src = root / "tuple_params.rs"
@@ -96,10 +99,10 @@ class TypedTupleParameters(unittest.TestCase):
                 "mutate_before_call",
                 "mutate_owned_param",
                 "mutate_after_call",
+                "local_pair",
             ]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
             self.assertIsNotNone(items["cell_tuple_set"]["todo"])
-            self.assertEqual(items["local_pair"]["todo"], "non-scalar tuple binding")
 
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
@@ -117,6 +120,10 @@ test "tuple parameter mutations match Rust" {
     assert mutate_before_call() == ("xb", 7u32)
     assert mutate_owned_param(("orig", 2u32)) == ("changed", 9u32)
     assert mutate_after_call() == (("ab", 1u32), 3u32)
+    let a = Heavy { text: "é".clone(), n: 1u32 }
+    let b = Heavy { text: "rust".clone(), n: 2u32 }
+    assert local_pair(a, b) == 6u64
+    assert local_pair(a, a) == 4u64
 }
 ''')
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")

@@ -63,22 +63,12 @@ impl<'tcx> Lower<'_, 'tcx> {
     pub(super) fn decimal_format_kind(&self, e: &Expr<'tcx>, receiver: &Expr<'tcx>) -> Option<bool> {
         let id = self.check.type_dependent_def_id(e.hir_id)?;
         let ty = self.check.expr_ty(receiver);
-        let crate_name = self.tcx.crate_name(id.krate);
-        let finite = match crate_name.as_str() {
-            "itoa" if buffer_method(self.tcx, id, ty, "format") => true,
-            "zmij" if buffer_method(self.tcx, id, ty, "format_finite") => true,
-            "zmij" if buffer_method(self.tcx, id, ty, "format") => false,
-            _ => return None,
-        };
+        let finite = self.decimal_method_kind(id, ty)?;
         (matches!(self.check.expr_ty_adjusted(receiver).kind(),
             ty::Ref(_, inner, hir::Mutability::Mut) if *inner == ty)
             && matches!(self.check.expr_ty(e).kind(),
                 ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str()))
         .then_some(finite)
-    }
-
-    pub(super) fn decimal_format(&self, e: &Expr<'tcx>, receiver: &Expr<'tcx>) -> bool {
-        self.decimal_format_kind(e, receiver).is_some()
     }
 
     // Both buffers contain only MaybeUninit storage without Drop. Each
@@ -94,7 +84,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
                 if let E::MethodCall(_, recv, [arg], _) = e.kind
                     && self.lower.expr_local(recv) == Some(self.key)
-                    && self.lower.decimal_format(e, recv)
+                    && self.lower.decimal_format_kind(e, recv).is_some()
                 {
                     self.visit_expr(arg);
                     return;

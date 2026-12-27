@@ -29,6 +29,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub(crate) mod views;
+pub(crate) mod owned_chain;
+mod vector_tree;
+pub(crate) use vector_tree::VectorTree;
 
 pub type Code = Result<String, String>;
 
@@ -87,6 +90,8 @@ pub fn std_iter_adaptor(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<&'static str> {
     match tcx.def_path_str(def.did()).as_str() {
         "std::iter::Cycle" | "core::iter::Cycle" => Some("cycle"),
         "std::iter::Fuse" | "core::iter::Fuse" => Some("fuse"),
+        "std::iter::Peekable" | "core::iter::Peekable" => Some("peekable"),
+        "std::iter::Rev" | "core::iter::Rev" => Some("rev"),
         "std::iter::Enumerate" | "core::iter::Enumerate" => Some("enumerate"),
         "std::iter::Skip" | "core::iter::Skip" => Some("skip"),
         "std::iter::Take" | "core::iter::Take" => Some("take"),
@@ -96,6 +101,35 @@ pub fn std_iter_adaptor(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<&'static str> {
 
 pub fn is_std_iter_fuse(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
     std_iter_adaptor(tcx, ty) == Some("fuse")
+}
+
+pub fn is_std_iter_peekable(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
+    std_iter_adaptor(tcx, ty) == Some("peekable")
+}
+
+// These standard adapters all define `Item` as the inner iterator's item.
+// rustc keeps the nested projection rigid in generic code, so reduce exactly
+// this identity when recomputing an aggregate's hidden layout parameter.
+pub(crate) fn reduce_std_iter_adapter_item_projection<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    mut part: Ty<'tcx>,
+) -> Ty<'tcx> {
+    while let ty::Alias(_, alias) = part.kind()
+        && let ty::AliasTyKind::Projection {
+            def_id: projection_item,
+        } = alias.kind
+        && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, projection_item)
+        && let adapter = alias.args.type_at(0)
+        && let ty::Adt(_, adapter_args) = adapter.kind()
+        && matches!(
+            std_iter_adaptor(tcx, adapter),
+            Some("cycle" | "fuse" | "peekable" | "rev" | "skip" | "take")
+        )
+    {
+        let inner = adapter_args.type_at(0);
+        part = Ty::new_projection(tcx, ty::IsRigid::No, projection_item, [inner]);
+    }
+    part
 }
 
 // IntoIterator requires `IntoIter: Iterator<Item = Self::Item>`. Rustc keeps
@@ -525,6 +559,49 @@ pub fn result_parts<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, 
     None
 }
 
+// Resolve public exports from the Iterator lang item's defining module tree.
+// This includes reexports and imports under another name at the call site.
+fn iter_export(tcx: TyCtxt<'_>, name: &str) -> Option<DefId> {
+    let root = tcx.lang_items().iterator_trait()?.krate.as_def_id();
+    if root.is_local() {
+        return None;
+    }
+    let export = |module, name: &str| {
+        tcx.module_children(module)
+            .iter()
+            .find(|child| child.ident.name.as_str() == name)
+            .and_then(|child| child.res.opt_def_id())
+    };
+    export(export(root, "iter")?, name)
+}
+
+pub(crate) fn extend_method(tcx: TyCtxt<'_>, method: DefId) -> bool {
+    let Some(owner) = tcx.trait_of_assoc(method) else { return false };
+    // Extend has a single required method. Its provided methods (including
+    // extend_one) are distinct operations with potentially different effects.
+    !owner.is_local()
+        && !tcx.defaultness(method).has_value()
+        && Some(owner) == iter_export(tcx, "Extend")
+}
+
+// A wrapper returning Once<T> may still run arbitrary code before returning.
+pub(crate) fn extend_once_argument<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &ty::TypeckResults<'tcx>,
+    method: DefId,
+    args: &'tcx [hir::Expr<'tcx>],
+) -> Option<&'tcx hir::Expr<'tcx>> {
+    let [source] = args else { return None };
+    let hir::ExprKind::Call(fun, [item]) = source.kind else { return None };
+    let ty::FnDef(ctor, _) = *check.expr_ty(fun).kind() else { return None };
+    (matches!(fun.kind, hir::ExprKind::Path(_))
+        && check.expr_adjustments(source).is_empty()
+        && check.expr_adjustments(item).is_empty()
+        && extend_method(tcx, method)
+        && iter_export(tcx, "once")? == ctor)
+        .then_some(item)
+}
+
 // Definition paths keep traits that share a name distinct.
 pub fn trait_name(tcx: TyCtxt<'_>, id: DefId) -> String {
     let path = tcx.def_path_str(id).replace("::", "_");
@@ -923,11 +1000,13 @@ pub fn erase_bound_regions<'tcx>(tcx: TyCtxt<'tcx>, value: Ty<'tcx>) -> Ty<'tcx>
 }
 
 pub struct Types<'tcx> {
+    pub vector_trees: HashMap<DefId, VectorTree>,
+    pub owned_chains: HashMap<DefId, owned_chain::Chain<'tcx>>,
     pub views: HashMap<DefId, views::View>,
     pub enum_views: HashMap<DefId, String>,
     pub imported_crates: HashSet<hir::def_id::CrateNum>,
     pub imported_functions: HashSet<DefId>,
-    pub opaque_fields: RefCell<BTreeSet<&'static str>>,
+    pub opaque_error_payloads: RefCell<Option<BTreeMap<String, String>>>,
     pub io_error_used: std::cell::Cell<bool>,
     pub cow_str_used: std::cell::Cell<bool>,
     pub cow_bytes_used: std::cell::Cell<bool>,
@@ -1358,6 +1437,7 @@ impl<'tcx> Types<'tcx> {
                 return false;
             };
             def.did().is_local()
+                && !self.vector_trees.contains_key(&def.did())
                 && args.types().next().is_some()
                 && def.all_fields().any(|field| {
                     let field_ty = self
@@ -2058,6 +2138,9 @@ impl<'tcx> Types<'tcx> {
             ty::Ref(..) => Err(format!("mutable reference in snapshot {ty}")),
             ty::Slice(inner) => Ok(format!("Vec<{}>", self.snapshot_type(inner)?)),
             ty::Array(inner, size) => {
+                if matches!(size.kind(), ty::ConstKind::Param(_)) {
+                    return Ok(format!("Vec<{}>", self.snapshot_type(inner)?));
+                }
                 let n = array_len(tcx, size).ok_or("unevaluated array length")?;
                 Ok(format!("[{}; {n}]", self.snapshot_type(inner)?))
             }
@@ -2403,31 +2486,9 @@ impl<'tcx> Types<'tcx> {
             return self.blood(projected);
         }
 
-        // These std iterator adapters expose exactly the inner iterator's
-        // Item. Rustc keeps the nested projection rigid in a generic body,
-        // but the impl is structural; forwarding it preserves the type.
-        if let ty::Alias(_, alias) = ty.kind()
-            && let ty::AliasTyKind::Projection {
-                def_id: projection_item,
-            } = alias.kind
-            && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, projection_item)
-            && let ty::Adt(def, adapter_args) = alias.args.type_at(0).kind()
-        {
-            let id = def.did();
-            let identity_adapter = tcx.crate_name(id.krate).as_str() == "core"
-                && matches!(
-                    tcx.def_path_str(id).as_str(),
-                    "std::iter::Cycle"
-                        | "std::iter::Fuse"
-                        | "std::iter::Rev"
-                        | "std::iter::Skip"
-                        | "std::iter::Take"
-                );
-            if identity_adapter {
-                let inner = adapter_args.type_at(0);
-                let forwarded = Ty::new_projection(tcx, ty::IsRigid::No, projection_item, [inner]);
-                return self.blood(forwarded);
-            }
+        let forwarded = reduce_std_iter_adapter_item_projection(tcx, ty);
+        if forwarded != ty {
+            return self.blood(forwarded);
         }
         let revealed = reveal_local_iterator(tcx, ty);
         if revealed != ty {
@@ -2449,6 +2510,13 @@ impl<'tcx> Types<'tcx> {
             ty::Ref(_, inner, _) => self.blood(inner),
             ty::Slice(inner) => Ok(format!("[{}]", self.blood(inner)?)),
             ty::Array(inner, size) => {
+                // Blood has no const-generic array type. Owned symbolic
+                // arrays use a Vec embedding whose length is witnessed by
+                // the matching BaConst_usize parameter at construction or
+                // function entry.
+                if matches!(size.kind(), ty::ConstKind::Param(_)) {
+                    return Ok(format!("Vec<{}>", self.blood(inner)?));
+                }
                 let n = array_len(tcx, size).ok_or("unevaluated array length")?;
                 Ok(format!("[{}; {n}]", self.blood(inner)?))
             }
@@ -2672,9 +2740,12 @@ impl<'tcx> Types<'tcx> {
                         }
                     }
                     for projection in self.adt_projection_fields(def.did()) {
-                        let mut projected = ty::EarlyBinder::bind(tcx, projection)
-                            .instantiate(tcx, args)
-                            .skip_normalization();
+                        let mut projected = reduce_std_iter_adapter_item_projection(
+                            tcx,
+                            ty::EarlyBinder::bind(tcx, projection)
+                                .instantiate(tcx, args)
+                                .skip_normalization(),
+                        );
                         if !projected.has_non_region_param() {
                             projected = tcx
                                 .try_normalize_erasing_regions(
@@ -3309,11 +3380,17 @@ impl<'tcx> Types<'tcx> {
         let ty::Adt(def, args) = ty.peel_refs().kind() else {
             return false;
         };
-        if !def.did().is_local() || !self.tcx.is_lang_item(owner, crate::LangItem::Iterator) {
+        if !self.tcx.is_lang_item(owner, crate::LangItem::Iterator) {
             return false;
         }
         self.adt_projection_fields(def.did()).into_iter().any(|field| {
-            let ty::Alias(_, alias) = field.kind() else {
+            let part = reduce_std_iter_adapter_item_projection(
+                self.tcx,
+                ty::EarlyBinder::bind(self.tcx, field)
+                    .instantiate(self.tcx, args)
+                    .skip_normalization(),
+            );
+            let ty::Alias(_, alias) = part.kind() else {
                 return false;
             };
             let ty::Param(p) = alias.args.type_at(0).kind() else {
@@ -3321,35 +3398,23 @@ impl<'tcx> Types<'tcx> {
             };
             matches!(alias.kind, ty::AliasTyKind::Projection { def_id }
                 if self.tcx.parent(def_id) == owner)
-                && matches!(args.type_at(p.index as usize).kind(), ty::Param(p) if p.index == index)
+                && p.index == index
         })
     }
 
     fn adt_projection_fields_at(&self, id: DefId, depth: u32) -> Vec<Ty<'tcx>> {
         let tcx = self.tcx;
+        // Only projections on an aggregate's own type parameters can affect
+        // its generic layout. Concrete field graphs can be large and cyclic.
+        if !tcx.generics_of(id).own_params.iter().any(|p| {
+            matches!(p.kind, ty::GenericParamDefKind::Type { .. })
+        }) {
+            return Vec::new();
+        }
         let def = tcx.adt_def(id);
         let mut result: Vec<Ty<'tcx>> = Vec::new();
         let collect = |part: Ty<'tcx>, result: &mut Vec<Ty<'tcx>>| {
-            let mut part = part;
-            while let ty::Alias(_, alias) = part.kind()
-                && let ty::AliasTyKind::Projection {
-                    def_id: projection_item,
-                } = alias.kind
-                && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, projection_item)
-                && let ty::Adt(adapter_def, adapter_args) = alias.args.type_at(0).kind()
-                && tcx.crate_name(adapter_def.did().krate).as_str() == "core"
-                && matches!(
-                    tcx.def_path_str(adapter_def.did()).as_str(),
-                    "std::iter::Cycle"
-                        | "std::iter::Fuse"
-                        | "std::iter::Rev"
-                        | "std::iter::Skip"
-                        | "std::iter::Take"
-                )
-            {
-                let inner = adapter_args.type_at(0);
-                part = Ty::new_projection(tcx, ty::IsRigid::No, projection_item, [inner]);
-            }
+            let part = reduce_std_iter_adapter_item_projection(tcx, part);
             let ty::Alias(_, alias) = part.kind() else {
                 return;
             };
@@ -3377,9 +3442,10 @@ impl<'tcx> Types<'tcx> {
             for part in ty.walk().filter_map(|arg| arg.as_type()) {
                 collect(part, &mut result);
                 if depth < 8
+                    && part.has_non_region_param()
                     && let ty::Adt(inner_def, args) = part.kind()
                     && inner_def.did() != id
-                    && inner_def.did().is_local()
+                    && (inner_def.did().is_local() || is_std_iter_peekable(tcx, part))
                 {
                     for projection in self.adt_projection_fields_at(inner_def.did(), depth + 1) {
                         let instantiated = ty::EarlyBinder::bind(tcx, projection)
@@ -3503,9 +3569,52 @@ impl<'tcx> Types<'tcx> {
         false
     }
 
-    // A carrier may retain a caller-supplied token without inspecting its
-    // external payload. Keep these types unavailable in ordinary signatures
-    // so constructing or using the underlying resource still yields a TODO.
+    pub fn opaque_error_box(&self, ty: Ty<'tcx>) -> bool {
+        matches!(*ty.kind(), ty::Adt(def, args)
+            if def.is_box() && self.global_allocator(args)
+                && matches!(args.type_at(0).kind(), ty::Dynamic(..))
+                && dynamic(args.type_at(0)).is_some_and(|id|
+                    self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("Error"), id)))
+    }
+
+    // Only store complete, owned local values. Neither a borrowed field nor
+    // a projected subset of the error is a substitute for the boxed payload.
+    pub fn opaque_error_payload(&self, ty: Ty<'tcx>) -> Option<String> {
+        let ty::Adt(def, args) = *ty.kind() else { return None };
+        if !def.did().is_local()
+            || !args.is_empty()
+            || !self.is_copy(ty)
+            || self.structural_snapshot_data(ty, 0, &mut Vec::new()) != Some(false)
+        {
+            return None;
+        }
+        self.names.get(&def.did()).cloned()
+    }
+
+    pub fn register_opaque_error(&self, name: String) -> String {
+        let variant = format!("As{}", name.trim_start_matches("r#"));
+        self.opaque_error_payloads
+            .borrow_mut()
+            .get_or_insert_default()
+            .insert(variant.clone(), name);
+        variant
+    }
+
+    pub fn opaque_error_declaration(&self) -> Option<String> {
+        let payloads = self.opaque_error_payloads.borrow();
+        let payloads = payloads.as_ref()?;
+        if payloads.is_empty() {
+            return Some("pub struct BaOpaqueError { handle: u64 }".into());
+        }
+        let mut variants = vec!["Host { handle: u64 }".to_owned()];
+        for (variant, name) in payloads {
+            variants.push(format!("{variant} {{ value: {name} }}"));
+        }
+        Some(format!("pub enum BaOpaqueError {{ {} }}", variants.join(", ")))
+    }
+
+    // A carrier may retain a caller-supplied token or a proven local error.
+    // Keep the trait object unavailable in ordinary signatures.
     fn field_type(&self, ty: Ty<'tcx>) -> Code {
         let ty::Adt(def, args) = *ty.kind() else {
             return self.blood(ty);
@@ -3514,21 +3623,11 @@ impl<'tcx> Types<'tcx> {
         if tcx.is_lang_item(def.did(), crate::LangItem::Option) {
             return Ok(format!("Option<{}>", self.field_type(args.type_at(0))?));
         }
-        let name = if def.is_box()
-            && self.global_allocator(args)
-            && matches!(args.type_at(0).kind(), ty::Dynamic(..))
-            && let Some(id) = dynamic(args.type_at(0))
-            && !id.is_local()
-            && matches!(
-                tcx.def_path_str(id).as_str(),
-                "std::error::Error" | "core::error::Error"
-            ) {
-            "BaOpaqueError"
-        } else {
-            return self.blood(ty);
-        };
-        self.opaque_fields.borrow_mut().insert(name);
-        Ok(name.into())
+        if self.opaque_error_box(ty) {
+            self.opaque_error_payloads.borrow_mut().get_or_insert_default();
+            return Ok("BaOpaqueError".into());
+        }
+        self.blood(ty)
     }
 
     pub fn declaration(&self, id: DefId) -> Code {
@@ -3590,9 +3689,9 @@ impl<'tcx> Types<'tcx> {
         if def.is_enum() && def.variants().is_empty() {
             return Err(format!("empty enum {name}"));
         }
-        // Rust inserts destructor calls outside the source-level call graph.
-        // Prune the type and its dependents until those calls can be lowered.
-        if def.has_dtor(tcx) {
+        // Implicit destructor calls are outside the source-level call graph.
+        // A proved chain drain is subsumed by dropping its flat storage.
+        if def.has_dtor(tcx) && !self.owned_chains.contains_key(&id) {
             return Err(format!("custom Drop for {name}"));
         }
         let projection_fields = self.adt_projection_fields(id);
@@ -3687,7 +3786,16 @@ impl<'tcx> Types<'tcx> {
                 {
                     return Err(format!("borrowed field {}.{}", name, field.name));
                 }
-                fields.push(format!("{}: {}", ident(field.name), self.field_type(ty)?));
+                let storage = if let Some(chain) = self.owned_chains.get(&id) {
+                    format!("Vec<{}>", self.blood(chain.element)?)
+                } else if let Some(tree) = self.vector_trees.get(&id)
+                    && field.name == tree.children
+                {
+                    VectorTree::storage(&params[0])
+                } else {
+                    self.field_type(ty)?
+                };
+                fields.push(format!("{}: {storage}", ident(field.name)));
             }
             let fields = fields.join(", ");
             if def.is_struct() {

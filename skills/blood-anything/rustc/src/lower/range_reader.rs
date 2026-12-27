@@ -24,7 +24,7 @@ pub(super) fn shared_range_reader<'tcx>(
             .iter()
             .all(|t| matches!(t.kind(), ty::Uint(_)) && !wide_int(*t))
         || !types.is_copy(output)
-        || super::transparent::transparent_array(tcx, output).is_none()
+        || types.borrowed(output)
     {
         return false;
     }
@@ -48,6 +48,39 @@ pub(super) fn shared_range_reader<'tcx>(
         }
     }
     range_read
+}
+
+// Resolve the concrete implementation before inspecting the read. A trait
+// declaration alone says nothing about the operations in its implementation.
+pub(crate) fn shared_read_call<'tcx>(
+    types: &Types<'tcx>,
+    check: &TypeckResults<'tcx>,
+    env: ty::TypingEnv<'tcx>,
+    expr: &'tcx Expr<'tcx>,
+) -> bool {
+    let Some(method) = check.type_dependent_def_id(expr.hir_id) else {
+        return false;
+    };
+    let tcx = types.tcx;
+    let Ok(Some(target)) =
+        ty::Instance::try_resolve(tcx, env, method, check.node_args(expr.hir_id))
+    else {
+        return false;
+    };
+    let id = target.def_id();
+    if id.is_local() || !tcx.is_mir_available(id) {
+        return false;
+    }
+    let key = Key {
+        id,
+        args: Some(target.args),
+        array_views: 0,
+    };
+    let Ok(sig) = normalized_signature(tcx, key) else {
+        return false;
+    };
+    sig.safety().is_unsafe()
+        && shared_range_reader(types, tcx.optimized_mir(id), sig.inputs(), sig.output())
 }
 
 // Allow a private unsafe expression wrapper to use the ordinary lowerer
@@ -117,38 +150,7 @@ impl<'tcx> ReadWrapper<'_, 'tcx> {
                 if !self.accepts(receiver) || !args.iter().all(|arg| self.accepts(arg)) {
                     return false;
                 }
-                let Some(method) = self.check.type_dependent_def_id(expr.hir_id) else {
-                    return false;
-                };
-                let tcx = self.types.tcx;
-                let Ok(Some(target)) = ty::Instance::try_resolve(
-                    tcx,
-                    self.env,
-                    method,
-                    self.check.node_args(expr.hir_id),
-                ) else {
-                    return false;
-                };
-                let id = target.def_id();
-                if id.is_local() || !tcx.is_mir_available(id) {
-                    return false;
-                }
-                let key = Key {
-                    id,
-                    args: Some(target.args),
-                    array_views: 0,
-                };
-                let Ok(sig) = normalized_signature(tcx, key) else {
-                    return false;
-                };
-                if !sig.safety().is_unsafe()
-                    || !shared_range_reader(
-                        self.types,
-                        tcx.optimized_mir(id),
-                        sig.inputs(),
-                        sig.output(),
-                    )
-                {
+                if !shared_read_call(self.types, self.check, self.env, expr) {
                     return false;
                 }
                 self.has_read = true;

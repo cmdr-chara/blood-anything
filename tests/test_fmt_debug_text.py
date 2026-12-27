@@ -262,6 +262,124 @@ def installed():
 
 @unittest.skipUnless(installed(), "requires rustc and Blood")
 class FormatDebugText(unittest.TestCase):
+    def test_integer_range_debug_uses_current_bounds_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            port = root / "port"
+            source = root / "lib.rs"
+            source.write_text(r'''
+use std::ops::Range;
+
+#[derive(Debug)]
+pub struct Cursor<T> { pub tag: T, pub left: Range<usize> }
+pub fn render<T: core::fmt::Debug>(tag: T, left: Range<usize>) -> String {
+    format!("{:?}", Cursor { tag, left })
+}
+pub fn caller(tag: u8) -> String { render(tag, 3..8) }
+pub struct Label(pub Range<i32>);
+impl core::fmt::Debug for Label {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+pub fn repeated() -> (usize, String) {
+    let mut calls = 0usize;
+    let text = format!("{0:?}|{0:?}", { calls += 1; calls as i32 }..{ calls *= 3; calls as i32 });
+    (calls, text)
+}
+pub fn reversed() -> String { format!("{:?}", 9..3) }
+pub fn nested(r: Option<Range<i16>>) -> String { format!("{r:?}") }
+pub fn limits(r: &Range<u64>, s: Range<i64>) -> String { format!("{r:?}|{s:?}") }
+pub fn indexed(values: &[usize]) -> String { format!("{:?}", values[0]..values[1]) }
+pub fn tuple_pair(r: (usize, usize)) -> String { format!("{r:?}") }
+pub fn wide(r: Range<u128>) -> String { format!("{r:?}") }
+pub fn alternate(r: Range<u32>) -> String { format!("{r:#?}") }
+mod other {
+    pub struct Range { pub start: usize, pub end: usize }
+    impl core::fmt::Debug for Range {
+        fn fmt(&self, _: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { panic!("manual") }
+    }
+}
+pub fn custom(r: other::Range) -> String { format!("{r:?}") }
+''')
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            blocked = {f["name"] for f in report["functions"] if f["todo"]}
+            self.assertTrue({"wide", "alternate", "custom"} <= blocked)
+            runner = root / "main.rs"
+            runner.write_text(source.read_text() + r'''
+fn main() {
+    println!("{}", caller(7));
+    println!("{:?}", Label(-2..0));
+    println!("{}", render(Label(-2..0), 3..8));
+    let (calls, text) = repeated();
+    println!("{calls}");
+    println!("{text}");
+    println!("{}", reversed());
+    println!("{}", nested(Some(i16::MIN..i16::MAX)));
+    println!("{}", limits(&(0..u64::MAX), i64::MIN..i64::MAX));
+    println!("{}", tuple_pair((3, 8)));
+    assert!(std::panic::catch_unwind(|| indexed(&[3])).is_err());
+}
+''')
+            subprocess.run(["rustc", runner, "-o", root / "runner"], check=True)
+            oracle = subprocess.run([root / "runner"], check=True, capture_output=True, text=True)
+            cursor, label, tagged, calls, repeated, reversed_range, nested, limits, pair = oracle.stdout.splitlines()
+            (port / "behavior.blood").write_text(f'''namespace baport
+impl BaTrait_std_fmt_Debug for Label {{
+    fn debug_text(value: Self) -> str {{ Label_fmt_debug(value) }}
+}}
+test "integer range debug preserves type and evaluation order" {{
+    assert repeated() == ({calls}u64, "{repeated}")
+    assert reversed() == "{reversed_range}"
+    let bounds: Option<(i16, i16)> = .Some((-32767i16 - 1i16, 32767i16))
+    assert nested(move bounds) == "{nested}"
+    let signed = (-9223372036854775807i64 - 1i64, 9223372036854775807i64)
+    assert limits((0, 18446744073709551615u64), move signed) == "{limits}"
+    assert tuple_pair((3, 8)) == "{pair}"
+}}
+test "integer range field in generic and specialized debug" {{
+    let entry = Cursor<u8> {{ tag: 7, left: (3, 8) }}
+    assert Cursor_T__fmt_debug<u8>(entry) == "{cursor}"
+    assert Cursor_T__fmt_debug__u8(entry) == "{cursor}"
+    assert render<u8>(move 7u8, move (3, 8)) == "{cursor}"
+    assert render__u8(7, move (3, 8)) == "{cursor}"
+    assert caller(7) == "{cursor}"
+    let label = Label {{ field0: (-2, 0) }}
+    assert Label_fmt_debug(label) == "{label}"
+    assert render<Label>(move label, move (3, 8)) == "{tagged}"
+}}
+''')
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            (port / "panic.blood").write_text('''namespace baport
+test "missing upper bound traps" {
+    assert indexed([3u64]) == "3..3"
+}
+''')
+            checked = subprocess.check_output(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check"],
+                cwd=port, env=env,
+            )
+            self.assertEqual(json.loads(checked)["diagnostics"], [])
+            output = subprocess.check_output(
+                ["blood", "test", "behavior.blood", "--engine", "native", "--json", "--db", root / "native"],
+                cwd=port, env=env,
+            )
+            trap = subprocess.run(
+                ["blood", "test", "panic.blood", "--engine", "native", "--json", "--db", root / "trap"],
+                cwd=port, env=env, capture_output=True,
+            )
+            self.assertNotEqual(trap.returncode, 0)
+            negative = json.loads(trap.stdout)
+            self.assertIn("blood trap: bounds_check", negative["choices"][0]["observation"]["detail"])
+            for result, passed, failed in [(json.loads(output), 2, 0), (negative, 0, 1)]:
+                self.assertEqual(result["passed"], passed)
+                self.assertEqual(result["failed"], failed)
+                for key in ("picked", "executed"):
+                    self.assertEqual(result[key], passed + failed, key)
+                for key in ("listed", "cached", "skipped", "refused", "omitted"):
+                    self.assertEqual(result[key], 0, key)
+
     def test_debug_witness_for_parameters_and_nested_fields(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -276,6 +394,7 @@ pub fn number(x: i32) -> String { forward(&x) }
 pub fn boolean(x: bool) -> String { forward(&x) }
 pub fn record(x: i32) -> String { format!("{:?}", Record {item: x, previous: Some(7)}) }
 pub fn float(x: f32) -> String { forward(&x) }
+pub fn double(x: f64) -> String { forward(&x) }
 ''')
             subprocess.run([*CLI, source, port], check=True, capture_output=True)
             runner = root / "main.rs"
@@ -285,13 +404,14 @@ fn main() {
     println!("{}", boolean(false));
     println!("{}", record(-23));
     println!("{}", show(&u64::MAX));
+    println!("{}", float(2.0));
+    println!("{}", double(1e16));
 }
 ''')
             subprocess.run(["rustc", runner, "-o", root / "runner"], check=True)
-            integer, boolean, record, unsigned = map(
+            integer, boolean, record, unsigned, floating, exponent = map(
                 blood_string, subprocess.check_output([root / "runner"], text=True).splitlines()
             )
-            self.assertIn("// TODO float ", (port / "port.blood").read_text())
             (port / "behavior.blood").write_text(f'''namespace baport
 test "generic debug and concrete dispatch" {{
     let low = -2147483647i32 - 1i32
@@ -304,6 +424,16 @@ test "generic debug and concrete dispatch" {{
     assert show<bool>(false) == {boolean}
     assert show__bool(false) == {boolean}
     assert boolean(false) == {boolean}
+    assert show<f32>(2.0f32) == {floating}
+    assert forward<f32>(2.0f32) == {floating}
+    assert show__f32(2.0f32) == {floating}
+    assert forward__f32(2.0f32) == {floating}
+    assert float(2.0f32) == {floating}
+    assert show<f64>(1e16f64) == {exponent}
+    assert forward<f64>(1e16f64) == {exponent}
+    assert show__f64(1e16f64) == {exponent}
+    assert forward__f64(1e16f64) == {exponent}
+    assert double(1e16f64) == {exponent}
     let entry = Record<i32> {{ item: -23i32, previous: Option<i32>.Some(7i32) }}
     assert Record_T__fmt_debug<i32>(entry) == {record}
     assert Record_T__fmt_debug__i32(entry) == {record}
@@ -322,6 +452,104 @@ test "generic debug and concrete dispatch" {{
             )
             self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", output)
 
+    def test_generic_sequence_debug_uses_element_views(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            port = root / "port"
+            source = root / "lib.rs"
+            source.write_text(r'''
+#[derive(Debug)]
+pub struct Color<T>(pub [T; 3]);
+pub fn array<T: core::fmt::Debug>(x: &[T; 3]) -> String { format!("{x:?}") }
+pub fn slice<T: core::fmt::Debug>(x: &[T]) -> String { format!("{x:?}") }
+pub fn vector<T: core::fmt::Debug>(x: &Vec<T>) -> String { format!("{x:?}") }
+pub fn forward<T: core::fmt::Debug>(x: &[T; 3]) -> String { array(x) }
+pub fn concrete(x: &[i32; 3]) -> String { forward(x) }
+pub fn parts(x: &[i32]) -> String { slice(x) }
+pub fn owned(x: &Vec<i32>) -> String { vector(x) }
+pub fn color(x: &Color<i32>) -> String { format!("{x:?}") }
+pub fn float_color(x: &Color<f32>) -> String { format!("{x:?}") }
+pub fn float_sequence(x: &[f32; 3]) -> String { forward(x) }
+pub fn doubles(x: &[f64]) -> String { slice(x) }
+#[derive(Debug)]
+pub struct Grid(pub [[f32; 3]; 2]);
+pub fn grid(x: &Grid) -> String { format!("{x:?}") }
+''')
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            runner = root / "main.rs"
+            runner.write_text(source.read_text() + r'''
+fn main() {
+    let values = [i32::MIN, 0, i32::MAX];
+    println!("{}", concrete(&values));
+    println!("{}", parts(&values[1..]));
+    println!("{}", owned(&values.to_vec()));
+    println!("{}", color(&Color(values)));
+    println!("{}", slice::<i32>(&[]));
+    let floats = [-0.0f32, 1.25, 1e-12];
+    println!("{}", float_color(&Color(floats)));
+    println!("{}", float_sequence(&floats));
+    println!("{}", doubles(&[f64::NEG_INFINITY, f64::NAN, 0.0]));
+    println!("{}", grid(&Grid([floats, [f32::NAN, -4.0, 0.0]])));
+}
+''')
+            subprocess.run(["rustc", runner, "-o", root / "runner"], check=True)
+            array, tail, vector, color, empty, pixel_text, floats, doubles, grid = map(
+                blood_string, subprocess.check_output([root / "runner"], text=True).splitlines()
+            )
+            (port / "sequence_test.blood").write_text(f'''namespace baport
+test "read generic sequences through Debug" {{
+    let values: [i32; 3] = [-2147483647i32 - 1i32, 0i32, 2147483647i32]
+    assert array<i32>(values) == {array}
+    assert array__i32(values) == {array}
+    assert forward<i32>(values) == {array}
+    assert forward__i32(values) == {array}
+    assert concrete(values) == {array}
+    let last: Vec<i32> = [0i32, 2147483647i32]
+    assert slice<i32>(last) == {tail}
+    assert slice__i32(last) == {tail}
+    assert parts(last) == {tail}
+    assert slice<i32>([]) == {empty}
+    let all_values: Vec<i32> = [-2147483647i32 - 1i32, 0i32, 2147483647i32]
+    assert vector<i32>(all_values) == {vector}
+    assert vector__i32(all_values) == {vector}
+    assert owned(all_values) == {vector}
+    let pixel = Color<i32> {{ field0: values }}
+    assert Color_T__fmt_debug<i32>(pixel) == {color}
+    assert Color_T__fmt_debug__i32(pixel) == {color}
+    assert color(pixel) == {color}
+    let numbers: [f32; 3] = [-0.0f32, 1.25f32, 1.0e-12f32]
+    let rgb = Color<f32> {{ field0: numbers }}
+    assert Color_T__fmt_debug<f32>(rgb) == {pixel_text}
+    assert Color_T__fmt_debug__f32(rgb) == {pixel_text}
+    assert float_color(rgb) == {pixel_text}
+    assert array<f32>(numbers) == {floats}
+    assert array__f32(numbers) == {floats}
+    assert forward<f32>(numbers) == {floats}
+    assert forward__f32(numbers) == {floats}
+    assert float_sequence(numbers) == {floats}
+    let special: Vec<f64> = [f64.from_bits(18442240474082181120u64), f64.from_bits(9221120237041090560u64), 0.0f64]
+    assert slice<f64>(special) == {doubles}
+    assert slice__f64(special) == {doubles}
+    assert doubles(special) == {doubles}
+    let matrix = Grid {{ field0: [numbers, [f32.from_bits(2143289344u32), -4.0f32, 0.0f32]] }}
+    assert Grid_fmt_debug(matrix) == {grid}
+    assert grid(matrix) == {grid}
+}}
+''')
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            checked = subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+            self.assertEqual(json.loads(checked.stdout)["diagnostics"], [])
+            output = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "native.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(output.returncode, 0, output.stdout + output.stderr)
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", output.stdout)
+
     def test_unicode_debug_text_matches_rust(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -331,7 +559,7 @@ test "generic debug and concrete dispatch" {{
             subprocess.run([*CLI, source, port], check=True)
             report = json.loads((port / "translation.json").read_text())
             blocked = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
-            self.assertEqual(blocked.get("debug_float"), "fmt debug text")
+            self.assertIn("debug_float", report["symbols"])
             self.assertIsNotNone(blocked.get("debug_bad_clone"))
             self.assertIsNotNone(blocked.get("debug_bad_interior"))
             self.assertIsNotNone(blocked.get("debug_bad_tree_cell"))
@@ -360,6 +588,7 @@ test "generic debug and concrete dispatch" {{
                 "",
                 'test "debug text unicode oracle" {',
                 f"    let s = {bs}",
+                '    assert debug_float(-0.0f64) == "-0.0"',
                 f"    assert debug_values(s.clone(), 0u32, 42u32) == {blood_string(oracle[0])}",
                 f"    assert debug_record(s.clone(), 0u32, 42u32) == {blood_string(oracle[1])}",
                 f"    assert debug_option(.Some(s.clone()), .Some(0u32)) == {blood_string(oracle[2])}",

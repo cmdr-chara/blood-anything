@@ -236,6 +236,7 @@ fn main() {
     println!("{}", fmtmain::prefixed_expected());
     println!("{}", fmtmain::plain_expected());
     println!("{}", fmtmain::wrapped(17));
+    println!("{}", fmtmain::debug_width(u32::MAX));
 }
 """)
 
@@ -245,7 +246,7 @@ fn main() {
             )
             self.assertEqual(oracle_result.returncode, 0, oracle_result.stderr)
             oracle = oracle_result.stdout.splitlines()
-            self.assertEqual(len(oracle), 14)
+            self.assertEqual(len(oracle), 15)
             self.assertTrue(oracle[11].startswith("expected prefix:"), oracle[11])
             self.assertEqual(oracle[12], "expected fewer elements in map")
 
@@ -267,11 +268,12 @@ fn main() {
                 "ints",
                 "length_order",
                 "plain_expected",
+                "debug_width",
                 "<Custom as std::fmt::Display>::fmt",
             ]
             for rust in positive:
                 self.assertIsNone(items[rust]["todo"], rust)
-            for rust in ["width", "debug_width", "custom_display", "prefixed_expected"]:
+            for rust in ["width", "custom_display", "prefixed_expected"]:
                 self.assertTrue(items[rust]["todo"], rust)
 
             def text(value):
@@ -291,6 +293,7 @@ test "external MIR format arguments" {{
     assert length_order(12) == ({oracle[9]}u32, {text(oracle[10])})
     assert plain_expected() == {text(oracle[12])}
     assert wrapped(17) == {text(oracle[13])}
+    assert debug_width(4294967295u32) == {text(oracle[14])}
 }}
 """)
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")

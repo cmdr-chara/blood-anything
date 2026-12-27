@@ -273,10 +273,110 @@ test "empty vector past the end" {
 """)
         self.check_bounds(port)
 
+    def test_recursive_split_and_indexed_reborrow(self):
+        port, todos = self.translate("""
+struct Page<A> { data: Vec<A>, links: Vec<Page<A>> }
+fn build<A>(data: Vec<A>, links: Vec<Page<A>>) -> Page<A> {
+    Page { data, links }
+}
+fn empty<A>(n: usize) -> Page<A> {
+    build(Vec::new(), Vec::with_capacity(n))
+}
+fn take<A>(mut p: Page<A>) -> Vec<Page<A>> { p.links.split_off(0) }
+fn promote<A: Copy>(p: &mut Page<A>, pos: usize, mid: usize, stop: bool) {
+    let row = &mut p.links[{ p.data.push(p.data[0]); pos }];
+    let pivot = row.data[mid];
+    let rest = match row.data.split_off(mid).split_first() {
+        Some((_, tail)) => tail.to_vec(),
+        None => Vec::new(),
+    };
+    if stop { return; }
+    let suffix = row.links.split_off(mid + 1);
+    p.data.insert(pos, pivot);
+    p.links.insert(pos + 1, build(rest, suffix));
+}
+pub fn observe(x: u32) -> u32 {
+    let row = build(vec![1, x, 3], vec![empty(0), empty(0), empty(0)]);
+    let mut p = build(vec![9], vec![row]);
+    promote(&mut p, 0, 1, false);
+    let result = p.data[0] + p.data[1] + p.data[2];
+    let rows = take(p);
+    result + rows[1].data[0]
+}
+fn alias<A>(p: &mut Page<A>, i: usize) -> &mut Page<A> { &mut p.links[i] }
+fn inspect<A>(p: &Page<A>) -> usize { p.data.len() }
+fn overlap<A>(p: &mut Page<A>, i: usize) -> usize { p.links[i].data.len() + inspect(p) }
+fn read<A>(p: &Page<A>, i: usize) -> usize { p.links[i].data.len() }
+fn destruct<A>(p: Page<A>) -> usize { let Page { links, .. } = p; links.len() }
+pub struct Exposed<A> { data: Vec<A>, links: Vec<Exposed<A>> }
+pub fn exposed<A>(n: usize) -> Vec<Exposed<A>> { Vec::with_capacity(n) }
+struct Guarded<A> { data: Vec<A>, links: Vec<Guarded<A>> }
+impl<A> Drop for Guarded<A> { fn drop(&mut self) {} }
+fn guarded<A>() -> Guarded<A> { Guarded { data: Vec::new(), links: Vec::new() } }
+""")
+        for name in ("build", "empty", "take", "promote", "observe"):
+            self.assertIsNone(todos[name])
+        for name in ("alias", "overlap", "read", "destruct", "exposed", "guarded"):
+            self.assertTrue(todos[name])
+        with (port / "port.blood").open("a") as f:
+            f.write("""
+test "caller" { assert observe(9) == 30 }
+test "generic nested edit" {
+    let first = build<i32>(move [15], move [])
+    let left = build<i32>(move [5], move [first])
+    let right = build<i32>(move [8], move [])
+    let row = build<i32>(move [1, 2, 3], move [left, empty<i32>(0), right])
+    let root = build<i32>(move [9], move [row])
+    promote<i32>(mut root, 0, 1, false)
+    assert root.data[0] == 2 && root.data.len() == 3
+    let rows = take<i32>(move root)
+    assert rows.len() == 2 && rows[0].data[0] == 1 && rows[1].data[0] == 3
+    let a = match (try rows.pop()) { .Ok(v) => v, .Err(_) => { assert false } }
+    let b = match (try rows.pop()) { .Ok(v) => v, .Err(_) => { assert false } }
+    let after = take<i32>(move a)
+    let before = take<i32>(move b)
+    assert after.len() == 1 && after[0].data[0] == 8
+    assert before.len() == 2 && before[0].data[0] == 5
+    let nested = match (try before.remove(0)) { .Ok(v) => v, .Err(_) => { assert false } }
+    let firsts = take<i32>(move nested)
+    assert firsts[0].data[0] == 15
+}
+test "specialized early return" {
+    let row = build__u32(move [1, 2, 3], move [])
+    let root = build__u32(move [9], move [row])
+    promote__u32(mut root, 0, 1, true)
+    assert root.data.len() == 2
+    let rows = take__u32(move root)
+    assert rows.len() == 1 && rows[0].data.len() == 1
+}
+test "generic bad child index" {
+    let root = build<i32>(move [9], move [])
+    promote<i32>(mut root, 0, 1, false)
+}
+test "specialized bad suffix" {
+    let row = build__u32(move [1, 2, 3], move [empty__u32(0)])
+    let root = build__u32(move [9], move [row])
+    promote__u32(mut root, 0, 1, false)
+}
+""")
+        subprocess.run(["blood", "check", "--json", "--all-errors", "--db", port.parent / "check"],
+                       cwd=port, check=True)
+        result = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", port.parent / "native"],
+            cwd=port, capture_output=True, text=True,
+        )
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("listed=0 picked=5 executed=5 passed=3 failed=2 skipped=0 refused=0", output, output)
+        self.assertIn("generic bad child index", output)
+        self.assertIn("specialized bad suffix", output)
+        self.assertEqual(output.count("blood trap: assertion_failed"), 2, output)
+
     def test_reverse_owned_vec(self):
         port, _ = self.translate("""
 pub struct Point { pub x: u32, pub values: Vec<u32> }
 pub struct Path { pub points: Vec<Point> }
+pub fn reverse_slice(s: &mut [Point]) { s.reverse(); }
 pub fn flip<T>(v: &mut Vec<T>) { v.reverse(); }
 pub fn reverse_field(seed: u32) -> u32 {
     let mut paths = vec![Path { points: vec![
@@ -297,6 +397,10 @@ pub fn reverse_field(seed: u32) -> u32 {
 """, "reverse_field")
         (port / "reverse.blood").write_text("""namespace baport
 test "generic in-place reversal" {
+    let points: Vec<Point> = [Point { x: 4, values: [1u32] }, Point { x: 7, values: [2u32] }]
+    reverse_slice(mut points)
+    assert points[0].x == 7 && points[0].values[0] == 2
+    assert points[1].x == 4 && points[1].values[0] == 1
     let names: Vec<str> = ["a", "bc", "d"]
     flip<str>(mut names)
     assert names[0] == "d" && names[1] == "bc" && names[2] == "a"
@@ -651,7 +755,6 @@ pub fn split_deref(w: &mut Wrapped) { let _ = w.data.split_off(0); }
 pub fn flip_deref(w: &mut Wrapped) { w.data.reverse(); }
 pub fn take_deref(w: &mut Wrapped) { Vec::swap_remove(&mut w.data, 0); }
 pub fn slot_deref(w: &mut Wrapped) -> Option<u32> { w.slots[0].take() }
-pub fn reverse_slice(s: &mut [Row]) { s.reverse(); }
 pub fn borrowed(v: &mut Vec<&u32>) { v.remove(0); }
 pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(0) }
 """)
@@ -673,7 +776,6 @@ pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(
         self.assertIn("Guard", todos["drop_truncate"])
         self.assertIn("append requires owned data", todos["append_views"])
         self.assertIn("vector edit", todos["borrowed"])
-        self.assertIn("reverse of a non-scalar", todos["reverse_slice"])
         self.assertIn("split_off of borrowed elements", todos["split_views"])
         for name in ("split_deref", "flip_deref", "take_deref", "slot_deref"):
             self.assertIn("overloaded dereference", todos[name])

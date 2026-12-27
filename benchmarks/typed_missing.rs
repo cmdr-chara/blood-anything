@@ -1716,6 +1716,14 @@ pub fn itertools() {
     println!("        arg0.at += 1");
     println!("        Option<u32>.Some(last)");
     println!("    }}");
+    println!("    fn nth_back(mut arg0: Self, move arg1: u64) -> Option<u32> {{");
+    println!("        let skipped: u64 = 0");
+    println!("        while skipped < arg1 && arg0.at < 2 {{");
+    println!("            let ignored = BaTrait_std_iter_DoubleEndedIterator.next_back(mut arg0)");
+    println!("            skipped += 1");
+    println!("        }}");
+    println!("        BaTrait_std_iter_DoubleEndedIterator.next_back(mut arg0)");
+    println!("    }}");
     println!("}}");
     println!("test \"interleave and zip_eq constructors\" {{");
     use itertools::Itertools as _;
@@ -1764,6 +1772,30 @@ pub fn itertools() {
         println!("    assert cp{case}.b_orig.at == 0 && cp{case}.b_orig.values == [{}u32, {}u32]", right.values[0], right.values[1]);
     }
     println!("}}");
+
+    for a in 0..=2 {
+        for b in 0..=2 {
+            let left = [11u32, 23].into_iter().skip(a);
+            let right = [37u32, 41].into_iter().skip(b);
+            let mut product = left.cartesian_product(right);
+            println!("test \"cartesian product from offsets {a} and {b}\" {{");
+            println!("    let left = PairIter {{ values: [11u32, 23u32], at: {a} }}");
+            println!("    let right = PairIter {{ values: [37u32, 41u32], at: {b} }}");
+            println!("    let p = cartesian_product<u32, PairIter, PairIter>(move left, move right)");
+            // Include repeated polls after exhaustion and a reset of the right cursor.
+            for _ in 0..6 {
+                let (low, high) = product.size_hint();
+                let high = high.unwrap();
+                println!("    assert adaptors__Product_I__J__size_hint<u32, PairIter, u32, PairIter>(p) == ({low}u64, Option<u64>.Some({high}u64))");
+                let expected = match product.next() {
+                    Some((x, y)) => format!("Some(({x}u32, {y}u32))"),
+                    None => "None".into(),
+                };
+                println!("    assert adaptors__Product_I__J__next<u32, PairIter, u32, PairIter>(mut p) == Option<(u32, u32)>.{expected}");
+            }
+            println!("}}");
+        }
+    }
 
     println!("test \"collect_vec constructor\" {{");
     for case in 0..2 {
@@ -1871,7 +1903,9 @@ pub fn imageproc() {
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (arg0.width, arg0.height) }}");
     println!("    fn width(arg0: Self) -> u32 {{ arg0.width }}");
     println!("    fn height(arg0: Self) -> u32 {{ arg0.height }}");
-    println!("    fn get_pixel(arg0: Self, move x: u32, move y: u32) -> u8 {{ arg0.data[((y * arg0.width) + x).to_u64()] }}");
+    for method in ["get_pixel", "unsafe_get_pixel"] {
+        println!("    fn {method}(arg0: Self, move x: u32, move y: u32) -> u8 {{ arg0.data[((y * arg0.width) + x).to_u64()] }}");
+    }
     println!("    fn pixel_black() -> u8 {{ 0 }}");
     println!("    fn pixel_white() -> u8 {{ 255 }}");
     println!("    fn pixel_blend(mut arg0: u8, arg1: u8) -> () {{ arg0 = arg1 }}");
@@ -2484,8 +2518,9 @@ pub fn image() {
         println!("    fn min_value() -> {ty} {{ {min} }}");
         println!("}}");
         println!("impl BaTrait_num_traits_NumCast for {ty} {{");
-        println!("    fn from_f64(move arg0: f64) -> Option<{ty}> {{ if arg0 < 0.0f64 {{ Option<{ty}>.None }} else {{ Option<{ty}>.Some(arg0.to_{ty}()) }} }}");
-        println!("    fn from_i32(move arg0: i32) -> Option<{ty}> {{ if arg0 < 0 || arg0 > {max_i32} {{ Option<{ty}>.None }} else {{ Option<{ty}>.Some(arg0.to_{ty}()) }} }}");
+        let limit = max.split_once('u').unwrap().0.parse::<u128>().unwrap() + 1;
+        println!("    fn baNumCastFromF64(arg0: f64) -> Option<{ty}> {{ if arg0 > -1.0f64 && arg0 < {limit}.0f64 {{ Option<{ty}>.Some(arg0.to_{ty}()) }} else {{ Option<{ty}>.None }} }}");
+        println!("    fn baNumCastFromI32(arg0: i32) -> Option<{ty}> {{ if arg0 < 0 || arg0 > {max_i32} {{ Option<{ty}>.None }} else {{ Option<{ty}>.Some(arg0.to_{ty}()) }} }}");
         println!("}}");
         if ty != "u8" && ty != "u16" {
             println!("impl BaTrait_num_traits_Zero for {ty} {{ fn is_zero(arg0: {ty}) -> bool {{ arg0 == 0{ty} }}");
@@ -2496,11 +2531,11 @@ pub fn image() {
     for ty in ["f32", "f64"] {
         println!("impl BaTrait_num_traits_NumCast for {ty} {{");
         if ty == "f64" {
-            println!("    fn from_f64(move arg0: f64) -> Option<f64> {{ Option<f64>.Some(arg0) }}");
+            println!("    fn baNumCastFromF64(arg0: f64) -> Option<f64> {{ Option<f64>.Some(arg0) }}");
         } else {
-            println!("    fn from_f64(move arg0: f64) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
+            println!("    fn baNumCastFromF64(arg0: f64) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
         }
-        println!("    fn from_i32(move arg0: i32) -> Option<{ty}> {{ Option<{ty}>.Some(arg0.to_{ty}()) }}");
+        println!("    fn baNumCastFromI32(arg0: i32) -> Option<{ty}> {{ Option<{ty}>.Some(arg0.to_{ty}()) }}");
         println!("}}");
         println!("impl BaTrait_num_traits_Zero for {ty} {{ fn is_zero(arg0: {ty}) -> bool {{ arg0 == 0.0{ty} }}");
         println!("    fn zero() -> {ty} {{ 0.0{ty} }}");
@@ -2518,6 +2553,7 @@ pub fn image() {
     ] {
         let name = pixel.split_once('<').unwrap().0;
         println!("impl BaTrait_traits_Pixel<{subpixel}> for {pixel} {{");
+        println!("    fn channels(p: Self) -> [{subpixel}] {{ p.field0[..] }}");
         println!("    fn apply(mut p: Self, f: ({subpixel}) -> {subpixel}) {{ color__{name}_T__apply<{subpixel}>(mut p, f) }}");
         println!("    fn apply2(mut p: Self, b: Self, f: ({subpixel}, {subpixel}) -> {subpixel}) {{ color__{name}_T__apply2<{subpixel}>(mut p, b, f) }}");
         println!("    fn apply_with_alpha(mut p: Self, f: ({subpixel}) -> {subpixel}, g: ({subpixel}) -> {subpixel}) {{ color__{name}_T__apply_with_alpha<{subpixel}>(mut p, f, g) }}");
@@ -2639,6 +2675,8 @@ pub fn image() {
 
     for (ty, max) in [("u8", "255u32"), ("u16", "65535u32")] {
         println!("impl BaTrait_traits_Enlargeable<u32> for {ty} {{");
+        println!("    fn larger_add_assign(mut a: u32, move b: u32) -> () {{ a += b }}");
+        println!("    fn larger_to_f32(a: u32) -> Option<f32> {{ Option<f32>.Some(a.to_f32()) }}");
         println!("    fn clamp_from(move arg0: u32) -> {ty} {{ if arg0 > {max} {{ {max}.to_{ty}() }} else {{ arg0.to_{ty}() }} }}");
         println!("    fn larger_add(move arg0: u32, move arg1: u32) -> u32 {{ arg0 + arg1 }}");
         println!("    fn larger_div(move arg0: u32, move arg1: u32) -> u32 {{ arg0 / arg1 }}");
@@ -2653,6 +2691,8 @@ pub fn image() {
         println!("}}");
     }
     println!("impl BaTrait_traits_Enlargeable<u64> for u32 {{");
+    println!("    fn larger_add_assign(mut a: u64, move b: u64) -> () {{ a += b }}");
+    println!("    fn larger_to_f32(a: u64) -> Option<f32> {{ Option<f32>.Some(a.to_f32()) }}");
     println!("    fn clamp_from(move arg0: u64) -> u32 {{ if arg0 > 4294967295u64 {{ 4294967295u32 }} else {{ arg0.to_u32() }} }}");
     println!("    fn larger_add(move arg0: u64, move arg1: u64) -> u64 {{ arg0 + arg1 }}");
     println!("    fn larger_div(move arg0: u64, move arg1: u64) -> u64 {{ arg0 / arg1 }}");
@@ -2740,6 +2780,7 @@ pub fn image() {
     println!("@derive(Copy)\npub struct DefaultAlphaNoPixel {{ field0: [u8; 2] }}");
     println!("@derive(Copy)\npub struct DefaultAlphaYesPixel {{ field0: [u8; 2] }}");
     println!("impl BaTrait_traits_Pixel<u8> for DefaultAlphaNoPixel {{");
+    println!("    fn channels(p: Self) -> [u8] {{ p.field0[..] }}");
     println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
     println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.field0[0] = f(p.field0[0], b.field0[0]); p.field0[1] = f(p.field0[1], b.field0[1]) }}");
     println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
@@ -2754,6 +2795,7 @@ pub fn image() {
     println!("    fn to_luma_alpha(arg0: Self) -> LumaA<u8> {{ assert false }}");
     println!("}}");
     println!("impl BaTrait_traits_Pixel<u8> for DefaultAlphaYesPixel {{");
+    println!("    fn channels(p: Self) -> [u8] {{ p.field0[..] }}");
     println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
     println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.field0[0] = f(p.field0[0], b.field0[0]); p.field0[1] = f(p.field0[1], b.field0[1]) }}");
     println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = g(p.field0[1]) }}");
@@ -4729,6 +4771,7 @@ impl BaTrait_read_private_Sealed for MissingStrRead {
 @derive(Copy)
 pub struct WideProbe { }
 impl BaTrait_serde_de_Visitor<(u64, u64)> for WideProbe {
+    fn expecting(arg0: Self) -> str { "a wide integer" }
     fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_str_error__Error(move arg0: Self, arg1: str) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }

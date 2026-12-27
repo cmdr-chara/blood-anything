@@ -7,10 +7,14 @@ LANG = {
     ".rs": "rust",
     ".py": "python",
     ".ts": "typescript",
+    ".mts": "typescript",
     ".tsx": "tsx",
     ".js": "javascript",
+    ".mjs": "javascript",
     ".jsx": "javascript",
     ".go": "go",
+    ".sh": "bash",
+    ".bash": "bash",
 }
 DEFS = {
     "function_item",

@@ -125,6 +125,36 @@ fn main() {
 '''
 
 
+def visitor_impls(generated, visitor, output, methods):
+    trait = "BaTrait_serde_de_Visitor"
+    signatures = generated.split(f"pub trait {trait}<Self_Value> {{", 1)[1].split("\n}", 1)[0]
+    yield f"impl {trait}<{output}> for {visitor} {{"
+    for signature in signatures.strip().splitlines():
+        name = signature.split("fn ", 1)[1].split("(", 1)[0]
+        body = "assert false"
+        if name == "expecting":
+            body = f"value__de__{visitor}_expecting(arg0)"
+        elif name.removesuffix("_error__Error") in methods:
+            method = name.removesuffix("_error__Error")
+            body = f"value__de__{visitor}_{method}<Error>(move arg0, arg1)"
+        yield signature.replace("Self_Value", output) + " { " + body + " }"
+    yield "}"
+    yield f"""impl BaShared_serde_de_Error_invalid_type<Error> for {visitor} {{
+    fn invoke(input: Ext_serde__de__Unexpected, object: Self) -> Error {{
+        let message = "invalid type: ".clone()
+        let actual = match input {{
+            .Unit => Ext_serde__de__Unexpected.Unit,
+            .Bool {{ field0: flag }} => Ext_serde__de__Unexpected.Bool {{ field0: flag }},
+            _ => {{ assert false }},
+        }}
+        message.push(error__JsonUnexpected__a__fmt(JsonUnexpected {{ field0: move actual }}))
+        message.push(", expected ")
+        message.push(value__de__{visitor}_expecting(object))
+        Error {{ err: ErrorImpl {{ code: ErrorCode.Message {{ field0: move message }}, line: 0, column: 0 }} }}
+    }}
+}}"""
+
+
 def installed():
     if not shutil.which("rustup") or not shutil.which("blood") or not shutil.which("cargo"):
         return False
@@ -216,8 +246,15 @@ class JsonExpectedDynamic(unittest.TestCase):
 
             lines = [
                 "namespace baport",
+                *visitor_impls(generated, "BaProbeBoolVisitor", "bool", {"visit_bool"}),
+                *visitor_impls(generated, "BaProbeI8Visitor", "i8", {"visit_i64", "visit_u64", "visit_f64"}),
                 "",
                 'test "expected dynamic visitors" {',
+                "    assert (__de_value__Value_deserialize_bool<bool, BaProbeBoolVisitor>(Value.Bool { field0: true }, move BaProbeBoolVisitor {}))? == true",
+                "    assert (__de_value__Value_deserialize_i8<i8, BaProbeI8Visitor>(value__Value_from_4(7i64), move BaProbeI8Visitor {}))? == 7i8",
+                "    assert (__de_value__Value_deserialize_i8__value__de__BaProbeI8Visitor(value__Value_from_4(7i64), move BaProbeI8Visitor {}))? == 7i8",
+                '    let generic_key = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "true" } }',
+                "    assert (value__de__MapKeyDeserializer__de__deserialize_bool<bool, BaProbeBoolVisitor>(move generic_key, move BaProbeBoolVisitor {}))? == true",
                 "    assert (ba_probe_bool_ref(Value.Bool { field0: true }))? == true",
                 "    assert (ba_probe_bool_owned(move Value.Bool { field0: false }))? == false",
                 "    assert (ba_probe_i8_ref(value__Value_from_4(7i64)))? == 7i8",
@@ -237,6 +274,9 @@ class JsonExpectedDynamic(unittest.TestCase):
                 "    assert (value__de__VariantRefDeserializer__de__unit_variant(move VariantRefDeserializer { value: Option<Value>.Some(Value.Null) }))? == ()",
             ]
             errors = [
+                ("__de_value__Value_deserialize_bool<bool, BaProbeBoolVisitor>(Value.Null, move BaProbeBoolVisitor {})", oracle["bool_ref_null"]),
+                ("__de_value__Value_deserialize_i8<i8, BaProbeI8Visitor>(Value.Bool { field0: true }, move BaProbeI8Visitor {})", oracle["i8_ref_bool"]),
+                ('value__de__MapKeyDeserializer__de__deserialize_bool<bool, BaProbeBoolVisitor>(move MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "x" } }, move BaProbeBoolVisitor {})', oracle["key_bool_x"]),
                 ("ba_probe_bool_ref(Value.Null)", oracle["bool_ref_null"]),
                 ('ba_probe_bool_owned(move Value.String { field0: "abc" })', oracle["bool_owned_str"]),
                 ("ba_probe_i8_ref(Value.Bool { field0: true })", oracle["i8_ref_bool"]),
@@ -269,7 +309,7 @@ class JsonExpectedDynamic(unittest.TestCase):
                 cwd=port, env=env, text=True, capture_output=True,
             )
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("executed=1 passed=1 failed=0", native.stdout)
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
 
 
 if __name__ == "__main__":

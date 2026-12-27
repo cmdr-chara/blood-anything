@@ -64,7 +64,10 @@ pub fn reordered() -> (String, u32) {
     (text, trace)
 }
 
-pub fn debug_float(x: f32) -> String { format!("{x:?}") }
+pub fn debug32(x: f32) -> String { format!("{x:?}") }
+pub fn debug64(x: f64) -> String { format!("{x:?}") }
+pub fn text32(x: f32) -> String { x.to_string() }
+pub fn text64(x: f64) -> String { x.to_string() }
 pub fn precision_float(x: f32) -> String { format!("{x:.2}") }
 """)
         port = root / "port"
@@ -74,7 +77,8 @@ pub fn precision_float(x: f32) -> String { format!("{x:.2}") }
         )
         report = json.loads((port / "translation.json").read_text())
         todos = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
-        self.assertIn("debug_float", todos)
+        self.assertNotIn("debug32", todos)
+        self.assertNotIn("debug64", todos)
         self.assertIn("precision_float", todos)
         self.assertEqual(report["verified_symbols"], ["probe"])
         self.assertEqual(report["verified_samples"], 256)
@@ -82,7 +86,8 @@ pub fn precision_float(x: f32) -> String { format!("{x:.2}") }
         bits32 = [
             0x00000000, 0x80000000, 0x00000001, 0x00000002, 0x007fffff,
             0x00800000, 0x00800001, 0x3eaaaaab, 0x3f800000, 0xbf800000,
-            0x3f99999a, 0x402aaaab, 0x4a000001, 0xca000001, 0x2edbe6ff, 0x358637bd, 0x38d1b717,
+            0x3f99999a, 0x402aaaab, 0x4a000001, 0xca000001, 0x2edbe6ff, 0x358637bd,
+            0x38d1b716, 0x38d1b717, 0x38d1b718, 0x5a0e1bc9, 0x5a0e1bca, 0x5a0e1bcb,
             0x49742400, 0x4b189680, 0x4cbebc20, 0x60ad78ec, 0x7e967699,
             0x7f7fffff, 0x7f800000, 0xff800000, 0x7fc00000, 0xffc00000,
         ]
@@ -91,6 +96,8 @@ pub fn precision_float(x: f32) -> String { format!("{x:.2}") }
             0x000fffffffffffff, 0x0010000000000000, 0x0010000000000001,
             0x3ff0000000000000, 0xbff0000000000000, 0x3ff3333333333333,
             0x3fb999999999999a, 0x3d06849b86a12b9b, 0x4202a05f20000000,
+            0x3f1a36e2eb1c432c, 0x3f1a36e2eb1c432d, 0x3f1a36e2eb1c432e,
+            0x4341c37937e07fff, 0x4341c37937e08000, 0x4341c37937e08001,
             0x44b52d02c7e14af6, 0x7fefffffffffffff, 0x7ff0000000000000,
             0xfff0000000000000, 0x7ff8000000000000, 0xfff8000000000000,
         ]
@@ -100,8 +107,8 @@ pub fn precision_float(x: f32) -> String { format!("{x:.2}") }
         oracle.write_text(
             "fn hex(s: String) -> String { s.bytes().map(|b| format!(\"{:02x}\", b)).collect() }\n"
             "fn main() {\n"
-            f"  for bits in [{arr32}] {{ let x = f32::from_bits(bits); println!(\"32 {{}} {{}}\", bits, hex(format!(\"{{}}\", x))); }}\n"
-            f"  for bits in [{arr64}] {{ let x = f64::from_bits(bits); println!(\"64 {{}} {{}}\", bits, hex(format!(\"{{}}\", x))); }}\n"
+            f"  for bits in [{arr32}] {{ let x = f32::from_bits(bits); println!(\"32 {{}} {{}} {{:?}}\", bits, hex(format!(\"{{}}\", x)), x); }}\n"
+            f"  for bits in [{arr64}] {{ let x = f64::from_bits(bits); println!(\"64 {{}} {{}} {{:?}}\", bits, hex(format!(\"{{}}\", x)), x); }}\n"
             "}\n"
         )
         subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", oracle, "-o", root / "oracle"], check=True)
@@ -112,8 +119,10 @@ pub fn precision_float(x: f32) -> String { format!("{x:.2}") }
             'test "float display bit exact" {',
         ]
         for line in lines:
-            width, bits, raw = line.split()
+            width, bits, raw, debug = line.split()
+            test.append(f"    assert debug{width}(f{width}.from_bits({bits}u{width})) == {json.dumps(debug)}")
             expected = json.dumps(bytes.fromhex(raw).decode())
+            test.append(f"    assert text{width}(f{width}.from_bits({bits}u{width})) == {expected}")
             if width == "32":
                 test.append(f"    assert show32(f32.from_bits({bits}u32)) == {expected}")
                 test.append(f"    assert caller32(f32.from_bits({bits}u32)) == {expected}")

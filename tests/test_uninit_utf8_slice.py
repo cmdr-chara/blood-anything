@@ -71,6 +71,22 @@ pub unsafe fn pure_unsafe() -> u8 {
     1
 }
 
+pub unsafe fn safe_indirect(f: fn(u8) -> u8, x: u8) -> u8 {
+    f(x)
+}
+
+pub trait Read {
+    unsafe fn read(&self, index: usize) -> u8;
+}
+
+pub unsafe fn unproven_read<T: Read>(input: &T) -> u8 {
+    unsafe { input.read(0) }
+}
+
+pub unsafe fn unsafe_pointer(f: &unsafe fn(u8) -> u8) -> u8 {
+    unsafe { f(1) }
+}
+
 pub unsafe fn closure_conversion(buf: &[MaybeUninit<u8>], offset: usize) -> &str {
     let written = unsafe { buf.get_unchecked(offset..) };
     let copy = |byte: u8| byte;
@@ -133,6 +149,14 @@ fn blood_text(text: &str) -> String {
 
 fn main() {
     println!("test \"validated uninit byte conversion\" {{");
+    println!(
+        "    assert pure_unsafe() == {}u8",
+        unsafe { probe::pure_unsafe() }
+    );
+    println!(
+        "    assert safe_indirect({{ (x: u8) -> u8 => {{ x + 1 }} }}, 4u8) == {}u8",
+        unsafe { probe::safe_indirect(|x| x + 1, 4) }
+    );
     for (bytes, offset) in [
         (&b"xhello"[..], 2usize),
         (&[104u8, 195, 169][..], 0usize),
@@ -163,6 +187,24 @@ fn main() {
         blood_bytes(ascii),
         blood_text(text)
     );
+    {
+        let mut writable = initialized(&[1u8, 2, 3]);
+        unsafe { probe::write_unchecked(&mut writable, 1) };
+        let written = unsafe { writable[1].assume_init() };
+        println!("    {{");
+        println!("        let writable: [Option<u8>; 3] = [Option<u8>.Some(1u8), Option<u8>.Some(2u8), Option<u8>.Some(3u8)]");
+        println!("        write_unchecked(mut writable, 1u64)");
+        println!("        assert writable[1] == Option<u8>.Some({}u8)", written);
+        println!("    }}");
+    }
+    for index in [0usize, 2] {
+        let mut readable = vec![4u8, 5, 6];
+        let read = unsafe { probe::mutable_unchecked_read(&mut readable, index) };
+        println!("    {{");
+        println!("        let readable: [u8; 3] = [4u8, 5u8, 6u8]");
+        println!("        assert mutable_unchecked_read(mut readable, {}u64) == {}u8", index, read);
+        println!("    }}");
+    }
     for (bytes, offset) in [(&b"abcd"[..], 1usize), (&b"a"[..], 1usize)] {
         let len = probe::unchecked_len::<u8>(bytes, offset);
         println!(
@@ -208,6 +250,42 @@ def run_blood(port, root):
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class UninitUtf8Slice(unittest.TestCase):
+    def test_safe_homonym_in_unsafe_body_uses_dependency_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "Cargo.toml").write_text(MANIFEST + '[dependencies]\ncore = { path = "fakecore" }\n')
+            (root / "fakecore/src").mkdir(parents=True)
+            (root / "fakecore/Cargo.toml").write_text(FAKE_CORE_MANIFEST)
+            (root / "fakecore/src/lib.rs").write_text(
+                "pub mod hint { pub fn unreachable_unchecked() -> u8 { 73 } }"
+            )
+            (root / "src/lib.rs").write_text("""
+pub unsafe fn fake_hint() -> u8 { core::hint::unreachable_unchecked() }
+pub fn safe_caller() -> u8 { unsafe { fake_hint() } }
+""")
+            (root / "src/main.rs").write_text('fn main() { println!("{}", probe::safe_caller()); }')
+            expected = int(subprocess.check_output(
+                ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"], cwd=root, text=True
+            ))
+            port = root / "port"
+            subprocess.run([*CLI, root / "Cargo.toml", port], check=True, capture_output=True)
+            (port / "hint_test.blood").write_text(f"""namespace baport
+test "ordinary function in a dependency named core" {{
+    assert fake_hint() == {expected}u8
+    assert safe_caller() == {expected}u8
+}}
+""")
+            env, check, report = run_blood(port, root)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(report["diagnostics"], [])
+            native = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "test-db"],
+                cwd=port, env=env, capture_output=True, text=True, timeout=600,
+            )
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
+
     def test_checked_initialized_byte_conversion(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -229,13 +307,12 @@ class UninitUtf8Slice(unittest.TestCase):
             )
             report = json.loads((port / "translation.json").read_text())
             functions = {item["name"]: item for item in report["functions"]}
-            for name in ["slice_tail", "slice_whole", "checked_tail", "unchecked_len"]:
+            for name in ["slice_tail", "slice_whole", "checked_tail", "unchecked_len", "pure_unsafe", "safe_indirect", "write_unchecked", "mutable_unchecked_read"]:
                 self.assertIsNone(functions[name]["todo"], functions[name])
             for name in [
                 "raw_read",
-                "write_unchecked",
-                "mutable_unchecked_read",
-                "pure_unsafe",
+                "unproven_read",
+                "unsafe_pointer",
                 "closure_conversion",
                 "returned_callee",
                 "foreign_cast",

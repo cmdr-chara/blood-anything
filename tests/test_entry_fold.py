@@ -100,6 +100,74 @@ where I: Iterator, I::Item: Eq + Hash, S: BuildHasher {
     });
     result
 }
+
+pub fn growth<S: BuildHasher, K: Hash + Eq, I: IntoIterator<Item = K>>(
+    mut seen: HashMap<K, (), S>, input: I
+) -> usize {
+    let keys = input.into_iter();
+    let before = seen.len();
+    seen.extend(keys.map(|k| (k, ())));
+    seen.len() - before
+}
+pub fn population<I, T, S>(mut table: HashMap<T, (), S>, input: I) -> usize
+where I: IntoIterator<Item = T>, T: Hash + Eq, S: BuildHasher {
+    let pairs = input.into_iter().map(|key| (key, ()));
+    table.extend(pairs);
+    let after = table.len();
+    after
+}
+pub fn union_size(seen: HashMap<i16, ()>, items: Vec<i16>) -> usize {
+    population(seen, items)
+}
+pub fn suffix(seen: HashMap<i16, ()>, mut keys: std::vec::IntoIter<i16>) -> usize {
+    keys.next();
+    growth(seen, keys)
+}
+fn seed(order: &mut u32) -> HashMap<i16, ()> {
+    *order = *order * 10 + 1;
+    let mut map = HashMap::new();
+    map.insert(-1, ());
+    map
+}
+fn stream(order: &mut u32, items: Vec<i16>) -> Vec<i16> {
+    *order = *order * 10 + 2;
+    items
+}
+pub fn ordered(items: Vec<i16>) -> (usize, u32) {
+    let mut order = 0;
+    let n = growth(seed(&mut order), stream(&mut order, items).into_iter());
+    (n, order)
+}
+pub fn parity_keys(items: Vec<Parity>) -> usize {
+    growth(HashMap::new(), items)
+}
+pub fn custom_state(items: Vec<u32>) -> usize {
+    growth(HashMap::with_hasher(Builder), items)
+}
+#[derive(Hash, PartialEq, Eq)]
+pub struct Token(u32);
+impl Drop for Token {
+    fn drop(&mut self) { EVENTS.fetch_add(1, Ordering::SeqCst); }
+}
+pub fn drop_keys(items: Vec<Token>) -> usize {
+    growth(HashMap::new(), items)
+}
+pub fn inspect_keys(items: Vec<u32>) -> usize {
+    growth(HashMap::new(), items.into_iter().inspect(|_| { EVENTS.fetch_add(1, Ordering::SeqCst); }))
+}
+pub fn backwards<K: Eq + Hash, S: BuildHasher, I: IntoIterator<Item = K>>(
+    mut map: HashMap<K, (), S>, input: I
+) -> usize {
+    let start = map.len();
+    map.extend(input.into_iter().map(|x| (x, ())));
+    start - map.len()
+}
+pub fn side_effect<K: Eq + Hash, S: BuildHasher, I: IntoIterator<Item = K>>(
+    mut map: HashMap<K, (), S>, input: I
+) -> usize {
+    map.extend(input.into_iter().map(|x| { EVENTS.fetch_add(1, Ordering::SeqCst); (x, ()) }));
+    map.len()
+}
 """
 
 ORACLE = """
@@ -140,7 +208,31 @@ fn main() {
     drop(observed(vec![0, 1], state()));
     assert_eq!(EVENTS.swap(0, Ordering::SeqCst), 2);
     drop(effect(vec![1].into_iter(), state()));
-    assert_eq!(EVENTS.load(Ordering::SeqCst), 1);
+    assert_eq!(EVENTS.swap(0, Ordering::SeqCst), 1);
+    let known = || HashMap::from([(-1i16, ()), (9, ())]);
+    let input = || vec![-1i16, 3, 3, 9, 0, -1];
+    assert_eq!(growth(known(), input().into_iter()), 2);
+    assert_eq!(growth(known(), Vec::new()), 0);
+    assert_eq!(growth(HashMap::new(), vec![true, false, true]), 2);
+    assert_eq!(population(known(), input()), 4);
+    assert_eq!(union_size(known(), input()), 4);
+    assert_eq!(suffix(known(), vec![77, 3, 3, 9, 0, -1].into_iter()), 2);
+    assert_eq!(suffix(known(), vec![77].into_iter()), 0);
+    assert_eq!(ordered(input()), (3, 12));
+    assert_eq!(parity_keys(vec![Parity(1), Parity(3)]), 1);
+    assert_eq!(custom_state(vec![4, 4]), 1);
+    assert!(EVENTS.swap(0, Ordering::SeqCst) > 0);
+    assert_eq!(drop_keys(vec![Token(1), Token(1)]), 1);
+    assert_eq!(EVENTS.swap(0, Ordering::SeqCst), 2);
+    assert_eq!(inspect_keys(vec![8, 8, 8]), 1);
+    assert_eq!(EVENTS.swap(0, Ordering::SeqCst), 3);
+    assert_eq!(side_effect(known(), input()), 4);
+    assert_eq!(EVENTS.load(Ordering::SeqCst), 6);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let underflow = std::panic::catch_unwind(|| backwards(known(), input()));
+    std::panic::set_hook(hook);
+    assert!(underflow.is_err());
 }
 """
 
@@ -182,6 +274,40 @@ test "project LABEL" {
 }
 """
 
+EXTEND = """
+test "extend LABEL" {
+    let known: Map<i16, ()> = Map.new()
+    known.insert(-1, ())
+    known.insert(9, ())
+    let data: Vec<i16> = [-1, 3, 3, 9, 0, -1]
+    assert FUNCTION(move known, move data) == EXPECTED
+    let empty: Vec<i16> = []
+    assert FUNCTION(move Map.new(), move empty) == 0
+}
+"""
+
+CURSOR = """
+test "remaining keys and argument order" {
+    let known: Map<i16, ()> = Map.new()
+    known.insert(-1, ())
+    known.insert(9, ())
+    assert suffix(move known, [77, 3, 3, 9, 0, -1]) == 2
+    assert suffix(move Map.new(), [77]) == 0
+    assert ordered([-1, 3, 3, 9, 0, -1]) == (3u64, 12u32)
+    assert growth<bool>(move Map.new(), [true, false, true]) == 2
+}
+"""
+
+UNWITNESSED = """
+namespace baport
+@derive(Copy, Eq, Hash)
+pub struct Foreign { x: u32 }
+test "unwitnessed key" {
+    let table: Map<Foreign, ()> = Map.new()
+    assert growth<Foreign>(move table, [Foreign { x: 1 }]) == 1
+}
+"""
+
 
 @unittest.skipUnless(shutil.which("blood"), "requires Blood")
 class EntryFoldTest(unittest.TestCase):
@@ -201,9 +327,15 @@ class EntryFoldTest(unittest.TestCase):
             )
             report = json.loads((out / "translation.json").read_text())
             todos = {f["name"]: f["todo"] for f in report["functions"]}
-            for name in ("special", "guarded", "custom", "observed", "effect", "captured", "twice"):
+            for name in (
+                "special", "guarded", "custom", "observed", "effect", "captured", "twice",
+                "parity_keys", "custom_state", "drop_keys", "inspect_keys", "backwards", "side_effect",
+            ):
                 self.assertTrue(todos[name], name)
-            for name in ("gather", "forward", "tally", "grouped", "counted", "classify", "classified"):
+            for name in (
+                "gather", "forward", "tally", "grouped", "counted", "classify", "classified",
+                "growth", "population", "union_size", "suffix", "ordered",
+            ):
                 self.assertIsNone(todos[name], todos)
             port = out / "port.blood"
             text = port.read_text()
@@ -211,17 +343,39 @@ class EntryFoldTest(unittest.TestCase):
                 ("gather", GROUP, ["gather", "forward", "grouped"]),
                 ("tally", COUNT, ["tally", "counted"]),
                 ("classify", PROJECT, ["classify", "classified"]),
+                ("growth", EXTEND.replace("EXPECTED", "2"), ["growth"]),
+                ("population", EXTEND.replace("EXPECTED", "4"), ["population", "union_size"]),
             ]:
                 instances = re.findall(rf"^pub fn ({generic}__\w+)\(", text, re.MULTILINE)
                 self.assertEqual(len(instances), 1, instances)
                 for index, name in enumerate(names + instances):
-                    text += case.replace("LABEL", str(index)).replace("FUNCTION", name)
-            port.write_text(text)
-            subprocess.run(["blood", "check", "--json", "--all-errors"], cwd=out, check=True)
+                    text += case.replace("LABEL", f"{generic} {index}").replace("FUNCTION", name)
+            port.write_text(text + CURSOR)
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check-db"],
+                cwd=out, env=env, check=True,
+            )
             run = subprocess.run(
-                ["blood", "test", "--engine", "native", "port.blood"], cwd=out,
-                env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"), text=True,
+                ["blood", "test", "--engine", "native", "--db", root / "native-db", "port.blood"],
+                cwd=out, env=env, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             )
             self.assertEqual(run.returncode, 0, run.stdout)
-            self.assertIn("executed=10 passed=10 failed=0 skipped=0 refused=0", run.stdout)
+            self.assertIn("listed=0 picked=16 executed=16 passed=16 failed=0 skipped=0 refused=0", run.stdout)
+
+            # Blood Eq + Hash alone does not establish primitive Rust semantics.
+            (out / "unwitnessed.blood").write_text(UNWITNESSED)
+            rejected = subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "negative-check"],
+                cwd=out, env=env, text=True, capture_output=True,
+            )
+            self.assertFalse(json.loads(rejected.stdout)["ok"])
+            self.assertIn("BaEntryKey", rejected.stdout)
+            refused = subprocess.run(
+                ["blood", "test", "unwitnessed.blood", "--engine", "native", "--db", root / "negative-test"],
+                cwd=out, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("BaEntryKey", refused.stdout)
+            self.assertIn("listed=0 picked=1 executed=0 passed=0 failed=0 skipped=0 refused=1", refused.stdout)

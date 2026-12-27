@@ -207,6 +207,7 @@ fn main() {
 NATIVE = r"""namespace baport
 
 impl BaTrait_traits_Pixel<u8> for Luma<u8> {
+    fn channels(p: Self) -> [u8] { p.field0[..] }
     fn CHANNEL_COUNT() -> u8 { 1u8 }
     fn HAS_ALPHA() -> bool { false }
     fn apply(mut arg0: Luma<u8>, arg1: (u8) -> u8) -> () { arg0.field0[0] = arg1(arg0.field0[0]) }

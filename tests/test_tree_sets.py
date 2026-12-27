@@ -241,10 +241,13 @@ pub fn tuple_first(a: u64, b: u64) -> (u64, u64) {
             self.assertTrue(items["reversed_first"]["todo"])
             self.assertTrue(items["generic_first_wide"]["todo"])
             self.assertTrue(items["generic_first_signed_wide"]["todo"])
-            self.assertTrue(items["tuple_first"]["todo"])
+            self.assertIsNone(items["tuple_first"]["todo"])
 
             (port / "generic_test.blood").write_text("""namespace baport
 test "direct generic ordered set" {
+    assert tuple_first(9, 2) == (2u64, 9u64)
+    assert tuple_first(2, 9) == (2u64, 9u64)
+    assert tuple_first(7, 7) == (7u64, 7u64)
     assert generic_first<u64>(5, 9, 1) == 1
     assert generic_first<u16>(5u16, 9u16, 1u16) == 1u16
     assert generic_first<i32>(5, -9, 1) == -9

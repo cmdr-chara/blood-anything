@@ -2306,8 +2306,8 @@ impl BaConst_bool for Yes { fn value() -> bool { true } }
 struct Neg {}
 impl BaConst_i16 for Neg { fn value() -> i16 { -7 } }
 test "generic and specialized calls agree" {
-    assert last<u32, Two>([12, 15]) == 15
-    assert outer<Two>([1, 2]) == outer__2([1, 2])
+    assert last<u32, Two>(move [12, 15]) == 15
+    assert outer<Two>(move [1, 2]) == outer__2([1, 2])
     assert choose<Yes, Neg>(5) == 4294967294
 }
 """)
@@ -2359,8 +2359,9 @@ pub fn refs<const N: usize>(a: [&u32; N]) -> u32 { *a[0] }
         report, items = self.translate(source, port, "--verify", "--edges")
         self.assertCountEqual(report["verified_symbols"], ["concrete", "array_probe"])
         self.assertEqual(report["verified_samples"], 64)
-        for name in ("storage", "mutate", "affine", "refs"):
-            self.assertEqual(items[name]["todo"], "unevaluated array length")
+        for name in ("storage", "mutate", "affine"):
+            self.assertIsNone(items[name]["todo"], name)
+        self.assertEqual(items["refs"]["todo"], "borrowed symbolic array element")
         self.assertIn("unsupported const parameter type", items["wide"]["todo"])
         self.assertIn("external const generic", items["external"]["todo"])
         self.assertIn("expect", items["effect"]["todo"])
@@ -2380,6 +2381,10 @@ test "mixed const parameters" {
     let input: [u32; 2] = [3, 4]
     assert pass<BaConst_usize_2>(mut input, 6) == 4
     assert input[1] == 6
+    let stored = storage<BaConst_usize_2>()
+    assert stored.len() == 2 && stored[1] == 4
+    assert mutate<BaConst_usize_2>(move stored) == 9
+    assert affine<BaConst_usize_2>(move ["abc", "d"]) == 3
 }
 """)
         subprocess.run(["blood", "test"], cwd=port, check=True)
@@ -3454,7 +3459,8 @@ test "none" { let ignored = increment(4294967295) }
     def test_partial_port_verifies_only_supported_exports(self):
         source = self.root / "partial.rs"
         source.write_text("""
-pub fn broken(x: i32) -> i32 { let f: fn(i32) -> i32 = helper; f(x) }
+fn generic<T>(x: T) -> T { x }
+pub fn broken(x: i32) -> i32 { let f: fn(i32) -> i32 = generic::<i32>; f(x) }
 fn helper(mut x: i32) -> i32 { x += 1; x }
 pub fn good(x: i32) -> i32 { crate::helper(x) }
 """)

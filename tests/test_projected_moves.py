@@ -986,6 +986,187 @@ test "dispatch to fold" {
 """
 
 
+TUPLE_FOLD = """
+use std::iter::once as single;
+
+pub fn transfer<I, A, B, C, D>(src: I) -> (C, D)
+where I: Iterator<Item = (A, B)>, C: Default + Extend<A>, D: Default + Extend<B> {
+    let mut pair = (C::default(), D::default());
+    let (x, y) = &mut pair;
+    src.fold((), |(), (a, b)| {
+        y.extend(single(b));
+        x.extend(single(a));
+    });
+    pair
+}
+
+pub fn relay<I, A, B, C, D>(src: I) -> (C, D)
+where I: Iterator<Item = (A, B)>, C: Default + Extend<A>, D: Default + Extend<B> {
+    transfer(src)
+}
+
+#[derive(Clone, Copy)]
+pub struct Span(pub u32);
+impl Iterator for Span {
+    type Item = (u32, u64);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.0 == 0 { return None; }
+        let n = self.0;
+        self.0 -= 1;
+        Some((n, 10 * n as u64))
+    }
+}
+pub fn using(n: u32) -> (Vec<u32>, Vec<u64>) { relay(Span(n)) }
+
+fn once<A>(_a: A) -> std::iter::Once<A> {
+    panic!("observable");
+}
+pub fn fake<I: Iterator<Item = (A,)>, A, C: Default + Extend<A>>(src: I) -> (C,) {
+    let mut pair = (C::default(),);
+    let (x,) = &mut pair;
+    src.fold((), |(), (a,)| { x.extend(once(a)); });
+    pair
+}
+pub fn discarded<I: Iterator<Item = (A, B)>, A, B, C: Default + Extend<A>>(src: I) -> (C,) {
+    let mut pair = (C::default(),);
+    let (x,) = &mut pair;
+    src.fold((), |(), (a, _)| { x.extend(single(a)); });
+    pair
+}
+pub fn moved<I: Iterator<Item = (A,)>, A, C: Default + Extend<A>>(src: I) -> (C,) {
+    let mut pair = (C::default(),);
+    let (x,) = &mut pair;
+    src.fold((), move |(), (a,)| { x.extend(single(a)); });
+    pair
+}
+#[derive(Clone, Copy)]
+pub struct Override(pub u32);
+impl Iterator for Override {
+    type Item = (u32, u64);
+    fn next(&mut self) -> Option<Self::Item> { panic!() }
+    fn fold<B, F: FnMut(B, Self::Item) -> B>(self, init: B, mut f: F) -> B {
+        f(init, (self.0, 7))
+    }
+}
+pub fn overridden(n: u32) -> (Vec<u32>, Vec<u64>) { transfer(Override(n)) }
+pub struct Guard(pub u32);
+impl Drop for Guard {
+    fn drop(&mut self) { panic!() }
+}
+pub fn resource<I: Iterator<Item = (Guard, u64)>>(src: I) -> (Vec<Guard>, Vec<u64>) {
+    transfer(src)
+}
+
+pub fn reversed<I, A, C>(src: I) -> (C,)
+where I: Iterator<Item = (A, A)>, C: Default + Extend<A> {
+    let mut result = (C::default(),);
+    let (x,) = &mut result;
+    src.fold((), |(), (a, b)| {
+        x.extend(single(b));
+        x.extend(single(a));
+    });
+    result
+}
+"""
+
+TUPLE_FOLD_ORACLE = """
+struct Token(u32);
+struct Bag(u32);
+impl Default for Bag {
+    fn default() -> Self { Bag(5) }
+}
+impl Extend<Token> for Bag {
+    fn extend<T: IntoIterator<Item = Token>>(&mut self, items: T) {
+        let mut it = items.into_iter();
+        assert_eq!(it.size_hint(), (1, Some(1)));
+        self.0 = 10 * self.0 + it.next().unwrap().0;
+        assert!(it.next().is_none());
+    }
+}
+fn main() {
+    let expected = (vec![3, 2, 1], vec![30, 20, 10]);
+    assert_eq!(transfer(Span(3)), expected);
+    assert_eq!(relay(Span(3)), expected);
+    assert_eq!(using(3), expected);
+    assert_eq!(using(0), (vec![], vec![]));
+    assert_eq!(overridden(4), (vec![4], vec![7]));
+    let rows = vec![(Token(1), Token(2)), (Token(3), Token(4))];
+    let (bag,): (Bag,) = reversed(rows.into_iter());
+    assert_eq!(bag.0, 52143);
+    assert!(std::panic::catch_unwind(|| {
+        let _: (Vec<u32>,) = fake(std::iter::once((1,)));
+    }).is_err());
+    assert!(std::panic::catch_unwind(|| {
+        let _: (Vec<u32>,) = discarded(std::iter::once((1, Guard(2))));
+    }).is_err());
+}
+"""
+
+TUPLE_FOLD_DIRECT = """
+namespace baport
+
+impl BaTrait_std_default_Default for Vec<u32> { fn default() -> Vec<u32> { [] } }
+impl BaTrait_std_default_Default for Vec<u64> { fn default() -> Vec<u64> { [] } }
+impl BaExtendOnce<u32> for Vec<u32> {
+    fn extend(mut v: Vec<u32>, move a: u32) { v.push(a) }
+}
+impl BaExtendOnce<u64> for Vec<u64> {
+    fn extend(mut v: Vec<u64>, move a: u64) { v.push(a) }
+}
+impl BaIteratorFold<(u32, u64), ()> for Span {
+    fn fold(move src: Span, move init: (), f: (move (), move (u32, u64)) -> ()) -> () {
+        while true {
+            match Span_next(mut src) { .Some(row) => f(move (), move row), .None => break }
+        }
+    }
+}
+impl BaIteratorFold<(u32, u64), ()> for Override {
+    fn fold(move src: Override, move init: (), f: (move (), move (u32, u64)) -> ()) -> () {
+        Override_fold<()>(src, move init, { (move acc: (), row: (u32, u64)) -> () => { f(move acc, move row) } })
+    }
+}
+fn verify(pair: (Vec<u32>, Vec<u64>)) {
+    assert pair.0.len() == 3
+    assert pair.1.len() == 3
+    assert pair.0[0] == 3 && pair.0[1] == 2 && pair.0[2] == 1
+    assert pair.1[0] == 30 && pair.1[1] == 20 && pair.1[2] == 10
+}
+test "generic and forwarded tuple fold" {
+    let src = Span { field0: 3 }
+    verify(transfer<Span, u32, u64, Vec<u32>, Vec<u64>>(move src))
+    verify(relay<Span, u32, u64, Vec<u32>, Vec<u64>>(move src))
+    let special = transfer<Override, u32, u64, Vec<u32>, Vec<u64>>(move Override { field0: 4 })
+    assert special.0[0] == 4 && special.1[0] == 7
+}
+test "specialized tuple fold and its callers" {
+    let src = Span { field0: 3 }
+    verify(transfer__Span_u32_u64_std__vec__Vec_u32__std__vec__Vec_u64_(src))
+    verify(relay__Span_u32_u64_std__vec__Vec_u32__std__vec__Vec_u64_(src))
+    verify(using(3))
+    let empty = using(0)
+    assert empty.0.len() == 0 && empty.1.len() == 0
+}
+struct Token { n: u32 }
+struct Bag { n: u32 }
+impl BaTrait_std_default_Default for Bag { fn default() -> Bag { Bag { n: 5 } } }
+impl BaExtendOnce<Token> for Bag {
+    fn extend(mut v: Bag, move a: Token) { v.n = 10 * v.n + a.n }
+}
+struct Pairs { seed: u32 }
+impl BaTrait_std_iter_Iterator<(Token, Token)> for Pairs {}
+impl BaIteratorFold<(Token, Token), ()> for Pairs {
+    fn fold(move src: Pairs, move init: (), f: (move (), move (Token, Token)) -> ()) -> () {
+        f(move init, move (Token { n: src.seed }, Token { n: 2 }))
+        f(move (), move (Token { n: 3 }, Token { n: 4 }))
+    }
+}
+test "owned fields and extension order" {
+    let out = reversed<Pairs, Token, Bag>(move Pairs { seed: 1 })
+    assert out.field0.n == 52143
+}
+"""
+
+
 @unittest.skipUnless(
     shutil.which("rustup") and shutil.which("blood")
     and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
@@ -1007,17 +1188,19 @@ class ProjectedMoves(unittest.TestCase):
             )
             generated = (port / "port.blood").read_text()
             (port / "direct_test.blood").write_text(direct)
+            env = {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"}
             subprocess.run(
-                ["blood", "check", "--json", "--all-errors"],
-                cwd=port, check=True, stdout=subprocess.PIPE,
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check-db"],
+                cwd=port, env=env, check=True, stdout=subprocess.PIPE,
             )
             result = subprocess.run(
                 ["blood", "test", "--engine", "native", "--db", root / "db"],
-                cwd=port, env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
+                cwd=port, env=env,
                 text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             )
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertIn(f"executed={count} passed={count}", result.stdout)
+            self.assertIn("failed=0 skipped=0 refused=0", result.stdout)
             return generated
 
     def test_associated_input_moves_once_and_receivers_can_be_reused(self):
@@ -1093,6 +1276,13 @@ class ProjectedMoves(unittest.TestCase):
         self.assertIn("BaIteratorFold.fold<T_Iter>(move x.iter, move init, f)", generated)
         self.assertRegex(generated, r"// TODO opaque .*propagated trait requirement")
         self.assertRegex(generated, r"// TODO drops .*Guard")
+
+    def test_tuple_fold_moves_fields_and_dispatches_singleton_extensions(self):
+        generated = self.compare(TUPLE_FOLD, TUPLE_FOLD_ORACLE, TUPLE_FOLD_DIRECT, 3)
+        for name in ("fake", "discarded", "moved", "overridden", "resource"):
+            self.assertIn(f"// TODO {name} ", generated)
+        self.assertRegex(generated, r"// TODO overridden .*blocked by transfer__Override")
+        self.assertRegex(generated, r"// TODO resource .*Guard")
 
     def test_borrow_mut_dispatches_once_and_keeps_the_subslice(self):
         generated = self.compare(LOANS, LOAN_ORACLE, LOAN_DIRECT, 1)

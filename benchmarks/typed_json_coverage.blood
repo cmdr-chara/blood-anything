@@ -90,6 +90,7 @@ test "coverage map visitor unit through deserialize" {
 @derive(Copy)
 pub struct CowProbeVisitor { }
 impl BaTrait_serde_de_Visitor<u64> for CowProbeVisitor {
+    fn expecting(arg0: Self) -> str { "a JSON map key" }
     fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<u64, Error> {
         std.Result<u64, Error>.Ok(if arg1 { 71 } else { 70 })
     }

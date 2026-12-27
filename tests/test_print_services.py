@@ -20,6 +20,10 @@ pub fn emit<T: Copy>(_marker: T, text: &str) -> i32 {
     n
 }
 pub fn run() -> i32 { emit(3u8, "café 水") }
+pub fn floats(a: f32, b: f64) {
+    println!("f32 {a:?} {a:e}");
+    eprintln!("f64 {b:?} {b:E}");
+}
 pub fn output() { println!("done"); }
 pub fn error() { eprintln!("oops"); }
 pub fn main() { output(); }
@@ -36,10 +40,13 @@ pub fn indirect(args: std::fmt::Arguments<'_>) { print!("{args}"); }
 '''
 
 ORACLE = '''
-use translated::{entry, error, run};
+use translated::{entry, error, floats, run};
 fn main() {
     entry();
     error();
+    floats(-0.0, 512697.125);
+    floats(f32::from_bits(1), f64::INFINITY);
+    floats(2097152.25, f64::NAN);
     for _ in 0..3 { assert_eq!(run(), 2); }
 }
 '''
@@ -74,7 +81,7 @@ class PrintServices(unittest.TestCase):
             subprocess.run([*CLI, source, port], check=True, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
             items = {f["name"]: f for f in report["functions"] + report["instances"]}
-            for name in ["emit", "emit__u8", "run"]:
+            for name in ["emit", "emit__u8", "run", "floats"]:
                 self.assertCountEqual(items[name]["needs"], ["BaStderr", "BaStdout"])
             self.assertEqual(items["output"]["needs"], ["BaStdout"])
             self.assertEqual(items["error"]["needs"], ["BaStderr"])
@@ -93,6 +100,9 @@ test "output with repeated and reordered arguments" {
     provide { RecordStdout, RecordStderr } {
         entry()
         error()
+        floats(-0.0f32, 512697.125f64)
+        floats(f32.from_bits(1u32), f64.from_bits(9218868437227405312u64))
+        floats(2097152.25f32, f64.from_bits(9221120237041090560u64))
         assert emit<u8>(3u8, "café 水") == 2
         assert emit__u8(3u8, "café 水") == 2
         assert run() == 2
@@ -102,7 +112,8 @@ test "output with repeated and reordered arguments" {
 }
 ''')
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
-            subprocess.run(["blood", "check", "--db", root / "check"], cwd=port, env=env, check=True)
+            subprocess.run(["blood", "check", "--json", "--all-errors", "--db", root / "check"],
+                           cwd=port, env=env, check=True)
             out = subprocess.check_output(["blood", "test", "--engine", "native", "--db",
                                            root / "native"], cwd=port, env=env, text=True)
             self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", out)

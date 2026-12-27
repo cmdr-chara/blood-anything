@@ -111,7 +111,7 @@ pub fn swap_seed(seed: u64) -> u64 {
             ],
         )
 
-    def test_inclusive_range_stays_todo(self):
+    def test_inclusive_range_translates(self):
         source = self.root / "incl.rs"
         source.write_text("""
 pub fn sort_inclusive(v: &mut Vec<u32>) {
@@ -120,7 +120,7 @@ pub fn sort_inclusive(v: &mut Vec<u32>) {
 """)
         output = self.root / "out"
         _, functions = self.translate(source, output)
-        self.assertIsNotNone(functions["sort_inclusive"].get("todo"))
+        self.assertIsNone(functions["sort_inclusive"].get("todo"))
 
     def test_reversed_range_stays_todo(self):
         source = self.root / "rev.rs"

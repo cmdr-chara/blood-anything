@@ -1359,6 +1359,7 @@ pub fn json() {
     );
     println!("    else {{ std.Result<Seen, Error>.Ok(Seen {{ kind: kind, bits: bits }}) }}\n}}");
     println!("impl BaTrait_serde_de_Visitor<Seen> for Trace {{");
+    println!("    fn expecting(arg0: Self) -> str {{ \"a number\" }}");
     println!("{}", r#"    fn visit_map_value__de__MapDeserializer(move arg0: Self, mut d: MapDeserializer) -> std.Result<Seen, Error> {traced(arg0, 7, value__de__MapDeserializer_size_hint(d).unwrap_or(0))}
     fn visit_map_value__de__MapRefDeserializer____(move arg0: Self, mut d: MapRefDeserializer) -> std.Result<Seen, Error> {traced(arg0, 7, value__de__MapRefDeserializer__de__size_hint(d).unwrap_or(0))}
     fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<Seen, Error> {if arg1 { .Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: boolean `true`, expected a number" }, 0, 0)) } else { .Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: boolean `false`, expected a number" }, 0, 0)) }}
@@ -1690,17 +1691,18 @@ pub fn print_pixel_map_with_alpha(pixel: &str, channel: &str) {
 }
 
 pub fn image() {
-    println!("@derive(Copy)\npub struct TestPixel {{ sample: u8 }}");
+    println!("@derive(Copy)\npub struct TestPixel {{ sample: [u8; 1] }}");
     println!("impl BaTrait_traits_Pixel<u8> for TestPixel {{");
-    println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.sample = f(p.sample) }}");
-    println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.sample = f(p.sample, b.sample) }}");
-    println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.sample = f(p.sample) }}");
-    println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {{ p.sample = f(p.sample) }}");
+    println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.sample[0] = f(p.sample[0]) }}");
+    println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.sample[0] = f(p.sample[0], b.sample[0]) }}");
+    println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.sample[0] = f(p.sample[0]) }}");
+    println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {{ p.sample[0] = f(p.sample[0]) }}");
+    println!("    fn channels(p: Self) -> [u8] {{ p.sample[..] }}");
     crate::typed_traits::print_pixel_map_with_alpha("TestPixel", "u8");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 1 }}");
     println!("    fn HAS_ALPHA() -> bool {{ false }}");
-    println!("    fn from_slice(bytes: [u8]) -> Self {{ assert bytes.len() == 1u64; TestPixel {{ sample: bytes[0] }} }}");
-    println!("    fn broadcast(move arg0: u8) -> Self {{ TestPixel {{ sample: arg0 }} }}");
+    println!("    fn from_slice(bytes: [u8]) -> Self {{ assert bytes.len() == 1u64; TestPixel {{ sample: [bytes[0]] }} }}");
+    println!("    fn broadcast(move arg0: u8) -> Self {{ TestPixel {{ sample: [arg0] }} }}");
     println!("    fn subpixel_DEFAULT_MAX_VALUE() -> u8 {{ 255u8 }}");
     println!("    fn subpixel_zero() -> u8 {{ 0u8 }}");
     println!("    fn to_luma_alpha(arg0: Self) -> LumaA<u8> {{ assert false }}");

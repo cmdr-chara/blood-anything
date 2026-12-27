@@ -5,13 +5,38 @@ use super::*;
 use hir::ExprKind as E;
 use rustc_span::sym;
 
+mod extend;
+
+const KEY_BOUND: &str = "K: Copy + Eq + Hash + BaEntryKey";
+
 enum Update {
     Increment,
     Push,
     PushBy,
 }
 
-pub(crate) struct EntryFold {
+pub(crate) enum EntryFold {
+    Build(Build),
+    Extend(extend::Extend),
+}
+
+impl EntryFold {
+    pub(super) fn signature(&self, function: &mut Function<'_>) {
+        match self {
+            Self::Build(fold) => fold.signature(function),
+            Self::Extend(fold) => fold.signature(function),
+        }
+    }
+
+    pub(super) fn render(&self) -> String {
+        match self {
+            Self::Build(fold) => fold.render(),
+            Self::Extend(fold) => fold.render(),
+        }
+    }
+}
+
+pub(crate) struct Build {
     update: Update,
     key: String,
     value: String,
@@ -19,7 +44,7 @@ pub(crate) struct EntryFold {
     generics: Vec<String>,
 }
 
-impl EntryFold {
+impl Build {
     fn payload(&self) -> String {
         match self.update {
             Update::Increment => self.value.clone(),
@@ -93,6 +118,9 @@ pub(super) fn prove<'tcx>(
     sig: ty::FnSig<'tcx>,
 ) -> Option<EntryFold> {
     let tcx = types.tcx;
+    if sig.output() == tcx.types.usize {
+        return extend::prove(types, key, sig).map(EntryFold::Extend);
+    }
     let &[source, ref callbacks @ .., state] = sig.inputs() else {
         return None;
     };
@@ -106,11 +134,7 @@ pub(super) fn prove<'tcx>(
         return None;
     }
     let update = reduction(tcx, key.id, map.did(), true)?;
-    let default = tcx.generics_of(map.did()).param_at(2, tcx);
-    let random = tcx
-        .type_of(default.def_id)
-        .instantiate(tcx, args)
-        .skip_normalization();
+    let random = default_builder(tcx, map.did(), args);
     let iterator_item = tcx.get_diagnostic_item(sym::IteratorItem)?;
     let item = tcx
         .try_normalize_erasing_regions(
@@ -145,12 +169,10 @@ pub(super) fn prove<'tcx>(
         if k == state || k == source {
             return None;
         }
-        generics.push("K: Copy + Eq + Hash + BaEntryKey".into());
+        generics.push(KEY_BOUND.into());
         "K".into()
-    } else if matches!(k.kind(), ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_)) && !wide_int(k) {
-        types.blood(k).ok()?
     } else {
-        return None;
+        primitive_key(types, k)?
     };
     let value = match update {
         Update::Increment if item == k && payload == tcx.types.usize => {
@@ -209,13 +231,32 @@ pub(super) fn prove<'tcx>(
     if key_name == "K" {
         declare_entry_key(types);
     }
-    Some(EntryFold {
+    Some(EntryFold::Build(Build {
         update,
         key: key_name,
         value,
         state,
         generics,
-    })
+    }))
+}
+
+fn default_builder<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    map: DefId,
+    args: ty::GenericArgsRef<'tcx>,
+) -> Ty<'tcx> {
+    let default = tcx.generics_of(map).param_at(2, tcx);
+    tcx.type_of(default.def_id)
+        .instantiate(tcx, args)
+        .skip_normalization()
+}
+
+fn primitive_key<'tcx>(types: &Types<'tcx>, k: Ty<'tcx>) -> Option<String> {
+    if matches!(k.kind(), ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_)) && !wide_int(k) {
+        types.blood(k).ok()
+    } else {
+        None
+    }
 }
 
 pub(super) fn declare_entry_key(types: &Types<'_>) {

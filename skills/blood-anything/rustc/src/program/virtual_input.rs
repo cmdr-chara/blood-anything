@@ -4,7 +4,153 @@
 use super::*;
 use hir::ExprKind as E;
 use hir::intravisit::{self, Visitor};
-use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
+use rustc_middle::ty::adjustment::{Adjust, Adjustment, DerefAdjustKind, PointerCoercion};
+
+pub(crate) fn builtin_reborrow(adjustments: &[Adjustment<'_>]) -> bool {
+    adjustments.iter().all(|a| {
+        matches!(a.kind, Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_))
+    })
+}
+
+// A shared trait object passed straight through to a static operation
+// on a type parameter needs no closed enum of implementors. Keep the
+// object borrowed and require the *pair* (object, result) to supply
+// the operation. The other argument is still lowered in the usual way.
+pub struct SharedOperation {
+    pub call: hir::HirId,
+    pub name: String,
+    pub method: DefId,
+    input: String,
+}
+
+impl SharedOperation {
+    pub(super) fn signature<'tcx>(
+        &self,
+        types: &Types<'tcx>,
+        function: &mut Function<'tcx>,
+        sig: ty::FnSig<'tcx>,
+    ) -> Result<(), String> {
+        let output = types.signature_type(sig.output())?;
+        let source = types.signature_type(sig.inputs()[0])?;
+        let object = if output == "BaObject" || source == "BaObject" {
+            "BaObject2"
+        } else {
+            "BaObject"
+        };
+        if matches!(sig.output().kind(), ty::Param(_)) {
+            function.generics.push(output.clone());
+        }
+        function.generics.push(format!("{object}: {}<{output}>", self.name));
+        function.output = output;
+        function.params = vec![
+            ("source".into(), source),
+            ("object".into(), object.into()),
+        ];
+        types.witness_declarations.borrow_mut().insert(
+            self.name.clone(),
+            format!(
+                "pub trait {}<Output> {{\n    fn invoke(input: {}, object: Self) -> Output\n}}",
+                self.name, self.input
+            ),
+        );
+        Ok(())
+    }
+}
+
+pub(super) fn shared_operation<'tcx>(
+    types: &Types<'tcx>,
+    id: DefId,
+    body: &'tcx hir::Body<'tcx>,
+) -> Option<SharedOperation> {
+    let tcx = types.tcx;
+    let sig = normalized_signature(tcx, Key::original(id)).ok()?;
+    let [source, object] = sig.inputs() else { return None };
+    let ty::Ref(_, data, hir::Mutability::Not) = *source.kind() else { return None };
+    let ty::Ref(_, erased, hir::Mutability::Not) = *object.kind() else { return None };
+    let principal = crate::types::dynamic(erased)?;
+    let env = ty::TypingEnv::post_analysis(tcx, id);
+    if principal.is_local()
+        || tcx.generics_of(id).count() != 1
+        || !matches!(sig.output().kind(), ty::Param(p) if p.index == 0)
+        || !data.ty_adt_def()?.did().is_local()
+        || data.has_non_region_param()
+        || !data.is_freeze(tcx, env)
+        || !types.snapshot_cloneable_data(data)
+        || types.is_partial_view(data)
+        || track_caller(tcx, id)
+        || sig.safety().is_unsafe()
+    {
+        return None;
+    }
+    let [first, second] = body.params else { return None };
+    let E::Block(block, None) = body.value.kind else { return None };
+    let call = block.expr?;
+    let E::Call(fun, [input, arg]) = call.kind else { return None };
+    let E::MethodCall(_, base, [], _) = input.kind else { return None };
+    let check = tcx.typeck(id.expect_local());
+    let projection = check.type_dependent_def_id(input.hir_id)?;
+    let direct = |param: &hir::Param<'tcx>, expr: &Expr<'tcx>| {
+        matches!((param.pat.kind, expr.kind),
+            (PatKind::Binding(hir::BindingMode::NONE, key, _, None), E::Path(ref path))
+            if check.qpath_res(path, expr.hir_id) == Res::Local(key))
+    };
+    // Only the ordinary projection call may evaluate code before dispatch.
+    // The object passes through with its original principal and auto traits.
+    let object_steps = check.expr_adjustments(arg);
+    let object_reborrow = match object_steps {
+        [prefix @ .., last] if matches!(last.kind, Adjust::Pointer(PointerCoercion::Unsize)) => prefix,
+        _ => object_steps,
+    };
+    if !block.stmts.is_empty()
+        || !matches!(fun.kind, E::Path(_))
+        || !direct(first, base)
+        || !direct(second, arg)
+        || !projection.is_local()
+        || track_caller(tcx, projection)
+        || tcx.trait_of_assoc(projection).is_some()
+        || tcx.erase_and_anonymize_regions(check.expr_ty_adjusted(base)) != *source
+        || !builtin_reborrow(check.expr_adjustments(base))
+        || tcx.erase_and_anonymize_regions(check.expr_ty_adjusted(arg)) != *object
+        || !builtin_reborrow(object_reborrow)
+        || [fun, input, call].iter().any(|e| !check.expr_adjustments(e).is_empty())
+    {
+        return None;
+    }
+
+    // The method must be fully determined by Self. Borrowing a Copy,
+    // Freeze payload for the call cannot suppress an observable drop.
+    let ty::FnDef(method, args) = *check.expr_ty(fun).kind() else { return None };
+    let args = args.skip_binder();
+    let owner = tcx.trait_of_assoc(method)?;
+    let operation = normalized_signature(tcx, Key::original(method)).ok()?;
+    let payload = check.expr_ty(input);
+    if owner.is_local()
+        || args.len() != 1
+        || args.type_at(0) != sig.output()
+        || operation.safety().is_unsafe()
+        || operation.c_variadic()
+        || operation.output() != tcx.types.self_param
+        || operation.inputs() != [tcx.erase_and_anonymize_regions(payload), *object]
+        || track_caller(tcx, method)
+        || check.expr_ty(call) != sig.output()
+        || payload.has_non_region_param()
+        || payload.is_ref()
+        || !tcx.type_is_copy_modulo_regions(env, payload)
+        || !payload.is_freeze(tcx, env)
+    {
+        return None;
+    }
+    Some(SharedOperation {
+        call: call.hir_id,
+        name: format!(
+            "BaShared_{}_{}",
+            tcx.def_path_str(owner).replace("::", "_"),
+            ident(tcx.item_name(method))
+        ),
+        method,
+        input: types.signature_type(payload).ok()?,
+    })
+}
 
 #[derive(Clone)]
 pub(crate) struct GetterTransform<'tcx> {

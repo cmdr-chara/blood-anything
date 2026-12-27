@@ -44,8 +44,9 @@ pub fn observes_layout<const N: usize>(a: &[u8; N]) -> usize { layout(a) }
             todos = {f["name"]: f["todo"] for f in report["functions"]}
             for name in ("nested", "plain", "shared", "inspect"):
                 self.assertIsNone(todos[name], name)
-            for name in ("rebind", "writable", "storage"):
+            for name in ("rebind", "writable"):
                 self.assertEqual(todos[name], "unevaluated array length")
+            self.assertIsNone(todos["storage"])
             self.assertEqual(todos["observes_layout"], "unresolved trait argument")
             (port / "direct_test.blood").write_text("""namespace baport
 struct Three {}
@@ -61,6 +62,10 @@ test "generic const array views" {
     assert plain<Three>(mut a) == 44
     assert shared<Three>(a) == 6
     assert a[0] == 41
+    let stored = storage<Three>()
+    assert stored.len() == 3
+    assert stored[0] == 1
+    assert stored[2] == 1
 }
 """)
             subprocess.run(["blood", "test"], cwd=port, check=True)

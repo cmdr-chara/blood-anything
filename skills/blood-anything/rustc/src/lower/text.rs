@@ -627,7 +627,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 text
             } else {
                 // Blood treats scalar conversion as fallible in a pattern guard.
-                self.scalar_text_conversions += 1;
+                self.guard_effects += 1;
                 format!("std.text.from_scalar({})", self.expr(pattern)?)
             }
         } else if pat.is_str()

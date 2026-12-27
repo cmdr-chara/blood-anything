@@ -29,7 +29,7 @@ SKIP = {
     ".gradle",
 }
 EXT = set(
-    "rs blood kt kts java swift c h cpp cc zig go py js ts tsx jsx cs rb php m mm dart lua".split()
+    "rs blood kt kts java swift c h cpp cc zig go py js mjs ts mts tsx jsx cs rb php m mm dart lua sh bash".split()
 )
 
 
@@ -250,6 +250,10 @@ def compare(args, name, unit, root, state):
 
 
 def main():
+    if sys.argv[1:3] == ["app", "convert"] or sys.argv[1:2] in (["plan"], ["convert"], ["export"]):
+        from conversion import main as convert
+
+        return convert(sys.argv[1:])
     if sys.argv[1:2] == ["workspace"]:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from workspace import workspace
@@ -292,7 +296,7 @@ def main():
 
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Also: app --help, lab --help, workspace --help, migrate --help, translate --help, live-http --help, bridge --help (FFI), mcp --help (stdio server)",
+        epilog="Conversion: app convert, plan, convert, export. See also app (React), lab, workspace, migrate, translate, live-http, bridge (FFI), mcp (stdio). Use COMMAND --help.",
     )
     parser.add_argument(
         "action",

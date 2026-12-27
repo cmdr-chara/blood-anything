@@ -1,5 +1,4 @@
-// Negative probes: each function MUST stay TODO. Documented in
-// benchmarks/std_cmp.sh — the exactness gate behind every rejection.
+// Check the boundary between element comparisons and in-place movement.
 
 pub struct Wrap(pub u64);
 impl PartialEq for Wrap {
@@ -14,22 +13,21 @@ pub fn contains_handwritten(seed: u64) -> u64 {
     if a.contains(&Wrap(2)) { 1 } else { 0 }
 }
 
-// reverse of non-scalar elements: struct payloads move bitwise in blood but
-// the gate only covers scalars — non-scalars stay TODO.
+// Reversal swaps the records without calling their equality implementation.
 pub fn reverse_struct(seed: u64) -> u64 {
     let mut a = [Wrap(seed % 3), Wrap(1)];
     a.reverse();
-    a[0].0
+    a[0].0 * 10 + a[1].0
 }
 
-// reverse of wide integers stays TODO (wide copy machinery).
+// Reversal moves both words together.
 pub fn reverse_wide(seed: u64) -> u64 {
-    let mut a = [seed as u128, 3u128];
+    let mut a = [(seed as u128) << 64, 3u128];
     a.reverse();
-    a[0] as u64
+    (a[0] as u64) ^ ((a[1] >> 64) as u64)
 }
 
-// find with a char pattern is a different matcher — only text patterns are exact.
+// A char pattern matches its UTF-8 encoding.
 pub fn find_char(seed: u64) -> u64 {
     match "abc".find(if seed % 2 == 0 { 'b' } else { 'z' }) {
         Some(i) => i as u64,
