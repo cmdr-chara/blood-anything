@@ -614,6 +614,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             if let Some(text) = self.text_pattern(pattern)? {
                 text
             } else {
+                if self.in_match_guard() {
+                    // std.text.from_scalar may fail in Blood, so it cannot
+                    // appear in a match guard even though a Rust char is
+                    // always a valid scalar value.
+                    return Err("match guard".into());
+                }
                 format!("std.text.from_scalar({})", self.expr(pattern)?)
             }
         } else if pat.is_str()
