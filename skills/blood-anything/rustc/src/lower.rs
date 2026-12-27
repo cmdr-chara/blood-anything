@@ -1667,6 +1667,109 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Ok(true)
     }
 
+    // Destructuring split_at_mut creates two disjoint symbolic windows over
+    // the original storage. The split itself is a checked division, not a
+    // copy: writes through either part must remain writes to the owner.
+    fn mutable_split_at_binding(
+        &mut self,
+        pat: &'tcx Pat<'tcx>,
+        init: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let E::MethodCall(_, receiver, [index], _) = init.kind else {
+            return Ok(false);
+        };
+        let Some(id) = self.check.type_dependent_def_id(init.hir_id) else {
+            return Ok(false);
+        };
+        if !self.inherent_slice_method(id, &["split_at_mut"]) {
+            return Ok(false);
+        }
+        if self.check.expr_ty(index) != self.tcx.types.usize {
+            return Err("mutable split index".into());
+        }
+        let PatKind::Tuple([left, right], dots) = pat.kind else {
+            return Err("mutable split tuple".into());
+        };
+        if dots.as_opt_usize().is_some() {
+            return Err("mutable split tuple".into());
+        }
+        let mut keys = Vec::new();
+        for part in [left, right] {
+            match part.kind {
+                PatKind::Wild => keys.push(None),
+                PatKind::Binding(hir::BindingMode::NONE, key, _, None)
+                    if match self.check.instantiate(self.check.node_type(key)).kind() {
+                        ty::Ref(_, inner, hir::Mutability::Mut) => {
+                            matches!(inner.kind(), ty::Slice(_))
+                        }
+                        _ => false,
+                    } =>
+                {
+                    keys.push(Some(key));
+                }
+                _ => return Err("mutable split tuple binding".into()),
+            }
+        }
+        if keys.iter().all(Option::is_none) {
+            return Err("mutable split tuple binding".into());
+        }
+        // A symbolic window can only be rebuilt from a stable owner place.
+        // Computed receivers may have effects or borrow a temporary, so keep
+        // them conservative rather than evaluating them again at every use.
+        if !matches!(receiver.kind, E::Path(_)) {
+            return Err("computed mutable split owner".into());
+        }
+        let alias = self.mutable_range_alias(receiver);
+        let mut setup = Vec::new();
+        let (base, start, end) = if let Some(alias) = alias {
+            (alias.base, alias.start, alias.end)
+        } else {
+            let Some(place) = self.exclusive_place(receiver, &mut setup)? else {
+                return Err("mutable split owner".into());
+            };
+            if !setup.is_empty() || self.contains_partial_slice(receiver) {
+                return Err("computed mutable split owner".into());
+            }
+            (place.clone(), "0u64".into(), format!("{place}.len()"))
+        };
+        let len = if start == "0u64" {
+            end.clone()
+        } else {
+            format!("({end} - {start})")
+        };
+        let n = init.hir_id.local_id.as_u32();
+        let mid = self.unique_local(format!("baSplitMid{n}"));
+        lines.push(format!("let {mid}: u64 = {}", self.expr(index)?));
+        lines.push(format!("assert {mid} <= {len}"));
+        let split = if start == "0u64" {
+            mid.clone()
+        } else {
+            format!("({start} + {mid})")
+        };
+        if let Some(key) = keys[0] {
+            self.mutable_range_aliases.insert(
+                key,
+                MutableRangeAlias {
+                    base: base.clone(),
+                    start: start.clone(),
+                    end: split.clone(),
+                },
+            );
+        }
+        if let Some(key) = keys[1] {
+            self.mutable_range_aliases.insert(
+                key,
+                MutableRangeAlias {
+                    base,
+                    start: split,
+                    end,
+                },
+            );
+        }
+        Ok(true)
+    }
+
     // let (chunks, _) = slice.as_chunks::<N>(). Shared scalars cannot change
     // while the chunks are borrowed, so a grouped copy reads the same values.
     fn byte_chunks(
@@ -8239,6 +8342,12 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     if let Some(init) = local.init
                         && local.els.is_none()
                         && self.mutable_as_chunks_binding(local.pat, init)?
+                    {
+                        continue;
+                    }
+                    if let Some(init) = local.init
+                        && local.els.is_none()
+                        && self.mutable_split_at_binding(local.pat, init, &mut lines)?
                     {
                         continue;
                     }
