@@ -91,6 +91,51 @@ pub fn drop_len() -> u64 {
     let value = DropText("abc".into());
     len_of(&value)
 }
+
+pub struct PanicText(String);
+impl Deref for PanicText {
+    type Target = str;
+    fn deref(&self) -> &str {
+        if self.0.len() > 100 {
+            panic!("too long");
+        }
+        &self.0
+    }
+}
+pub fn panic_len() -> u64 {
+    let value = PanicText("abc".into());
+    len_of(&value)
+}
+
+pub struct FmtPanicText(String);
+impl Deref for FmtPanicText {
+    type Target = str;
+    fn deref(&self) -> &str {
+        if self.0.len() > 100 {
+            panic!("too long: {}", self.0.len());
+        }
+        &self.0
+    }
+}
+pub fn fmt_panic_len() -> u64 {
+    let value = FmtPanicText("abc".into());
+    len_of(&value)
+}
+
+pub struct EffectText { text: String }
+impl Deref for EffectText {
+    type Target = str;
+    fn deref(&self) -> &str {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        &self.text
+    }
+}
+use std::sync::atomic::{AtomicU32, Ordering};
+static CALLS: AtomicU32 = AtomicU32::new(0);
+pub fn effect_len() -> u64 {
+    let value = EffectText { text: "abc".into() };
+    len_of(&value)
+}
 '''
 
 
@@ -168,6 +213,14 @@ test "overloaded text deref" {
             functions = {item["name"]: item for item in report["functions"]}
             self.assertEqual(functions["cell_len"]["todo"], "custom string coercion")
             self.assertIsNotNone(functions["drop_len"]["todo"])
+            # A simple conditional panic is replicated exactly inside the
+            # resolved deref body, so the coercion stays faithful.
+            self.assertIsNone(functions["panic_len"]["todo"])
+            self.assertIsNotNone(functions["fmt_panic_len"]["todo"])
+            self.assertIsNotNone(functions["effect_len"]["todo"])
+            text = (port / "port.blood").read_text()
+            body = text.split("pub fn PanicText_deref")[1].split("pub fn panic_len")[0]
+            self.assertIn("assert false", body)
 
 
 if __name__ == "__main__":
