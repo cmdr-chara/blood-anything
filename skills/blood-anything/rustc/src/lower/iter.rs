@@ -99,6 +99,85 @@ impl<'tcx> Lower<'_, 'tcx> {
         scan.valid
     }
 
+    // A flat_map whose callback is exactly the resolved primitive
+    // to_*_bytes method is pure. Over a fixed array source the whole
+    // expansion is bounded, so materializing it cannot observe the laziness
+    // of the standard adapter even before a downstream take.
+    fn fixed_bytes_flatmap_callback(&self, f: &'tcx Expr<'tcx>) -> Option<(Ty<'tcx>, u64, Ty<'tcx>)> {
+        let E::Closure(closure) = f.kind else {
+            return None;
+        };
+        if !self.tcx.closure_captures(closure.def_id).is_empty() {
+            return None;
+        }
+        let body = self.tcx.hir_body(closure.body);
+        let [param] = body.params else {
+            return None;
+        };
+        let PatKind::Binding(_, key, _, None) = param.pat.kind else {
+            return None;
+        };
+        let value = crate::program::strip_trivial_hir(body.value);
+        let E::MethodCall(_, receiver, [], _) = value.kind else {
+            return None;
+        };
+        let method = self.check.type_dependent_def_id(value.hir_id)?;
+        if !matches!(
+            self.tcx.item_name(method).as_str(),
+            "to_be_bytes" | "to_le_bytes" | "to_ne_bytes"
+        ) || self.tcx.trait_of_assoc(method).is_some()
+        {
+            return None;
+        }
+        let imp = self.tcx.impl_of_assoc(method)?;
+        if !matches!(self.tcx.def_kind(imp), DefKind::Impl { of_trait: false }) {
+            return None;
+        }
+        let owner = self.tcx.type_of(imp).instantiate_identity().skip_normalization();
+        if !(owner.is_numeric() && !wide_int(owner)) {
+            return None;
+        }
+        if self.check.pat_ty(param.pat).peel_refs() != owner {
+            return None;
+        }
+        let mut operand = crate::program::strip_trivial_hir(receiver);
+        while let E::Unary(UnOp::Deref, inner) = operand.kind {
+            operand = crate::program::strip_trivial_hir(inner);
+        }
+        if crate::program::local_path_binding(&self.check, operand) != Some(key) {
+            return None;
+        }
+        let ty::Closure(_, parts) = self.check.expr_ty(f).kind() else {
+            return None;
+        };
+        let output = parts.as_closure().sig().skip_binder().output();
+        let ty::Array(element, len) = output.kind() else {
+            return None;
+        };
+        if *element != self.tcx.types.u8 {
+            return None;
+        }
+        let count = crate::types::array_len(self.tcx, *len)?;
+        (count <= 64).then_some((*element, count, output))
+    }
+
+    fn fixed_array_iter_len(&self, recv: &'tcx Expr<'tcx>) -> Option<u64> {
+        let recv = crate::program::strip_trivial_hir(recv);
+        let E::MethodCall(_, collection, [], _) = recv.kind else {
+            return None;
+        };
+        let method = self.check.type_dependent_def_id(recv.hir_id)?;
+        if self.tcx.item_name(method).as_str() != "iter"
+            || !self.inherent_slice_method(method, &["iter"])
+        {
+            return None;
+        }
+        let ty::Array(_, len) = self.check.expr_ty(collection).peel_refs().kind() else {
+            return None;
+        };
+        crate::types::array_len(self.tcx, *len)
+    }
+
     fn repeatable_clone_element(&self, element_ty: Ty<'tcx>) -> bool {
         if element_ty.is_primitive() && !wide_int(element_ty) {
             return true;
@@ -2656,8 +2735,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 {
                     reverse_input = init;
                 }
-                let child_prefer_indexed = prefer_indexed
-                    || matches!(op.as_str(), "step_by" | "take" | "skip" | "rev" | "zip");
+                let child_prefer_indexed = (prefer_indexed
+                    || matches!(op.as_str(), "step_by" | "take" | "skip" | "rev" | "zip"))
+                    && op.as_str() != "flat_map";
                 let (mut source, indexable) = self.pipeline_mode(
                     recv,
                     before_args,
@@ -2741,6 +2821,38 @@ impl<'tcx> Lower<'_, 'tcx> {
                             steps.push(format!("let {cloned} = ({item}).clone()"));
                         }
                         *item = cloned;
+                    }
+                    ("flat_map", [f]) => {
+                        if !indexable
+                            || !steps.is_empty()
+                            || source.starts_with("mut ")
+                            || source.starts_with("move ")
+                        {
+                            return Err("flat_map source".into());
+                        }
+                        let Some(source_len) = self.fixed_array_iter_len(recv) else {
+                            return Err("flat_map source".into());
+                        };
+                        let Some((element, width, output_ty)) = self.fixed_bytes_flatmap_callback(f) else {
+                            return Err("flat_map callback".into());
+                        };
+                        if source_len.saturating_mul(width) > 64 {
+                            return Err("flat_map length".into());
+                        }
+                        self.seal_positions(&source, steps);
+                        let n = x.hir_id.local_id.as_u32();
+                        let values = self.unique_local(format!("baFlatValues{n}"));
+                        let mapped = self.unique_local(format!("baFlatMapped{n}"));
+                        let element_ty = self.ty(element)?;
+                        let array_ty = self.ty(output_ty)?;
+                        let callback = self.iterator_callback(f, &[item], setup)?;
+                        setup.push(format!("let {values}: Vec<{element_ty}> = []"));
+                        let mut lines = vec![format!("let {mapped}: {array_ty} = {callback}")];
+                        for index in 0..width {
+                            lines.push(format!("{values}.push({mapped}[{index}])"));
+                        }
+                        setup.push(format!("for {item} in {source} {}", block(&lines)));
+                        return Ok((values, true));
                     }
                     ("map", [f]) => {
                         self.seal_positions(&source, steps);
@@ -7553,12 +7665,16 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     )
                 {
                     let mut place_setup = Vec::new();
-                    if let Some(place) = self.exclusive_place(place_expr, &mut place_setup)?
-                        && place_setup.is_empty()
-                    {
+                    if let Some(place) = self.exclusive_place(place_expr, &mut place_setup)? {
+                        // Rust evaluates the receiver before the zip argument.
+                        // Index the mutable place once, on its own side of zip.
+                        if mutable_left {
+                            setup.append(&mut place_setup);
+                        }
                         let mut other_steps = Vec::new();
                         let (other_source, indexable) =
                             self.pipeline(other, true, &mut setup, &mut other_steps, &mut item)?;
+                        setup.extend(place_setup);
                         let positional_other = self.active_positional(&other_source, &mut other_steps);
                         if !(indexable || positional_other.is_some())
                             || (!other_steps.is_empty() && positional_other.is_none())
