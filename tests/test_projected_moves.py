@@ -425,6 +425,89 @@ test "vector impl retains the generic source and non Copy item" {
 """
 
 
+SHARED_METHOD = """
+pub trait Score {
+    type Point;
+    fn score(&self) -> u32;
+}
+pub struct Table<S: Score> { pub src: S, pub factor: u32 }
+pub trait Lookup<T> {
+    type Out;
+    fn read<S: Score<Point = T>>(&self, table: &Table<S>) -> Self::Out;
+}
+pub struct Token { pub n: u32 }
+impl<T> Lookup<T> for Vec<u32> {
+    type Out = Token;
+    fn read<S: Score<Point = T>>(&self, table: &Table<S>) -> Token {
+        Token { n: table.src.score() * table.factor + self.len() as u32 }
+    }
+}
+pub struct State<S: Score, K> { pub table: Table<S>, pub keys: K }
+impl<S: Score, K: Lookup<S::Point>> State<S, K> {
+    pub fn step(&mut self) -> K::Out {
+        self.table.factor += 1;
+        self.keys.read(&self.table)
+    }
+    pub fn through(&mut self) -> K::Out { self.step() }
+}
+pub fn run<X: Score>(st: &mut State<X, Vec<u32>>) -> Token { st.through() }
+pub struct Game { pub n: u32 }
+impl Score for Game {
+    type Point = u32;
+    fn score(&self) -> u32 { self.n }
+}
+pub fn concrete(st: &mut State<Game, Vec<u32>>) -> Token { run(st) }
+pub fn temporary<S: Score, K: Lookup<S::Point>>(src: S, keys: K) -> K::Out {
+    keys.read(&Table { src, factor: 1 })
+}
+"""
+
+SHARED_METHOD_ORACLE = """
+fn main() {
+    let mut st = State {
+        table: Table { src: Game { n: 3 }, factor: 0 },
+        keys: vec![1u32],
+    };
+    assert_eq!(st.step().n, 4);
+    assert_eq!(st.through().n, 7);
+    st.keys.push(2);
+    assert_eq!(st.step().n, 11);
+    assert_eq!(st.through().n, 14);
+    assert_eq!(run(&mut st).n, 17);
+    assert_eq!(concrete(&mut st).n, 20);
+    assert_eq!(st.table.factor, 6);
+}
+"""
+
+SHARED_METHOD_DIRECT = """
+namespace baport
+impl BaTrait_Lookup<u32, Token> for Vec<u32> {}
+impl BaMethod_Lookup_read<Table<Game>, Token> for Vec<u32> {
+    fn invoke(arg0: Vec<u32>, arg1: Table<Game>) -> Token {
+        std__vec__Vec_u32__read<u32, Game>(arg0, arg1)
+    }
+}
+test "forward a generic method over a nested shared source" {
+    let table = Table<Game> { src: Game { n: 3 }, factor: 0 }
+    let st = State<Game, Vec<u32>> { table: move table, keys: [1] }
+    let a = State_S__K__step<u32, Game, Token, Vec<u32>>(mut st)
+    assert a.n == 4
+    let b = State_S__K__through<u32, Game, Token, Vec<u32>>(mut st)
+    assert b.n == 7
+    st.keys.push(2)
+    let c = State_S__K__step__S_std__vec__Vec_u32_<u32, Game>(mut st)
+    assert c.n == 11
+    let d = State_S__K__through__S_std__vec__Vec_u32_<u32, Game>(mut st)
+    assert d.n == 14
+    let e = run<u32, Game>(mut st)
+    assert e.n == 17
+    let f = concrete(mut st)
+    assert f.n == 20
+    assert st.table.factor == 6
+}
+"""
+
+
 @unittest.skipUnless(
     shutil.which("rustup") and shutil.which("blood")
     and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
@@ -480,6 +563,13 @@ class ProjectedMoves(unittest.TestCase):
         generated = self.compare(PARTIAL, PARTIAL_ORACLE, PARTIAL_DIRECT, 1)
         self.assertIn("std__vec__Vec_u32__choose<F_Item, F>(this.picks, mut this.src)", generated)
         self.assertRegex(generated, r"// TODO reject .*Resource")
+
+    def test_shared_method_witness_follows_the_receiver(self):
+        generated = self.compare(
+            SHARED_METHOD, SHARED_METHOD_ORACLE, SHARED_METHOD_DIRECT, 1,
+        )
+        self.assertIn("BaMethod_Lookup_read.invoke(this.keys, this.table)", generated)
+        self.assertRegex(generated, r"// TODO temporary .*shared method reborrow")
 
     def test_borrow_mut_dispatches_once_and_keeps_the_subslice(self):
         generated = self.compare(LOANS, LOAN_ORACLE, LOAN_DIRECT, 1)

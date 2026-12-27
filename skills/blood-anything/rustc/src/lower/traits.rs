@@ -1399,6 +1399,31 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("track_caller trait operation".into());
         }
         let site = site_override.unwrap_or_else(|| self.check.node_args(e.hir_id));
+        if let Some(name) = self.program.functions[&self.key].shared_methods.get(&(method, site)) {
+            let [receiver, input] = args else {
+                return Err("shared method arguments".into());
+            };
+            let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, data) = input.kind else {
+                return Err("shared method input".into());
+            };
+            if !self.local_field_place(receiver)
+                || !self.local_field_place(data)
+                || self.check.expr_ty(receiver) != site.type_at(0)
+                || !self.check.expr_adjustments(data).is_empty()
+                || [*receiver, *input].iter().any(|place| {
+                    self.check.expr_adjustments(place).iter().any(|adjustment| {
+                        !matches!(adjustment.kind,
+                            Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_))
+                    })
+                })
+                || self.program.types.borrowed(self.check.expr_ty(e))
+            {
+                return Err("shared method reborrow".into());
+            }
+            let receiver = self.expr(receiver)?;
+            let data = self.expr(data)?;
+            return Ok(format!("{name}.invoke({receiver}, {data})"));
+        }
         // A default method no local impl overrides can usually call the
         // extracted free function directly. Copied-callback defaults instead
         // need a witness operation: their implementations may override the

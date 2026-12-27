@@ -2713,6 +2713,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
         };
+        for &(method, site) in function.shared_methods.keys() {
+            let args = instantiation.ok_or("missing shared method arguments")?;
+            let actual = self.tcx.try_normalize_erasing_regions(
+                ty::TypingEnv::post_analysis(self.tcx, self.id),
+                ty::EarlyBinder::bind(self.tcx, site).instantiate(self.tcx, args),
+            ).map_err(|_| "unresolved shared method arguments")?;
+            if !self.program.functions[&self.key].shared_methods.contains_key(&(method, actual)) {
+                return Err("missing shared method witness".into());
+            }
+        }
         // An unresolved call may select an override and a concrete generic
         // impl may lack a Blood witness. Keep the new defaults standalone
         // until we can prove both dispatch and witness availability.

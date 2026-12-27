@@ -149,6 +149,9 @@ pub struct Function<'tcx> {
     pub imported_into_string: Option<u32>,
     // Traits whose associated types are passed as extra parameters.
     pub traits: Vec<(DefId, u32)>,
+    // Required methods that take a shared generic source, keyed by the
+    // method DefId and the full rustc substitutions at the call site.
+    pub shared_methods: HashMap<(DefId, ty::GenericArgsRef<'tcx>), String>,
     pub projections: BTreeSet<String>,
     // Two successive associated types used as a constant receiver, keyed
     // by the exact Rust type so identically named items cannot alias.
@@ -915,6 +918,7 @@ struct TraitUses {
     // methods need a dispatch witness for the actual operation.
     comparisons: HashSet<u32>,
     iterator_cursors: HashSet<u32>,
+    shared_methods: HashSet<(DefId, u32)>,
     direct: HashSet<(DefId, u32)>,
     nested: HashSet<(NestedConstant, u32)>,
 }
@@ -922,6 +926,7 @@ struct TraitUses {
 struct TraitUseScan<'a, 'tcx> {
     comparisons: HashSet<u32>,
     iterator_cursors: HashSet<u32>,
+    shared_methods: HashSet<(DefId, u32)>,
     tcx: TyCtxt<'tcx>,
     check: &'a TypeckResults<'tcx>,
     owner: DefId,
@@ -1186,6 +1191,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
             let mut nested = TraitUseScan {
                 comparisons: HashSet::new(),
                 iterator_cursors: HashSet::new(),
+                shared_methods: HashSet::new(),
                 tcx: self.tcx,
                 check,
                 owner: self.owner,
@@ -1198,6 +1204,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
             self.comparisons.extend(nested.comparisons);
             self.iterator_cursors.extend(nested.iterator_cursors);
             self.uses.extend(nested.uses);
+            self.shared_methods.extend(nested.shared_methods);
             self.nested_constants.extend(nested.nested_constants);
             self.edges.extend(nested.edges);
             return;
@@ -1208,6 +1215,22 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     && let Some(tr) = self.tcx.trait_of_assoc(method)
                 {
                     let ty = self.check.expr_ty(receiver);
+                    // Only propagate a method argument that can be recovered
+                    // from the trait bound itself: P: Pick<S::Item>, pick::<S>.
+                    if tr.is_local()
+                        && let ty::Param(param) = ty.kind()
+                        && let site = self.check.node_args(expr.hir_id)
+                        && site.len() == 3
+                        && self.tcx.generics_of(tr).count() == 2
+                        && let Some(item) = site[1].as_type()
+                        && let ty::Alias(_, projection) = item.kind()
+                        && matches!(projection.kind, ty::AliasTyKind::Projection { .. })
+                        && projection.args.len() == 1
+                        && site[2] == projection.args[0]
+                        && site[2].as_type().is_some_and(|t| matches!(t.kind(), ty::Param(_)))
+                    {
+                        self.shared_methods.insert((method, param.index));
+                    }
                     if self.tcx.is_lang_item(method, crate::LangItem::IteratorNext)
                         && let ty::Param(param) = ty.peel_refs().kind()
                     {
@@ -1503,6 +1526,7 @@ fn needed_trait_uses<'tcx>(
         let mut scan = TraitUseScan {
             comparisons: HashSet::new(),
             iterator_cursors: HashSet::new(),
+            shared_methods: HashSet::new(),
             tcx,
             check,
             owner: id,
@@ -1563,6 +1587,7 @@ fn needed_trait_uses<'tcx>(
                 comparisons: scan.comparisons,
                 iterator_cursors: scan.iterator_cursors,
                 direct: scan.uses,
+                shared_methods: scan.shared_methods,
                 nested: scan.nested_constants,
             },
         );
@@ -1588,6 +1613,11 @@ fn needed_trait_uses<'tcx>(
                         additions.direct.insert((tr, caller_param));
                     }
                 }
+                for &(method, index) in &requirements.shared_methods {
+                    if index == callee_param {
+                        additions.shared_methods.insert((method, caller_param));
+                    }
+                }
                 for &(path, index) in &requirements.nested {
                     if index == callee_param {
                         additions.nested.insert((path, caller_param));
@@ -1603,6 +1633,9 @@ fn needed_trait_uses<'tcx>(
             }
             for addition in additions.direct {
                 changed |= entry.direct.insert(addition);
+            }
+            for addition in additions.shared_methods {
+                changed |= entry.shared_methods.insert(addition);
             }
             for addition in additions.nested {
                 changed |= entry.nested.insert(addition);
@@ -2806,6 +2839,13 @@ impl<'tcx> Function<'tcx> {
         types
             .projection_types
             .replace(self.projection_types.clone());
+        if key.args.is_none() {
+            let mut methods: Vec<_> = uses.shared_methods.iter().copied().collect();
+            methods.sort_by_key(|&(method, index)| (index, tcx.def_path_str(method)));
+            for (method, index) in methods {
+                self.shared_method(types, id, method, index);
+            }
+        }
         if sig.inputs().len() != body.params.len() {
             return Err("desugared signature".into());
         }
@@ -3428,6 +3468,74 @@ impl<'tcx> Function<'tcx> {
         self.projection_copies.insert(name.clone());
         self.nested_constants.insert(ty, (owner, name));
         Ok(())
+    }
+
+    // Blood cannot dispatch a trait method with its own type parameter.
+    // For P: Pick<S::Item> and pick<S>(&self, &Buffer<S>) -> Self::Out,
+    // carry the complete argument and result types on a separate trait.
+    // The same witness can be forwarded through another generic function.
+    fn shared_method(
+        &mut self,
+        types: &Types<'tcx>,
+        id: DefId,
+        method: DefId,
+        index: u32,
+    ) -> Option<()> {
+        let tcx = types.tcx;
+        let owner = tcx.trait_of_assoc(method)?;
+        if !self.traits.contains(&(owner, index)) || tcx.defaultness(method).has_value() {
+            return None;
+        }
+        let mut bounds = tcx.param_env(id).caller_bounds().filter_map(|clause| {
+            let bound = clause.as_trait_clause()?.skip_binder();
+            (bound.def_id() == owner
+                && matches!(bound.self_ty().kind(), ty::Param(p) if p.index == index))
+                .then_some(bound.trait_ref.args)
+        });
+        let bound = bounds.next()?;
+        let ty::Alias(_, projection) = bound.type_at(1).kind() else {
+            return None;
+        };
+        if bounds.next().is_some() {
+            return None;
+        }
+        self.projected_trait_argument(types, owner, bound.type_at(1))?;
+        let site = tcx.mk_args(&[bound[0], bound[1], projection.args[0]]);
+        let sig = tcx.instantiate_bound_regions_with_erased(
+            tcx.fn_sig(method).instantiate(tcx, site).skip_normalization(),
+        );
+        let [receiver, input] = sig.inputs() else {
+            return None;
+        };
+        let ty::Ref(_, data, hir::Mutability::Not) = *input.kind() else {
+            return None;
+        };
+        if sig.safety().is_unsafe()
+            || !matches!(receiver.kind(), ty::Ref(_, inner, hir::Mutability::Not)
+                if *inner == bound.type_at(0))
+            || !matches!(data.kind(), ty::Adt(def, args)
+                if def.is_struct() && def.did().is_local() && *args == projection.args)
+            || !matches!(sig.output().kind(), ty::Alias(_, result)
+                if matches!(result.kind, ty::AliasTyKind::Projection { def_id }
+                    if tcx.parent(def_id) == owner) && result.args == bound)
+        {
+            return None;
+        }
+        let data = types.blood(data).ok()?;
+        let output = types.blood(sig.output()).ok()?;
+        let param = tcx.generics_of(id).param_at(index as usize, tcx);
+        let target = type_param_name(param.name, index);
+        let declaration = self.generics.iter_mut().find(|generic| {
+            generic.split_once(':').is_some_and(|(name, _)| name == target)
+        })?;
+        let name = format!("BaMethod_{}", tcx.def_path_str(method).replace("::", "_"));
+        declaration.push_str(&format!(" + {name}<{data}, {output}>"));
+        types.witness_declarations.borrow_mut().insert(
+            name.clone(),
+            format!("pub trait {name}<A, R> {{\n    fn invoke(arg0: Self, arg1: A) -> R\n}}"),
+        );
+        self.shared_methods.insert((method, site), name);
+        Some(())
     }
 
     // Render a type while the signature is still being assembled. Projection
