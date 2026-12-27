@@ -1436,6 +1436,39 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    // Extend::extend::<Once<A>> is a distinct operation from extend_one:
+    // even a collection that ignores its source must receive the call.
+    fn extend_once(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        item: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let site = self.check.node_args(expr.hir_id);
+        let owner = site.type_at(0);
+        let element = site.type_at(1);
+        if self.check.expr_ty(receiver).peel_refs() != owner
+            || !self.local_field_place(receiver)
+            || self.check.expr_ty(item) != element
+            || self.expr_local(item).is_none()
+            || !matches!(element.kind(), ty::Param(_))
+            || self.program.types.is_copy(element)
+        {
+            return Err("unproven singleton extension".into());
+        }
+        let place = self
+            .exclusive_place(receiver, &mut Vec::new())?
+            .ok_or("extension place")?;
+        let value = self.value(item)?;
+        let witness = self.tcx.mk_args(&[owner.into(), element.into()]);
+        self.method_witnesses.push(("BaExtendOnce", witness));
+        self.program.types.witness_declarations.borrow_mut().insert(
+            "BaExtendOnce".into(),
+            "pub trait BaExtendOnce<A> {\n    fn extend(mut collection: Self, move item: A)\n}".into(),
+        );
+        Ok(format!("BaExtendOnce.extend<{}>(mut {place}, move {value})", self.ty(owner)?))
+    }
+
     // The iterator may override fold, even when next is also available.
     // Dispatch on its actual type and pass the callback itself exactly once.
     fn forward_fold(
@@ -1449,10 +1482,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         let site = self.check.node_args(expr.hir_id);
         let iterator = self.check.expr_ty(receiver);
         let accumulator = self.check.expr_ty(init);
-        let ty::Param(f) = self.check.expr_ty(callback).kind() else {
-            return None;
-        };
-        let callable = self.program.functions[&self.key].callables.get(&f.index)?;
+        let closure = matches!(callback.kind, E::Closure(_)) && accumulator.is_unit();
+        if !closure {
+            let ty::Param(f) = self.check.expr_ty(callback).kind() else {
+                return None;
+            };
+            let callable = self.program.functions[&self.key].callables.get(&f.index)?;
+            if callable.moves != [true, true]
+                || !matches!(accumulator.kind(), ty::Param(_))
+                || self.expr_local(init).is_none()
+                || self.expr_local(callback).is_none()
+            {
+                return None;
+            }
+        }
         let into_iter = matches!(receiver.kind, E::MethodCall(_, input, [], _)
             if self.expr_local(input).is_some()
                 && self.check.type_dependent_def_id(receiver.hir_id)
@@ -1461,16 +1504,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         if self.key.args.is_some()
             || !(self.local_field_place(receiver) || into_iter)
             || !matches!(iterator.kind(), ty::Param(_) | ty::Alias(..))
-            || !matches!(accumulator.kind(), ty::Param(_))
             || site.type_at(0) != iterator
             || site.type_at(1) != accumulator
             || site.type_at(2) != self.check.expr_ty(callback)
-            || callable.moves != [true, true]
             || !self.check.expr_adjustments(receiver).is_empty()
             || !self.check.expr_adjustments(init).is_empty()
             || !self.check.expr_adjustments(callback).is_empty()
-            || self.expr_local(init).is_none()
-            || self.expr_local(callback).is_none()
             || self.program.types.is_copy(iterator)
         {
             return None;
@@ -1481,11 +1520,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::TypingEnv::post_analysis(tcx, self.id),
             ty::Unnormalized::new_wip(projected),
         ).ok()?;
-        if !matches!(item.kind(), ty::Param(_) | ty::Alias(..)) {
+        if closure {
+            if !matches!(init.kind, E::Tup([]))
+                || !matches!(item.kind(), ty::Tuple(fields) if !fields.is_empty()
+                    && fields.iter().all(|ty| matches!(ty.kind(), ty::Param(_))))
+            {
+                return None;
+            }
+        } else if !matches!(item.kind(), ty::Param(_) | ty::Alias(..)) {
             return None;
         }
         let witness = tcx.mk_args(&[iterator.into(), item.into(), accumulator.into()]);
-        self.fold_witnesses.push(witness);
+        self.method_witnesses.push(("BaIteratorFold", witness));
         self.program.types.witness_declarations.borrow_mut().insert(
             "BaIteratorFold".into(),
             "pub trait BaIteratorFold<A, B> {\n    fn fold(move iter: Self, move init: B, f: (move B, move A) -> B) -> B\n}".into(),
@@ -1494,7 +1540,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             let owner = self.ty(iterator)?;
             let source = self.value(receiver)?;
             let init = self.value(init)?;
-            let f = self.expr(callback)?;
+            let f = if closure {
+                self.tuple_fold_literal(callback, item)?
+            } else {
+                self.expr(callback)?
+            };
             Ok(format!("BaIteratorFold.fold<{owner}>(move {source}, move {init}, {f})"))
         })())
     }
@@ -1514,6 +1564,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         }
         let receiver_ty = self.check.expr_ty(receiver);
+        if matches!(receiver_ty.peel_refs().kind(), ty::Param(_))
+            && let Some(item) = crate::types::extend_once_argument(self.tcx, &self.check, method, args)
+        {
+            return Some(self.extend_once(e, receiver, item));
+        }
         if let [init, callback] = args
             && self.iterator_method(e, "fold")
             && let Some(code) = self.forward_fold(e, receiver, init, callback)

@@ -2582,6 +2582,76 @@ impl<'tcx> Lower<'_, 'tcx> {
         )))
     }
 
+    // A synchronous unit fold can reborrow disjoint tuple fields. The
+    // aliases already denote their original places. Require a complete
+    // transfer of each owned row, with no implicit drops or moved captures.
+    pub(super) fn tuple_fold_body(
+        &self,
+        expr: &'tcx Expr<'tcx>,
+        item: Ty<'tcx>,
+    ) -> Result<&'tcx hir::Body<'tcx>, String> {
+        let E::Closure(closure) = expr.kind else { return Err("fold callback".into()) };
+        let body = self.tcx.hir_body(closure.body);
+        let [acc, row] = body.params else { return Err("fold arguments".into()) };
+        let PatKind::Tuple(fields, rest) = row.pat.kind else { return Err("fold row".into()) };
+        if self.check.pat_ty(row.pat) != item
+            || rest.as_opt_usize().is_some()
+            || !matches!(acc.pat.kind, PatKind::Tuple([], _) | PatKind::Wild)
+        {
+            return Err("fold tuple pattern".into());
+        }
+        let mut pending = HashSet::new();
+        for field in fields {
+            let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = field.kind else {
+                return Err("borrowed or discarded row element".into());
+            };
+            pending.insert(key);
+        }
+        let mut targets = HashSet::new();
+        for capture in self.tcx.closure_captures(closure.def_id) {
+            let key = capture.get_root_variable();
+            let reborrow = matches!(
+                capture.info.capture_kind,
+                ty::UpvarCapture::ByRef(ty::BorrowKind::Mutable | ty::BorrowKind::UniqueImmutable)
+            );
+            if !reborrow || !matches!(capture.place.base_ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                || !self.aliases.contains_key(&key)
+                || !self.bindings.contains_key(&key)
+            {
+                return Err("unproven mutable fold capture".into());
+            }
+            targets.insert(key);
+        }
+        let E::Block(block, _) = body.value.kind else { return Err("fold block".into()) };
+        let statements = block.stmts.iter().map(|stmt| match stmt.kind {
+            StmtKind::Semi(e) | StmtKind::Expr(e) => Ok(e),
+            _ => Err("fold statement"),
+        });
+        for call in statements.chain(block.expr.map(Ok)) {
+            let call = call?;
+            let E::MethodCall(_, receiver, args, _) = call.kind else {
+                return Err("fold operation".into());
+            };
+            let method = self.check.type_dependent_def_id(call.hir_id).ok_or("fold method")?;
+            let field = crate::types::extend_once_argument(self.tcx, &self.check, method, args)
+                .ok_or("unproven fold extension")?;
+            if !targets.contains(&self.expr_local(receiver).ok_or("fold receiver")?)
+                || !pending.remove(&self.expr_local(field).ok_or("fold field")?)
+            {
+                return Err("fold transfer".into());
+            }
+        }
+        if !pending.is_empty() {
+            return Err("incomplete fold transfer".into());
+        }
+        Ok(body)
+    }
+
+    pub(super) fn tuple_fold_literal(&mut self, expr: &'tcx Expr<'tcx>, item: Ty<'tcx>) -> Code {
+        let body = self.tuple_fold_body(expr, item)?;
+        self.closure_literal_body(expr, body, Some(&[true, true]), false, true)
+    }
+
     fn closure_literal_shape(&mut self, expr: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>, bare: bool) -> Code {
         let E::Closure(closure) = expr.kind else {
             return Err("function value is not a closure".into());
@@ -2649,6 +2719,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("unsupported closure capture".into());
             }
         }
+        self.closure_literal_body(expr, body, expected_moves, bare, false)
+    }
+
+    fn closure_literal_body(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        body: &'tcx hir::Body<'tcx>,
+        expected_moves: Option<&[bool]>,
+        bare: bool,
+        tuple_fold: bool,
+    ) -> Code {
         let ty::Closure(_, parts) = self.check.expr_ty(expr).kind() else {
             return Err("function value type".into());
         };
@@ -2688,7 +2769,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                     param_index,
                     expr.hir_id.local_id.as_u32()
                 );
-                if let Err(error) = self.bind_pattern(param.pat, &parameter, &mut prologue) {
+                if tuple_fold && param_index == 1 {
+                    let pat = self.tuple_binding(param.pat, false)?;
+                    prologue.push(format!("let {pat} = move {parameter}"));
+                } else if let Err(error) = self.bind_pattern(param.pat, &parameter, &mut prologue) {
                     self.bindings = outer;
                     return Err(error);
                 }
@@ -12968,11 +13052,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(tr) = dynamic(ty) {
             return self.dispatch(tr, id, &all, false);
         }
-        let extend = name == "extend"
-            && tcx.trait_of_assoc(id).is_some_and(|tr| {
-                tcx.item_name(tr).as_str() == "Extend"
-                    && tcx.crate_name(tr.krate).as_str() == "core"
-            });
+        let extend = args.len() == 1 && crate::types::extend_method(tcx, id);
         if extend
             && let [source] = args
             && let ty::Adt(def, params) = ty.kind()
@@ -13064,6 +13144,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             let Some(place) = self.exclusive_place(receiver, &mut pre)? else {
                 return Err("extend receiver".into());
             };
+            // Extending a global Vec<T> with one owned scalar is one push.
+            // Exclude Vec<T>: Extend<&T> and user-defined source constructors.
+            if let ty::Adt(_, params) = recv_ty.kind()
+                && self.program.types.global_allocator(params)
+                && element.is_primitive() && !wide_int(element)
+                && self.check.node_args(e.hir_id).type_at(1) == element
+                && let Some(item) = crate::types::extend_once_argument(tcx, &self.check, id, args)
+                && self.expr_local(item).is_some()
+                && self.check.expr_ty(item) == element
+            {
+                pre.push(format!("{place}.push({})", self.value(item)?));
+                return Ok(block(&pre));
+            }
             let n = e.hir_id.local_id.as_u32();
             let binder = self.unique_local(format!("baItem{n}"));
             let mut item = binder.clone();

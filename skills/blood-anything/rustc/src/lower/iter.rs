@@ -5048,6 +5048,59 @@ impl<'tcx> Lower<'_, 'tcx> {
         ))
     }
 
+    // A specialization can use next only when rustc selects the default
+    // fold. Use a private copy so advancing it cannot mutate the caller.
+    fn default_tuple_fold(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let iterator = self.check.expr_ty(receiver);
+        if !matches!(iterator.kind(), ty::Adt(def, _) if def.did().is_local())
+            || !self.program.types.is_copy(iterator)
+            || self.expr_local(receiver).is_none()
+            || !self.check.expr_adjustments(receiver).is_empty()
+        {
+            return Ok(None);
+        }
+        let E::Closure(closure) = callback.kind else { return Ok(None) };
+        let [_, row] = self.tcx.hir_body(closure.body).params else { return Ok(None) };
+        let item = self.check.pat_ty(row.pat);
+        if !matches!(item.kind(), ty::Tuple(fields) if !fields.is_empty()
+            && fields.iter().all(|t| t.is_primitive() && !wide_int(t)))
+            || self.tuple_fold_body(callback, item).is_err()
+        {
+            return Ok(None);
+        }
+        let fold = self.check.type_dependent_def_id(expr.hir_id).ok_or("fold method")?;
+        let site = self.check.node_args(expr.hir_id);
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let selected = ty::Instance::try_resolve(self.tcx, env, fold, site).ok().flatten();
+        if site.type_at(0) != iterator || selected.is_none_or(|instance| instance.def_id() != fold) {
+            return Err("unproven default fold".into());
+        }
+        let next = self.tcx.lang_items().get(crate::LangItem::IteratorNext)
+            .ok_or("missing iterator next")?;
+        let (target, types) = self.resolved(next, self.tcx.mk_args(&[iterator.into()]));
+        if !target.is_local() || track_caller(self.tcx, target) {
+            return Err("unsupported next".into());
+        }
+        let suffix = expr.hir_id.local_id.as_u32();
+        let cursor = self.unique_local(format!("baIterator{suffix}"));
+        let binder = self.unique_local(format!("baItem{suffix}"));
+        let mut setup = vec![format!(
+            "let {cursor}: {} = {}", self.ty(iterator)?, self.value(receiver)?
+        )];
+        let key = self.call_key(target, types)?;
+        let next = self.invoke_instantiated(
+            key, &[receiver], None, Some(types), Some(&[&cursor]), None,
+        )?;
+        let update = self.iterator_callback(callback, &["()", &binder], &mut setup)?;
+        setup.push(Self::opaque_loop(&next, &binder, &[update]));
+        Ok(Some(block(&setup)))
+    }
+
     pub(super) fn reduce(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -5080,6 +5133,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(value);
         }
         if let Some(value) = self.wide_inclusive_range_product(e, recv, name, args)? {
+            return Ok(value);
+        }
+        if let ("fold", [init, callback]) = (name, args)
+            && self.key.args.is_some()
+            && self.iterator_method(e, "fold")
+            && matches!(init.kind, E::Tup([]))
+            && let Some(value) = self.default_tuple_fold(e, recv, callback)?
+        {
             return Ok(value);
         }
         let n = e.hir_id.local_id.as_u32();

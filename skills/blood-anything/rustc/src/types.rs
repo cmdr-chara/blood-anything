@@ -520,6 +520,49 @@ pub fn result_parts<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, 
     None
 }
 
+// Resolve public exports from the Iterator lang item's defining module tree.
+// This includes reexports and imports under another name at the call site.
+fn iter_export(tcx: TyCtxt<'_>, name: &str) -> Option<DefId> {
+    let root = tcx.lang_items().iterator_trait()?.krate.as_def_id();
+    if root.is_local() {
+        return None;
+    }
+    let export = |module, name: &str| {
+        tcx.module_children(module)
+            .iter()
+            .find(|child| child.ident.name.as_str() == name)
+            .and_then(|child| child.res.opt_def_id())
+    };
+    export(export(root, "iter")?, name)
+}
+
+pub(crate) fn extend_method(tcx: TyCtxt<'_>, method: DefId) -> bool {
+    let Some(owner) = tcx.trait_of_assoc(method) else { return false };
+    // Extend has a single required method. Its provided methods (including
+    // extend_one) are distinct operations with potentially different effects.
+    !owner.is_local()
+        && !tcx.defaultness(method).has_value()
+        && Some(owner) == iter_export(tcx, "Extend")
+}
+
+// A wrapper returning Once<T> may still run arbitrary code before returning.
+pub(crate) fn extend_once_argument<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &ty::TypeckResults<'tcx>,
+    method: DefId,
+    args: &'tcx [hir::Expr<'tcx>],
+) -> Option<&'tcx hir::Expr<'tcx>> {
+    let [source] = args else { return None };
+    let hir::ExprKind::Call(fun, [item]) = source.kind else { return None };
+    let ty::FnDef(ctor, _) = *check.expr_ty(fun).kind() else { return None };
+    (matches!(fun.kind, hir::ExprKind::Path(_))
+        && check.expr_adjustments(source).is_empty()
+        && check.expr_adjustments(item).is_empty()
+        && extend_method(tcx, method)
+        && iter_export(tcx, "once")? == ctor)
+        .then_some(item)
+}
+
 // Definition paths keep traits that share a name distinct.
 pub fn trait_name(tcx: TyCtxt<'_>, id: DefId) -> String {
     let path = tcx.def_path_str(id).replace("::", "_");

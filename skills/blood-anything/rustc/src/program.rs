@@ -1531,7 +1531,9 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         if let ty::Param(param) = ty.peel_refs().kind() {
                             self.comparisons.insert(param.index);
                         }
-                    } else {
+                    } else if crate::types::extend_once_argument(self.tcx, self.check, method, args)
+                        .is_none()
+                    {
                         self.record(ty, tr);
                     }
                     if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
@@ -7511,12 +7513,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     // independent lengths that can specialize the same function.
     let mut depths = vec![0usize; ids.len()];
     let mut cursor = 0;
-    // Blood cannot declare a generic method on an iterator witness.
-    // Carry the full fold substitution through the same edges as rustc traits.
+    // Blood cannot declare a generic method on a witness. Carry its
+    // substitution through the same edges as rustc traits.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Witness {
         Trait(DefId),
-        Fold,
+        Method(&'static str),
     }
     type Requirement<'tcx> = (Witness, ty::GenericArgsRef<'tcx>);
     let mut seed_map: HashMap<Key, Vec<Requirement<'_>>> = HashMap::new();
@@ -7627,7 +7629,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             lower.propagation_key_edges.borrow().clone();
         let seeds = seed_map.entry(id).or_default();
         seeds.extend(propagated_refs.into_iter().map(|r| (Witness::Trait(r.def_id), r.args)));
-        seeds.extend(lower.fold_witnesses.into_iter().map(|args| (Witness::Fold, args)));
+        seeds.extend(
+            lower.method_witnesses.into_iter().map(|(name, args)| (Witness::Method(name), args)),
+        );
         for (target, args) in propagation_edges {
             edge_list.push((id, Key::original(target), args));
         }
@@ -7751,6 +7755,18 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 continue;
             };
             for (kind, requirement) in callee_requirements {
+                // Ordering checks record the generic definition even when
+                // the call selected a concrete body. Only that body decides
+                // how the method is dispatched at this substitution.
+                if matches!(kind, Witness::Method(_))
+                    && !args.has_non_region_param()
+                    && program.functions[caller].calls.iter().any(|call| {
+                        call.target.id == callee.id
+                            && call.target.args == Some(tcx.erase_and_anonymize_regions(*args))
+                    })
+                {
+                    continue;
+                }
                 let instantiated = ty::EarlyBinder::bind(tcx, requirement)
                     .instantiate(tcx, args)
                     .skip_normalization();
@@ -7837,8 +7853,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             // resolved against the concrete implementations of the program.
             if !self_ty.has_non_region_param() {
                 // A concrete call must use the selected Rust body. There is
-                // no blanket Blood fold implementation for arbitrary types.
-                if kind == Witness::Fold {
+                // no blanket Blood method implementation for arbitrary types.
+                if matches!(kind, Witness::Method(_)) {
                     unwritable.insert(*key);
                 }
                 continue;
@@ -7862,7 +7878,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 .is_some_and(|name| heads.iter().any(|head| head == name));
             let (mut bound, parameterized) = match kind {
                 Witness::Trait(tr) => (trait_name(tcx, tr), encodes_trait_type_parameters(tcx, tr)),
-                Witness::Fold => ("BaIteratorFold".to_string(), true),
+                Witness::Method(name) => (name.to_string(), true),
             };
             // An iterator extension can refer to its inherited Item. The
             // blanket impl is selected in Rust, but the extracted default
