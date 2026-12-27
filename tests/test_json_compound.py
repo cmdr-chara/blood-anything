@@ -21,7 +21,7 @@ CASES = [
     ("StructVariant", "struct_variant", '"T", 0u32, "V", ', "_7"),
 ]
 
-ORACLE = r"""
+RUST_SINK = r"""
 use serde::Serializer;
 use std::io::{self, Write};
 
@@ -40,7 +40,9 @@ impl Write for Sink {
     }
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
+"""
 
+ORACLE = RUST_SINK + r"""
 fn main() {
     for fail_at in 0..=14 {
         let mut sink = Sink { fail_at, ..Default::default() };
@@ -63,7 +65,7 @@ fn main() {
 }
 """
 
-BLOOD = r"""namespace baport
+BLOOD_SINK = r"""namespace baport
 
 struct Sink { bytes: Vec<u8>, calls: u64, fail_at: u64 }
 
@@ -85,6 +87,9 @@ fn checkError(e: Error) -> bool {
     }, _ => false }
 }
 
+"""
+
+BLOOD = BLOOD_SINK + r"""
 struct FieldProvider {}
 
 impl BaLoan_Ext_serde__Serialize__serialize_MapKeySerializer<str, Serializer<Sink, CompactFormatter>, Error> for FieldProvider {

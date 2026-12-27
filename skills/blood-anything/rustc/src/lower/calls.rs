@@ -9210,6 +9210,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let [value] = args
+            && self.itoa_format(e, receiver)
+            && (self.itoa_new(receiver)
+                || self.expr_local(receiver).is_some_and(|key| self.itoa_buffers.contains(&key)))
+        {
+            return self.decimal_text(value);
+        }
         let function = &self.program.functions[&self.key];
         if let Some(read) = self.program.types.optional_rc_member(self.check.raw, e) {
             let slot = format!("{}.{}", self.expr(read.base)?, read.name);
