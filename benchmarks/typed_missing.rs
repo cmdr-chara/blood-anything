@@ -2518,8 +2518,9 @@ pub fn image() {
         println!("    fn min_value() -> {ty} {{ {min} }}");
         println!("}}");
         println!("impl BaTrait_num_traits_NumCast for {ty} {{");
-        println!("    fn from_f64(move arg0: f64) -> Option<{ty}> {{ if arg0 < 0.0f64 {{ Option<{ty}>.None }} else {{ Option<{ty}>.Some(arg0.to_{ty}()) }} }}");
-        println!("    fn from_i32(move arg0: i32) -> Option<{ty}> {{ if arg0 < 0 || arg0 > {max_i32} {{ Option<{ty}>.None }} else {{ Option<{ty}>.Some(arg0.to_{ty}()) }} }}");
+        let limit = max.split_once('u').unwrap().0.parse::<u128>().unwrap() + 1;
+        println!("    fn baNumCastFromF64(arg0: f64) -> Option<{ty}> {{ if arg0 > -1.0f64 && arg0 < {limit}.0f64 {{ Option<{ty}>.Some(arg0.to_{ty}()) }} else {{ Option<{ty}>.None }} }}");
+        println!("    fn baNumCastFromI32(arg0: i32) -> Option<{ty}> {{ if arg0 < 0 || arg0 > {max_i32} {{ Option<{ty}>.None }} else {{ Option<{ty}>.Some(arg0.to_{ty}()) }} }}");
         println!("}}");
         if ty != "u8" && ty != "u16" {
             println!("impl BaTrait_num_traits_Zero for {ty} {{ fn is_zero(arg0: {ty}) -> bool {{ arg0 == 0{ty} }}");
@@ -2530,11 +2531,11 @@ pub fn image() {
     for ty in ["f32", "f64"] {
         println!("impl BaTrait_num_traits_NumCast for {ty} {{");
         if ty == "f64" {
-            println!("    fn from_f64(move arg0: f64) -> Option<f64> {{ Option<f64>.Some(arg0) }}");
+            println!("    fn baNumCastFromF64(arg0: f64) -> Option<f64> {{ Option<f64>.Some(arg0) }}");
         } else {
-            println!("    fn from_f64(move arg0: f64) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
+            println!("    fn baNumCastFromF64(arg0: f64) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
         }
-        println!("    fn from_i32(move arg0: i32) -> Option<{ty}> {{ Option<{ty}>.Some(arg0.to_{ty}()) }}");
+        println!("    fn baNumCastFromI32(arg0: i32) -> Option<{ty}> {{ Option<{ty}>.Some(arg0.to_{ty}()) }}");
         println!("}}");
         println!("impl BaTrait_num_traits_Zero for {ty} {{ fn is_zero(arg0: {ty}) -> bool {{ arg0 == 0.0{ty} }}");
         println!("    fn zero() -> {ty} {{ 0.0{ty} }}");
@@ -4770,6 +4771,7 @@ impl BaTrait_read_private_Sealed for MissingStrRead {
 @derive(Copy)
 pub struct WideProbe { }
 impl BaTrait_serde_de_Visitor<(u64, u64)> for WideProbe {
+    fn expecting(arg0: Self) -> str { "a wide integer" }
     fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_str_error__Error(move arg0: Self, arg1: str) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }

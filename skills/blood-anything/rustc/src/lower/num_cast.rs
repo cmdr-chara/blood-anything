@@ -5,13 +5,25 @@ use crate::types::{trait_includes, trait_name};
 // The primitive ToPrimitive implementations and NumCast::from are in
 // num-traits 0.2.19 src/cast.rs. Check rustc's source fingerprint as well
 // as the path: a different dependency can export the same trait name.
+
+fn canonical_path(tcx: TyCtxt<'_>, id: DefId, expected: &[&str]) -> bool {
+    let names: Vec<_> = tcx
+        .def_path(id)
+        .data
+        .iter()
+        .filter_map(|part| part.data.get_opt_name())
+        .map(|name| name.as_str().to_owned())
+        .collect();
+    names == expected
+}
+
 fn num_cast_method(tcx: TyCtxt<'_>, method: DefId) -> bool {
     if method.is_local()
         || tcx
             .opt_item_name(method)
             .is_none_or(|name| name.as_str() != "from")
         || tcx.crate_name(method.krate).as_str() != "num_traits"
-        || tcx.def_path_str(method) != "num_traits::NumCast::from"
+        || !canonical_path(tcx, method, &["cast", "NumCast", "from"])
     {
         return false;
     }
@@ -28,6 +40,38 @@ fn verified_cast_source(tcx: TyCtxt<'_>, method: DefId) -> bool {
         "md5=f1413f80ce59fae1ad21a217017e52b2"
             | "sha256=d2c9337163c3d594a701bfce21aec56571625fa0117f970f14fd82dcc4504bf6"
     )
+}
+
+fn num_cast_free(tcx: TyCtxt<'_>, function: DefId) -> bool {
+    if function.is_local()
+        || tcx.crate_name(function.krate).as_str() != "num_traits"
+        || !canonical_path(tcx, function, &["cast", "cast"])
+    {
+        return false;
+    }
+    verified_cast_source(tcx, function)
+}
+
+// `num::cast` is a re-exported free function whose whole semantics is the
+// NumCast::from call in its body. Recover that trait method from rustc MIR
+// instead of assuming a particular re-export path in the caller crate.
+pub(crate) fn num_cast_free_method(tcx: TyCtxt<'_>, function: DefId) -> Option<DefId> {
+    if !num_cast_free(tcx, function) || !tcx.is_mir_available(function) {
+        return None;
+    }
+    let body = tcx.optimized_mir(function);
+    for data in body.basic_blocks.iter() {
+        let rustc_middle::mir::TerminatorKind::Call { func, .. } = &data.terminator().kind else {
+            continue;
+        };
+        let ty::FnDef(method, _) = *func.ty(&body.local_decls, tcx).kind() else {
+            continue;
+        };
+        if num_cast_method(tcx, method) {
+            return Some(method);
+        }
+    }
+    None
 }
 
 fn numeric(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
@@ -102,8 +146,10 @@ pub(crate) fn num_cast_impl<'tcx>(
     let (from, to) = match operation.name.as_str() {
         "baToF64" if to_f64_method(tcx, operation.method) => (channel, tcx.types.f64),
         "baNumCastToI32" => (channel, tcx.types.i32),
+        "baNumCastToUsize" => (channel, tcx.types.usize),
         "baNumCastToF32" => (channel, tcx.types.f32),
         "baNumCastFromI32" => (tcx.types.i32, channel),
+        "baNumCastFromUsize" => (tcx.types.usize, channel),
         "baNumCastFromF32" => (tcx.types.f32, channel),
         "baNumCastFromF64" => (tcx.types.f64, channel),
         _ => return None,
@@ -147,11 +193,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         value: &'tcx Expr<'tcx>,
     ) -> Option<Code> {
         let tcx = self.tcx;
-        if args.len() != 2 || !num_cast_method(tcx, method) {
+        if args.len() != 2 {
             return None;
         }
-        let to = args[0].as_type()?;
-        let from = args[1].as_type()?;
+        let (method, to, from) = if num_cast_method(tcx, method) {
+            (method, args[0].as_type()?, args[1].as_type()?)
+        } else {
+            (num_cast_free_method(tcx, method)?, args[1].as_type()?, args[0].as_type()?)
+        };
         if self.check.expr_ty(value) != from || !self.check.expr_adjustments(value).is_empty() {
             return None;
         }
@@ -169,8 +218,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             (from, "baNumCastToI32", "Self", "i32")
         } else if to == tcx.types.f32 {
             (from, "baNumCastToF32", "Self", "f32")
+        } else if to == tcx.types.usize && numeric(tcx, to) {
+            (from, "baNumCastToUsize", "Self", "u64")
         } else if from == tcx.types.i32 {
             (to, "baNumCastFromI32", "i32", "Self")
+        } else if from == tcx.types.usize && numeric(tcx, from) {
+            (to, "baNumCastFromUsize", "u64", "Self")
         } else if from == tcx.types.f32 {
             (to, "baNumCastFromF32", "f32", "Self")
         } else if from == tcx.types.f64 {
@@ -192,25 +245,41 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Option<Code> {
         let tcx = self.tcx;
         let f = &self.program.functions[&self.key];
-        let &(Some(owner), ref parameter) = f.nested_projections.get(&channel)? else {
-            return None;
-        };
+        let conversion_trait = tcx.trait_of_assoc(method)?;
+        let (owner, parameter) =
+            if let Some(&(Some(owner), ref parameter)) = f.nested_projections.get(&channel) {
+                (owner, parameter.clone())
+            } else if let ty::Param(_) = channel.kind() {
+                if !self.trait_bound_proven(conversion_trait, channel) {
+                    return None;
+                }
+                (conversion_trait, self.ty(channel).ok()?)
+            } else {
+                return None;
+            };
         // Never substitute a numeric cast for a user-defined conversion.
-        let implementations = self.program.types.all_trait_impls.get(&owner)?;
-        if implementations.is_empty()
-            || !trait_includes(tcx, owner, tcx.trait_of_assoc(method)?)
-            || implementations.iter().any(|&imp| {
-                !numeric(
-                    tcx,
-                    tcx.type_of(imp).instantiate_identity().skip_normalization(),
-                )
-            })
+        let implementations = self.program.types.all_trait_impls.get(&owner);
+        if !trait_includes(tcx, owner, conversion_trait)
             || tcx
                 .associated_items(owner)
                 .in_definition_order()
                 .any(|item| item.name().as_str() == name)
         {
             return Some(Err("unsupported channel conversion".into()));
+        }
+        if let Some(implementations) = implementations {
+            if implementations.is_empty()
+                || implementations.iter().any(|&imp| {
+                    !numeric(
+                        tcx,
+                        tcx.type_of(imp).instantiate_identity().skip_normalization(),
+                    )
+                })
+            {
+                return Some(Err("unsupported channel conversion".into()));
+            }
+        } else if owner.is_local() {
+            return None;
         }
         let result = format!("Option<{output}>");
         self.operations.push(Operation {

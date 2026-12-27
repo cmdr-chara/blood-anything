@@ -956,10 +956,12 @@ fn forwards_input_slice<'tcx>(
 }
 
 // Both the bound scan and the operator lowering must agree on which
-// Option<&H> payloads may be represented by value in Blood.
+// Option<&H> payloads may be represented by value in Blood. The Rust
+// reference itself is Copy even when H is not, but the flattened value
+// representation is only available for the Copy instantiations admitted by
+// the generated Blood signature, so no separate rustc Copy proof is needed.
 pub(crate) fn option_ref_copy_param<'tcx>(
     tcx: TyCtxt<'tcx>,
-    owner: DefId,
     ty: Ty<'tcx>,
 ) -> Option<Ty<'tcx>> {
     let ty::Adt(def, args) = ty.kind() else {
@@ -968,7 +970,6 @@ pub(crate) fn option_ref_copy_param<'tcx>(
     if tcx.is_lang_item(def.did(), crate::LangItem::Option)
         && let ty::Ref(_, inner, hir::Mutability::Not) = *args.type_at(0).kind()
         && matches!(inner.kind(), ty::Param(_))
-        && tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, owner), inner)
     {
         return Some(inner);
     }
@@ -1621,7 +1622,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         let map_cursor = self.tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did())
                             && match name.as_str() {
                                 "iter" | "keys" | "values" | "into_values" | "insert" | "remove"
-                                | "get" | "contains_key" | "get_key_value" | "remove_entry" => owner.is_none(),
+                                | "entry" | "get" | "contains_key" | "get_key_value" | "remove_entry" => owner.is_none(),
                                 "into_iter" => owner.is_some_and(|tr| {
                                     self.tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tr)
                                 }),
@@ -1709,7 +1710,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     };
                     if self.tcx.is_lang_item(tr, crate::LangItem::PartialEq)
                         && ty == self.check.expr_ty(right)
-                        && let Some(inner) = option_ref_copy_param(self.tcx, self.owner, ty)
+                        && let Some(inner) = option_ref_copy_param(self.tcx, ty)
                     {
                         self.record(inner, tr);
                     } else if self.tcx.is_lang_item(tr, crate::LangItem::PartialEq)
@@ -1797,6 +1798,17 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         && let Some(fmt) = lower_hex_fmt(self.tcx)
                     {
                         self.forward_edges(fmt, self.tcx.mk_args(&[ty.into()]), false);
+                    }
+                    if let Some(conversion) = crate::lower::num_cast_free_method(self.tcx, method)
+                        && let Some(tr) = self.tcx.trait_of_assoc(conversion)
+                        && args.skip_binder().len() == 2
+                    {
+                        if let Some(input) = args.skip_binder()[0].as_type() {
+                            self.record(input, tr);
+                        }
+                        if let Some(output) = args.skip_binder()[1].as_type() {
+                            self.record(output, tr);
+                        }
                     }
                     if let Some(tr) = self.tcx.trait_of_assoc(method)
                         && let Some(self_ty) =
@@ -3085,6 +3097,12 @@ impl<'tcx> Function<'tcx> {
                     inputs.get(index).is_some_and(|(mode, _)| *mode == "mut ")
                 })
             });
+        let display_adapter = self.display_fmt && operation.result == "str";
+        let arity_matches = if display_adapter {
+            self.params.len() == operation.arg_count + 1
+        } else {
+            self.params.len() == operation.arg_count
+        };
         self.todo.is_none()
             && !self.erased_borrows
             && self.output_constructor.is_none()
@@ -3094,7 +3112,7 @@ impl<'tcx> Function<'tcx> {
             && self.static_object.is_none()
             && self.shared_operation.is_none()
             && self.effects.needs.is_empty()
-            && self.params.len() == operation.arg_count
+            && arity_matches
             && error_matches
             && mutable_compatible
     }
@@ -9776,10 +9794,19 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 let mut byte_prologues = Vec::new();
                 let mut byte_writebacks = Vec::new();
                 let operation_inputs = operation_input_parts(&operation.declaration);
+                let display_adapter = function.display_fmt && operation.result == "str";
                 for (index, (param, ty)) in function.params.iter().enumerate() {
+                    if display_adapter && index == 1 {
+                        continue;
+                    }
+                    let operation_index = if display_adapter && index > 1 {
+                        index - 1
+                    } else {
+                        index
+                    };
                     let operation_input = operation_inputs
                         .as_ref()
-                        .and_then(|inputs| inputs.get(index));
+                        .and_then(|inputs| inputs.get(operation_index));
                     let operation_move = operation_input.is_some_and(|(mode, _)| *mode == "move ");
                     let operation_mut = operation_input.is_some_and(|(mode, _)| *mode == "mut ");
                     let mode = if operation_mut || function.effects.mutable.contains(&index) {

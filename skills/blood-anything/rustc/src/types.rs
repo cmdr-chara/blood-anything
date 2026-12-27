@@ -85,6 +85,8 @@ pub fn std_iter_adaptor(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<&'static str> {
     match tcx.def_path_str(def.did()).as_str() {
         "std::iter::Cycle" | "core::iter::Cycle" => Some("cycle"),
         "std::iter::Fuse" | "core::iter::Fuse" => Some("fuse"),
+        "std::iter::Peekable" | "core::iter::Peekable" => Some("peekable"),
+        "std::iter::Rev" | "core::iter::Rev" => Some("rev"),
         "std::iter::Enumerate" | "core::iter::Enumerate" => Some("enumerate"),
         "std::iter::Skip" | "core::iter::Skip" => Some("skip"),
         "std::iter::Take" | "core::iter::Take" => Some("take"),
@@ -94,6 +96,35 @@ pub fn std_iter_adaptor(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<&'static str> {
 
 pub fn is_std_iter_fuse(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
     std_iter_adaptor(tcx, ty) == Some("fuse")
+}
+
+pub fn is_std_iter_peekable(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
+    std_iter_adaptor(tcx, ty) == Some("peekable")
+}
+
+// These standard adapters all define `Item` as the inner iterator's item.
+// rustc keeps the nested projection rigid in generic code, so reduce exactly
+// this identity when recomputing an aggregate's hidden layout parameter.
+pub(crate) fn reduce_std_iter_adapter_item_projection<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    mut part: Ty<'tcx>,
+) -> Ty<'tcx> {
+    while let ty::Alias(_, alias) = part.kind()
+        && let ty::AliasTyKind::Projection {
+            def_id: projection_item,
+        } = alias.kind
+        && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, projection_item)
+        && let adapter = alias.args.type_at(0)
+        && let ty::Adt(_, adapter_args) = adapter.kind()
+        && matches!(
+            std_iter_adaptor(tcx, adapter),
+            Some("cycle" | "fuse" | "peekable" | "rev" | "skip" | "take")
+        )
+    {
+        let inner = adapter_args.type_at(0);
+        part = Ty::new_projection(tcx, ty::IsRigid::No, projection_item, [inner]);
+    }
+    part
 }
 
 // IntoIterator requires `IntoIter: Iterator<Item = Self::Item>`. Rustc keeps
@@ -2450,31 +2481,9 @@ impl<'tcx> Types<'tcx> {
             return self.blood(projected);
         }
 
-        // These std iterator adapters expose exactly the inner iterator's
-        // Item. Rustc keeps the nested projection rigid in a generic body,
-        // but the impl is structural; forwarding it preserves the type.
-        if let ty::Alias(_, alias) = ty.kind()
-            && let ty::AliasTyKind::Projection {
-                def_id: projection_item,
-            } = alias.kind
-            && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, projection_item)
-            && let ty::Adt(def, adapter_args) = alias.args.type_at(0).kind()
-        {
-            let id = def.did();
-            let identity_adapter = tcx.crate_name(id.krate).as_str() == "core"
-                && matches!(
-                    tcx.def_path_str(id).as_str(),
-                    "std::iter::Cycle"
-                        | "std::iter::Fuse"
-                        | "std::iter::Rev"
-                        | "std::iter::Skip"
-                        | "std::iter::Take"
-                );
-            if identity_adapter {
-                let inner = adapter_args.type_at(0);
-                let forwarded = Ty::new_projection(tcx, ty::IsRigid::No, projection_item, [inner]);
-                return self.blood(forwarded);
-            }
+        let forwarded = reduce_std_iter_adapter_item_projection(tcx, ty);
+        if forwarded != ty {
+            return self.blood(forwarded);
         }
         let revealed = reveal_local_iterator(tcx, ty);
         if revealed != ty {
@@ -2726,9 +2735,12 @@ impl<'tcx> Types<'tcx> {
                         }
                     }
                     for projection in self.adt_projection_fields(def.did()) {
-                        let mut projected = ty::EarlyBinder::bind(tcx, projection)
-                            .instantiate(tcx, args)
-                            .skip_normalization();
+                        let mut projected = reduce_std_iter_adapter_item_projection(
+                            tcx,
+                            ty::EarlyBinder::bind(tcx, projection)
+                                .instantiate(tcx, args)
+                                .skip_normalization(),
+                        );
                         if !projected.has_non_region_param() {
                             projected = tcx
                                 .try_normalize_erasing_regions(
@@ -3363,11 +3375,17 @@ impl<'tcx> Types<'tcx> {
         let ty::Adt(def, args) = ty.peel_refs().kind() else {
             return false;
         };
-        if !def.did().is_local() || !self.tcx.is_lang_item(owner, crate::LangItem::Iterator) {
+        if !self.tcx.is_lang_item(owner, crate::LangItem::Iterator) {
             return false;
         }
         self.adt_projection_fields(def.did()).into_iter().any(|field| {
-            let ty::Alias(_, alias) = field.kind() else {
+            let part = reduce_std_iter_adapter_item_projection(
+                self.tcx,
+                ty::EarlyBinder::bind(self.tcx, field)
+                    .instantiate(self.tcx, args)
+                    .skip_normalization(),
+            );
+            let ty::Alias(_, alias) = part.kind() else {
                 return false;
             };
             let ty::Param(p) = alias.args.type_at(0).kind() else {
@@ -3375,35 +3393,23 @@ impl<'tcx> Types<'tcx> {
             };
             matches!(alias.kind, ty::AliasTyKind::Projection { def_id }
                 if self.tcx.parent(def_id) == owner)
-                && matches!(args.type_at(p.index as usize).kind(), ty::Param(p) if p.index == index)
+                && p.index == index
         })
     }
 
     fn adt_projection_fields_at(&self, id: DefId, depth: u32) -> Vec<Ty<'tcx>> {
         let tcx = self.tcx;
+        // Only projections on an aggregate's own type parameters can affect
+        // its generic layout. Concrete field graphs can be large and cyclic.
+        if !tcx.generics_of(id).own_params.iter().any(|p| {
+            matches!(p.kind, ty::GenericParamDefKind::Type { .. })
+        }) {
+            return Vec::new();
+        }
         let def = tcx.adt_def(id);
         let mut result: Vec<Ty<'tcx>> = Vec::new();
         let collect = |part: Ty<'tcx>, result: &mut Vec<Ty<'tcx>>| {
-            let mut part = part;
-            while let ty::Alias(_, alias) = part.kind()
-                && let ty::AliasTyKind::Projection {
-                    def_id: projection_item,
-                } = alias.kind
-                && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, projection_item)
-                && let ty::Adt(adapter_def, adapter_args) = alias.args.type_at(0).kind()
-                && tcx.crate_name(adapter_def.did().krate).as_str() == "core"
-                && matches!(
-                    tcx.def_path_str(adapter_def.did()).as_str(),
-                    "std::iter::Cycle"
-                        | "std::iter::Fuse"
-                        | "std::iter::Rev"
-                        | "std::iter::Skip"
-                        | "std::iter::Take"
-                )
-            {
-                let inner = adapter_args.type_at(0);
-                part = Ty::new_projection(tcx, ty::IsRigid::No, projection_item, [inner]);
-            }
+            let part = reduce_std_iter_adapter_item_projection(tcx, part);
             let ty::Alias(_, alias) = part.kind() else {
                 return;
             };
@@ -3431,9 +3437,10 @@ impl<'tcx> Types<'tcx> {
             for part in ty.walk().filter_map(|arg| arg.as_type()) {
                 collect(part, &mut result);
                 if depth < 8
+                    && part.has_non_region_param()
                     && let ty::Adt(inner_def, args) = part.kind()
                     && inner_def.did() != id
-                    && inner_def.did().is_local()
+                    && (inner_def.did().is_local() || is_std_iter_peekable(tcx, part))
                 {
                     for projection in self.adt_projection_fields_at(inner_def.did(), depth + 1) {
                         let instantiated = ty::EarlyBinder::bind(tcx, projection)

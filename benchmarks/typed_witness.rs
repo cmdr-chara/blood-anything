@@ -351,6 +351,7 @@ fn seq_probe_ref(mode: u8, mut seq: SeqRefDeserializer) -> std.Result<u64, Error
 @derive(Copy)
 pub struct SeqProbe { mode: u8 }
 impl BaTrait_serde_de_Visitor<u64> for SeqProbe {
+    fn expecting(arg0: Self) -> str { "a sequence probe" }
     fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<u64, Error> { if arg1 { .Err(seq_probe_error("invalid type: boolean `true`, expected a sequence probe")) } else { .Err(seq_probe_error("invalid type: boolean `false`, expected a sequence probe")) } }
     fn visit_seq_value__de__SeqDeserializer(move arg0: Self, mut arg1: SeqDeserializer) -> std.Result<u64, Error> { seq_probe_owned(arg0.mode, mut arg1) }
     fn visit_seq_value__de__SeqRefDeserializer____(move arg0: Self, mut arg1: SeqRefDeserializer) -> std.Result<u64, Error> { seq_probe_ref(arg0.mode, mut arg1) }
@@ -379,6 +380,7 @@ impl BaTrait_serde_de_Visitor<u64> for SeqProbe {
 @derive(Copy)
 pub struct WitnessProbe { }
 impl BaTrait_serde_de_Visitor<u64> for WitnessProbe {
+    fn expecting(arg0: Self) -> str { "a probe" }
     fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<u64, Error> { if arg1 { .Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: boolean `true`, expected a probe" }, 0, 0)) } else { .Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: boolean `false`, expected a probe" }, 0, 0)) } }
     fn visit_seq_value__de__SeqDeserializer(move arg0: Self, mut arg1: SeqDeserializer) -> std.Result<u64, Error> { .Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: sequence, expected a probe" }, 0, 0)) }
     fn visit_seq_value__de__SeqRefDeserializer____(move arg0: Self, mut arg1: SeqRefDeserializer) -> std.Result<u64, Error> { .Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: sequence, expected a probe" }, 0, 0)) }

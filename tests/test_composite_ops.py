@@ -451,6 +451,5 @@ test "direct generic map dispatches payload equality" {
         self.assertIn("blocked by Host_eq", todos["unavailable"])
         for name in ("nested", "custom_option", "custom_filter"):
             self.assertIsNone(todos[name], name)
-        for name in ("unknown", "borrowed"):
-            with self.subTest(name=name):
-                self.assertIn("overloaded binary operation", todos[name])
+        self.assertIn("overloaded binary operation", todos["unknown"])
+        self.assertIsNone(todos["borrowed"])

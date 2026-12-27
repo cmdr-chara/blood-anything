@@ -134,7 +134,9 @@ def witnesses(port):
         yield f"impl {name}<u32> for Probe {{"
         for method in methods.strip().splitlines():
             result = ".Ok(99)"
-            if re.search(r"fn deserialize_{1,2}value__Value\(", method):
+            if "fn expecting(" in method:
+                result = '"variant"'
+            elif re.search(r"fn deserialize_{1,2}value__Value\(", method):
                 result = ".Ok(41)"
             elif "fn visit_enum_value__de__Enum" in method:
                 result = """

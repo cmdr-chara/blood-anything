@@ -1,6 +1,38 @@
 use super::*;
 
 impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
+
+    // Structural form of an infallible formatting-protocol method, whether it
+    // is the trait declaration or the concrete implementation selected by
+    // dispatch. Region parameters are erased here; only the value ABI matters.
+    pub(super) fn fmt_protocol_shape(&self, method: DefId) -> bool {
+        let tcx = self.tcx();
+        if tcx.def_kind(method) != hir::def::DefKind::AssocFn {
+            return false;
+        }
+        let sig = tcx.instantiate_bound_regions_with_erased(
+            tcx.fn_sig(method)
+                .instantiate_identity()
+                .skip_normalization(),
+        );
+        let inputs = sig.inputs();
+        if inputs.len() != 2
+            || !matches!(inputs[0].kind(), ty::Ref(_, _, hir::Mutability::Not))
+            || !matches!(inputs[1].kind(), ty::Ref(_, formatter, hir::Mutability::Mut)
+                if matches!(formatter.kind(), ty::Adt(def, _)
+                    if matches!(tcx.def_path_str(def.did()).as_str(),
+                        "core::fmt::Formatter" | "std::fmt::Formatter")))
+        {
+            return false;
+        }
+        let Some((ok, error)) = crate::types::result_parts(tcx, sig.output()) else {
+            return false;
+        };
+        ok.is_unit()
+            && matches!(error.kind(), ty::Adt(def, _)
+                if matches!(tcx.def_path_str(def.did()).as_str(),
+                    "core::fmt::Error" | "std::fmt::Error"))
+    }
     // Choose a unique method by the formatting protocol. The subsequent
     // dataflow check verifies the exact method selected by Display.
     fn fmt_protocol_method(&self, trait_id: DefId) -> Option<DefId> {
@@ -17,9 +49,27 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         methods.next().is_none().then_some(method)
     }
 
-    fn fmt_signature(&self, method: DefId) -> Option<DefId> {
+    pub(super) fn fmt_signature(&self, method: DefId) -> Option<DefId> {
         let tcx = self.tcx();
-        if tcx.generics_of(method).count() != 1 {
+        let owner = tcx.trait_of_assoc(method)?;
+        let owner_data = tcx.generics_of(owner);
+        if owner_data
+            .own_params
+            .iter()
+            .filter(|param| matches!(param.kind, ty::GenericParamDefKind::Type { .. }))
+            .count()
+            != 1
+            || owner_data
+                .own_params
+                .iter()
+                .any(|param| matches!(param.kind, ty::GenericParamDefKind::Const { .. }))
+            || tcx.generics_of(method).own_params.iter().any(|param| {
+                matches!(
+                    param.kind,
+                    ty::GenericParamDefKind::Type { .. } | ty::GenericParamDefKind::Const { .. }
+                )
+            })
+        {
             return None;
         }
         let sig = tcx.instantiate_bound_regions_with_erased(
@@ -71,7 +121,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         let method = self
             .fmt_protocol_method(trait_id)
             .ok_or("fmt protocol method")?;
-        let env = ty::TypingEnv::fully_monomorphized();
+        let env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
         ty::Instance::try_resolve(
             self.tcx(),
             env,
@@ -315,7 +365,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     // discriminant can select a branch or a delegated Display impl. The
     // resulting text is the exact byte content that would have been appended
     // to the string formatter.
-    fn eval_single_write_fmt(
+    pub(super) fn eval_single_write_fmt(
         &mut self,
         instance: ty::Instance<'tcx>,
         receiver: &MirValue<'tcx>,

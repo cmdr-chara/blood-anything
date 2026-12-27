@@ -152,9 +152,46 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
-    // `PartialOrd::partial_cmp` on scalars and text. The result is exact for every
-    // input including NaN: the final None is the unordered case for floats
-    // and unreachable for totally ordered types, matching Rust bit for bit.
+    fn partial_ordering_expression(
+        left: &str,
+        ty: Ty<'tcx>,
+        right: &str,
+        output: &str,
+        ordering: &str,
+        equal_tail: String,
+    ) -> Code {
+        let ty = ty.peel_refs();
+        if let ty::Tuple(fields) = ty.kind() {
+            let mut rest = equal_tail;
+            for index in (0..fields.len()).rev() {
+                let member = if fields.len() == 1 { "field0".into() } else { index.to_string() };
+                rest = Self::partial_ordering_expression(
+                    &format!("({left}).{member}"),
+                    fields[index],
+                    &format!("({right}).{member}"),
+                    output,
+                    ordering,
+                    rest,
+                )?;
+            }
+            return Ok(rest);
+        }
+        let scalar = (ty.is_integral() && !wide_int(ty))
+            || ty.is_char()
+            || ty.is_bool()
+            || ty.is_floating_point()
+            || ty.is_str();
+        if !scalar {
+            return Err("unsupported partial ordering operands".into());
+        }
+        Ok(format!(
+            "if {left} < {right} {{ {output}.Some({ordering}.Less) }} else if {left} > {right} {{ {output}.Some({ordering}.Greater) }} else if {left} == {right} {{ {equal_tail} }} else {{ {output}.None }}"
+        ))
+    }
+
+    // `PartialOrd::partial_cmp` on scalars, text and tuples composed of those
+    // values. Tuple ordering is lexicographic; the chained scalar tests also
+    // preserve the exact short-circuiting unordered case for NaN.
     pub(super) fn partial_ordered_pair(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -162,31 +199,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         right: &'tcx Expr<'tcx>,
     ) -> Code {
         let ty = self.check.expr_ty(left).peel_refs();
-        if !(ty.is_integral()
-            || ty.is_char()
-            || ty.is_bool()
-            || ty.is_floating_point()
-            || ty.is_str())
-            || self.check.expr_ty(right).peel_refs() != ty
-        {
+        if self.check.expr_ty(right).peel_refs() != ty {
             return Err("unsupported partial ordering operands".into());
         }
-        let mapped = self.ty(ty)?;
         let output_ty = self.check.expr_ty(e);
         let ty::Adt(_, output_args) = output_ty.kind() else {
             return Err("partial ordering output".into());
         };
         let ordering = self.ty(output_args.type_at(0))?;
         let output = self.ty(output_ty)?;
+        let mapped = self.ty(ty)?;
         let suffix = e.hir_id.local_id.as_u32();
         let x = self.unique_local(format!("baPleft{suffix}"));
         let y = self.unique_local(format!("baPright{suffix}"));
+        let equal = format!("{output}.Some({ordering}.Equal)");
+        let comparison = Self::partial_ordering_expression(&x, ty, &y, &output, &ordering, equal)?;
         Ok(block(&[
             format!("let {x}: {mapped} = {}", self.expr(left)?),
             format!("let {y}: {mapped} = {}", self.expr(right)?),
-            format!(
-                "if {x} < {y} {{ {output}.Some({ordering}.Less) }} else if {x} > {y} {{ {output}.Some({ordering}.Greater) }} else if {x} == {y} {{ {output}.Some({ordering}.Equal) }} else {{ {output}.None }}"
-            ),
+            comparison,
         ]))
     }
 
@@ -2952,9 +2983,33 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.expr(value);
         }
         if let ty::FnDef(id, generic_args) = *self.check.expr_ty(value).kind() {
+            let mut id = id;
+            let mut fn_args = generic_args.skip_binder();
+            if let Some(tr) = self.tcx.trait_of_assoc(id)
+                && self.tcx.opt_associated_item(id).is_some_and(|item| !item.is_method())
+                && !track_caller(self.tcx, id)
+            {
+                if let Some(result) = self.static_trait_function_value(
+                    value, tr, id, fn_args, expected_moves,
+                ) {
+                    return result;
+                }
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                if let Ok(Some(instance)) = ty::Instance::try_resolve(self.tcx, env, id, fn_args)
+                    && matches!(instance.def, ty::InstanceKind::Item(_))
+                    && instance.def_id().is_local()
+                    && instance.def_id() != id
+                    && self.tcx.generics_of(instance.def_id()).count() == 0
+                    && !instance.args.has_non_region_param()
+                    && !instance.args.has_escaping_bound_vars()
+                {
+                    id = instance.def_id();
+                    fn_args = instance.args;
+                }
+            }
             if id.is_local()
                 && matches!(self.tcx.def_kind(id), DefKind::Ctor(..))
-                && generic_args.skip_binder().is_empty()
+                && fn_args.is_empty()
                 && matches!(value.kind, E::Path(_))
             {
                 let sig = normalized_signature(self.tcx, Key::original(id))?;
@@ -2978,7 +3033,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let sig = self
                     .tcx
                     .fn_sig(id)
-                    .instantiate(self.tcx, generic_args.skip_binder())
+                    .instantiate(self.tcx, fn_args)
                     .skip_binder();
                 if let [input] = sig.inputs() {
                     let input = self.ty(*input)?;
@@ -2998,7 +3053,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let sig = self
                     .tcx
                     .fn_sig(id)
-                    .instantiate(self.tcx, generic_args.skip_binder())
+                    .instantiate(self.tcx, fn_args)
                     .skip_binder();
                 let [left_ty, right_ty] = sig.inputs() else {
                     return Err("unsupported function callback".into());
@@ -3023,8 +3078,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ok_or("unsupported function callback")?;
             if !id.is_local()
                 || function.todo.is_some()
-                || generic_args
-                    .skip_binder()
+                || fn_args
                     .iter()
                     .any(|arg| arg.as_region().is_none())
                 || !function.effects.mutable.is_empty()
@@ -7864,13 +7918,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.state_default(e, id, types, args);
         }
-        let original = self.program.functions.get(&Key::original(target));
         let can_inline = if target.is_local() {
             matches!(fun.kind, E::Path(_)) && args.len() == 2
-                && crate::types::dynamic(self.check.expr_ty_adjusted(&args[1])).is_some()
-                && original.is_none_or(|f| f.todo.is_some())
+                && self.inline_dynamic_argument(target, &args[1])
         } else {
-            original.is_none()
+            !self.program.functions.contains_key(&Key::original(target))
         };
         if can_inline
             && let Some(code) =
@@ -7879,6 +7931,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(code);
         }
         self.invoke_at(e, target, types, &args.iter().collect::<Vec<_>>())
+    }
+
+    // The shared operation trait is available on a generic caller. A
+    // specialization must instead resolve the actual implementation before
+    // erasing the borrow to a trait object.
+    fn inline_dynamic_argument(&self, target: DefId, arg: &'tcx Expr<'tcx>) -> bool {
+        crate::types::dynamic(self.check.expr_ty_adjusted(arg)).is_some()
+            && self.program.functions.get(&Key::original(target)).is_none_or(|f| {
+                f.todo.is_some() || (f.shared_operation.is_some() && self.key.args.is_some())
+            })
     }
 
     fn static_caller_location(&self, span: rustc_span::Span) -> Code {
@@ -12556,6 +12618,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(code);
         }
         if args.is_empty()
+            && let Some(code) = self.peekable_peek_observer(receiver, id, name)
+        {
+            return code;
+        }
+        if args.is_empty()
             && matches!(name, "is" | "is_some" | "is_none" | "copied")
             && let Some(code) = self.static_any(e, receiver, id, name)?
         {
@@ -13621,6 +13688,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
         if self.program.functions.contains_key(&Key::original(target)) || target.is_local() {
+            if target.is_local()
+                && all.len() == 2
+                && self.inline_dynamic_argument(target, all[1])
+                && let Some(code) = self.inline_mir_call(target, types, e, &all)?
+            {
+                return Ok(code);
+            }
             return self.invoke_at(e, target, types, &all);
         }
         if ty.is_floating_point()
@@ -14627,9 +14701,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.crate_name(id.krate).as_str() == "alloc"
             && tcx.trait_of_assoc(id).is_none()
             && let [item] = args
-            && let Some((slot, init)) = self.optional_initializer(receiver)
         {
-            return self.optional_vec_push(slot, init, item);
+            if let Some((map, key)) = self.tree_entry_map_place(receiver)? {
+                return self.edit_tree_entry(receiver, map, key, args);
+            }
+            if let Some((slot, init)) = self.optional_initializer(receiver) {
+                return self.optional_vec_push(slot, init, item);
+            }
         }
         if name == "drain"
             && is(sym::Vec)
@@ -17142,6 +17220,140 @@ let {mapped}: {output_text} = {value}
         Ok(block(&lines))
     }
 
+    // Accept only the standard BTreeMap entry methods.
+    fn tree_entry_map_place(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> Result<Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)>, String> {
+        let E::MethodCall(or_seg, entry_call, [], _) = receiver.kind else {
+            return Ok(None);
+        };
+        if or_seg.ident.as_str() != "or_default" {
+            return Ok(None);
+        }
+        let Some(or_id) = self.check.type_dependent_def_id(receiver.hir_id) else {
+            return Ok(None);
+        };
+        if !matches!(self.tcx.crate_name(or_id.krate).as_str(), "std" | "alloc")
+            || self.tcx.trait_of_assoc(or_id).is_some()
+        {
+            return Ok(None);
+        }
+        let E::MethodCall(entry_seg, map_receiver, [key], _) = entry_call.kind else {
+            return Ok(None);
+        };
+        if entry_seg.ident.as_str() != "entry" {
+            return Ok(None);
+        }
+        let Some(entry_id) = self.check.type_dependent_def_id(entry_call.hir_id) else {
+            return Ok(None);
+        };
+        if !matches!(self.tcx.crate_name(entry_id.krate).as_str(), "std" | "alloc")
+            || self.tcx.trait_of_assoc(entry_id).is_some()
+        {
+            return Ok(None);
+        }
+        let map_ty = self.check.expr_ty(map_receiver).peel_refs();
+        if !self.program.types.tree_map(map_ty) {
+            return Ok(None);
+        }
+        Ok(Some((map_receiver, key)))
+    }
+
+    // Both consumers have an inert empty default. Insert it before evaluating
+    // any arguments to push or insert, including those that can return early.
+    fn edit_tree_entry(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        map_receiver: &'tcx Expr<'tcx>,
+        outer_key: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        let container = self.check.expr_ty(receiver).peel_refs();
+        let ty::Adt(def, params) = container.kind() else {
+            return Err("map entry container".into());
+        };
+        let outer_ty = self.check.expr_ty(map_receiver).peel_refs();
+        let ty::Adt(_, outer_params) = outer_ty.kind() else {
+            return Err("map entry edit receiver".into());
+        };
+        let outer_key_ty = outer_params.type_at(0);
+        let outer_value_ty = outer_params.type_at(1);
+        if outer_value_ty != container
+            || !self.blood_ordered(outer_key_ty)
+            || wide_int(outer_key_ty)
+            || !self.program.types.is_copy(outer_key_ty)
+            || !self.program.types.snapshot_cloneable_data(container)
+        {
+            return Err("map entry edit requires ordered snapshot data".into());
+        }
+        let mut lines = Vec::new();
+        let Some(place) = self.exclusive_place(map_receiver, &mut lines)? else {
+            return Err("map entry edit receiver".into());
+        };
+        let outer_key_blood = self.ty(outer_key_ty)?;
+        let inner_blood = self.ty(container)?;
+        let suffix = receiver.hir_id.local_id.as_u32();
+        let ok = self.unique_local(format!("baOuterKey{suffix}"));
+        let at = self.unique_local(format!("baOuterAt{suffix}"));
+        let empty = self.unique_local(format!("baOuterEmpty{suffix}"));
+        lines.push(format!("let {ok}: {outer_key_blood} = {}", self.expr(outer_key)?));
+        lines.push(format!("let {at}: u64 = 0"));
+        lines.push(format!(
+            "while {at} < {place}.len() && {place}[{at}].0 < {ok} {{ {at} = {at} + 1 }}"
+        ));
+        lines.push(format!(
+            "if !({at} < {place}.len() && {place}[{at}].0 == {ok}) {{
+    let {empty}: {inner_blood} = []
+    match (try {place}.insert({at}, ({ok}, {empty}))) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}
+}}"
+        ));
+        let cur = self.unique_local(format!("baInnerContainer{suffix}"));
+        let result = if self.tcx.is_diagnostic_item(sym::Vec, def.did()) && let [item] = args {
+            let element = self.ty(params.type_at(0))?;
+            let value = self.unique_local(format!("baInnerItem{suffix}"));
+            lines.push(format!("let {value}: {element} = {}", self.expr(item)?));
+            lines.push(format!("let {cur}: {inner_blood} = ({place}[{at}].1).clone()"));
+            lines.push(format!("{cur}.push({value})"));
+            "()".to_owned()
+        } else if self.program.types.tree_map(container) && args.len() == 2 {
+            let key = params.type_at(0);
+            if !self.blood_ordered(key) || wide_int(key) {
+                return Err("map entry edit requires ordered snapshot data".into());
+            }
+            let key_blood = self.ty(key)?;
+            let value_blood = self.ty(params.type_at(1))?;
+            let ik = self.unique_local(format!("baInnerKey{suffix}"));
+            let iv = self.unique_local(format!("baInnerValue{suffix}"));
+            let iat = self.unique_local(format!("baInnerAt{suffix}"));
+            let old = self.unique_local(format!("baInnerOld{suffix}"));
+            let pair = self.unique_local(format!("baInnerPair{suffix}"));
+            lines.push(format!("let {ik}: {key_blood} = {}", self.expr(&args[0])?));
+            lines.push(format!("let {iv}: {value_blood} = {}", self.expr(&args[1])?));
+            lines.push(format!("let {cur}: {inner_blood} = ({place}[{at}].1).clone()"));
+            lines.push(format!("let {iat}: u64 = 0"));
+            lines.push(format!(
+                "while {iat} < {cur}.len() && {cur}[{iat}].0 < {ik} {{ {iat} = {iat} + 1 }}"
+            ));
+            lines.push(format!("let {old} = Option<{value_blood}>.None"));
+            lines.push(format!(
+                "if {iat} < {cur}.len() && {cur}[{iat}].0 == {ik} {{
+    let {pair} = match (try {cur}.remove({iat})) {{ .Ok(p) => p, .Err(_) => {{ assert false }} }}
+    {old} = Option<{value_blood}>.Some({pair}.1)
+}}"
+            ));
+            lines.push(format!(
+                "match (try {cur}.insert({iat}, ({ik}, move {iv}))) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}"
+            ));
+            old
+        } else {
+            return Err("unsupported map entry edit".into());
+        };
+        lines.push(format!("{place}[{at}] = ({ok}, {cur})"));
+        lines.push(result);
+        Ok(block(&lines))
+    }
+
     // Keep pairs in ascending key order, as BTreeMap iteration requires.
     pub(super) fn edit_map(
         &mut self,
@@ -17158,6 +17370,11 @@ let {mapped}: {output_text} = {value}
             return Err("map edit receiver".into());
         };
         let (key, value) = (params.type_at(0), params.type_at(1));
+        if name == "insert"
+            && let Some((map_receiver, outer_key)) = self.tree_entry_map_place(receiver)?
+        {
+            return self.edit_tree_entry(receiver, map_receiver, outer_key, args);
+        }
         if name == "append" {
             if map.has_param() || wide_int(key) || !self.program.types.snapshot_cloneable_data(value) {
                 return Err("map append requires inert comparisons and drops".into());

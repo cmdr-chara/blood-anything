@@ -938,8 +938,8 @@ impl baport.BaTrait_num_traits_Bounded for u8 {
     fn min_value() -> u8 { 0u8 }
 }
 impl baport.BaTrait_num_traits_NumCast for u8 {
-    fn from_f64(move arg0: f64) -> Option<u8> { if arg0 <= -1.0f64 || arg0 >= 256.0f64 { Option<u8>.None } else { Option<u8>.Some(arg0.to_u8()) } }
-    fn from_i32(move arg0: i32) -> Option<u8> { if arg0 < 0 || arg0 > 255 { Option<u8>.None } else { Option<u8>.Some(arg0.to_u8()) } }
+    fn baNumCastFromF64(arg0: f64) -> Option<u8> { if arg0 > -1.0f64 && arg0 < 256.0f64 { Option<u8>.Some(arg0.to_u8()) } else { Option<u8>.None } }
+    fn baNumCastFromI32(arg0: i32) -> Option<u8> { if arg0 < 0 || arg0 > 255 { Option<u8>.None } else { Option<u8>.Some(arg0.to_u8()) } }
 }
 
 test "generic u8 lerp clamps like rust" {

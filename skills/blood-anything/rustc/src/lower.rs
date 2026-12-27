@@ -49,7 +49,7 @@ use hir::{
     Expr, ExprKind as E, LoopSource, MatchSource, Pat, PatExprKind, PatKind, StmtKind, UnOp,
     def::DefKind, def::Res, def_id::DefId,
 };
-pub(crate) use num_cast::num_cast_impl;
+pub(crate) use num_cast::{num_cast_free_method, num_cast_impl};
 use rustc_ast::{AsmMacro, InlineAsmOptions, InlineAsmTemplatePiece, LitIntType, LitKind};
 use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
 use rustc_middle::ty::consts::ConstExt;
@@ -2387,6 +2387,38 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::DropTemps(x) | E::Use(x, _) => self.const_bool(x),
             _ => None,
         }
+    }
+
+    fn reused_snapshot_match_scrutinee(
+        &self,
+        head: &'tcx Expr<'tcx>,
+        arms: &'tcx [hir::Arm<'tcx>],
+    ) -> bool {
+        let E::Path(hir::QPath::Resolved(_, path)) = head.kind else {
+            return false;
+        };
+        let Res::Local(key) = path.res else {
+            return false;
+        };
+        let head_ty = self.check.expr_ty_adjusted(head);
+        if head_ty.is_ref()
+            || self.program.types.is_copy(head_ty)
+            || !self.program.types.snapshot_cloneable_data(head_ty)
+        {
+            return false;
+        }
+        arms.iter().any(|arm| {
+            let mut scan = KeyUseScan {
+                check: &self.check,
+                key,
+                found: false,
+            };
+            intravisit::Visitor::visit_expr(&mut scan, arm.body);
+            if let Some(guard) = arm.guard {
+                intravisit::Visitor::visit_expr(&mut scan, guard);
+            }
+            scan.found
+        })
     }
 
     fn pattern_unused_in_arm(&self, pat: &Pat<'tcx>, arm: &hir::Arm<'tcx>) -> bool {
@@ -6503,7 +6535,7 @@ let {pair} = {value}[{at}].clone()
             return None;
         }
         let method = self.eq_method(self.check.type_dependent_def_id(operator)?)?;
-        if let Some(param) = crate::program::option_ref_copy_param(self.tcx, self.id, ty) {
+        if let Some(param) = crate::program::option_ref_copy_param(self.tcx, ty) {
             let owner = self.bound_trait(method, param)?;
             self.operations.push(Operation {
                 owner,
@@ -10142,6 +10174,9 @@ let {pair} = {value}[{at}].clone()
             }
             Res::Def(hir::def::DefKind::Static { .. }, id) => self.constant(id),
             Res::Def(hir::def::DefKind::ConstParam, id) => self.const_param(id),
+            Res::Def(_, _id) if matches!(self.check.expr_ty(e).kind(), ty::FnDef(..)) => {
+                self.function_value(e, None)
+            }
             Res::Def(_, id) => Err(format!("value {}", self.tcx.def_path_str(id))),
             _ => Err("unresolved value".into()),
         }
@@ -13463,7 +13498,17 @@ let {pair} = {value}[{at}].clone()
                 } else if let Some((_, _, _, subject)) = &loan_match {
                     subject.clone()
                 } else {
-                    self.value(head)?
+                    let code = self.value(head)?;
+                    if self.reused_snapshot_match_scrutinee(head, arms) {
+                        // Matching an owned value moves it in Rust. Snapshot
+                        // data has no destructor or interior mutability, so a
+                        // structural copy preserves that behavior while still
+                        // leaving the original available to fallback arms that
+                        // inspect it after non-moving patterns.
+                        format!("({code}).clone()")
+                    } else {
+                        code
+                    }
                 };
                 if !result
                     && let [guarded, fallback] = arms

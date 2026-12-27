@@ -1144,7 +1144,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Option<Code> {
         let output = self.check.expr_ty(e).peel_refs();
         let adaptor = crate::types::std_iter_adaptor(self.tcx, output)?;
-        if matches!(adaptor, "cycle" | "fuse" | "enumerate") != args.is_empty()
+        if matches!(adaptor, "cycle" | "fuse" | "enumerate" | "peekable") != args.is_empty()
             || matches!(adaptor, "skip" | "take") != (args.len() == 1)
         {
             return None;
@@ -1174,6 +1174,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let body = match adaptor {
             "fuse" => format!("iter: .Some({value})"),
+            "peekable" => format!("iter: {value}, peeked: .None"),
             "enumerate" => format!("iter: {value}, count: 0"),
             "skip" | "take" => {
                 let limit = self.direct_value(&args[0]).ok()?;
@@ -1182,6 +1183,271 @@ impl<'tcx> Lower<'_, 'tcx> {
             _ => return None,
         };
         Some(Ok(format!("{rendered} {{ {body} }}")))
+    }
+
+    // `Peekable<I>` stores at most one remembered item. These operations are
+    // reduced to that representation without exposing Rust's interior
+    // reference from `peek`; the observer composition is handled separately.
+    fn peekable_inner_has_iterator_witness(&self, tr: DefId, inner_raw_ty: Ty<'tcx>) -> bool {
+        let inner_ty = inner_raw_ty.peel_refs();
+        let base = if crate::types::is_std_iter_fuse(self.tcx, inner_ty) {
+            let ty::Adt(_, args) = inner_ty.kind() else {
+                return false;
+            };
+            args.type_at(0).peel_refs()
+        } else {
+            inner_ty
+        };
+        let ty::Param(param) = base.kind() else {
+            return false;
+        };
+        self.program.functions[&self.key]
+            .traits
+            .contains(&(tr, param.index))
+    }
+
+    fn peekable_next_operation(&mut self, tr: DefId, method: DefId) {
+        self.operations.push(Operation {
+            owner: tr,
+            method,
+            name: "next".into(),
+            declaration: "fn next(mut arg0: Self) -> Option<Self_Item>".into(),
+            result: "Option<Self_Item>".into(),
+            arg_count: 1,
+            fallible: false,
+            error_value: false,
+            constant: false,
+            projection: None,
+            method_types: Vec::new(),
+            concrete_witness: false,
+            nested_witness: None,
+            byte_buffer_args: Vec::new(),
+        });
+    }
+
+    fn peekable_next_call(
+        &mut self,
+        tr: DefId,
+        method: DefId,
+        owner_name: &str,
+        place: &str,
+        inner_raw_ty: Ty<'tcx>,
+        serial: u32,
+        result_ty: &str,
+    ) -> String {
+        self.peekable_next_operation(tr, method);
+        let inner_ty = inner_raw_ty.peel_refs();
+        if crate::types::is_std_iter_fuse(self.tcx, inner_ty) {
+            let inner = self.unique_local(format!("baPeekFuseInner{serial}"));
+            let cur = self.unique_local(format!("baPeekFuseCurrent{serial}"));
+            let out = self.unique_local(format!("baPeekFuseOut{serial}"));
+            return format!(
+                "match move {place}.iter.iter {{
+    .Some({inner}) => {{
+        let {cur} = {inner}
+        let {out} = {owner_name}.next(mut {cur})
+        {place}.iter.iter = if {out}.is_some() {{ .Some({cur}) }} else {{ .None }}
+        {out}
+    }},
+    .None => {{
+        {place}.iter.iter = .None
+        {result_ty}.None
+    }}
+}}"
+            );
+        }
+        format!("{owner_name}.next(mut {place}.iter)")
+    }
+
+    fn peekable_size_hint_call(
+        &mut self,
+        tr: DefId,
+        method: DefId,
+        owner_name: &str,
+        place: &str,
+        inner_raw_ty: Ty<'tcx>,
+        serial: u32,
+    ) -> String {
+        self.operations.push(Operation {
+            owner: tr,
+            method,
+            name: "size_hint".into(),
+            declaration: "fn size_hint(arg0: Self) -> (u64, Option<u64>)".into(),
+            result: "(u64, Option<u64>)".into(),
+            arg_count: 1,
+            fallible: false,
+            error_value: false,
+            constant: false,
+            projection: None,
+            method_types: Vec::new(),
+            concrete_witness: false,
+            nested_witness: None,
+            byte_buffer_args: Vec::new(),
+        });
+        let inner_ty = inner_raw_ty.peel_refs();
+        if crate::types::is_std_iter_fuse(self.tcx, inner_ty) {
+            let inner = self.unique_local(format!("baPeekFuseHint{serial}"));
+            return format!(
+                "match {place}.iter.iter {{ .None => (0u64, .Some(0u64)), .Some({inner}) => {owner_name}.size_hint({inner}) }}"
+            );
+        }
+        format!("{owner_name}.size_hint({place}.iter)")
+    }
+
+    fn peekable_iterator_operation(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        tr: DefId,
+        method: DefId,
+        receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Option<Code> {
+        let tcx = self.tcx;
+        if !tcx.is_lang_item(tr, crate::LangItem::Iterator) || !args.is_empty() {
+            return None;
+        }
+        let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+        if !crate::types::is_std_iter_peekable(tcx, receiver_ty) {
+            return None;
+        }
+        let ty::Adt(_, peekable_args) = receiver_ty.kind() else {
+            return None;
+        };
+        let inner_raw_ty = peekable_args.type_at(0);
+        if !matches!(receiver.kind, E::Path(_) | E::Field(..))
+            || !self.peekable_inner_has_iterator_witness(tr, inner_raw_ty)
+        {
+            return None;
+        }
+        let owner_name = trait_name(tcx, tr);
+        let method_name = tcx.item_name(method);
+        let place = self.direct_value(receiver).ok()?;
+        let serial = e.hir_id.local_id.as_u32();
+        match method_name.as_str() {
+            "next" => {
+                let result_ty = self.ty(self.check.expr_ty(e)).ok()?;
+                let call = self.peekable_next_call(tr, method, &owner_name, &place, inner_raw_ty, serial, &result_ty);
+                let stored = self.unique_local(format!("baPeekStored{serial}"));
+                Some(Ok(format!(
+                    "match move {place}.peeked {{
+    .Some({stored}) => {{
+        {place}.peeked = .None
+        {stored}
+    }},
+    .None => {{
+        {place}.peeked = .None
+        {call}
+    }}
+}}"
+                )))
+            }
+            "size_hint" => {
+                let call = self.peekable_size_hint_call(tr, method, &owner_name, &place, inner_raw_ty, serial);
+                let low = self.unique_local(format!("baPeekLow{serial}"));
+                let high = self.unique_local(format!("baPeekHigh{serial}"));
+                let upper = self.unique_local(format!("baPeekUpper{serial}"));
+                let shifted = format!(
+                    "{{
+        let ({low}, {high}): (u64, Option<u64>) = {call}
+        (
+            {low}.saturating_add(1u64),
+            match {high} {{ .Some({upper}) => (try {upper}.checked_add(1u64)).ok(), .None => .None }},
+        )
+    }}"
+                );
+                Some(Ok(format!(
+                    "match {place}.peeked {{
+    .Some(.None) => (0u64, .Some(0u64)),
+    .Some(.Some(_)) => {shifted},
+    .None => {call},
+}}"
+                )))
+            }
+            _ => None,
+        }
+    }
+
+    // `peek().is_some/is_none()` observes only presence. Evaluate the exact
+    // state-fill protocol of `Peekable::peek` without materializing the
+    // interior reference that Blood cannot represent.
+    pub(crate) fn peekable_peek_observer(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        observer_id: DefId,
+        observer: &str,
+    ) -> Option<Code> {
+        if !matches!(observer, "is_some" | "is_none") {
+            return None;
+        }
+        let E::MethodCall(_, peek_receiver, [], _) = receiver.kind else {
+            return None;
+        };
+        let tcx = self.tcx;
+        let peek = self.check.type_dependent_def_id(receiver.hir_id)?;
+        let iterator = tcx.lang_items().iterator_trait()?;
+        if peek.krate != iterator.krate
+            || observer_id.krate != iterator.krate
+            || tcx.trait_of_assoc(peek).is_some()
+            || tcx.trait_of_assoc(observer_id).is_some()
+            || tcx.item_name(peek).as_str() != "peek"
+        {
+            return None;
+        }
+        let peekable_ty = self.check.expr_ty(peek_receiver).peel_refs();
+        if !crate::types::is_std_iter_peekable(tcx, peekable_ty) {
+            return None;
+        }
+        let ty::Adt(_, peekable_args) = peekable_ty.kind() else {
+            return None;
+        };
+        let inner_raw_ty = peekable_args.type_at(0);
+        if !matches!(peek_receiver.kind, E::Path(_) | E::Field(..))
+            || !self.peekable_inner_has_iterator_witness(iterator, inner_raw_ty)
+        {
+            return None;
+        }
+        let next = tcx
+            .associated_items(iterator)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "next")?;
+        let owner_name = trait_name(tcx, iterator);
+        let place = self.direct_value(peek_receiver).ok()?;
+        let serial = receiver.hir_id.local_id.as_u32();
+        let item = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)?;
+        let projected = crate::types::reduce_std_iter_adapter_item_projection(
+            tcx,
+            Ty::new_projection(tcx, ty::IsRigid::No, item, [inner_raw_ty]),
+        );
+        let result_ty = format!("Option<{}>", self.ty(projected).ok()?);
+        let call = self.peekable_next_call(iterator, next.def_id, &owner_name, &place, inner_raw_ty, serial, &result_ty);
+        let stored = self.unique_local(format!("baPeekStored{serial}"));
+        let out = self.unique_local(format!("baPeekOut{serial}"));
+        let present = self.unique_local(format!("baPeekPresent{serial}"));
+        let answer = |value: &str| {
+            if observer == "is_some" {
+                value.to_owned()
+            } else {
+                format!("!{value}")
+            }
+        };
+        Some(Ok(format!(
+            "match move {place}.peeked {{
+    .Some({stored}) => {{
+        let {present} = {stored}.is_some()
+        {place}.peeked = .Some({stored})
+        {}
+    }},
+    .None => {{
+        {place}.peeked = .None
+        let {out} = {call}
+        let {present} = {out}.is_some()
+        {place}.peeked = .Some({out})
+        {}
+    }}
+}}",
+            answer(&present),
+            answer(&present)
+        )))
     }
 
     // std::iter::Fuse is represented structurally as `{ iter: Option<I> }`.
@@ -1198,7 +1464,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &'tcx [Expr<'tcx>],
     ) -> Option<Code> {
         let tcx = self.tcx;
-        if !tcx.is_lang_item(tr, crate::LangItem::Iterator) {
+        let iterator = tcx.lang_items().iterator_trait()?;
+        if tr.krate != iterator.krate || !trait_includes(tcx, tr, iterator) {
             return None;
         }
         let receiver_ty = self.check.expr_ty(receiver).peel_refs();
@@ -1276,11 +1543,14 @@ impl<'tcx> Lower<'_, 'tcx> {
     {setup}{body}
 }}")));
         }
-        if !matches!(
-            method_name.as_str(),
-            "count" | "last" | "next" | "size_hint"
-        ) {
+        if !args.is_empty() {
             return None;
+        }
+        match method_name.as_str() {
+            "count" | "last" | "next" | "size_hint" if tr == iterator => {}
+            "next_back" if tcx.item_name(tr).as_str() == "DoubleEndedIterator" => {}
+            "len" if tcx.item_name(tr).as_str() == "ExactSizeIterator" => {}
+            _ => return None,
         }
         let place = self.direct_value(receiver).ok()?;
         let result_ty = self.ty(self.check.expr_ty(e)).ok()?;
@@ -1288,7 +1558,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         let inner = self.unique_local(format!("baFuseInner{serial}"));
         let mut concrete = None;
         if let ty::Param(param) = inner_ty.kind() {
-            if !self.program.functions[&self.key]
+            if tr != iterator {
+                self.propagated_refs
+                    .borrow_mut()
+                    .push(ty::TraitRef::new(tcx, tr, [inner_raw_ty]));
+            } else if !self.program.functions[&self.key]
                 .traits
                 .contains(&(tr, param.index))
             {
@@ -1364,7 +1638,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     "match move {place}.iter {{ .None => {none}, .Some({inner}) => {call} }}"
                 )))
             }
-            "next" => {
+            "next" | "next_back" => {
                 let call = if let Some((key, name, mutable)) = &concrete {
                     if !mutable {
                         return None;
@@ -1379,8 +1653,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     self.operations.push(Operation {
                         owner: tr,
                         method,
-                        name: "next".into(),
-                        declaration: "fn next(mut arg0: Self) -> Option<Self_Item>".into(),
+                        name: method_name.as_str().into(),
+                        declaration: format!("fn {method_name}(mut arg0: Self) -> Option<Self_Item>"),
                         result: "Option<Self_Item>".into(),
                         arg_count: 1,
                         fallible: false,
@@ -1392,7 +1666,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         nested_witness: None,
                         byte_buffer_args: Vec::new(),
                     });
-                    format!("{owner_name}.next(mut {{value}})")
+                    format!("{owner_name}.{method_name}(mut {{value}})")
                 };
                 let cur = self.unique_local(format!("baFuseCurrent{serial}"));
                 let out = self.unique_local(format!("baFuseOut{serial}"));
@@ -1401,7 +1675,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     "match move {place}.iter {{\n    .None => {{\n        {place}.iter = .None\n        {result_ty}.None\n    }},\n    .Some({inner}) => {{\n        let {cur} = {inner}\n        let {out} = {call}\n        {place}.iter = if {out}.is_some() {{ .Some({cur}) }} else {{ .None }}\n        {out}\n    }}\n}}"
                 )))
             }
-            "size_hint" => {
+            "size_hint" | "len" => {
+                let (result, empty) = if method_name.as_str() == "len" {
+                    ("u64", "0u64")
+                } else {
+                    ("(u64, Option<u64>)", "(0u64, .Some(0u64))")
+                };
                 let call = if let Some((key, name, mutable)) = &concrete {
                     if *mutable {
                         return None;
@@ -1416,9 +1695,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     self.operations.push(Operation {
                         owner: tr,
                         method,
-                        name: "size_hint".into(),
-                        declaration: "fn size_hint(arg0: Self) -> (u64, Option<u64>)".into(),
-                        result: "(u64, Option<u64>)".into(),
+                        name: method_name.as_str().into(),
+                        declaration: format!("fn {method_name}(arg0: Self) -> {result}"),
+                        result: result.into(),
                         arg_count: 1,
                         fallible: false,
                         error_value: false,
@@ -1429,11 +1708,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                         nested_witness: None,
                         byte_buffer_args: Vec::new(),
                     });
-                    format!("{owner_name}.size_hint({{value}})")
+                    format!("{owner_name}.{method_name}({{value}})")
                 };
                 let call = call.replace("{value}", &inner);
                 Some(Ok(format!(
-                    "match {place}.iter {{ .None => (0u64, .Some(0u64)), .Some({inner}) => {call} }}"
+                    "match {place}.iter {{ .None => {empty}, .Some({inner}) => {call} }}"
                 )))
             }
             _ => None,
@@ -1637,10 +1916,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
                 && matches!(
                     self.tcx.item_name(method).as_str(),
-                    "cycle" | "fuse" | "enumerate" | "skip" | "take"
+                    "cycle" | "fuse" | "enumerate" | "skip" | "take" | "peekable"
                 )
                 && let Some(code) = self.iterator_constructor(e, receiver, args)
             {
+                return Some(code);
+            }
+            if let Some(code) = self.peekable_iterator_operation(e, tr, method, receiver, args) {
                 return Some(code);
             }
             if let Some(code) = self.fuse_iterator_operation(e, tr, method, receiver, args) {
@@ -1818,6 +2100,70 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .contains(&name)
                 .then_some((name, bound.trait_ref))
         })
+    }
+
+    // A static trait method used as a function value has the same virtual
+    // meaning as calling it once on the closure input. Restrict this to an
+    // exact caller-visible bound so the generated witness is the one Rust
+    // selected; concrete or inferred-only implementations stay conservative.
+    pub(super) fn static_trait_function_value(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        tr: DefId,
+        method: DefId,
+        site: ty::GenericArgsRef<'tcx>,
+        expected_moves: Option<&[bool]>,
+    ) -> Option<Code> {
+        let tcx = self.tcx;
+        if tcx.generics_of(method).own_params.iter().any(|param| {
+            matches!(
+                param.kind,
+                ty::GenericParamDefKind::Type { .. } | ty::GenericParamDefKind::Const { .. }
+            )
+        }) {
+            return None;
+        }
+        let implementor = site.first().and_then(|arg| arg.as_type())?;
+        let ty::Param(param) = implementor.kind() else {
+            return None;
+        };
+        let exact_bound = tcx.param_env(self.id).caller_bounds().any(|clause| {
+            clause.as_trait_clause().is_some_and(|bound| {
+                let no_vars = bound.no_bound_vars();
+                no_vars.is_some_and(|bound| {
+                    bound.polarity == ty::ClausePolarity::Positive
+                        && bound.def_id() == tr
+                        && bound.trait_ref.args == site
+                })
+            })
+        });
+        if !exact_bound || !self.program.functions[&self.key].traits.contains(&(tr, param.index)) {
+            return None;
+        }
+        let sig = tcx.instantiate_bound_regions_with_erased(
+            tcx.fn_sig(method).instantiate(tcx, site).skip_normalization(),
+        );
+        if sig.safety().is_unsafe()
+            || sig.inputs().len() != 1
+            || sig.inputs()[0].is_ref()
+            || sig.output().is_ref()
+        {
+            return None;
+        }
+        let consume_input = !sig.inputs()[0].is_ref()
+            && !self.program.types.is_copy(sig.inputs()[0].peel_refs());
+        if expected_moves.is_some_and(|moves| moves != [consume_input]) {
+            return None;
+        }
+        let input = self.ty(sig.inputs()[0]).ok()?;
+        let output = self.ty(sig.output()).ok()?;
+        let mode = if consume_input { "move " } else { "" };
+        Some((|| {
+            let call = self.lower_operation(e, tr, method, &[], false, Some(site), Some("baCallback0"))?;
+            Ok(format!(
+                "{{ ({mode}baCallback0: {input}) -> {output} => {call} }}"
+            ))
+        })())
     }
 
     pub(super) fn call_operation(
