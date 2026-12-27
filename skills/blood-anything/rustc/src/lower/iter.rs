@@ -905,6 +905,66 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(result) = self.standard_inherent_callback(expr, names) {
             return result;
         }
+        // A concrete `Into::into` item selected through the standard blanket
+        // implementation is exactly the unique matching local `From::from`.
+        // Coherence rules out a competing manual Into implementation. The
+        // callback payload is consumed by that conversion, so move it.
+        if let [item] = names
+            && let ty::FnDef(id, into_args) = *self.check.expr_ty(expr).kind()
+            && matches!(expr.kind, E::Path(_))
+            && self
+                .tcx
+                .trait_of_assoc(id)
+                .is_some_and(|owner| self.tcx.is_diagnostic_item(sym::Into, owner))
+        {
+            let into_args = into_args.skip_binder();
+            if into_args.len() == 2 {
+                let source = self.tcx.erase_and_anonymize_regions(into_args.type_at(0));
+                let target = self.tcx.erase_and_anonymize_regions(into_args.type_at(1));
+                if source != target && !source.is_ref() && !target.is_ref() {
+                    if let Some(from_trait) = self.tcx.get_diagnostic_item(sym::From) {
+                        let mut matches = Vec::new();
+                        for imp in self.tcx.all_impls(from_trait) {
+                            let tref = self
+                                .tcx
+                                .impl_trait_ref(imp)
+                                .instantiate_identity()
+                                .skip_normalization();
+                            let pair: Vec<_> = tref.args.types().collect();
+                            if tref.has_non_region_param() || pair.len() != 2 {
+                                continue;
+                            }
+                            if self.tcx.erase_and_anonymize_regions(pair[0]) == target
+                                && self.tcx.erase_and_anonymize_regions(pair[1]) == source
+                            {
+                                matches.push(imp);
+                            }
+                        }
+                        if let [imp] = matches.as_slice()
+                            && let Some(method) = self
+                                .tcx
+                                .associated_items(*imp)
+                                .in_definition_order()
+                                .find(|item| item.name().as_str() == "from")
+                            && method.def_id.is_local()
+                        {
+                            let key = Key::original(method.def_id);
+                            let function = self
+                                .program
+                                .functions
+                                .get(&key)
+                                .ok_or("conversion function callback")?;
+                            self.calls.push(Call {
+                                target: key,
+                                handles_error: false,
+                                origins: vec![None],
+                            });
+                            return Ok(format!("{}(move {item})", function.name));
+                        }
+                    }
+                }
+            }
+        }
         let E::Closure(closure) = expr.kind else {
             return Err("iterator callback is not a closure".into());
         };

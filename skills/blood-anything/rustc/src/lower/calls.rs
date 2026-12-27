@@ -1424,7 +1424,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: ty::GenericArgsRef<'tcx>,
     ) -> (DefId, ty::GenericArgsRef<'tcx>) {
         if let Some(tr) = self.tcx.trait_of_assoc(id) {
-            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            let env = if args.has_non_region_param() {
+                ty::TypingEnv::post_analysis(self.tcx, self.id)
+            } else {
+                ty::TypingEnv::fully_monomorphized()
+            };
             if let Ok(Some(instance)) = ty::Instance::try_resolve(self.tcx, env, id, args) {
                 return (instance.def_id(), instance.args);
             }
@@ -1706,8 +1710,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                     })
             }
             ty::Adt(def, params) if def.did().is_local() && !params.is_empty() => {
-                params.iter().all(|p| p.as_type().is_some_and(scalar))
-                    && self.program.types.is_copy(t)
+                let type_params: Vec<_> = params.iter().filter_map(|p| p.as_type()).collect();
+                (!type_params.is_empty()
+                    && type_params.iter().all(|ty| scalar(*ty))
+                    && self.program.types.is_copy(t))
+                    || (type_params.is_empty()
+                        && params.iter().all(|p| p.as_const().is_none())
+                        && args.consts().next().is_none()
+                        && self.program.types.snapshot_cloneable_data(t))
             }
             ty::Adt(def, params) if def.did().is_local() && params.is_empty() => {
                 self.program.types.is_copy(t)
@@ -2220,13 +2230,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             if !capture.place.projections.is_empty() {
                 return Err("unsupported closure capture".into());
             }
+            let capture_ty = self.check.instantiate(capture.place.base_ty);
             let supported = match capture.info.capture_kind {
                 ty::UpvarCapture::ByRef(ty::BorrowKind::Immutable) => {
-                    self.program.types.cloneable_data(capture.place.base_ty)
+                    self.program.types.cloneable_data(capture_ty)
                 }
                 ty::UpvarCapture::ByRef(ty::BorrowKind::Mutable) => {
-                    (capture.place.base_ty.is_primitive() && !wide_int(capture.place.base_ty))
-                        || matches!(capture.place.base_ty.kind(), ty::Param(param)
+                    (capture_ty.is_primitive() && !wide_int(capture_ty))
+                        || matches!(capture_ty.kind(), ty::Param(param)
                             if self.program.functions[&self.key]
                                 .callables
                                 .contains_key(&param.index))
@@ -2244,7 +2255,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ) && self
                         .program
                         .types
-                        .snapshot_cloneable_data(capture.place.base_ty)
+                        .snapshot_cloneable_data(capture_ty)
                 }
                 _ => false,
             };
@@ -4335,7 +4346,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(code);
         }
         let captured = self.capture_invocation(start, code)?;
-        if !captured.starts_with("(try ") {
+        if !self.channel_capture(start) {
             return Ok(captured);
         }
         // Normalize the capture into a plain std.Result value: the channel
@@ -4360,6 +4371,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
+    pub(super) fn channel_capture(&self, start: usize) -> bool {
+        self.calls[start..].last().is_some_and(|call| {
+            let function = &self.program.functions[&call.target];
+            !function.error_value && function.error.is_some()
+        })
+    }
+
     pub(super) fn capture_invocation(&mut self, start: usize, code: String) -> Code {
         let call = self.calls[start..].last_mut().ok_or("non-local Result")?;
         if self.program.functions[&call.target].error_value {
@@ -4367,12 +4385,36 @@ impl<'tcx> Lower<'_, 'tcx> {
             // channel capture is needed or possible.
             return Ok(code);
         }
-        let invocation = code.strip_suffix('?').ok_or("indirect Result")?;
         if self.program.functions[&call.target].error.is_none() {
             return Err("non-Result call".into());
         }
-        call.handles_error = true;
-        Ok(format!("(try {invocation})"))
+        if let Some(invocation) = code.strip_suffix('?') {
+            call.handles_error = true;
+            return Ok(format!("(try {invocation})"));
+        }
+        // A mutable temporary receiver is materialized before the invocation,
+        // so the emitted value is a block whose last statement is the call.
+        // Capture that trailing invocation in place; the receiver setup keeps
+        // Rust's evaluation order and the temporary is still written before
+        // either success or failure is converted to a Result value.
+        if let Some(body) = code
+            .strip_prefix("{\n")
+            .and_then(|text| text.strip_suffix("\n}"))
+            && let Some(split) = body.rfind('\n')
+        {
+            let (prefix, last) = body.split_at(split + 1);
+            let indent = last.len() - last.trim_start().len();
+            if let Some(invocation) = last.trim_start().strip_suffix('?')
+                && !invocation.contains('\n')
+            {
+                call.handles_error = true;
+                return Ok(format!(
+                    "{{\n{prefix}{}(try {invocation})\n}}",
+                    " ".repeat(indent)
+                ));
+            }
+        }
+        Err("indirect Result".into())
     }
 
     fn dispatch(
@@ -4496,7 +4538,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             // the arguments still propagate to the enclosing function.
             if capture {
                 call = self.capture_invocation(start, call)?;
-                if call.starts_with("(try ") {
+                if self.channel_capture(start) {
                     let output = normalized_signature(self.tcx, target)?.output();
                     let result_ty = self.ty(output)?;
                     call = self.normalize_capture(call, result_ty)?;
