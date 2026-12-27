@@ -3665,6 +3665,7 @@ mod pz_audio_guid;
 mod pz_path_filters;
 mod pz_char_patterns;
 mod pz_option_callbacks;
+mod pz_class_names;
 #[path = "pz_worldmap.rs"]
 mod worldmap_probe;
 
@@ -4615,6 +4616,7 @@ fn main() -> std::io::Result<()> {
     pz_path_filters::generate(output)?;
     pz_char_patterns::generate(output)?;
     pz_option_callbacks::generate(output)?;
+    pz_class_names::generate(output)?;
     worldmap_probe::generate(output)?;
     optional_vectors(output)?;
     cached_revision(output)?;

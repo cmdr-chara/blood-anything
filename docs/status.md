@@ -86,6 +86,7 @@ cp benchmarks/pz_text_case.rs "$oracle_dir/src/"
 cp benchmarks/pz_client_spawn.rs "$oracle_dir/src/"
 cp benchmarks/pz_audio_guid.rs "$oracle_dir/src/"
 cp benchmarks/pz_path_filters.rs "$oracle_dir/src/"
+cp benchmarks/pz_class_names.rs "$oracle_dir/src/"
 pz_crates=$(realpath ../pz-rs/crates)
 sed '/^\/\/!/d; s/^use crate::java;/use pz_fs::java;/' "$pz_crates/pz-fs/src/mods.rs" > "$oracle_dir/src/fs_mods.rs"
 cp "$pz_crates/pz-clipper/src/cxxsort.rs" "$oracle_dir/src/clipper64_cxxsort.rs"
@@ -104,6 +105,7 @@ sed -i '1i#[derive(Clone, Debug, Default)]' "$oracle_dir/src/action_events.rs"
 sed -n '/^fn read_internal(/,/^}/p' "$pz_crates/pz-network/src/raknet/connected.rs" > "$oracle_dir/src/read_internal.rs"
 sh benchmarks/pz_char_patterns.sh "$pz_crates" "$oracle_dir/src"
 sh benchmarks/pz_option_callbacks.sh "$pz_crates" "$oracle_dir/src"
+sh benchmarks/pz_class_names.sh "$pz_crates" "$oracle_dir/src"
 for f in bytes util pool path request; do
     sed '/^\/\/!/d' "$pz_crates/pz-pathfind/src/$f.rs" > "$oracle_dir/src/pathfind_$f.rs"
 done
