@@ -54,3 +54,7 @@ sed '/^\/\/!/d' "$audio/riff.rs" > "$out/riff.rs"
     sed -n '/^fn backup_blam(/,/^}/p' "$crates/pz-world/src/streamer.rs"
     sed -n '/^fn finish_journal(/,/^}/p' "$crates/pz-sqlite/src/pager.rs"
 } | sed 's/std::fs::/trace::/g; s/previous.exists()/trace::exists(\&previous)/; s/src.exists()/trace::exists(\&src)/' > "$out/file_operations.rs"
+{
+    sed -n '/^fn io_error(/,/^}/p' "$crates/pz-lua-api/src/bind_misc.rs"
+    sed -n '/^fn process_path(/,/^}/p; /^pub(crate) fn base_file(/,/^}/p' "$crates/pz-characters/src/population/mod.rs"
+} > "$out/display_helpers.rs"

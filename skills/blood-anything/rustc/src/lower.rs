@@ -3602,6 +3602,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if let Some(spec) = spec {
             return self.fmt_push_spec(buf, ty, value, arg, spec, debug, ctors, bound, lines);
         }
+        if ctor == FmtCtor::Display {
+            if ty.ty_adt_def().is_some_and(|def| crate::types::is_io_error(self.tcx, def.did())) {
+                lines.push(format!("{buf}.push(({value}).message.clone())"));
+                return Ok(());
+            }
+            if crate::types::cow_str(self.tcx, ty) {
+                lines.push(format!("{buf}.push(baCowStrRead(({value}).clone()))"));
+                return Ok(());
+            }
+        }
         if debug {
             // Debug text for integers and bool is the Display text, byte for
             // byte. Strings and chars quote and escape exactly; floats use a

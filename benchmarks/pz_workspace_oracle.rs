@@ -3642,6 +3642,7 @@ mod pz_metadata;
 mod pz_reads;
 mod pz_writes;
 mod pz_operations;
+mod pz_display;
 mod pz_slice_ends;
 
 // Extract the private functions from the same checkout as the translation.
@@ -3905,6 +3906,7 @@ fn main() -> std::io::Result<()> {
     pz_geometry::generate(output)?;
     pz_bytes::generate(output)?;
     pz_metadata::generate(output)?;
+    pz_display::generate(output)?;
     pz_slice_ends::generate(output)?;
     optional_vectors(output)?;
     cached_revision(output)?;
