@@ -74,9 +74,8 @@
 #   panic_split_probe.rs hand-shaped: str::split_at out-of-boundary cut — compared
 #                       per-seed against the rustc oracle: exit 101 on the same inputs,
 #                       values bitwise elsewhere (seeds 0-7, run log in the delivery)
-#   text_negative.rs    negative probes: handwritten-PartialEq elements, non-scalar and
-#                       wide elements for reverse/contains, char-pattern find, slice
-#                       split_at — every one must stay TODO
+#   text_negative.rs    reject handwritten equality for contains, verify record
+#                       and wide reversal, char-pattern find and slice split_at
 #   hash_probe.rs       Rust crate verbatim bodies unlocked by HashMap/HashSet support:
 #                       src/string/boyer_moore_search.rs build_bad_char_table/calc_match_shift/
 #                       calc_mismatch_shift/boyer_moore_search; src/string/isomorphism.rs

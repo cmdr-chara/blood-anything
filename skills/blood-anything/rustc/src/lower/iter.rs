@@ -5787,11 +5787,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                         }
                         _ => return Err("iterator key callback".into()),
                     };
-                    let primitive = key_ty.is_integral() && !wide_int(key_ty)
-                        || key_ty.is_bool()
-                        || key_ty.is_char();
-                    let copy_param = matches!(key_ty.kind(), ty::Param(_))
-                        && self.plain_copy_data(key_ty);
+                    // Ordered references forward Ord to their referent. The
+                    // representation stores that referent, so recursively
+                    // prove the peeled key rather than rejecting the outer
+                    // reference constructor.
+                    let peeled_key = key_ty.peel_refs();
+                    let primitive = peeled_key.is_integral() && !wide_int(peeled_key)
+                        || peeled_key.is_bool()
+                        || peeled_key.is_char();
+                    let copy_param = matches!(peeled_key.kind(), ty::Param(_))
+                        && self.plain_copy_data(peeled_key);
                     if !primitive && !copy_param {
                         return Err("iterator key".into());
                     }

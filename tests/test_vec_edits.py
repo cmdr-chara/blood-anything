@@ -277,6 +277,7 @@ test "empty vector past the end" {
         port, _ = self.translate("""
 pub struct Point { pub x: u32, pub values: Vec<u32> }
 pub struct Path { pub points: Vec<Point> }
+pub fn reverse_slice(s: &mut [Point]) { s.reverse(); }
 pub fn flip<T>(v: &mut Vec<T>) { v.reverse(); }
 pub fn reverse_field(seed: u32) -> u32 {
     let mut paths = vec![Path { points: vec![
@@ -297,6 +298,10 @@ pub fn reverse_field(seed: u32) -> u32 {
 """, "reverse_field")
         (port / "reverse.blood").write_text("""namespace baport
 test "generic in-place reversal" {
+    let points: Vec<Point> = [Point { x: 4, values: [1u32] }, Point { x: 7, values: [2u32] }]
+    reverse_slice(mut points)
+    assert points[0].x == 7 && points[0].values[0] == 2
+    assert points[1].x == 4 && points[1].values[0] == 1
     let names: Vec<str> = ["a", "bc", "d"]
     flip<str>(mut names)
     assert names[0] == "d" && names[1] == "bc" && names[2] == "a"
@@ -651,7 +656,6 @@ pub fn split_deref(w: &mut Wrapped) { let _ = w.data.split_off(0); }
 pub fn flip_deref(w: &mut Wrapped) { w.data.reverse(); }
 pub fn take_deref(w: &mut Wrapped) { Vec::swap_remove(&mut w.data, 0); }
 pub fn slot_deref(w: &mut Wrapped) -> Option<u32> { w.slots[0].take() }
-pub fn reverse_slice(s: &mut [Row]) { s.reverse(); }
 pub fn borrowed(v: &mut Vec<&u32>) { v.remove(0); }
 pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(0) }
 """)
@@ -673,7 +677,6 @@ pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(
         self.assertIn("Guard", todos["drop_truncate"])
         self.assertIn("append requires owned data", todos["append_views"])
         self.assertIn("vector edit", todos["borrowed"])
-        self.assertIn("reverse of a non-scalar", todos["reverse_slice"])
         self.assertIn("split_off of borrowed elements", todos["split_views"])
         for name in ("split_deref", "flip_deref", "take_deref", "slot_deref"):
             self.assertIn("overloaded dereference", todos[name])

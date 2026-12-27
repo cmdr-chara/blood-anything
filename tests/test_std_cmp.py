@@ -684,27 +684,23 @@ test "trait parameter result error" {
             self.assertTrue(by_name[name].get("todo"), f"{name} must stay TODO")
 
     def test_text_negative_probes_stay_todo(self):
-        # Forms that must remain TODO: native Blood equality ignores
-        # user impls, so handwritten PartialEq elements cannot use contains; non-scalar and
-        # wide elements are outside the reverse/contains copy gates; char
-        # patterns and slice split_at are different machinery.
+        # A handwritten PartialEq blocks contains. Swaps never compare elements.
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         output = Path(tmp.name) / "neg"
         result = subprocess.run(
-            [*CLI, PROBES / "text_negative.rs", output],
+            [*CLI, PROBES / "text_negative.rs", output, "--verify", "--edges", "--count", "40"],
             capture_output=True,
             text=True,
         )
-        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         report = json.loads((output / "translation.json").read_text())
         todos = {f["name"]: f["todo"] or "" for f in report["functions"]}
         self.assertTrue(todos["contains_handwritten"])
-        self.assertTrue(todos["reverse_struct"])
-        self.assertTrue(todos["reverse_wide"])
-        # find_char translates now: a char pattern is exactly its UTF-8 substring search.
-        self.assertFalse(todos["find_char"])
-        self.assertFalse(todos["split_at_slice"])
+        self.assertCountEqual(report["verified_symbols"], [
+            "reverse_struct", "reverse_wide", "find_char", "split_at_slice",
+        ])
+        self.assertEqual(report["verified_samples"], 160)
 
     def test_missing_map_index_traps(self):
         tmp = tempfile.TemporaryDirectory()
