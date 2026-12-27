@@ -12177,6 +12177,32 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if extend && let [source_arg] = args {
             let recv_ty = ty.peel_refs();
+            if recv_ty
+                .ty_adt_def()
+                .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String))
+            {
+                // String's standard Extend impls accept char or &char. The
+                // instantiated trait argument proves which one rustc selected;
+                // both are the same scalar in Blood and copy per item.
+                let node_args = self.check.node_args(e.hir_id);
+                if node_args.len() < 2 || !node_args.type_at(1).peel_refs().is_char() {
+                    return Err("extend element".into());
+                }
+                let mut setup = Vec::new();
+                let Some(place) = self.exclusive_place(receiver, &mut setup)? else {
+                    return Err("extend receiver".into());
+                };
+                let n = e.hir_id.local_id.as_u32();
+                let binder = self.unique_local(format!("baItem{n}"));
+                let mut item = binder.clone();
+                let mut steps = Vec::new();
+                let (source, _) =
+                    self.pipeline(source_arg, false, &mut setup, &mut steps, &mut item)?;
+                self.seal_positions(&source, &mut steps);
+                steps.push(format!("std.text.push_scalar(mut {place}, {item})"));
+                setup.push(format!("for {binder} in {source} {}", block(&steps)));
+                return Ok(block(&setup));
+            }
             let element = match recv_ty.kind() {
                 ty::Adt(def, args2) if tcx.is_diagnostic_item(sym::Vec, def.did()) => {
                     Some(args2.type_at(0))
