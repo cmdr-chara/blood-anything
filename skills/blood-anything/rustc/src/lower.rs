@@ -8764,6 +8764,37 @@ let {pair} = {value}[{at}].clone()
         Ok(Some(result))
     }
 
+    pub fn rc_loan_body(
+        &mut self,
+        body: &'tcx hir::Body<'tcx>,
+        loan: &crate::types::views::RcLoan,
+    ) -> Code {
+        let owner = &self.program.functions[&self.key].params[0].0;
+        let state = self.unique_local("baState".to_owned());
+        for (site, projection) in &loan.projections {
+            self.expr_substitutions
+                .insert(*site, format!("{state}.{projection}"));
+        }
+        let E::Block(root, _) = body.value.kind else {
+            return Err("expected a scoped Rc loan".into());
+        };
+        let mut lines = self.statement_lines(root)?;
+        if let Some(tail) = root.expr {
+            lines.push(self.expr(tail)?);
+        }
+        let mode = if loan.exclusive {
+            lines.push(format!("{owner} = .Some(move {state})"));
+            "move "
+        } else {
+            ""
+        };
+        let arms = block(&[
+            format!(".Some({state}) => {},", block(&lines)),
+            ".None => { assert false },".into(),
+        ]);
+        Ok(block(&[format!("match {mode}{owner} {arms}")]))
+    }
+
     fn statement_lines(&mut self, b: &'tcx hir::Block<'tcx>) -> Result<Vec<String>, String> {
         // The unsafe keyword itself does not change evaluation. Operations that
         // require unsafe proof still have to lower through an exact or safely
@@ -8815,6 +8846,15 @@ let {pair} = {value}[{at}].clone()
             }
             match stmt.kind {
                 StmtKind::Let(local) => {
+                    // The entry match already acquired this guard.
+                    if self.program.functions[&self.key]
+                        .rc_loan
+                        .as_ref()
+                        .and_then(|loan| loan.guard_stmt)
+                        == Some(stmt.hir_id)
+                    {
+                        continue;
+                    }
                     if let PatKind::Binding(hir::BindingMode::MUT, key, _, None) = local.pat.kind
                         && let Some(init) = local.init
                         && local.els.is_none()
