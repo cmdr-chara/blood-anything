@@ -3988,6 +3988,190 @@ mod json_tokener {
         writeln!(tests, "}}").unwrap();
     }
 
+    fn value_condition(expr: &str, value: &JsonValue, serial: &mut usize) -> String {
+        let n = *serial;
+        *serial += 1;
+        match value {
+            JsonValue::String(text) => format!(
+                "match {expr} {{ .String {{ field0: s{n} }} => s{n} == {}, _ => false }}",
+                blood_string(text)
+            ),
+            JsonValue::Number(text) => format!(
+                "match {expr} {{ .Number {{ field0: s{n} }} => s{n} == {}, _ => false }}",
+                blood_string(text)
+            ),
+            JsonValue::Bool(b) => format!("match {expr} {{ .Bool {{ field0: b{n} }} => b{n} == {b}, _ => false }}"),
+            JsonValue::Null => format!("match {expr} {{ .Null => true, _ => false }}"),
+            JsonValue::Object(object) => format!(
+                "match {expr} {{ .Object {{ field0: o{n} }} => {}, _ => false }}",
+                object_condition(&format!("o{n}"), object, serial)
+            ),
+            JsonValue::Array(values) => {
+                let array = format!("a{n}");
+                let mut parts = vec![format!("{array}.len() == {}", values.len())];
+                for (index, item) in values.iter().enumerate() {
+                    parts.push(value_condition(&format!("{array}[{index}]"), item, serial));
+                }
+                format!(
+                    "match {expr} {{ .Array {{ field0: {array} }} => {}, _ => false }}",
+                    parts.join(" && ")
+                )
+            }
+        }
+    }
+
+    fn object_condition(expr: &str, object: &JsonObject, serial: &mut usize) -> String {
+        let mut parts = vec![format!("{expr}.map.len() == {}", object.map.len())];
+        let mut keys: Vec<_> = object.map.keys().collect();
+        keys.sort();
+        for key in keys {
+            let n = *serial;
+            *serial += 1;
+            let value = object_condition_value(object, key);
+            parts.push(format!(
+                "match (try {expr}.map.get({})) {{ .Ok(v{n}) => {}, .Err(_) => false }}",
+                blood_string(key),
+                value_condition(&format!("v{n}"), value, serial)
+            ));
+        }
+        parts.join(" && ")
+    }
+
+    fn object_condition_value<'a>(object: &'a JsonObject, key: &str) -> &'a JsonValue {
+        &object.map[key]
+    }
+
+    fn direct_case(
+        tests: &mut String,
+        case: usize,
+        method: &str,
+        result_text: &str,
+        src: &str,
+        strict: bool,
+        depth: usize,
+        after: &Tokener,
+    ) {
+        let tokener = Tokener::new(src, strict);
+        let before = blood_tokener(&tokener);
+        writeln!(tests, "test \"JSON {method} direct {case}\" {{").unwrap();
+        writeln!(tests, "    let t = {before}").unwrap();
+        writeln!(
+            tests,
+            "    assert match (try json__Tokener_{method}(mut t, {depth}u64)) {{ {result_text}, _ => false }}"
+        )
+        .unwrap();
+        write_state(tests, after);
+        writeln!(tests, "}}").unwrap();
+    }
+
+    fn object_result(result: &Result<JsonObject, JsonError>) -> String {
+        match result {
+            Ok(object) => {
+                let mut serial = 1000;
+                format!(".Ok(v) => {}", object_condition("v", object, &mut serial))
+            }
+            Err(error) => format!(".Err(e) => e.value.field0 == {:?}", error.0),
+        }
+    }
+
+    fn array_result(result: &Result<Vec<JsonValue>, JsonError>) -> String {
+        match result {
+            Ok(values) => {
+                let mut serial = 2000;
+                let mut parts = vec![format!("v.len() == {}", values.len())];
+                for (index, item) in values.iter().enumerate() {
+                    parts.push(value_condition(&format!("v[{index}]"), item, &mut serial));
+                }
+                format!(".Ok(v) => {}", parts.join(" && "))
+            }
+            Err(error) => format!(".Err(e) => e.value.field0 == {:?}", error.0),
+        }
+    }
+
+    fn value_result(result: &Result<JsonValue, JsonError>) -> String {
+        match result {
+            Ok(value) => {
+                let mut serial = 3000;
+                format!(".Ok(v) => {}", value_condition("v", value, &mut serial))
+            }
+            Err(error) => format!(".Err(e) => e.value.field0 == {:?}", error.0),
+        }
+    }
+
+    pub fn parser_cases() -> String {
+        let mut tests = String::from("namespace ba_pz_text\n");
+        let object_sources = [
+            (0, r#"{"s":"é中😀","n":-42.75e+2,"b":TRUE,"z":null,"o":{"x":'y'},"a":[1,,false,{"u":"😀"}]}"#, false),
+            (1, r#"{"s":"é","a":[true,null,{"x":"y"}]}"#, true),
+            (2, r#"{"a":1,"a":2}"#, false),
+            (3, r#"{"a" 1}"#, false),
+            (4, r#"{a:1;b:2}"#, true),
+            (5, r#"{"a":1,}"#, true),
+            (6, r#"{a:1}"#, true),
+            (7, r#"{"a":1"#, false),
+            (8, r#"{} x"#, true),
+            (9, "{\r\n\"é😀\":\"\\u0041\\n中\"\r\n}", false),
+        ];
+        for (case, src, strict) in object_sources {
+            let mut tokener = Tokener::new(src, strict);
+            let result = tokener.object(0);
+            let expected = object_result(&result);
+            direct_case(&mut tests, case, "object", &expected, src, strict, 0, &tokener);
+        }
+        let array_sources = [
+            (0, r#"[1,"é😀",TRUE,null,{"x":'y'},[false,2.5e+1]]"#, false),
+            (1, r#"[]"#, true),
+            (2, r#"[true,null,{"x":"y"}]"#, true),
+            (3, r#"[1,,2]"#, false),
+            (4, r#"[1,,2]"#, true),
+            (5, r#"[1,]"#, true),
+            (6, r#"[1"#, false),
+            (7, r#"[1 2]"#, false),
+        ];
+        for (case, src, strict) in array_sources {
+            let mut tokener = Tokener::new(src, strict);
+            let result = tokener.array(0);
+            let expected = array_result(&result);
+            direct_case(&mut tests, case, "array", &expected, src, strict, 0, &tokener);
+        }
+        let value_sources = [
+            (0, r#"{"x":["é",null]}"#, false, 0),
+            (1, r#"[{"x":"😀"},2]"#, true, 0),
+            (2, r#"'abc'"#, false, 0),
+            (3, r#"'abc'"#, true, 0),
+            (4, "abc", false, 0),
+            (5, "abc", true, 0),
+            (6, "null", true, 7),
+            (7, "-12.5e+1", true, 3),
+            (8, "", false, 0),
+        ];
+        for (case, src, strict, depth) in value_sources {
+            let mut tokener = Tokener::new(src, strict);
+            let result = tokener.next_value(depth);
+            let expected = value_result(&result);
+            direct_case(&mut tests, case, "next_value", &expected, src, strict, depth, &tokener);
+        }
+        for (case, src, strict) in [
+            (0, r#"{"language_name":"Français 😀","version":1,"base":"EN","azerty":false}"#, false),
+            (1, r#"{language_name:'Nested é',version:1,azerty:TRUE,base:null}"#, false),
+            (2, r#"{"a":1,"a":2}"#, false),
+            (3, r#"{"a":1"#, false),
+            (4, r#"{}"#, true),
+        ] {
+            let result = parse_object(src, strict);
+            let expected = object_result(&result);
+            writeln!(tests, "test \"JSON parse_object {case}\" {{").unwrap();
+            writeln!(
+                tests,
+                "    assert match (try parse_object({}, {strict})) {{ {expected}, _ => false }}",
+                blood_string(src)
+            )
+            .unwrap();
+            writeln!(tests, "}}").unwrap();
+        }
+        tests
+    }
+
     pub fn token_cases() -> String {
         let mut tests = String::from("namespace ba_pz_text\n");
         for (case, src, quote, strict) in [
@@ -4255,6 +4439,140 @@ mod native_request {
     }
 }
 
+
+mod language_file {
+    use pz_text::translator::LanguageFile;
+    use std::fmt::Write as _;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn blood_string(text: &str) -> String {
+        format!("{text:?}")
+    }
+
+    fn path_input(path: &Path) -> String {
+        format!(
+            "Ext_std__path__Path {{ encoded: {:?} }}",
+            path.as_os_str().as_encoded_bytes()
+        )
+    }
+
+    fn path_checks(path: &Path) -> String {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let mut out = format!("    assert path.len() == {}\n", bytes.len());
+        for (index, byte) in bytes.iter().enumerate() {
+            writeln!(out, "    assert path[{index}] == {byte}").unwrap();
+        }
+        out
+    }
+
+    fn file_result(path: &Path) -> String {
+        match fs::read_to_string(path) {
+            Ok(text) => format!(".Ok({})", blood_string(&text)),
+            Err(error) => format!(
+                ".Err(BaIoError {{ kind: BaIoErrorKind.{:?}, message: {:?} }})",
+                error.kind(),
+                error.to_string()
+            ),
+        }
+    }
+
+    fn write_case(
+        tests: &mut String,
+        case: usize,
+        label: &str,
+        language: &str,
+        path: &Path,
+    ) {
+        let result = LanguageFile::read(language, path);
+        let checks = path_checks(path);
+        let reply = file_result(path);
+        writeln!(tests, "service LanguageReads{case} {{ fn total() -> u64; }}").unwrap();
+        writeln!(tests, "layer LanguageReader{case}: BaFileRead, LanguageReads{case} {{").unwrap();
+        writeln!(tests, "    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)").unwrap();
+        writeln!(tests, "    fn total() -> u64 {{ seen.load(std.sync.Ordering.Acquire) }}").unwrap();
+        writeln!(tests, "    fn read(path: [u8]) -> std.Result<Vec<u8>, BaIoError> {{ assert false }}").unwrap();
+        writeln!(tests, "    fn read_to_string(path: [u8]) -> std.Result<str, BaIoError> {{").unwrap();
+        writeln!(tests, "        assert seen.fetch_add(1u64, std.sync.Ordering.AcqRel) == 0").unwrap();
+        write!(tests, "{checks}").unwrap();
+        writeln!(tests, "        {reply}").unwrap();
+        writeln!(tests, "    }}\n}}").unwrap();
+        writeln!(tests, "test \"language file {case} {label}\" {{").unwrap();
+        writeln!(tests, "    provide {{ LanguageReader{case} }} {{").unwrap();
+        let call = format!(
+            "translator__LanguageFile_read({}, {})",
+            blood_string(language),
+            path_input(path)
+        );
+        match result {
+            Ok(file) => {
+                let base = match &file.base {
+                    Some(base) => format!("match f.base {{ .Some(b) => b == {}, .None => false }}", blood_string(base)),
+                    None => "f.base.is_none()".into(),
+                };
+                writeln!(
+                    tests,
+                    "        assert match (try {call}) {{ .Ok(f) => f.name == {} && f.language_name == {} && {base} && f.azerty == {}, .Err(_) => false }}",
+                    blood_string(&file.name),
+                    blood_string(&file.language_name),
+                    file.azerty
+                )
+                .unwrap();
+            }
+            Err(error) => {
+                writeln!(
+                    tests,
+                    "        assert match (try {call}) {{ .Err(e) => e.value == {:?}, .Ok(_) => false }}",
+                    error
+                )
+                .unwrap();
+            }
+        }
+        writeln!(tests, "        assert LanguageReads{case}.total() == 1").unwrap();
+        writeln!(tests, "    }}\n}}").unwrap();
+    }
+
+    pub fn cases() -> std::io::Result<String> {
+        let root = PathBuf::from("language_oracle");
+        fs::create_dir_all(&root)?;
+        let files: [(&str, Option<&[u8]>); 9] = [
+            ("valid.json", Some(br#"{"version":1,"language_name":"English","base":"EN","azerty":false}"#)),
+            ("unicode.json", Some("{language_name:'Français 😀',version:1,azerty:TRUE,base:null}".as_bytes())),
+            ("default_version.json", Some(br#"{"language_name":"Italiano"}"#)),
+            ("wrong_version.json", Some(br#"{"version":2,"language_name":"English"}"#)),
+            ("missing_name.json", Some(br#"{"version":1}"#)),
+            ("blank_name.json", Some(br#"{"version":1,"language_name":" \t\n"}"#)),
+            ("malformed.json", Some(br#"{"version":1,"language_name":"English""#)),
+            ("duplicate.json", Some(br#"{"version":1,"version":1,"language_name":"English"}"#)),
+            ("invalid_utf8.json", Some(&[b'{', b'"', b'v', b'"', b':', b'1', b',', b'"', b'l', b'"', b':', b'"', 0xff, b'"', b'}'])),
+        ];
+        for (name, bytes) in files {
+            if let Some(bytes) = bytes {
+                fs::write(root.join(name), bytes)?;
+            }
+        }
+        let mut tests = String::from("namespace ba_pz_text\n");
+        for (case, (file, language)) in [
+            ("valid.json", "EN"),
+            ("unicode.json", "fr"),
+            ("default_version.json", "it"),
+            ("wrong_version.json", "EN"),
+            ("missing_name.json", "de"),
+            ("blank_name.json", "es"),
+            ("malformed.json", "EN"),
+            ("duplicate.json", "EN"),
+            ("invalid_utf8.json", "EN"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            write_case(&mut tests, case, file, language, &root.join(file));
+        }
+        write_case(&mut tests, 9, "absent", "EN", &root.join("absent.json"));
+        Ok(tests)
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let output = std::env::args_os()
         .nth(1)
@@ -4271,6 +4589,8 @@ fn main() -> std::io::Result<()> {
     indexed_loans(output)?;
     std::fs::write(output.join("xml_prolog_test.blood"), xml_probe::prologs())?;
     std::fs::write(output.join("json_tokener_test.blood"), json_tokener::token_cases())?;
+    std::fs::write(output.join("json_parser_test.blood"), json_tokener::parser_cases())?;
+    std::fs::write(output.join("language_file_test.blood"), language_file::cases()?)?;
     std::fs::write(output.join("native_request_test.blood"), native_request::decode_cases())?;
     let (paths, lua_strings) = paths_and_lua_strings();
     std::fs::write(output.join("normalize_test.blood"), paths)?;
