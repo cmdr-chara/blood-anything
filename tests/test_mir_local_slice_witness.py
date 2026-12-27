@@ -88,17 +88,32 @@ pub fn scalar(values: &[u32], i: usize) -> u32 {
     assert!(i < values.len());
     unsafe { Frame::single(values, i).0[0] }
 }
+unsafe fn pair(values: &[u32], pos: (usize, usize)) -> [u32; 2] {
+    [values.fetch(pos.0, pos.1)[0], values.fetch(pos.0, pos.1)[1]]
+}
+pub fn select_pair(values: &[u32], i: usize) -> u32 {
+    assert!(values.len() >= 3);
+    unsafe { pair(values, (1, 3))[i] }
+}
+unsafe fn mixed(values: &[u32], i: usize) -> u32 {
+    values.fetch(i, i + 2)[0] + *values.as_ptr()
+}
+unsafe fn changed(values: &mut [u32], i: usize) -> u32 {
+    values[i] = 0;
+    values.fetch(i, i + 2)[0]
+}
+unsafe fn unrelated(values: &[u32], i: usize) -> u32 { values[i] }
 """
 
 ORACLE = r"""
-use app::{choose, range_read, run};
+use app::{choose, range_read, run, select_pair};
 use dep::Frame;
 
 fn main() {
     let values = [11, 23];
     for i in 0..2 {
-        println!("{} {} {}", choose(Frame::read(&values), i), run(&values, i),
-                 range_read(&[5, 11, 23, 37], 3, i));
+        println!("{} {} {} {}", choose(Frame::read(&values), i), run(&values, i),
+                 range_read(&[5, 11, 23, 37], 3, i), select_pair(&[5, 11, 23], i));
     }
     assert!(std::panic::catch_unwind(|| range_read(&[5, 11, 23], 3, 2)).is_err());
     assert!(std::panic::catch_unwind(|| range_read(&[5, 11, 23], 2, 0)).is_err());
@@ -156,8 +171,10 @@ class LocalSliceWitness(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             todos = {f["name"]: f["todo"] for f in report["functions"] + report["instances"]}
             for name in ("choose", "choose__dep__Frame_u32_", "dep__Frame_T__at",
-                         "dep__Frame_T__at__u32", "run", "range_read"):
+                         "dep__Frame_T__at__u32", "run", "range_read", "pair", "select_pair"):
                 self.assertIsNone(todos[name], (name, todos))
+            for name in ("mixed", "changed", "unrelated"):
+                self.assertEqual(todos[name], "unsafe or variadic function", name)
             for name in ("opaque", "prefix", "identity", "scalar"):
                 self.assertTrue(todos[name], name)
 
@@ -166,12 +183,14 @@ class LocalSliceWitness(unittest.TestCase):
             with (port / "manual_test.blood").open("w") as out:
                 out.write(BLOOD)
                 for index, sample in enumerate(samples):
-                    value, called, ranged = sample.split()
+                    value, called, ranged, paired = sample.split()
                     for name in ("choose<u32, Ext_dep__Frame<u32>>", "choose__dep__Frame_u32_",
                                  "dep__Frame_T__at<u32>", "dep__Frame_T__at__u32"):
                         out.write(f"    assert {name}(frame, {index}) == {value}u32\n")
                     out.write(f"    assert run([11, 23], {index}) == {called}u32\n")
                     out.write(f"    assert range_read([5, 11, 23, 37], 3, {index}) == {ranged}u32\n")
+                    out.write(f"    assert pair([5, 11, 23], (1, 3))[{index}] == {paired}u32\n")
+                    out.write(f"    assert select_pair([5, 11, 23], {index}) == {paired}u32\n")
                 out.write("}\n")
             for case in ("dispatch", "short", "long", "badindex", "badwidth"):
                 result = subprocess.run(

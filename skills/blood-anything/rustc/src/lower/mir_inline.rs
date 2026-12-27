@@ -5826,46 +5826,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(block(&lines)))
     }
 
-    // An unsafe dependency is eligible only for a straight-line shared
-    // read. The only permitted unsafe callee is the inherent slice method,
-    // whose range is checked by eval_block. All calls, drops and layout
-    // conversions still have to pass the structured evaluator.
-    fn shared_range_reader(
-        &self,
-        body: &mir::Body<'tcx>,
-        inputs: &[Ty<'tcx>],
-        output: Ty<'tcx>,
-    ) -> bool {
-        let [source, indices @ ..] = inputs else { return false };
-        if !matches!(source.kind(), ty::Ref(_, _, hir::Mutability::Not))
-            || !indices.iter().all(|t| matches!(t.kind(), ty::Uint(_)) && !wide_int(*t))
-            || !self.program.types.is_copy(output)
-            || super::transparent::transparent_array(self.tcx, output).is_none()
-        {
-            return false;
-        }
-        let mut range_read = false;
-        for data in body.basic_blocks.iter() {
-            match &data.terminator().kind {
-                mir::TerminatorKind::Call { func, .. } => {
-                    let ty::FnDef(method, _) = *func.ty(&body.local_decls, self.tcx).kind() else {
-                        return false;
-                    };
-                    if self.inherent_slice_method(method, &["get_unchecked"]) {
-                        range_read = true;
-                    } else if self.tcx.fn_sig(method).skip_binder().safety().is_unsafe() {
-                        return false;
-                    }
-                }
-                mir::TerminatorKind::Return
-                | mir::TerminatorKind::Goto { .. }
-                | mir::TerminatorKind::Assert { .. } => {}
-                _ => return false,
-            }
-        }
-        range_read
-    }
-
     // Inline a small acyclic dependency body from MIR. This is deliberately a
     // value-level compiler for pure control flow: effects are only accepted
     // through explicitly understood standard operations. Anything else stays
@@ -5985,8 +5945,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .collect();
         let input_types: Vec<_> = recovered_inputs.iter().map(|(input, _)| *input).collect();
         let unsafe_read = self.tcx.fn_sig(id).skip_binder().safety().is_unsafe();
-        if unsafe_read && !self.shared_range_reader(
-            self.tcx.optimized_mir(id), &input_types, self.check.expr_ty(e)
+        if unsafe_read && !super::range_reader::shared_range_reader(
+            &self.program.types, self.tcx.optimized_mir(id), &input_types, self.check.expr_ty(e),
         ) {
             return Ok(None);
         }

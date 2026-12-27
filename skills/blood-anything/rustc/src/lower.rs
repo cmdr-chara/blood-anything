@@ -12,6 +12,8 @@ mod integer;
 mod iter;
 mod mir_inline;
 mod num_cast;
+mod range_reader;
+pub(crate) use range_reader::shared_read_wrapper;
 mod text;
 mod thread_local;
 mod traits;
