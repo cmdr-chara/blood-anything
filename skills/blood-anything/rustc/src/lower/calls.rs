@@ -15899,6 +15899,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let base = tcx.type_of(imp).skip_binder();
                 base.ty_adt_def() == ty.ty_adt_def()
             });
+            if inherent && name == "pop_first" && args.is_empty() {
+                return self.pop_tree_set_first(receiver, ty);
+            }
             if inherent && matches!(name, "insert" | "remove" | "contains") && args.len() == 1 {
                 return self.edit_tree_set(receiver, ty, name, args);
             }
@@ -17018,6 +17021,45 @@ impl<'tcx> Lower<'_, 'tcx> {
             ),
             format!("{left} = move {merged}"),
         ]))
+    }
+
+    // BTreeSet::pop_first removes and returns the least element. The sorted
+    // vector stores that element at index zero; removal moves it out without
+    // cloning, so affine elements keep exactly one owner.
+    fn pop_tree_set_first(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        ty: Ty<'tcx>,
+    ) -> Code {
+        let Some(element) = self.program.types.tree_set_parts(ty) else {
+            return Err("ordered set receiver".into());
+        };
+        if !self.blood_ordered(element) || wide_int(element) {
+            return Err(format!("unsupported ordering for {element}"));
+        }
+        let mut lines = Vec::new();
+        let Some(recv) = self.exclusive_place(receiver, &mut lines)? else {
+            return Err("ordered set pop receiver".into());
+        };
+        let n = receiver.hir_id.local_id.as_u32();
+        let result = self.unique_local(format!("baSetPop{n}"));
+        let first = self.unique_local(format!("baSetFirst{n}"));
+        let element_ty = self.ty(element)?;
+        let remove_first = format!(
+            "match (try {recv}.remove(0)) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
+        );
+        lines.extend([
+            format!("let {result}: Option<{element_ty}> = .None"),
+            format!(
+                "if {recv}.len() > 0 {}",
+                block(&[
+                    format!("let {first}: {element_ty} = {remove_first}"),
+                    format!("{result} = .Some({first})"),
+                ])
+            ),
+            result,
+        ]);
+        Ok(block(&lines))
     }
 
     fn edit_tree_set(

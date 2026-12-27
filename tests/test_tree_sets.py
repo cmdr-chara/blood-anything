@@ -241,15 +241,72 @@ pub fn tuple_first(a: u64, b: u64) -> (u64, u64) {
     set.insert((a, b));
     set.into_iter().next().unwrap()
 }
+
+pub fn pop_generic<T: Copy + Ord>(a: T, b: T, c: T) -> (Vec<T>, u8) {
+    let mut set = BTreeSet::new();
+    set.insert(a);
+    set.insert(c);
+    set.insert(b);
+    let mut out = Vec::new();
+    let mut count = 0u8;
+    while let Some(item) = set.pop_first() {
+        out.push(item);
+        count += 1;
+    }
+    (out, count)
+}
+
+pub fn pop_generic_u64(a: u64, b: u64, c: u64) -> (Vec<u64>, u8) {
+    pop_generic(a, b, c)
+}
+
+pub fn pop_pairs<T: Copy + Ord>(small: T, large: T) -> (Vec<(T, T)>, u8) {
+    let mut set = BTreeSet::new();
+    set.insert((large, small));
+    set.insert((small, large));
+    set.insert((small, small));
+    let mut out = Vec::new();
+    let mut count = 0u8;
+    while let Some(item) = set.pop_first() {
+        out.push(item);
+        count += 1;
+    }
+    (out, count)
+}
+
+pub fn pop_empty<T: Copy + Ord>() -> bool {
+    let mut set = BTreeSet::<T>::new();
+    set.pop_first().is_none() && set.is_empty()
+}
 """)
             port = root / "port"
             subprocess.run([*CLI, source, port, "--verify"], check=True)
+            oracle = root / "oracle.rs"
+            oracle.write_text(source.read_text() + r"""
+fn main() {
+    assert_eq!(pop_generic(5u64, 9, 1), (vec![1, 5, 9], 3));
+    assert_eq!(pop_generic(7u64, 7, 1), (vec![1, 7], 2));
+    assert_eq!(pop_generic(9u64, 9, 9), (vec![9], 1));
+    assert_eq!(pop_pairs(5u64, 9), (vec![(5, 5), (5, 9), (9, 5)], 3));
+    assert!(pop_empty::<u64>());
+}
+""")
+            binary = root / "oracle-bin"
+            build = subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", "--edition", "2021", oracle, "-O", "-o", binary],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr)
+            rust = subprocess.run([binary], capture_output=True, text=True)
+            self.assertEqual(rust.returncode, 0, rust.stderr)
+
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
             for name in [
                 "mexish", "edits", "first_after_insert", "last_after_insert",
                 "generic_first", "generic_first_u64", "contains_generic", "contains_generic_u64",
-                "contains_effect", "mex_using_set", "mex_real",
+                "contains_effect", "mex_using_set", "mex_real", "pop_generic",
+                "pop_generic_u64", "pop_pairs", "pop_empty",
                 "Tournament_K__Rng__new", "Tournament_K__Rng__select", "tournament_probe",
             ]:
                 self.assertIsNone(items[name]["todo"], name)
@@ -296,6 +353,19 @@ test "direct generic ordered set" {
     assert tournament_probe(0) == 1
     assert tuple_first(5, 9) == (5, 9)
     assert tuple_first(9, 5) == (5, 9)
+    let pop_result: (Vec<u64>, u8) = pop_generic<u64>(5, 9, 1)
+    assert pop_result.0 == [1, 5, 9]
+    assert pop_result.1 == 3
+    let pop_result2: (Vec<u64>, u8) = pop_generic__u64(5, 9, 1)
+    assert pop_result2.0 == [1, 5, 9]
+    assert pop_result2.1 == 3
+    let pop_result3: (Vec<u64>, u8) = pop_generic_u64(5, 9, 1)
+    assert pop_result3.0 == [1, 5, 9]
+    assert pop_result3.1 == 3
+    let pair_result: (Vec<(u64, u64)>, u8) = pop_pairs<u64>(5, 9)
+    assert pair_result.0 == [(5, 5), (5, 9), (9, 5)]
+    assert pair_result.1 == 3
+    assert pop_empty<u64>()
 }
 """)
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")

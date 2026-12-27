@@ -1593,13 +1593,17 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     // native ordering even without an explicit comparison.
                     if let ty::Adt(def, args) = input.kind()
                         && let Some(key) = args.types().next()
-                        && let ty::Param(param) = key.kind()
                     {
                         let name = self.tcx.item_name(method);
                         let owner = self.tcx.trait_of_assoc(method);
                         let set_edit = self.tcx.is_diagnostic_item(
                             rustc_span::Symbol::intern("BTreeSet"), def.did(),
-                        ) && owner.is_none() && matches!(name.as_str(), "insert" | "remove" | "contains");
+                        )
+                        && owner.is_none()
+                        && matches!(
+                            name.as_str(),
+                            "insert" | "remove" | "contains" | "pop_first"
+                        );
                         let map_cursor = self.tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did())
                             && match name.as_str() {
                                 "iter" | "keys" | "values" | "into_values" | "insert" | "remove"
@@ -1613,7 +1617,14 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                                 _ => false,
                             };
                         if set_edit || map_cursor {
-                            self.comparisons.insert(param.index);
+                            // Structural tuple keys order each leaf; a generic
+                            // leaf is a hidden native comparison just like a
+                            // directly generic key.
+                            for part in key.walk().filter_map(|arg| arg.as_type()) {
+                                if let ty::Param(param) = part.kind() {
+                                    self.comparisons.insert(param.index);
+                                }
+                            }
                         }
                     }
                     self.option_default(method, output);
