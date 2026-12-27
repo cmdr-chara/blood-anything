@@ -854,7 +854,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 return self.scalar_constructor(id, sig, item);
             }
-            return self.callback(id, args.skip_binder(), names, false);
+            return self.callback(id, args.skip_binder(), names, true);
         }
         if let [item] = names
             && let Some(callback) = self.text_callback(expr)
