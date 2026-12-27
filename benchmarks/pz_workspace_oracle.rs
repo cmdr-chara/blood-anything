@@ -3646,6 +3646,8 @@ mod pz_display;
 mod pz_slice_ends;
 mod pz_lookup_tables;
 mod pz_anim_events;
+mod pz_core_defaults;
+mod pz_translator_credits;
 
 // Extract the private functions from the same checkout as the translation.
 include!("numeric.rs");
@@ -3912,6 +3914,8 @@ fn main() -> std::io::Result<()> {
     pz_slice_ends::generate(output)?;
     pz_lookup_tables::generate(output)?;
     pz_anim_events::generate(output)?;
+    pz_core_defaults::generate(output)?;
+    pz_translator_credits::generate(output)?;
     optional_vectors(output)?;
     cached_revision(output)?;
     indexed_loans(output)?;
