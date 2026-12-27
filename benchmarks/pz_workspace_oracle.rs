@@ -4038,6 +4038,223 @@ mod json_tokener {
     }
 }
 
+// Compile the pinned pathfinding request decoder in this module to call its
+// crate-private method. `request.rs` is verbatim apart from stripping the
+// inner `//!` comments; its byte reader, path, pool and utility dependencies
+// are the pinned files. `TransId` and `LevelRef` are type-only scaffolding
+// here: decode constructs both vectors empty and never inspects their payloads.
+mod bytes {
+    include!("pathfind_bytes.rs");
+}
+mod util {
+    include!("pathfind_util.rs");
+}
+mod pool {
+    include!("pathfind_pool.rs");
+}
+mod path {
+    include!("pathfind_path.rs");
+}
+mod high_level {
+    pub struct HlLevelTransition;
+    pub type TransId = crate::pool::Id<HlLevelTransition>;
+}
+mod world {
+    pub struct Chunk;
+    pub type ChunkId = crate::pool::Id<Chunk>;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub struct LevelRef {
+        pub chunk: ChunkId,
+        pub z: i32,
+    }
+}
+
+#[allow(dead_code)]
+mod native_request {
+    include!("pathfind_request.rs");
+
+    use std::fmt::Write as _;
+
+    fn packet(
+        float_bits: [u32; 6],
+        mover: i32,
+        flags: [u8; 8],
+        min_level: i32,
+        max_level: i32,
+        render: u8,
+        tall_fences: u8,
+        avoid_plants: u8,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        for bits in float_bits {
+            out.extend_from_slice(&f32::from_bits(bits).to_be_bytes());
+        }
+        out.extend_from_slice(&mover.to_be_bytes());
+        out.extend_from_slice(&flags);
+        out.extend_from_slice(&min_level.to_be_bytes());
+        out.extend_from_slice(&max_level.to_be_bytes());
+        out.extend_from_slice(&[render, tall_fences, avoid_plants]);
+        assert_eq!(out.len(), 47);
+        out
+    }
+
+    fn blood_bytes(bytes: &[u8]) -> String {
+        format!(
+            "[{}]",
+            bytes
+                .iter()
+                .map(|byte| format!("{byte}u8"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+
+    fn mover_pattern(kind: MoverKind) -> &'static str {
+        match kind {
+            MoverKind::Animal => ".Animal => true",
+            MoverKind::Player => ".Player => true",
+            MoverKind::Zombie => ".Zombie => true",
+        }
+    }
+
+    fn success_condition(req: &NativeRequest, mover: &PmMover, render: bool) -> String {
+        let floats = [
+            ("out.0.start_x", req.start_x),
+            ("out.0.start_y", req.start_y),
+            ("out.0.start_z", req.start_z),
+            ("out.0.target_x", req.target_x),
+            ("out.0.target_y", req.target_y),
+            ("out.0.target_z", req.target_z),
+        ];
+        let mut parts: Vec<String> = floats
+            .iter()
+            .map(|(field, value)| format!("{field}.to_bits() == {}u32", value.to_bits()))
+            .collect();
+        parts.push("out.0.path.nodes.len() == 0".into());
+        parts.push(format!(
+            "(match out.1.kind {{ {}, _ => false }})",
+            mover_pattern(mover.kind)
+        ));
+        for (field, value) in [
+            ("is_npc", mover.is_npc),
+            ("can_crawl", mover.can_crawl),
+            ("crawling", mover.crawling),
+            ("ignore_crawl_cost", mover.ignore_crawl_cost),
+            ("can_thump", mover.can_thump),
+            ("can_climb_fences", mover.can_climb_fences),
+            ("has_target", mover.has_target),
+            ("can_bend", mover.can_bend),
+            ("can_climb_tall_fences", mover.can_climb_tall_fences),
+            ("avoid_farming_plants", mover.avoid_farming_plants),
+        ] {
+            parts.push(format!("out.1.{field} == {value}"));
+        }
+        parts.push(format!("out.1.min_level == {}i32", mover.min_level));
+        parts.push(format!("out.1.max_level == {}i32", mover.max_level));
+        parts.push("out.1.allowed_chunk_levels.len() == 0".into());
+        parts.push("out.1.allowed_level_transitions.len() == 0".into());
+        parts.push(format!("out.2 == {render}"));
+        parts.join(" && ")
+    }
+
+    fn write_case(tests: &mut String, case: usize, label: &str, bytes: &[u8]) {
+        let result = NativeRequest::decode(bytes);
+        writeln!(tests, "test \"native request {case} {label}\" {{").unwrap();
+        writeln!(
+            tests,
+            "    let packet{case}: Vec<u8> = {}",
+            blood_bytes(bytes)
+        )
+        .unwrap();
+        match result {
+            Ok((req, mover, render)) => {
+                let condition = success_condition(&req, &mover, render);
+                writeln!(
+                    tests,
+                    "    assert match (try request__NativeRequest_decode(packet{case}[..])) {{ .Ok(out) => {condition}, .Err(_) => false }}"
+                )
+                .unwrap();
+            }
+            Err(error) => {
+                assert_eq!(error, PathfindError::BufferUnderflow);
+                writeln!(
+                    tests,
+                    "    assert match (try request__NativeRequest_decode(packet{case}[..])) {{ .Err(e) => match e.value {{ .BufferUnderflow => true, _ => false }}, .Ok(_) => false }}"
+                )
+                .unwrap();
+            }
+        }
+        writeln!(tests, "}}").unwrap();
+    }
+
+    pub fn decode_cases() -> String {
+        let mut tests = String::from("namespace ba_pz_pathfind\n");
+        let ordinary = [
+            10.5f32.to_bits(),
+            (-11.25f32).to_bits(),
+            32.0f32.to_bits(),
+            20.25f32.to_bits(),
+            3.5f32.to_bits(),
+            33.0f32.to_bits(),
+        ];
+        let base = packet(ordinary, 2, [0, 1, 1, 0, 1, 0, 1, 1], -4, 7, 1, 1, 0);
+        let mut case = 0;
+        write_case(&mut tests, case, "valid mixed flags", &base);
+        case += 1;
+
+        let special = [
+            1,
+            0x8000_0000,
+            0x7f80_0000,
+            0xff80_0000,
+            0x7fc0_0001,
+            0x0040_0000,
+        ];
+        let special_packet = packet(
+            special,
+            1,
+            [2, 255, 3, 4, 5, 6, 7, 8],
+            i32::MIN,
+            i32::MAX,
+            2,
+            255,
+            9,
+        );
+        write_case(
+            &mut tests,
+            case,
+            "float bits nonzero flags",
+            &special_packet,
+        );
+        case += 1;
+
+        for (code, label) in [
+            (0, "animal"),
+            (1, "player"),
+            (7, "unknown positive"),
+            (-1, "unknown negative"),
+        ] {
+            let bytes = packet(ordinary, code, [0; 8], 0, 63, 0, 0, 0);
+            write_case(&mut tests, case, label, &bytes);
+            case += 1;
+        }
+
+        for extra in [1, 3, 53] {
+            let mut bytes = base.clone();
+            bytes.extend(std::iter::repeat_n(0xa5, extra));
+            write_case(&mut tests, case, "extra bytes", &bytes);
+            case += 1;
+        }
+
+        for len in 0..47 {
+            write_case(&mut tests, case, "truncated", &base[..len]);
+            case += 1;
+        }
+        tests
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let output = std::env::args_os()
         .nth(1)
@@ -4054,6 +4271,7 @@ fn main() -> std::io::Result<()> {
     indexed_loans(output)?;
     std::fs::write(output.join("xml_prolog_test.blood"), xml_probe::prologs())?;
     std::fs::write(output.join("json_tokener_test.blood"), json_tokener::token_cases())?;
+    std::fs::write(output.join("native_request_test.blood"), native_request::decode_cases())?;
     let (paths, lua_strings) = paths_and_lua_strings();
     std::fs::write(output.join("normalize_test.blood"), paths)?;
     std::fs::write(output.join("lua_strings_test.blood"), lua_strings)?;
