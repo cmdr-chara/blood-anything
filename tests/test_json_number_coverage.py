@@ -155,6 +155,56 @@ fn main() {
 '''
 
 
+PARSE_ORACLE = r'''
+use serde_json::Number;
+use std::str::FromStr;
+
+fn esc(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
+fn row(out: &mut Vec<String>, symbol: &str, body: String) {
+    out.push(format!(
+        r#"{{"symbol":"{symbol}","kind":"value","body":"{}"}}"#,
+        esc(&body)
+    ));
+}
+
+fn main() {
+    let inputs = [
+        "0", "1", "-1", "255", "18446744073709551615", "-9223372036854775808",
+        "1.5", "-1.5e300", "0.0", "1e10", "9007199254740993",
+        "", "abc", "1.2.3", "--1", "+1", "01", "1e", "-", "1.", ".5", "1e999",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    for input in inputs {
+        let lit = esc(input);
+        match Number::from_str(input) {
+            Ok(n) => {
+                let rendered = n.to_string();
+                row(&mut out, "number__Number_from_str", format!(
+                    "match (try number__Number_from_str(\"{lit}\")) {{ .Ok(n) => {{\n    assert number__Number_fmt(n) == \"{}\"\n}}, .Err(e) => {{ assert false }} }}",
+                    esc(&rendered)
+                ));
+                row(&mut out, "number__Number_fmt", format!(
+                    "match (try number__Number_from_str(\"{lit}\")) {{ .Ok(n) => {{\n    assert number__Number_fmt(n) == \"{}\"\n}}, .Err(e) => {{ assert false }} }}",
+                    esc(&rendered)
+                ));
+            }
+            Err(err) => {
+                let (line, column) = (err.line(), err.column());
+                row(&mut out, "number__Number_from_str", format!(
+                    "match (try number__Number_from_str(\"{lit}\")) {{ .Ok(n) => {{ assert false }}, .Err(e) => {{\n    assert error__Error_line(e.value) == {line}u64\n    assert error__Error_column(e.value) == {column}u64\n}} }}"
+                ));
+            }
+        }
+    }
+    print!("[{}]", out.join(","));
+}
+'''
+
+
+
 @unittest.skipUnless((JSON / "Cargo.toml").is_file() and shutil.which("blood"),
                      "requires pinned serde_json and native Blood")
 class JsonNumberCoverage(unittest.TestCase):
@@ -240,6 +290,20 @@ class JsonNumberCoverage(unittest.TestCase):
                     self.assertEqual(comparison["samples"], 1, (symbol, label))
             reached = bodies["value__Value_from_13"]["reached_by"]
             self.assertEqual(len(reached), 6, reached)
+
+    def test_parse_number_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rows, report = self.coverage(Path(tmp), PARSE_ORACLE, "number__Number_from_str")
+            self.assertEqual(len(rows), 33)
+            symbols = {row["symbol"] for row in rows}
+            self.assertEqual(symbols, {"number__Number_from_str", "number__Number_fmt"})
+            bodies = report["bodies"]
+            for symbol in symbols:
+                self.assertTrue(bodies[symbol]["comparisons"], symbol)
+                for label, comparison in bodies[symbol]["comparisons"].items():
+                    self.assertEqual(comparison["samples"], 1, (symbol, label))
+            reached = bodies["number__Number_from_str"]["reached_by"]
+            self.assertEqual(len(reached), 33, reached)
 
 
 if __name__ == "__main__":
