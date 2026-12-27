@@ -31,6 +31,15 @@ cp "$package/port.blood" "$probe/panicpackage/port.blood"
 cp "$package/package.blood" "$probe/panicpackage/package.blood"
 cat benchmarks/matrix_tests.append.blood >> "$probe/panicpackage/port.blood"
 cat >> "$probe/panicpackage/port.blood" <<'BLOOD'
+impl BaTrait_std_convert_From<u8> for i32 {
+    fn from_T(move x: u8) -> i32 { x.to_i32() }
+}
+
+test "rectangular transpose panics" {
+    let m = math__matrix_ops__Matrix_T__new<i32>(move [1i32, 2, 3, 4, 5, 6], 2, 3)
+    let _ = math__matrix_ops__Matrix_T__transpose<i32>(m)
+}
+
 test "matrix scalar multiplication overflow" {
     let m = Matrix<u8> { data: [100u8], rows: 1u64, cols: 1u64 }
     let _ = u8_mul(3u8, m)
@@ -40,6 +49,12 @@ test "job zero deadline panics" {
     let _ = greedy__job_sequencing__Job_new<JobNameProbe>(move JobNameProbe { n: 5u64 }, 0u64, 1u64)
 }
 BLOOD
+if (cd "$probe/panicpackage" && blood test 'rectangular transpose panics' --engine native --db ../transpose.db) > "$probe/transpose-panic.out" 2>&1; then
+    echo "rectangular transpose did not trap" >&2
+    exit 1
+fi
+grep -q 'blood trap: .*math__matrix_ops__Matrix_T__index' "$probe/transpose-panic.out"
+grep -q 'executed=1 passed=0 failed=1' "$probe/transpose-panic.out"
 set +e
 (cd "$probe/panicpackage" && blood test 'matrix scalar multiplication overflow' --engine native) > "$probe/matrix-panic.out" 2>&1
 panic_status=$?

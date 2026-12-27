@@ -2468,6 +2468,7 @@ fn generic_slice_clones() {
     println!("struct CloneStamp {{ n: i32 }}");
     println!("impl BaTrait_std_clone_Clone for CloneStamp {{");
     println!("    fn clone_op(arg0: CloneStamp) -> CloneStamp {{ CloneStamp {{ n: arg0.n + 1 }} }}");
+    println!("    fn clone_from(mut dst: Self, src: Self) -> () {{ dst = CloneStamp {{ n: src.n + 1 }} }}");
     println!("}}");
     for (case, input) in [vec![], vec![4], vec![3, -2, 3], vec![2, 1, 4, 3]].iter().enumerate() {
         let n = input.len();
@@ -4649,6 +4650,36 @@ fn json_identity_constructor_oracles() {
 }
 
 fn json_reader_snapshots() {
+    use serde_json::de::Read as _;
+
+    println!("test \"json reader line and byte column at every offset\" {{");
+    for (case, input) in ["", "abc", "\n\n", "α\n水\r\n42\n"].into_iter().enumerate() {
+        let mut slice = serde_json::de::SliceRead::new(input.as_bytes());
+        let mut text = serde_json::de::StrRead::new(input);
+        println!("    let bytes{case}: Vec<u8> = {:?}", input.as_bytes());
+        println!("    let sr{case} = read__SliceRead__a__new(bytes{case})");
+        println!("    let tr{case} = read__StrRead__a__new({input:?})");
+        for offset in 0..=input.len() {
+            for (kind, method, pos) in [
+                ("Slice", "position", slice.position()),
+                ("Slice", "peek_position", slice.peek_position()),
+                ("Str", "position", text.position()),
+                ("Str", "peek_position", text.peek_position()),
+            ] {
+                let reader = if kind == "Slice" { "sr" } else { "tr" };
+                let local = format!("{reader}{case}_{method}_{offset}");
+                println!("    let {local} = read__{kind}Read__a__{method}({reader}{case})");
+                println!("    assert {local}.line == {} && {local}.column == {}", pos.line, pos.column);
+            }
+            if offset < input.len() {
+                slice.discard();
+                text.discard();
+                println!("    read__SliceRead__a__discard(mut sr{case})");
+                println!("    read__StrRead__a__discard(mut tr{case})");
+            }
+        }
+    }
+    println!("}}");
     println!("test \"json slice reader immutable offsets\" {{");
     for (case, input) in [
         &b""[..],
@@ -5057,6 +5088,50 @@ fn itertools_projection_snapshots() {
         }
         println!("}}");
     }
+}
+
+fn matrix_generic_operations() {
+    use the_algorithms_rust::math::Matrix;
+
+    let a = Matrix::new(vec![1i32, 2, 3, 4, 5, 6], 2, 3);
+    let b = Matrix::new(vec![1i32, 4, 2, 5, 3, 6], 3, 2);
+    let product = &a * &b;
+    let identity = Matrix::identity(2);
+    let square = Matrix::new(vec![1i32, 2, 3, 4], 2, 2);
+    println!(r#"test "direct generic matrix operations and scalar caller" {{
+    let a = math__matrix_ops__Matrix_T__new<i32>(move [1i32, 2, 3, 4, 5, 6], 2, 3)
+    let b = math__matrix_ops__Matrix_T__new<i32>(move [1i32, 4, 2, 5, 3, 6], 3, 2)
+    let square = math__matrix_ops__Matrix_T__new<i32>(move [1i32, 2, 3, 4], 2, 2)
+    let product = _math__matrix_ops__Matrix_T__mul<i32>(a, b)
+    let identity = math__matrix_ops__Matrix_T__identity<i32>(2)
+    let transposed = math__matrix_ops__Matrix_T__transpose<i32>(square)
+    let sum = _math__matrix_ops__Matrix_T__add<i32>(product, identity)
+    let difference = _math__matrix_ops__Matrix_T__sub<i32>(product, identity)
+    let generic = _math__matrix_ops__Matrix_T__mul_2<i32>(square, move 3)
+    let specialized = _math__matrix_ops__Matrix_T__mul_2__i32(square, 3)
+    let caller = i32_mul(3, square)
+    let zero = math__matrix_ops__Matrix_T__zero<i32>(2, 2)
+    let concrete = math__matrix_ops__Matrix_T__zero__i32(2, 2)
+    let empty = math__matrix_ops__Matrix_T__zero<i32>(0, 3)
+    assert empty.rows == 0 && empty.cols == 3 && empty.data.len() == 0"#);
+    for (name, expected) in [
+        ("sum", &product + &identity),
+        ("difference", &product - &identity),
+        ("product", product),
+        ("identity", identity),
+        ("transposed", square.transpose()),
+        ("generic", &square * 3),
+        ("specialized", &square * 3),
+        ("caller", 3 * &square),
+        ("zero", Matrix::zero(2, 2)),
+        ("concrete", Matrix::zero(2, 2)),
+    ] {
+        println!("    assert {name}.rows == 2 && {name}.cols == 2 && {name}.data.len() == 4");
+        for i in 0..4 {
+            println!("    assert {name}.data[{i}] == {}", expected[[i / 2, i % 2]]);
+        }
+    }
+    println!("}}");
 }
 
 fn matrix_projection_snapshots() {
@@ -9119,6 +9194,7 @@ fn main() {
             println!("}}");
             kth_factor_slice_get();
             matrix_projection_snapshots();
+            matrix_generic_operations();
             cipher_expect_snapshots();
         }
         Some("libm") => {

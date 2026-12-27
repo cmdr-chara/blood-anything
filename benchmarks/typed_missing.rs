@@ -500,6 +500,7 @@ fn print_field_impls() {
         println!("}}");
         println!("impl BaTrait_std_clone_Clone for {name} {{");
         println!("    fn clone_op(arg0: Self) -> Self {{ arg0 }}");
+        println!("    fn clone_from(mut dst: Self, src: Self) -> () {{ dst = src }}");
         println!("}}");
     }
 }

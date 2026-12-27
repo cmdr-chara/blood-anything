@@ -114,7 +114,7 @@ cargo +nightly-2026-10-01 run --manifest-path "$oracle_dir/Cargo.toml" -- pz-por
 
 For a checked getter, supply a fresh snapshot from Rust for each call. A collection length can use `Option<u64>` with `.Some(0u64)` for an empty collection and `.None` for a conflicting borrow. Infallible getters trap on a conflict. The fallible table getters return `TableAccessError.Borrowed`. Separate fields have independent borrow states, so a write to the chat messages can coexist with a read of the chat settings.
 
-Workspace translation took 158.92 seconds and native testing took 7.71 seconds. Compared with `f4907f8`, the workspace retained all 13,007 previous bodies, their signatures and 359 implementation declarations. It emitted 260 of 277 requested instances. `GameItemEnv::new` passed separate Rust comparisons with and without item assets. Separate Rust comparisons cover 23 packet encodings and 28 cases for mannequin properties and skin names. Separate fixtures call the generic `channel_bits` directly with 11 sequences and compare `set_body_parts_last_state` with Rust for seven destination lengths. Rust fixtures check request map membership after additions, replacement and cancellation, and Java timestamps at second, millisecond, microsecond and nanosecond precision. Eighteen separate tests call both private map priority methods twice, checking duplicate names, missing directories and cyclic dependencies. Rust fixtures compare both square lookups, projected building lists through dynamic dispatch, spawn point reuse after clearing and cloned names after writes through an alias. Separate module tests compare 56 SQLite partitions, three direct calls to `merge_by<str>`, nine triangulations and seven mesh remapping cases with Rust. Four alarm scenarios compare the state and seven effect flags after each update. Log timestamps cover nine years including both `i64` extremes. Account timestamps cover a missing login, year 1, year 42, a leap day and the last second of year 9999. Other tests drain and reuse thread-local queues, distinguish the three states of `Option<Option<T>>` and compare float bits for water splashes, depth buffers and layered noise. The MT19937 test checks the output, cursor and four array entries after 1, 623, 624, 625 and 10,000 draws. It restores the 624-element array into a second generator with `copy_from_slice` and compares the next three draws across the wrap boundary. The translator requires matching fixed array lengths and scalar elements.
+Workspace translation took 181.43 seconds and native testing took 8.58 seconds. Compared with `beb462a`, the workspace retained all 13,007 previous bodies, their signatures and 359 implementation declarations. It emitted 260 of 277 requested instances. `GameItemEnv::new` passed separate Rust comparisons with and without item assets. Separate Rust comparisons cover 23 packet encodings and 28 cases for mannequin properties and skin names. Separate fixtures call the generic `channel_bits` directly with 11 sequences and compare `set_body_parts_last_state` with Rust for seven destination lengths. Rust fixtures check request map membership after additions, replacement and cancellation, and Java timestamps at second, millisecond, microsecond and nanosecond precision. Eighteen separate tests call both private map priority methods twice, checking duplicate names, missing directories and cyclic dependencies. Rust fixtures compare both square lookups, projected building lists through dynamic dispatch, spawn point reuse after clearing and cloned names after writes through an alias. Separate module tests compare 56 SQLite partitions, three direct calls to `merge_by<str>`, nine triangulations and seven mesh remapping cases with Rust. Four alarm scenarios compare the state and seven effect flags after each update. Log timestamps cover nine years including both `i64` extremes. Account timestamps cover a missing login, year 1, year 42, a leap day and the last second of year 9999. Other tests drain and reuse thread-local queues, distinguish the three states of `Option<Option<T>>` and compare float bits for water splashes, depth buffers and layered noise. The MT19937 test checks the output, cursor and four array entries after 1, 623, 624, 625 and 10,000 draws. It restores the 624-element array into a second generator with `copy_from_slice` and compares the next three draws across the wrap boundary. The translator requires matching fixed array lengths and scalar elements.
 
 The registry tests exercise thread-local maps cleared after loading Lua data. The service for each key delegates the borrow and collection operation to the host. A separate test updates one pose while two poses share an immutable skeleton.
 
@@ -137,25 +137,27 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 64.84% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 2,353 bodies (35.16%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 65.54% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 2,306 bodies (34.46%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
-All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,575 native Blood tests with Clang 19. Separate fixtures passed 115 tests covering iterators (60), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding (2), matrix indexing (1) and JSON reader construction (1). Nine negative cases trapped as expected, including integer overflow and out-of-bounds pixel access.
+All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,577 native Blood tests with Clang 19. Separate fixtures passed 115 tests covering iterators (60), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding (2), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
 | Library | Active bodies | Generated | Blocked | Generated share | Native tests passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 950 | 387 | 71.05% | 476 |
-| imageproc | 504 | 227 | 277 | 45.04% | 92 |
-| itertools | 914 | 451 | 463 | 49.34% | 52 |
+| Rust | 1,337 | 968 | 369 | 72.40% | 477 |
+| imageproc | 504 | 231 | 273 | 45.83% | 92 |
+| itertools | 914 | 471 | 443 | 51.53% | 52 |
 | itoa | 26 | 26 | 0 | 100% | 304 |
 | ryu | 40 | 40 | 0 | 100% | 66 |
 | regex | 311 | 177 | 134 | 56.91% | 69 |
 | log | 81 | 81 | 0 | 100% | 26 |
-| json | 1,009 | 681 | 328 | 67.49% | 620 |
+| json | 1,009 | 686 | 323 | 67.99% | 621 |
 | image | 1,441 | 677 | 764 | 46.98% | 228 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **4,339** | **2,353** | **64.84%** | **2,575** |
+| **Total** | **6,692** | **4,386** | **2,306** | **65.54%** | **2,577** |
 
-The ten translations took 19.67 seconds in sequence. Native tests took 21.70 seconds with fresh databases. The Python suite ran in parallel during part of the measurement. Compared with `f4907f8`, the driver added five library bodies and retained all 4,334 previous bodies, their signatures and 872 implementation declarations.
+The ten translations took 34.82 seconds in sequence. Native tests took 41.58 seconds with fresh databases. The Python suite ran in parallel during part of the measurement. Compared with `beb462a`, the driver added 47 library bodies and retained all 4,339 previous bodies and 872 implementation declarations. It added a generic `Clone` implementation for `Fuse<I>`. Two signatures changed. `FenwickTree::with_capacity` and `Array3d::new` now require a Blood `Clone` implementation to preserve observable calls in Rust vector repetition.
+
+Generic matrix tests call the original bodies, a scalar specialization and its caller. Field callbacks use separate `Fn` and `FnMut` witnesses. JSON reader tests compare byte columns and line numbers with Rust at every offset, including EOF. The byte search translation requires the verified crates.io archive and matching sources for `memchr` 2.8.4. Local replacements keep their own behavior.
 
 For overloaded compound assignments, the driver evaluates the receiver index once before evaluating the right operand. [Rust comparisons](../tests/test_overloaded_compound_place.py) cover early returns, nested fields, Fenwick tree updates and the flow and ordered edges of a Dinic network. Receivers that require custom `DerefMut` remain blocked.
 
@@ -209,7 +211,7 @@ At [libm 8f7436d](https://github.com/rust-lang/libm/tree/8f7436d260f000f05404254
 
 The 642 native `libm` tests run 41,795 assertions. They call generic `fma_round` directly on 72 inputs across both float widths and all four `Round` arguments, comparing result bits and status with the original Rust body. This revision ignores the rounding argument. The formatter tests compare 255 strings with Rust, including direct calls to `fmt_any_hex`, `LowerHex`, `Display` and `Debug` for scalars and pairs. They cover signed zeros, subnormals, infinities and both NaN signs.
 
-The ten reports list 1,018 local instances under `instances`. The driver emitted 475 of them, including five private array variants, and recorded a TODO for 543. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
+The ten reports list 1,024 local instances under `instances`. The driver emitted 475 of them, including five private array variants, and recorded a TODO for 549. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 

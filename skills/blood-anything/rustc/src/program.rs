@@ -14,6 +14,7 @@ use rustc_span::kw;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod direct_result;
+pub(crate) mod field_callback;
 mod unsafe_bytes;
 pub(crate) mod unsafe_outparams;
 pub(crate) mod unsafe_utf8;
@@ -631,6 +632,8 @@ fn invokes_param<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> bool 
             if let hir::ExprKind::Call(fun, args) = expr.kind {
                 if let ty::Param(param) = self.check.expr_ty(fun).peel_refs().kind()
                     && param.index == self.index
+                    // A stored callback keeps its type and state in the owner.
+                    && !matches!(fun.kind, ExprKind::Field(..))
                 {
                     self.found = true;
                 }
@@ -927,6 +930,40 @@ struct TraitUseScan<'a, 'tcx> {
     all_trait_impls: &'a HashMap<DefId, Vec<DefId>>,
 }
 
+// A call to Into on an integer needs the destination's From witness
+// exactly when the caller has the matching From bound. Check its argument
+// too, since different implementations may exist for other integer types.
+pub(crate) fn integer_from_bound<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: DefId,
+    source: Ty<'tcx>,
+    destination: Ty<'tcx>,
+) -> Option<DefId> {
+    if !matches!(destination.kind(), ty::Param(_)) || !source.is_integral() {
+        return None;
+    }
+    let tr = tcx.get_diagnostic_item(rustc_span::sym::From)?;
+    let mut bounds = tcx.param_env(caller).caller_bounds().filter_map(|clause| {
+        let bound = clause.as_trait_clause()?.skip_binder();
+        (bound.def_id() == tr && bound.self_ty() == destination
+            && bound.polarity == ty::ClausePolarity::Positive)
+            .then(|| bound.trait_ref.args.type_at(1))
+    });
+    (bounds.next()? == source && bounds.all(|other| other == source)).then_some(tr)
+}
+
+pub(crate) fn repeated_vec_element<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    method: DefId,
+    output: Ty<'tcx>,
+) -> Option<Ty<'tcx>> {
+    let ty::Adt(def, types) = output.kind() else { return None };
+    (method.krate == def.did().krate
+        && tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+        && matches!(tcx.def_path_str(method).as_str(), "std::vec::from_elem" | "alloc::vec::from_elem"))
+        .then(|| types.type_at(0))
+}
+
 pub(crate) fn inherent_slice_method(tcx: TyCtxt<'_>, id: DefId, names: &[&str]) -> bool {
     !id.is_local()
         && tcx.crate_name(id.krate).as_str() == "core"
@@ -1209,6 +1246,14 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     {
                         self.iterator_cursors.insert(param.index);
                     }
+                    if self.tcx.is_diagnostic_item(rustc_span::sym::Into, tr)
+                        && let Some(from) = integer_from_bound(
+                            self.tcx, self.owner, self.check.expr_ty_adjusted(receiver),
+                            self.check.expr_ty(expr),
+                        )
+                    {
+                        self.record(self.check.expr_ty(expr), from);
+                    }
                     // Extend's contract requires the input to be an
                     // IntoIterator. The consuming implementation needs that
                     // witness state even though the trait method receiver is
@@ -1369,6 +1414,12 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
             }
             hir::ExprKind::Call(fun, call_args) => {
                 if let ty::FnDef(method, args) = *self.check.expr_ty(fun).kind() {
+                    if let Some(element) = repeated_vec_element(self.tcx, method, self.check.expr_ty(expr))
+                        && let ty::Param(param) = element.kind()
+                        && let Some(clone) = self.tcx.lang_items().clone_trait()
+                    {
+                        self.uses.insert((clone, param.index));
+                    }
                     // The FromIterator contract itself requires the input to be
                     // an IntoIterator. Even when rustc resolves a concrete
                     // external implementation, lowering that consumption needs
@@ -3527,6 +3578,9 @@ impl<'tcx> Function<'tcx> {
             let rendered = if let Some(actual) = actual {
                 if matches!(actual.peel_refs().kind(), ty::Param(p) if p.index == param.index) {
                     implementor_name.clone()
+                } else if matches!(actual.kind(), ty::Alias(..)) {
+                    self.blood_with_current_projections(types, actual)
+                        .unwrap_or_else(|_| ident(formal.name))
                 } else {
                     types
                         .signature_type(actual)
@@ -3696,6 +3750,25 @@ impl<'tcx> Function<'tcx> {
                 }) || uses_trait_projection(tcx, ty, owner, param.index)
             });
             let needed = needed_traits.contains(&(owner, param.index));
+            // A local bound such as M: Map<I::Item> can reuse the item
+            // argument of an already declared iterator witness. Check its
+            // source as well as its spelling: other traits can also have Item.
+            let iterator_item = |ty: ty::Ty<'tcx>| {
+                let ty::Alias(_, alias) = ty.kind() else {
+                    return false;
+                };
+                let ty::AliasTyKind::Projection { def_id } = alias.kind else {
+                    return false;
+                };
+                let ty::Param(iter) = alias.args.type_at(0).kind() else {
+                    return false;
+                };
+                owner.is_local()
+                    && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)
+                    && self.traits.contains(&(tcx.parent(def_id), iter.index))
+                    && encodes_trait_type_parameters(tcx, owner)
+                    && self.blood_with_current_projections(types, ty).is_ok()
+            };
 
             if !(used || needed)
                 || !is_param(tr.self_ty())
@@ -3705,7 +3778,11 @@ impl<'tcx> Function<'tcx> {
                     .iter()
                     .skip(1)
                     .any(|arg| match arg.as_type() {
-                        Some(ty) => ty.has_non_region_param() && !matches!(ty.kind(), ty::Param(_)),
+                        Some(ty) => {
+                            ty.has_non_region_param()
+                                && !matches!(ty.kind(), ty::Param(_))
+                                && !iterator_item(ty)
+                        }
                         None => arg.as_region().is_none(),
                     })
                 || tcx.fn_trait_kind_from_def_id(owner).is_some()
@@ -6047,6 +6124,13 @@ fn fuse_clone_implementation(operations: &BTreeMap<String, Operation>) -> Option
     }
 }"
             .into(),
+            // Fuse derives Clone and inherits Clone::clone_from, which
+            // assigns a fresh clone even when both iterators are live.
+            "clone_from" if operations.contains_key("clone_op") =>
+                "fn clone_from(mut arg0: Self, arg1: Self) -> () {
+    arg0 = BaTrait_std_clone_Clone.clone_op(arg1)
+}"
+                .into(),
             _ => return None,
         };
         methods.push(method);
@@ -6563,6 +6647,14 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     .instantiate(tcx, args)
                     .skip_normalization();
                 if !instantiated.self_ty().has_non_region_param() {
+                    if tcx.fn_trait_kind_from_def_id(instantiated.def_id).is_some()
+                        && program.functions[caller].calls.iter().any(|call| call.target == *callee)
+                    {
+                        // Concrete callbacks need a specialized body, not an
+                        // invented implementation for the erased closure type.
+                        program.functions.get_mut(caller).unwrap().todo
+                            .get_or_insert_with(|| "concrete callback witness".into());
+                    }
                     continue;
                 }
                 let entry = requirements.entry(*caller).or_default();
@@ -6628,7 +6720,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 .as_ref()
                 .is_some_and(|name| heads.iter().any(|head| head == name));
             let mut bound = trait_name(tcx, tr);
-            if writable && encodes_trait_type_parameters(tcx, tr) {
+            if writable && tcx.fn_trait_kind_from_def_id(tr).is_some() {
+                if let Some(callback) = field_callback::bound(&program.types, key.id, *requirement, &heads) {
+                    bound = callback;
+                } else {
+                    writable = false;
+                }
+            } else if writable && encodes_trait_type_parameters(tcx, tr) {
                 let mut arguments = Vec::new();
                 for arg in requirement.args.iter().skip(1) {
                     if arg.as_region().is_some() {

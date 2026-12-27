@@ -1369,6 +1369,26 @@ impl<'tcx> Lower<'_, 'tcx> {
         // cannot select a trait witness on that tuple. Keep the Rust Self
         // type in the instance key so rustc resolves the individual calls.
         let trait_method = self.tcx.trait_of_assoc(target).is_some();
+        // A function pointer stored in a generic owner has a concrete Blood
+        // representation. Specialize the body so calls use that pointer
+        // directly; an erased closure would lose its identity and captures.
+        let stored_pointer = |index: usize, arg: ty::GenericArg<'tcx>| {
+            matches!(arg.as_type().map(|ty| ty.kind()), Some(ty::FnPtr(..)))
+                && !arg.has_non_region_param()
+                && self
+                    .program
+                    .functions
+                    .get(&Key::original(target))
+                    .is_some_and(|f| !f.callables.contains_key(&(index as u32)))
+                && self.tcx.param_env(target).caller_bounds().any(|clause| {
+                    let Some(bound) = clause.as_trait_clause() else {
+                        return false;
+                    };
+                    let bound = bound.skip_binder();
+                    bound.self_ty().is_param(index as u32)
+                        && self.tcx.fn_trait_kind_from_def_id(bound.def_id()).is_some()
+                })
+        };
         // Local trait bounds on &T and 128-bit integers also need the
         // original Rust type to distinguish implementations after erasure.
         let erased_witness = |index: usize, arg: ty::GenericArg<'tcx>| {
@@ -1376,12 +1396,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 || matches!(arg.as_type().map(|t| t.kind()),
                     Some(ty::Ref(_, inner, hir::Mutability::Not)) if scalar(*inner)))
                 && self.program.functions.get(&Key::original(target)).is_some_and(|f| {
-                    f.traits.iter().any(|(owner, param)| owner.is_local() && *param as usize == index)
+                    f.traits.iter().any(|(owner, param)| {
+                        *param as usize == index && (owner.is_local()
+                            || arg.as_type().is_some_and(wide_int) && self.tcx.is_diagnostic_item(sym::From, *owner))
+                    })
                 })
         };
         if args.len() == self.tcx.generics_of(target).count()
             && args.iter().enumerate().all(|(index, a)| {
                 a.as_type().is_some_and(supported)
+                    || stored_pointer(index, a)
                     || erased_witness(index, a)
                     || (trait_method && index == 0 && a.as_type().is_some_and(wide_int))
                     || a.as_region().is_some()
@@ -3706,6 +3730,65 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
+    pub(super) fn stored_callback(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        fun: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        if !self.local_field_place(fun) {
+            return Err("computed callback owner".into());
+        }
+        let method = self
+            .check
+            .type_dependent_def_id(e.hir_id)
+            .ok_or("stored callback")?;
+        let owner = self
+            .tcx
+            .trait_of_assoc(method)
+            .ok_or("stored callback trait")?;
+        let reference = ty::TraitRef::new(self.tcx, owner, self.check.node_args(e.hir_id));
+        let (name, mutable, inputs) = crate::program::field_callback::witness(self.tcx, reference)
+            .ok_or("unsupported callback field")?;
+        if reference.self_ty() != self.check.expr_ty(fun) || inputs.len() != args.len() {
+            return Err("callback receiver adjustment".into());
+        }
+        let mode = if mutable { "mut " } else { "" };
+        let mut values = vec![format!("{mode}{}", self.expr(fun)?)];
+        for (arg, input) in args.iter().zip(inputs) {
+            if let ty::Ref(_, inner, hir::Mutability::Mut) = input.kind() {
+                let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = arg.kind else {
+                    return Err("callback reborrow".into());
+                };
+                if !self.local_field_place(place) || self.check.expr_ty(place) != *inner {
+                    return Err("computed mutable callback argument".into());
+                }
+                values.push(format!("mut {}", self.expr(place)?));
+                continue;
+            }
+            // Shared witnesses read Copy inputs. A mutable witness can
+            // consume affine inputs, so copy explicitly when Rust does.
+            let copy = self.tcx.type_is_copy_modulo_regions(
+                ty::TypingEnv::post_analysis(self.tcx, self.id),
+                input,
+            );
+            let value = self.expr(arg)?;
+            let value = if input.is_ref() || (!mutable && copy) {
+                value
+            } else if !mutable {
+                return Err("owned shared callback input".into());
+            } else if copy {
+                let temp = self.unique_local("baCopy".into());
+                format!("{{ let {temp}: {} = {value}; {temp}.clone() }}", self.ty(input)?)
+            } else {
+                format!("move {value}")
+            };
+            values.push(value);
+        }
+        self.propagated_refs.borrow_mut().push(reference);
+        Ok(format!("{name}.invoke({})", values.join(", ")))
+    }
+
     // Pure reads and arithmetic on them have no side effects and can inline
     // into a call: evaluation order against the other arguments is unobservable.
     fn pure_projection(expr: &Expr<'tcx>) -> bool {
@@ -3737,16 +3820,34 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("fn pointer callee".into());
         };
         let n = e.hir_id.local_id.as_u32();
-        let callee = self.unique_local(format!("baCallee{n}"));
-        let mut lines = vec![format!(
-            "let {callee}: {} = {}",
-            self.ty(callee_ty)?,
+        let copy_projections = args.iter().any(|arg| matches!(arg.kind, E::Field(..) | E::Index(..)))
+            && args.iter().all(|arg| {
+                let ty = self.check.expr_ty(arg);
+                !ty.is_ref()
+                    && ty == self.check.expr_ty_adjusted(arg)
+                    && self.tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                        ty,
+                    )
+            });
+        let mut lines = Vec::new();
+        let callee = if copy_projections && self.fixed_local(fun) {
+            // Keep the original parameter's borrow contract: rebinding a
+            // generic fn pointer makes Blood tie its output to local inputs.
             self.expr(fun)?
-        )];
+        } else {
+            let name = self.unique_local(format!("baCallee{n}"));
+            lines.push(format!(
+                "let {name}: {} = {}",
+                self.ty(callee_ty)?,
+                self.expr(fun)?
+            ));
+            name
+        };
         // Inlined locals are read at the call, after every bound argument has
         // run: a bound argument could have changed them by then.
         let by_value = |arg: &Expr<'tcx>| !self.check.expr_ty(arg).is_ref();
-        if args.iter().any(|arg| by_value(arg) && matches!(arg.kind, E::Path(_)))
+        if !copy_projections && args.iter().any(|arg| by_value(arg) && matches!(arg.kind, E::Path(_)))
             && args.iter().any(|arg| by_value(arg) && !Self::pure_projection(arg))
         {
             return Err("fn pointer argument order".into());
@@ -3779,7 +3880,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("fn pointer reference argument".into());
                 }
                 immediate.push(self.expr(place)?);
-            } else if Self::pure_projection(arg) && matches!(arg.kind, E::Path(_)) {
+            } else if !copy_projections && Self::pure_projection(arg) && matches!(arg.kind, E::Path(_)) {
                 // Only plain local reads inline: a projection into a mutably
                 // borrowed owner (a field or an element of self) would hold a
                 // read borrow of it across the call and clash with the owner's
@@ -3790,13 +3891,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 while let E::Use(inner, _) | E::DropTemps(inner) = cursor.kind {
                     cursor = inner;
                 }
-                if matches!(cursor.kind, E::Field(..) | E::Index(..)) {
+                let projection = matches!(cursor.kind, E::Field(..) | E::Index(..));
+                if projection && !copy_projections {
                     // A projection temporary would borrow its owner across the
                     // call and clash with the owner's mutation in the same body.
                     return Err("fn pointer projection argument".into());
                 }
                 immediate.push(String::new());
-                let text = self.expr(arg)?;
+                let mut text = self.expr(arg)?;
+                if copy_projections && matches!(cursor.kind, E::Field(..) | E::Index(..) | E::Path(_)) {
+                    text = format!("({text}).clone()");
+                }
                 let name = self.unique_local(format!("baFpArg{n}_{index}"));
                 lines.push(format!(
                     "let {name}: {} = {text}",
@@ -4090,6 +4195,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .collect::<Result<Vec<_>, _>>()?;
             let callee = explicit_deref_path.unwrap_or(fun);
             return Ok(format!("{}({})", self.expr(callee)?, args.join(", ")));
+        }
+        // A constructor can invoke a callback before moving it into its
+        // result. This parameter still has the owner's generic type F.
+        if matches!(self.check.expr_ty(fun).kind(), ty::Param(_))
+            && matches!(fun.kind, E::Path(_))
+            && self
+                .check
+                .type_dependent_def_id(e.hir_id)
+                .and_then(|method| self.tcx.trait_of_assoc(method))
+                .and_then(|owner| self.tcx.fn_trait_kind_from_def_id(owner))
+                == Some(ty::ClosureKind::Fn)
+        {
+            return self.stored_callback(e, fun, args);
         }
         if matches!(self.check.expr_ty(fun).kind(), ty::FnPtr(..)) {
             return self.fn_pointer_call(e, fun, args);
@@ -5276,33 +5394,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             let recv = self.expr(arg)?;
             return self.unwrap_option_call(self.check.expr_ty(e), &recv, false);
         }
-        if let [needle, haystack] = args
-            && !id.is_local()
-            && tcx.crate_name(id.krate).as_str() == "memchr"
-            && tcx.def_path_str(id) == "memchr::memchr"
-            && self.check.expr_ty_adjusted(needle) == tcx.types.u8
-            && let ty::Ref(_, slice, hir::Mutability::Not) =
-                *self.check.expr_ty_adjusted(haystack).kind()
-            && matches!(*slice.kind(), ty::Slice(element) if element == tcx.types.u8)
-            && let ty::Adt(def, params) = self.check.expr_ty(e).kind()
-            && tcx.is_lang_item(def.did(), LangItem::Option)
-            && params.type_at(0).is_usize()
-        {
-            // Evaluate both arguments exactly once, even for an empty slice.
-            let suffix = e.hir_id.local_id.as_u32();
-            let byte = self.unique_local(format!("baNeedle{suffix}"));
-            let bytes = format!("baBytes{suffix}");
-            let index = format!("baIndex{suffix}");
-            let found = format!("baFound{suffix}");
-            let hit = block(&[format!("{found} = .Some({index})"), "break".into()]);
-            let search = block(&[format!("if {bytes}[{index}] == {byte} {hit}")]);
-            return Ok(block(&[
-                format!("let {byte}: u8 = {}", self.expr(needle)?),
-                format!("let {bytes}: [u8] = {}", self.expr(haystack)?),
-                format!("let {found}: Option<u64> = .None"),
-                format!("for {index} in 0u64..{bytes}.len() {search}"),
-                found,
-            ]));
+        if let Some(search) = self.byte_search(e, fun, args, false)? {
+            return Ok(search);
         }
         if args.is_empty()
             && !id.is_local()
@@ -5538,18 +5631,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
         }
         if let [value, count] = args
-            && !id.is_local()
-            && tcx.item_name(id).as_str() == "from_elem"
-            && let ty::Adt(def, types) = self.check.expr_ty(e).kind()
-            && tcx.is_diagnostic_item(sym::Vec, def.did())
-            && matches!(
-                tcx.def_path_str(id).as_str(),
-                "std::vec::from_elem" | "alloc::vec::from_elem"
-            )
+            && let Some(element) = crate::program::repeated_vec_element(tcx, id, self.check.expr_ty(e))
         {
             // vec![expr; n] evaluates expr once, before n, even for n == 0.
             // User-defined Clone implementations may have observable effects.
-            let element = types.type_at(0);
             let cloneable =
                 self.program.types.cloneable_data(element) && !self.handwritten_clone(element);
             if !element.is_primitive() && !cloneable {
@@ -5557,9 +5642,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             let ty = self.ty(element)?;
             let suffix = e.hir_id.local_id.as_u32();
-            let item = format!("baElement{suffix}");
-            let length = format!("baLength{suffix}");
-            let output = format!("baVector{suffix}");
+            let item = self.unique_local(format!("baElement{suffix}"));
+            let length = self.unique_local(format!("baLength{suffix}"));
+            let output = self.unique_local(format!("baVector{suffix}"));
+            if matches!(element.kind(), ty::Param(_)) {
+                // Vec::from_elem clones n - 1 times and moves the original
+                // into the last slot. Even a Copy type can customize Clone.
+                let witness = self.clone_witness().ok_or("vector repetition Clone witness")?;
+                return Ok(block(&[
+                    format!("let {item}: {ty} = {}", self.expr(value)?),
+                    format!("let {length}: u64 = {}", self.expr(count)?),
+                    format!("let {output}: Vec<{ty}> = []"),
+                    format!("while {output}.len() + 1u64 < {length} {{ {output}.push({witness}.clone_op({item})) }}"),
+                    format!("if {length} != 0u64 {{ {output}.push(move {item}) }}"),
+                    output,
+                ]));
+            }
             let copy = if element.is_primitive() {
                 ""
             } else {
@@ -9198,6 +9296,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(&index) = function.virtual_calls.get(&e.hir_id) {
             return self.bound_callback(index, args);
         }
+        if args.is_empty()
+            && let Some(count) = self.byte_search_count(e, receiver)?
+        {
+            return Ok(count);
+        }
         if self
             .check
             .type_dependent_def_id(e.hir_id)
@@ -12545,11 +12648,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push("()".into());
             return Ok(block(&lines));
         }
-        // copy_from_slice: exact length check then elementwise copy. Both
-        // sides panic on a length mismatch before writing anything.
-        if name == "copy_from_slice"
+        // Check the destination before evaluating the source, then check
+        // lengths before the first copy or Clone::clone_from call.
+        if matches!(name, "copy_from_slice" | "clone_from_slice")
             && let [source] = args
-            && self.inherent_slice_method(id, &["copy_from_slice"])
+            && self.inherent_slice_method(id, &[name])
         {
             let mut lines = Vec::new();
             // A subslice destination evaluates its bounds and panics before
@@ -12579,6 +12682,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ty::Array(elem, _) => *elem,
                 _ => return Err("copy_from_slice source".into()),
             };
+            if name == "clone_from_slice"
+                && matches!(elem.kind(), ty::Param(_))
+                && tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, self.id), elem)
+                && let Some((base, start, end)) = &subslice
+                && self.fixed_local(source)
+                && matches!(source_ty.kind(), ty::Slice(_))
+            {
+                let witness = self.clone_from_witness(elem).ok_or("slice Clone witness")?;
+                lines.push(format!("let {src} = {}", self.expr(source)?));
+                lines.push(format!("assert {src}.len() == ({end} - {start})"));
+                lines.push(format!(
+                    "for {at} in 0u64..{src}.len() {{ {witness}.clone_from(mut {base}[{start} + {at}], {src}[{at}]) }}"
+                ));
+                lines.push("()".into());
+                return Ok(block(&lines));
+            }
             if !elem.is_numeric() && !elem.is_bool() && !elem.is_char() || wide_int(elem) {
                 return Err("copy_from_slice element".into());
             }
@@ -13010,6 +13129,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 if dest == source_ty {
                     return self.expr(receiver);
+                }
+                if let Some(tr) = crate::program::integer_from_bound(tcx, self.id, source_ty, dest)
+                    && let Some(from) = tcx.associated_items(tr)
+                        .in_definition_order().find(|item| item.name().as_str() == "from")
+                {
+                    let site = tcx.mk_args(&[dest.into(), source_ty.into()]);
+                    return self.call_operation_with_site(
+                        e, tr, from.def_id, &[receiver], false, Some(site),
+                    );
                 }
                 let convert = (|| {
                     let tr = tcx.get_diagnostic_item(sym::From)?;
