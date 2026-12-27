@@ -14840,13 +14840,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 _ => None,
             }
         {
-            let scalar = elem.is_numeric() && !wide_int(elem)
-                || elem.is_bool()
-                || elem.is_char()
-                || elem.peel_refs().is_str()
-                || elem
-                    .ty_adt_def()
-                    .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String));
+            let has_wide_int = elem.walk().filter_map(|arg| arg.as_type()).any(|part| {
+                part.is_integral() && wide_int(part)
+            });
+            let scalar = !has_wide_int
+                && (self.blood_ordered(elem) || elem.peel_refs().is_str());
             let sort = if scalar {
                 "sort()".to_string()
             } else {

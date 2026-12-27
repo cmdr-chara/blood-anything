@@ -1626,6 +1626,18 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     let clone_method = self.tcx.trait_of_assoc(method).is_some_and(|tr| {
                         self.tcx.is_lang_item(tr, crate::LangItem::Clone)
                     }) && self.tcx.item_name(method).as_str() == "clone";
+                    if matches!(self.tcx.item_name(method).as_str(), "sort" | "sort_unstable")
+                        && let Some(element) = sequence_element
+                    {
+                        // Ordering a sequence compares its elements even when
+                        // no comparison syntax appears in the caller. Tuple
+                        // ordering can use generic leaves recursively.
+                        for part in element.walk().filter_map(|arg| arg.as_type()) {
+                            if let ty::Param(param) = part.kind() {
+                                self.comparisons.insert(param.index);
+                            }
+                        }
+                    }
                     if self.tcx.item_name(method).as_str() == "binary_search"
                         && let Some(element) = sequence_element
                     {
