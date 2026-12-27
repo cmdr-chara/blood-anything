@@ -1468,8 +1468,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
         }
+        let parents = tcx.generics_of(tr).count();
         if projection.is_none() {
             let function = &self.program.functions[&self.key];
+            // R: Transform<I::Item> dispatches on R. Its trait parameters
+            // are already carried by R's bound. Scanning I::Item here
+            // would issue the operation on I's witness instead.
+            let direct_receiver = method_has_receiver
+                && tr.is_local()
+                && encodes_trait_type_parameters(tcx, tr)
+                && matches!(
+                    site.type_at(0).kind(),
+                    ty::Param(p) if function.traits.contains(&(tr, p.index))
+                )
+                && tcx.param_env(self.id).caller_bounds().any(|clause| {
+                    clause.as_trait_clause().is_some_and(|bound| {
+                        let bound = bound.skip_binder();
+                        bound.def_id() == tr
+                            && bound.trait_ref.args.iter().eq(site.iter().take(parents))
+                    })
+                });
             // Exact projection receivers are recognized above. For methods
             // with a receiver, do not reinterpret the operation as a method
             // of an associated type merely because that associated type is
@@ -1478,7 +1496,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             // the implementing type because they have no exact receiver.
             let site_types = site
                 .iter()
-                .skip(usize::from(method_has_receiver))
+                .skip(if direct_receiver {
+                    parents
+                } else {
+                    usize::from(method_has_receiver)
+                })
                 .filter_map(|arg| arg.as_type());
             'site_args: for arg in site_types {
                 if matches!(arg.peel_refs().kind(), ty::Closure(..)) {
@@ -1517,7 +1539,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
         }
-        let parents = tcx.generics_of(tr).count();
         let implementor = site
             .iter()
             .find_map(|arg| arg.as_type())

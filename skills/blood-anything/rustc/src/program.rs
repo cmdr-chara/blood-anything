@@ -3439,6 +3439,39 @@ impl<'tcx> Function<'tcx> {
         result
     }
 
+    // A local bound like R: Transform<I::Item> can reuse the earlier
+    // witness for I. Match the rustc parameter and associated item, since
+    // unrelated traits can both declare a type with the same name.
+    fn projected_trait_argument(
+        &self,
+        types: &Types<'tcx>,
+        owner: DefId,
+        argument: Ty<'tcx>,
+    ) -> Option<String> {
+        let tcx = types.tcx;
+        let ty::Alias(_, alias) = argument.kind() else {
+            return None;
+        };
+        let ty::AliasTyKind::Projection { def_id } = alias.kind else {
+            return None;
+        };
+        let ty::Param(source) = alias.args.type_at(0).kind() else {
+            return None;
+        };
+        if !owner.is_local()
+            || !encodes_trait_type_parameters(tcx, owner)
+            || alias.args.len() != 1
+        {
+            return None;
+        }
+        let name = projection_name(tcx, projection_owner_name(source.name, source.index), def_id);
+        let &(_, index, item) = self.projection_sources.get(&name)?;
+        if index != source.index || item != def_id {
+            return None;
+        }
+        self.blood_with_current_projections(types, argument).ok()
+    }
+
     fn emit_projected_trait(
         &mut self,
         types: &Types<'tcx>,
@@ -3527,6 +3560,8 @@ impl<'tcx> Function<'tcx> {
             let rendered = if let Some(actual) = actual {
                 if matches!(actual.peel_refs().kind(), ty::Param(p) if p.index == param.index) {
                     implementor_name.clone()
+                } else if let Some(projected) = self.projected_trait_argument(types, owner, actual) {
+                    projected
                 } else {
                     types
                         .signature_type(actual)
@@ -3705,7 +3740,11 @@ impl<'tcx> Function<'tcx> {
                     .iter()
                     .skip(1)
                     .any(|arg| match arg.as_type() {
-                        Some(ty) => ty.has_non_region_param() && !matches!(ty.kind(), ty::Param(_)),
+                        Some(ty) => {
+                            ty.has_non_region_param()
+                                && !matches!(ty.kind(), ty::Param(_))
+                                && self.projected_trait_argument(types, owner, ty).is_none()
+                        }
                         None => arg.as_region().is_none(),
                     })
                 || tcx.fn_trait_kind_from_def_id(owner).is_some()
