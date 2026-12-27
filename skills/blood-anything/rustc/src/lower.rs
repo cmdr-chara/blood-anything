@@ -8669,7 +8669,14 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         continue;
                     }
                     let value = if let Some(init) = local.init {
-                        self.text_copy_value(init)?
+                        if local.els.is_some()
+                            && let Some(converted) =
+                                self.integer_try_from_unobserved(init, local.pat)?
+                        {
+                            converted
+                        } else {
+                            self.text_copy_value(init)?
+                        }
                     } else {
                         if !matches!(local.pat.kind, PatKind::Binding(_, _, _, None)) {
                             return Err("uninitialized local".into());

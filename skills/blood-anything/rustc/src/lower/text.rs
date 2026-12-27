@@ -64,9 +64,12 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     pub(super) fn str_method(&self, id: DefId, name: &str) -> bool {
+        self.tcx.item_name(id).as_str() == name && self.inherent_str_method(id)
+    }
+
+    fn inherent_str_method(&self, id: DefId) -> bool {
         let tcx = self.tcx;
-        tcx.item_name(id).as_str() == name
-            && tcx.crate_name(id.krate).as_str() == "core"
+        tcx.crate_name(id.krate).as_str() == "core"
             && tcx.trait_of_assoc(id).is_none()
             && tcx
                 .impl_of_assoc(id)
@@ -770,8 +773,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             _ => return Ok(None),
         };
         if !self.check.expr_ty_adjusted(receiver).peel_refs().is_str()
-            || tcx.crate_name(source.krate).as_str() != "core"
-            || tcx.trait_of_assoc(source).is_some()
+            || !self.inherent_str_method(source)
         {
             return Ok(None);
         }
@@ -780,7 +782,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Only fuse a fresh str::Matches with Iterator::count. A stored
         // iterator could have been partially consumed.
         if op == "count"
-            && self.str_method(source, "matches")
+            && method.as_str() == "matches"
             && let [pattern] = split_args
         {
             return self.search_text("matches", receiver, pattern).map(Some);
@@ -849,6 +851,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                     format!("let {input}: str = ({text})[0..].clone()"),
                     format!("baSplitOwned({input}, {separator})"),
                 ])));
+            }
+            ("lines", []) => {
+                self.helper("baLines");
+                return Ok(Some(format!("baLines({})", self.expr(receiver)?)));
             }
             ("split_whitespace", []) => {
                 self.helper("baSplitWhitespace");
