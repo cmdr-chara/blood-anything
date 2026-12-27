@@ -912,6 +912,28 @@ const POP_CHAR: &str = "fn baPopChar(mut text: str) -> Option<u32> {
     .Some(scalar)
 }";
 
+
+const LINES: &str = "fn baLines(s: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let bytes: [u8] = s
+    let start: u64 = 0
+    while start < s.len() {
+        let at: u64 = start
+        while at < s.len() && bytes[at] != 10u8 {
+            at += 1
+        }
+        if at == s.len() {
+            lines.push((s[start..]).clone())
+            start = s.len()
+        } else {
+            let end: u64 = if at > start && bytes[at - 1] == 13u8 { at - 1 } else { at }
+            lines.push((s[start..end]).clone())
+            start = at + 1
+        }
+    }
+    lines
+}";
+
 const BYTE_CURSOR: &str = "fn baReadByte(text: str, mut at: u64) -> Option<u8> {
     let bytes: [u8] = text
     if at == bytes.len() { return .None }
@@ -1265,6 +1287,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baUtf16" => &[UTF16],
         "baLossyUtf16" => &[LOSSY_UTF16],
         "baPopChar" => &[POP_CHAR],
+        "baLines" => &[LINES],
         "baReadByte" => &[BYTE_CURSOR],
         "baReadUtf16" => &[UTF16_CURSOR],
         "baReadText" => &[READ_TEXT],
