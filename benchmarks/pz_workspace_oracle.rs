@@ -3646,6 +3646,8 @@ mod pz_display;
 mod pz_slice_ends;
 #[path = "pz_worldmap.rs"]
 mod worldmap_probe;
+#[path = "pz_zones.rs"]
+mod zone_probe;
 
 // Extract the private functions from the same checkout as the translation.
 include!("numeric.rs");
@@ -3911,6 +3913,7 @@ fn main() -> std::io::Result<()> {
     pz_display::generate(output)?;
     pz_slice_ends::generate(output)?;
     worldmap_probe::generate(output)?;
+    zone_probe::generate(output)?;
     optional_vectors(output)?;
     cached_revision(output)?;
     indexed_loans(output)?;
