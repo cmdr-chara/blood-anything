@@ -10923,6 +10923,28 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     && !both_textual
                     && !ordered
                 {
+                    // Blood orders tuples lexicographically with the same
+                    // primitive partial ordering as Rust. Admit only tuples
+                    // whose elements have the same representation in both
+                    // languages; in particular wide integers are pairs of
+                    // limbs here, not single ordered integers.
+                    fn tuple_orderable(ty: ty::Ty<'_>) -> bool {
+                        if ty.is_unit() || ty.is_bool() || (ty.is_numeric() && !wide_int(ty)) {
+                            return true;
+                        }
+                        matches!(ty.kind(), ty::Tuple(fields)
+                            if !fields.is_empty() && fields.iter().all(|field| tuple_orderable(field)))
+                    }
+                    let tuple_left = left.peel_refs();
+                    if matches!(op.node.as_str(), "<" | "<=" | ">" | ">=")
+                        && tuple_left == right.peel_refs()
+                        && matches!(tuple_left.kind(), ty::Tuple(_))
+                        && tuple_orderable(tuple_left)
+                    {
+                        let lhs = self.expr(x)?;
+                        let rhs = self.expr(y)?;
+                        return Ok(format!("({lhs} {} {rhs})", op.node.as_str()));
+                    }
                     // Both languages compare hash containers by content, not by
                     // insertion order. Nominal values may define their own equality.
                     let container = left.peel_refs();
