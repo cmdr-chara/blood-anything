@@ -2438,6 +2438,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.state_input || function.state_output {
             self.check_state_forward(function, args)?;
         }
+        if function.writer_loans {
+            return Err("unproven writer loan forwarding".into());
+        }
         if function.any_type_id.is_some() {
             return Err("Any projection requires a borrowed host handle".into());
         }
@@ -3245,6 +3248,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             values.push(format!("mut {}", self.program.functions[&self.key].params[args.len()].0));
         } else if function.state_input {
             values.push(format!("move {}", self.program.functions[&self.key].params[1].0));
+        }
+        if let Some(writer) = &function.display_writer {
+            let caller = &self.program.functions[&self.key];
+            if !self.key.is_original() || !key.is_original()
+                || !function.state_methods.is_empty() || !function.loan_operations.is_empty()
+                || self.display_writer.is_some()
+                || !writer.identity_site(caller, function, instantiation, &generic_suffix)
+            {
+                return Err("non-identity format dispatch".into());
+            }
+            self.display_writer = Some(writer.clone());
+            generic_suffix.pop();
+            generic_suffix.push_str(", BaDisplay>");
         }
         if !function.state_methods.is_empty() || !function.loan_operations.is_empty() {
             let declared = if function.state_input || function.state_output {

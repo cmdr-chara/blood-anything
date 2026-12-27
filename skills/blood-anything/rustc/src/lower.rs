@@ -8,6 +8,8 @@ mod global_objects;
 pub(crate) use global_objects::static_handle_writer;
 mod cursors;
 mod decimal;
+mod writer;
+pub(crate) use writer::{writer_fields, DisplayWriter};
 mod derived_debug;
 mod integer;
 mod iter;
@@ -270,6 +272,7 @@ pub struct Lower<'a, 'tcx> {
     pub propagation_edges: RefCell<Vec<(DefId, ty::GenericArgsRef<'tcx>)>>,
     pub state_methods: std::collections::BTreeMap<String, StateMethod>,
     pub loan_operations: BTreeSet<LoanOperation>,
+    pub display_writer: Option<writer::DisplayWriter>,
     pub blocked: Option<String>,
     prologues: Vec<String>,
     pattern_guards: RefCell<Vec<String>>,
@@ -674,6 +677,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             propagation_edges: RefCell::new(Vec::new()),
             state_methods: Default::default(),
             loan_operations: Default::default(),
+            display_writer: None,
             blocked: None,
             prologues,
             pattern_guards: RefCell::new(Vec::new()),
@@ -7585,6 +7589,15 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     if let PatKind::Binding(hir::BindingMode::MUT, key, _, None) = local.pat.kind
                         && let Some(init) = local.init
                         && local.els.is_none()
+                        && let E::Struct(_, [_, _, _], hir::StructTailExpr::None) = init.kind
+                        && let Some(line) = self.writer_binding(b, key, init)?
+                    {
+                        lines.push(line);
+                        continue;
+                    }
+                    if let PatKind::Binding(hir::BindingMode::MUT, key, _, None) = local.pat.kind
+                        && let Some(init) = local.init
+                        && local.els.is_none()
                         && self.decimal_new(init)
                         && self.decimal_scratch_only(b, key)
                     {
@@ -9811,7 +9824,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
     // Formatter results have their own lowering.
     fn fallible(&self, ty: Ty<'tcx>) -> bool {
         result_parts(self.tcx, ty).is_some_and(|(_, error)| {
-            !matches!(error.kind(), ty::Adt(def, _)
+            self.program.functions[&self.key].writer_loans || !matches!(error.kind(), ty::Adt(def, _)
                 if matches!(self.tcx.def_path_str(def.did()).as_str(), "core::fmt::Error" | "std::fmt::Error"))
         })
     }
@@ -11970,6 +11983,16 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                                     destructured_error = Some(format!(".Err({outer})"));
                                 }
                                 PatKind::Expr(_) if self.check.pat_ty(inner).is_integral() => (),
+                                PatKind::Expr(expr)
+                                    if let hir::PatExprKind::Path(ref path) = expr.kind
+                                        && let Res::Def(hir::def::DefKind::Ctor(..), id) =
+                                            self.check.qpath_res(path, expr.hir_id)
+                                        && let Some(def) = self.check.pat_ty(inner).ty_adt_def()
+                                        && def.is_struct() && def.did() == self.tcx.parent(id)
+                                        && def.non_enum_variant().fields.is_empty() =>
+                                {
+                                    destructured_error = Some(".Err(_)".into());
+                                }
                                 _ => return Err("destructured error".into()),
                             }
                         }

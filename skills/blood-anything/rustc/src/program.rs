@@ -121,6 +121,8 @@ pub struct Function<'tcx> {
     pub state_input: bool,
     pub state_mut: bool,
     pub state_output: bool,
+    pub writer_loans: bool,
+    pub display_writer: Option<crate::lower::DisplayWriter>,
     pub state_methods: BTreeMap<String, crate::lower::StateMethod>,
     pub loan_operations: BTreeSet<crate::lower::LoanOperation>,
     pub erased_borrows: bool,
@@ -2484,6 +2486,8 @@ impl<'tcx> Function<'tcx> {
             && !self.erased_borrows
             && self.output_constructor.is_none()
             && !self.state_input && !self.state_output
+            && !self.writer_loans
+            && self.display_writer.is_none()
             && self.cell_setter.is_none()
             && self.any_type_id.is_none()
             && self.static_object.is_none()
@@ -2921,6 +2925,14 @@ impl<'tcx> Function<'tcx> {
                 name
             };
             if index == 0
+                && let Some([first, ..]) = crate::lower::writer_fields(tcx, id, sig)
+            {
+                self.params.push((name, types.signature_type(first)?));
+                self.effects.mutable.insert(index);
+                self.writer_loans = true;
+                continue;
+            }
+            if index == 0
                 && sig.output().is_unit()
                 && let Some((mapped, setter)) = types.cell_setter(body)
             {
@@ -3127,6 +3139,14 @@ impl<'tcx> Function<'tcx> {
             }
             self.params.push((name, mapped));
         }
+        if self.writer_loans {
+            let [_, second, error] = crate::lower::writer_fields(tcx, id, sig).unwrap();
+            let mut names = self.params.iter().map(|(name, _)| name.clone()).collect();
+            for (name, field) in [("baLoan", second), ("baStatus", error)] {
+                self.effects.mutable.insert(self.params.len());
+                self.params.push((unique_name(name.into(), &mut names), types.signature_type(field)?));
+            }
+        }
         if self.state_mut {
             let (_, state) = crate::lower::state_loan(tcx, sig.inputs()[0].peel_refs())
                 .ok_or("missing state type")?;
@@ -3180,7 +3200,7 @@ impl<'tcx> Function<'tcx> {
                 .and_then(|sig| result_parts(tcx, sig.output()))
                 .is_some_and(|(_, error)| types.error_needs_value(error));
         if let Some((value, error)) = result_parts(tcx, output) {
-            if types.error_needs_value(error) || generic_needs_value {
+            if types.error_needs_value(error) || generic_needs_value || self.writer_loans {
                 let vb = types.signature_type(value)?;
                 let eb = types.blood(error)?;
                 value_result = Some(format!("std.Result<{vb}, {eb}>"));
@@ -3840,6 +3860,9 @@ impl<'tcx> Function<'tcx> {
         if !self.loan_operations.is_empty() {
             let bounds = self.loan_operations.iter().map(crate::lower::LoanOperation::dispatch_bound).collect::<Vec<_>>().join(" + ");
             generics.push(format!("BaProvider: {bounds}"));
+        }
+        if let Some(writer) = &self.display_writer {
+            writer.add_bound(&mut generics, self.operations.is_empty());
         }
         if !generics.is_empty() {
             head.push_str(&format!("<{}>", generics.join(", ")));
@@ -4615,6 +4638,8 @@ impl<'tcx> Program<'tcx> {
         let dispatch_only = self.functions[&key].repeated_bound;
         let mut code = (if dispatch_only {
             Err(REPEATED_BOUND.into())
+        } else if self.functions[&key].writer_loans {
+            lower.writer_body(body)
         } else if self.functions[&key].state_input || self.functions[&key].state_output {
             lower.state_loan_body(body)
         } else if self.functions[&key].display_fmt {
@@ -6535,9 +6560,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         );
         let methods = lower.state_methods;
         let loan_operations = lower.loan_operations;
+        let display_writer = lower.display_writer;
         let f = program.functions.get_mut(&id).unwrap();
         f.state_methods = methods;
         f.loan_operations = loan_operations;
+        f.display_writer = display_writer;
         for name in storable {
             for declaration in &mut f.generics {
                 if declaration == &name {
