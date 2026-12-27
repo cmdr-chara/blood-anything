@@ -12,6 +12,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ba import package_manifest
 from hosts import extra
+from managed_hosts import managed
 
 NUM = {
     f"{kind}{bits}": f"c_{sign}int{bits}"
@@ -226,6 +227,14 @@ pub fn {name}({", ".join(public)}) -> Result<{ret}, i32> {{
     return rs + "}\n" + "".join(wrappers), py + "".join(methods)
 
 
+def host_files(functions, batch, include_managed):
+    rs, py = bindings(functions, batch)
+    files = {"bindings.rs": rs, "bindings.py": py, **extra(functions)}
+    if include_managed:
+        files.update(managed(functions))
+    return files
+
+
 def generate(source, target, *, interface=None, batch=False):
     if source.suffix not in (".rs", ".blood"):
         raise ValueError("expected a .rs or .blood source")
@@ -256,26 +265,24 @@ def generate(source, target, *, interface=None, batch=False):
         declaration(k, v, True) for k, v in functions.items()
     )
     exports += "".join(batch_export(k, *types) for k, types in bulk.items())
-    rs, py = bindings(functions, batch)
     info = {
         "namespace": namespace,
         "batch": list(bulk),
         "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
         "functions": functions,
         "origin": source.name,
+        "managed": True,
     }
     files = {
         "package.blood": manifest,
         "port.blood": implementation,
         "exports.blood": exports,
-        "bindings.rs": rs,
-        "bindings.py": py,
         "bridge.json": json.dumps(info, indent=2) + "\n",
     }
-    files.update(extra(functions))
+    files.update(host_files(functions, batch, True))
     target.mkdir()
-    (target / "node").mkdir()
     for path, data in files.items():
+        (target / path).parent.mkdir(exist_ok=True)
         (target / path).write_text(data, encoding="utf-8")
     return {"symbols": list(functions), "needs_port": rust, "directory": str(target)}
 
@@ -314,7 +321,7 @@ def check_header(header, functions, batch=False):
             raise ValueError(f"ABI mismatch in compiler header: expected {decl}")
 
 
-def build(target):
+def checked_interface(target):
     info = json.loads((target / "bridge.json").read_text())
     namespace = info["namespace"]
     if not re.fullmatch(ID, namespace):
@@ -322,14 +329,53 @@ def build(target):
     text = (target / "port.blood").read_text()
     if "TODO_IMPLEMENT_PORT" in text:
         raise ValueError("implement the Blood functions in port.blood first")
-    if signatures(text, False) != info["functions"]:
-        raise ValueError("signature drift; generate a new bridge")
-    for filename, code in extra(info["functions"]).items():
-        if (target / filename).read_text() != code:
-            raise ValueError(f"{filename} changed; regenerate bindings")
-    for filename, code in zip(
-        ("bindings.rs", "bindings.py"), bindings(info["functions"], info.get("batch"))
+    current = signatures(text, False)
+    if current != info["functions"] or any(
+        list(fn["args"]) != list(info["functions"][name]["args"]) for name, fn in current.items()
     ):
+        raise ValueError("signature drift; generate a new bridge")
+    return info
+
+
+def regenerate(target):
+    """Restore generated host files together, retaining the implementation and libraries."""
+    info = checked_interface(target)
+    files = host_files(info["functions"], info.get("batch"), True)
+    if not info.get("managed"):
+        info["managed"] = True
+        files["bridge.json"] = json.dumps(info, indent=2) + "\n"
+    with tempfile.TemporaryDirectory(dir=target) as temp:
+        stage = Path(temp)
+        for name, code in files.items():
+            path = target / name
+            if path.parent.is_symlink() or path.is_symlink() or (path.exists() and not path.is_file()):
+                raise ValueError(f"invalid host file: {name}")
+            path.parent.mkdir(exist_ok=True)
+            (stage / name).parent.mkdir(exist_ok=True)
+            (stage / name).write_text(code, encoding="utf-8")
+        replaced = []
+        try:
+            for name in files:
+                path = target / name
+                backup = stage / (name + ".previous")
+                if path.exists():
+                    path.replace(backup)
+                replaced.append((path, backup))
+                (stage / name).replace(path)
+        except OSError:
+            for path, backup in reversed(replaced):
+                if backup.exists():
+                    backup.replace(path)
+                else:
+                    path.unlink(missing_ok=True)
+            raise
+    return {"regenerated": list(files)}
+
+
+def build(target):
+    info = checked_interface(target)
+    namespace = info["namespace"]
+    for filename, code in host_files(info["functions"], info.get("batch"), info.get("managed")).items():
         if (target / filename).read_text() != code:
             raise ValueError(f"{filename} changed; regenerate instead of linking stale bindings")
     if sys.platform not in ("linux", "darwin"):
@@ -379,8 +425,13 @@ def main():
     parser.add_argument("target", nargs="?", type=Path)
     parser.add_argument("--batch", action="store_true")
     parser.add_argument("--build", action="store_true")
+    parser.add_argument("--regenerate", action="store_true", help="restore host bindings from the checked interface")
     args = parser.parse_args()
-    if args.target:
+    if args.regenerate:
+        if args.target or args.batch:
+            parser.error("use --regenerate with an existing directory")
+        print(json.dumps(regenerate(args.source)))
+    elif args.target:
         print(json.dumps(generate(args.source, args.target, batch=args.batch)))
     elif not args.build:
         parser.error("supply a new output directory")
