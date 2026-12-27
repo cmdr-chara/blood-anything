@@ -12209,6 +12209,91 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(converted);
         }
+        if let Some(modify_id) = self.check.type_dependent_def_id(e.hir_id)
+            && self.tcx.item_name(modify_id).as_str() == "and_modify"
+            && let [callback] = args
+            && let Some((map_receiver, key)) = self.tree_entry_place(receiver)?
+        {
+            // A statement-scoped BTreeMap entry does not expose its Entry
+            // object. If the key is occupied, and_modify invokes the closure
+            // with exclusive access to that one value. Copying the inert
+            // value out and deferring the single writeback is therefore
+            // unobservable even when the closure exits through a failure:
+            // Rust does not allow independent access to the map while the
+            // entry borrow is live.
+            if !matches!(
+                self.tcx.parent_hir_node(e.hir_id),
+                hir::Node::Stmt(stmt) if matches!(stmt.kind, StmtKind::Semi(_))
+            ) {
+                return Err("entry modifier result".into());
+            }
+            if !matches!(self.tcx.crate_name(modify_id.krate).as_str(), "alloc" | "std")
+                || self.tcx.trait_of_assoc(modify_id).is_some()
+            {
+                return Err("entry modifier".into());
+            }
+            let map_ty = self.check.expr_ty(map_receiver).peel_refs();
+            let ty::Adt(_, params) = map_ty.kind() else {
+                return Err("entry modifier receiver".into());
+            };
+            let key_ty = params.type_at(0);
+            let value_ty = params.type_at(1);
+            if !self.blood_ordered(key_ty)
+                || wide_int(key_ty)
+                || !self.program.types.is_copy(key_ty)
+                || !self.program.types.snapshot_cloneable_data(value_ty)
+            {
+                return Err("entry modifier requires ordered snapshot data".into());
+            }
+            let callback_expr = match callback.kind {
+                E::Path(ref path)
+                    if let Res::Local(binding) = self.check.qpath_res(path, callback.hir_id)
+                        && let Some(&local) = self.local_closures.get(&binding) =>
+                {
+                    local
+                }
+                _ => callback,
+            };
+            let E::Closure(closure) = callback_expr.kind else {
+                return Err("entry modifier capture".into());
+            };
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            for capture in self.tcx.closure_captures(closure.def_id) {
+                let capture_ty = self.check.instantiate(capture.place.ty());
+                match capture.info.capture_kind {
+                    ty::UpvarCapture::ByRef(ty::BorrowKind::Immutable)
+                        if self.program.types.cloneable_data(capture_ty) => {}
+                    ty::UpvarCapture::ByValue
+                        if self.tcx.type_is_copy_modulo_regions(env, capture_ty) => {}
+                    _ => return Err("entry modifier capture".into()),
+                }
+            }
+            let mut lines = Vec::new();
+            let Some(place) = self.exclusive_place(map_receiver, &mut lines)? else {
+                return Err("entry modifier receiver".into());
+            };
+            let key_blood = self.ty(key_ty)?;
+            let value_blood = self.ty(value_ty)?;
+            let suffix = e.hir_id.local_id.as_u32();
+            let ok = self.unique_local(format!("baModifyKey{suffix}"));
+            let at = self.unique_local(format!("baModifyAt{suffix}"));
+            let cur = self.unique_local(format!("baModifyValue{suffix}"));
+            lines.push(format!("let {ok}: {key_blood} = {}", self.expr(key)?));
+            lines.push(format!("let {at}: u64 = 0"));
+            lines.push(format!(
+                "while {at} < {place}.len() && {place}[{at}].0 < {ok} {{ {at} = {at} + 1 }}"
+            ));
+            let mut effect = vec![format!("let {cur}: {value_blood} = ({place}[{at}].1).clone()")];
+            effect.push(format!("defer {place}[{at}] = ({ok}, {cur})"));
+            let body = self.closure(callback, &[&cur], &mut effect)?;
+            effect.push(body);
+            lines.push(format!(
+                "if {at} < {place}.len() && {place}[{at}].0 == {ok} {}",
+                block(&effect)
+            ));
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
         if self
             .check
             .type_dependent_def_id(e.hir_id)
@@ -17941,6 +18026,34 @@ let {mapped}: {output_text} = {value}
         Ok(block(&lines))
     }
 
+    // The receiver of a direct `map.entry(key)` chain on the standard
+    // BTreeMap entry type. The entry object itself is temporary; only the
+    // statement-scoped continuation may consume it.
+    fn tree_entry_place(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> Result<Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)>, String> {
+        let E::MethodCall(entry_seg, map_receiver, [key], _) = receiver.kind else {
+            return Ok(None);
+        };
+        if entry_seg.ident.as_str() != "entry" {
+            return Ok(None);
+        }
+        let Some(entry_id) = self.check.type_dependent_def_id(receiver.hir_id) else {
+            return Ok(None);
+        };
+        if !matches!(self.tcx.crate_name(entry_id.krate).as_str(), "std" | "alloc")
+            || self.tcx.trait_of_assoc(entry_id).is_some()
+        {
+            return Ok(None);
+        }
+        let map_ty = self.check.expr_ty(map_receiver).peel_refs();
+        if !self.program.types.tree_map(map_ty) {
+            return Ok(None);
+        }
+        Ok(Some((map_receiver, key)))
+    }
+
     // Accept only the standard BTreeMap entry methods.
     fn tree_entry_map_place(
         &mut self,
@@ -17960,25 +18073,7 @@ let {mapped}: {output_text} = {value}
         {
             return Ok(None);
         }
-        let E::MethodCall(entry_seg, map_receiver, [key], _) = entry_call.kind else {
-            return Ok(None);
-        };
-        if entry_seg.ident.as_str() != "entry" {
-            return Ok(None);
-        }
-        let Some(entry_id) = self.check.type_dependent_def_id(entry_call.hir_id) else {
-            return Ok(None);
-        };
-        if !matches!(self.tcx.crate_name(entry_id.krate).as_str(), "std" | "alloc")
-            || self.tcx.trait_of_assoc(entry_id).is_some()
-        {
-            return Ok(None);
-        }
-        let map_ty = self.check.expr_ty(map_receiver).peel_refs();
-        if !self.program.types.tree_map(map_ty) {
-            return Ok(None);
-        }
-        Ok(Some((map_receiver, key)))
+        self.tree_entry_place(entry_call)
     }
 
     // Both consumers have an inert empty default. Insert it before evaluating
@@ -18112,15 +18207,18 @@ let {mapped}: {output_text} = {value}
             let pair = format!("({}, {})", self.ty(key)?, self.ty(value)?);
             return self.append_map(receiver, &args[0], key, &pair);
         }
-        if !matches!(root.kind, E::Path(_)) || !self.blood_ordered(key) || wide_int(key) {
+        let nested_read = matches!(name, "contains_key" | "get" | "get_key_value" | "index")
+            && matches!(receiver.kind, E::Index(outer, _, _) if self.program.types.tree_map(self.check.expr_ty(outer).peel_refs()))
+            && self.program.types.snapshot_cloneable_data(map);
+        if !self.blood_ordered(key) || wide_int(key) || (!nested_read && !matches!(root.kind, E::Path(_))) {
             return Err("map edit requires a direct receiver and an ordered scalar key".into());
         }
         // The standard Index impl takes a borrowed key. A downstream
         // impl with a local index type can have arbitrary behavior.
         if name == "index" && ((map.has_param()
-            && (!matches!(receiver.kind, E::Path(_)) || !self.borrowed_key(&args[0], key)))
+            && ((!nested_read && !matches!(receiver.kind, E::Path(_))) || !self.borrowed_key(&args[0], key)))
             || !self.check.expr_ty_adjusted(&args[0]).is_ref()
-            || !self.local_field_place(receiver)
+            || (!nested_read && !self.local_field_place(receiver))
             || !self.program.types.snapshot_cloneable_data(value))
         {
             return Err("map index requires a snapshot".into());
@@ -18148,11 +18246,23 @@ let {mapped}: {output_text} = {value}
                 return Err("custom map loan query".into());
             }
         }
-        let recv = self.expr(receiver)?;
         let suffix = receiver.hir_id.local_id.as_u32();
         let [k, v, at, old, pair] = ["Key", "Value", "At", "Old", "Pair"]
             .map(|part| self.unique_local(format!("baMap{part}{suffix}")));
-        let mut lines = vec![format!("let {k}: {key_ty} = {}", self.expr(&args[0])?)];
+        let mut lines = Vec::new();
+        // Read-only lookups may be chained through another map projection.
+        // Materialize such a receiver once: repeating the projection would
+        // repeat its bounds checks and key effects, while moving an owned
+        // temporary is unobservable for snapshot data. Direct places keep
+        // their original storage for later writes.
+        let recv = if !nested_read {
+            self.expr(receiver)?
+        } else {
+            let held = self.unique_local(format!("baMapRead{suffix}"));
+            lines.push(format!("let {held}: {} = {}", self.ty(map)?, self.expr(receiver)?));
+            held
+        };
+        lines.push(format!("let {k}: {key_ty} = {}", self.expr(&args[0])?));
         if let Some(value) = args.get(1) {
             lines.push(format!("let {v}: {value_ty} = {}", self.expr(value)?));
         }

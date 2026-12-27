@@ -152,6 +152,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(element)
     }
 
+    fn vec_callback_element(&self, callback: &'tcx Expr<'tcx>) -> Option<Ty<'tcx>> {
+        let output = match *self.check.expr_ty(callback).kind() {
+            ty::Closure(_, parts) => parts.as_closure().sig().skip_binder().output(),
+            ty::FnDef(id, _)
+                if matches!(callback.kind, E::Path(_))
+                    && (id.is_local() || self.program.types.imported_functions.contains(&id)) =>
+            {
+                normalized_signature(self.tcx, Key::original(id)).ok()?.output()
+            }
+            _ => return None,
+        };
+        let ty::Adt(def, args) = output.kind() else {
+            return None;
+        };
+        (self.tcx.is_diagnostic_item(sym::Vec, def.did())
+            && self.program.types.global_allocator(args))
+            .then(|| args.type_at(0))
+    }
+
     // A flat_map whose callback is exactly the resolved primitive
     // to_*_bytes method is pure. Over a fixed array source the whole
     // expansion is bounded, so materializing it cannot observe the laziness
@@ -578,7 +597,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("mutable iterator reference binding".into());
                 }
                 let local = self.local_name(key);
-                locals.push(format!("let {local}: {} = {base}", self.ty(ty)?));
+                // A Blood loop lends its element. A Rust Copy binding can
+                // escape the loop, so take an owned snapshot of that value.
+                let value = if copied_item {
+                    format!("({base}).clone()")
+                } else {
+                    base.to_owned()
+                };
+                locals.push(format!("let {local}: {} = {value}", self.ty(ty)?));
                 self.bindings.insert(key, local);
                 Ok(())
             }
@@ -5826,6 +5852,48 @@ impl<'tcx> Lower<'_, 'tcx> {
             if let Some(pending) = self.full_vec_drain(recv, &mut setup)? {
                 setup.push(format!("{pending}.reverse()"));
                 setup.push(pending);
+                return Ok(block(&setup));
+            }
+            if let E::MethodCall(_, outer, [f], _) = recv.kind
+                && self.iterator_method(recv, "flat_map")
+                && let Some(element) = self.vec_callback_element(f)
+                && let ty::Adt(_, out_args) = self.check.expr_ty(e).kind()
+            {
+                // Collect consumes the whole flattened iterator, so an owned
+                // Vec produced by the callback can be indexed eagerly inside
+                // its outer iteration without changing lazy/early-exit behavior.
+                let target = out_args.type_at(0);
+                let erased = |ty| self.tcx.erase_and_anonymize_regions(ty);
+                let borrowed = element.walk().any(|arg| {
+                    arg.as_region().is_some()
+                        || arg.as_type().is_some_and(|ty| ty.is_ref())
+                });
+                if erased(element) != erased(target)
+                    || element.has_non_region_param()
+                    || borrowed
+                    || !self.plain_copy_data(element)
+                {
+                    return Err("flat_map item".into());
+                }
+                let (source, _) = self.pipeline(outer, true, &mut setup, &mut steps, &mut item)?;
+                self.seal_positions(&source, &mut steps);
+                let element_blood = self.ty(element)?;
+                let result_blood = self.ty(self.check.expr_ty(e))?;
+                let inner_vec = self.unique_local(format!("baFlatMapVec{n}"));
+                let inner_index = self.unique_local(format!("baFlatMapAt{n}"));
+                let inner_item = self.unique_local(format!("baFlatMapItem{n}"));
+                let produced = self.iterator_callback(f, &[&item], &mut setup)?;
+                steps.push(format!("let {inner_vec}: Vec<{element_blood}> = {produced}"));
+                steps.push(format!(
+                    "for {inner_index} in 0..{inner_vec}.len() {}",
+                    block(&[
+                        format!("let {inner_item} = {inner_vec}[{inner_index}]"),
+                        format!("{acc}.push(({inner_item}).clone())"),
+                    ])
+                ));
+                setup.push(format!("let {acc}: {result_blood} = []"));
+                setup.push(format!("for {binder} in {source} {}", block(&steps)));
+                setup.push(acc.clone());
                 return Ok(block(&setup));
             }
         }

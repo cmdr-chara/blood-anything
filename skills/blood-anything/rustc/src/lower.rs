@@ -2642,6 +2642,57 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             .then_some(lookup)
     }
 
+    // A directly proven `slice.iter_mut().find(predicate)` call. The
+    // caller still decides how the resulting single mutable borrow is scoped.
+    fn mutable_find_parts(
+        &self,
+        init: &'tcx Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)> {
+        let E::MethodCall(_, receiver, [predicate], _) = init.kind else {
+            return None;
+        };
+        if !self.iterator_method(init, "find") || !matches!(predicate.kind, E::Closure(_)) {
+            return None;
+        }
+        let E::MethodCall(_, owner, [], _) = receiver.kind else {
+            return None;
+        };
+        if !self
+            .check
+            .type_dependent_def_id(receiver.hir_id)
+            .is_some_and(|id| self.inherent_slice_method(id, &["iter_mut"]))
+            || !self.builtin_projection(owner)
+        {
+            return None;
+        }
+        Some((owner, predicate))
+    }
+
+    // Collect the leaf bindings of a mutable tuple destructuring that match
+    // ergonomics has typed as mutable references. This is a pattern-language
+    // restriction, not recognition of a particular program shape: arbitrary
+    // tuple width/nesting is accepted, while literals, slices and explicit
+    // reference patterns remain outside this write-through representation.
+    fn mutable_pattern_keys(&self, pat: &'tcx Pat<'tcx>, keys: &mut Vec<hir::HirId>) -> bool {
+        match pat.kind {
+            PatKind::Binding(hir::BindingMode::NONE, key, _, None) => {
+                if !matches!(
+                    self.check.instantiate(self.check.node_type(key)).kind(),
+                    ty::Ref(_, _, hir::Mutability::Mut)
+                ) {
+                    return false;
+                }
+                keys.push(key);
+                true
+            }
+            PatKind::Wild => true,
+            PatKind::Tuple(parts, _) => parts
+                .iter()
+                .all(|part| self.mutable_pattern_keys(part, keys)),
+            _ => false,
+        }
+    }
+
     fn option_get_mut_writeback(
         &mut self,
         cond: &'tcx Expr<'tcx>,
@@ -2653,7 +2704,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         };
         let chained = self.optional_get_mut(local.init);
         let slot = self.flatten_mut_slot(local.init);
-        let lookup = chained.map_or(slot.unwrap_or(local.init), |(_, lookup)| lookup);
+        let mut lookup = chained.map_or(slot.unwrap_or(local.init), |(_, lookup)| lookup);
+        let mut deferred_find = false;
+        if chained.is_none()
+            && slot.is_none()
+            && let E::Path(ref path) = lookup.kind
+            && let Res::Local(key) = self.check.qpath_res(path, lookup.hir_id)
+            && let Some(init) = self.lazy_iterators.get(&key).copied()
+            && self.mutable_find_parts(init).is_some()
+        {
+            self.lazy_iterators.remove(&key);
+            deferred_find = true;
+            lookup = init;
+        }
         let E::MethodCall(_, receiver, call_args, _) = lookup.kind else {
             return Ok(None);
         };
@@ -2675,7 +2738,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     ("last_mut", []) => (receiver, Lookup::Last),
                     _ => return Ok(None),
                 }
-            } else if lookup.hir_id == local.init.hir_id
+            } else if (lookup.hir_id == local.init.hir_id || deferred_find)
                 && self.iterator_method(lookup, "find")
                 && let [predicate] = call_args
                 && let E::MethodCall(_, owner, [], _) = receiver.kind
@@ -2709,25 +2772,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         {
             return Ok(None);
         }
-        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = inner.kind else {
-            return Err("get_mut binding".into());
-        };
-        if !matches!(
-            self.check.instantiate(self.check.node_type(key)).kind(),
-            ty::Ref(_, _, hir::Mutability::Mut)
-        ) {
+        let mut keys = Vec::new();
+        if !self.mutable_pattern_keys(inner, &mut keys) || keys.is_empty() {
             return Err("get_mut binding".into());
         }
         let find = matches!(access_kind, Lookup::Find(_));
         if chained.is_some() || find {
-            let mut scan = PayloadUses::new(self, key);
-            intravisit::Visitor::visit_expr(&mut scan, yes);
-            if scan.violation {
-                return Err(if find {
-                    "unsafe mutable find alias use".into()
-                } else {
-                    "unsafe chained get_mut alias use".into()
-                });
+            for &key in &keys {
+                let mut scan = PayloadUses::new(self, key);
+                intravisit::Visitor::visit_expr(&mut scan, yes);
+                if scan.violation {
+                    return Err(if find {
+                        "unsafe mutable find alias use".into()
+                    } else {
+                        "unsafe chained get_mut alias use".into()
+                    });
+                }
             }
         }
         let receiver_ty = self.check.expr_ty(receiver).peel_refs();
@@ -2772,7 +2832,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
         };
         if slot.is_some() {
-            if !matches!(access_kind, Lookup::Index(_))
+            if keys.len() != 1
+                || !matches!(inner.kind, PatKind::Binding(..))
+                || !matches!(access_kind, Lookup::Index(_))
                 || !self.builtin_projection(receiver)
                 || !matches!(element.kind(), ty::Adt(def, args)
                     if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
@@ -2781,15 +2843,21 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 return Err("unsupported optional slot".into());
             }
             let guard = format!("{at} < {owner}.len()");
-            let branch = self.conditional_payload(key, &access, None, yes, no, Some(&guard))?;
+            let branch = self.conditional_payload(keys[0], &access, None, yes, no, Some(&guard))?;
             return Ok(Some(with_setup(lines, branch)));
         }
-        let old = self.bindings.insert(key, access);
-        let lowered_yes = self.expr(yes);
-        if let Some(old) = old {
-            self.bindings.insert(key, old);
-        } else {
-            self.bindings.remove(&key);
+        let previous: Vec<_> = keys
+            .iter()
+            .map(|&key| (key, self.bindings.get(&key).cloned()))
+            .collect();
+        let bound = self.bind_pattern(inner, &access, &mut lines);
+        let lowered_yes = bound.and_then(|()| self.expr(yes));
+        for (key, old) in previous.into_iter().rev() {
+            if let Some(old) = old {
+                self.bindings.insert(key, old);
+            } else {
+                self.bindings.remove(&key);
+            }
         }
         let yes = lowered_yes?;
         let no = no
@@ -8824,6 +8892,37 @@ let {pair} = {value}[{at}].clone()
                         self.decimal_buffers.insert(key);
                         continue;
                     }
+                    // A temporary holding the single mutable result of
+                    // `iter_mut().find` has no runtime representation of its
+                    // own. When the immediately following statement is the
+                    // if-let that consumes it, defer the search to that
+                    // conditional's indexed write-through lowering. There is
+                    // no intervening statement, so the search still runs at
+                    // exactly the Rust let boundary.
+                    if local.els.is_none()
+                        && let Some(init) = local.init
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
+                            local.pat.kind
+                        && self.mutable_find_parts(init).is_some()
+                        && match b.stmts.get(statement_index + 1).map(|next| next.kind) {
+                            Some(StmtKind::Semi(next) | StmtKind::Expr(next)) => Some(next),
+                            Some(StmtKind::Let(_) | StmtKind::Item(_)) => None,
+                            None => b.expr,
+                        }
+                        .is_some_and(|next| {
+                            let E::If(cond, ..) = next.kind else {
+                                return false;
+                            };
+                            let E::Let(condition) = cond.kind else {
+                                return false;
+                            };
+                            matches!(condition.init.kind, E::Path(ref path)
+                                if self.check.qpath_res(path, condition.init.hir_id) == Res::Local(key))
+                        })
+                    {
+                        self.lazy_iterators.insert(key, init);
+                        continue;
+                    }
                     if local.els.is_none()
                         && let Some(init) = local.init
                         && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
@@ -10034,7 +10133,13 @@ let {pair} = {value}[{at}].clone()
             self.loan_claimed = true;
             (String::new(), loan.kind.slot(&binding))
         } else {
-            let element = self.ty(self.check.expr_ty(cursor).peel_refs())?;
+            let item = self.check.expr_ty(cursor);
+            let element = self.ty(item.peel_refs())?;
+            // Writing through a returned slice requires a plain stored item.
+            // Copy alone also admits handles carrying an immutable loan.
+            if matches!(item.kind(), ty::Param(_)) {
+                self.storable.insert(element.clone());
+            }
             (format!(": [{element}]"), format!("{binding}[0]"))
         };
         let view = self.invoke_instantiated(
@@ -10120,6 +10225,14 @@ let {pair} = {value}[{at}].clone()
         let at = self.unique_local(format!("baUnitAt{n}"));
         let base_code = self.expr(base)?;
         let index_code = self.slice_bound(index)?;
+        // A shared coercion to [T] loses the vector's write authority. Cut
+        // the owner directly when reading the base has no side effects.
+        if matches!(base_ty.kind(), ty::Adt(..)) && self.local_field_place(base) {
+            return Ok(Some(block(&[
+                format!("let {at}: u64 = {index_code}"),
+                format!("{base_code}.slice_mut({at}, {at} + 1)"),
+            ])));
+        }
         Ok(Some(block(&[
             format!(
                 "let {name}: [{}] = {base_code}",
@@ -10185,7 +10298,7 @@ let {pair} = {value}[{at}].clone()
                 let value = self.slice_bound(index)?;
                 Ok(block(&[
                     format!("let {at}: u64 = {value}"),
-                    format!("{owner}[{at}..{at} + 1]"),
+                    format!("{owner}.slice_mut({at}, {at} + 1)"),
                 ]))
             }
             E::MethodCall(_, source, [index], _)
@@ -10206,7 +10319,7 @@ let {pair} = {value}[{at}].clone()
                 Ok(block(&[
                     format!("let {at}: u64 = {value}"),
                     format!(
-                        "if {at} < {owner}.len() {{ .Some({owner}[{at}..{at} + 1]) }} else {{ .None }}"
+                        "if {at} < {owner}.len() {{ .Some({owner}.slice_mut({at}, {at} + 1)) }} else {{ .None }}"
                     ),
                 ]))
             }
@@ -10230,7 +10343,7 @@ let {pair} = {value}[{at}].clone()
                 Ok(block(&[
                     format!("let {end}: u64 = {owner}.len()"),
                     format!("assert {end} > 0"),
-                    format!("{owner}[{end} - 1..{end}]"),
+                    format!("{owner}.slice_mut({end} - 1, {end})"),
                 ]))
             }
             E::MethodCall(segment, source, [fallback], _)
