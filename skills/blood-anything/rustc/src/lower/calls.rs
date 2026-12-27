@@ -1101,6 +1101,38 @@ impl<'tcx> Lower<'_, 'tcx> {
         types.shared_text(dest) && (conversion || clone)
     }
 
+    // The standard From<&[T]> for Arc<[T]> and Rc<[T]> clones each
+    // element. Only snapshot types with an inert clone and destructor.
+    fn shared_slice_conversion(
+        &mut self,
+        id: DefId,
+        arg: &'tcx Expr<'tcx>,
+        dest: Ty<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let tcx = self.tcx;
+        let Some(item) = self.program.types.shared_handle_slice_element(dest) else {
+            return Ok(None);
+        };
+        let source = self.check.expr_ty(arg);
+        if !crate::types::shared_slice(source)
+            || self.program.types.shared_handle_target(dest) != Some(source.peel_refs())
+            || !tcx.trait_of_assoc(id).is_some_and(|tr| {
+                tcx.is_diagnostic_item(sym::From, tr) || tcx.is_diagnostic_item(sym::Into, tr)
+            })
+            || !(item.is_primitive()
+                || item.ty_adt_def().is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String)))
+        {
+            return Ok(None);
+        }
+        let input = self.join_parts(arg, item)?;
+        let ty = self.ty(item)?;
+        let view = self.unique_local("baSharedSlice".into());
+        Ok(Some(block(&[
+            format!("let {view}: [{ty}] = {input}"),
+            format!("{view}.to_vec()"),
+        ])))
+    }
+
     pub(super) fn resolve(&self, id: DefId, site: hir::HirId) -> DefId {
         self.resolved(id, self.check.node_args(site)).0
     }
@@ -5185,6 +5217,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.text_conversion(id, arg, self.check.expr_ty(e))
         {
             return Ok(format!("({}).clone()", self.expr(arg)?));
+        }
+        if let [arg] = args
+            && let Some(value) = self.shared_slice_conversion(id, arg, self.check.expr_ty(e))?
+        {
+            return Ok(value);
         }
         // u32::from_be_bytes and friends combine the array bytes in order.
         // The inherent method fixes the input type to exactly [u8; N].
@@ -10505,6 +10542,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if args.is_empty() && self.text_conversion(id, receiver, self.check.expr_ty(e)) {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
+        }
+        if args.is_empty()
+            && let Some(value) = self.shared_slice_conversion(id, receiver, self.check.expr_ty(e))?
+        {
+            return Ok(value);
         }
         if args.is_empty()
             && self
