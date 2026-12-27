@@ -17447,8 +17447,7 @@ let {mapped}: {output_text} = {value}
         }
         // The standard Index impl takes a borrowed key. A downstream
         // impl with a local index type can have arbitrary behavior.
-        if name == "index" && (map.has_param()
-            || !self.check.expr_ty_adjusted(&args[0]).is_ref()
+        if name == "index" && (!self.check.expr_ty_adjusted(&args[0]).is_ref()
             || !self.local_field_place(receiver)
             || !self.program.types.snapshot_cloneable_data(value))
         {
