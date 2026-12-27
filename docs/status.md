@@ -21,7 +21,7 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Cargo workspace translation
 
-Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.23, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 13,368 checked bodies out of 29,796 (44.87%) across 49 libraries and one binary. The remaining 16,428 bodies have TODOs. The checked subset includes 1,142 of 1,560 bodies in `pz-core` (73.21%) and 798 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
+Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.23, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 13,368 checked bodies out of 29,796 (44.87%) across 49 libraries and one binary. The remaining 16,428 bodies have TODOs. The checked subset includes 1,144 of 1,560 bodies in `pz-core` (73.21%) and 798 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
 
 The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. In the current run, all 1,358 native Blood tests passed. The fixtures contain 24,231 assertions, including direct calls to generic `GameCharacter<I>` getters, chat settings, table operations, radial menu angles and serialization. In a separate run, all 22 infallible getters tested with conflicting borrows trapped as expected.
 
