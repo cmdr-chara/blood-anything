@@ -10,8 +10,10 @@ import shutil
 import subprocess
 import tempfile
 
+import ba
 from ba import require
 from verification_cases import assertions, suite_for
+from verification_rules import approved, infer, seal
 
 
 REPLACE = {
@@ -93,7 +95,44 @@ def package(root):
     return files
 
 
-def execute(files, compiler):
+def run_cli(root, compiler, rows, corrupt):
+    binary = root.parent / "command"
+    build = subprocess.run(
+        [compiler, "build", "--db", root.parent / "db", "-o", binary],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
+    )
+    if build.returncode:
+        return dict(executed=0, error=(build.stdout + build.stderr)[:1200])
+    tests = []
+    failures = {}
+    for index, row in enumerate(rows):
+        label = f"{row['rule']}-{index}"
+        try:
+            actual, _ = ba.execute(
+                root, [binary, *row["args"]], dict(id=label, stdin=row["stdin"]), 10
+            )
+        except ValueError as error:
+            return dict(executed=len(tests), error=str(error))
+        tests.append(label)
+        expected = dict(row["expected"])
+        if corrupt and not index:
+            expected.update(
+                exit=expected["exit"] ^ 1,
+                stdout=expected["stdout"] + "AA==",
+                stderr=expected["stderr"] + "AA==",
+            )
+        try:
+            ba.verify(actual, expected, label)
+        except ValueError as error:
+            failures[label] = str(error)
+    return dict(executed=len(tests), tests=tests, failures=failures)
+
+
+def execute(files, compiler, cli=None, corrupt=False):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "package"
         for path, code in files.items():
@@ -101,6 +140,8 @@ def execute(files, compiler):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(code, encoding="utf-8")
         try:
+            if cli:
+                return run_cli(root, compiler, cli, corrupt)
             run = subprocess.run(
                 [compiler, "test", "--engine", "native", "--json", "--db", Path(tmp) / "db"],
                 cwd=root,
@@ -146,15 +187,18 @@ def classify(baseline, result):
     failures = result["failures"].values()
     if not failures:
         return "survived"
-    if any("assert failed" in detail or "_violation" in detail for detail in failures):
+    if any(
+        "assert failed" in detail or "_violation" in detail or ": different " in detail
+        for detail in failures
+    ):
         return "detected"
     return "inconclusive"
 
 
-def mutations(files, compiler, baseline, limit):
+def mutations(files, compiler, baseline, limit, cli):
     count = 0
     for path, code in files.items():
-        if path.name in ("package.blood", "exports.blood"):
+        if path == REPLAY or path.name in ("package.blood", "exports.blood"):
             continue
         for match in sites(code):
             if count == limit:
@@ -162,7 +206,7 @@ def mutations(files, compiler, baseline, limit):
             start = match.start()
             replacement = REPLACE[match[0]]
             mutated = code[:start] + replacement + code[match.end() :]
-            result = execute({**files, path: mutated}, compiler)
+            result = execute({**files, path: mutated}, compiler, cli)
             yield dict(
                 file=str(path),
                 line=code.count("\n", 0, start) + 1,
@@ -185,18 +229,31 @@ def verify(options):
     compiler = Path(compiler).resolve()
     files = package(root)
     suite = suite_for(root, options)
+    cli = None
     if suite:
-        require(REPLAY not in files, "reserved test file")
-        replay = assertions(suite)
-        files[REPLAY] = replay
-    result = execute(files, compiler)
+        if options.contracts:
+            approved(suite, options.contracts)
+        if options.shuffle is not None:
+            suite.shuffle(options.shuffle)
+        if suite.namespace:
+            require(REPLAY not in files, "reserved test file")
+            files[REPLAY] = assertions(suite)
+        else:
+            cli = suite.rows + (suite.reordered or [])
+    result = execute(files, compiler, cli)
     report = dict(status="FAIL", samples=len(suite.rows) if suite else 0, baseline=result)
+    if suite:
+        report.update(
+            origins=Counter(row["origin"] for row in suite.rows),
+            reordered=len(suite.reordered or []),
+            contracts=list(suite.contracts or {}),
+        )
     if result.get("error") or result["failures"]:
         return report
-    if suite:
+    if suite and not cli:
         require(f"{suite.namespace}.ba_replay" in result["tests"], "missing replay")
     if options.action == "mutate":
-        rows = list(mutations(files, compiler, result, options.limit))
+        rows = list(mutations(files, compiler, result, options.limit, cli))
         counts = Counter(row["status"] for row in rows)
         report.update(
             mutants=rows, **{key: counts[key] for key in ("detected", "survived", "inconclusive")}
@@ -204,11 +261,19 @@ def verify(options):
         if not rows or options.strict and counts["detected"] != len(rows):
             return report
     if options.action == "calibrate":
-        require(suite, "calibration needs translation samples")
-        files[REPLAY] = assertions(suite, corrupt=True)
-        damaged = execute(files, compiler)
+        require(suite, "calibration needs translation samples or frozen examples")
+        if not cli:
+            files[REPLAY] = assertions(suite, corrupt=True)
+        damaged = execute(files, compiler, cli, corrupt=True)
         report.update(induced=damaged)
         if classify(result, damaged) != "detected":
+            return report
+        if cli:
+            if "different exit, stdout, stderr" not in damaged["failures"].get(
+                result["tests"][0], ""
+            ):
+                return report
+        elif "assert failed" not in damaged["failures"].get(f"{suite.namespace}.ba_replay", ""):
             return report
     report["status"] = "PASS"
     return report
@@ -216,9 +281,31 @@ def verify(options):
 
 def main(argv):
     action = argv[0]
+    if action in ("approve", "freeze"):
+        print(json.dumps(seal(argv)))
+        return
     parser = argparse.ArgumentParser(prog=f"ba.py {action}", description=__doc__)
     parser.add_argument("port", type=Path)
     parser.add_argument("--source", type=Path, help="original Rust file for typed ports")
+    parser.add_argument("--cases", type=Path, help="independent function/args rows")
+    parser.add_argument("--function", help="restrict additional inputs to one export")
+    parser.add_argument(
+        "--exhaustive",
+        nargs=2,
+        type=int,
+        metavar=("MIN", "MAX"),
+        help="inclusive Cartesian product over integer parameters",
+    )
+    parser.add_argument("--boundaries", action="store_true", help="probe comparison thresholds")
+    parser.add_argument(
+        "--threshold", action="append", type=int, default=[], help="probe N-1, N and N+1"
+    )
+    parser.add_argument("--shuffle", type=int, help="also replay in a different order with SEED")
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument("--contracts", type=Path, help="approved runtime contract lock")
+    policy.add_argument("--spec", type=Path, help="frozen rules and examples for a new program")
+    if action == "infer":
+        parser.add_argument("--output", type=Path, required=True, help="new draft JSON")
     if action == "mutate":
         parser.add_argument("--limit", default=20, type=int, help="maximum sites (1..500)")
         parser.add_argument(
@@ -226,6 +313,13 @@ def main(argv):
         )
     options = parser.parse_args(argv[1:])
     options.action = action
+    if action == "infer":
+        require(
+            not options.contracts and not options.spec and options.shuffle is None,
+            "infer needs uncontracted samples",
+        )
+        print(json.dumps(infer(suite_for(options.port, options), options.output)))
+        return
     if action == "mutate":
         require(1 <= options.limit <= 500, "invalid limit")
     report = verify(options)

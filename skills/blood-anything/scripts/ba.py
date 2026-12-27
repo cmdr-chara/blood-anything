@@ -250,7 +250,7 @@ def compare(args, name, unit, root, state):
 
 
 def main():
-    if sys.argv[1:2] in (["verify"], ["mutate"], ["calibrate"]):
+    if sys.argv[1:2] in (["verify"], ["mutate"], ["calibrate"], ["infer"], ["approve"], ["freeze"]):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from verification import main as verify_port
 

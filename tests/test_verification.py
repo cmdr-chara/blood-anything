@@ -1,5 +1,6 @@
 """Native verification, including deliberate faults."""
 
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -90,3 +91,123 @@ test "positive" { assert valid(2) }
         self.assertEqual(self.cli("mutate", self.port, "--limit", "1")["survived"], 1)
         path.write_text("namespace logic\npub fn one() -> i32 { 1 }\n")
         self.assertEqual(self.cli("verify", self.port, ok=False)["baseline"]["executed"], 0)
+
+    def test_independent_domains(self):
+        self.translate("pub fn under(x:i32, y:i32) -> i32 { if x < 7 { y } else { 0 } }")
+        inputs = self.root / "cases.json"
+        inputs.write_text('[{"function":"under","args":[8,9]}]')
+        report = self.cli(
+            "verify",
+            self.port,
+            "--cases",
+            inputs,
+            "--exhaustive",
+            "-1",
+            "1",
+            "--boundaries",
+            "--shuffle",
+            "23",
+        )
+        self.assertEqual(
+            report["origins"], dict(recorded=4, independent=1, exhaustive=9, boundary=6)
+        )
+        self.assertEqual(report["reordered"], 20)
+        inputs.write_text('[{"function":"under","args":[1,1]}]')
+        self.assertIn("distinct", self.cli("verify", self.port, "--cases", inputs, ok=False))
+        self.assertIn(
+            "excessive", self.cli("verify", self.port, "--exhaustive", "-99", "99", ok=False)
+        )
+        path = self.port / "port.blood"
+        path.write_text(path.read_text().replace("< 7", "< 6"))
+        self.cli("verify", self.port)
+        self.assertIn("ba_replay", str(self.cli("verify", self.port, "--boundaries", ok=False)))
+        self.assertIn(
+            "ba_replay", str(self.cli("verify", self.port, "--exhaustive", "5", "7", ok=False))
+        )
+
+    def lock(self, action, data, name="rules"):
+        spec = self.root / f"{name}.json"
+        lock = self.root / f"{name}.lock"
+        spec.write_text(json.dumps(data))
+        self.cli(
+            action,
+            spec,
+            "--sha256",
+            hashlib.sha256(spec.read_bytes()).hexdigest(),
+            "--output",
+            lock,
+        )
+        return lock
+
+    def test_reviewed_contracts(self):
+        self.translate("pub fn twice(x:i32)->i32 { x + x }")
+        draft = self.root / "draft.json"
+        result = self.cli("infer", self.port, "--output", draft)
+        self.assertEqual(result["status"], "DRAFT")
+        self.assertIn(
+            "reviewed digest",
+            self.cli(
+                "approve", draft, "--sha256", "0", "--output", self.root / "bad.lock", ok=False
+            ),
+        )
+        self.cli("verify", self.port, "--contracts", draft, ok=False)
+        rules = json.loads(draft.read_text())
+        lock = self.lock("approve", rules)
+        self.assertEqual(self.cli("verify", self.port, "--contracts", lock)["contracts"], ["twice"])
+        report = self.cli("verify", self.port, "--contracts", lock, "--threshold", "3", ok=False)
+        self.assertIn("requires_violation", str(report))
+        rules["rules"]["twice"]["ensures"] = "r < 0"
+        bad = self.lock("approve", rules, "bad")
+        self.assertIn(
+            "ensures_violation", str(self.cli("verify", self.port, "--contracts", bad, ok=False))
+        )
+        harness = self.port / "verify.rs"
+        harness.write_text(harness.read_text().replace("twice(2i32)", "twice(3i32)"))
+        self.assertIn("stale", self.cli("verify", self.port, "--contracts", lock, ok=False))
+
+    def test_frozen_function(self):
+        lock = self.lock(
+            "freeze",
+            dict(
+                namespace="calc",
+                functions={"odd": dict(args=["i32"], result="bool")},
+                rules={"odd": dict(requires="x0 >= 0", ensures="r == (x0 == 1)")},
+                examples=[dict(function="odd", args=[1], expected=True)],
+            ),
+        )
+        self.port.mkdir()
+        (self.port / "package.blood").write_text('Package { name: "calc" }\n')
+        path = self.port / "port.blood"
+        path.write_text("namespace calc\npub fn odd(x:i32) -> bool { x % 2 == 1 }\n")
+        self.cli("verify", self.port, "--spec", lock)
+        self.cli("calibrate", self.port, "--spec", lock)
+        path.write_text(path.read_text().replace("== 1", "== 0"))
+        self.assertIn(
+            "ensures_violation", str(self.cli("verify", self.port, "--spec", lock, ok=False))
+        )
+        lock.write_text(lock.read_text().replace("true", "false"))
+        self.assertIn("changed", self.cli("verify", self.port, "--spec", lock, ok=False))
+
+    def test_frozen_cli(self):
+        lock = self.lock(
+            "freeze",
+            dict(
+                kind="cli",
+                rules={"ok": dict(exit=0, stderr="")},
+                examples=[dict(rule="ok", args=[], stdin="", stdout="hello\n")],
+            ),
+        )
+        self.port.mkdir()
+        (self.port / "package.blood").write_text('Package { name: "calc", entry: "calc.main" }\n')
+        path = self.port / "main.blood"
+        path.write_text("""namespace calc
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("hello\\n")?
+}
+""")
+        report = self.cli("calibrate", self.port, "--spec", lock)
+        self.assertIn("different exit, stdout, stderr", str(report["induced"]))
+        path.write_text(path.read_text().replace("hello", "Hello"))
+        self.assertIn(
+            "different stdout", str(self.cli("verify", self.port, "--spec", lock, ok=False))
+        )
