@@ -141,6 +141,9 @@ fn main() {
     assert_eq!(outer.image_mut_slice().len(), 1);
     *outer.get_mut_sample(0, 0, 0).unwrap() = 15;
     assert_eq!(outer.samples()[0], 15);
+    assert_eq!(outer.image_slice(), &[15]);
+    assert_eq!(outer.get_sample(0, 0, 0), Some(&15));
+    assert_eq!(outer.get_sample(0, 1, 0), None);
     assert!(outer.get_mut_sample(0, 1, 0).is_none());
     outer.image_mut_slice()[0] = 17;
     assert_eq!(src.samples, [17, 13]);
@@ -148,6 +151,8 @@ fn main() {
     let mut modified = src.as_view_mut::<Luma<u8>>().unwrap();
     *modified.get_mut_sample(0, 0, 0).unwrap() = 27;
     assert_eq!(modified.image_slice(), &[27]);
+    assert_eq!(modified.get_sample(0, 0, 0), Some(&27));
+    assert_eq!(modified.get_sample(1, 0, 0), None);
     assert!(modified.get_mut_sample(1, 0, 0).is_none());
     modified.image_mut_slice()[0] = 29;
     assert_eq!(modified.image_slice(), &[29]);
@@ -315,6 +320,15 @@ test "subranges" {
         slot[0] = 15
     } else { assert false }
     assert outer.inner.samples[0] == 15
+    let shared = images__flat__View_Buffer__P__image_slice<u8, Luma<u8>>(outer)
+    assert shared.len() == 1
+    assert shared[0] == 15
+    if images__flat__View_Buffer__P__get_sample<u8, Luma<u8>>(outer, 0, 0, 0) is .Some(sample) {
+        assert sample == 15
+    } else { assert false }
+    if images__flat__View_Buffer__P__get_sample<u8, Luma<u8>>(outer, 0, 1, 0) is .Some(bad) {
+        assert false
+    }
     if images__flat__View_Buffer__P__get_mut_sample<u8, Luma<u8>>(mut outer, 0, 1, 0) is .Some(bad) {
         assert false
     }
@@ -329,6 +343,12 @@ test "subranges" {
         slot[0] = 27
     } else { assert false }
     assert modified.inner.samples[0] == 27
+    if images__flat__ViewMut_Buffer__P__get_sample<u8, Luma<u8>>(modified, 0, 0, 0) is .Some(sample) {
+        assert sample == 27
+    } else { assert false }
+    if images__flat__ViewMut_Buffer__P__get_sample<u8, Luma<u8>>(modified, 1, 0, 0) is .Some(bad) {
+        assert false
+    }
     if images__flat__ViewMut_Buffer__P__get_mut_sample<u8, Luma<u8>>(mut modified, 1, 0, 0) is .Some(bad) {
         assert false
     }

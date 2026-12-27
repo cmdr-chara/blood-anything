@@ -12,6 +12,7 @@ pub struct FieldSlice<'tcx> {
     pub element: Ty<'tcx>,
     pub result: ViewResult,
     pub borrow: hir::HirId,
+    pub getter: Option<Vec<String>>,
 }
 
 pub enum ViewResult {
@@ -34,6 +35,7 @@ pub enum ViewResult {
     },
     Indexed(hir::HirId),
     OptionalHolder,
+    SharedElement,
 }
 
 impl<'tcx> FieldSlice<'tcx> {
@@ -123,6 +125,9 @@ impl<'tcx> FieldSlice<'tcx> {
                 self.output_type(types, value)?,
                 types.blood(error)?
             ));
+        }
+        if matches!(self.result, ViewResult::SharedElement) {
+            return Ok(format!("Option<{}>", types.blood(self.element)?));
         }
         if matches!(self.result, ViewResult::Slice | ViewResult::Indexed(_)) {
             return types.blood(output);
@@ -334,6 +339,69 @@ fn field_of<'tcx>(
     loan_path_local(check, place) == Some(root)
 }
 
+// The usual generic getter ABI snapshots a Copy field. A slice cannot
+// borrow a temporary Vec. Inline only a pure, inherent reference projection
+// on the same owner, with no user-defined adjustments anywhere on its path.
+fn getter_path<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    receiver: &'tcx hir::Expr<'tcx>,
+    binding: hir::HirId,
+) -> Option<Vec<String>> {
+    use hir::ExprKind as E;
+    let E::MethodCall(_, base, [], _) = receiver.kind else {
+        return None;
+    };
+    let target = check.type_dependent_def_id(receiver.hir_id)?;
+    let imp = tcx.impl_of_assoc(target)?;
+    if !target.is_local()
+        || matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: true })
+        || loan_path_local(check, base) != Some(binding)
+        || !check
+            .expr_adjustments(base)
+            .iter()
+            .chain(check.expr_adjustments(receiver))
+            .all(|adj| {
+                matches!(
+                    adj.kind,
+                    Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+                )
+            })
+    {
+        return None;
+    }
+    let body = tcx.hir_body_owned_by(target.expect_local());
+    let [param] = body.params else { return None };
+    let PatKind::Binding(hir::BindingMode::NONE, root, _, None) = param.pat.kind else {
+        return None;
+    };
+    let E::Block(block, None) = body.value.kind else {
+        return None;
+    };
+    let tail = block.expr?;
+    let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = tail.kind else {
+        return None;
+    };
+    let callee = tcx.typeck_body(body.id());
+    if !block.stmts.is_empty()
+        || !callee.expr_adjustments(tail).iter().all(|adj| {
+            matches!(
+                adj.kind,
+                Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+            )
+        })
+        || !callee.expr_adjustments(place).is_empty()
+        || !field_of(callee, place, root)
+        || !matches!(
+            callee.pat_ty(param.pat).kind(),
+            ty::Ref(_, _, hir::Mutability::Not)
+        )
+    {
+        return None;
+    }
+    loan_field_path(callee, place, root).filter(|path| !path.is_empty())
+}
+
 // Follow the unique loan through Ok(Outer { inner: Inner { ... } }).
 // Every layer holds the same mutable slice parameter. Metadata and
 // errors must be owned Copy values, independent of the loan.
@@ -542,6 +610,7 @@ fn consumed_holder<'tcx>(
             payload: payload?,
         },
         borrow: borrow.hir_id,
+        getter: None,
     })
 }
 
@@ -879,6 +948,24 @@ fn prove_view<'tcx>(
             let source = lookup_source(tcx, check, tail)?;
             (args.type_at(0), source, ViewResult::Indexed(binding))
         }
+        ty::Adt(def, args)
+            if tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                && let ty::Ref(_, element, hir::Mutability::Not) = *args.type_at(0).kind()
+                && tcx.type_is_copy_modulo_regions(
+                    ty::TypingEnv::post_analysis(tcx, id),
+                    element,
+                )
+                && let E::MethodCall(_, source, [index], _) = tail.kind
+                && check.expr_ty(index).is_usize()
+                && inherent_slice_method(
+                    tcx,
+                    check.type_dependent_def_id(tail.hir_id)?,
+                    &["get"],
+                )
+                && valid_exits(tcx, check, block, false) =>
+        {
+            (args.type_at(0), source, ViewResult::SharedElement)
+        }
         _ if !block.stmts.iter().all(metadata) => return None,
         ty::Ref(..) => {
             use hir::intravisit::Visitor;
@@ -935,7 +1022,7 @@ fn prove_view<'tcx>(
         )
         .ok()?;
     let (element, target) = match result {
-        ViewResult::Indexed(_) => (target, Ty::new_slice(tcx, target)),
+        ViewResult::Indexed(_) | ViewResult::SharedElement => (target, Ty::new_slice(tcx, target)),
         _ if let ty::Slice(element) = *target.kind() => (element, target),
         _ => return None,
     };
@@ -966,10 +1053,19 @@ fn prove_view<'tcx>(
         }
         _ => return None,
     };
-    if !matches!(receiver.kind, E::Field(..)) || !field_of(check, receiver, binding) {
-        return None;
-    }
-    let ty::Param(container) = *check.expr_ty(receiver).kind() else {
+    let storage = check.expr_ty(receiver);
+    let (getter, storage) =
+        if matches!(receiver.kind, E::Field(..)) && field_of(check, receiver, binding) {
+            (None, storage)
+        } else if mode == hir::Mutability::Not
+            && let ty::Ref(_, inner, hir::Mutability::Not) = *storage.kind()
+            && check.node_args(expr.hir_id).type_at(0) == inner
+        {
+            (Some(getter_path(tcx, check, receiver, binding)?), inner)
+        } else {
+            return None;
+        };
+    let ty::Param(container) = *storage.kind() else {
         return None;
     };
     let index = container.index as usize;
@@ -1002,9 +1098,9 @@ fn prove_view<'tcx>(
         }
         _ => false,
     };
-    if !owner_args.types().any(|ty| ty == check.expr_ty(receiver))
+    if !owner_args.types().any(|ty| ty == storage)
         || element_param == container
-        || !standard_receiver
+        || (!standard_receiver && getter.is_none())
     {
         return None;
     }
@@ -1041,6 +1137,7 @@ fn prove_view<'tcx>(
         element,
         result,
         borrow: expr.hir_id,
+        getter,
     };
     view.element(types, args)?;
     Some(view)

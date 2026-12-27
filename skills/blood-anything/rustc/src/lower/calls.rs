@@ -9305,9 +9305,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             )?;
             return Ok(block(&[format!("let {local} = {init}"), call]));
         }
-        if function.field_slice.as_ref().is_some_and(|view| view.borrow == e.hir_id) {
+        if let Some(view) = &function.field_slice && view.borrow == e.hir_id {
             // The proven conversion may include the standard Vec to slice
             // deref. Project the field directly, before trait dispatch.
+            if let Some(path) = &view.getter {
+                return Ok(format!("{}.{}[..]", function.params[0].0, path.join(".")));
+            }
             return Ok(format!("{}[..]", self.expr(receiver)?));
         }
         if let Some(read) = self.program.types.optional_rc_member(self.check.raw, e) {

@@ -121,6 +121,30 @@ impl<B, P: Unit> Layer<B, P> {
     pub fn scan(&self) -> &[P::Elem] where B: AsRef<[P::Elem]> {
         &self.inner.data.as_ref()[..self.size()]
     }
+    pub fn storage(&self) -> &B { &self.inner.data }
+    pub fn head(&self) -> &[P::Elem] where B: AsRef<[P::Elem]> {
+        &self.storage().as_ref()[..self.size()]
+    }
+    pub fn item(&self, index: usize) -> Option<&P::Elem> where B: AsRef<[P::Elem]> {
+        if index >= self.size() { return None; }
+        self.storage().as_ref().get(index)
+    }
+    pub fn guarded_storage(&self) -> &B {
+        assert!(self.inner.length != 0);
+        &self.inner.data
+    }
+    pub fn guarded(&self) -> &[P::Elem] where B: AsRef<[P::Elem]> {
+        &self.guarded_storage().as_ref()[..self.size()]
+    }
+}
+pub fn held(layer: &Layer<Vec<u8>, u32>, index: u8) -> u8 {
+    if let Some(item) = layer.item(index as usize) { return *item; }
+    layer.head()[0]
+}
+pub fn read_item(index: u8) -> u8 {
+    let inner = Rows { data: vec![11u8, 23], length: 2 };
+    let layer = Layer { inner, marker: std::marker::PhantomData };
+    held(&layer, index)
 }
 pub fn patch(layer: &mut Layer<Vec<u8>, u32>, x: u8, pos: usize) -> u8 {
     if let Some(slot) = layer.at(pos) { *slot = x; }
@@ -424,6 +448,15 @@ test "views keep the original storage" {
     assert trim(mut outer, 17) == 1
     assert outer.inner.data[0] == 17
     assert outer.inner.data[1] == 8
+    assert Layer_B__P__head<u8, u32>(outer).len() == 1
+    assert Layer_B__P__head__std__vec__Vec_u8__u32(outer)[0] == 17
+    if Layer_B__P__item<u8, u32>(outer, 0) is .Some(item) {
+        assert item == 17
+    } else { assert false }
+    if Layer_B__P__item__std__vec__Vec_u8__u32(outer, 1) is .Some(bad) { assert false }
+    assert held(outer, 1) == 17
+    assert read_item(1) == 23
+    assert read_item(2) == 11
     if Layer_B__P__at<u8, u32>(mut outer, 0) is .Some(slot) {
         slot[0] = 29
     } else { assert false }
@@ -510,7 +543,7 @@ class FieldSliceViews(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             self.assertEqual({
                 "compare", "update", "bounded", "nested", "cropped", "reading", "indexed",
-                "chained", "optional_call",
+                "chained", "optional_call", "read_item",
             }, set(report["verified_symbols"]))
             blocked = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
             self.assertEqual(blocked, {
@@ -518,6 +551,7 @@ class FieldSliceViews(unittest.TestCase):
                 "indirect": "unproven slice container",
                 "unknown": "unproven slice container",
                 "Rows_B__restricted": "escaping borrow",
+                "Layer_B__P__guarded": "generic trait operation argument",
             })
             generated = "\n".join(path.read_text() for path in port.glob("*.blood"))
             self.assertIn("Rows_B__lend<T>(mut this: Rows<Vec<T>>) -> Rows<[T]> from { this }", generated)
