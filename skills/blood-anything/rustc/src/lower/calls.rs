@@ -15238,7 +15238,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         if name == "repeat"
             && !text
             && let [count] = args
-            && tcx.crate_name(id.krate).as_str() == "alloc"
             && tcx.trait_of_assoc(id).is_none()
         {
             let element = match ty.kind() {
@@ -15261,9 +15260,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             let ty::Adt(out_def, out_args) = self.check.expr_ty(e).kind() else {
                 return Err("slice repeat output".into());
             };
+            // Prove the method and result belong to the same resolved Vec
+            // implementation instead of trusting the `alloc` crate name.
             if !tcx.is_diagnostic_item(sym::Vec, out_def.did())
                 || !self.program.types.global_allocator(out_args)
                 || out_args.type_at(0) != element
+                || id.krate != out_def.did().krate
             {
                 return Err("slice repeat output".into());
             }
@@ -15313,19 +15315,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ])
             ));
             lines.push(format!("let {repetition}: u64 = 0"));
+            // Empty input is empty for every count, including usize::MAX.
+            // Skipping the outer repetition count avoids a vacuous but
+            // unbounded Blood loop.
             lines.push(format!(
-                "while {repetition} < {times} {}",
-                block(&[
-                    format!("let {at}: u64 = 0"),
-                    format!(
-                        "while {at} < {seed}.len() {}",
-                        block(&[
-                            format!("{out}.push({seed}[{at}])"),
-                            format!("{at} += 1"),
-                        ])
-                    ),
-                    format!("{repetition} += 1"),
-                ])
+                "if {seed}.len() != 0 {}",
+                block(&[format!(
+                    "while {repetition} < {times} {}",
+                    block(&[
+                        format!("let {at}: u64 = 0"),
+                        format!(
+                            "while {at} < {seed}.len() {}",
+                            block(&[
+                                format!("{out}.push({seed}[{at}])"),
+                                format!("{at} += 1"),
+                            ])
+                        ),
+                        format!("{repetition} += 1"),
+                    ])
+                )])
             ));
             lines.push(out);
             return Ok(block(&lines));

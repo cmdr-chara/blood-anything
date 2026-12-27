@@ -82,6 +82,10 @@ pub fn generic<T: Copy>(input: &[T], count: usize) -> Vec<T> {
 pub fn generic_caller(input: &[u8], count: usize) -> Vec<u8> {
     generic(input, count)
 }
+
+pub fn empty_huge() -> Vec<u8> {
+    (&[] as &[u8]).repeat(usize::MAX)
+}
 '''
 
 NEGATIVE = r'''
@@ -112,6 +116,44 @@ pub fn zip_projected_capture(data: &mut [u8], key: &[u8], weight: u8) {
     data.iter_mut()
         .zip(key.repeat(blocks))
         .for_each(move |(x, k)| *x ^= k.wrapping_add(holder.weight));
+}
+
+pub fn zip_move_copy_capture(data: &mut [u8], key: &[u8]) -> u8 {
+    let mut scale = 1u8;
+    let callback = move |(x, k): (&mut u8, u8)| {
+        *x = x.wrapping_add(k.wrapping_mul(scale));
+    };
+    scale = 2;
+    data.iter_mut().zip(key.iter().copied()).for_each(callback);
+    scale
+}
+
+pub fn zip_early_return(data: &mut [u8], key: &[u8]) {
+    data.iter_mut().zip(key.iter()).for_each(|(x, k)| {
+        if *x == 0 {
+            return;
+        }
+        *x = x.wrapping_add(*k);
+    });
+}
+
+pub fn zip_map_effects_left(data: &mut [u8], key: &[u8], count: &mut u64) {
+    data.iter_mut()
+        .zip(key.iter().map(|k| {
+            *count += 1;
+            k.wrapping_mul(3)
+        }))
+        .for_each(|(x, k)| *x = x.wrapping_add(k));
+}
+
+pub fn zip_map_effects_right(data: &mut [u8], key: &[u8], count: &mut u64) {
+    key.iter()
+        .map(|k| {
+            *count += 1;
+            k.wrapping_mul(3)
+        })
+        .zip(data.iter_mut())
+        .for_each(|(k, x)| *x = x.wrapping_add(k));
 }
 '''
 
@@ -153,6 +195,7 @@ fn main() {
     print_vec("zipmut", &data);
     println!("zipscale {}", scale);
     print_vec("generic", &generic_caller(&[4u8, 5], 2));
+    println!("emptyhuge {}", empty_huge().len());
 }
 '''
 
@@ -193,7 +236,7 @@ class SliceRepeatZip(unittest.TestCase):
             items = {item["rust"]: item for item in report["functions"]}
             for name in (
                 "repeated", "vec_receiver", "repeat_effects",
-                "zip_repeat", "zip_loop", "zip_iter", "zip_effects", "zip_capture", "zip_mut_capture", "generic_caller",
+                "zip_repeat", "zip_loop", "zip_iter", "zip_effects", "zip_capture", "zip_mut_capture", "generic_caller", "empty_huge",
             ):
                 self.assertIsNone(items[name]["todo"], name)
             self.assertEqual(items["generic"]["todo"], "slice repeat element")
@@ -255,6 +298,8 @@ class SliceRepeatZip(unittest.TestCase):
                 elif label == "generic":
                     lines.append(f"    assert generic__u8([7u8], 3u64) == [7u8,7u8,7u8]")
                     lines.append(f"    assert generic_caller([4u8,5u8], 2u64) == {blood_vec(value)}")
+                elif label == "emptyhuge":
+                    lines.append("    assert empty_huge() == []")
             lines.append("}")
             test_file = port / "repeat_zip_test.blood"
             test_file.write_text("\n".join(lines) + "\n")
@@ -322,3 +367,7 @@ class SliceRepeatZip(unittest.TestCase):
             self.assertEqual(items["copy_probe"]["todo"], "slice repeat element")
             self.assertEqual(items["zst_repeat"]["todo"], "slice repeat zst")
             self.assertEqual(items["zip_projected_capture"]["todo"], "zip for_each capture")
+            self.assertEqual(items["zip_move_copy_capture"]["todo"], "escaping closure")
+            self.assertEqual(items["zip_early_return"]["todo"], "early return from iterator closure")
+            self.assertEqual(items["zip_map_effects_left"]["todo"], "zip iterable")
+            self.assertEqual(items["zip_map_effects_right"]["todo"], "zip iterable")
