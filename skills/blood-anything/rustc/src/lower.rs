@@ -7702,6 +7702,81 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         }
     }
 
+    // A direct field of a uniquely owned local Box can be updated
+    // functionally: clone the plain payload, edit the copy, and put it back.
+    // boxed_value already rejects destructors, interior mutability, mutable
+    // references and other shapes whose duplicate could be observed.
+    fn owned_box_field_place<'x>(
+        &self,
+        place: &'x Expr<'tcx>,
+    ) -> Option<(&'x Expr<'tcx>, rustc_span::Ident, Ty<'tcx>)> {
+        let mut field_place = place;
+        while let E::DropTemps(inner) | E::Use(inner, _) = field_place.kind {
+            field_place = inner;
+        }
+        let E::Field(base, field) = field_place.kind else {
+            return None;
+        };
+        let mut root = base;
+        while let E::DropTemps(inner) | E::Use(inner, _) = root.kind {
+            root = inner;
+        }
+        let explicit = matches!(root.kind, E::Unary(UnOp::Deref, _));
+        if explicit {
+            let E::Unary(UnOp::Deref, inner) = root.kind else {
+                unreachable!()
+            };
+            root = inner;
+            while let E::DropTemps(inner) | E::Use(inner, _) = root.kind {
+                root = inner;
+            }
+        }
+        if !explicit && !self.box_copy_adjustment(base) {
+            return None;
+        }
+        let E::Path(ref path) = root.kind else {
+            return None;
+        };
+        if !matches!(self.check.qpath_res(path, root.hir_id), Res::Local(_)) {
+            return None;
+        }
+        let payload = self.program.types.boxed_value(self.check.expr_ty(root))?;
+        Some((root, field, payload))
+    }
+
+    fn owned_box_root(&mut self, root: &'tcx Expr<'tcx>) -> Code {
+        let previous = std::mem::replace(&mut self.suppress_box_copy, true);
+        let mut setup = Vec::new();
+        let target = self.exclusive_place(root, &mut setup);
+        self.suppress_box_copy = previous;
+        let Some(target) = target? else {
+            return Err("mutable Box place".into());
+        };
+        if !setup.is_empty() {
+            return Err("computed mutable Box place".into());
+        }
+        Ok(target)
+    }
+
+    fn box_field_write(&mut self, place: &'tcx Expr<'tcx>, value: &'tcx Expr<'tcx>) -> Code {
+        let Some((root, field, payload_ty)) = self.owned_box_field_place(place) else {
+            return Err("mutable Box dereference".into());
+        };
+        let target = self.owned_box_root(root)?;
+        let n = place.hir_id.local_id.as_u32();
+        let rhs = self.unique_local(format!("baBoxFieldRhs{n}"));
+        let payload = self.unique_local(format!("baBoxPayload{n}"));
+        let field_ty = self.ty(self.check.expr_ty(place))?;
+        let payload_ty = self.ty(payload_ty)?;
+        let field = ident(field);
+        Ok(block(&[
+            format!("let {rhs}: {field_ty} = {}", self.value(value)?),
+            format!("let {payload}: {payload_ty} = {target}.get().clone()"),
+            format!("{payload}.{field} = {rhs}"),
+            format!("{target}.set(move {payload})"),
+        ]))
+    }
+
     // Replacing the whole payload of an owned Box does not need an empty
     // intermediate state: the old payload is inaccessible and represented box
     // payloads have no observable Drop. Evaluating the value before the stable
@@ -11239,6 +11314,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 if self.box_write_place(x) {
                     if self.box_replacement_target(x).is_some() {
                         return self.box_replacement(x, y);
+                    }
+                    if self.owned_box_field_place(x).is_some() {
+                        return self.box_field_write(x, y);
                     }
                     return self.box_array_write(x, y);
                 }

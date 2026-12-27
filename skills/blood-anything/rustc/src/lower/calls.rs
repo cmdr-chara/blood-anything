@@ -12500,7 +12500,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Ref(_, _, hir::Mutability::Mut)
         ) && self.box_write_place(receiver)
         {
-            return self.boxed_mut_method(e, receiver, args, id);
+            let box_receiver = self
+                .program
+                .types
+                .boxed_value(self.check.expr_ty(receiver).peel_refs())
+                .is_some();
+            let boxed_field_take = name == "take"
+                && args.is_empty()
+                && tcx.trait_of_assoc(id).is_none()
+                && tcx.crate_name(id.krate).as_str() == "core"
+                && self.owned_box_field_place(receiver).is_some();
+            if box_receiver || !boxed_field_take {
+                return self.boxed_mut_method(e, receiver, args, id);
+            }
         }
         if name == "get"
             && args.is_empty()
@@ -14055,6 +14067,33 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ),
                 format!("{place} = {option_ty}.Some({value})"),
                 old,
+            ]));
+        }
+        if option
+            && core
+            && name == "take"
+            && args.is_empty()
+            && self.owned_box_field_place(receiver).is_some()
+        {
+            let Some((root, field, payload_ty)) = self.owned_box_field_place(receiver) else {
+                unreachable!()
+            };
+            let target = self.owned_box_root(root)?;
+            let serial = e.hir_id.local_id.as_u32();
+            let taken = self.unique_local(format!("baBoxTake{serial}"));
+            let payload = self.unique_local(format!("baBoxPayload{serial}"));
+            let slot = self.unique_local(format!("baBoxSlot{serial}"));
+            let option_ty = self.ty(ty)?;
+            let payload_ty = self.ty(payload_ty)?;
+            let field = ident(field);
+            return Ok(block(&[
+                format!("let {payload}: {payload_ty} = {target}.get().clone()"),
+                format!(
+                    "let {taken}: {option_ty} = match move {payload}.{field} {{ .Some({slot}) => {option_ty}.Some({slot}), .None => {option_ty}.None }}"
+                ),
+                format!("{payload}.{field} = {option_ty}.None"),
+                format!("{target}.set(move {payload})"),
+                taken,
             ]));
         }
         if option
