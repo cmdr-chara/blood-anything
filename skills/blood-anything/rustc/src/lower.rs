@@ -10967,7 +10967,10 @@ let {pair} = {value}[{at}].clone()
             return Ok(code);
         }
         match e.kind {
-            E::Block(b, None) => self.statements(b),
+            E::Block(b, None) => match self.spare_byte_block(b)? {
+                Some(code) => Ok(code),
+                None => self.statements(b),
+            },
             E::Lit(ref lit) if ty.is_floating_point() => {
                 Ok(format!("{}{}", literal(lit)?, self.ty(ty)?))
             }
