@@ -9263,6 +9263,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if self.key.args.is_some() || tr.is_local() || signature.safety().is_unsafe()
             || !self.trait_bound_proven(tr, owner)
             || self.check.node_args(source.hir_id).len() != 1
+            || self.check.node_args(source.hir_id).type_at(0) != owner
             || !matches!(signature.inputs(), [input] if matches!(input.kind(),
                 ty::Ref(_, t, hir::Mutability::Not) if t.is_param(0)))
             || !matches!(self.check.expr_ty(source).kind(), ty::Ref(_, t, hir::Mutability::Not)

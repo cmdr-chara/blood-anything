@@ -100,6 +100,12 @@ pub fn packed<R: Read>(data: &Storage<R::Unit>) -> Vec<R::Unit> {
     }
     out
 }
+pub fn zipped<R: Read>(a: &Storage<R::Unit>, b: &Storage<R::Unit>) -> usize {
+    let mut n = 0;
+    for (_left, _right) in a.records::<R>().zip(b.records::<R>()) { n += 1; }
+    n
+}
+pub fn paired(a: &Storage<u8>, b: &Storage<u8>) -> usize { zipped::<u8>(a, b) }
 pub fn skipping<R: Read>(data: &Storage<R::Unit>) -> usize {
     let mut n = 0;
     for _item in data.skipping::<R>() { n += 1; }
@@ -118,8 +124,15 @@ fn main() {
     for n in 0..=7 {
         let data = Storage(vec![1, 8, 3, 6, 5, 4, 7][..n].to_vec());
         let packed = app::packed::<Pair>(&data);
-        println!("{n} {} {} {packed:?}", app::run(&data), app::count::<Pair>(&data));
+        let right = Storage(vec![1, 2, 3, 4]);
+        let singles = app::paired(&data, &right);
+        let pairs = app::zipped::<Pair>(&data, &right);
+        println!("{n} {} {} {singles} {pairs} {packed:?}", app::run(&data), app::count::<Pair>(&data));
     }
+    let short = Storage(vec![1, 2]);
+    let longer = Storage(vec![1, 2, 99, 6]);
+    assert_eq!(app::zipped::<Pair>(&short, &longer), 1);
+    assert!(std::panic::catch_unwind(|| app::zipped::<Pair>(&longer, &short)).is_err());
     assert!(std::panic::catch_unwind(|| app::count::<u16>(&Storage(vec![]))).is_err());
     assert!(std::panic::catch_unwind(|| app::count::<Pair>(&Storage(vec![1, 8, 99, 6]))).is_err());
 }
@@ -154,7 +167,14 @@ test "zero width" {
 test "second conversion" {
     let n = count<u8, Pair>(Ext_dep__Storage<u8> { field0: [1, 8, 99, 6] })
 }
+test "left conversion" {
+    let n = zipped<u8, Pair>(Ext_dep__Storage<u8> { field0: [1, 2, 99, 6] },
+                            Ext_dep__Storage<u8> { field0: [1, 2] })
+}
 test "chunks" {
+    let right = Ext_dep__Storage<u8> { field0: [1, 2, 3, 4] }
+    assert zipped<u8, Pair>(Ext_dep__Storage<u8> { field0: [1, 2] },
+                            Ext_dep__Storage<u8> { field0: [1, 2, 99, 6] }) == 1
 """
 
 @unittest.skipUnless(installed(), "requires Blood and pinned rustc-dev")
@@ -186,11 +206,14 @@ class MirMappedChunks(unittest.TestCase):
             with (port / "chunks_test.blood").open("w") as out:
                 out.write(BLOOD)
                 for sample in samples:
-                    size, single, pairs, packed = sample.split(maxsplit=3)
+                    size, single, pairs, zs, zp, packed = sample.split(maxsplit=5)
                     data = [1, 8, 3, 6, 5, 4, 7][:int(size)]
                     out.write(f"let d{size} = Ext_dep__Storage<u8> {{ field0: {data} }}\n")
                     for call in ["count<u8, u8>", "count__u8", "run"]:
                         out.write(f"assert {call}(d{size}) == {single}\n")
+                    for call in ["zipped<u8, u8>", "zipped__u8", "paired"]:
+                        out.write(f"assert {call}(d{size}, right) == {zs}\n")
+                    out.write(f"assert zipped<u8, Pair>(d{size}, right) == {zp}\n")
                     out.write(f"assert count<u8, Pair>(d{size}) == {pairs}\n")
                     out.write(f"let p{size} = packed<u8, Pair>(d{size})\n")
                     values = json.loads(packed)
@@ -200,7 +223,7 @@ class MirMappedChunks(unittest.TestCase):
                 out.write("}\n")
             result = subprocess.run(["blood", "check", "--json", "--all-errors"], cwd=port, capture_output=True).stdout
             self.assertTrue(json.loads(result)["ok"], result)
-            for name, success in [("chunks", True), ("zero width", False), ("second conversion", False)]:
+            for name, success in [("chunks", True), ("zero width", False), ("second conversion", False), ("left conversion", False)]:
                 result = subprocess.run(
                     ["blood", "test", name, "--engine", "native", "--db", root / "db"], cwd=port,
                     env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},

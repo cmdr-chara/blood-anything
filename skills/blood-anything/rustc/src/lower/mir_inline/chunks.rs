@@ -153,7 +153,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         && width.ty == tcx.types.usize
                     {
                         cursors.insert(local);
-                        let size = self.lower.unique_local("baChunkWidth".into());
+                        let size = self.lower.chunk_local("baChunkWidth");
                         setup.push(format!("let {size}: u64 = {}", width.text));
                         setup.push(format!("assert {size} > 0"));
                         MirValue { text: size, ty: dest, shape: MirShape::Tuple(inputs) }
@@ -164,7 +164,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         && end.ty.ty_adt_def().is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::RangeTo))
                         && matches!(dest.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice())
                     {
-                        let slice = self.lower.unique_local("baChunkPrefix".into());
+                        let slice = self.lower.chunk_local("baChunkPrefix");
                         setup.push(format!("assert {} <= ({}).len()", end.text, base.text));
                         setup.push(format!("let {slice} = ({})[0..{}]", base.text, end.text));
                         self.value(slice, dest)
@@ -187,7 +187,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             .is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::Option)))
                     {
                         let value = self.machine_call(id, site, inputs, dest)?;
-                        let name = self.lower.unique_local("baChunkLimit".into());
+                        let name = self.lower.chunk_local("baChunkLimit");
                         setup.push(format!("let {name}: {} = {}", self.lower.ty(dest)?, value.text));
                         self.value(name, dest)
                     } else {
@@ -322,7 +322,58 @@ fn direct_local(arg: &Operand<'_>) -> Option<mir::Local> {
 }
 
 impl<'b, 'tcx> Lower<'b, 'tcx> {
+    // Multiple independently lowered cursors share both setup and loop
+    // scope. Reserve each name before lowering the next expression.
+    fn chunk_local(&self, base: &str) -> String {
+        let name = self.unique_local(base.into());
+        self.local_names.borrow_mut().used.insert(name.clone());
+        name
+    }
+
     pub(in crate::lower) fn mapped_chunks(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        setup: &mut Vec<String>,
+        steps: &mut Vec<String>,
+        item: &mut String,
+    ) -> Code {
+        if let E::MethodCall(_, left, [right], _) = source.kind
+            && self.iterator_method(source, "zip")
+        {
+            let id = self
+                .check
+                .type_dependent_def_id(source.hir_id)
+                .ok_or("chunk zip")?;
+            let args = self.check.node_args(source.hir_id);
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            if !matches!(ty::Instance::try_resolve(self.tcx, env, id, args),
+                Ok(Some(instance)) if instance.def_id() == id)
+                || self.check.expr_ty(left) != self.check.expr_ty_adjusted(left)
+                || self.check.expr_ty(right) != self.check.expr_ty_adjusted(right)
+            {
+                return Err("custom chunk zip".into());
+            }
+
+            // Zip::next polls the left iterator first, even when the right
+            // is exhausted. That final conversion can panic. Evaluate both
+            // factories once before entering the loop, in argument order.
+            let ordinal = item.clone();
+            let mut right_item = ordinal.clone();
+            let mut right_steps = Vec::new();
+            let left_len = self.chunk_loop(left, setup, steps, item)?;
+            let right_len = self.chunk_loop(right, setup, &mut right_steps, &mut right_item)?;
+            steps.push(format!("if {ordinal} >= {right_len} {{ break }}"));
+            steps.extend(right_steps);
+            let pair = self.chunk_local("baChunkPair");
+            steps.push(format!("let {pair} = ({item}, {right_item})"));
+            *item = pair;
+            return Ok(format!("0..{left_len}"));
+        }
+        let len = self.chunk_loop(source, setup, steps, item)?;
+        Ok(format!("0..{len}"))
+    }
+
+    fn chunk_loop(
         &mut self,
         source: &'tcx Expr<'tcx>,
         setup: &mut Vec<String>,
@@ -372,7 +423,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             .get(LangItem::IteratorNext)
             .ok_or("iterator next")?;
         let (target, site) = self.resolved(next, tcx.mk_args(&[iterator.into()]));
-        let chunk = self.unique_local("baChunk".into());
+        let chunk = self.chunk_local("baChunk");
         let mut body = MirInline::chunk_body(self, target, site, 0)?;
         let mapped = body.chunk_item(cursor, &chunk)?;
         let [base, _] = values.as_slice() else {
@@ -382,8 +433,8 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let size = &value.text;
         let start = format!("{item} * {size}");
         steps.push(format!("let {chunk} = ({base})[{start}..{start} + {size}]"));
-        *item = self.unique_local("baMappedChunk".into());
+        *item = self.chunk_local("baMappedChunk");
         steps.push(format!("let {item} = {mapped}"));
-        Ok(format!("0..(({base}).len() / {size})"))
+        Ok(format!("(({base}).len() / {size})"))
     }
 }

@@ -89,10 +89,18 @@ num = "0.4"
                 ("column transform", 92),
                 ("convert reset", 360),
                 ("scalar image constructor", 46),
-                ("pixel map", 66),
+                ("pixel map", 108),
             ]:
                 with self.subTest(name=name):
                     body = oracle.stdout.split(f'test "{name}"', 1)[1].split('test "', 1)[0]
                     self.assertEqual(body.count("\nassert "), count)
                     result = run(["blood", "test", name, "--engine", "native", "--db", root / "db"], port)
                     self.assertIn("executed=1 passed=1 failed=0", result)
+            trap = subprocess.run(
+                ["blood", "test", "mismatched dimensions", "--engine", "native", "--db", root / "db"],
+                cwd=port, text=True, capture_output=True, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
+            )
+            output = trap.stdout + trap.stderr
+            self.assertNotEqual(trap.returncode, 0, output)
+            self.assertIn("executed=1 passed=0 failed=1", output)
+            self.assertIn("blood trap:", output)

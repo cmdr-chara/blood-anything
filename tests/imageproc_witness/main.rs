@@ -307,6 +307,7 @@ fn pixel_map() {
         let src = image::RgbImage::from_vec(width, height, data.clone()).unwrap();
         let gray = imageproc::map::map_pixels(&src, |p| Luma([p[2]]));
         let color = imageproc::map::map_pixels(&gray, |p| Rgb([p[0], 17, 42]));
+        let mixed = imageproc::map::map_pixels2(&src, &gray, |p, q| Rgb([p[1], q[0], p[0]]));
         println!(
             "let img{i} = Ext_image__ImageBuffer<Ext_image__Rgb<u8>, Vec<u8>> {{
                 width: {width}, height: {height}, _phantom: (),
@@ -323,9 +324,18 @@ fn pixel_map() {
                 gray{i}, {{ (x: Ext_image__Luma<u8>) -> Ext_image__Rgb<u8> =>
                     Ext_image__Rgb<u8> {{ field0: [x.field0[0], 17, 42] }}
                 }}
+            )
+            let mixed{i} = map_pixels2<u8, Ext_image__Rgb<u8>, u8, Ext_image__Luma<u8>, u8, Ext_image__Rgb<u8>>(
+                img{i}, gray{i}, {{ (p: Ext_image__Rgb<u8>, q: Ext_image__Luma<u8>) -> Ext_image__Rgb<u8> =>
+                    Ext_image__Rgb<u8> {{ field0: [p.field0[1], q.field0[0], p.field0[0]] }}
+                }}
             )"
         );
-        for (name, values) in [("gray", gray.as_raw()), ("color", color.as_raw())] {
+        for (name, values) in [
+            ("gray", gray.as_raw()),
+            ("color", color.as_raw()),
+            ("mixed", mixed.as_raw()),
+        ] {
             println!("assert {name}{i}.width == {width}");
             println!("assert {name}{i}.height == {height}");
             println!("assert {name}{i}.data.len() == {}", values.len());
@@ -335,4 +345,23 @@ fn pixel_map() {
         }
     }
     println!("}}");
+    let a = GrayImage::new(1, 0);
+    let b = GrayImage::new(0, 1);
+    assert!(std::panic::catch_unwind(|| imageproc::map::map_pixels2(&a, &b, |p, _| p)).is_err());
+    println!(
+        r#"test "mismatched dimensions" {{
+        let a = Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> {{
+            width: 1, height: 0, _phantom: (),
+            color: Ext_image__metadata__cicp__CicpRgb {{
+                primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant
+            }}, data: []
+        }}
+        let b = Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> {{
+            width: 0, height: 1, _phantom: (), color: a.color, data: []
+        }}
+        let o = map_pixels2<u8, Ext_image__Luma<u8>, u8, Ext_image__Luma<u8>, u8, Ext_image__Luma<u8>>(
+            a, b, {{ (p: Ext_image__Luma<u8>, q: Ext_image__Luma<u8>) -> Ext_image__Luma<u8> => p }}
+        )
+    }}"#
+    );
 }
