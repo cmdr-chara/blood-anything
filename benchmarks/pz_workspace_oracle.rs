@@ -3647,6 +3647,7 @@ mod pz_slice_ends;
 mod pz_lookup_tables;
 mod pz_text_placeholders;
 mod pz_text_case;
+mod pz_client_spawn;
 #[path = "pz_worldmap.rs"]
 mod worldmap_probe;
 
@@ -4057,6 +4058,7 @@ fn main() -> std::io::Result<()> {
     pz_lookup_tables::generate(output)?;
     pz_text_placeholders::generate(output)?;
     pz_text_case::generate(output)?;
+    pz_client_spawn::generate(output)?;
     worldmap_probe::generate(output)?;
     optional_vectors(output)?;
     cached_revision(output)?;
