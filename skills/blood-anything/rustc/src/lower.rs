@@ -4381,6 +4381,17 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             };
             return self.fmt_debug_push_typed(buf, ty, value, lines);
         }
+        if self.program.types.sequence_cursor_item(ty).is_some() {
+            let text = self.expr(arg)?;
+            let value = if Self::fmt_repeatable(arg) {
+                text
+            } else {
+                let bind = self.unique_local(format!("baFmtCursorArg{}", arg.hir_id.local_id.as_u32()));
+                lines.push(format!("let {bind} = {text}"));
+                bind
+            };
+            return self.fmt_debug_push_typed(buf, ty, value, lines);
+        }
         if let Some(element) = self.fmt_debug_sequence_element(ty) {
             let text = self.expr(arg)?;
             let value = if Self::fmt_repeatable(arg) {
@@ -4575,6 +4586,15 @@ let {pair} = {value}[{at}].clone()
                 value_lines.join("\n")
             ));
             return Ok(());
+        }
+        if let Some(item) = self.program.types.sequence_cursor_item(ty) {
+            // std's ordered-map cursor Debug implementations format exactly
+            // the remaining entries as a list. The cursor snapshot stores
+            // that remaining sequence in `items`; references in Item forward
+            // to the same structural values in Debug.
+            let cursor = self.unique_local("baFmtCursor".into());
+            lines.push(format!("let {cursor} = ({value}).clone()"));
+            return self.fmt_debug_push_sequence(buf, item, format!("{cursor}.items"), lines);
         }
         if let Some(element) = self.fmt_debug_sequence_element(ty) {
             return self.fmt_debug_push_sequence(buf, element, value, lines);
