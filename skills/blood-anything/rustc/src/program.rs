@@ -1492,6 +1492,19 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     {
                         self.iterator_cursors.insert(param.index);
                     }
+                    // A short-circuiting reduction over an opaque IntoIter
+                    // needs the original cursor even through forwarders.
+                    // The implicit into_iter of a for loop can still stream.
+                    if self.tcx.lang_items().iterator_trait() == Some(tr)
+                        && matches!(self.tcx.item_name(method).as_str(), "all" | "any")
+                        && let hir::ExprKind::MethodCall(_, source, [], _) = receiver.kind
+                        && let Some(into) = self.check.type_dependent_def_id(receiver.hir_id)
+                        && let Some(owner) = self.tcx.trait_of_assoc(into)
+                        && self.tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, owner)
+                        && let ty::Param(param) = self.check.expr_ty_adjusted(source).kind()
+                    {
+                        self.iterator_cursors.insert(param.index);
+                    }
                     if self.tcx.is_diagnostic_item(rustc_span::sym::Into, tr)
                         && let Some(from) = integer_from_bound(
                             self.tcx, self.owner, self.check.expr_ty_adjusted(receiver),
@@ -1822,10 +1835,10 @@ fn representable_caller_trait(tcx: TyCtxt<'_>, tr: ty::TraitRef<'_>) -> bool {
 }
 
 fn needed_trait_uses<'tcx>(
-    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
     ids: &[DefId],
-    all_trait_impls: &HashMap<DefId, Vec<DefId>>,
 ) -> HashMap<DefId, TraitUses> {
+    let tcx = types.tcx;
     let mut scans = HashMap::new();
     let mut edges: HashMap<DefId, Vec<(u32, DefId, u32)>> = HashMap::new();
     for &id in ids {
@@ -1844,7 +1857,7 @@ fn needed_trait_uses<'tcx>(
             uses: HashSet::new(),
             nested_projections: HashSet::new(),
             edges: Vec::new(),
-            all_trait_impls,
+            all_trait_impls: &types.all_trait_impls,
         };
         hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
         let sig = tcx
@@ -1920,6 +1933,18 @@ fn needed_trait_uses<'tcx>(
                 {
                     scan.uses.insert((tcx.parent(def_id), param.index));
                 }
+            }
+        }
+        // When the callee keeps its Iterator parameter (e.g. Item is
+        // abstract), a forwarder with a concrete Item must keep it too.
+        // Otherwise the slice parameter leaves an unbound iterator type
+        // in the forwarded call.
+        for &(owner, index) in &scan.uses {
+            if Some(owner) == tcx.lang_items().iterator_trait()
+                && (!whole_parameter(sig, index)
+                    || stream(types, id, tcx.generics_of(id).param_at(index as usize, tcx)).is_none())
+            {
+                scan.iterator_cursors.insert(index);
             }
         }
         scans.insert(
@@ -5279,6 +5304,94 @@ impl<'tcx> Program<'tcx> {
                 && operation.result == item)
     }
 
+    fn composite_into_iter_next_supported(
+        &self,
+        operation: &Operation,
+        into_iterator: DefId,
+        implementor_ty: Ty<'tcx>,
+    ) -> bool {
+        let tcx = self.types.tcx;
+        let Some(into_iter_assoc) = tcx
+            .associated_items(into_iterator)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "IntoIter")
+            .map(|item| item.def_id)
+        else {
+            return false;
+        };
+        let Some(iterator_ty) = implemented_type(tcx, implementor_ty, into_iter_assoc) else {
+            return false;
+        };
+        self.composite_iterator_next_supported(operation, iterator_ty)
+    }
+
+    fn composite_iterator_next_supported(
+        &self,
+        operation: &Operation,
+        iterator_ty: Ty<'tcx>,
+    ) -> bool {
+        let tcx = self.types.tcx;
+        if iterator_ty.has_non_region_param()
+            || !matches!(iterator_ty.kind(), ty::Adt(def, _) if def.did().is_local())
+        {
+            return false;
+        }
+        let Some(iterator_trait) = tcx.lang_items().iterator_trait() else {
+            return false;
+        };
+        let Some(next) = tcx
+            .associated_items(iterator_trait)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "next")
+            .map(|item| item.def_id)
+        else {
+            return false;
+        };
+        let Some(iterator_imp) = operator_impl(tcx, iterator_trait, iterator_ty) else {
+            return false;
+        };
+        if !iterator_imp.is_local() {
+            return false;
+        }
+        let implemented = tcx.impl_item_implementor_ids(iterator_imp);
+        // The composite witness is a next-loop reduction ABI. Any override of
+        // a provided Iterator method can change the virtual terminal being
+        // reduced, so the witness exists only for implementations limited to
+        // the required next method.
+        if tcx
+            .associated_items(iterator_trait)
+            .in_definition_order()
+            .any(|item| {
+                item.is_fn() && item.def_id != next && implemented.contains_key(&item.def_id)
+            })
+        {
+            return false;
+        }
+        let Some(next_impl) = implemented.get(&next).copied() else {
+            return false;
+        };
+        let Some(item_assoc) = tcx
+            .associated_items(iterator_trait)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "Item")
+            .map(|item| item.def_id)
+        else {
+            return false;
+        };
+        let Some(item_ty) = implemented_type(tcx, iterator_ty, item_assoc) else {
+            return false;
+        };
+        let Ok(item) = self.types.blood(item_ty) else {
+            return false;
+        };
+        self.functions
+            .get(&Key::original(next_impl))
+            .is_some_and(|target| {
+                target.supports_operation(operation)
+                    && target.output == format!("Option<{item}>")
+            })
+    }
+
     fn concrete_local_witness_supported(&self, owner: DefId, actual: Ty<'tcx>) -> bool {
         let tcx = self.types.tcx;
         if (tcx.is_diagnostic_item(rustc_span::sym::Borrow, owner)
@@ -5317,6 +5430,26 @@ impl<'tcx> Program<'tcx> {
                 .all(|op| self.range_iterator_operation_supported(op, item, *reductions));
         }
         let Some((imp, implementor_ty)) = self.concrete_local_witness(owner, actual) else {
+            if tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, owner)
+                && self
+                    .functions
+                    .values()
+                    .flat_map(|function| function.operations.iter())
+                    .any(|operation| operation.owner == owner)
+            {
+                return self
+                    .functions
+                    .values()
+                    .flat_map(|function| function.operations.iter())
+                    .filter(|operation| operation.owner == owner)
+                    .all(|operation| {
+                        if operation.name == "into_iter_next" {
+                            self.composite_iterator_next_supported(operation, actual)
+                        } else {
+                            operation.name == "into_iter" && self.types.blood(actual).is_ok()
+                        }
+                    });
+            }
             return false;
         };
         let mut seen = HashSet::new();
@@ -5327,6 +5460,12 @@ impl<'tcx> Program<'tcx> {
             .filter(|operation| operation.owner == owner)
         {
             if !seen.insert((operation.method, operation.projection.map(|(item, _)| item))) {
+                continue;
+            }
+            if operation.name == "into_iter_next" {
+                if !self.composite_into_iter_next_supported(operation, owner, implementor_ty) {
+                    return false;
+                }
                 continue;
             }
             let key = self.witness_key(operation, imp, implementor_ty);
@@ -5341,19 +5480,35 @@ impl<'tcx> Program<'tcx> {
         true
     }
 
-    fn validate_concrete_witnesses(&mut self, ids: &[Key<'tcx>]) {
+    fn validate_concrete_witnesses(
+        &mut self,
+        ids: &[Key<'tcx>],
+        transitive: &HashMap<Key<'tcx>, Vec<(DefId, Ty<'tcx>)>>,
+    ) {
         loop {
             let mut changed = false;
             for &id in ids {
                 let unsupported = {
                     let function = &self.functions[&id];
                     function.todo.is_none()
-                        && function
+                        && (function
                             .concrete_witnesses
                             .iter()
                             .any(|&(owner, actual)| {
                                 !self.concrete_local_witness_supported(owner, actual)
                             })
+                            || transitive.get(&id).is_some_and(|required| {
+                                required.iter().any(|&(owner, actual)| {
+                                    if self.types.tcx.lang_items().iterator_trait() == Some(owner) {
+                                        let env = ty::TypingEnv::post_analysis(self.types.tcx, id.id);
+                                        crate::lower::iterator_try_fold_overridden(
+                                            self.types.tcx, env, owner, actual,
+                                        )
+                                    } else {
+                                        !self.concrete_local_witness_supported(owner, actual)
+                                    }
+                                })
+                            }))
                 };
                 if unsupported {
                     self.functions.get_mut(&id).unwrap().todo =
@@ -6423,6 +6578,15 @@ fn iterator_reduction_trait_default(
         return None;
     }
     let item_mode = callback_inputs[0].0;
+    let item = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)?;
+    let item_ty = projection_name(tcx, "Self", item);
+    let symbolic_callback = format!("({item_mode}{item_ty}) -> bool");
+    // `Iterator::all` and `Iterator::any` are trait rows shared by every
+    // implementor. Even when one caller equates Item with a concrete type,
+    // the predicate ABI belongs to the trait and must use Self::Item.
+    let declaration = operation
+        .declaration
+        .replacen(&inputs[1].2, &symbolic_callback, 1);
     let all = tcx.item_name(operation.method).as_str() == "all";
     let initial = if all { "true" } else { "false" };
     let call = format!("arg1({item_mode}baItem)");
@@ -6442,7 +6606,7 @@ fn iterator_reduction_trait_default(
 }}
     baAcc
 }}",
-        operation.declaration
+        declaration
     ))
 }
 
@@ -6467,10 +6631,22 @@ fn iterator_find_trait_default<'tcx>(
     if callback_inputs.len() != 1 || callback_result != "bool" {
         return None;
     }
-    let (item_mode, item_ty) = &callback_inputs[0];
-    if operation.result != format!("Option<{item_ty}>") {
+    let (item_mode, concrete_item_ty) = &callback_inputs[0];
+    if operation.result != format!("Option<{concrete_item_ty}>") {
         return None;
     }
+    let item = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)?;
+    let item_ty = projection_name(tcx, "Self", item);
+    let symbolic_callback = format!("({item_mode}{item_ty}) -> bool");
+    let symbolic_result = format!("Option<{item_ty}>");
+    let declaration = operation
+        .declaration
+        .replacen(&inputs[1].2, &symbolic_callback, 1)
+        .replacen(
+            &format!("-> {}", operation.result),
+            &format!("-> {symbolic_result}"),
+            1,
+        );
     let call = format!("arg1({item_mode}baItem)");
     Some(format!(
         "{} {{
@@ -6483,7 +6659,7 @@ fn iterator_find_trait_default<'tcx>(
 }}
     baFound
 }}",
-        operation.declaration, operation.result
+        declaration, symbolic_result
     ))
 }
 
@@ -7263,7 +7439,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     }
     types.prepare_views(pruned_structs, &ids, |name| unique_name(name, &mut used));
     let mut errors = BTreeMap::new();
-    let needed_trait_map = needed_trait_uses(tcx, &ids, &types.all_trait_impls);
+    let needed_trait_map = needed_trait_uses(&types, &ids);
     let empty_traits = TraitUses::default();
     let required_traits = |id: DefId| needed_trait_map.get(&id).unwrap_or(&empty_traits);
     types.unsafe_outparams = unsafe_outparams::proven(tcx, &body_owners);
@@ -7320,6 +7496,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut seed_map: HashMap<Key, Vec<Requirement<'_>>> = HashMap::new();
     let mut owned_slice_users = HashSet::new();
     let mut edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
+    let mut composite_edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
     let mut fused_items = Vec::new();
     while cursor < ids.len() {
         let id = ids[cursor];
@@ -7420,11 +7597,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         let propagated_refs: Vec<ty::TraitRef<'_>> = lower.propagated_refs.borrow().clone();
         let propagation_edges: Vec<(DefId, ty::GenericArgsRef<'_>)> =
             lower.propagation_edges.borrow().clone();
+        let propagation_key_edges: Vec<(Key, ty::GenericArgsRef<'_>)> =
+            lower.propagation_key_edges.borrow().clone();
         let seeds = seed_map.entry(id).or_default();
         seeds.extend(propagated_refs.into_iter().map(|r| (Witness::Trait(r.def_id), r.args)));
         seeds.extend(lower.fold_witnesses.into_iter().map(|args| (Witness::Fold, args)));
         for (target, args) in propagation_edges {
             edge_list.push((id, Key::original(target), args));
+        }
+        for (target, args) in propagation_key_edges {
+            composite_edge_list.push((id, target, args));
         }
         let (effects, calls, operations, concrete_witnesses) = (
             lower.effects,
@@ -7526,10 +7708,18 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
         }
     }
-    let mut unconverged = false;
-    for round in 0..64 {
+    // Acyclic forwarding can take one pass per edge in reverse order.
+    // A mutually recursive call can instead grow the substitution on
+    // every pass (I, &mut I, &mut &mut I, ...). Keep the existing budget
+    // for cycles, and reject only callers still acquiring new requirements.
+    let mut unwritable: HashSet<Key> = HashSet::new();
+    let limit = edge_list.len().max(64);
+    for round in 0..=limit {
         let mut changed = false;
         for (caller, callee, args) in &edge_list {
+            if program.functions[caller].todo.is_some() || program.functions[callee].todo.is_some() {
+                continue;
+            }
             let Some(callee_requirements) = requirements.get(callee).cloned() else {
                 continue;
             };
@@ -7574,6 +7764,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 let entry = requirements.entry(*caller).or_default();
                 let instantiated = (kind, instantiated);
                 if !entry.contains(&instantiated) {
+                    if round == limit {
+                        unwritable.insert(*caller);
+                        continue;
+                    }
                     entry.push(instantiated);
                     changed = true;
                 }
@@ -7582,7 +7776,6 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         if !changed {
             break;
         }
-        unconverged = round == 63;
     }
 
     // Write the final requirements into the signatures. A requirement is
@@ -7592,7 +7785,6 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     // hard TODO: emitting the body without the bound would produce code
     // Blood rejects.
     let mut writes: Vec<(Key, String, String)> = Vec::new();
-    let mut unwritable: HashSet<Key> = HashSet::new();
     for (key, refs) in &requirements {
         if program.functions[key].todo.is_some() {
             continue;
@@ -7665,6 +7857,78 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 }
             }
             if let Witness::Trait(tr) = kind
+                && writable
+                && tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tr)
+            {
+                // Rust's blanket Iterator -> IntoIterator impl supplies the
+                // associated types inside the caller. Blood has no blanket
+                // impls, so the propagated witness must spell out the same
+                // normalized Item and IntoIter arguments explicitly.
+                use rustc_infer::infer::TyCtxtInferExt;
+                use rustc_infer::traits::Obligation;
+                use rustc_middle::traits::ObligationCause;
+                use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+                let iterator_identity = tcx.lang_items().iterator_trait().is_some_and(|iterator| {
+                    let infcx = tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+                    let obligation = Obligation::new(
+                        tcx,
+                        ObligationCause::dummy(),
+                        tcx.param_env(key.id),
+                        ty::TraitRef::new(tcx, iterator, [self_ty]),
+                    );
+                    infcx.predicate_must_hold_modulo_regions(&obligation)
+                });
+                let iterator_item = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem);
+                let mut arguments = Vec::new();
+                for item in associated_types(tcx, tr) {
+                    let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, [self_ty]);
+                    let Ok(mut ty) = tcx.try_normalize_erasing_regions(
+                        ty::TypingEnv::post_analysis(tcx, key.id),
+                        ty::Unnormalized::new_wip(projection),
+                    ) else {
+                        writable = false;
+                        break;
+                    };
+                    let unchanged_projection = matches!(ty.kind(), ty::Alias(_, alias)
+                        if matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if def_id == item));
+                    if unchanged_projection && iterator_identity {
+                        if tcx.item_name(item).as_str() == "IntoIter" {
+                            // The standard blanket impl is the only possible
+                            // implementation once the caller proves I: Iterator.
+                            ty = self_ty;
+                        } else if tcx.item_name(item).as_str() == "Item"
+                            && let Some(iterator_item) = iterator_item
+                        {
+                            let projection = Ty::new_projection(
+                                tcx,
+                                ty::IsRigid::No,
+                                iterator_item,
+                                [self_ty],
+                            );
+                            if let Ok(item_ty) = tcx.try_normalize_erasing_regions(
+                                ty::TypingEnv::post_analysis(tcx, key.id),
+                                ty::Unnormalized::new_wip(projection),
+                            ) {
+                                ty = item_ty;
+                            }
+                        }
+                    }
+                    let Ok(value) = propagation_type_string(tcx, &program.types, ty) else {
+                        writable = false;
+                        break;
+                    };
+                    if ty.has_non_region_param() && !heads.contains(&value) {
+                        writable = false;
+                        break;
+                    }
+                    arguments.push(value);
+                }
+                if writable && !arguments.is_empty() {
+                    bound = format!("{bound}<{}>", arguments.join(", "));
+                }
+            }
+            if let Witness::Trait(tr) = kind
                 && writable && tcx.fn_trait_kind_from_def_id(tr).is_some()
             {
                 let requirement = ty::TraitRef::new(tcx, tr, args.iter());
@@ -7707,6 +7971,26 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     bound = format!("{bound}<{}>", arguments.join(", "));
                 }
             }
+            // IntoIterator has no type parameters: for one self type its
+            // Item and IntoIter are unique. A signature may already carry the
+            // same witness through a different, rustc-equal projection (for
+            // example Self::Item versus T::Item). Requiring both spellings
+            // would falsely look like overlapping instances in Blood.
+            let already_declared = matches!(kind, Witness::Trait(tr) if tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tr))
+                && owner.as_ref().is_some_and(|owner| {
+                    let base = bound.split_once('<').map_or(bound.as_str(), |(base, _)| base);
+                    program.functions[key].generics.iter().any(|declaration| {
+                        declaration.split_once(':').is_some_and(|(head, bounds)| {
+                            head.trim() == owner.as_str()
+                                && bounds.split(" + ").any(|existing| {
+                                    existing.trim().split_once('<').map_or(existing.trim(), |(base, _)| base) == base
+                                })
+                        })
+                    })
+                });
+            if writable && already_declared {
+                continue;
+            }
             if writable {
                 writes.push((*key, owner.unwrap(), bound));
             } else {
@@ -7734,13 +8018,6 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 .any(|(k, o, other)| k == key && o == owner && clashes(other))
         {
             unwritable.insert(*key);
-        }
-    }
-    if unconverged {
-        for (caller, _, _) in &edge_list {
-            if requirements.contains_key(caller) {
-                unwritable.insert(*caller);
-            }
         }
     }
     for key in &unwritable {
@@ -8027,7 +8304,82 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     }
     program.propagate(&ids);
     program.validate_defaults(&ids);
-    program.validate_concrete_witnesses(&ids);
+    // `into_iter_next` and reduction-backed `Iterator` rows are not just
+    // their Rust trait bounds: the witness is correct only when the concrete
+    // iterator still uses the default reduction chain. That obligation
+    // travels through generic forwarders with the substituted parameter.
+    // Exact specialization keys are kept separate so a concrete array body
+    // lowered as a direct loop does not inherit the generic witness proof.
+    let mut composite_indices: HashMap<Key, HashSet<(DefId, u32)>> = HashMap::new();
+    let into_iterator = tcx.get_diagnostic_item(rustc_span::sym::IntoIterator);
+    let iterator = tcx.lang_items().iterator_trait();
+    for &id in &ids {
+        let function = &program.functions[&id];
+        for &(owner, index) in &function.traits {
+            let composite_into = Some(owner) == into_iterator
+                && function.operations.iter().any(|operation| {
+                    operation.owner == owner && operation.name == "into_iter_next"
+                });
+            let reduction = Some(owner) == iterator
+                && function.operations.iter().any(|operation| {
+                    operation.owner == owner
+                        && matches!(
+                            tcx.item_name(operation.method).as_str(),
+                            "all" | "any" | "find"
+                        )
+                });
+            if composite_into || reduction {
+                composite_indices
+                    .entry(id)
+                    .or_default()
+                    .insert((owner, index));
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for (caller, callee, args) in &composite_edge_list {
+            let Some(indices) = composite_indices.get(callee).cloned() else {
+                continue;
+            };
+            for (owner, index) in indices {
+                let Some(actual) = args.get(index as usize).and_then(|arg| arg.as_type())
+                else {
+                    continue;
+                };
+                if let ty::Param(param) = actual.kind()
+                    && composite_indices
+                        .entry(*caller)
+                        .or_default()
+                        .insert((owner, param.index))
+                {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut transitive_witnesses: HashMap<Key, Vec<(DefId, Ty)>> = HashMap::new();
+    for (caller, callee, args) in &composite_edge_list {
+        let Some(indices) = composite_indices.get(callee) else {
+            continue;
+        };
+        for &(owner, index) in indices {
+            let Some(actual) = args.get(index as usize).and_then(|arg| arg.as_type())
+            else {
+                continue;
+            };
+            if !actual.has_non_region_param() {
+                transitive_witnesses
+                    .entry(*caller)
+                    .or_default()
+                    .push((owner, actual));
+            }
+        }
+    }
+    program.validate_concrete_witnesses(&ids, &transitive_witnesses);
     crate::lower::emit_state_methods(&mut program, &ids, &mut definitions);
     program.propagate(&ids);
     for (name, id) in loan_operations {

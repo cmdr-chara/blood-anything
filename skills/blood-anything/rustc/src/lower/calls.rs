@@ -1565,11 +1565,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(view) = crate::types::shared_as_ref_view(self.tcx, target, args)
         {
             self.check_ordering(Key::original(target), view)?;
-            return Ok(Key {
+            let key = Key {
                 id: target,
                 args: Some(view),
                 array_views: 0,
-            });
+            };
+            self.propagation_key_edges.borrow_mut().push((key, view));
+            return Ok(key);
         }
         let key = self.specialization_key(target, args)?;
         // A partial instance has its own Copy and trait requirements.
@@ -1597,14 +1599,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .iter()
                     .all(|t| t.is_primitive() && !wide_int(t) && !t.is_str())
             {
-                return Ok(Key {
+                let key = Key {
                     id: target,
                     args: Some(args),
                     array_views: 0,
-                });
+                };
+                self.propagation_key_edges.borrow_mut().push((key, args));
+                return Ok(key);
             }
             return Err("unresolved LowerHex formatter witness".into());
         }
+        self.propagation_key_edges.borrow_mut().push((key, args));
         Ok(key)
     }
 
@@ -2289,6 +2294,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             });
             if !forwarded {
                 return Err("unresolved trait argument".into());
+            }
+            if let Some(arg) = arg
+                && arg.has_non_region_param()
+                && self.tcx.is_diagnostic_item(sym::IntoIterator, tr)
+                && self.trait_bound_proven(tr, arg)
+            {
+                // rustc proves the blanket Iterator -> IntoIterator impl
+                // inside the caller, but Blood has no blanket impls. Carry
+                // the witness requirement in the caller signature instead of
+                // silently dropping it.
+                self.propagated_refs
+                    .borrow_mut()
+                    .push(ty::TraitRef::new(self.tcx, tr, [arg]));
             }
         }
         for &index in &function.copies {
@@ -3464,6 +3482,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                         }
                         return Err("local trait witness".into());
                     }
+                    self.concrete_witnesses.push((owner, actual));
+                }
+                if self.tcx.is_diagnostic_item(sym::IntoIterator, owner)
+                    && !actual.has_non_region_param()
+                    && function.operations.iter().any(|operation| {
+                        operation.owner == owner && operation.name == "into_iter_next"
+                    })
+                {
                     self.concrete_witnesses.push((owner, actual));
                 }
                 if self.tcx.lang_items().iterator_trait() == Some(owner)

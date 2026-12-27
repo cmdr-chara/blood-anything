@@ -419,7 +419,7 @@ fn representable_method_ty<'tcx>(
 // reference layer is transparent only when the pointee itself uses the
 // default. Unknown or genuinely overridden implementations are conservative
 // rejections: all/any must not silently become a next loop.
-pub(super) fn iterator_try_fold_overridden<'tcx>(
+pub(crate) fn iterator_try_fold_overridden<'tcx>(
     tcx: TyCtxt<'tcx>,
     env: ty::TypingEnv<'tcx>,
     owner: DefId,
@@ -1504,6 +1504,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         };
         let method = self.check.type_dependent_def_id(e.hir_id)?;
+        // `all` and `any` mutably borrow the iterator temporary produced by
+        // `into_iter`. The borrow is opaque to the generic witness ABI, but
+        // reduction can own that temporary state directly and preserve the
+        // same short-circuiting semantics.
+        if matches!(self.tcx.item_name(method).as_str(), "all" | "any")
+            && self.direct_opaque_into_receiver(receiver)
+        {
+            return None;
+        }
         let receiver_ty = self.check.expr_ty(receiver);
         if let [init, callback] = args
             && self.iterator_method(e, "fold")

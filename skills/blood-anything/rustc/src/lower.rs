@@ -30,6 +30,7 @@ mod projected_slice;
 mod text;
 mod thread_local;
 mod traits;
+pub(crate) use traits::iterator_try_fold_overridden;
 mod transparent;
 pub(crate) use transparent::returns_regrouped_slice;
 mod wide;
@@ -296,6 +297,7 @@ pub struct Lower<'a, 'tcx> {
     pub fold_witnesses: Vec<ty::GenericArgsRef<'tcx>>,
     pub propagated_refs: RefCell<Vec<ty::TraitRef<'tcx>>>,
     pub propagation_edges: RefCell<Vec<(DefId, ty::GenericArgsRef<'tcx>)>>,
+    pub propagation_key_edges: RefCell<Vec<(Key<'tcx>, ty::GenericArgsRef<'tcx>)>>,
     pub state_methods: std::collections::BTreeMap<String, StateMethod>,
     pub loan_operations: BTreeSet<LoanOperation>,
     pub blocked: Option<String>,
@@ -718,6 +720,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             fold_witnesses: Vec::new(),
             propagated_refs: RefCell::new(Vec::new()),
             propagation_edges: RefCell::new(Vec::new()),
+            propagation_key_edges: RefCell::new(Vec::new()),
             state_methods: Default::default(),
             loan_operations: Default::default(),
             blocked: None,

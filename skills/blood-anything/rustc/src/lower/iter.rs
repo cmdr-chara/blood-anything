@@ -611,20 +611,31 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Rust implements FnMut for &mut F by forwarding to the same
         // callable object. A reborrowed callable parameter can therefore be
         // invoked without consuming or copying the parameter.
-        if let E::AddrOf(_, hir::Mutability::Mut, inner) = expr.kind
-            && let E::Path(ref path) = inner.kind
-            && let Res::Local(key) = self.check.qpath_res(path, inner.hir_id)
-            && let ty::Param(param) = self.check.expr_ty(inner).kind()
-            && self.program.functions[&self.key]
+        let callable_local = |inner: &'tcx Expr<'tcx>| {
+            let E::Path(ref path) = inner.kind else {
+                return None;
+            };
+            let Res::Local(key) = self.check.qpath_res(path, inner.hir_id) else {
+                return None;
+            };
+            let ty::Param(param) = self.check.expr_ty(inner).kind() else {
+                return None;
+            };
+            self.program.functions[&self.key]
                 .callables
-                .contains_key(&param.index)
-        {
+                .get(&param.index)
+                .map(|callable| (key, callable.moves.clone()))
+        };
+        let reborrowed = match expr.kind {
+            E::AddrOf(_, hir::Mutability::Mut, inner) => callable_local(inner),
+            _ => None,
+        };
+        if let Some((key, moves)) = reborrowed.or_else(|| callable_local(expr)) {
             let callee = self
                 .bindings
                 .get(&key)
                 .cloned()
                 .unwrap_or_else(|| self.local_name(key));
-            let moves = &self.program.functions[&self.key].callables[&param.index].moves;
             let inputs = names
                 .iter()
                 .enumerate()
@@ -3585,6 +3596,58 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
+    pub(super) fn direct_opaque_into_call(
+        &self,
+        recv: &'tcx Expr<'tcx>,
+    ) -> Option<&'tcx Expr<'tcx>> {
+        let mut into_call = recv;
+        loop {
+            match into_call.kind {
+                E::DropTemps(inner) | E::Use(inner, _) | E::AddrOf(_, _, inner) => {
+                    into_call = inner;
+                }
+                _ => break,
+            }
+        }
+        let E::MethodCall(_, source, [], _) = into_call.kind else {
+            return None;
+        };
+        let method = self.check.type_dependent_def_id(into_call.hir_id)?;
+        let owner = self.tcx.trait_of_assoc(method)?;
+        (self.tcx.is_diagnostic_item(sym::IntoIterator, owner)
+            && self.tcx.item_name(method).as_str() == "into_iter"
+            && matches!(self.check.expr_ty_adjusted(source).kind(), ty::Param(_)))
+        .then_some(into_call)
+    }
+
+    pub(super) fn direct_opaque_into_receiver(&self, recv: &'tcx Expr<'tcx>) -> bool {
+        self.direct_opaque_into_call(recv).is_some()
+    }
+
+    // A direct `into_iter` on a generic IntoIterator input has no Blood
+    // collection representation. Materialize only the opaque iterator state;
+    // terminals then poll `next` in a while loop with their usual per-item
+    // logic, preserving the same consumption order as Rust.
+    pub(super) fn direct_opaque_iterator_pipeline(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        setup: &mut Vec<String>,
+    ) -> Result<Option<String>, String> {
+        let Some(into_call) = self.direct_opaque_into_call(recv) else {
+            return Ok(None);
+        };
+        let E::MethodCall(_, source, [], _) = into_call.kind else {
+            return Ok(None);
+        };
+        let source_ty = self.check.expr_ty_adjusted(source);
+        let iterator_ty = self.check.expr_ty(into_call);
+        if !matches!(source_ty.kind(), ty::Param(_)) {
+            return Ok(None);
+        }
+        let initial = self.expr(into_call)?;
+        self.opaque_iterator_state(source_ty, iterator_ty, initial, into_call.hir_id, setup)
+    }
+
     // A lazy `map` over a generic IntoIterator projection cannot be
     // represented as a Blood collection. Lower the terminal loop directly:
     // conversion to the iterator state happens once, next mutates that state
@@ -4980,17 +5043,35 @@ impl<'tcx> Lower<'_, 'tcx> {
         if result_collect {
             self.closure_result_value = true;
         }
-        let pipelined = if name == "collect" {
-            match self.opaque_map_pipeline(recv, &mut setup, &mut steps, &mut item) {
-                Ok(Some(loopinfo)) => {
-                    opaque_loop = Some(loopinfo);
-                    Ok(("baOpaque".into(), false))
-                }
-                Ok(None) => self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item),
-                Err(error) => Err(error),
-            }
+        let terminal_default = matches!(name, "all" | "any")
+            && self
+                .check
+                .type_dependent_def_id(e.hir_id)
+                .is_some_and(|id| {
+                    self.resolved(id, self.check.node_args(e.hir_id)).0 == id
+                });
+        let direct_opaque = if terminal_default {
+            self.direct_opaque_iterator_pipeline(recv, &mut setup)
         } else {
-            self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item)
+            Ok(None)
+        };
+        let pipelined = match direct_opaque {
+            Ok(Some(loopinfo)) => {
+                opaque_loop = Some(loopinfo);
+                Ok(("baOpaque".into(), false))
+            }
+            Ok(None) if name == "collect" => {
+                match self.opaque_map_pipeline(recv, &mut setup, &mut steps, &mut item) {
+                    Ok(Some(loopinfo)) => {
+                        opaque_loop = Some(loopinfo);
+                        Ok(("baOpaque".into(), false))
+                    }
+                    Ok(None) => self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item),
+                    Err(error) => Err(error),
+                }
+            }
+            Ok(None) => self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item),
+            Err(error) => Err(error),
         };
         self.closure_result_value = previous_cr;
         self.hash_reduce = 0;
