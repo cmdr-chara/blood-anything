@@ -48,13 +48,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         &self,
         expr: &'tcx Expr<'tcx>,
     ) -> (Vec<Option<&'tcx Expr<'tcx>>>, bool) {
-        struct Scan<'tcx> {
+        struct Scan<'a, 'b, 'tcx> {
+            lower: &'a Lower<'b, 'tcx>,
             tcx: TyCtxt<'tcx>,
             depth: usize,
             operands: Vec<Option<&'tcx Expr<'tcx>>>,
             nested: bool,
         }
-        impl<'tcx> intravisit::Visitor<'tcx> for Scan<'tcx> {
+        impl<'tcx> intravisit::Visitor<'tcx> for Scan<'_, '_, 'tcx> {
             fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
                 if let E::Match(head, _, MatchSource::TryDesugar(_)) = e.kind {
                     if self.depth == 0 {
@@ -66,6 +67,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                         self.nested = true;
                     }
                 }
+                if let E::Path(ref path) = e.kind
+                    && let Res::Local(key) = self.lower.check.qpath_res(path, e.hir_id)
+                    && let Some(&local) = self.lower.local_closures.get(&key)
+                    && let E::Closure(closure) = local.kind
+                {
+                    self.depth += 1;
+                    self.visit_expr(self.tcx.hir_body(closure.body).value);
+                    self.depth -= 1;
+                    return;
+                }
                 if let E::Closure(closure) = e.kind {
                     self.depth += 1;
                     self.visit_expr(self.tcx.hir_body(closure.body).value);
@@ -76,6 +87,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         let mut scan = Scan {
+            lower: self,
             tcx: self.tcx,
             depth: 0,
             operands: Vec::new(),
