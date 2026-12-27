@@ -689,6 +689,40 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     },
                 });
             }
+            // rustc can store a newtype constant directly as a scalar.
+            // Require that its sole field occupies the complete layout.
+            if let mir::ConstValue::Scalar(_) = value
+                && let ty::Adt(_, args) = ty.kind()
+                && let [field] = def.non_enum_variant().fields.raw.as_slice()
+                && self.lower.program.types.is_copy(ty)
+                && !self.lower.program.types.is_partial_view(ty)
+            {
+                let inner = self.instantiate_ty(field.ty(self.tcx(), args).skip_norm_wip());
+                let env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
+                if let Some(width) = self.lower.scalar_width(inner)
+                    && let Ok(layout) = self.tcx().layout_of(env.as_query_input(ty))
+                    && layout.fields.offset(0) == Size::ZERO
+                    && layout.size == Size::from_bits(width)
+                    && let Some(bits) = value.try_to_bits(layout.size)
+                {
+                    let payload = self.scalar_const_value(inner, bits)?;
+                    let name = self.lower.ty(ty)?;
+                    let types = &self.lower.program.types;
+                    if types.name(def.did()).as_ref() != Ok(&name)
+                        && types.external_name(def.did()) != name
+                    {
+                        return Err(format!("mir non-struct scalar representation {ty}"));
+                    }
+                    return Ok(MirValue {
+                        text: format!("{name} {{ {}: {} }}", ident(field.name), payload.text),
+                        ty,
+                        shape: MirShape::Adt {
+                            variant: rustc_abi::VariantIdx::ZERO,
+                            fields: vec![payload],
+                        },
+                    });
+                }
+            }
             let mir::ConstValue::Indirect { alloc_id, offset } = value else {
                 return Err(format!("mir struct constant {ty}"));
             };
@@ -1176,11 +1210,22 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 // the read itself is exact with Blood indexing.
                 Ok(self.value(format!("({})[{}]", value.text, index.text), elem_ty))
             }
-            mir::PlaceElem::ConstantIndex { offset, .. } => {
+            mir::PlaceElem::ConstantIndex { offset, from_end, .. } => {
                 let elem_ty = match value.ty.kind() {
                     ty::Slice(elem) | ty::Array(elem, _) => *elem,
                     _ => return Err("mir constant index base".into()),
                 };
+                if from_end {
+                    // A suffix pattern measures its offset from the end. Bind
+                    // the view once for both the length and the actual read.
+                    let view = self.lower.unique_local("baMirSuffix".into());
+                    let element = self.lower.ty(elem_ty)?;
+                    let text = block(&[
+                        format!("let {view}: [{element}] = {}", value.text),
+                        format!("{view}[{view}.len() - {offset}u64]"),
+                    ]);
+                    return Ok(self.value(text, elem_ty));
+                }
                 Ok(self.value(format!("({})[{}]", value.text, offset), elem_ty))
             }
             _ => Err("mir place projection".into()),
@@ -5683,6 +5728,46 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.std_results.insert(site.hir_id);
         }
         Ok(Some(block(&lines)))
+    }
+
+    // Evaluate the only dynamic input once. Bind each subsequent result
+    // before passing it to the next dependency operation.
+    pub(super) fn getter_transform(
+        &mut self,
+        transform: &crate::program::GetterTransform<'tcx>,
+        callback: String,
+    ) -> Code {
+        let body = self.tcx.optimized_mir(transform.owner);
+        let mut machine = MirInline {
+            lower: self,
+            body,
+            args: ty::GenericArgs::empty(),
+            depth: 0,
+            aliases: RefCell::default(),
+            closures: RefCell::default(),
+            closure_refs: RefCell::default(),
+            machine: true,
+            has_bounds_check: false,
+            fmt_tail: false,
+        };
+        let snapshot = machine.lower.unique_local("baSnapshot".into());
+        let ty = machine.lower.ty(transform.borrowed.peel_refs())?;
+        let mut lines = vec![format!("let {snapshot}: {ty} = {callback}()")];
+        let mut current = machine.value(snapshot, transform.borrowed);
+        for (index, &(id, args, output)) in transform.steps.iter().enumerate() {
+            let tcx = machine.tcx();
+            let text = if Some(id) == tcx.lang_items().clone_fn() {
+                format!("({}).clone()", current.text)
+            } else {
+                machine.machine_call(id, args, vec![current], output)?.text
+            };
+            let next = machine.lower.unique_local(format!("baTransformed{index}"));
+            let ty = machine.lower.ty(output)?;
+            lines.push(format!("let {next}: {ty} = {text}"));
+            current = machine.value(next, output);
+        }
+        lines.push(current.text);
+        Ok(block(&lines))
     }
 
     // Inline a small acyclic dependency body from MIR. This is deliberately a

@@ -18,6 +18,7 @@ mod unsafe_bytes;
 pub(crate) mod unsafe_outparams;
 pub(crate) mod unsafe_utf8;
 mod virtual_input;
+pub(crate) use virtual_input::GetterTransform;
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Effects {
@@ -118,6 +119,8 @@ pub struct Function<'tcx> {
     pub output_constructor: Option<hir::HirId>,
     pub erased_borrows: bool,
     pub virtual_calls: HashMap<hir::HirId, usize>,
+    pub getter_transforms: HashMap<hir::HirId, GetterTransform<'tcx>>,
+    pub forwarded_getter: Option<(DefId, hir::HirId)>,
     pub cell_setter: Option<crate::types::views::CellSetter<'tcx>>,
     pub any_type_id: Option<u128>,
     pub static_object: Option<String>,
@@ -3048,11 +3051,24 @@ impl<'tcx> Function<'tcx> {
                 _ => match types.input_type(body, index, ty, view_tail) {
                     ref mapped if key.args.is_none() && !self.copy_relaxed
                         && (mapped.is_err() || types.is_partial_view(ty.peel_refs()))
-                        && let Some((signature, sites)) =
+                        && let Some((signature, sites, transform)) =
                             virtual_input::callback(types, body, index, ty, mapped.is_ok()) =>
                     {
                         self.erased_borrows = true;
+                        if let Some(transform) = transform {
+                            self.getter_transforms.extend(sites.iter().map(|&site| (site, transform.clone())));
+                        }
                         self.virtual_calls.extend(sites.into_iter().map(|site| (site, index)));
+                        self.params.push((name, signature));
+                        continue;
+                    }
+                    ref mapped if key.args.is_none() && !self.copy_relaxed && index == 0
+                        && (mapped.is_err() || types.is_partial_view(ty.peel_refs()))
+                        && let Some((signature, target, receiver)) =
+                            virtual_input::forwarded_getter(types, body, ty) =>
+                    {
+                        self.erased_borrows = true;
+                        self.forwarded_getter = Some((target, receiver));
                         self.params.push((name, signature));
                         continue;
                     }

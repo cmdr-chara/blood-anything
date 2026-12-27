@@ -2444,7 +2444,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.cell_setter.is_some() {
             return Err("RefCell setter requires an exclusive host borrow".into());
         }
-        if function.erased_borrows {
+        if function.erased_borrows && !(
+            matches!(args, [receiver] if self.program.functions[&self.key].forwarded_getter
+                == Some((key.id, receiver.hir_id)))
+            && !function.getter_transforms.is_empty()
+            && function.params[0].1 == self.program.functions[&self.key].params[0].1
+        ) {
             return Err("unrepresented borrowed call argument".into());
         }
         if function.copied_callback.is_some() {
@@ -9196,6 +9201,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             });
         }
         if let Some(&index) = function.virtual_calls.get(&e.hir_id) {
+            if let Some(transform) = function.getter_transforms.get(&e.hir_id) {
+                return self.getter_transform(transform, function.params[index].0.clone());
+            }
             return self.bound_callback(index, args);
         }
         if self
