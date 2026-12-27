@@ -2029,12 +2029,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let Some(method) = tcx.get_diagnostic_item(sym::default_fn) else {
             return false;
         };
+        let Some(default_trait) = tcx.trait_of_assoc(method) else {
+            return false;
+        };
         let (target, _) = self.resolved(method, tcx.mk_args(&[ty.into()]));
-        // The attribute alone is also legal on handwritten impls.
+        // The attribute alone is also legal on handwritten impls. Hygiene
+        // distinguishes rustc's built-in derive from a same-named macro.
         // Explicit field defaults override the field type's Default.
         tcx.impl_of_assoc(target).is_some_and(|implementation| {
-            tcx.is_automatically_derived(implementation)
-                && tcx.def_span(implementation).in_derive_expansion()
+            builtin_derived_impl(tcx, implementation, default_trait, sym::Default)
         }) && ty
             .ty_adt_def()
             .is_some_and(|def| def.all_fields().all(|f| f.value.is_none()))
@@ -2080,6 +2083,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     })
                     .collect::<Option<Vec<_>>>()?;
                 Some(format!("{} {{ {} }}", self.ty(ty).ok()?, fields.join(", ")))
+            }
+            ty::Adt(def, _) if def.is_enum() && def.did().is_local() => {
+                let tcx = self.tcx;
+                if !self.derived_struct_default(ty) {
+                    return None;
+                }
+                let variant = def.variants().iter().find(|variant| {
+                    #[allow(deprecated)]
+                    tcx.get_attrs(variant.def_id, rustc_span::kw::Default)
+                        .next()
+                        .is_some()
+                })?;
+                if !variant.fields.is_empty() {
+                    return None;
+                }
+                Some(format!("{}.{}", self.ty(ty).ok()?, variant.name))
             }
             // A tuple Default is exact: std implements it for tuples whose
             // members all implement Default, field by field, recursively.
