@@ -8,14 +8,14 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
-fn option_str(value: Option<&str>) -> String {
+pub(crate) fn option_str(value: Option<&str>) -> String {
     match value {
         Some(value) => format!("Option<str>.Some({value:?})"),
         None => "Option<str>.None".into(),
     }
 }
 
-fn debug_events(events: &ActionContextEvents) -> Vec<(String, Option<String>)> {
+pub(crate) fn debug_events(events: &ActionContextEvents) -> Vec<(String, Option<String>)> {
     let text = format!("{events:?}");
     let inner = text
         .strip_prefix("ActionContextEvents { events: [")
@@ -63,7 +63,7 @@ fn debug_events(events: &ActionContextEvents) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-fn blood_events(events: &[(String, Option<String>)]) -> String {
+pub(crate) fn blood_events(events: &[(String, Option<String>)]) -> String {
     let values = events
         .iter()
         .map(|(name, state)| format!("({name:?}, {})", option_str(state.as_deref())))

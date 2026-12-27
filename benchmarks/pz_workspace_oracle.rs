@@ -3651,6 +3651,7 @@ mod pz_clipper_proof;
 mod pz_fall_proof;
 mod pz_lighting_proof;
 mod pz_action_context_proof;
+mod pz_action_callers_proof;
 mod pz_core_defaults;
 mod pz_translator_credits;
 mod pz_text_placeholders;
@@ -4596,6 +4597,7 @@ fn main() -> std::io::Result<()> {
     pz_fall_proof::generate(output)?;
     pz_lighting_proof::generate(output)?;
     pz_action_context_proof::generate(output)?;
+    pz_action_callers_proof::generate(output)?;
     pz_core_defaults::generate(output)?;
     pz_translator_credits::generate(output)?;
     pz_text_placeholders::generate(output)?;

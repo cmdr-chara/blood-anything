@@ -28,7 +28,7 @@ fn fields(body: &str) -> impl Iterator<Item = &str> {
 
 // Supply inert values for unrelated fields of the projected character.
 // The tests set all inputs read by the reset methods explicitly.
-fn initial_value(modules: &[String], ns: &str, ty: &str) -> String {
+pub(crate) fn initial_value(modules: &[String], ns: &str, ty: &str) -> String {
     match ty {
         "bool" => return "false".into(),
         "str" => return "\"\"".into(),
