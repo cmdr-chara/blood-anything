@@ -145,6 +145,28 @@ pub fn keys_and_values(n: u32) -> u32 {
     keys.next().unwrap().len() as u32 + keys.next().unwrap().len() as u32 + *values.next().unwrap()
 }
 
+pub fn temporary_key(n: u32) -> u32 {
+    let mut map = BTreeMap::new();
+    map.insert(9u32, n + 20);
+    map.insert(1u32, n);
+    *map.keys().next().unwrap()
+}
+
+pub fn temporary_back(n: u32) -> u32 {
+    let mut map = BTreeMap::new();
+    map.insert(9u32, n + 20);
+    map.insert(1u32, n);
+    *map.keys().next_back().unwrap()
+}
+
+pub fn temporary_owned(n: u32) -> u32 {
+    let mut map = BTreeMap::new();
+    map.insert(9u32, n + 20);
+    map.insert(1u32, n);
+    let (_, value) = map.into_iter().next().unwrap();
+    value
+}
+
 pub fn owned(n: u32) -> u32 {
     let table = Table::make(n);
     let mut it = table.into_pairs();
@@ -172,6 +194,17 @@ pub fn generic_specialized(n: u32) -> u32 {
     map.insert(1u32, n);
     let (first, last) = generic_pair(map);
     first + last
+}
+
+pub fn generic_temporary<K: Copy + Ord, V: Copy>(map: BTreeMap<K, V>) -> (K, V) {
+    map.into_iter().next().unwrap()
+}
+
+pub fn generic_temporary_specialized(n: u32) -> u32 {
+    let mut map = BTreeMap::new();
+    map.insert(9u32, n + 20);
+    map.insert(1u32, n);
+    generic_temporary(map).1
 }
 
 pub fn mutable_values(n: u32) -> u32 {
@@ -216,13 +249,14 @@ pub fn manual_clone_iter(map: BTreeMap<u32, ManualClone>) -> u32 {
             port = root / "port"
             subprocess.run([*CLI, source, port, "--verify"], check=True)
             report = json.loads((port / "translation.json").read_text())
-            self.assertEqual(report["verified_samples"], 224)
+            self.assertEqual(report["verified_samples"], 352)
             items = {item["name"]: item for item in report["functions"]}
             for name in [
                 "Pairs__a__next", "Pairs__a__size_hint", "Pairs__a__next_back", "Pairs__a__len",
                 "Keys__a__next", "Values__a__next", "OwnedPairs_next", "OwnedPairs_next_back",
                 "OwnedValues_next", "Table_pairs", "Table_keys", "Table_values",
                 "Table_into_pairs", "Table_into_values", "__a_Table_into_iter", "ordered_loop", "ProjectedCursor_new", "ProjectedCursor_take_value", "projected", "generic_pair",
+                "temporary_key", "temporary_back", "temporary_owned", "generic_temporary",
             ]:
                 self.assertIsNone(items[name]["todo"], name)
             for name in ["mutable_values", "mutable_pairs", "cell_snapshot", "cell_keys", "reverse_iter", "manual_clone_iter"]:
@@ -234,6 +268,10 @@ pub fn manual_clone_iter(map: BTreeMap<u32, ManualClone>) -> u32 {
 test "direct generic ordered cursor" {
     assert generic_pair<u32, u32>([(1, 10), (7, 30)]) == (10, 30)
     assert generic_pair<u16, i32>([(1u16, 40), (9u16, -3)]) == (40, -3)
+    assert generic_temporary<u32, u32>([(1, 10), (7, 30)]) == (1, 10)
+    assert generic_temporary<u16, i32>([(1u16, 40), (9u16, -3)]) == (1u16, 40)
+    assert generic_temporary__u32_u32([(1, 10), (7, 30)]) == (1, 10)
+    assert generic_temporary_specialized(10) == 10
 }
 """)
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")

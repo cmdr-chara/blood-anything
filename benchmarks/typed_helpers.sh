@@ -240,6 +240,11 @@ cp benchmarks/typed_json_coverage.blood benchmarks/typed_image_coverage.blood "$
 cp benchmarks/typed_values.rs "$probe/src/"
 cp benchmarks/typed_traits.rs "$probe/src/"
 cp benchmarks/typed_missing.rs "$probe/src/"
+genetic="$src/Rust/src/general/genetic.rs"
+{
+  echo 'use std::collections::BTreeSet;'
+  sed -n '/^pub trait Chromosome</,/^}/p; /^pub trait SelectionStrategy</,/^}/p; /^pub struct Tournament</,/^}/p; /^impl<const K: usize, Rng: rand::RngExt> SelectionStrategy<Rng> for Tournament</,/^}/p' "$genetic"
+} > "$probe/src/tournament.rs"
 cp benchmarks/typed_merged.rs benchmarks/typed_witness.rs "$probe/src/"
 {
   echo 'use std::io;'

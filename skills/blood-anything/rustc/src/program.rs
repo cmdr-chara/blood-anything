@@ -1574,6 +1574,29 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                 if let Some(method) = self.check.type_dependent_def_id(expr.hir_id) {
                     let input = self.check.expr_ty(receiver).peel_refs();
                     let output = self.check.expr_ty(expr);
+                    // Ordered set edits and map cursors depend on the key's
+                    // native ordering even without an explicit comparison.
+                    if let ty::Adt(def, args) = input.kind()
+                        && let Some(key) = args.types().next()
+                        && let ty::Param(param) = key.kind()
+                    {
+                        let name = self.tcx.item_name(method);
+                        let owner = self.tcx.trait_of_assoc(method);
+                        let set_edit = self.tcx.is_diagnostic_item(
+                            rustc_span::Symbol::intern("BTreeSet"), def.did(),
+                        ) && owner.is_none() && matches!(name.as_str(), "insert" | "remove");
+                        let map_cursor = self.tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did())
+                            && match name.as_str() {
+                                "iter" | "keys" | "values" | "into_values" => owner.is_none(),
+                                "into_iter" => owner.is_some_and(|tr| {
+                                    self.tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tr)
+                                }),
+                                _ => false,
+                            };
+                        if set_edit || map_cursor {
+                            self.comparisons.insert(param.index);
+                        }
+                    }
                     self.option_default(method, output);
                     let sequence_element = match input.kind() {
                         ty::Slice(element) => Some(*element),

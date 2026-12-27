@@ -1083,6 +1083,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
+    // Vec and VecDeque have the same owned sequence representation in
+    // Blood. The standard conversions preserve logical order in both
+    // directions, so they are the identity in this model.
+    fn vec_vec_deque_conversion(&self, id: DefId, arg: &Expr<'tcx>, dest: Ty<'tcx>) -> bool {
+        let tcx = self.tcx;
+        if !tcx.trait_of_assoc(id).is_some_and(|tr| {
+            tcx.is_diagnostic_item(sym::From, tr) || tcx.is_diagnostic_item(sym::Into, tr)
+        }) {
+            return false;
+        }
+        let (ty::Adt(source_def, source_args), ty::Adt(dest_def, dest_args)) =
+            (self.check.expr_ty(arg).kind(), dest.kind())
+        else {
+            return false;
+        };
+        let vec = |def: &ty::AdtDef| tcx.is_diagnostic_item(sym::Vec, def.did());
+        let deque = |def: &ty::AdtDef| {
+            tcx.is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did())
+        };
+        ((vec(source_def) && deque(dest_def)) || (deque(source_def) && vec(dest_def)))
+            && source_args == dest_args
+            && self.program.types.global_allocator(source_args)
+    }
+
     // Every text type is an owned copy in Blood, so these only differ in Rust.
     fn text_conversion(&self, id: DefId, arg: &Expr<'tcx>, dest: Ty<'tcx>) -> bool {
         let tcx = self.tcx;
@@ -2164,7 +2188,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             let Some(arg) = args.get(index as usize).and_then(|a| a.as_type()) else {
                 return Err("unresolved ordering argument".into());
             };
-            if !self.blood_ordered(arg) {
+            // Generic Ord cannot compare the two-limb representation of 128-bit integers.
+            if !self.blood_ordered(arg) || wide_int(arg) {
                 return Err(format!("unsupported ordering for {arg}"));
             }
         }
@@ -6294,6 +6319,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("{name}{variant} {{ {} }}", fields.join(", ")));
         }
         if let [arg] = args
+            && self.vec_vec_deque_conversion(id, arg, self.check.expr_ty(e))
+        {
+            return self.expr(arg);
+        }
+        if let [arg] = args
             && self.primitive_conversion(id, arg, self.check.expr_ty(e))
         {
             return self.scalar_conversion(arg, self.check.expr_ty(e));
@@ -6773,7 +6803,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         if args.is_empty()
-            && self.program.types.tree_map(self.check.expr_ty(e))
+            && (self.program.types.tree_map(self.check.expr_ty(e))
+                || self.program.types.tree_set(self.check.expr_ty(e)))
             && ((tcx.item_name(id).as_str() == "new"
                 && tcx.crate_name(id.krate).as_str() == "alloc"
                 && tcx.trait_of_assoc(id).is_none())
@@ -9781,7 +9812,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 body?
             } else {
-                self.closure(arg, &[&payload], &mut lines)?
+                self.iterator_callback(arg, &[&payload], &mut lines)?
             };
             match name {
                 "filter" => (
@@ -12021,6 +12052,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return self.expr(receiver);
             }
+        }
+        if args.is_empty() && self.vec_vec_deque_conversion(id, receiver, self.check.expr_ty(e)) {
+            return self.expr(receiver);
         }
         if args.is_empty() && self.primitive_conversion(id, receiver, self.check.expr_ty(e)) {
             return self.scalar_conversion(receiver, self.check.expr_ty(e));
@@ -14583,6 +14617,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
 
+        if self.program.types.tree_set(ty) {
+            let inherent = tcx.trait_of_assoc(id).is_none() && tcx.impl_of_assoc(id).is_some_and(|imp| {
+                let base = tcx.type_of(imp).skip_binder();
+                base.ty_adt_def() == ty.ty_adt_def()
+            });
+            if inherent && matches!(name, "insert" | "remove") && args.len() == 1 {
+                return self.edit_tree_set(receiver, ty, name, args);
+            }
+        }
+
         if (self.program.types.hash_map(ty) || self.program.types.hash_set(ty))
             && tcx.trait_of_assoc(id).is_none()
             && matches!(tcx.crate_name(id.krate).as_str(), "std" | "alloc" | "core")
@@ -14616,15 +14660,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return self.expr(receiver);
             }
         }
-        let map = self.program.types.tree_map(ty)
+        let ordered = (self.program.types.tree_map(ty) || self.program.types.tree_set(ty))
             && args.is_empty()
             && tcx.crate_name(id.krate).as_str() == "alloc"
             && tcx.trait_of_assoc(id).is_none();
-        let sequence = vector || text || ty.is_slice() || ty.is_array() || map;
+        let sequence = vector || text || ty.is_slice() || ty.is_array() || ordered;
         let supported = match name {
             "len" | "is_empty" => sequence,
             "push" => vector,
-            "clear" => vector || map,
+            "clear" => vector || ordered,
             "swap" => {
                 ty.is_slice()
                     && args.len() == 2
@@ -15682,6 +15726,55 @@ impl<'tcx> Lower<'_, 'tcx> {
             ),
             format!("{left} = move {merged}"),
         ]))
+    }
+
+    fn edit_tree_set(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        ty: Ty<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        let Some(element) = self.program.types.tree_set_parts(ty) else {
+            return Err("ordered set receiver".into());
+        };
+        if !self.blood_ordered(element) || wide_int(element) {
+            return Err(format!("unsupported ordering for {element}"));
+        }
+        let mut lines = Vec::new();
+        let Some(recv) = self.exclusive_place(receiver, &mut lines)? else {
+            return Err("ordered set edit receiver".into());
+        };
+        let n = args[0].hir_id.local_id.as_u32();
+        let key = self.unique_local(format!("baSetKey{n}"));
+        let key_ty = self.ty(element)?;
+        lines.push(format!("let {key}: {key_ty} = {}", self.expr(&args[0])?));
+        let at = self.unique_local(format!("baSetAt{n}"));
+        lines.push(format!("let {at}: u64 = 0u64"));
+        lines.push(format!(
+            "while {at} < {recv}.len() && {recv}[{at}] < {key} {{ {at} += 1u64 }}"
+        ));
+        let missing = format!("{at} == {recv}.len() || {recv}[{at}] != {key}");
+        match name {
+            "insert" => {
+                lines.push(format!(
+                    "if {missing} {{
+    match (try {recv}.insert({at}, {key})) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}
+    true
+}} else {{ false }}"
+                ));
+            }
+            "remove" => {
+                lines.push(format!(
+                    "if {missing} {{ false }} else {{
+    match (try {recv}.remove({at})) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}
+    true
+}}"
+                ));
+            }
+            _ => unreachable!(),
+        }
+        Ok(block(&lines))
     }
 
     // Keep pairs in ascending key order, as BTreeMap iteration requires.

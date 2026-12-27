@@ -728,12 +728,72 @@ fn blood_f64_bits(value: f64) -> String {
     }
 }
 
+mod tournament {
+    include!("tournament.rs");
+
+    mod rand {
+        pub trait RngExt {
+            fn random_range(&mut self, range: std::ops::Range<usize>) -> usize;
+        }
+    }
+
+    struct Draws(usize);
+
+    impl rand::RngExt for Draws {
+        fn random_range(&mut self, range: std::ops::Range<usize>) -> usize {
+            assert_eq!(range, 0..5);
+            let value = [4, 2, 4, 1][self.0];
+            self.0 += 1;
+            value
+        }
+    }
+
+    impl Chromosome<Draws, u32> for i32 {
+        fn mutate(&mut self, _: &mut Draws) { unreachable!() }
+        fn crossover(&self, _: &Self, _: &mut Draws) -> Self { unreachable!() }
+        fn fitness(&self) -> u32 { unreachable!() }
+    }
+
+    pub fn select(population: &[i32]) -> (i32, i32, usize) {
+        let mut game = Tournament::<3, _>::new(Draws(0));
+        let (first, second) = game.select(population);
+        (*first, *second, game.rng.0)
+    }
+}
+
+fn print_ordered_set_tests() {
+    println!("test \"minimum excluded value via ordered set\" {{");
+    for input in [&[][..], &[0, 1, 2], &[2, 0, 0, -1], &[i64::MAX, 1, 4], &[1, 0, 3, 2, 5]] {
+        let expected = the_algorithms_rust::general::mex_using_set(input);
+        println!("    assert mex_using_set({input:?}) == {expected}");
+    }
+    println!("}}");
+    let population = [61, 42, 13, 24, 55];
+    let (first, second, draws) = tournament::select(&population);
+    println!("struct TournamentSize {{}}");
+    println!("impl BaConst_usize for TournamentSize {{ fn value() -> u64 {{ 3 }} }}");
+    println!("test \"tournament discards repeated indices and returns the two lowest\" {{");
+    println!("    let rng = RouletteTestRng {{ spin: 0.0, draws: 0 }}");
+    println!("    let game = general__genetic__Tournament_K__Rng__new<TournamentSize, RouletteTestRng>(move rng)");
+    println!("    let pair = general__genetic__Tournament_K__Rng__select<TournamentSize, RouletteTestRng, u32, i32>(mut game, {population:?})");
+    println!("    assert pair == ({first}i32, {second}i32)");
+    println!("    assert game.rng.draws == {draws}");
+    println!("}}");
+}
+
 fn print_roulette_wheel_tests() {
     println!("@derive(Copy)");
-    println!("pub struct RouletteTestRng {{ spin: f64 }}");
+    println!("pub struct RouletteTestRng {{ spin: f64, draws: u64 }}");
     println!("@derive(Copy)");
     println!("pub struct RouletteChromosome {{ id: i32, fitness: u32 }}");
     println!("impl BaTrait_rand_RngExt for RouletteTestRng {{");
+    println!("    fn random_range_usize_std__ops__Range_usize_(mut arg0: Self, move arg1: (u64, u64)) -> u64 {{");
+    println!("        assert arg1 == (0u64, 5u64)");
+    println!("        let values: Vec<u64> = [4, 2, 4, 1]");
+    println!("        let value = values[arg0.draws]");
+    println!("        arg0.draws += 1");
+    println!("        value");
+    println!("    }}");
     println!("    fn random_range_f64_std__ops__RangeInclusive_f64_(mut arg0: Self, move arg1: Ext_std__ops__RangeInclusive<f64>) -> f64 {{ arg0.spin }}");
     println!("}}");
     println!("impl BaTrait_std_convert_Into<f64> for u32 {{");
@@ -758,7 +818,7 @@ fn print_roulette_wheel_tests() {
             .collect();
         let expected = copied_roulette_wheel::select(spin, &population);
         let spin_text = blood_f64_bits(spin);
-        println!("    let rw{case} = RouletteWheel<RouletteTestRng> {{ rng: RouletteTestRng {{ spin: {spin_text} }} }}");
+        println!("    let rw{case} = RouletteWheel<RouletteTestRng> {{ rng: RouletteTestRng {{ spin: {spin_text}, draws: 0 }} }}");
         let values = population
             .iter()
             .map(|c| format!("RouletteChromosome {{ id: {}, fitness: {}u32 }}", c.id, c.fitness))
@@ -825,6 +885,7 @@ pub fn rust() {
     }
     print_vector_updates();
     print_roulette_wheel_tests();
+    print_ordered_set_tests();
     println!("test \"lossy UTF-8 at byte chunk boundaries\" {{");
     for text in ["", "A", "AAAAA", "AAAABAAAAB", "AAAAéAAAA", "界界", "AAAA😀A"] {
         let expected = the_algorithms_rust::ciphers::baconian_decode(text);
@@ -1709,6 +1770,42 @@ pub fn itertools() {
     println!("}}");
 }
 
+fn print_point_specializations() {
+    use point_distance_original::Point;
+    use std::collections::VecDeque;
+
+    let point = Point::new(i32::MAX as usize, 11usize).to_i32();
+    let difference = point - Point::new(3, 16);
+    let key = Point::new(2, 3);
+    let mut points = VecDeque::from([Point::new(7, 4), key, Point::new(7, 2), key]);
+    crate::typed_floats::original::rotate_to_value(&mut points, key);
+    println!("{}", r#"impl BaTrait_std_cmp_PartialEq for Point<i32> {
+    fn eq(arg0: Self, arg1: Self) -> bool { arg0.x == arg1.x && arg0.y == arg1.y }
+}
+test "generic and specialized point conversions and rotation" {
+    let a = point__Point_T__new<u64>(move 2147483647u64, move 11u64)
+    let b = point__Point_T__new__usize(2147483647u64, 11u64)
+    let c = point__Point_T__to_i32<u64>(a)
+    let d = point__Point_T__to_i32__usize(b)
+    let z = Point<i32> { x: 3, y: 16 }
+    let e = point__Point_T__sub<i32>(move c, move z)
+    let f = point__Point_T__sub__i32(d, z)
+    let key = Point<i32> { x: 2, y: 3 }
+    let generic: Vec<Point<i32>> = [Point<i32> { x: 7, y: 4 }, key, Point<i32> { x: 7, y: 2 }, key]
+    let specialized = generic.clone()
+    rotate_to_value<Point<i32>>(mut generic, move key)
+    rotate_to_value__point__Point_i32_(mut specialized, key)"#);
+    println!("    assert c.x == {} && c.y == {} && d.x == c.x && d.y == c.y", point.x, point.y);
+    println!("    assert e.x == {} && e.y == {} && f.x == e.x && f.y == e.y", difference.x, difference.y);
+    for name in ["generic", "specialized"] {
+        println!("    assert {name}.len() == {}", points.len());
+        for (i, point) in points.iter().enumerate() {
+            println!("    assert {name}[{i}].x == {} && {name}[{i}].y == {}", point.x, point.y);
+        }
+    }
+    println!("}}");
+}
+
 pub fn imageproc() {
     use crate::CanvasProbe;
     use imageproc::image::{GenericImage, GenericImageView, Luma};
@@ -1730,18 +1827,19 @@ pub fn imageproc() {
         fn blend_pixel(&mut self, _x: u32, _y: u32, _pixel: Self::Pixel) { unimplemented!() }
     }
 
-    println!("impl BaTrait_num_ToPrimitive for u32 {{");
-    println!("    fn to_f64(arg0: Self) -> Option<f64> {{ Option<f64>.Some(arg0.to_f64()) }}");
-    println!("    fn to_i16(arg0: Self) -> Option<i16> {{ if arg0 <= 32767u32 {{ Option<i16>.Some(arg0.to_i16()) }} else {{ Option<i16>.None }} }}");
-    println!("    fn to_i32(arg0: Self) -> Option<i32> {{ if arg0 <= 2147483647u32 {{ Option<i32>.Some(arg0.to_i32()) }} else {{ Option<i32>.None }} }}");
-    println!("}}");
+    for ty in ["u32", "u64"] {
+        println!("impl BaTrait_num_ToPrimitive for {ty} {{");
+        println!("    fn to_f64(arg0: Self) -> Option<f64> {{ Option<f64>.Some(arg0.to_f64()) }}");
+        println!("    fn to_i16(arg0: Self) -> Option<i16> {{ if arg0 <= 32767{ty} {{ Option<i16>.Some(arg0.to_i16()) }} else {{ Option<i16>.None }} }}");
+        println!("    fn to_i32(arg0: Self) -> Option<i32> {{ if arg0 <= 2147483647{ty} {{ Option<i32>.Some(arg0.to_i32()) }} else {{ Option<i32>.None }} }}");
+        println!("}}");
+    }
     println!("impl BaTrait_num_ToPrimitive for i32 {{");
     println!("    fn to_f64(arg0: Self) -> Option<f64> {{ Option<f64>.Some(arg0.to_f64()) }}");
     println!("    fn to_i16(arg0: Self) -> Option<i16> {{ if (arg0 >= -32768) && (arg0 <= 32767) {{ Option<i16>.Some(arg0.to_i16()) }} else {{ Option<i16>.None }} }}");
     println!("    fn to_i32(arg0: Self) -> Option<i32> {{ Option<i32>.Some(arg0) }}");
     println!("}}");
-    for ty in ["u32", "i32"] {
-    }
+    print_point_specializations();
     println!("@derive(Copy)");
     println!("pub struct TinyCanvas {{ data: [u8; 6], width: u32, height: u32 }}");
     println!("impl BaTrait_image_GenericImage<u8> for TinyCanvas {{");
