@@ -56,6 +56,7 @@ cp benchmarks/pz_writes.rs "$oracle_dir/src/"
 cp benchmarks/pz_operations.rs "$oracle_dir/src/"
 cp benchmarks/pz_display.rs "$oracle_dir/src/"
 cp benchmarks/pz_lookup_tables.rs "$oracle_dir/src/"
+cp benchmarks/pz_anim_events.rs "$oracle_dir/src/"
 pz_crates=$(realpath ../pz-rs/crates)
 sh benchmarks/pz_slice_ends.sh "$pz_crates" "$oracle_dir/src"
 sh benchmarks/pz_bytes.sh "$pz_crates" "$oracle_dir/src"
