@@ -166,8 +166,8 @@ pub fn nested(n: u32) -> u32 {
     let size = modify(&mut rows, 15);
     size * 100 + rows.data[0] as u32
 }
-pub struct Frame<P: Unit, B> { items: B, count: u32, marker: std::marker::PhantomData<P> }
-impl<P: Unit, B: Deref<Target = [P::Elem]>> Frame<P, B> {
+pub struct Frame<P: Format, B> { items: B, count: u32, marker: std::marker::PhantomData<P> }
+impl<P: Format, B: Deref<Target = [P::Elem]>> Frame<P, B> {
     fn amount(count: u32) -> Option<usize> {
         if count > 10 { None } else { Some(count as usize) }
     }
@@ -183,6 +183,29 @@ impl<P: Unit, B: Deref<Target = [P::Elem]>> Frame<P, B> {
         let length = self.advance();
         Rows { data: self.items.as_mut(), length }
     }
+    pub fn projected(&mut self) -> Layer<&mut [P::Elem], P> where B: DerefMut {
+        self.project().validate_mut().expect("invalid count")
+    }
+}
+impl<B> Rows<B> {
+    pub fn validate_mut<P: Format>(mut self) -> Result<Layer<B, P>, u32>
+    where B: AsMut<[P::Elem]> {
+        if self.data.as_mut().len() < self.length as usize { return Err(2); }
+        Ok(Layer {
+            inner: Rows { data: self.data, length: self.length },
+            marker: std::marker::PhantomData,
+        })
+    }
+}
+pub fn chain(src: &mut Frame<u32, Vec<u8>>, x: u8) -> u32 {
+    let result = src.projected();
+    result.inner.data[0] = x;
+    result.inner.length
+}
+pub fn chained(x: u8) -> u32 {
+    let mut src = Frame { items: vec![2u8, 3], count: 0, marker: std::marker::PhantomData };
+    let length = chain(&mut src, x);
+    1000 * src.count + 500 * length + src.items[0] as u32
 }
 pub fn write(src: &mut Frame<u32, Vec<u8>>, x: u8) -> u32 {
     let r = src.project();
@@ -310,6 +333,19 @@ test "views keep the original storage" {
     assert write(mut src, 66) == 4
     assert src.items[0] == 66
     assert src.count == 4
+    src.count = 0
+    let a = Frame_P__B__projected<u8, u32>(mut src)
+    a.inner.data[0] = 21
+    assert src.items[0] == 21
+    assert src.count == 1
+    let b = Frame_P__B__projected__u32_std__vec__Vec_u8_(mut src)
+    b.inner.data[0] = 23
+    assert src.items[0] == 23
+    assert src.count == 2
+    src.count = 0
+    assert chain(mut src, 42) == 1
+    assert src.items[0] == 42
+    assert chained(9) == 1509
     let storage = Rows<Vec<u8>> { data: [9u8, 11u8], length: 1 }
     if Rows_B__checked<u8, u32>(mut storage) is .Ok(layer) {
         assert layer.inner.length == 1
@@ -377,6 +413,16 @@ test "views keep the original storage" {
 }
 """
 
+CHAIN_CONFLICT = r"""namespace baport
+test "a validated view precludes a new loan" {
+    let frame = Frame<u32, Vec<u8>> { items: [1u8, 2u8], count: 0, marker: () }
+    let view = Frame_P__B__projected<u8, u32>(mut frame)
+    let other = Frame_P__B__project<u8, u32>(mut frame)
+    view.inner.data[0] = 7
+    other.data[1] = 9
+}
+"""
+
 SHARED_CONFLICT = r"""namespace baport
 test "shared view through move blocks writes" {
     let rows = Rows<Vec<u8>> { data: [1u8, 2u8], length: 2 }
@@ -436,7 +482,7 @@ class FieldSliceViews(unittest.TestCase):
             subprocess.run([*CLI, source, port, "--verify", "--edges", "--count", "128"],
                            check=True, env=env, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
-            self.assertEqual({"compare", "update", "bounded", "nested", "cropped", "reading", "indexed"},
+            self.assertEqual({"compare", "update", "bounded", "nested", "cropped", "reading", "indexed", "chained"},
                              set(report["verified_symbols"]))
             blocked = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
             self.assertEqual(blocked, {
@@ -465,6 +511,12 @@ class FieldSliceViews(unittest.TestCase):
             oracle = root / "oracle.rs"
             oracle.write_text(SOURCE + r"""
 fn main() {
+    let mut src = Frame::<u32, _> { items: vec![1u8, 2], count: 2, marker: std::marker::PhantomData };
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = src.projected();
+    }));
+    assert!(failed.is_err());
+    assert_eq!(src.count, 3);
     for count in [0, 1, 3, 11] {
         let result = std::panic::catch_unwind(|| {
             let mut src = Frame { items: vec![1u8, 2], count, marker: std::marker::PhantomData };
@@ -507,7 +559,18 @@ test "invalid length" {{
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(f"blood trap: {reason} in baport:baport.Frame_P__B__clip", result.stdout)
 
-            for conflict in (CONFLICT, OPTION_CONFLICT, RESULT_CONFLICT, SHARED_CONFLICT):
+            direct.write_text("""namespace baport
+test "invalid view" {
+    let src = Frame<u32, Vec<u8>> { items: [1u8, 2u8], count: 2, marker: () }
+    let view = Frame_P__B__projected<u8, u32>(mut src)
+    assert view.inner.length == 3
+}
+""")
+            result = subprocess.run(command, cwd=port, env=env, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("blood trap: assertion_failed in baport:baport.Frame_P__B__projected", result.stdout)
+            for conflict in (CONFLICT, OPTION_CONFLICT, RESULT_CONFLICT, SHARED_CONFLICT, CHAIN_CONFLICT):
                 direct.write_text(conflict)
                 result = subprocess.run(command, cwd=port, env=env, text=True,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

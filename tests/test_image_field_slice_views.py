@@ -96,6 +96,9 @@ fn main() {
     view.samples[0] = 43;
     assert_eq!(src.as_flat_samples().samples[0], 43);
     assert_eq!(src.as_flat_samples().layout.height, 1);
+    assert_eq!(src.as_pixel_view().image_slice(), &[43, 9]);
+    src.as_pixel_view_mut().image_mut_slice()[1] = 77;
+    assert_eq!(src.as_raw(), &[43, 77]);
     assert_eq!(image::DynamicImage::ImageLuma8(src).as_flat_samples_u8().unwrap().samples[0], 43);
     let mut src = GrayImage::from_raw(2, 1, vec![7, 9, 11]).unwrap();
     let pixels = src.subpixels_mut();
@@ -212,6 +215,11 @@ test "pixels lend with layout and color" {
     let read = images__buffer__ImageBuffer_P__Container__as_flat_samples<u8, Luma<u8>>(src)
     assert read.samples[0] == 43u8
     assert read.layout.height == 1
+    let view = images__buffer__ImageBuffer_P__Container__as_pixel_view<u8, Luma<u8>>(src)
+    assert view.inner.samples[0] == 43
+    let edit = images__buffer__ImageBuffer_P__Container__as_pixel_view_mut<u8, Luma<u8>>(mut src)
+    edit.inner.samples[1] = 77
+    assert src.data[1] == 77
     let specialized = images__buffer__ImageBuffer_P__Container__as_flat_samples__color__Luma_u8__std__vec__Vec_u8_(src)
     assert specialized.samples[0] == 43u8
     let wrapped = DynamicImage.ImageLuma8 { field0: src }

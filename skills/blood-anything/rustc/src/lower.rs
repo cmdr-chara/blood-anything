@@ -7562,6 +7562,10 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 }
                 if let PatKind::Binding(hir::BindingMode::MUT, key, _, _) = param.pat.kind
                     && self.program.functions[&self.key].byte_cursor_input != Some(index)
+                    // Keep a moved slice holder as the declared lender. A
+                    // shadow binding would end the input loan on early Err.
+                    && !self.program.functions[&self.key].field_slice.as_ref()
+                        .is_some_and(|view| view.consumed())
                     && !self.check.pat_ty(param.pat).is_ref()
                     && !matches!(
                         self.check.pat_ty(param.pat).kind(),
@@ -8389,7 +8393,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             && let Some(target) = self.check.type_dependent_def_id(init.hir_id)
                             && let Some(function) = self.program.functions.get(&Key::original(target))
                             && let Some(view) = &function.field_slice
-                            && view.constructor().is_some()
+                            && view.returns_holder()
                             && let Ok(key) = self.call_key(target, self.check.node_args(init.hir_id))
                             && self.program.functions.get(&key).is_some_and(|f| f.field_slice.is_some())
                         {

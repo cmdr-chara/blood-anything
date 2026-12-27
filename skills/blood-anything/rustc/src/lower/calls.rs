@@ -3034,13 +3034,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ty::TypingEnv::post_analysis(self.tcx, self.id),
                     ty::EarlyBinder::bind(self.tcx, view.element).instantiate(self.tcx, site),
                 ).map_err(|_| "unresolved slice element")?;
-                if bound_args.is_none() || !crate::types::shared_slice(storage)
+                let expected = view.args.type_at(view.container);
+                if bound_args.is_none() || !storage.is_ref()
+                    || crate::types::mutable_slice(storage) != crate::types::mutable_slice(expected)
                     || projected != element || function.generics.len() != 2
                 {
                     return Err("unproven slice element".into());
                 }
                 let param = site.type_at(1 - view.container);
                 generic_suffix = format!("<{}, {}>", self.ty(element)?, self.ty(param)?);
+            } else if view.element.has_aliases() && view.constructor().is_some()
+                && instantiation == Some(view.args) && function.generics.len() == 2
+            {
+                let param = view.args.type_at(1 - view.container);
+                generic_suffix = format!("<{}, {}>", self.ty(view.element)?, self.ty(param)?);
             } else if view.element.has_aliases() {
                 return Err("projected field slice requires specialization".into());
             } else {
@@ -9264,6 +9271,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
         let function = &self.program.functions[&self.key];
+        if function.field_slice.as_ref().is_some_and(|view| view.expects(e.hir_id)) {
+            let value = self.unique_local(format!("baValidated{}", e.hir_id.local_id.as_u32()));
+            let result = self.expr(receiver)?;
+            return Ok(format!("(match {result} {{ .Ok({value}) => {value}, .Err(_) => {{ assert false }} }})"));
+        }
+        if function.field_slice.as_ref().is_some_and(|view| view.lender(e.hir_id)) {
+            let target = self.check.type_dependent_def_id(e.hir_id).ok_or("slice lender")?;
+            let site = self.check.node_args(e.hir_id);
+            let key = self.call_key(target, site)?;
+            return self.invoke_instantiated(
+                key, &[receiver], None, Some(site), None, Some(e.span),
+            );
+        }
         if function.field_slice.as_ref().is_some_and(|view| view.forwards(e.hir_id)) {
             let target = self.check.type_dependent_def_id(e.hir_id).ok_or("slice holder call")?;
             let key = Key::original(target);

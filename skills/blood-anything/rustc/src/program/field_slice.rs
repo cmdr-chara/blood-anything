@@ -21,8 +21,12 @@ pub enum ViewResult {
         holders: Vec<hir::HirId>,
     },
     Consumed {
-        holder: hir::HirId,
+        holders: Vec<hir::HirId>,
         payload: hir::HirId,
+    },
+    Expect {
+        call: hir::HirId,
+        expect: hir::HirId,
     },
     Forward {
         holder: hir::HirId,
@@ -48,12 +52,27 @@ impl<'tcx> FieldSlice<'tcx> {
     }
 
     pub fn forwards(&self, site: hir::HirId) -> bool {
-        matches!(self.result, ViewResult::Forward { call, .. } if call == site)
+        matches!(self.result, ViewResult::Forward { call, .. } | ViewResult::Expect { call, .. } if call == site)
+    }
+
+    pub fn expects(&self, site: hir::HirId) -> bool {
+        matches!(self.result, ViewResult::Expect { expect, .. } if expect == site)
+    }
+
+    pub fn lender(&self, site: hir::HirId) -> bool {
+        matches!(self.result, ViewResult::Expect { .. }) && site == self.borrow
+    }
+
+    pub fn returns_holder(&self) -> bool {
+        matches!(
+            self.result,
+            ViewResult::Expect { .. } | ViewResult::Holder(_)
+        )
     }
 
     pub fn nested_holder(&self, site: hir::HirId) -> bool {
-        matches!(&self.result, ViewResult::Fallible { holders } if holders.contains(&site))
-            || matches!(self.result, ViewResult::Consumed { holder, .. } | ViewResult::Forward { holder, .. } if holder == site)
+        matches!(&self.result, ViewResult::Fallible { holders } | ViewResult::Consumed { holders, .. } if holders.contains(&site))
+            || matches!(self.result, ViewResult::Forward { holder, .. } if holder == site)
     }
 
     pub fn constructor(&self) -> Option<hir::HirId> {
@@ -97,7 +116,7 @@ impl<'tcx> FieldSlice<'tcx> {
                 types.blood(error)?
             ));
         }
-        if self.constructor().is_none() && !self.fallible() {
+        if matches!(self.result, ViewResult::Slice | ViewResult::Indexed(_)) {
             return types.blood(output);
         }
         let ty::Adt(def, args) = *output.kind() else {
@@ -320,8 +339,8 @@ fn success_payload<'tcx>(
     .then_some(arg)
 }
 
-// A by-value validator may inspect a slice and move its whole holder into
-// Ok. Specialize only the storage parameter to a shared slice. Every other
+// A by-value validator may inspect a slice and move its holder into
+// Ok, either directly or field by field. Specialize only the storage. Every other
 // field must be owned Copy data and every earlier return an owned Err.
 fn consumed_holder<'tcx>(
     types: &Types<'tcx>,
@@ -371,7 +390,9 @@ fn consumed_holder<'tcx>(
     }
     let body = tcx.hir_body_owned_by(id.expect_local());
     let check = tcx.typeck_body(body.id());
-    let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = body.params[0].pat.kind else {
+    let PatKind::Binding(hir::BindingMode(hir::ByRef::No, _), binding, _, None) =
+        body.params[0].pat.kind
+    else {
         return None;
     };
     let E::Block(block, None) = body.value.kind else {
@@ -385,11 +406,31 @@ fn consumed_holder<'tcx>(
         return None;
     };
     let mut payload = None;
+    let mut holders = vec![holder.hir_id];
     for field in fields {
-        if loan_path_local(check, field.expr) == Some(binding)
-            && check.expr_ty_adjusted(field.expr) == *input
-        {
-            payload = Some(field.expr.hir_id);
+        if check.expr_ty_adjusted(field.expr) == *input {
+            if loan_path_local(check, field.expr) == Some(binding) {
+                payload = Some(field.expr.hir_id);
+                continue;
+            }
+            let E::Struct(_, parts, hir::StructTailExpr::None) = field.expr.kind else {
+                return None;
+            };
+            holders.push(field.expr.hir_id);
+            for part in parts {
+                let E::Field(base, name) = part.expr.kind else {
+                    return None;
+                };
+                if loan_path_local(check, base) != Some(binding)
+                    || name.name != part.ident.name
+                    || !check.expr_adjustments(part.expr).is_empty()
+                {
+                    return None;
+                }
+                if name.name == lender? {
+                    payload = Some(part.expr.hir_id);
+                }
+            }
         } else if !owned(check.expr_ty_adjusted(field.expr)) {
             return None;
         }
@@ -398,17 +439,31 @@ fn consumed_holder<'tcx>(
         check: &'a TypeckResults<'tcx>,
         binding: hir::HirId,
         field: rustc_span::Symbol,
+        payload: hir::HirId,
+        invalid: bool,
         uses: Vec<&'tcx hir::Expr<'tcx>>,
     }
     impl<'tcx> Visitor<'tcx> for Access<'_, 'tcx> {
         fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+            if expr.hir_id == self.payload {
+                return;
+            }
             if let E::MethodCall(_, receiver, [], _) = expr.kind
                 && let E::Field(base, field) = receiver.kind
                 && field.name == self.field
                 && loan_path_local(self.check, base) == Some(self.binding)
             {
                 self.uses.push(expr);
+                return;
             }
+            if let E::Field(base, field) = expr.kind
+                && loan_path_local(self.check, base) == Some(self.binding)
+            {
+                self.invalid |= field.name == self.field;
+                return;
+            }
+            self.invalid |= loan_path_local(self.check, expr) == Some(self.binding)
+                || matches!(expr.kind, E::Closure(..));
             hir::intravisit::walk_expr(self, expr);
         }
     }
@@ -416,18 +471,41 @@ fn consumed_holder<'tcx>(
         check,
         binding,
         field: lender?,
+        payload: payload?,
+        invalid: false,
         uses: Vec::new(),
     };
     access.visit_block(block);
     let [borrow] = access.uses.as_slice() else {
         return None;
     };
+    if access.invalid {
+        return None;
+    }
     let method = check.type_dependent_def_id(borrow.hir_id)?;
     let view = check.expr_ty(borrow);
     let ty::Slice(element) = *view.peel_refs().kind() else {
         return None;
     };
-    if !tcx.is_diagnostic_item(sym::AsRef, tcx.trait_of_assoc(method)?)
+    let ty::Ref(_, slice, mode) = *view.kind() else {
+        return None;
+    };
+    let conversion = if mode == hir::Mutability::Mut {
+        // The validator only observes the slice before moving it. Any
+        // other access would need an independent reborrow proof.
+        let hir::Node::Expr(parent) = tcx.parent_hir_node(borrow.hir_id) else {
+            return None;
+        };
+        if !matches!(parent.kind, E::MethodCall(_, recv, [], _) if recv.hir_id == borrow.hir_id)
+            || !inherent_slice_method(tcx, check.type_dependent_def_id(parent.hir_id)?, &["len"])
+        {
+            return None;
+        }
+        sym::AsMut
+    } else {
+        sym::AsRef
+    };
+    if !tcx.is_diagnostic_item(conversion, tcx.trait_of_assoc(method)?)
         || check.node_args(borrow.hir_id).type_at(0) != storage
         || !matches!(element.kind(), ty::Alias(_, alias)
             if alias.args.len() == 1 && matches!(alias.args.type_at(0).kind(), ty::Param(p) if p.index != param.index))
@@ -436,7 +514,7 @@ fn consumed_holder<'tcx>(
     }
     let container = param.index as usize;
     let mut args = ty::GenericArgs::identity_for_item(tcx, id).to_vec();
-    args[container] = Ty::new_imm_ref(tcx, tcx.lifetimes.re_erased, view.peel_refs()).into();
+    args[container] = Ty::new_ref(tcx, tcx.lifetimes.re_erased, slice, mode).into();
     let args = tcx.mk_args(&args);
     if !valid_substitution(tcx, id, args) {
         return None;
@@ -446,7 +524,7 @@ fn consumed_holder<'tcx>(
         container,
         element,
         result: ViewResult::Consumed {
-            holder: holder.hir_id,
+            holders,
             payload: payload?,
         },
         borrow: borrow.hir_id,
@@ -574,7 +652,44 @@ fn valid_substitution<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, args: ty::GenericArgsR
     })
 }
 
+// Result::expect invokes Debug on failure. An assertion can model the
+// panic only if formatting the discarded error cannot run user code.
+fn inert_debug<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, ty: Ty<'tcx>) -> Option<()> {
+    if ty.is_primitive() {
+        return Some(());
+    }
+    let ty::Adt(def, params) = *ty.kind() else {
+        return None;
+    };
+    let env = ty::TypingEnv::post_analysis(tcx, id);
+    if !params.is_empty() || !tcx.type_is_copy_modulo_regions(env, ty) {
+        return None;
+    }
+    let tr = tcx.get_diagnostic_item(sym::Debug)?;
+    let fmt = tcx
+        .associated_items(tr)
+        .in_definition_order()
+        .find(|item| item.name().as_str() == "fmt")?;
+    let instance =
+        ty::Instance::try_resolve(tcx, env, fmt.def_id, tcx.mk_args(&[ty.into()])).ok()??;
+    if !builtin_derived_impl(tcx, tcx.impl_of_assoc(instance.def_id())?, tr, sym::Debug) {
+        return None;
+    }
+    for field in def.all_fields() {
+        inert_debug(tcx, id, field.ty(tcx, params).skip_normalization())?;
+    }
+    Some(())
+}
+
 pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSlice<'tcx>> {
+    prove_view(types, key, true)
+}
+
+fn prove_view<'tcx>(
+    types: &Types<'tcx>,
+    key: Key<'tcx>,
+    allow_chain: bool,
+) -> Option<FieldSlice<'tcx>> {
     use hir::ExprKind as E;
     let tcx = types.tcx;
     let id = key.id;
@@ -614,6 +729,53 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
     };
     let tail = block.expr?;
     let check = tcx.typeck_body(body.id());
+    // A direct lender and a consuming validator compose if the first call
+    // uses the same type arguments and the only possible origin is self.
+    if allow_chain
+        && block.stmts.is_empty()
+        && let E::MethodCall(_, call, [message], _) = tail.kind
+        && matches!(message.kind, E::Lit(_))
+        && let Some((_, error)) = result_parts(tcx, check.expr_ty(call))
+        && let E::MethodCall(_, holder, [], _) = call.kind
+        && let E::MethodCall(_, base, [], _) = holder.kind
+        && loan_path_local(check, base) == Some(binding)
+        && check.expr_adjustments(base).iter().all(|adj| {
+            matches!(
+                adj.kind,
+                Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+            )
+        })
+        && check.expr_adjustments(call).is_empty()
+        && check.expr_adjustments(holder).is_empty()
+        && check.expr_adjustments(tail).is_empty()
+        && check.node_args(holder.hir_id) == ty::GenericArgs::identity_for_item(tcx, id)
+        && let ty::Adt(_, output) = *sig.output().kind()
+        && let ty::Ref(out_region, _, out_mode) = *output.types().next()?.kind()
+        && out_region == region
+        && out_mode == mode
+    {
+        let expect = check.type_dependent_def_id(tail.hir_id)?;
+        if tcx.trait_of_assoc(expect).is_some()
+            || tcx.crate_name(expect.krate).as_str() != "core"
+            || tcx.item_name(expect).as_str() != "expect"
+        {
+            return None;
+        }
+        inert_debug(tcx, id, error)?;
+        let target = check.type_dependent_def_id(holder.hir_id)?;
+        let lender = prove_view(types, Key { id: target, ..key }, false)?;
+        if lender.constructor().is_none() || !valid_substitution(tcx, id, lender.args) {
+            return None;
+        }
+        return Some(FieldSlice {
+            borrow: holder.hir_id,
+            result: ViewResult::Expect {
+                call: call.hir_id,
+                expect: tail.hir_id,
+            },
+            ..lender
+        });
+    }
     let range = range_source(tcx, check, tail);
     // Metadata can be computed before the borrow. Keep its evaluation
     // in the ordinary statements path, with no competing live lender.
