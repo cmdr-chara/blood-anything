@@ -2561,9 +2561,9 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         let Some(first_type) = type_args.next() else {
             return Ok(None);
         };
-        if type_args.next().is_some()
-            || method_args.iter().any(|arg| arg.as_const().is_some())
-            || (!fmt_protocol && method_args.len() != 1)
+        let extra_types = type_args.count();
+        if method_args.iter().any(|arg| arg.as_const().is_some())
+            || (fmt_protocol && extra_types != 0)
         {
             return Ok(None);
         }
@@ -2571,7 +2571,9 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         let operation_args = if fmt_protocol {
             method_args
         } else {
-            self.tcx().mk_args(&[implementor_ty.into()])
+            self.tcx().mk_args_from_iter(method_args.iter().enumerate().map(|(index, arg)| {
+                if index == 0 { implementor_ty.into() } else { arg }
+            }))
         };
         // A Rust predicate alone does not ensure a matching Blood
         // operation, e.g. the built-in Ord bound carries no synthetic impl.
@@ -2626,12 +2628,23 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         // still prove and inline the dependency's unique implementation; if
         // it cannot, emitting a trait operation would only produce a missing
         // impl in the final Blood package.
+        // A method-generic operation is only needed when the implementor
+        // itself is parametric: a concrete implementor is always resolved
+        // exactly by ordinary static dispatch below, and emitting an
+        // operation would require a method-generic witness row that the
+        // implementor body often cannot satisfy. Region-only parameters do
+        // not affect the data representation.
+        let peeled = implementor_ty.peel_refs();
+        let parametric_implementor = matches!(peeled.kind(), ty::Param(_) | ty::Alias(..));
+        if extra_types != 0 && !parametric_implementor {
+            return Ok(None);
+        }
         if !owner.is_local() {
-            let peeled = implementor_ty.peel_refs();
-            let representable = matches!(peeled.kind(), ty::Param(_) | ty::Alias(..))
-                || peeled
-                    .ty_adt_def()
-                    .is_some_and(|def| def.did().is_local());
+            let representable = parametric_implementor
+                || (extra_types == 0
+                    && peeled
+                        .ty_adt_def()
+                        .is_some_and(|def| def.did().is_local()));
             if !representable {
                 return Ok(None);
             }
@@ -2647,6 +2660,22 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         let sig = self
             .tcx()
             .instantiate_bound_regions_with_erased(raw_sig.skip_normalization());
+        let identity_args = ty::GenericArgs::identity_for_item(self.tcx(), method);
+        let declaration_args = self.tcx().mk_args_from_iter(identity_args.iter().enumerate().map(
+            |(index, arg)| {
+                if index == 0 {
+                    arg
+                } else {
+                    operation_args.get(index).copied().unwrap_or(arg)
+                }
+            },
+        ));
+        let declaration_sig = self.tcx().instantiate_bound_regions_with_erased(
+            self.tcx()
+                .fn_sig(method)
+                .instantiate(self.tcx(), declaration_args)
+                .skip_normalization(),
+        );
         if sig.inputs().len() != inputs.len()
             || sig.inputs().iter().any(|input| input.is_raw_ptr())
         {
@@ -2787,14 +2816,14 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             return Ok(None);
         }
         let mut params = Vec::new();
-        for (index, input) in identity_sig.inputs().iter().enumerate() {
+        for (index, input) in declaration_sig.inputs().iter().enumerate() {
             let mode = if mutable_inputs.contains(&index) { "mut " } else { "" };
             let Ok(rendered) = render_ty(*input) else {
                 return Ok(None);
             };
             params.push(format!("{mode}arg{index}: {rendered}"));
         }
-        let Ok(result) = render_ty(identity_sig.output()) else {
+        let Ok(result) = render_ty(declaration_sig.output()) else {
             return Ok(None);
         };
         let method_symbol = self.tcx().item_name(method);
@@ -2802,11 +2831,39 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         if method_name == "clone" && !self.tcx().is_lang_item(owner, LangItem::Clone) {
             return Ok(None);
         }
-        let name = if self.tcx().is_lang_item(owner, LangItem::Clone) && method_name == "clone" {
+        let method_types: Vec<(String, Ty<'tcx>)> = self
+            .tcx()
+            .generics_of(method)
+            .own_params
+            .iter()
+            .filter_map(|param| {
+                if !matches!(param.kind, ty::GenericParamDefKind::Type { .. }) {
+                    return None;
+                }
+                let actual = operation_args.get(param.index as usize)?.as_type()?;
+                Some((type_param_name(param.name, param.index), actual))
+            })
+            .collect();
+        let mut suffix = String::new();
+        for (_, actual) in &method_types {
+            let rendered = if matches!(actual.kind(), ty::Param(param) if param.index == 0) {
+                "Self".into()
+            } else if let ty::Param(param) = actual.kind() {
+                type_param_name(param.name, param.index)
+            } else {
+                match self.lower.program.types.signature_type(*actual) {
+                    Ok(text) => text,
+                    Err(_) => return Ok(None),
+                }
+            };
+            suffix.push_str(&format!("_{rendered}").replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
+        }
+        let base_name = if self.tcx().is_lang_item(owner, LangItem::Clone) && method_name == "clone" {
             "clone_op".to_string()
         } else {
             method_name.to_string()
         };
+        let name = format!("{base_name}{suffix}");
         let shared_inputs: Vec<usize> = sig
             .inputs()
             .iter()
@@ -2839,7 +2896,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             error_value: false,
             constant: false,
             projection: None,
-            method_types: Vec::new(),
+            method_types,
             concrete_witness: false,
             nested_witness: None,
             byte_buffer_args: Vec::new(),

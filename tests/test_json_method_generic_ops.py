@@ -1,0 +1,255 @@
+"""Differential proof for method-generic MIR trait operations in serde_json."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills/blood-anything"
+JSON = Path(os.environ.get("BLOOD_ANYTHING_SERDE_JSON", ROOT.parent / "clones/json"))
+
+ENUM_PROBE = r"""
+struct EnumSeed;
+impl<'de> serde::de::Visitor<'de> for EnumSeed {
+    type Value = u32;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "seed")
+    }
+    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, _data: A)
+        -> core::result::Result<u32, A::Error>
+    {
+        Ok(7)
+    }
+}
+
+/// hidden probe
+#[doc(hidden)]
+pub fn probe_enum_key() {
+    use crate::serde::de::Deserializer as _;
+    let borrowed = MapKeyDeserializer { key: Cow::Borrowed("variant") };
+    let owned = MapKeyDeserializer { key: Cow::Owned(String::from("variant")) };
+    for (label, key) in [("borrowed", borrowed), ("owned", owned)] {
+        match key.deserialize_enum("E", &["variant"], EnumSeed) {
+            Ok(value) => std::println!("enum {} {}", label, value),
+            Err(e) => std::println!("enum {} error {}", label, e),
+        }
+    }
+}
+"""
+
+SER_PROBE = r"""
+#[doc(hidden)]
+pub fn probe_ser() {
+    let cases = [
+        Value::Null,
+        Value::Bool(true),
+        Value::Number(5u64.into()),
+        Value::Number((-7i64).into()),
+        Value::String("abc".into()),
+        Value::Array(std::vec![Value::Null, Value::Bool(true), Value::String("x".into())]),
+        Value::Object({
+            let mut map = Map::new();
+            map.insert("a".into(), Value::Number(1u64.into()));
+            map
+        }),
+    ];
+    for (index, value) in cases.iter().enumerate() {
+        std::println!("ser {} {}", index, crate::to_string(value).unwrap());
+    }
+}
+"""
+
+
+def oracle(root):
+    shutil.copytree(JSON / "src", root / "src")
+    for name in ("Cargo.toml", "Cargo.lock", "build.rs"):
+        if (JSON / name).is_file():
+            shutil.copy2(JSON / name, root / name)
+    with (root / "src/value/de.rs").open("a") as module:
+        module.write("\n" + ENUM_PROBE)
+    with (root / "src/value/mod.rs").open("a") as module:
+        module.write("\npub use self::de::probe_enum_key;\n")
+    with (root / "src/lib.rs").open("a") as lib:
+        lib.write("\n" + SER_PROBE)
+    (root / "src/main.rs").write_text(
+        "fn main() { serde_json::probe_ser(); serde_json::value::probe_enum_key(); }\n")
+    return subprocess.check_output(
+        ["cargo", "+nightly-2026-10-01", "run", "--quiet", "--bin", "serde_json"],
+        cwd=root, text=True,
+    ).splitlines()
+
+
+SERIALIZER = r"""
+namespace baport
+
+@derive(Copy)
+struct UnitErr {}
+@derive(Copy)
+struct CopySer {}
+struct MapSer { out: str, first: bool }
+@derive(Copy)
+struct DummySeq {}
+@derive(Copy)
+struct DummyTuple {}
+@derive(Copy)
+struct DummyTupleStruct {}
+@derive(Copy)
+struct DummyTupleVariant {}
+@derive(Copy)
+struct DummyStruct {}
+@derive(Copy)
+struct DummyStructVariant {}
+
+impl BaTrait_serde_ser_Error for UnitErr {}
+impl BaTrait_serde_ser_SerializeSeq<str, UnitErr> for DummySeq {}
+impl BaTrait_serde_ser_SerializeTuple<str, UnitErr> for DummyTuple {}
+impl BaTrait_serde_ser_SerializeTupleStruct<str, UnitErr> for DummyTupleStruct {}
+impl BaTrait_serde_ser_SerializeTupleVariant<str, UnitErr> for DummyTupleVariant {}
+impl BaTrait_serde_ser_SerializeMap<str, UnitErr> for MapSer {}
+impl BaTrait_serde_ser_SerializeStruct<str, UnitErr> for DummyStruct {}
+impl BaTrait_serde_ser_SerializeStructVariant<str, UnitErr> for DummyStructVariant {}
+
+fn u64_text(x: u64) -> str {
+    if x == 0 { "0" } else if x == 1 { "1" } else if x == 5 { "5" } else { assert false }
+}
+fn i64_text(x: i64) -> str {
+    if x == -1 { "-1" } else if x == -7 { "-7" } else { assert false }
+}
+fn ser_value(value: Value) -> str {
+    match value__Value_serialize<str, UnitErr, DummySeq, DummyTuple, DummyTupleStruct, DummyTupleVariant, MapSer, DummyStruct, DummyStructVariant, CopySer>(value, move CopySer {}) {
+        .Ok(s) => s,
+        .Err(_) => { assert false }
+    }
+}
+impl BaTrait_serde_Serializer<str, UnitErr, DummySeq, DummyTuple, DummyTupleStruct, DummyTupleVariant, MapSer, DummyStruct, DummyStructVariant> for CopySer {
+    fn collect_seq_Vec_Value_(arg0: CopySer, arg1: Vec<Value>) -> std.Result<str, UnitErr> {
+        let out = "[".clone()
+        let at = 0u64
+        while at < arg1.len() {
+            if at != 0 { out.push(",") }
+            out.push(ser_value(arg1[at].clone()))
+            at += 1
+        }
+        out.push("]")
+        .Ok(out)
+    }
+    fn serialize_bool(move arg0: CopySer, move arg1: bool) -> std.Result<str, UnitErr> { .Ok(if arg1 { "true" } else { "false" }) }
+    fn serialize_f64(move arg0: CopySer, move arg1: f64) -> std.Result<str, UnitErr> { assert false }
+    fn serialize_i64(move arg0: CopySer, move arg1: i64) -> std.Result<str, UnitErr> { .Ok(i64_text(arg1)) }
+    fn serialize_map(move arg0: CopySer, move arg1: Option<u64>) -> std.Result<MapSer, UnitErr> { .Ok(MapSer { out: "{".clone(), first: true }) }
+    fn serialize_map_end(move arg0: MapSer) -> std.Result<str, UnitErr> {
+        arg0.out.push("}")
+        .Ok(arg0.out)
+    }
+    fn serialize_map_serialize_entry_alloc__string__String_value__Value(mut arg0: MapSer, arg1: str, arg2: Value) -> std.Result<(), UnitErr> {
+        if !arg0.first { arg0.out.push(",") }
+        arg0.first = false
+        arg0.out.push("\u{22}")
+        arg0.out.push(arg1)
+        arg0.out.push("\u{22}:")
+        arg0.out.push(ser_value(arg2))
+        .Ok(())
+    }
+    fn serialize_str(move arg0: CopySer, arg1: str) -> std.Result<str, UnitErr> {
+        let out = "\u{22}".clone()
+        out.push(arg1)
+        out.push("\u{22}")
+        .Ok(out)
+    }
+    fn serialize_u64(move arg0: CopySer, move arg1: u64) -> std.Result<str, UnitErr> { .Ok(u64_text(arg1)) }
+    fn serialize_unit(move arg0: CopySer) -> std.Result<str, UnitErr> { .Ok("null") }
+}
+"""
+
+
+def visitor_witness(source):
+    methods = re.search(
+        r"pub trait BaTrait_serde_de_Visitor<Self_Value> \{(.*?)\n\}", source, re.S)[1]
+    lines = ["@derive(Copy)\nstruct EnumSeed {}",
+             "impl BaTrait_serde_de_Visitor<u32> for EnumSeed {"]
+    for method in methods.strip().splitlines():
+        body = "assert false"
+        if "fn expecting" in method:
+            body = '"seed"'
+        if "visit_enum_Ext_serde__de__value__CowStrDeserializer_Error_" in method:
+            body = ".Ok(7)"
+        lines.append(method.replace("Self_Value", "u32") + f" {{ {body} }}")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+@unittest.skipUnless((JSON / "Cargo.toml").is_file() and shutil.which("blood"),
+                     "requires pinned serde_json and native Blood")
+class JsonMethodGenericOps(unittest.TestCase):
+    def test_method_generic_ops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            port = root / "port"
+            subprocess.run(
+                [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc",
+                 JSON / "Cargo.toml", port], check=True, stdout=subprocess.PIPE,
+            )
+            expected = oracle(root)
+            ser_rows = [row for row in expected if row.startswith("ser ")]
+            enum_rows = [row for row in expected if row.startswith("enum ")]
+            self.assertEqual(len(ser_rows), 7, expected)
+            self.assertEqual(enum_rows, ["enum borrowed 7", "enum owned 7"], expected)
+            parts = [SERIALIZER, visitor_witness((port / "port.blood").read_text())]
+            values = [
+                "Value.Null",
+                "Value.Bool { field0: true }",
+                "Value.Number { field0: Number { n: N.PosInt { field0: 5u64 } } }",
+                "Value.Number { field0: Number { n: N.NegInt { field0: -7i64 } } }",
+                "Value.String { field0: \"abc\" }",
+                None,
+                None,
+            ]
+            array = ("{ let items = Vec<Value>.new()\n"
+                     "items.push(Value.Null)\n"
+                     "items.push(Value.Bool { field0: true })\n"
+                     "items.push(Value.String { field0: \"x\" })\n"
+                     "Value.Array { field0: items } }")
+            obj = ("{ let pairs = Vec<(str, Value)>.new()\n"
+                   "pairs.push((\"a\", Value.Number { field0: Number { n: N.PosInt { field0: 1u64 } } }))\n"
+                   "Value.Object { field0: Map { map: pairs } } }")
+            values[5] = array
+            values[6] = obj
+            for row, value in zip(ser_rows, values, strict=True):
+                _, index, text = row.split(" ", 2)
+                escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+                parts.append(f"""
+test "value serialize {index}" {{
+    assert ser_value({value}) == "{escaped}"
+}}
+""")
+            parts.append("""
+test "mapkey deserialize enum borrowed" {
+    let key = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "variant" } }
+    assert (value__de__MapKeyDeserializer__de__deserialize_enum<u32, EnumSeed>(move key, "E", ["variant"], move EnumSeed {}))? == 7
+}
+test "mapkey deserialize enum owned" {
+    let key = MapKeyDeserializer { key: BaCowStr.Owned { field0: "variant".clone() } }
+    assert (value__de__MapKeyDeserializer__de__deserialize_enum<u32, EnumSeed>(move key, "E", ["variant"], move EnumSeed {}))? == 7
+}
+""")
+            (port / "method_generic_ops_test.blood").write_text("\n".join(parts))
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            output = ""
+            for command in (["check", "--json", "--all-errors"], ["test", "--engine", "native"]):
+                run = subprocess.run(["blood", *command], cwd=port, env=env,
+                                     text=True, capture_output=True)
+                output = run.stdout + run.stderr
+                self.assertEqual(run.returncode, 0, output)
+                if command[0] == "check":
+                    self.assertTrue(json.loads(run.stdout)["ok"], output)
+            count = 7 + 2
+            self.assertIn(f"executed={count} passed={count} failed=0", output, output)
+
+
+if __name__ == "__main__":
+    unittest.main()
