@@ -42,6 +42,21 @@ pub fn grouped(items: Vec<(u32, i32)>, state: RandomState) -> HashMap<u32, Vec<i
 pub fn counted(items: Vec<i16>, state: RandomState) -> HashMap<i16, usize> {
     tally(items.into_iter(), state)
 }
+pub fn classify<I, K, V, F, S>(items: I, mut f: F, state: S) -> HashMap<K, Vec<V>, S>
+where I: Iterator<Item = V>, F: FnMut(&V) -> K, K: Hash + Eq, S: BuildHasher {
+    gather(items.map(|v| (f(&v), v)), state)
+}
+pub fn classified(xs: Vec<i32>, f: fn(&i32) -> u32, state: RandomState) -> HashMap<u32, Vec<i32>> {
+    classify(xs.into_iter(), f, state)
+}
+pub fn sign(x: &i32) -> u32 { if *x < 0 { 1 } else { 0 } }
+pub fn captured(xs: Vec<i32>, mut n: u32, state: RandomState) -> HashMap<u32, Vec<i32>> {
+    classify(xs.into_iter(), |v| { n += 1; sign(v) + n }, state)
+}
+pub fn twice<I, K, V, F, S>(items: I, mut f: F, state: S) -> HashMap<K, Vec<V>, S>
+where I: Iterator<Item = V>, F: FnMut(&V) -> K, K: Hash + Eq, S: BuildHasher {
+    gather(items.map(|v| { f(&v); (f(&v), v) }), state)
+}
 
 static EVENTS: AtomicUsize = AtomicUsize::new(0);
 #[derive(Copy, Clone, Eq)]
@@ -105,6 +120,16 @@ fn main() {
     assert_eq!(b[&0], 1);
     assert_eq!(b[&3], 1);
     assert!(counted(vec![], state()).is_empty());
+    let items = vec![3, -7, 0, -2, 2];
+    let by = classified(items.clone(), sign, state());
+    assert_eq!(by, classify(items.clone().into_iter(), sign as fn(&i32) -> u32, state()));
+    assert_eq!(by[&0], [3, 0, 2]);
+    assert_eq!(by[&1], [-7, -2]);
+    assert_eq!(captured(items.clone(), 0, state())[&3], [-7, 0]);
+    let mut calls = 0;
+    let twice_by = twice(items.into_iter(), |v| { calls += 1; sign(v) }, state());
+    assert_eq!(twice_by, by);
+    assert_eq!(calls, 10);
     assert_eq!(special(vec![Parity(1), Parity(3)], state())[&Parity(5)], 2);
     drop(custom(vec![4, 4], Builder));
     assert!(EVENTS.swap(0, Ordering::SeqCst) > 0);
@@ -145,6 +170,18 @@ test "count LABEL" {
 }
 """
 
+PROJECT = """
+test "project LABEL" {
+    let data: Vec<i32> = [3, -7, 0, -2, 2]
+    let result = FUNCTION(move data, sign, Ext_std__hash__RandomState { k0: 1, k1: 2 })
+    assert result.len() == 2
+    let a = (try result.get(0u32)).ok().unwrap_or([])
+    let b = (try result.get(1u32)).ok().unwrap_or([])
+    assert a.len() == 3 && a[0] == 3 && a[1] == 0 && a[2] == 2
+    assert b.len() == 2 && b[0] == -7 && b[1] == -2
+}
+"""
+
 
 @unittest.skipUnless(shutil.which("blood"), "requires Blood")
 class EntryFoldTest(unittest.TestCase):
@@ -164,15 +201,16 @@ class EntryFoldTest(unittest.TestCase):
             )
             report = json.loads((out / "translation.json").read_text())
             todos = {f["name"]: f["todo"] for f in report["functions"]}
-            for name in ("special", "guarded", "custom", "observed", "effect"):
+            for name in ("special", "guarded", "custom", "observed", "effect", "captured", "twice"):
                 self.assertTrue(todos[name], name)
-            for name in ("gather", "forward", "tally", "grouped", "counted"):
+            for name in ("gather", "forward", "tally", "grouped", "counted", "classify", "classified"):
                 self.assertIsNone(todos[name], todos)
             port = out / "port.blood"
             text = port.read_text()
             for generic, case, names in [
                 ("gather", GROUP, ["gather", "forward", "grouped"]),
                 ("tally", COUNT, ["tally", "counted"]),
+                ("classify", PROJECT, ["classify", "classified"]),
             ]:
                 instances = re.findall(rf"^pub fn ({generic}__\w+)\(", text, re.MULTILINE)
                 self.assertEqual(len(instances), 1, instances)
@@ -186,4 +224,4 @@ class EntryFoldTest(unittest.TestCase):
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             )
             self.assertEqual(run.returncode, 0, run.stdout)
-            self.assertIn("executed=7 passed=7 failed=0 skipped=0 refused=0", run.stdout)
+            self.assertIn("executed=10 passed=10 failed=0 skipped=0 refused=0", run.stdout)

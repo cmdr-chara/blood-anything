@@ -8,6 +8,7 @@ use rustc_span::sym;
 enum Update {
     Increment,
     Push,
+    PushBy,
 }
 
 pub(crate) struct EntryFold {
@@ -22,7 +23,7 @@ impl EntryFold {
     fn payload(&self) -> String {
         match self.update {
             Update::Increment => self.value.clone(),
-            Update::Push => format!("Vec<{}>", self.value),
+            Update::Push | Update::PushBy => format!("Vec<{}>", self.value),
         }
     }
 
@@ -30,13 +31,20 @@ impl EntryFold {
         let item = match self.update {
             Update::Increment => self.key.clone(),
             Update::Push => format!("({}, {})", self.key, self.value),
+            Update::PushBy => self.value.clone(),
         };
         function.generics = self.generics.clone();
-        function.params = vec![
-            ("items".into(), format!("Vec<{item}>")),
-            ("state".into(), self.state.clone()),
-        ];
-        function.owned.extend([0, 1]);
+        function
+            .params
+            .push(("items".into(), format!("Vec<{item}>")));
+        if matches!(self.update, Update::PushBy) {
+            function.params.push((
+                "project".into(),
+                format!("fn({}) -> {}", self.value, self.key),
+            ));
+        }
+        function.owned.extend([0, function.params.len()]);
+        function.params.push(("state".into(), self.state.clone()));
         function.output = format!("Map<{}, {}>", self.key, self.payload());
     }
 
@@ -49,13 +57,19 @@ impl EntryFold {
         result.insert(move item, count + 1{0})",
                 self.value
             ),
-            Update::Push => format!(
-                "let key = item.0
+            Update::Push | Update::PushBy => {
+                let (key, value) = match self.update {
+                    Update::PushBy => ("project(item)", "item"),
+                    _ => ("item.0", "item.1"),
+                };
+                format!(
+                    "let key = {key}
         let group: Vec<{}> = result.remove(key).unwrap_or([])
-        group.push(move item.1)
+        group.push(move {value})
         result.insert(move key, move group)",
-                self.value
-            ),
+                    self.value
+                )
+            }
         };
         format!(
             "{{
@@ -79,7 +93,7 @@ pub(super) fn prove<'tcx>(
     sig: ty::FnSig<'tcx>,
 ) -> Option<EntryFold> {
     let tcx = types.tcx;
-    let &[source, state] = sig.inputs() else {
+    let &[source, ref callbacks @ .., state] = sig.inputs() else {
         return None;
     };
     let ty::Adt(map, args) = sig.output().kind() else {
@@ -142,15 +156,36 @@ pub(super) fn prove<'tcx>(
         Update::Increment if item == k && payload == tcx.types.usize => {
             types.blood(payload).ok()?
         }
-        Update::Push => {
+        Update::Push | Update::PushBy => {
             let ty::Adt(vec, args) = payload.kind() else {
                 return None;
             };
+            if !tcx.is_diagnostic_item(sym::Vec, vec.did()) || !types.global_allocator(args) {
+                return None;
+            }
             let value = args.type_at(0);
-            if !tcx.is_diagnostic_item(sym::Vec, vec.did())
-                || !types.global_allocator(args)
-                || item != Ty::new_tup(tcx, &[k, value])
-            {
+            let expected = if matches!(update, Update::PushBy) {
+                // A function pointer has no captured state to clone or drop.
+                // Reject closure substitutions before adapting the call ABI.
+                let &[f] = callbacks else { return None };
+                match f.kind() {
+                    ty::Param(_) if generic && ![source, state, k, value].contains(&f) => (),
+                    ty::FnPtr(..) if !generic => {
+                        let sig = tcx.instantiate_bound_regions_with_erased(f.fn_sig(tcx));
+                        if sig.output() != k
+                            || !matches!(sig.inputs(), [arg]
+                            if matches!(arg.kind(), ty::Ref(_, v, hir::Mutability::Not) if *v == value))
+                        {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+                value
+            } else {
+                Ty::new_tup(tcx, &[k, value])
+            };
+            if item != expected {
                 return None;
             }
             if value == k {
@@ -204,7 +239,7 @@ fn by_value(pattern: &hir::Pat<'_>) -> Option<hir::HirId> {
 fn reduction(tcx: TyCtxt<'_>, id: DefId, map: DefId, forward: bool) -> Option<Update> {
     let body = tcx.hir_body_owned_by(id.as_local()?);
     let check = tcx.typeck(id.as_local()?);
-    let [source, state] = body.params else {
+    let [source, callbacks @ .., state] = body.params else {
         return None;
     };
     let source = by_value(source.pat)?;
@@ -212,19 +247,36 @@ fn reduction(tcx: TyCtxt<'_>, id: DefId, map: DefId, forward: bool) -> Option<Up
     let local = |e| local_path_binding(check, e);
     // Inline an identity forwarding call only for a statically resolved free
     // function. A trait default method may have an overriding implementation.
-    if forward
-        && let Some(tail) = direct_tail(body.value)
-        && let E::Call(fun, [items, builder]) = tail.kind
+    if let Some(tail) = direct_tail(body.value)
+        && let E::Call(fun, args) = tail.kind
         && matches!(fun.kind, E::Path(_))
         && let ty::FnDef(target, _) = *check.expr_ty(fun).kind()
         && tcx.def_kind(target) == DefKind::Fn
         && target.is_local()
-        && local(items) == Some(source)
-        && local(builder) == Some(state)
-        && check.expr_adjustments(items).is_empty()
-        && check.expr_adjustments(builder).is_empty()
     {
-        return reduction(tcx, target, map, false);
+        if forward
+            && args.len() == body.params.len()
+            && args.iter().zip(body.params).all(|(arg, param)| {
+                by_value(param.pat).is_some_and(|id| local(arg) == Some(id))
+                    && check.expr_adjustments(arg).is_empty()
+            })
+        {
+            return reduction(tcx, target, map, false);
+        }
+        let [callback] = callbacks else { return None };
+        let [mapped, builder] = args else { return None };
+        if local(builder) != Some(state)
+            || !check.expr_adjustments(builder).is_empty()
+            || !check.expr_adjustments(mapped).is_empty()
+            || !projected_pairs(tcx, check, mapped, source, by_value(callback.pat)?)
+            || !matches!(reduction(tcx, target, map, false)?, Update::Push)
+        {
+            return None;
+        }
+        return Some(Update::PushBy);
+    }
+    if !callbacks.is_empty() {
+        return None;
     }
     let E::Block(block, _) = body.value.kind else {
         return None;
@@ -324,4 +376,67 @@ fn reduction(tcx: TyCtxt<'_>, id: DefId, map: DefId, forward: bool) -> Option<Up
     ) && local(receiver) == Some(result)
         && local(index) == Some(key))
     .then_some(update)
+}
+
+// Fuse Iterator::map only when the closure borrows the current element for
+// exactly one callback, then forwards that same element into the entry.
+fn projected_pairs<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    mapped: &Expr<'tcx>,
+    source: hir::HirId,
+    callback: hir::HirId,
+) -> bool {
+    let E::MethodCall(_, iter, [step], _) = mapped.kind else {
+        return false;
+    };
+    let Some(method) = check.type_dependent_def_id(mapped.hir_id) else {
+        return false;
+    };
+    if !tcx
+        .trait_of_assoc(method)
+        .is_some_and(|tr| tcx.is_lang_item(tr, crate::LangItem::Iterator))
+        || tcx.item_name(method).as_str() != "map"
+        || local_path_binding(check, iter) != Some(source)
+        || !check.expr_adjustments(iter).is_empty()
+    {
+        return false;
+    }
+    let E::Closure(closure) = step.kind else {
+        return false;
+    };
+    let body = tcx.hir_body(closure.body);
+    let [param] = body.params else { return false };
+    let Some(item) = by_value(param.pat) else {
+        return false;
+    };
+    let E::Tup([key, value]) = strip_trivial_hir(body.value).kind else {
+        return false;
+    };
+    let E::Call(project, [arg]) = key.kind else {
+        return false;
+    };
+    let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, borrowed) = arg.kind else {
+        return false;
+    };
+    use ty::adjustment::{Adjust, DerefAdjustKind};
+    let shared_reborrow = match check.expr_adjustments(arg) {
+        [] => true,
+        [deref, borrow] => {
+            matches!(deref.kind, Adjust::Deref(DerefAdjustKind::Builtin))
+                && matches!(borrow.kind, Adjust::Borrow(_))
+                && borrow.target == check.expr_ty(arg)
+        }
+        _ => false,
+    };
+    local_path_binding(check, project) == Some(callback)
+        && local_path_binding(check, borrowed) == Some(item)
+        && local_path_binding(check, value) == Some(item)
+        && check.expr_adjustments(value).is_empty()
+        && shared_reborrow
+        && check
+            .type_dependent_def_id(key.hir_id)
+            .and_then(|method| tcx.trait_of_assoc(method))
+            .and_then(|tr| tcx.fn_trait_kind_from_def_id(tr))
+            .is_some_and(|kind| matches!(kind, ty::ClosureKind::Fn | ty::ClosureKind::FnMut))
 }
