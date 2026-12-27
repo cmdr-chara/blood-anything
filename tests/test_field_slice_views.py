@@ -21,6 +21,21 @@ impl<B> Rows<B> {
     }
     pub fn slice<T>(&self) -> &[T] where B: AsRef<[T]> { self.data.as_ref() }
     pub fn slice_mut<T>(&mut self) -> &mut [T] where B: AsMut<[T]> { self.data.as_mut() }
+    pub fn limit(&self) -> Option<usize> {
+        if self.length > 10 { None } else { Some(self.length as usize) }
+    }
+    pub fn prefix<T>(&self) -> Option<&[T]> where B: AsRef<[T]> {
+        let n = self.limit()?;
+        let part = self.data.as_ref();
+        if part.len() < n { return None; }
+        Some(&part[..n])
+    }
+    pub fn prefix_mut<T>(&mut self) -> Option<&mut [T]> where B: AsMut<[T]> {
+        let n = self.limit()?;
+        let part = self.data.as_mut();
+        if part.len() < n { return None; }
+        Some(&mut part[..n])
+    }
     pub fn offset(&mut self, pos: usize) -> Option<usize> {
         self.length += 1;
         if pos < self.length as usize { Some(pos) } else { None }
@@ -36,6 +51,17 @@ pub fn run(rows: &mut Rows<Vec<u32>>, x: u32) -> u32 {
     let r = rows.lend();
     r.data[0] = x;
     rows.read().data[0]
+}
+pub fn apply(rows: &mut Rows<Vec<u32>>, value: u32) -> usize {
+    if let Some(part) = rows.prefix_mut() {
+        if !part.is_empty() { part[0] = value; }
+    }
+    if let Some(part) = rows.prefix() { part.len() } else { 99 }
+}
+pub fn bounded(n: u32) -> u32 {
+    let mut rows = Rows { data: vec![3u32, 7], length: n };
+    let size = apply(&mut rows, 13);
+    size as u32 * 100 + rows.data[0] + rows.data[1]
 }
 pub fn raw(rows: &mut Rows<Vec<u32>>, x: u32) -> u32 {
     rows.slice_mut()[0] = x;
@@ -57,6 +83,9 @@ impl AsMut<[u32]> for Other {
     }
 }
 pub fn opaque(rows: &mut Rows<Other>) { rows.lend().data[0] = 9; }
+pub fn indirect(rows: &mut Rows<Other>) {
+    if let Some(part) = rows.prefix_mut() { part[0] = 10; }
+}
 pub fn unknown<B: AsMut<[u32]>>(rows: &mut Rows<B>) { rows.slice_mut()[0] = 10; }
 pub fn replace<E>(rows: &mut Rows<Vec<E>>, pos: usize, value: E) {
     if let Some(p) = rows.cell(pos) { *p = value; }
@@ -132,6 +161,24 @@ test "views keep the original storage" {
     assert rows.data[1] == 13
     let empty = Rows<Vec<u32>> { data: [], length: 0u32 }
     assert Rows_B__lend<u32>(mut empty).data.len() == 0
+    assert apply(mut empty, 3) == 0
+    let short = Rows<Vec<u32>> { data: [1u32, 2u32], length: 1u32 }
+    if Rows_B__prefix_mut<u32>(mut short) is .Some(part) { part[0] = 3u32 }
+    if Rows_B__prefix<u32>(short) is .Some(read_part) {
+        assert read_part.len() == 1
+        assert read_part[0] == 3
+    } else { assert false }
+    if Rows_B__prefix_mut__std__vec__Vec_u32__u32(mut short) is .Some(segment) { segment[0] = 5u32 }
+    if Rows_B__prefix__std__vec__Vec_u32__u32(short) is .Some(prefix) {
+        assert prefix[0] == 5
+    } else { assert false }
+    assert apply(mut short, 9) == 1
+    assert short.data[0] == 9
+    assert short.data[1] == 2
+    assert bounded(0) == 10
+    assert bounded(2) == 220
+    assert bounded(3) == 9910
+    assert bounded(11) == 9910
     if Rows_B__cell<u32>(mut rows, 1u64) is .Some(cell) { cell[0] = 42u32 }
     assert rows.data[1] == 42
     if Rows_B__cell__std__vec__Vec_u32__u32(mut rows, 0u64) is .Some(item) { item[0] = 47u32 }
@@ -171,6 +218,18 @@ test "overlapping mutable loans" {
 }
 """
 
+OPTION_CONFLICT = r"""namespace baport
+
+test "optional view precludes a second loan" {
+    let rows = Rows<Vec<u32>> { data: [1u32, 2u32], length: 2u32 }
+    if Rows_B__prefix_mut<u32>(mut rows) is .Some(first) {
+        let second = Rows_B__slice_mut<u32>(mut rows)
+        first[0] = 7
+        second[1] = 9
+    }
+}
+"""
+
 
 @unittest.skipUnless(shutil.which("blood") and shutil.which("rustup"), "requires Blood and rustup")
 class FieldSliceViews(unittest.TestCase):
@@ -184,10 +243,11 @@ class FieldSliceViews(unittest.TestCase):
             subprocess.run([*CLI, source, port, "--verify", "--edges", "--count", "128"],
                            check=True, env=env, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
-            self.assertEqual({"compare", "update"}, set(report["verified_symbols"]))
+            self.assertEqual({"compare", "update", "bounded"}, set(report["verified_symbols"]))
             blocked = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
             self.assertEqual(blocked, {
                 "opaque": "unproven slice container",
+                "indirect": "unproven slice container",
                 "unknown": "unproven slice container",
                 "Rows_B__restricted": "escaping borrow",
             })
@@ -208,8 +268,9 @@ class FieldSliceViews(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertIn("executed=1 passed=1", result.stdout)
 
-            direct.write_text(CONFLICT)
-            result = subprocess.run(command, cwd=port, env=env, text=True,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            self.assertNotEqual(result.returncode, 0, result.stdout)
-            self.assertIn("live_view", result.stdout)
+            for conflict in (CONFLICT, OPTION_CONFLICT):
+                direct.write_text(conflict)
+                result = subprocess.run(command, cwd=port, env=env, text=True,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("live_view", result.stdout)

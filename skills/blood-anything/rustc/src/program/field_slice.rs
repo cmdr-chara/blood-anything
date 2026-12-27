@@ -94,6 +94,93 @@ fn lookup_source<'tcx>(
         .then_some(source)
 }
 
+// Trace Some(&[mut] local[range]) to a single immutable binding of
+// the slice reference. Leave the actual range and guards to lowering.
+fn optional_slice_source<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    block: &'tcx hir::Block<'tcx>,
+) -> Option<&'tcx hir::Expr<'tcx>> {
+    use hir::ExprKind as E;
+    use hir::intravisit::Visitor;
+    struct Exits<'a, 'tcx> {
+        tcx: TyCtxt<'tcx>,
+        check: &'a TypeckResults<'tcx>,
+        other: bool,
+    }
+    impl<'tcx> Visitor<'tcx> for Exits<'_, 'tcx> {
+        fn visit_expr(&mut self, e: &'tcx hir::Expr<'tcx>) {
+            match e.kind {
+                E::Ret(Some(value)) => self.other |= !loan_option_none(self.tcx, self.check, value),
+                E::Match(head, _, hir::MatchSource::TryDesugar(_)) => {
+                    // The ordinary Option ? path returns only None.
+                    let E::Call(_, [operand]) = head.kind else {
+                        self.other = true;
+                        return;
+                    };
+                    self.other |= !self.check.expr_ty(operand).ty_adt_def().is_some_and(|def| {
+                        self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                    });
+                    self.visit_expr(operand);
+                }
+                _ => hir::intravisit::walk_expr(self, e),
+            }
+        }
+    }
+    let E::Call(fun, [arg]) = block.expr?.kind else {
+        return None;
+    };
+    let E::Path(ref path) = fun.kind else {
+        return None;
+    };
+    let Res::Def(DefKind::Ctor(..), ctor) = check.qpath_res(path, fun.hir_id) else {
+        return None;
+    };
+    if !tcx.is_lang_item(tcx.parent(ctor), crate::LangItem::OptionSome) {
+        return None;
+    }
+    let E::AddrOf(hir::BorrowKind::Ref, _, place) = arg.kind else {
+        return None;
+    };
+    let E::Index(base, range, _) = place.kind else {
+        return None;
+    };
+    let def = check.expr_ty(range).ty_adt_def()?;
+    if ![
+        crate::LangItem::Range,
+        crate::LangItem::RangeTo,
+        crate::LangItem::RangeFrom,
+    ]
+    .iter()
+    .any(|&item| tcx.is_lang_item(def.did(), item))
+    {
+        return None;
+    }
+    let local = loan_path_local(check, base)?;
+    let mut exits = Exits {
+        tcx,
+        check,
+        other: false,
+    };
+    exits.visit_block(block);
+    if exits.other {
+        return None;
+    }
+    block.stmts.iter().find_map(|stmt| {
+        let hir::StmtKind::Let(binding) = stmt.kind else {
+            return None;
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = binding.pat.kind else {
+            return None;
+        };
+        let init = binding.init?;
+        (local == key
+            && check.expr_ty(init) == check.expr_ty(base)
+            && check.expr_ty(base).peel_refs().is_slice())
+        .then_some(init)
+    })
+}
+
 // Recheck the bounds after replacing the container. A user-defined
 // restriction on B, or a different Deref::Target, may exclude Vec<E>.
 fn valid_substitution<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, args: ty::GenericArgsRef<'tcx>) -> bool {
@@ -154,24 +241,34 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
     let check = tcx.typeck_body(body.id());
     // Metadata can be computed before the borrow. Keep its evaluation
     // in the ordinary statements path, with no competing live lender.
-    for stmt in block.stmts {
+    let metadata = |stmt: &hir::Stmt<'tcx>| {
         let hir::StmtKind::Let(local) = stmt.kind else {
-            return None;
+            return false;
         };
-        let value = local.init?;
-        if local.els.is_some()
-            || !matches!(value.kind, E::MethodCall(_, base, [], _)
+        let Some(value) = local.init else {
+            return false;
+        };
+        local.els.is_none()
+            && matches!(value.kind, E::MethodCall(_, base, [], _)
             if loan_path_local(check, base) == Some(binding))
-            || !types.cloneable_data(check.expr_ty(value))
-            || !tcx.type_is_copy_modulo_regions(
+            && types.cloneable_data(check.expr_ty(value))
+            && tcx.type_is_copy_modulo_regions(
                 ty::TypingEnv::post_analysis(tcx, id),
                 check.expr_ty(value),
             )
-        {
-            return None;
-        }
-    }
+    };
     let (view, expr, result) = match *sig.output().kind() {
+        ty::Adt(def, args)
+            if tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                && args.type_at(0).peel_refs().is_slice() =>
+        {
+            (
+                args.type_at(0),
+                optional_slice_source(tcx, check, block)?,
+                ViewResult::Slice,
+            )
+        }
+        _ if !block.stmts.iter().all(metadata) => return None,
         ty::Ref(..) => (sig.output(), tail, ViewResult::Slice),
         ty::Adt(def, args)
             if tcx.is_lang_item(def.did(), crate::LangItem::Option)
