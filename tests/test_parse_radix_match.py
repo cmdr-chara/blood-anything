@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -47,31 +48,28 @@ pub fn error_payload(input: &str) -> u64 {
 }
 '''
 
-BEHAVIOR = '''namespace baport
+MATCH_CASES = [
+    ("ff", 16),
+    ("FF", 16),
+    ("+10", 16),
+    ("-10", 16),
+    ("", 16),
+    ("xyz", 16),
+    ("18446744073709551615", 10),
+    ("18446744073709551616", 10),
+    ("777", 8),
+    ("8", 8),
+    ("zz", 36),
+    ("ZZ", 36),
+    ("10", 2),
+    ("2", 2),
+]
+IFLET_CASES = ["ff", "FF", "+7f", "100", "7f", "", "g0"]
+TRAP_RADICES = [1, 37]
 
-test "direct radix parse match" {
-    match (try radix_match("ff", 16)) {
-        .Ok(x) => { assert x == 255u64 },
-        _ => { assert false }
-    }
-    match (try radix_match("xyz", 16)) {
-        .Err(e) => { assert e.value == "bad radix digits" },
-        _ => { assert false }
-    }
-    match (try radix_match("18446744073709551616", 10)) {
-        .Err(e) => { assert e.value == "bad radix digits" },
-        _ => { assert false }
-    }
-    match (try radix_match("zz", 36)) {
-        .Ok(x) => { assert x == 1295u64 },
-        _ => { assert false }
-    }
-    assert radix_effects() == (12u64, 255u64)
-    assert radix_iflet("ff") == 1255u64
-    assert radix_iflet("100") == 0u64
-    assert radix_iflet("7f") == 1127u64
-}
-'''
+
+def quoted(text):
+    return json.dumps(text, ensure_ascii=False)
 
 
 class ParseRadixMatch(unittest.TestCase):
@@ -81,7 +79,10 @@ class ParseRadixMatch(unittest.TestCase):
             source = root / "lib.rs"
             port = root / "port"
             source.write_text(SOURCE)
-            subprocess.run([*CLI, source, port], check=True)
+            translated = subprocess.run(
+                [*CLI, source, port], capture_output=True, text=True
+            )
+            self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {f["name"]: f for f in report["functions"]}
             for name in ["radix_match", "radix_effects", "radix_iflet"]:
@@ -106,15 +107,23 @@ class ParseRadixMatch(unittest.TestCase):
             runner.write_text(r'''
 fn main() {
     for (s, r) in [
-        ("ff", 16), ("FF", 16), ("+10", 16), ("", 16), ("xyz", 16),
+        ("ff", 16), ("FF", 16), ("+10", 16), ("-10", 16), ("", 16), ("xyz", 16),
         ("18446744073709551615", 10), ("18446744073709551616", 10),
-        ("777", 8), ("8", 8), ("zz", 36),
+        ("777", 8), ("8", 8), ("zz", 36), ("ZZ", 36), ("10", 2), ("2", 2),
     ] {
-        println!("{:?}", sample::radix_match(s, r));
+        match sample::radix_match(s, r) {
+            Ok(value) => println!("M:O{}", value),
+            Err(error) => println!("M:E{}", error),
+        }
     }
-    println!("{:?}", sample::radix_effects());
-    for s in ["ff", "100", "7f", ""] {
-        println!("{}", sample::radix_iflet(s));
+    let (calls, value) = sample::radix_effects();
+    println!("C:{}:{}", calls, value);
+    for s in ["ff", "FF", "+7f", "100", "7f", "", "g0"] {
+        println!("I:{}", sample::radix_iflet(s));
+    }
+    for radix in [1, 37] {
+        let result = std::panic::catch_unwind(|| sample::radix_match("0", radix));
+        println!("T:{}:{}", radix, if result.is_err() { "TRAP" } else { "NO_TRAP" });
     }
 }
 ''')
@@ -130,29 +139,65 @@ fn main() {
                 ],
                 check=True,
             )
-            oracle = subprocess.check_output([root / "runner"], text=True).splitlines()
+            oracle_run = subprocess.run(
+                [root / "runner"], capture_output=True, text=True
+            )
+            self.assertEqual(oracle_run.returncode, 0, oracle_run.stderr)
+            oracle = oracle_run.stdout.splitlines()
             self.assertEqual(
-                oracle,
-                [
-                    'Ok(255)',
-                    'Ok(255)',
-                    'Ok(16)',
-                    'Err("bad radix digits")',
-                    'Err("bad radix digits")',
-                    'Ok(18446744073709551615)',
-                    'Err("bad radix digits")',
-                    'Ok(511)',
-                    'Err("bad radix digits")',
-                    'Ok(1295)',
-                    '(12, 255)',
-                    '1255',
-                    '0',
-                    '1127',
-                    '0',
-                ],
+                len(oracle), len(MATCH_CASES) + 1 + len(IFLET_CASES) + len(TRAP_RADICES)
             )
 
-            (port / "radix_behavior.blood").write_text(BEHAVIOR)
+            lines = ['namespace baport', '', 'test "direct radix parse match" {']
+            cursor = 0
+            for text, radix in MATCH_CASES:
+                expected = oracle[cursor]
+                call = f"radix_match({quoted(text)}, {radix})"
+                if expected.startswith("M:O"):
+                    value = int(expected[3:])
+                    lines.append(
+                        f"    assert match (try {call}) {{ .Ok(v) => v == {value}u64, .Err(_) => false }}"
+                    )
+                else:
+                    self.assertTrue(expected.startswith("M:E"), expected)
+                    message = expected[3:]
+                    lines.append(
+                        f"    assert match (try {call}) {{ .Ok(_) => false, .Err(e) => e.value == {quoted(message)} }}"
+                    )
+                cursor += 1
+
+            counter_line = oracle[cursor]
+            cursor += 1
+            counter_match = re.fullmatch(r"C:(\d+):(\d+)", counter_line)
+            self.assertIsNotNone(counter_match, counter_line)
+            calls, parsed = map(int, counter_match.groups())
+            lines.append(f"    assert radix_effects() == ({calls}u64, {parsed}u64)")
+
+            for text in IFLET_CASES:
+                expected = oracle[cursor]
+                cursor += 1
+                self.assertTrue(expected.startswith("I:"), expected)
+                value = int(expected[2:])
+                lines.append(f"    assert radix_iflet({quoted(text)}) == {value}u64")
+            lines.append("}")
+            (port / "radix_behavior_test.blood").write_text("\n".join(lines) + "\n")
+
+            trap_lines = ["namespace baport", ""]
+            for radix in TRAP_RADICES:
+                expected = oracle[cursor]
+                cursor += 1
+                self.assertEqual(expected, f"T:{radix}:TRAP")
+                trap_lines.extend(
+                    [
+                        f'test "radix {radix} traps" {{',
+                        f'    let _ = try radix_match("0", {radix})',
+                        "}",
+                        "",
+                    ]
+                )
+            self.assertEqual(cursor, len(oracle))
+            (port / "radix_traps_test.blood").write_text("\n".join(trap_lines))
+
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check-db"],
@@ -162,16 +207,54 @@ fn main() {
                 text=True,
             )
             self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
-            self.assertTrue(json.loads(checked.stdout)["ok"])
+            check_report = json.loads(checked.stdout)
+            self.assertIs(check_report["ok"], True)
+            self.assertEqual(check_report["diagnostics"], [])
+
             tested = subprocess.run(
-                ["blood", "test", "--engine", "native", "--db", root / "test-db"],
+                [
+                    "blood",
+                    "test",
+                    "direct radix parse match",
+                    "--engine",
+                    "native",
+                    "--db",
+                    root / "test-db",
+                ],
                 cwd=port,
                 env=env,
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
-            self.assertIn("executed=1 passed=1", tested.stdout)
+            counts = {
+                key: int(value)
+                for key, value in re.findall(r"(\w+)=(\d+)", tested.stdout)
+            }
+            self.assertEqual(counts.get("picked"), 1, tested.stdout)
+            self.assertEqual(counts.get("executed"), 1, tested.stdout)
+            self.assertEqual(counts.get("passed"), 1, tested.stdout)
+            self.assertEqual(counts.get("failed"), 0, tested.stdout)
+            self.assertEqual(counts.get("refused"), 0, tested.stdout)
+
+            for radix in TRAP_RADICES:
+                trapped = subprocess.run(
+                    [
+                        "blood",
+                        "test",
+                        f"radix {radix} traps",
+                        "--engine",
+                        "native",
+                        "--db",
+                        root / f"trap-{radix}.db",
+                    ],
+                    cwd=port,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(trapped.returncode, 0, trapped.stdout + trapped.stderr)
+                self.assertIn("blood trap:", trapped.stdout + trapped.stderr)
 
 
 if __name__ == "__main__":
