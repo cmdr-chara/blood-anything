@@ -5800,6 +5800,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             }
             ty::Adt(def, _) => {
                 Some(def.did()) == self.tcx.lang_items().ordering_enum()
+                    // PhantomData is a zero-sized marker with no payload,
+                    // ownership, or drop effect for any type parameter.
+                    || self.tcx.is_lang_item(def.did(), crate::LangItem::PhantomData)
                     || self.program.types.integer_range(ty)
             }
             ty::Param(_) | ty::Alias(..) => self.program.types.is_copy(ty),
