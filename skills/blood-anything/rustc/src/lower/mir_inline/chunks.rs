@@ -35,11 +35,13 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             args,
             depth,
             aliases: Default::default(),
+            alias_shapes: Default::default(),
             closures: Default::default(),
             closure_refs: Default::default(),
             machine: false,
             has_bounds_check: false,
             fmt_tail: false,
+            mutable_view_declarations: Vec::new(),
         })
     }
 

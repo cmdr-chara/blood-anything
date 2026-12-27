@@ -115,6 +115,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             args,
             depth: 0,
             aliases: RefCell::default(),
+            alias_shapes: RefCell::default(),
             closures: RefCell::default(),
             closure_refs: RefCell::default(),
             // All non-Copy values here are indices. A MIR move transfers the
@@ -122,6 +123,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             machine: false,
             has_bounds_check: false,
             fmt_tail: false,
+            mutable_view_declarations: Vec::new(),
         };
         let rendered = machine.lower.ty(payload)?;
         let zero = machine.machine_zero(payload)?;

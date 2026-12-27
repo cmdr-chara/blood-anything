@@ -301,11 +301,13 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             args: instance.args,
             depth: self.depth + 1,
             aliases: std::cell::RefCell::new(HashMap::new()),
+            alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
             has_bounds_check: false,
             fmt_tail: true,
+            mutable_view_declarations: Vec::new(),
         };
         let receiver_ty = inline.local_ty(mir::Local::from_usize(1));
         let formatter_ty = inline.local_ty(mir::Local::from_usize(2));
