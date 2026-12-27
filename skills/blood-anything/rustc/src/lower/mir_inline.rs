@@ -44,6 +44,9 @@ enum MirShape<'tcx> {
     // The text is a stable assignable place behind a mutable reference, not
     // a copy of the referenced value.
     MutablePlace,
+    // A scalar owned by one closure environment, stored outside the machine
+    // loop so repeated calls read the value written by the preceding call.
+    ScalarCapture,
     Closure(
         rustc_span::def_id::DefId,
         ty::GenericArgsRef<'tcx>,
@@ -1101,6 +1104,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     MirShape::ScalarConst(_)
                     | MirShape::ScalarRange { .. }
                     | MirShape::Plain
+                    | MirShape::ScalarCapture
                     | MirShape::MutablePlace => {
                         let access = if self.lower.program.types.integer_range(value.ty) {
                             format!("({}).{}", value.text, field.as_usize())
@@ -3547,6 +3551,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 .cloned()
                 .ok_or_else(|| format!("uninitialized mir local _{}", place.local.as_usize()))?
         };
+        if let [mir::PlaceElem::Deref, mir::PlaceElem::Field(field, field_ty)] =
+            place.projection.as_slice()
+            && let ty::Ref(_, inner, hir::Mutability::Mut) = base.ty.kind()
+            && matches!(inner.kind(), ty::Closure(..))
+            && let MirShape::Adt { fields, .. } = &base.shape
+            && let Some(capture) = fields.get(field.as_usize())
+            && matches!(capture.shape, MirShape::ScalarCapture)
+            && capture.ty == self.instantiate_ty(*field_ty)
+        {
+            return Ok(capture.text.clone());
+        }
         let mut text = base.text;
         let mut ty = base.ty;
         for elem in place.projection {
@@ -4180,6 +4195,13 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                     .collect()
                             }
                         };
+                        // An opaque destination is a deferred expression. A
+                        // call that uses capture storage must run exactly here.
+                        if captures.iter().any(|c| matches!(c.shape, MirShape::ScalarCapture))
+                            && !env.contains_key(&destination.local)
+                        {
+                            return Err("deferred captured closure call".into());
+                        }
                         let applied = self.eval_closure_call(
                             closure_id,
                             closure_args,
@@ -4546,10 +4568,18 @@ else "
                 call_args.len()
             ));
         }
-        if self.closure_mutates_captures(body) {
+        if self.closure_mutates_captures(body)
+            && (captures.is_empty()
+                || !captures.iter().all(|capture| matches!(capture.shape, MirShape::ScalarCapture)))
+        {
             return Err("machine closure mutates captures".into());
         }
-        let env_ty = self.instantiate_ty(body.local_decls[mir::Local::from_usize(1)].ty);
+        let raw_env = body.local_decls[mir::Local::from_usize(1)].ty;
+        let env_ty = self.normalize_ty(
+            ty::EarlyBinder::bind(self.tcx(), raw_env)
+                .instantiate(self.tcx(), closure_args)
+                .skip_normalization(),
+        );
         let mut env: HashMap<mir::Local, MirValue<'tcx>> = HashMap::new();
         let mut nested_closure_inputs = Vec::new();
         let mut nested_mutable_inputs = Vec::new();
@@ -4586,7 +4616,7 @@ else "
                 nested_closure_inputs.push((local, id, args, captures));
                 continue;
             }
-            let name = format!("baMa{}x{}", self.depth, local.as_usize());
+            let name = format!("baMa{}x{}", self.depth + 1, local.as_usize());
             let rendered = self.machine_local_type(input_ty)?;
             let input_text = if input.ty == input_ty {
                 input.text
@@ -5770,6 +5800,78 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(block(&lines)))
     }
 
+    // A closure may implement Copy even when it mutates its own fields.
+    // Do not share capture storage between independently copied values.
+    fn borrowed_closure_arg(body: &mir::Body<'tcx>, arg: mir::Local) -> bool {
+        use mir::visit::{PlaceContext, Visitor};
+        struct Uses {
+            arg: mir::Local,
+            borrowed_only: bool,
+        }
+        impl<'tcx> Visitor<'tcx> for Uses {
+            fn visit_local(&mut self, local: mir::Local, context: PlaceContext, _: mir::Location) {
+                if local == self.arg && !matches!(context, PlaceContext::NonUse(_)) {
+                    self.borrowed_only &= context.is_borrow() || context.is_drop();
+                }
+            }
+        }
+        let mut uses = Uses {
+            arg,
+            borrowed_only: true,
+        };
+        uses.visit_body(body);
+        uses.borrowed_only
+    }
+
+    // Capture whole scalar locals at the argument's evaluation point. rustc
+    // orders closure_captures like the fields of the MIR environment. Even a
+    // Copy closure can have FnMut state, which needs separate storage.
+    fn mir_closure_input(&self, arg: &'tcx Expr<'tcx>) -> Option<(MirShape<'tcx>, Vec<String>)> {
+        let E::Closure(closure) = arg.kind else {
+            return None;
+        };
+        let input = self.check.expr_ty(arg);
+        if input != self.check.expr_ty_adjusted(arg) || !self.check.expr_adjustments(arg).is_empty()
+        {
+            return None;
+        }
+        let ty::Closure(id, args) = *input.kind() else {
+            return None;
+        };
+        let upvars = args.as_closure().upvar_tys();
+        let places = self.tcx.closure_captures(closure.def_id);
+        if places.len() != upvars.len() {
+            return None;
+        }
+        let mut setup = Vec::new();
+        let mut captures = Vec::new();
+        for (index, (capture, ty)) in places.iter().zip(upvars.iter()).enumerate() {
+            if !matches!(capture.info.capture_kind, ty::UpvarCapture::ByValue)
+                || !capture.place.projections.is_empty()
+                || self.check.instantiate(capture.place.base_ty) != ty
+                || !(ty.is_numeric() || ty.is_bool() || ty.is_char())
+                || wide_int(ty)
+            {
+                return None;
+            }
+            let key = capture.get_root_variable();
+            let source = self
+                .bindings
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| self.local_name(key));
+            let text =
+                self.unique_local(format!("baMirCap{}_{index}", arg.hir_id.local_id.as_u32()));
+            setup.push(format!("let {text}: {} = {source}", self.ty(ty).ok()?));
+            captures.push(MirValue {
+                text,
+                ty,
+                shape: MirShape::ScalarCapture,
+            });
+        }
+        Some((MirShape::Closure(id, args, captures), setup))
+    }
+
     // Inline a small acyclic dependency body from MIR. This is deliberately a
     // value-level compiler for pure control flow: effects are only accepted
     // through explicitly understood standard operations. Anything else stays
@@ -5862,32 +5964,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                 (adjusted, None)
             })
             .collect();
-        let closure_inputs: Vec<Option<(rustc_span::def_id::DefId, ty::GenericArgsRef<'tcx>)>> =
-            hir_args
-                .iter()
-                .map(|arg| {
-                    if !matches!(arg.kind, E::Closure(_)) {
-                        return None;
-                    }
-                    let unadjusted = self.check.expr_ty(arg);
-                    // Only an uncoerced closure value can use the zero-sized
-                    // closure representation. A coercion to `fn` or `dyn Fn`
-                    // erases the statically resolvable closure identity.
-                    if unadjusted != self.check.expr_ty_adjusted(arg)
-                        || !self.check.expr_adjustments(arg).is_empty()
-                    {
-                        return None;
-                    }
-                    let ty::Closure(id, closure_args) = unadjusted.kind() else {
-                        return None;
-                    };
-                    closure_args
-                        .as_closure()
-                        .upvar_tys()
-                        .is_empty()
-                        .then_some((*id, *closure_args))
-                })
-                .collect();
         let input_types: Vec<_> = recovered_inputs.iter().map(|(input, _)| *input).collect();
         let mutable_input_count = input_types
             .iter()
@@ -5931,6 +6007,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         if body.arg_count != hir_args.len() {
             return Ok(None);
         }
+        let mut closure_inputs = Vec::new();
+        for (index, arg) in hir_args.iter().enumerate() {
+            let input = self.mir_closure_input(arg);
+            if input.is_none()
+                && let ty::Closure(_, args) = input_types[index].kind()
+                && !args.as_closure().upvar_tys().is_empty()
+            {
+                return Ok(None);
+            }
+            if let Some((_, setup)) = &input
+                && !setup.is_empty()
+                && !Self::borrowed_closure_arg(body, mir::Local::from_usize(index + 1))
+            {
+                return Ok(None);
+            }
+            closure_inputs.push(input);
+        }
         let mut mutable_targets: Vec<Option<(String, Vec<String>)>> =
             (0..hir_args.len()).map(|_| None).collect();
         for (index, input) in input_types.iter().enumerate() {
@@ -5959,8 +6052,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 (
                     name.clone(),
-                    if let Some((closure_id, closure_args)) = closure_inputs[index] {
-                        MirShape::Closure(closure_id, closure_args, Vec::new())
+                    if let Some((shape, _)) = &closure_inputs[index] {
+                        shape.clone()
                     } else {
                         recovered_inputs[index]
                             .1
@@ -5995,8 +6088,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let mut gas = 220;
         let mut path = HashSet::new();
-        let structured_result = if mutable_targets.iter().any(Option::is_some) {
-            Err("mutable input".into())
+        let structured_result = if mutable_targets.iter().any(Option::is_some)
+            || closure_inputs.iter().flatten().any(|(_, setup)| !setup.is_empty())
+        {
+            Err("machine input".into())
         } else {
             inline.eval_block(mir::BasicBlock::ZERO, env.clone(), &mut gas, &mut path)
         };
@@ -6060,10 +6155,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.extend(setup.iter().cloned());
                 continue;
             }
-            let value = if closure_inputs[index].is_some() {
-                "()".into()
-            } else {
-                self.expr(arg)?
+            let value = match &closure_inputs[index] {
+                Some((_, setup)) if !setup.is_empty() => {
+                    lines.extend(setup.iter().cloned());
+                    continue;
+                }
+                Some(_) => "()".into(),
+                None => self.expr(arg)?,
             };
             // A borrowed input cannot bind a composite expression directly:
             // the owner inside the block would die at the block end. Rust
