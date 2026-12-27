@@ -1,6 +1,10 @@
 use super::*;
 use hir::def::DefKind;
 
+pub(super) fn count_set_bits(bits: &str, count: &str) -> String {
+    format!("while {bits} != 0 {{ {bits} = {bits} & ({bits} - 1)\n{count} += 1 }}")
+}
+
 // These inherent methods lower to typed expressions that use each operand
 // once, without introducing a new try scope.
 fn direct_method(name: &str) -> bool {
@@ -701,7 +705,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.push(format!("let {bits}: {unsigned} = {raw}"));
                 lines.push(format!("let {count}: u32 = 0"));
                 match name {
-                    "count_ones" => lines.push(format!("while {bits} != 0 {{ {bits} = {bits} & ({bits} - 1)\n{count} += 1 }}")),
+                    "count_ones" => lines.push(count_set_bits(&bits, &count)),
                     "trailing_zeros" => lines.push(format!("while {count} < {width} && ({bits} & 1) == 0 {{ {bits} = {bits} >> 1\n{count} += 1 }}")),
                     _ => lines.push(format!("while {bits} != 0 {{ {bits} = {bits} >> 1\n{count} += 1 }}")),
                 }
