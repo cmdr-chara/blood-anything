@@ -183,6 +183,88 @@ fn main() {
 """
 
 
+WRITE_SOURCE = r"""
+use std::{fs, io, path::Path};
+pub fn save<T>(path: &Path, bytes: &[u8], _: T) -> io::Result<()> { fs::write(path, bytes) }
+pub fn wrapper(path: &Path, bytes: &[u8]) -> io::Result<()> { save(path, bytes, 0u8) }
+pub fn selected(path: &str, bytes: &Vec<u8>, n: &mut u32) -> io::Result<()> {
+    ({ *n += 1; fs::write })({ *n *= 2; path }, { *n += 3; bytes })
+}
+pub fn text(path: String, text: String) -> bool { fs::write(path, text).is_ok() }
+pub fn array(path: &str, bytes: [u8; 3]) -> bool { fs::write(path, bytes).is_ok() }
+pub fn early(path: &str, n: &mut u32) -> bool {
+    fs::write({ *n += 1; path }, { if *n > 0 { return false; } "text" }).is_ok()
+}
+pub struct Custom;
+impl AsRef<[u8]> for Custom { fn as_ref(&self) -> &[u8] { panic!() } }
+pub fn custom() -> io::Result<()> { fs::write("file", Custom) }
+"""
+
+WRITE_ORACLE = r"""
+fn main() {
+    fs::create_dir("dir").unwrap();
+    let binary = vec![0u8, 128, 255];
+    let string = "猫\0\n";
+    for (i, name) in ["file", "dir", "missing/sub", "dir/猫", "a\0b"].into_iter().enumerate() {
+        let path = Path::new(name);
+        let mut n = 1;
+        let result = selected(name, &binary, &mut n);
+        if result.is_ok() { assert_eq!(fs::read(path).unwrap(), binary); }
+        let ok = text(name.into(), string.into());
+        if ok { assert_eq!(fs::read(path).unwrap(), string.as_bytes()); }
+        let array_ok = array(name, [0,128,255]);
+        let mut stopped = 0;
+        let skipped = early(name, &mut stopped);
+        println!("service Count{i} {{ fn calls() -> u64; }}");
+        println!("layer Writes{i}: BaFileWrite, Count{i} {{");
+        println!("    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)");
+        println!("    fn calls() -> u64 {{ seen.load(std.sync.Ordering.Acquire) }}");
+        println!("    fn write(path: [u8], contents: [u8]) -> std.Result<(), BaIoError> {{");
+        println!("        let step = seen.fetch_add(1u64, std.sync.Ordering.AcqRel)");
+        println!("        assert path.len() == {}", name.len());
+        for (j,b) in name.bytes().enumerate() {
+            println!("        assert path[{j}] == {b}");
+        }
+        for (cond, data) in [("step == 4", string.as_bytes()), ("step != 4", &binary)] {
+            println!("        if {cond} {{");
+            println!("            assert contents.len() == {}", data.len());
+            for (j,b) in data.iter().enumerate() {
+                println!("            assert contents[{j}] == {b}");
+            }
+            println!("        }}");
+        }
+        match &result {
+            Ok(()) => println!("        .Ok(())"),
+            Err(e) => println!("        .Err(BaIoError {{ kind: BaIoErrorKind.{:?}, message: \"{}\" }})", e.kind(),e.to_string().escape_unicode()),
+        }
+        println!("    }}\n}}\ntest \"write {i}\" {{\n    provide {{ Writes{i} }} {{");
+        println!("        let p = Ext_std__path__Path {{ encoded: {:?} }}", name.as_bytes());
+        println!("        let n: u32 = 1\n        let bytes: Vec<u8> = {binary:?}");
+        let arg = name.escape_unicode();
+        let last = format!("selected(\"{arg}\", bytes, mut n)");
+        for (j, call) in ["save<u8>(p, bytes, 0u8)", "save__u8(p, bytes, 0u8)", "wrapper(p, bytes)", &last].iter().enumerate() {
+            match &result {
+                Ok(()) => println!("        {call}?"),
+                Err(e) => {
+                    println!("        let err{j} = match (try {call}) {{ .Ok(_) => {{ assert false }}, .Err(e) => e.value }}");
+                    println!("        assert err{j}.kind == BaIoErrorKind.{:?}", e.kind());
+                    println!("        assert err{j}.message == \"{}\"", e.to_string().escape_unicode());
+                }
+            }
+        }
+        println!("        assert n == {n}");
+        println!("        assert text(\"{arg}\", \"{}\") == {ok}",string.escape_unicode());
+        println!("        assert array(\"{arg}\", {binary:?}) == {array_ok}");
+        println!("        let m: u32 = 0");
+        println!("        assert early(\"{arg}\", mut m) == {skipped}");
+        println!("        assert m == {stopped}");
+        println!("        assert Count{i}.calls() == 6");
+        println!("    }}\n}}");
+    }
+}
+"""
+
+
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class FilesystemCalls(unittest.TestCase):
     def test_bytes_text_and_errors(self):
@@ -192,6 +274,10 @@ class FilesystemCalls(unittest.TestCase):
     def test_individual_and_recursive_creation(self):
         names = ("one", "one__u8", "wrapper", "all", "ignored")
         self.check_service(DIR_SOURCE, DIR_ORACLE, "BaDirectoryCreate", names)
+
+    def test_writes(self):
+        names = ("save", "save__u8", "wrapper", "selected", "text", "array", "early")
+        self.check_service(WRITE_SOURCE, WRITE_ORACLE, "BaFileWrite", names)
 
     def check_service(self, functions, oracle, service, names):
         with tempfile.TemporaryDirectory() as tmp:

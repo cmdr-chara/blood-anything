@@ -13,14 +13,14 @@ use std::path::{Path, PathBuf};
 
 include!("save_version.rs");
 
-fn input(path: &Path) -> String {
+pub(super) fn input(path: &Path) -> String {
     format!(
         "Ext_std__path__Path {{ encoded: {:?} }}",
         path.as_os_str().as_encoded_bytes()
     )
 }
 
-fn check_error(body: &mut String, call: &str, err: io::Error) {
+pub(super) fn check_error(body: &mut String, call: &str, err: &io::Error) {
     writeln!(
         body,
         "    let err = match (try {call}) {{ .Ok(_) => {{ assert false }}, .Err(e) => e.value }}"
@@ -104,7 +104,7 @@ fn binary(output: &Path) -> io::Result<()> {
                 writeln!(body, "    let stream = {call}?\n    assert stream.pos == 0").unwrap();
                 check_items(&mut body, "stream.data", &data);
             }
-            Err(e) => check_error(&mut body, &call, e),
+            Err(e) => check_error(&mut body, &call, &e),
         }
         fixture(&mut tests, case, &path, &body, "", 1);
         let expected = save.read_world_version();
@@ -254,7 +254,7 @@ fn tiles(output: &Path) -> io::Result<()> {
         );
         match state.load(dir) {
             Ok(()) => writeln!(body, "    {call}?").unwrap(),
-            Err(e) => check_error(&mut body, &call, e),
+            Err(e) => check_error(&mut body, &call, &e),
         }
         writeln!(
             body,

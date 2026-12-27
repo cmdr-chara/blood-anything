@@ -37,3 +37,11 @@ sed '/^\/\/!/d' "$audio/riff.rs" > "$out/riff.rs"
     echo 'use fsb5::Sample;'
     sed -n '/^pub fn setup_crc(/,/^}/p' "$audio/vorbis.rs"
 } > "$out/vorbis.rs"
+{
+    sed -n '/^fn write(dir: /,/^}/p' "$crates/pz-lua-api/src/world_save.rs"
+    sed -n '/^fn write_file(/,/^}/p' "$crates/pz-lua-api/src/bind_server.rs"
+    echo 'struct Monitor { monitor_id: i32, recipe_name: String, recipe_lines: Vec<String>, lines: Vec<String>, save_dir: std::path::PathBuf }'
+    echo 'impl Monitor {'
+    sed -n '/^    fn save_to_file(/,/^    }/p' "$crates/pz-lua-api/src/bind_monitors.rs"
+    echo '}'
+} > "$out/save_writers.rs"

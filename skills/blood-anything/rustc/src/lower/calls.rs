@@ -394,6 +394,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         e: &'tcx Expr<'tcx>,
         id: DefId,
         path: &'tcx Expr<'tcx>,
+        contents: Option<&'tcx Expr<'tcx>>,
     ) -> Code {
         let tcx = self.tcx;
         let ty = self.check.expr_ty(path).peel_refs();
@@ -409,6 +410,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.ty(self.check.expr_ty(e))?;
         let method = tcx.item_name(id);
         let (service, declaration) = match method.as_str() {
+            "write" => (
+                "BaFileWrite",
+                "pub service BaFileWrite {\n    fn write(path: [u8], contents: [u8]) -> std.Result<(), BaIoError>;\n}",
+            ),
             "create_dir" | "create_dir_all" => (
                 "BaDirectoryCreate",
                 "pub service BaDirectoryCreate {\n    fn create_dir(path: [u8]) -> std.Result<(), BaIoError>;\n    fn create_dir_all(path: [u8]) -> std.Result<(), BaIoError>;\n}",
@@ -425,11 +430,34 @@ impl<'tcx> Lower<'_, 'tcx> {
         let bytes = self.unique_local("baFileBytes".into());
         let source = self.expr(path)?;
         let suffix = if text { "" } else { ".encoded" };
-        Ok(block(&[
+        let mut lines = vec![
             format!("let {held} = {source}"),
             format!("let {bytes}: [u8] = {held}{suffix}"),
-            format!("{service}.{method}({bytes})"),
-        ]))
+        ];
+        let mut args = bytes;
+        if let Some(contents) = contents {
+            let ty = self.check.expr_ty(contents).peel_refs();
+            let supported = match ty.kind() {
+                ty::Str => true,
+                ty::Slice(elem) | ty::Array(elem, _) => *elem == tcx.types.u8,
+                ty::Adt(def, params) if tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                    params.type_at(0) == tcx.types.u8
+                }
+                ty::Adt(def, _) => tcx.is_lang_item(def.did(), LangItem::String),
+                _ => false,
+            };
+            if !supported {
+                return Err("custom file contents conversion".into());
+            }
+            let data = self.unique_local("baContents".into());
+            let payload = self.unique_local("baPayload".into());
+            let value = self.expr(contents)?;
+            lines.push(format!("let {data} = {value}"));
+            lines.push(format!("let {payload}: [u8] = {data}"));
+            args = format!("{args}, {payload}");
+        }
+        lines.push(format!("{service}.{method}({args})"));
+        Ok(block(&lines))
     }
 
     // Unix Path::join is a byte operation. An absolute suffix replaces the
@@ -4319,13 +4347,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         if !id.is_local() {
-            if let [path] = args
-                && tcx.def_kind(id) == DefKind::Fn
+            if tcx.def_kind(id) == DefKind::Fn
                 && tcx.crate_name(id.krate).as_str() == "std"
-                && matches!(tcx.item_name(id).as_str(), "read" | "read_to_string" | "create_dir" | "create_dir_all")
                 && tcx.def_path_str(tcx.parent(id)) == "std::fs"
             {
-                return self.filesystem_call(e, id, path);
+                match (tcx.item_name(id).as_str(), args) {
+                    ("read" | "read_to_string" | "create_dir" | "create_dir_all", [path]) => {
+                        return self.filesystem_call(e, id, path, None);
+                    }
+                    ("write", [path, data]) => return self.filesystem_call(e, id, path, Some(data)),
+                    _ => {}
+                }
             }
             if tcx.def_kind(id) == DefKind::AssocFn
                 && tcx.item_name(id).as_str() == "replace_range"
