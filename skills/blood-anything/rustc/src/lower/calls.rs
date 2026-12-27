@@ -7758,7 +7758,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .skip_normalization()
                     .is_slice()
             });
-        if !core_slice || !matches!(name, "get_mut" | "first_mut" | "last_mut") {
+        let receiver_map_ty = self.check.expr_ty(receiver).peel_refs();
+        let tree_map = name == "get_mut"
+            && self.tcx.crate_name(id.krate).as_str() == "alloc"
+            && self.tcx.trait_of_assoc(id).is_none()
+            && self.program.types.tree_map(receiver_map_ty)
+            && match receiver_map_ty.kind() {
+                ty::Adt(def, _) => self.tcx.impl_of_assoc(id).is_some_and(|imp| {
+                    self.tcx.type_of(imp).skip_binder().ty_adt_def() == Some(*def)
+                }),
+                _ => false,
+            };
+        if (!core_slice || !matches!(name, "get_mut" | "first_mut" | "last_mut")) && !tree_map {
             return Err("mutable reference unwrap".into());
         }
         let ty::Adt(option_def, option_args) = self.check.expr_ty(option).kind() else {
@@ -7783,6 +7794,35 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(lines) = setup {
             lines.extend(receiver_lines);
             let n = option.hir_id.local_id.as_u32();
+            if tree_map {
+                let [key_expr] = args else {
+                    return Err("mutable map lookup shape".into());
+                };
+                let ty::Adt(_, map_args) = receiver_map_ty.kind() else {
+                    return Err("mutable map lookup receiver".into());
+                };
+                let stored_key = map_args.type_at(0);
+                let value = map_args.type_at(1);
+                if !self.blood_ordered(stored_key)
+                    || wide_int(stored_key)
+                    || !self.program.types.snapshot_cloneable_data(value)
+                {
+                    return Err("mutable map lookup requires ordered snapshot data".into());
+                }
+                let query = self.check.expr_ty_adjusted(key_expr).peel_refs();
+                if self.ty(query)? != self.ty(stored_key)? {
+                    return Err("mutable map lookup key".into());
+                }
+                let k = self.unique_local(format!("baMutMapKey{n}"));
+                let at = self.unique_local(format!("baMutMapAt{n}"));
+                lines.push(format!("let {k}: {} = {}", self.ty(stored_key)?, self.expr(key_expr)?));
+                lines.push(format!("let {at}: u64 = 0"));
+                lines.push(format!(
+                    "while {at} < {base}.len() && {base}[{at}].0 < {k} {{ {at} = {at} + 1 }}"
+                ));
+                lines.push(format!("assert {at} < {base}.len() && {base}[{at}].0 == {k}"));
+                return Ok(Some(format!("{base}[{at}].1")));
+            }
             return match (name, args) {
                 ("first_mut", []) => {
                     lines.push(format!("assert {base}.len() > 0"));
