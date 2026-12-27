@@ -7709,9 +7709,11 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     )
                 {
                     let mut place_setup = Vec::new();
-                    if let Some(place) = self.exclusive_place(place_expr, &mut place_setup)?
-                        && place_setup.is_empty()
-                    {
+                    if let Some(place) = self.exclusive_place(place_expr, &mut place_setup)? {
+                        // Indexing or reborrowing the receiver happens once when
+                        // the iterator is created, before zip evaluates its right
+                        // argument. Keep those effects ahead of the other pipeline.
+                        setup.extend(place_setup);
                         let mut other_steps = Vec::new();
                         let (other_source, indexable) =
                             self.pipeline(other, true, &mut setup, &mut other_steps, &mut item)?;

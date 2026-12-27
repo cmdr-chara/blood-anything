@@ -72,6 +72,25 @@ pub fn copy_generic<T: Copy>(input: &[T], dst: &mut [T]) {
         *d = *value;
     }
 }
+
+pub fn indexed_chunks(input: &[u8], dst: &mut Vec<[u8; 4]>) {
+    for (d, part) in dst[0].iter_mut().zip(input.chunks(2)) {
+        *d = part[0];
+    }
+}
+
+pub fn indexed_caller(input: &[u8], dst: &mut Vec<[u8; 4]>) {
+    indexed_chunks(input, dst)
+}
+
+pub fn indexed_effect_order(input: &[u8], dst: &mut Vec<[u8; 2]>, events: &mut Vec<u8>) {
+    for (d, part) in dst[{ events.push(1); 0 }]
+        .iter_mut()
+        .zip(({ events.push(2); input }).chunks(2))
+    {
+        *d = part[0];
+    }
+}
 '''
 
 NEGATIVE_PROBE = r'''
@@ -153,6 +172,16 @@ fn main() {
     let mut copied = [9u8, 9];
     copy_generic::<u8>(&[1, 2, 3], &mut copied);
     show("copy", &copied);
+    let mut indexed = vec![[9u8; 4]];
+    indexed_chunks(&[1, 2, 3, 4, 5], &mut indexed);
+    println!("indexed={:?}", indexed[0]);
+    let mut through = vec![[9u8; 4]];
+    indexed_caller(&[6, 2, 7], &mut through);
+    println!("through={:?}", through[0]);
+    let mut effect_dst = vec![[9u8; 2]];
+    let mut events = Vec::new();
+    indexed_effect_order(&[4, 2, 5], &mut effect_dst, &mut events);
+    println!("effect={:?}/{:?}", effect_dst[0], events);
 }
 '''
             )
@@ -172,6 +201,9 @@ fn main() {
             self.assertEqual(values["zip_take"], "[3, 7]")
             self.assertEqual(values["short"], "[3]")
             self.assertEqual(values["copy"], "[1, 2]")
+            self.assertEqual(values["indexed"], "[1, 3, 5, 9]")
+            self.assertEqual(values["through"], "[6, 7, 9, 9]")
+            self.assertEqual(values["effect"], "[4, 5]/[1, 2]")
 
             port = root / "port"
             result = subprocess.run([*CLI, probe, port], capture_output=True, text=True)
@@ -188,6 +220,9 @@ fn main() {
                 "rev_positions",
                 "zip_take_positions",
                 "copy_generic",
+                "indexed_chunks",
+                "indexed_caller",
+                "indexed_effect_order",
             ]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
 
@@ -216,6 +251,23 @@ fn main() {
                     "    let copied = [9u8, 9u8]\n"
                     "    copy_generic<u8>([1u8, 2u8, 3u8], mut copied)\n"
                     f"    assert copied == {blood_array('copy')}"
+                ),
+                (
+                    "    let indexed: Vec<[u8; 4]> = [[9u8, 9u8, 9u8, 9u8]]\n"
+                    "    indexed_chunks([1u8, 2u8, 3u8, 4u8, 5u8], mut indexed)\n"
+                    "    assert indexed[0] == [1u8, 3u8, 5u8, 9u8]"
+                ),
+                (
+                    "    let through: Vec<[u8; 4]> = [[9u8, 9u8, 9u8, 9u8]]\n"
+                    "    indexed_caller([6u8, 2u8, 7u8], mut through)\n"
+                    "    assert through[0] == [6u8, 7u8, 9u8, 9u8]"
+                ),
+                (
+                    "    let effect_dst: Vec<[u8; 2]> = [[9u8, 9u8]]\n"
+                    "    let events: Vec<u8> = []\n"
+                    "    indexed_effect_order([4u8, 2u8, 5u8], mut effect_dst, mut events)\n"
+                    "    assert effect_dst[0] == [4u8, 5u8]\n"
+                    "    assert events == [1u8, 2u8]"
                 ),
             ]
             (port / "zip_positional_oracle.blood").write_text(
