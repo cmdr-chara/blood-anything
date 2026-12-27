@@ -19,6 +19,7 @@ fn main() {
     circle();
     extra();
     clamp();
+    scalar_map();
 }
 
 fn column() {
@@ -262,6 +263,38 @@ fn clamp() {
                     acc[i], dst[i]
                 );
             }
+        }
+    }
+    println!("}}");
+}
+
+fn scalar_map() {
+    println!("test \"scalar image constructor\" {{");
+    // Include trailing storage. ImageBuffer::iter() traverses the whole
+    // underlying buffer even when there are fewer logical pixels.
+    for (i, (width, height, len)) in [(0, 0, 0), (0, 4, 0), (1, 1, 3), (2, 3, 18), (2, 1, 10)]
+        .into_iter()
+        .enumerate()
+    {
+        let data = (0..len).map(|n| (n * 31) as u8).collect::<Vec<_>>();
+        let src = image::RgbImage::from_vec(width, height, data.clone()).unwrap();
+        let out = imageproc::map::map_subpixels(&src, |x| u16::from(x) * 3 + 10);
+        println!(
+            "let img{i} = Ext_image__ImageBuffer<Ext_image__Rgb<u8>, Vec<u8>> {{
+                width: {width}, height: {height}, _phantom: (),
+                color: Ext_image__metadata__cicp__CicpRgb {{
+                    primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant
+                }}, data: {data:?}
+            }}
+            let out{i} = map_subpixels<Ext_image__Rgb<u16>, u8, Ext_image__Rgb<u8>, u16>(
+                img{i}, {{ (x: u8) -> u16 => x.to_u16() * 3u16 + 10u16 }}
+            )"
+        );
+        println!("assert out{i}.width == {}", out.width());
+        println!("assert out{i}.height == {}", out.height());
+        println!("assert out{i}.data.len() == {}", out.as_raw().len());
+        for (j, v) in out.as_raw().iter().enumerate() {
+            println!("assert out{i}.data[{j}] == {v}u16");
         }
     }
     println!("}}");

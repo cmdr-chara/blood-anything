@@ -19,3 +19,6 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Rgb<u8> {
     fn subpixel_clamp_f32(move x: f32) -> u8 { u8_clamp_5(x) }
     fn subpixel_into_f32(move x: u8) -> f32 { x.to_f32() }
 }
+impl BaTrait_map_WithChannel<u16, Ext_image__Rgb<u16>> for Ext_image__Rgb<u8> {
+    fn CHANNEL_COUNT() -> u8 { 3u8 }
+}

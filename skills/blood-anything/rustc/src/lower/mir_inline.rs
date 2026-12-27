@@ -4313,7 +4313,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     // with the closure machine inline.
                     let method = self.tcx().item_name(id).as_str().to_owned();
                     let closure_index = match (method.as_str(), args.len()) {
-                        ("map" | "and_then" | "unwrap_or_else", 2) => Some(1),
+                        ("map" | "and_then" | "is_some_and" | "unwrap_or_else", 2) => Some(1),
                         ("map_or", 3) => Some(2),
                         _ => None,
                     };
@@ -4350,6 +4350,21 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 return Err("machine option receiver".into());
                             };
                             let payload_ty = self.instantiate_ty(option_args.type_at(0));
+                            // None consumes the unused predicate. Only move inert
+                            // scalar data across this branch, so neither skipping the
+                            // closure nor matching the Option can hide drop glue.
+                            if method == "is_some_and"
+                                && (self.tcx().trait_of_assoc(id).is_some()
+                                    || !payload_ty.is_primitive()
+                                    || wide_int(payload_ty)
+                                    || captures.iter().any(|value| {
+                                        let ty = value.ty.peel_refs();
+                                        !ty.is_primitive() || wide_int(ty)
+                                            || matches!(value.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                                    }))
+                            {
+                                return Err("machine option predicate ownership".into());
+                            }
                             let opt = self.eval_operand(&args[0].node, &env)?;
                             let binding = format!(
                                 "baMthen{}x{}",
@@ -4389,6 +4404,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                         opt.text
                                     )
                                 }
+                                "is_some_and" => format!(
+                                    "match {} {{ .Some({binding}) => {applied}, .None => false }}",
+                                    opt.text
+                                ),
                                 "map_or" => {
                                     let default = self.eval_operand(&args[1].node, &env)?;
                                     format!(
