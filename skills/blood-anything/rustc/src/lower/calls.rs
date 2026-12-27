@@ -3579,6 +3579,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
         };
+        if function.shared_operation.is_some() {
+            if payload.is_some() || bound_args.is_some() {
+                return Err("shared operation needs direct arguments".into());
+            }
+            return self.shared_operation_call(key, args, instantiation)
+                .ok_or_else(|| "unresolved shared operation witness".into());
+        }
         for &(method, site) in function.shared_methods.keys() {
             let args = instantiation.ok_or("missing shared method arguments")?;
             let actual = self.tcx.try_normalize_erasing_regions(
@@ -5694,6 +5701,14 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         if let Some(&index) = self.program.functions[&self.key].virtual_calls.get(&e.hir_id) {
             return self.bound_callback(index, args);
+        }
+        let function = &self.program.functions[&self.key];
+        if let Some(op) = &function.shared_operation
+            && op.call == e.hir_id
+        {
+            let input = self.direct_value(&args[0])?;
+            let object = &function.params[1].0;
+            return Ok(format!("{}.invoke({input}, {object})", op.name));
         }
         if let E::Path(ref path) = fun.kind
             && let Res::Local(key) = self.check.qpath_res(path, fun.hir_id)

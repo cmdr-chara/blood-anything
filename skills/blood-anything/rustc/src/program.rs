@@ -24,7 +24,7 @@ mod unsafe_bytes;
 pub(crate) mod unsafe_outparams;
 pub(crate) mod unsafe_utf8;
 mod virtual_input;
-pub(crate) use virtual_input::GetterTransform;
+pub(crate) use virtual_input::{GetterTransform, builtin_reborrow};
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Effects {
@@ -141,6 +141,7 @@ pub struct Function<'tcx> {
     pub loan_operations: BTreeSet<crate::lower::LoanOperation>,
     pub erased_borrows: bool,
     pub virtual_calls: HashMap<hir::HirId, usize>,
+    pub shared_operation: Option<virtual_input::SharedOperation>,
     pub getter_transforms: HashMap<hir::HirId, GetterTransform<'tcx>>,
     pub forwarded_getter: Option<(DefId, hir::HirId)>,
     pub cell_setter: Option<crate::types::views::CellSetter<'tcx>>,
@@ -2988,6 +2989,7 @@ impl<'tcx> Function<'tcx> {
             && self.cell_setter.is_none()
             && self.any_type_id.is_none()
             && self.static_object.is_none()
+            && self.shared_operation.is_none()
             && self.effects.needs.is_empty()
             && self.params.len() == operation.arg_count
             && error_matches
@@ -3065,6 +3067,14 @@ impl<'tcx> Function<'tcx> {
             self.effects.needs.insert("std.Unsafe".into());
         }
         let body = tcx.hir_body_owned_by(id.expect_local());
+        if let [_, object] = sig.inputs()
+            && crate::types::dynamic(*object).is_some()
+            && let Some(operation) = virtual_input::shared_operation(types, id, body)
+        {
+            operation.signature(types, self, sig)?;
+            self.shared_operation = Some(operation);
+            return Ok(());
+        }
         if let Some(fold) = group_fold::prove(types, key, sig) {
             fold.signature(self);
             self.group_fold = Some(fold);
@@ -8228,7 +8238,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                             &operation.bound,
                         );
                         loan_bounds.entry(id).or_default().push((operation.receiver, operation.bound));
-                        loan_operations.insert(operation.name, id);
+                        if let Some(name) = operation.name {
+                            loan_operations.insert(name, id);
+                        }
                     }
                     if !methods.is_empty() {
                         iterator_methods.insert(id, methods);
