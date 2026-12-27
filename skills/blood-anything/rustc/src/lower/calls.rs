@@ -2555,10 +2555,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                             || self.trait_bound_proven_full(target, tr, index, args)))
                     || (arg.has_non_region_param()
                         && !matches!(arg.peel_refs().kind(), ty::Param(_) | ty::Alias(..))
-                        && !self.program.types.imported_crates.is_empty()
-                        && (self.trait_bound_proven(tr, arg)
-                            || self.trait_bound_proven_full(target, tr, index, args))
-                        && self.register_conditional_cross_impl(tr, arg))
+                        && {
+                            let proven = self.trait_bound_proven(tr, arg)
+                                || self.trait_bound_proven_full(target, tr, index, args);
+                            let reg = proven && self.register_conditional_cross_impl(tr, arg);
+                            if std::env::var("BA_DEBUG_COND").is_ok() && !reg {
+                                eprintln!("cond-impl fail tr={:?} arg={:?} proven={proven}", tr, arg);
+                            }
+                            reg
+                        })
                     || (!function.component_ops.is_empty() && self.component_type(tr, arg).is_some())
                     || structural_trait_implementation(self.tcx, tr, arg)
                     || self.structural_fuse_forwarded(tr, arg)
@@ -2583,7 +2588,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || self.forwarded_std_vec_deref(tr, arg)
             });
             if !forwarded {
-                return Err("unresolved trait argument".into());
+                if std::env::var("BA_DEBUG_UTA2").is_ok() {
+                    eprintln!("uta2 target={:?} tr={:?} arg={:?}", target, tr, arg);
+                }
+                return Err(crate::lower::calls::uta(self, file!(), line!()));
             }
             if let Some(arg) = arg
                 && arg.has_non_region_param()
@@ -4725,7 +4733,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         if !argument.is_empty() {
                             mapped.push(argument);
                         } else {
-                            return Err("unresolved trait argument".into());
+                            return Err(crate::lower::calls::uta(self, file!(), line!()));
                         }
                     } else {
                         let mut projected = None;
@@ -4766,7 +4774,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                             }
                         }
                         let Some(projected) = projected else {
-                            return Err("unresolved trait argument".into());
+                            return Err(crate::lower::calls::uta(self, file!(), line!()));
                         };
                         mapped.push(self.ty(projected)?);
                     }
@@ -12313,6 +12321,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         owner: rustc_span::def_id::DefId,
         actual: rustc_middle::ty::Ty<'tcx>,
     ) -> Option<(rustc_span::def_id::DefId, HashMap<u32, rustc_middle::ty::Ty<'tcx>>)> {
+        self.resolve_impl_mapped(owner, actual, false)
+    }
+
+    fn resolve_impl_mapped(
+        &self,
+        owner: rustc_span::def_id::DefId,
+        actual: rustc_middle::ty::Ty<'tcx>,
+        include_local: bool,
+    ) -> Option<(rustc_span::def_id::DefId, HashMap<u32, rustc_middle::ty::Ty<'tcx>>)> {
         let erased = self.tcx.erase_and_anonymize_regions(actual);
         // This lookup has only Self, unlike external_coherent_impl_method
         // which checks the whole trait reference. A blanket impl such as
@@ -12321,7 +12338,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             .tcx
             .all_impls(owner)
             .filter_map(|imp| {
-                if imp.is_local() || self.tcx.impl_polarity(imp) != ty::ImplPolarity::Positive {
+                if (!include_local && imp.is_local())
+                    || self.tcx.impl_polarity(imp) != ty::ImplPolarity::Positive
+                {
                     return None;
                 }
                 let self_ty = self.tcx.erase_and_anonymize_regions(
@@ -12361,9 +12380,36 @@ impl<'tcx> Lower<'_, 'tcx> {
         owner: rustc_span::def_id::DefId,
         actual: rustc_middle::ty::Ty<'tcx>,
     ) -> bool {
-        let Some((imp, map)) = self.resolve_cross_impl_mapped(owner, actual) else {
+        // Local conditional impls forward to locally translated methods and
+        // need no workspace interface; dependency-crate impls do.
+        let workspace = !self.program.types.imported_crates.is_empty();
+        let Some((imp, map)) = self.resolve_impl_mapped(owner, actual, true) else {
             return false;
         };
+        if !imp.is_local() && !workspace {
+            return false;
+        }
+        // A local impl forwards to locally translated methods. Accepting the
+        // requirement before those bodies are lowered cannot be corrected
+        // afterwards, so only impls whose methods already lower cleanly are
+        // sound to register.
+        if imp.is_local() {
+            let methods_available = self
+                .tcx
+                .associated_items(imp)
+                .in_definition_order()
+                .filter(|item| matches!(item.kind, ty::AssocKind::Fn { .. }))
+                .all(|item| {
+                    let key = crate::program::Key::original(item.def_id);
+                    self.program
+                        .functions
+                        .get(&key)
+                        .is_some_and(|function| function.todo.is_none())
+                });
+            if !methods_available {
+                return false;
+            }
+        }
         // The impl's own bounds become witness requirements of the caller:
         // without them in the caller signature the conditional witness cannot
         // be satisfied for a caller type parameter.
@@ -12372,16 +12418,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 continue;
             };
             let bound = bound.skip_binder();
+            // Blood models sizedness, Copy and the auto traits in the type
+            // system: marker bounds carry no witness information.
             let path = self.tcx.def_path_str(bound.def_id());
-            if matches!(
-                path.as_str(),
-                "core::marker::Sized"
-                    | "std::marker::Sized"
-                    | "core::marker::MetaSized"
-                    | "std::marker::MetaSized"
-                    | "core::marker::PointeeSized"
-                    | "std::marker::PointeeSized"
-            ) {
+            if path.starts_with("core::marker::")
+                || path.starts_with("std::marker::")
+                || self.tcx.trait_is_auto(bound.def_id())
+            {
                 continue;
             }
             let ty::Param(param) = bound.trait_ref.self_ty().kind() else {
@@ -18433,4 +18476,11 @@ pub(super) fn ascii_ranges(value: &str, predicate: fn(&u8) -> bool) -> String {
         });
     }
     tests.join(" || ")
+}
+
+pub(super) fn uta<T>(_: &T, file: &str, line: u32) -> String {
+    if std::env::var("BA_DEBUG_UTA").is_ok() {
+        eprintln!("uta at {file}:{line}");
+    }
+    "unresolved trait argument".into()
 }

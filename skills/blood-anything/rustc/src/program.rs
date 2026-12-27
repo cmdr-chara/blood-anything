@@ -6180,18 +6180,9 @@ fn conditional_impl_generics(tcx: TyCtxt<'_>, imp: DefId) -> Option<Vec<String>>
         if tr.trait_ref.args.len() != 1 {
             return None;
         }
-        // Blood types are always sized: the implicit marker bounds rustc
-        // attaches to every parameter carry no witness information.
-        let path = tcx.def_path_str(tr.def_id());
-        if matches!(
-            path.as_str(),
-            "core::marker::Sized"
-                | "std::marker::Sized"
-                | "core::marker::MetaSized"
-                | "std::marker::MetaSized"
-                | "core::marker::PointeeSized"
-                | "std::marker::PointeeSized"
-        ) {
+        // Blood models sizedness, Copy and the auto traits in the type
+        // system: marker bounds carry no witness information.
+        if marker_or_auto_trait(tcx, tr.def_id()) {
             continue;
         }
         bounds
@@ -9133,15 +9124,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 continue;
             };
             let tr = bound.skip_binder().def_id();
-            if matches!(
-                tcx.def_path_str(tr).as_str(),
-                "core::marker::Sized"
-                    | "std::marker::Sized"
-                    | "core::marker::MetaSized"
-                    | "std::marker::MetaSized"
-                    | "core::marker::PointeeSized"
-                    | "std::marker::PointeeSized"
-            ) {
+            if marker_or_auto_trait(tcx, tr) {
                 continue;
             }
             conditionally_bounded.insert(tr);
@@ -9829,7 +9812,15 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     surface_supported = false;
                     break;
                 };
-                if !program.types.imported_functions.contains(&method_id) || target.todo.is_some() {
+                // Dependency-crate methods arrive through the workspace
+                // interface; local methods are translated in place. Either
+                // way the row forwards to a body that exists and passes.
+                let forwardable = if imp.is_local() {
+                    method_id.is_local() && target.todo.is_none()
+                } else {
+                    program.types.imported_functions.contains(&method_id) && target.todo.is_none()
+                };
+                if !forwardable {
                     surface_supported = false;
                     break;
                 }
