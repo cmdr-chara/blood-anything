@@ -7281,7 +7281,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // into the last slot. Even a Copy type can customize Clone.
                 let witness = self.clone_witness().ok_or("vector repetition Clone witness")?;
                 return Ok(block(&[
-                    format!("let {item}: {ty} = {}", self.expr(value)?),
+                    format!("let {item}: {ty} = {}", self.direct_value(value)?),
                     format!("let {length}: u64 = {}", self.expr(count)?),
                     format!("let {output}: Vec<{ty}> = []"),
                     format!("while {output}.len() + 1u64 < {length} {{ {output}.push({witness}.clone_op({item})) }}"),
@@ -7295,7 +7295,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ".clone()"
             };
             return Ok(block(&[
-                format!("let {item}: {ty} = {}", self.expr(value)?),
+                format!("let {item}: {ty} = {}", self.direct_value(value)?),
                 format!("let {length}: u64 = {}", self.expr(count)?),
                 format!("let {output}: Vec<{ty}> = []"),
                 format!("while {output}.len() < {length} {{ {output}.push({item}{copy}) }}"),

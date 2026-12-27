@@ -11269,6 +11269,24 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             }
             E::Assign(x, y, _) if wide_int(self.check.expr_ty(x)) => {
                 if matches!(x.kind, E::Index(..)) {
+                    if let Some((unit_view, unit_ty)) = self.overloaded_index_mut_place(x)? {
+                        // As in the scalar case, evaluate the RHS before the
+                        // overloaded index borrow; the proven unit view then
+                        // writes through exactly once.
+                        let first = self.unique_local(format!(
+                            "baWideAssigned{}",
+                            e.hir_id.local_id.as_u32()
+                        ));
+                        let view = self.unique_local(format!(
+                            "baWideIndexAssign{}",
+                            e.hir_id.local_id.as_u32()
+                        ));
+                        return Ok(block(&[
+                            format!("let {first}: (u64, u64) = {}", self.wide_value(y)?),
+                            format!("let {view}: [{unit_ty}] = {unit_view}"),
+                            format!("{view}[0] = {first}"),
+                        ]));
+                    }
                     return self.wide_assign_indexed(x, y);
                 }
                 Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
@@ -12373,7 +12391,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     return Err("array repeat element".into());
                 }
                 let name = self.unique_local(format!("baElement{}", e.hir_id.local_id.as_u32()));
-                let init = format!("let {name}: {} = {}", self.ty(item)?, self.expr(value)?);
+                let init = format!("let {name}: {} = {}", self.ty(item)?, self.direct_value(value)?);
                 // Blood requires a positive count for repeat syntax. Rust
                 // still evaluates the operand once for a zero-length array.
                 let array = if len == 0 {

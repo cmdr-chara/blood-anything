@@ -73,6 +73,39 @@ impl<'tcx> Lower<'_, 'tcx> {
         method.krate == id.krate && self.tcx.trait_impl_of_assoc(method).is_some()
     }
 
+    // In a monomorphized generic body rustc still records the trait method
+    // for a primitive integer operator. The impl it selects is the compiler's
+    // arithmetic for that exact primitive, so the operation is the built-in
+    // one even though typeck kept a witness edge.
+    fn primitive_wide_operator(
+        &self,
+        expr: &'tcx Expr<'tcx>,
+        dest: Ty<'tcx>,
+        item: crate::LangItem,
+    ) -> bool {
+        let Some(id) = self.check.type_dependent_def_id(expr.hir_id) else {
+            return true;
+        };
+        let (target, _) = self.resolved(id, self.check.node_args(expr.hir_id));
+        let Some(imp) = self.tcx.trait_impl_of_assoc(target) else {
+            return false;
+        };
+        let tr = self
+            .tcx
+            .impl_trait_ref(imp)
+            .instantiate_identity()
+            .skip_normalization()
+            .def_id;
+        self.tcx.is_lang_item(tr, item)
+            && matches!(self.tcx.crate_name(imp.krate).as_str(), "core" | "std")
+            && self
+                .tcx
+                .type_of(imp)
+                .instantiate_identity()
+                .skip_normalization()
+                == dest
+    }
+
     // Store the low word first and the high word second, both unsigned.
     // Only operations with an explicit pair implementation can consume it.
     pub(super) fn wide_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
@@ -230,7 +263,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && wide_int(dest)
                     && self.check.expr_ty(lhs) == dest
                     && self.check.expr_ty(rhs) == dest
-                    && self.check.type_dependent_def_id(expr.hir_id).is_none() =>
+                    && self.primitive_wide_operator(
+                        expr,
+                        dest,
+                        match op.node.as_str() {
+                            "+" => crate::LangItem::Add,
+                            "-" => crate::LangItem::Sub,
+                            _ => crate::LangItem::Mul,
+                        },
+                    ) =>
             {
                 let overflow = if self.tcx.sess.overflow_checks() {
                     Overflow::Trap
