@@ -3771,6 +3771,31 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    // Generic Blood parameters without 'move' borrow their arguments. When
+    // every input is a direct shared index, the call needs no temporary or
+    // clone of T. No other argument can mutate the index or its container.
+    fn borrowed_index_call(&self, callee: Ty<'tcx>, args: &[Expr<'tcx>]) -> bool {
+        let ty::FnPtr(sig, _) = callee.kind() else {
+            return false;
+        };
+        let sig = sig.skip_binder();
+        sig.output().is_primitive()
+            && sig.inputs().len() == args.len()
+            && sig.inputs().iter().zip(args).all(|(input, arg)| {
+                let ty::Ref(_, item, hir::Mutability::Not) = input.kind() else {
+                    return false;
+                };
+                let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = arg.kind else {
+                    return false;
+                };
+                matches!(item.kind(), ty::Param(_))
+                    && self.check.expr_ty(place) == *item
+                    && self.builtin_projection(place)
+                    && matches!(place.kind, E::Index(_, index, _)
+                        if matches!(index.kind, E::Path(_) | E::Lit(_)))
+            })
+    }
+
     // A call through a function-pointer value binds the callee first (Rust
     // evaluates it before the arguments). Reference arguments become owned
     // snapshot copies, which matches the read-only use a non-capturing callee
@@ -3800,6 +3825,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("fn pointer argument order".into());
         }
+        let borrowed_indices = self.borrowed_index_call(callee_ty, args);
         let mut names = Vec::new();
         let mut immediate = Vec::new();
         for (index, arg) in args.iter().enumerate() {
@@ -3818,7 +3844,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // of them. Only pure projections can inline into the call: an
                 // effectful referent would need a copying temporary.
                 let pure = Self::pure_projection(place);
-                if !self.check.expr_ty(place).is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id)) {
+                if !borrowed_indices
+                    && !self.check.expr_ty(place).is_freeze(
+                        self.tcx,
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                    )
+                {
                     return Err("fn pointer to shared mutable state".into());
                 }
                 let forwarding = matches!(place.kind, E::Path(_))
