@@ -10517,6 +10517,9 @@ let {pair} = {value}[{at}].clone()
         if let Some(witness) = self.overloaded_slice_witness(e)? {
             return Ok(witness);
         }
+        if let Some(code) = self.overloaded_text_deref(e)? {
+            return Ok(code);
+        }
         let code = if self.fallible(self.check.expr_ty(e)) && !self.raw_results.remove(&e.hir_id) {
             self.result_expr(e)?
         } else {
