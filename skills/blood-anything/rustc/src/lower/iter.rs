@@ -3687,6 +3687,88 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(step)
     }
 
+    fn wide_product_step(&mut self, out: Ty<'tcx>, acc: &str, item: &str, n: u32) -> String {
+        let helper = if out.is_signed() {
+            "baWideMulI128"
+        } else {
+            "baWideMulU128"
+        };
+        self.helper(helper);
+        let product = self.unique_local(format!("baWideProduct{n}"));
+        let mut lines = vec![format!("let {product}: ((u64, u64), bool) = {helper}({acc}, {item})")];
+        if self.tcx.sess.overflow_checks() {
+            lines.push(format!("assert !{product}.1"));
+        }
+        lines.push(format!("{acc} = {product}.0"));
+        block(&lines)
+    }
+
+    // Blood cannot iterate a range of limb pairs. Evaluate both endpoints once
+    // and stop before incrementing the last value, even at the integer maximum.
+    fn wide_inclusive_range_product(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        recv: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
+        if name != "product" || !args.is_empty() || !self.iterator_method(e, "product") {
+            return Ok(None);
+        }
+        let out = self.check.expr_ty(e);
+        if !wide_int(out) {
+            return Ok(None);
+        }
+        let mut range = recv;
+        loop {
+            match range.kind {
+                E::DropTemps(inner) | E::Use(inner, _) => range = inner,
+                E::Block(block, _) if block.stmts.is_empty() && let Some(inner) = block.expr => {
+                    range = inner;
+                }
+                _ => break,
+            }
+        }
+        let E::Call(fun, [lo, hi]) = range.kind else {
+            return Ok(None);
+        };
+        let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+            return Ok(None);
+        };
+        if !self.tcx.is_lang_item(id, crate::LangItem::RangeInclusiveNew)
+            || self.check.expr_ty(lo) != out
+            || self.check.expr_ty(hi) != out
+        {
+            return Ok(None);
+        }
+
+        let n = e.hir_id.local_id.as_u32();
+        let start = self.unique_local(format!("baWideRangeStart{n}"));
+        let end = self.unique_local(format!("baWideRangeEnd{n}"));
+        let item = self.unique_local(format!("baWideRangeItem{n}"));
+        let acc = self.unique_local(format!("baWideRangeAcc{n}"));
+        let next_low = self.unique_local(format!("baWideRangeNextLow{n}"));
+        let carry = self.unique_local(format!("baWideRangeCarry{n}"));
+        let non_empty = Self::wide_compare_parts(&start, &end, "<=", out.is_signed());
+        let step = self.wide_product_step(out, &acc, &item, n);
+        Ok(Some(block(&[
+            format!("let {start}: (u64, u64) = {}", self.wide_value(lo)?),
+            format!("let {end}: (u64, u64) = {}", self.wide_value(hi)?),
+            format!("let {acc}: (u64, u64) = (1u64, 0u64)"),
+            format!("if {non_empty} {{"),
+            format!("    let {item}: (u64, u64) = {start}"),
+            "    while true {".to_string(),
+            format!("        {step}"),
+            format!("        if {item}.0 == {end}.0 && {item}.1 == {end}.1 {{ break }}"),
+            format!("        let {next_low}: u64 = {item}.0.wrapping_add(1u64)"),
+            format!("        let {carry}: u64 = if {next_low} == 0u64 {{ 1u64 }} else {{ 0u64 }}"),
+            format!("        {item} = ({next_low}, {item}.1.wrapping_add({carry}))"),
+            "    }".to_string(),
+            "}".to_string(),
+            acc,
+        ])))
+    }
+
     pub(super) fn range_bounds(
         &mut self,
         x: &'tcx Expr<'tcx>,
@@ -4433,6 +4515,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(value) = self.integer_range_terminal(recv, name, args)? {
             return Ok(value);
         }
+        if let Some(value) = self.wide_inclusive_range_product(e, recv, name, args)? {
+            return Ok(value);
+        }
         let n = e.hir_id.local_id.as_u32();
         let binder = self.unique_local(format!("baItem{n}"));
         let acc = self.unique_local(format!("baAcc{n}"));
@@ -4874,23 +4959,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("wide range iterator".into());
                 }
                 let out = self.check.expr_ty(e);
-                let helper = if out.is_signed() { "baWideMulI128" } else { "baWideMulU128" };
-                self.helper(helper);
-                let product = self.unique_local(format!("baWideProduct{n}"));
-                let checked = self.tcx.sess.overflow_checks();
-                let assert = if checked {
-                    format!("assert !{product}.1")
-                } else {
-                    String::new()
-                };
-                (
-                    "(1u64, 0u64)".into(),
-                    format!(
-                        "{{ let {product}: ((u64, u64), bool) = {helper}({acc}, {item})
-{assert}
-{acc} = {product}.0 }}"
-                    ),
-                )
+                ("(1u64, 0u64)".into(), self.wide_product_step(out, &acc, &item, n))
             }
             ("product", []) => ("1".into(), format!("{acc} *= {item}")),
             ("count", []) => ("0".into(), format!("{acc} += 1")),

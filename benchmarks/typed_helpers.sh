@@ -1006,6 +1006,7 @@ cp benchmarks/typed_asserts.rs "$probe/src/"
   sed -n '/^fn tanh(/,/^}/p' "$alg/math/gaussian_error_linear_unit.rs"
   sed -n '/^ *fn round_to_decimals(/,/^ *}/p' "$alg/math/least_square_approx.rs" | sed 's/^ *fn/fn/'
   sed -n '/^ *fn round_up_to_decimal(/,/^ *}/p' "$alg/math/trig_functions.rs" | sed 's/^ *fn/fn/'
+  sed -n '/^    fn factorial(/,/^    }/p' "$alg/math/trig_functions.rs" | sed 's/^    fn/fn/'
   sed -n '/^fn perpendicular_distance(/,/^}/p' "$alg/geometry/ramer_douglas_peucker.rs"
   sed -n '/^fn gradient_magnitude(/,/^}/p' "$src/imageproc/src/gradients.rs"
   sed -n '/^fn limit_string_len(/,/^}/p' "$src/image/src/codecs/hdr/decoder.rs"

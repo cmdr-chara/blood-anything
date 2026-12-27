@@ -27,23 +27,27 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         let x = self.unique_local(format!("baLhs{}", lhs.hir_id.local_id.as_u32()));
         let y = self.unique_local(format!("baRhs{}", rhs.hir_id.local_id.as_u32()));
-        let high = |name: &str| {
-            if self.check.expr_ty(lhs).is_signed() {
-                format!("{name}.1.to_i64()")
-            } else {
-                format!("{name}.1")
-            }
-        };
-        let comparison = format!(
-            "if {x}.1 == {y}.1 {{ {x}.0 {op} {y}.0 }} else {{ {} {op} {} }}",
-            high(&x),
-            high(&y)
-        );
+        let comparison = Self::wide_compare_parts(&x, &y, op, self.check.expr_ty(lhs).is_signed());
         Ok(block(&[
             format!("let {x}: (u64, u64) = {}", self.wide_value(lhs)?),
             format!("let {y}: (u64, u64) = {}", self.wide_value(rhs)?),
             comparison,
         ]))
+    }
+
+    pub(super) fn wide_compare_parts(x: &str, y: &str, op: &str, signed: bool) -> String {
+        let high = |name: &str| {
+            if signed {
+                format!("{name}.1.to_i64()")
+            } else {
+                format!("{name}.1")
+            }
+        };
+        format!(
+            "if {x}.1 == {y}.1 {{ {x}.0 {op} {y}.0 }} else {{ {} {op} {} }}",
+            high(&x),
+            high(&y)
+        )
     }
 
     // Core forwards bitwise operators on &i128 and &u128 to the same

@@ -303,15 +303,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.render_constant(ty, value)
     }
 
-    // A generic record has no concrete layout for CTFE. Use the initializer
-    // selected by rustc only when every field is an integer literal, so no
-    // computation or dispatch depends on the caller's generic arguments.
+    // A generic aggregate has no concrete layout for CTFE. Use the initializer
+    // selected by rustc only when it is an integer-literal record or a unit
+    // enum variant, so no computation or dispatch depends on the caller's
+    // generic arguments.
     fn record_constant(&self, id: DefId, args: ty::GenericArgsRef<'tcx>, ty: Ty<'tcx>) -> Code {
         let unsupported = || format!("generic constant {}", self.tcx.def_path_str(id));
         let tcx = self.tcx;
         let env = ty::TypingEnv::post_analysis(tcx, self.id);
         let def = ty.ty_adt_def().ok_or_else(unsupported)?;
-        if !def.is_struct() || ty.needs_drop(tcx, env) || !def.did().is_local() {
+        if !(def.is_struct() || def.is_enum())
+            || ty.needs_drop(tcx, env)
+            || !def.did().is_local()
+        {
             return Err(unsupported());
         }
         let instance = ty::Instance::try_resolve(tcx, env, id, args)
@@ -328,6 +332,33 @@ impl<'tcx> Lower<'_, 'tcx> {
             args: Some(instance.args),
         };
         let expr = tcx.hir_body_owned_by(local).value;
+        if def.is_enum() {
+            let E::Path(ref path) = expr.kind else {
+                return Err(unsupported());
+            };
+            if check.expr_ty(expr) != ty || !check.expr_adjustments(expr).is_empty() {
+                return Err(unsupported());
+            }
+            let variant_id = match check.qpath_res(path, expr.hir_id) {
+                Res::Def(hir::def::DefKind::Variant, variant_id) => variant_id,
+                Res::Def(
+                    hir::def::DefKind::Ctor(hir::def::CtorOf::Variant, hir::def::CtorKind::Const),
+                    ctor_id,
+                ) => tcx.parent(ctor_id),
+                _ => return Err(unsupported()),
+            };
+            let Some(variant) = def
+                .variants()
+                .iter()
+                .find(|variant| variant.def_id == variant_id)
+            else {
+                return Err(unsupported());
+            };
+            if !variant.fields.is_empty() {
+                return Err(unsupported());
+            }
+            return self.constant_adt(ty, def, variant, Vec::new());
+        }
         let E::Struct(_, fields, hir::StructTailExpr::None) = expr.kind else {
             return Err(unsupported());
         };

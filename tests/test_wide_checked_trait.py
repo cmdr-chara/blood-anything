@@ -106,6 +106,7 @@ class WideCheckedTrait(unittest.TestCase):
             for text in binary_cases:
                 escaped = text.replace('\\', '\\\\').replace('"', '\\"')
                 main.append(f' show_u(widechecked::binary_to_decimal("{escaped}"));')
+            main.append(' println!("{}", widechecked::product_range_i(33));')
             main.append(' println!("{}", widechecked::product_vec_i(vec![2i128, -3, 5, -7]));')
             main.append(' println!("{}", widechecked::product_vec_u(vec![2u128, 3, 5, 7]));')
             main.append(' println!("{}", widechecked::product_vec_u(vec![]));')
@@ -132,11 +133,10 @@ class WideCheckedTrait(unittest.TestCase):
             positive = [
                 "checked_u128_add", "checked_u128_sub", "checked_i128_add", "checked_i128_sub",
                 "checked_u128_mul", "checked_i128_mul", "product_vec_i", "product_vec_u",
-                "binary_to_decimal",
+                "binary_to_decimal", "product_range_i",
             ]
             for name in positive:
                 self.assertIsNone(items[name]["todo"], name)
-            self.assertEqual(items["product_range_i"]["todo"], "wide range iterator")
             lines = ['test "wide checked trait arithmetic and binary conversion" {']
             cursor = 0
             case_number = 0
@@ -163,6 +163,7 @@ class WideCheckedTrait(unittest.TestCase):
                 emit_option(f'baport.binary_to_decimal("{escaped}")', oracle[cursor], case_number)
                 cursor += 1
                 case_number += 1
+            lines.append(f"    assert baport.product_range_i({pair(33)}) == {pair(oracle[-4])}")
             lines.append(f"    assert baport.product_vec_i([{pair(2)}, {pair(-3)}, {pair(5)}, {pair(-7)}]) == {pair(oracle[-3])}")
             lines.append(f"    assert baport.product_vec_u([{pair(2)}, {pair(3)}, {pair(5)}, {pair(7)}]) == {pair(oracle[-2])}")
             lines.append(f"    assert baport.product_vec_u([]) == {pair(oracle[-1])}")
@@ -183,4 +184,4 @@ class WideCheckedTrait(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("executed=1 passed=1", result.stdout)
-            self.assertEqual(cursor + 3, len(oracle))
+            self.assertEqual(cursor + 4, len(oracle))
