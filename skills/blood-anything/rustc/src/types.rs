@@ -1,27 +1,3 @@
-// Portions derived from rs2blood (https://github.com/Diridibindy/rs2blood),
-// revision db76361: higher-ranked region erasure for closure values.
-//
-// MIT License
-//
-// Copyright (c) 2026 Diridibindy
-//
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in all
-// copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-// SOFTWARE.
 use hir::def_id::DefId;
 use rustc_middle::ty::{self, Interner, Ty, TyCtxt, TypeVisitableExt, Upcast, consts::ConstExt};
 use rustc_span::sym;
@@ -970,28 +946,6 @@ pub(crate) fn replace_type_token(ty: &str, token: &str, replacement: &str) -> St
     }
     flush(&mut part, &mut out);
     out
-}
-
-// Higher-ranked references in a closure bound are calling-convention
-// lifetimes. Blood passes the immutable values themselves, so those regions
-// are erased before measuring or naming the value type.
-pub fn erase_bound_regions<'tcx>(tcx: TyCtxt<'tcx>, value: Ty<'tcx>) -> Ty<'tcx> {
-    if !value.has_escaping_bound_vars() {
-        return tcx.erase_and_anonymize_regions(value);
-    }
-    struct Replace<'tcx>(TyCtxt<'tcx>);
-    impl<'tcx> ty::BoundVarReplacerDelegate<'tcx> for Replace<'tcx> {
-        fn replace_region(&mut self, _: ty::BoundRegion<'tcx>) -> ty::Region<'tcx> {
-            self.0.lifetimes.re_erased
-        }
-        fn replace_ty(&mut self, _: ty::BoundTy<'tcx>) -> Ty<'tcx> {
-            self.0.types.unit
-        }
-        fn replace_const(&mut self, _: ty::BoundConst<'tcx>) -> ty::Const<'tcx> {
-            unreachable!()
-        }
-    }
-    tcx.erase_and_anonymize_regions(tcx.replace_escaping_bound_vars_uncached(value, Replace(tcx)))
 }
 
 pub struct Types<'tcx> {
@@ -2696,6 +2650,26 @@ impl<'tcx> Types<'tcx> {
                                 && (self.owns_params(id) || self.tree_wrapper(id))
                             {
                                 params.push(self.snapshot_type(arg)?);
+                                continue;
+                            }
+                            // Copy on the aggregate only proves that its pointers
+                            // can be copied. Erasing them also copies the pointees.
+                            // Never use assumed Copy bounds for that operation.
+                            let current_env = *self.typing_env.borrow();
+                            if !arg.is_ref()
+                                && let Some(env) = current_env
+                                && tcx.type_is_copy_modulo_regions(env, arg)
+                                && arg.walk().filter_map(|a| a.as_type()).all(|part| {
+                                    match part.kind() {
+                                        ty::Ref(_, inner, hir::Mutability::Not) =>
+                                            tcx.type_is_copy_modulo_regions(env, *inner),
+                                        ty::Ref(..) => false,
+                                        _ => true,
+                                    }
+                                })
+                                && self.snapshot_borrowed_data(arg)
+                            {
+                                params.push(self.blood(arg)?);
                                 continue;
                             }
                             return Err(format!("borrowed generic argument {arg}"));

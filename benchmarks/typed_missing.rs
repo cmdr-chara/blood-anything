@@ -2620,7 +2620,6 @@ pub fn image() {
         println!("    assert pixel.field0 == {:?} && calls == {calls}", pixel.0);
         println!("}}");
     }
-    println!("impl BaTrait_std_ops_Deref<[u8]> for [u8] {{ fn deref(data: Self) -> [u8] {{ data }} }}");
     println!("impl BaTrait_std_ops_Deref<[u16]> for [u16] {{ fn deref(data: Self) -> [u16] {{ data }} }}");
 
     println!("test \"missing image invert colors\" {{");

@@ -185,14 +185,14 @@ pub fn guarded(source: &Source) -> Result<u32, u32> {
             run(*CLI, manifest, port, cwd=root)
             report = json.loads((port / "translation.json").read_text())
             functions = {f["name"]: f["todo"] for f in report["functions"] + report["instances"]}
-            for name in ("Source_report", "Source_report__u32", "route", "wrap"):
+            for name in ("Source_report", "Source_report__u32", "route", "wrap", "owned"):
                 self.assertIsNone(functions[name])
-            for name in ("owned", "indirect", "effects", "guarded"):
+            for name in ("indirect", "effects", "guarded"):
                 self.assertIsNotNone(functions[name])
 
             (root / "src").mkdir()
             (root / "src/main.rs").write_text("""
-use fixture::{Source, route, wrap};
+use fixture::{Source, owned, route, wrap};
 struct Probe(u32);
 impl auxiliary::Sink for Probe {
     type Output = u32;
@@ -206,9 +206,10 @@ fn main() {
     println!("{}", route(&small, Probe(9)).unwrap_err());
     println!("{}", wrap(&large, Probe(13)).unwrap());
     println!("{}", wrap(&small, Probe(15)).unwrap_err());
+    println!("{}", owned(small, Probe(19)).unwrap_err());
 }
 """)
-            direct, error, ok, forwarded = run("cargo", "run", "--quiet", cwd=root).splitlines()
+            direct, error, ok, forwarded, by_value = run("cargo", "run", "--quiet", cwd=root).splitlines()
             with (port / "port.blood").open("a") as f:
                 f.write("""
 pub struct Probe { bias: u32 }
@@ -234,8 +235,10 @@ test "dispatch and forwarding" {
     assert match a { .Ok(n) => n == %s, _ => false }
     let b = (try wrap<u32, Probe>(Source { value: 4 }, Probe { bias: 15 }))
     assert match b { .Err(e) => e.value == %s, _ => false }
+    let c = (try owned<u32, Probe>(Source { value: 4 }, Probe { bias: 19 }))
+    assert match c { .Err(e) => e.value == %s, _ => false }
 }
-""" % (direct, direct, error, ok, forwarded))
+""" % (direct, direct, error, ok, forwarded, by_value))
             check = json.loads(run("blood", "check", "--json", "--all-errors", "--db", root / "check"))
             self.assertTrue(check["ok"], check)
             result = run("blood", "test", "--engine", "native", "--db", root / "native")

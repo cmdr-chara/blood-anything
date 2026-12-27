@@ -1,28 +1,3 @@
-// Portions of this file are derived from rs2blood
-// (https://github.com/Diridibindy/rs2blood, revision db76361):
-// the standard library method mappings for hash containers in
-// hash_container_method are adapted from src/stdmap.rs.
-//
-// Copyright (c) 2026 Diridibindy
-//
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in all
-// copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-// SOFTWARE.
-
 use super::*;
 use crate::LangItem;
 use crate::program::strip_trivial_hir;
@@ -8889,6 +8864,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.program.functions[&self.key].ordered.contains(&param.index)
                     && self.program.functions[&self.key].copies.contains(&param.index)
             }
+            ty::Ref(_, inner, hir::Mutability::Not)
+                if self.program.types.snapshot_cloneable_data(*inner) =>
+            {
+                self.structural_heap_order(*inner)
+            }
             ty::Tuple(fields) => fields.iter().all(|field| self.structural_heap_order(field)),
             ty::Adt(..) => self.heap_reverse_element(ty)
                 .is_some_and(|inner| self.structural_heap_order(inner)),
@@ -8947,6 +8927,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Some(format!("{left} == {right}"))
             }
             ty::Param(_) => Some(format!("{left} == {right}")),
+            ty::Ref(_, inner, hir::Mutability::Not)
+                if self.program.types.snapshot_cloneable_data(*inner) =>
+            {
+                self.heap_eq(&left, *inner, &right, inverted)
+            }
             ty::Tuple(fields) => {
                 let mut tests = Vec::new();
                 for (index, field) in fields.iter().enumerate() {
@@ -8972,6 +8957,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Some(format!("{left} {} {right}", if inverted { "<" } else { ">" }))
             }
             ty::Param(_) => Some(format!("{left} {} {right}", if inverted { "<" } else { ">" })),
+            ty::Ref(_, inner, hir::Mutability::Not)
+                if self.program.types.snapshot_cloneable_data(*inner) =>
+            {
+                self.heap_gt(&left, *inner, &right, inverted)
+            }
             ty::Tuple(fields) => {
                 let mut choices = Vec::new();
                 for (index, field) in fields.iter().enumerate() {
@@ -9013,6 +9003,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Some(value.to_owned())
             }
             ty::Param(_) => Some(value.to_owned()),
+            ty::Ref(_, inner, hir::Mutability::Not)
+                if self.program.types.snapshot_cloneable_data(*inner) =>
+            {
+                self.heap_copy(value, *inner)
+            }
             ty::Tuple(fields) => {
                 if fields.len() == 1 {
                     let copied = self.heap_copy(
@@ -16397,7 +16392,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.trait_of_assoc(id).is_none()
             && matches!(tcx.crate_name(id.krate).as_str(), "std" | "alloc" | "core")
         {
-            return self.hash_container_method(e, receiver, ty, name, args);
+            return self.hash_operation(receiver, ty, name, args);
         }
         if matches!(name, "copied" | "cloned")
             && args.is_empty()
@@ -17092,95 +17087,76 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some((map_receiver, key)))
     }
 
-    fn hash_container_method(
+    fn hash_operation(
         &mut self,
-        e: &'tcx Expr<'tcx>,
         receiver: &'tcx Expr<'tcx>,
-        ty: Ty<'tcx>,
-        name: &str,
-        args: &'tcx [Expr<'tcx>],
+        container: Ty<'tcx>,
+        method: &str,
+        arguments: &'tcx [Expr<'tcx>],
     ) -> Code {
-        let is_map = self.program.types.hash_map(ty);
-        let key_ty = match ty.kind() {
-            ty::Adt(_, targs) => targs.type_at(0),
-            _ => return Err("hash container shape".into()),
+        let ty::Adt(_, params) = container.kind() else {
+            return Err("hash container shape".into());
         };
-        if !self.program.types.cloneable_data(key_ty) {
+        let types = &self.program.types;
+        let map = types.hash_map(container);
+        let key_type = params.type_at(0);
+        if !types.cloneable_data(key_type) {
             return Err("hash container key".into());
         }
-        let n = e.hir_id.local_id.as_u32();
-        match (name, args) {
-            ("len" | "is_empty" | "clear", []) => {
-                let recv = self.expr(receiver)?;
-                return Ok(format!("{recv}.{name}()"));
+
+        // Rust returns the displaced entry. Capture the destination first,
+        // then evaluate both operands before changing the collection.
+        if let (true, "insert", [key, value]) = (map, method, arguments) {
+            let value_type = params.type_at(1);
+            if !types.cloneable_data(value_type) {
+                return Err("hash insert value".into());
             }
-            ("contains_key" | "contains", [key]) => {
-                let recv = self.expr(receiver)?;
-                let key = self.expr(key)?;
-                return Ok(format!("{recv}.contains({key})"));
+            let mut setup = Vec::new();
+            let destination = self.exclusive_place(receiver, &mut setup)?
+                .ok_or("hash insert receiver")?;
+            let key_local = self.unique_local("baMapKey".into());
+            let value_local = self.unique_local("baMapValue".into());
+            let displaced = self.unique_local("baDisplaced".into());
+            for (local, ty, expr) in [(&key_local, key_type, key), (&value_local, value_type, value)] {
+                let ty = self.ty(ty)?;
+                let operand = self.direct_value(expr)?;
+                setup.push(format!("let {local}: {ty} = {operand}"));
             }
-            ("insert", [key, value]) if is_map => {
-                // Rust answers the replaced value. Blood's insert returns
-                // unit, so the exact shape removes first: a remove followed
-                // by an insert of the same key is indistinguishable inside
-                // one expression, and key/value still evaluate left to right
-                // before either map operation.
-                let value_ty = self.check.expr_ty(value);
-                if !self.program.types.cloneable_data(value_ty) {
-                    return Err("hash insert value".into());
-                }
-                // The receiver appears twice, so its index runs only once here.
-                let mut lines = Vec::new();
-                let Some(recv) = self.exclusive_place(receiver, &mut lines)? else {
-                    return Err("hash insert receiver".into());
-                };
-                let k = self.unique_local(format!("baHashKey{n}"));
-                let v = self.unique_local(format!("baHashValue{n}"));
-                let old = self.unique_local(format!("baHashOld{n}"));
-                let kt = self.ty(key_ty)?;
-                let vt = self.ty(value_ty)?;
-                let key = self.direct_value(key)?;
-                let value = self.direct_value(value)?;
-                lines.extend([
-                    format!("let {k}: {kt} = {key}"),
-                    format!("let {v}: {vt} = {value}"),
-                    format!("let {old} = {recv}.remove({k})"),
-                    format!("{recv}.insert({k}, {v})"),
-                    old,
-                ]);
-                return Ok(block(&lines));
-            }
-            ("insert", [key]) if !is_map => {
-                // HashSet::insert answers bool: exact because Blood's Set
-                // insert already reports whether the element was new.
-                let recv = self.expr(receiver)?;
-                let key = self.value(key)?;
-                return Ok(format!("{recv}.insert({key})"));
-            }
-            ("get", [key]) if is_map => {
-                let ty::Adt(_, targs) = ty.kind() else {
-                    return Err("hash get shape".into());
-                };
-                let value_ty = targs.type_at(1);
-                if !self.program.types.cloneable_data(value_ty) {
-                    return Err("hash get value".into());
-                }
-                let recv = self.expr(receiver)?;
-                let key = self.expr(key)?;
-                return Ok(format!("(try {recv}.get({key})).ok()"));
-            }
-            ("remove", [key]) => {
-                let recv = self.expr(receiver)?;
-                let key = self.expr(key)?;
-                return Ok(format!("{recv}.remove({key})"));
-            }
-            _ => {}
+            setup.push(format!("let {displaced} = {destination}.remove({key_local})"));
+            setup.push(format!("{destination}.insert({key_local}, {value_local})"));
+            setup.push(displaced);
+            return Ok(block(&setup));
         }
-        Err(format!(
-            "method std::collections::{}::{name}",
-            if is_map { "HashMap" } else { "HashSet" }
-        )
-        .into())
+
+        let unsupported = || {
+            let kind = if map { "HashMap" } else { "HashSet" };
+            format!("method std::collections::{kind}::{method}")
+        };
+        match arguments {
+            [] if matches!(method, "clear" | "len" | "is_empty") => {
+                Ok(format!("{}.{method}()", self.expr(receiver)?))
+            }
+            [key] => {
+                let collection = self.expr(receiver)?;
+                if !map && method == "insert" {
+                    return Ok(format!("{collection}.insert({})", self.value(key)?));
+                }
+                let lookup = self.expr(key)?;
+                match (map, method) {
+                    (true, "get") => {
+                        if !types.cloneable_data(params.type_at(1)) {
+                            return Err("hash get value".into());
+                        }
+                        Ok(format!("(try {collection}.get({lookup})).ok()"))
+                    }
+                    (true, "contains_key") | (false, "contains") =>
+                        Ok(format!("{collection}.contains({lookup})")),
+                    (_, "remove") => Ok(format!("{collection}.remove({lookup})")),
+                    _ => Err(unsupported()),
+                }
+            }
+            _ => Err(unsupported()),
+        }
     }
 
     fn float_operation(

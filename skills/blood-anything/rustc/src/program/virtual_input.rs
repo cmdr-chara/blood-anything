@@ -277,10 +277,9 @@ impl<'tcx> Uses<'_, 'tcx> {
         if !matches!(instance.def, ty::InstanceKind::Virtual(..)) {
             return None;
         }
-        let sig = tcx
-            .fn_sig(method)
-            .instantiate(tcx, substitutions)
-            .skip_binder();
+        let sig = tcx.instantiate_bound_regions_with_erased(
+            tcx.fn_sig(method).instantiate(tcx, substitutions).skip_normalization(),
+        );
         if sig.safety().is_unsafe()
             || sig.c_variadic()
             || args.len() + 1 != sig.inputs().len()
@@ -322,7 +321,7 @@ impl<'tcx> Uses<'_, 'tcx> {
         if !matches!(kind, ty::ClosureKind::Fn | ty::ClosureKind::FnMut) {
             return None;
         }
-        let tuple = principal.skip_binder().args.type_at(0);
+        let tuple = tcx.instantiate_bound_regions_with_erased(principal).args.type_at(0);
         let ty::Tuple(params) = tuple.kind() else {
             return None;
         };
@@ -345,7 +344,7 @@ impl<'tcx> Uses<'_, 'tcx> {
 
     fn argument(&self, arg: &hir::Expr<'tcx>, param: Ty<'tcx>) -> Option<String> {
         let tcx = self.types.tcx;
-        let expected = crate::types::erase_bound_regions(tcx, param);
+        let expected = tcx.erase_and_anonymize_regions(param);
         let actual = tcx.erase_and_anonymize_regions(self.check.expr_ty_adjusted(arg));
         if expected != actual {
             return None;

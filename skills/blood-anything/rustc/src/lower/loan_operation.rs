@@ -52,7 +52,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             || !callee.effects.fails.is_empty()
             || !callee.effects.needs.is_empty()
             || callee.todo.is_some()
-            || erase(self.check.expr_ty(source)) != sig.inputs()[0]
+            || erase(self.check.expr_ty_adjusted(source)) != sig.inputs()[0]
             || !builtin_reborrow(self.check.expr_adjustments(source))
             || !self.check.expr_adjustments(object).is_empty()
             || erase(self.check.expr_ty_adjusted(borrow)) != sig.inputs()[1]

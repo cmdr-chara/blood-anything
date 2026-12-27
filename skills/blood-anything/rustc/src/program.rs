@@ -520,7 +520,7 @@ fn callable<'tcx>(
     let mut kinds = Vec::new();
     for clause in tcx.param_env(id).caller_bounds() {
         if let Some(bound) = clause.as_trait_clause()
-            && let bound = bound.skip_binder()
+            && let bound = tcx.instantiate_bound_regions_with_erased(bound)
             && is_param(bound.self_ty())
             && matches!(
                 tcx.fn_trait_kind_from_def_id(bound.def_id()),
@@ -531,7 +531,7 @@ fn callable<'tcx>(
             inputs = Some(bound.trait_ref.args.type_at(1));
         }
         if let Some(bound) = clause.as_projection_clause()
-            && let bound = bound.skip_binder()
+            && let bound = tcx.instantiate_bound_regions_with_erased(bound)
             && is_param(bound.projection_term.self_ty())
             && tcx.is_lang_item(tcx.parent(bound.def_id()), crate::LangItem::FnOnce)
         {
@@ -546,10 +546,10 @@ fn callable<'tcx>(
     };
     let inputs: Vec<_> = raw_inputs
         .iter()
-        .map(|ty| crate::types::erase_bound_regions(tcx, ty))
+        .map(|ty| tcx.erase_and_anonymize_regions(ty))
         .collect();
     let static_factory = inputs.is_empty() && types.static_handle(output).is_some();
-    let output = crate::types::erase_bound_regions(tcx, output);
+    let output = tcx.erase_and_anonymize_regions(output);
     let input_ok = |ty: ty::Ty<'tcx>| {
         let inner = ty.peel_refs();
         !crate::types::wide_int(inner)
