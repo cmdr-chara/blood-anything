@@ -2559,8 +2559,8 @@ fn generic_merge_sorts() {
 
 fn integer_formats_and_powers() {
     use the_algorithms_rust::bit_manipulation::binary_coded_decimal;
-    use the_algorithms_rust::ciphers::base16_encode;
-    use the_algorithms_rust::conversions::binary_to_hexadecimal;
+    use the_algorithms_rust::ciphers::{base16_decode, base16_encode};
+    use the_algorithms_rust::conversions::{binary_to_hexadecimal, hexadecimal_to_decimal};
     use the_algorithms_rust::math::{
         generate_perfect_numbers, get_mersenne_primes, is_mersenne_prime,
     };
@@ -2571,6 +2571,45 @@ fn integer_formats_and_powers() {
     }
     for bytes in [vec![], vec![0], vec![1, 15, 16, 255], (0..=255u8).collect()] {
         println!("    assert base16_encode({bytes:?}) == {:?}", base16_encode(&bytes));
+    }
+    println!("}}");
+    println!("test \"hexadecimal text to decimal\" {{");
+    for input in [
+        "",
+        "0",
+        "45",
+        "2b3",
+        "ABCDEF",
+        "abcdef",
+        "7fffffff",
+        "ffffffffffffffff",
+        "fffffffffffffffff",
+        "xyz",
+        "0xabc",
+    ] {
+        println!("    match (try hexadecimal_to_decimal({input:?})) {{");
+        match hexadecimal_to_decimal(input) {
+            Ok(value) => println!("        .Ok(x) => {{ assert x == {value}u64 }},"),
+            Err(error) => println!("        .Err(e) => {{ assert e.value == {error:?} }},"),
+        }
+        println!("        _ => {{ assert false }}\n    }}");
+    }
+    println!("}}");
+    println!("test \"base16 text decode\" {{");
+    for input in ["", "00", "0001FF", "48656C6C6F", "486", "abcdef", "GG"] {
+        println!("    match (try base16_decode({input:?})) {{");
+        match base16_decode(input) {
+            Ok(bytes) => {
+                println!("        .Ok(x) => {{");
+                println!("            assert x.len() == {}u64", bytes.len());
+                for (index, byte) in bytes.iter().enumerate() {
+                    println!("            assert x[{index}] == {byte}u8");
+                }
+                println!("        }},");
+            }
+            Err(error) => println!("        .Err(e) => {{ assert e.value == {error:?} }},"),
+        }
+        println!("        _ => {{ assert false }}\n    }}");
     }
     println!("}}");
     println!("test \"binary text zero padding\" {{");

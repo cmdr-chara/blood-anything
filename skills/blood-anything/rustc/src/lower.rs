@@ -530,6 +530,40 @@ pub(super) fn scalar_default(ty: Ty<'_>) -> Option<&'static str> {
 }
 
 impl<'a, 'tcx> Lower<'a, 'tcx> {
+    fn expr_uses_local(&self, key: hir::HirId, expr: &'tcx Expr<'tcx>) -> bool {
+        struct Uses<'b, 'tcx> {
+            check: &'b TypeckResults<'tcx>,
+            key: hir::HirId,
+            used: bool,
+        }
+        impl<'b, 'tcx> intravisit::Visitor<'tcx> for Uses<'b, 'tcx> {
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                if self.used {
+                    return;
+                }
+                if let E::Path(ref path) = expr.kind
+                    && self.check.qpath_res(path, expr.hir_id) == Res::Local(self.key)
+                {
+                    self.used = true;
+                    return;
+                }
+                intravisit::walk_expr(self, expr);
+            }
+        }
+        let mut uses = Uses {
+            check: self.check.raw,
+            key,
+            used: false,
+        };
+        intravisit::Visitor::visit_expr(&mut uses, expr);
+        uses.used
+    }
+
+    fn arm_uses_local(&self, key: hir::HirId, arm: &'tcx hir::Arm<'tcx>) -> bool {
+        arm.guard.is_some_and(|guard| self.expr_uses_local(key, guard))
+            || self.expr_uses_local(key, arm.body)
+    }
+
     pub fn new(program: &'a Program<'tcx>, key: Key<'tcx>) -> Self {
         let id = key.id;
         let tcx = program.types.tcx;
@@ -10799,7 +10833,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     self.integer_try_from_unobserved(local.init, local.pat)?
                 {
                     subject
-                } else if parsed_ok && let Some(parsed) = self.parse_number(local.init)? {
+                } else if parsed_ok
+                    && let Some(parsed) = self.parse_number(local.init)?.or(self.parse_radix(local.init)?)
+                {
                     let ok_ty = result_parts(self.tcx, self.check.expr_ty(local.init))
                         .map(|pair| pair.0)
                         .ok_or("parse Result shape")?;
@@ -11868,7 +11904,13 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                                 .tcx
                                 .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultErr)
                             {
-                                matches!(fields, [inner] if matches!(inner.kind, PatKind::Wild))
+                                matches!(fields, [inner] if match inner.kind {
+                                    PatKind::Wild => true,
+                                    PatKind::Binding(_, key, _, None) => {
+                                        !self.arm_uses_local(key, arm)
+                                    }
+                                    _ => false,
+                                })
                             } else {
                                 self.tcx
                                     .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultOk)
@@ -11877,7 +11919,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         _ => false,
                     });
                 let parsed_result = if error_payload_unused {
-                    self.parse_number(head)?
+                    self.parse_number(head)?.or(self.parse_radix(head)?)
                 } else {
                     None
                 };
