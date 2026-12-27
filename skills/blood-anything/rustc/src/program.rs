@@ -7002,14 +7002,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let name = &method.name;
             let bound = format!("{name}<{}>", method.arguments.join(", "));
             ensure_generic_bound(&mut f.generics, &method.owner, &bound);
-            let (params, inputs) = if method.arguments.len() == 1 {
-                ("Source", "mut source: Source")
-            } else {
-                ("Source, Buffer", "mut source: Source, mut buffer: Buffer")
-            };
-            method_traits.insert(format!(
-                "pub trait {name}<{params}> {{\n    fn apply({inputs}) -> Option<Self>\n}}"
-            ));
+            method_traits.insert(method.declaration.clone());
         }
     }
     definitions.extend(method_traits);

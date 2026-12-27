@@ -251,6 +251,7 @@ pub struct IteratorMethod {
     pub owner: String,
     pub name: String,
     pub arguments: Vec<String>,
+    pub declaration: String,
 }
 
 pub struct Lower<'a, 'tcx> {

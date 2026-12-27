@@ -1306,6 +1306,47 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         if let Some(tr) = self.tcx.trait_of_assoc(method) {
+            if !capture
+                && !tr.is_local()
+                && matches!(self.tcx.item_name(method).as_str(), "fold" | "extend")
+                && let ty::Param(owner) = self.check.raw.node_args(e.hir_id).type_at(0).kind()
+                && self.caller_param_has_trait(owner.index, tr)
+            {
+                let owner = type_param_name(owner.name, owner.index);
+                let site = self.check.node_args(e.hir_id);
+                if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
+                    && self.tcx.item_name(method).as_str() == "fold"
+                    && let [start, callback] = args
+                    && matches!(start.kind, E::Tup([]))
+                    && self.check.expr_ty(e).is_unit()
+                    && self.expr_local(receiver).is_some()
+                    && self.check.expr_ty(receiver) == site.type_at(0)
+                    && let E::Closure(closure) = callback.kind
+                    && self.owned_tuple_callback(closure)
+                {
+                    return Some(self.unit_tuple_fold(receiver, owner, closure, method, site));
+                }
+                if self.tcx.crate_name(tr.krate).as_str() == "core"
+                    && matches!(self.tcx.def_path_str(tr).as_str(),
+                        "std::iter::Extend" | "core::iter::Extend")
+                    && self.tcx.item_name(method).as_str() == "extend"
+                    && let [once] = args
+                    && let E::Call(fun, [value]) = once.kind
+                    && matches!(fun.kind, E::Path(_))
+                    && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+                    && id.krate == tr.krate
+                    && matches!(self.tcx.def_path_str(id).as_str(),
+                        "std::iter::once" | "core::iter::once")
+                    && self.check.expr_ty(value) == site.type_at(1)
+                    && self.expr_local(value).is_some()
+                    && let Some(key) = self.expr_local(receiver)
+                    && let Some(place) = self.bindings.get(&key).cloned()
+                    && matches!(self.check.expr_ty(receiver).kind(),
+                        ty::Ref(_, inner, hir::Mutability::Mut) if *inner == site.type_at(0))
+                {
+                    return Some(self.extend_single_item(owner, place, value, site.type_at(0)));
+                }
+            }
             // `vec::IntoIter<T>` is represented by its backing Vec, so the
             // initial conversion of an owned Vec is the identity. This must
             // not become a synthetic operation on the owner of `T`: cloning
@@ -1426,6 +1467,131 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
         Some(self.call_operation(e, tr, method, &all, capture))
+    }
+
+    // A unit accumulator carries no state. The tuple is consumed by
+    // the callback, and its borrowed captures must be existing places.
+    fn owned_tuple_callback(&self, closure: &'tcx hir::Closure<'tcx>) -> bool {
+        let [state, row] = self.tcx.hir_body(closure.body).params else {
+            return false;
+        };
+        let PatKind::Tuple(fields, rest) = row.pat.kind else {
+            return false;
+        };
+        matches!(state.pat.kind, PatKind::Tuple([], _))
+            && !fields.is_empty()
+            && rest.as_opt_usize().is_none()
+            && matches!(self.check.pat_ty(row.pat).kind(), ty::Tuple(_))
+            && fields.iter().all(|field| {
+                matches!(field.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None))
+                    && !self.program.types.borrowed(self.check.pat_ty(field))
+            })
+            && self.tcx.closure_captures(closure.def_id).iter().all(|capture| {
+                capture.is_by_ref()
+                    && self.bindings.contains_key(&capture.get_root_variable())
+                    && !self.has_interior_borrow(capture.place.base_ty.peel_refs())
+            })
+    }
+
+    fn require_iterator_method(&mut self, method: IteratorMethod) -> Result<(), String> {
+        if self.iterator_methods.iter().any(|other| {
+            other.name == method.name && other.owner == method.owner && other.arguments != method.arguments
+        }) {
+            return Err("conflicting iterator method witnesses".into());
+        }
+        if !self.iterator_methods.contains(&method) {
+            self.iterator_methods.push(method);
+        }
+        Ok(())
+    }
+
+    // Keep both virtual calls intact. Iterator::fold can be overridden,
+    // and Extend::extend can observe the exact Once iterator it receives.
+    fn unit_tuple_fold(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        owner: String,
+        closure: &'tcx hir::Closure<'tcx>,
+        method: DefId,
+        site: ty::GenericArgsRef<'tcx>,
+    ) -> Code {
+        let body = self.tcx.hir_body(closure.body);
+        let pat = body.params[1].pat;
+        let item = self.ty(self.check.pat_ty(pat))?;
+        let input = self.direct_value(receiver)?;
+        let pattern = self.pattern(pat)?;
+        let previous = self.in_closure;
+        self.in_closure = true;
+        let result = self.expr(body.value);
+        self.in_closure = previous;
+        let result = result?;
+        if !self.key.is_original() {
+            let tcx = self.tcx;
+            let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            let iter = site.type_at(0);
+            // Only the standard default is a next loop. Never replace an
+            // overridden fold, even on an iterator with a known next body.
+            if !iter.ty_adt_def().is_some_and(|def| def.did().is_local())
+                || !self.program.types.is_copy(iter)
+                || !matches!(ty::Instance::try_resolve(tcx, env, method, site),
+                    Ok(Some(instance)) if instance.def_id() == method)
+            {
+                return Err("custom tuple fold".into());
+            }
+            let next = tcx.require_lang_item(crate::LangItem::IteratorNext, receiver.span);
+            let (target, args) = self.resolved(next, tcx.mk_args(&[iter.into()]));
+            if !target.is_local() || !args.is_empty() || track_caller(tcx, target) {
+                return Err("tuple fold next".into());
+            }
+            let key = Key::original(target);
+            let function = self.program.functions.get(&key).ok_or("tuple fold next")?;
+            self.calls.push(Call { target: key, handles_error: false, origins: vec![None] });
+            let cursor = self.unique_local("baFoldCursor".into());
+            return Ok(format!(
+                "{{ let {cursor} = {input}; while true {{ match move {}(mut {cursor}) {{ .Some({pattern}) => {result}, .None => break }} }} }}",
+                function.name
+            ));
+        }
+        let row = self.unique_local("baFoldRow".into());
+        let unit = self.unique_local("baFoldStart".into());
+        self.require_iterator_method(IteratorMethod {
+            owner,
+            name: "BaFoldUnit".into(),
+            arguments: vec![item.clone()],
+            declaration: "pub trait BaFoldUnit<Item> {\n    fn fold_unit(move source: Self, start: (), f: (move (), move Item) -> ()) -> ()\n}".into(),
+        })?;
+        Ok(format!(
+            "BaFoldUnit.fold_unit(move {input}, (), |move {unit}: (), move {row}: {item}| {{ match move {row} {{ {pattern} => {result} }} }})"
+        ))
+    }
+
+    fn extend_single_item(
+        &mut self,
+        owner: String,
+        place: String,
+        value: &'tcx Expr<'tcx>,
+        dest: Ty<'tcx>,
+    ) -> Code {
+        let item = self.ty(self.check.expr_ty(value))?;
+        let input = self.direct_value(value)?;
+        if !self.key.is_original() {
+            // Vec<T>: Extend<T> consumes the single, owned item from Once.
+            if let ty::Adt(def, args) = dest.kind()
+                && self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                && args.type_at(0) == self.check.expr_ty(value)
+                && self.program.types.is_copy(args.type_at(0))
+            {
+                return Ok(format!("{place}.push({input})"));
+            }
+            return Err("custom concrete extend once".into());
+        }
+        self.require_iterator_method(IteratorMethod {
+            owner,
+            name: "BaExtendOnce".into(),
+            arguments: vec![item],
+            declaration: "pub trait BaExtendOnce<Item> {\n    fn extend_once(mut dest: Self, move item: Item) -> ()\n}".into(),
+        })?;
+        Ok(format!("BaExtendOnce.extend_once(mut {place}, move {input})"))
     }
 
     pub(super) fn call_operation(
@@ -1593,11 +1759,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             arguments.push(self.ty(buffer).ok()?);
         }
-        if self.iterator_methods.iter().any(|other| {
-            other.name == name && other.owner == owner && other.arguments != arguments
-        }) {
-            return Some(Err("conflicting iterator method witnesses".into()));
-        }
         let mut places = Vec::new();
         let mut setup = Vec::new();
         for arg in args {
@@ -1615,12 +1776,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             places.push(format!("mut {place}"));
         }
         let call = format!("{name}.apply<{owner}>({})", places.join(", "));
-        self.iterator_methods.push(IteratorMethod {
+        let (params, inputs) = if arguments.len() == 1 {
+            ("Source", "mut source: Source")
+        } else {
+            ("Source, Buffer", "mut source: Source, mut buffer: Buffer")
+        };
+        let required = self.require_iterator_method(IteratorMethod {
+            declaration: format!(
+                "pub trait {name}<{params}> {{\n    fn apply({inputs}) -> Option<Self>\n}}"
+            ),
             owner,
             name,
             arguments,
         });
-        Some(Ok(call))
+        Some(required.map(|()| call))
     }
 
     // Resolving a generic projection can return no Instance even though

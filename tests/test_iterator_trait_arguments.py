@@ -126,6 +126,127 @@ class IteratorTraitArguments(unittest.TestCase):
         self.assertEqual(result.returncode, 0, log)
         self.assertIn(f"executed={expected} passed={expected} failed=0 skipped=0 refused=0", log)
 
+    def test_unit_fold_dispatches_extend_once_for_each_column(self):
+        source_text = r"""
+#[derive(Clone, Copy)]
+pub struct Rows { pub at: i32 }
+impl Iterator for Rows {
+    type Item = (i32, i16);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.at >= 4 { return None; }
+        self.at += 1;
+        Some((self.at, (self.at + 4) as i16))
+    }
+}
+pub fn distribute<I, A, B, L, R>(rows: I) -> (L, R)
+where I: Iterator<Item = (A, B)>, L: Extend<A> + Default, R: Extend<B> + Default {
+    let mut result = (L::default(), R::default());
+    let (a, b) = &mut result;
+    rows.fold((), |(), (x, y)| {
+        b.extend(std::iter::once(y));
+        a.extend(std::iter::once(x));
+    });
+    result
+}
+pub fn run(rows: Rows) -> (Vec<i32>, Vec<i16>) { distribute(rows) }
+
+#[derive(Clone, Copy)]
+pub struct Special { pub count: i32, pub allow_next: bool }
+impl Iterator for Special {
+    type Item = (i32, i16);
+    fn next(&mut self) -> Option<Self::Item> {
+        assert!(self.allow_next);
+        if self.count <= 0 { return None; }
+        self.count -= 1;
+        Some((8, 3))
+    }
+    fn fold<B, F: FnMut(B, Self::Item) -> B>(mut self, mut init: B, mut f: F) -> B {
+        while self.count > 0 {
+            self.count -= 1;
+            init = f(init, (8, 3));
+        }
+        init
+    }
+}
+pub fn custom(rows: Special) -> (Vec<i32>, Vec<i16>) { distribute(rows) }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "sample.rs"
+            port = root / "port"
+            source.write_text(source_text)
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            self.assertEqual([f["name"] for f in report["functions"] if f["todo"]], ["custom"])
+            self.assertEqual([i["todo"] for i in report["instances"] if i["todo"]], ["custom tuple fold"])
+            specialized, = [i["name"] for i in report["instances"] if not i["todo"]]
+            oracle = root / "oracle.rs"
+            oracle.write_text(source_text + r"""
+fn main() {
+    assert_eq!(run(Rows { at: 0 }), (vec![1, 2, 3, 4], vec![5, 6, 7, 8]));
+    assert_eq!(run(Rows { at: 4 }), (vec![], vec![]));
+    let special = Special { count: 2, allow_next: false };
+    assert_eq!(custom(special), (vec![8, 8], vec![3, 3]));
+}
+""")
+            subprocess.run(
+                ["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", root / "oracle"],
+                check=True,
+            )
+            subprocess.run([root / "oracle"], check=True)
+            with (port / "port.blood").open("a") as out:
+                out.write(r"""
+impl BaTrait_std_default_Default for Vec<i32> {
+    fn default() -> Vec<i32> { [] }
+}
+impl BaTrait_std_default_Default for Vec<i16> {
+    fn default() -> Vec<i16> { [] }
+}
+impl BaTrait_std_iter_Extend for Vec<i32> {}
+impl BaTrait_std_iter_Extend for Vec<i16> {}
+impl BaExtendOnce<i32> for Vec<i32> {
+    fn extend_once(mut dest: Self, move item: i32) -> () { dest.push(item) }
+}
+impl BaExtendOnce<i16> for Vec<i16> {
+    fn extend_once(mut dest: Self, move item: i16) -> () { dest.push(item) }
+}
+impl BaFoldUnit<(i32, i16)> for Rows {
+    fn fold_unit(move source: Self, start: (), f: (move (), move (i32, i16)) -> ()) -> () {
+        while Rows_next(mut source) is .Some(row) { f((), move row) }
+    }
+}
+impl BaFoldUnit<(i32, i16)> for Special {
+    fn fold_unit(move source: Self, start: (), f: (move (), move (i32, i16)) -> ()) -> () {
+        Special_fold<()>(source, (), |move s: (), row: (i32, i16)| { f((), (row.0, row.1)) })
+    }
+}
+test "virtual fold override without next" {
+    let rows = Special { count: 2, allow_next: false }
+    let cols = distribute<Special, i32, i16, Vec<i32>, Vec<i16>>(rows)
+    assert cols.0.len() == 2
+    assert cols.1.len() == 2
+    assert cols.0[0] == 8
+    assert cols.1[1] == 3
+}
+""")
+                generic = "distribute<Rows, i32, i16, Vec<i32>, Vec<i16>>"
+                for label, function in [("generic", generic), ("specialized", specialized), ("caller", "run")]:
+                    out.write(f"""
+test "unit fold {label}" {{
+    let cols = {function}(Rows {{ at: 0 }})
+    assert cols.0.len() == 4
+    assert cols.1.len() == 4
+    for i in 0u64..4u64 {{
+        assert cols.0[i] == i.to_i32() + 1
+        assert cols.1[i] == i.to_i16() + 5
+    }}
+    let empty = {function}(Rows {{ at: 4 }})
+    assert empty.0.len() == 0
+    assert empty.1.len() == 0
+}}
+""")
+            self.check_native(root, port, 4)
+
     def test_borrowed_for_resumes_after_missing_or_failed_item(self):
         source_text = r"""
 pub trait Extension: Iterator {
