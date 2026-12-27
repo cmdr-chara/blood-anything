@@ -7335,6 +7335,42 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok((start, end, valid))
     }
 
+
+    // str::get returns an immutable subslice only when both endpoints lie on
+    // UTF-8 boundaries. Range endpoints are evaluated once, in Rust's order,
+    // before the boundary checks; the returned text is an owned snapshot.
+    fn str_get(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+        id: DefId,
+    ) -> Result<Option<String>, String> {
+        if !self.str_method(id, "get")
+            || !self.check.expr_ty_adjusted(receiver).peel_refs().is_str()
+        {
+            return Ok(None);
+        }
+        let [range] = args else {
+            return Err("text get arity".into());
+        };
+        if !self.partial_range(range) && !self.range_full(range) {
+            return Err("text get index".into());
+        }
+        let n = e.hir_id.local_id.as_u32();
+        let source = self.unique_local(format!("baTextGet{n}"));
+        let option = self.ty(self.check.expr_ty(e))?;
+        let mut lines = vec![format!(
+            "let {source}: str = ({})[0..].clone()",
+            self.expr(receiver)?
+        )];
+        let (start, end, valid) = self.slice_bounds(&source, range, &mut lines)?;
+        lines.push(format!(
+            "if {valid} && std.text.is_char_boundary({source}, {start}) && std.text.is_char_boundary({source}, {end}) {{ {option}.Some(({source}[{start}..{end}]).clone()) }} else {{ {option}.None }}"
+        ));
+        Ok(Some(block(&lines)))
+    }
+
     // Shared elements can be copied as immutable snapshots. Range access
     // and slice splits also keep a view into the original storage.
     fn slice_access(
@@ -12093,6 +12129,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let Some(code) = self.trait_operation(e, false) {
             return code;
+        }
+        if let Some(code) = self.str_get(e, receiver, args, id)? {
+            return Ok(code);
         }
         if let Some(code) = self.slice_access(e, receiver, args, name, id)? {
             return Ok(code);
