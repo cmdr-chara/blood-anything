@@ -5160,7 +5160,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut current = raw;
         for adjustment in self.check.expr_adjustments(arg) {
             match adjustment.kind {
-                Adjust::Deref(DerefAdjustKind::Builtin) => current = adjustment.target,
+                Adjust::Deref(DerefAdjustKind::Builtin) => {
+                    if let ty::Adt(def, args) = current.kind()
+                        && def.is_box()
+                        && !self.program.types.erased_box(args)
+                        && !matches!(args.type_at(0).kind(), ty::Slice(_))
+                    {
+                        return false;
+                    }
+                    current = adjustment.target;
+                }
                 Adjust::Deref(DerefAdjustKind::Overloaded(op))
                     if op.mutbl == hir::Mutability::Not
                         && self.standard_deref_snapshot(current, adjustment.target) =>

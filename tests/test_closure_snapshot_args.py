@@ -48,6 +48,12 @@ pub fn vec_text(n: u32) -> u32 {
     let second = len(&bytes);
     first * 100 + second + bytes.len() as u32
 }
+
+pub fn erased_box_scalar(n: u32) -> u32 {
+    let read = |d: &u32| *d + n;
+    let boxed = Box::new(30u32 + n % 3);
+    read(&boxed)
+}
 '''
 
 NEGATIVE = r'''
@@ -75,6 +81,11 @@ pub fn cell_vec(n: u32) -> u32 {
     let read = |d: &[std::cell::Cell<u32>]| d.len() as u32;
     read(&rows)
 }
+pub fn boxed_vec(n: u32) -> u32 {
+    let rows = Box::new(vec![n as u8]);
+    let read = |d: &[u8]| d.len() as u32;
+    read(&rows)
+}
 '''
 
 
@@ -90,9 +101,9 @@ class ClosureSnapshotArguments(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             self.assertEqual(report["blocked"], 0)
             self.assertCountEqual(
-                report["verified_symbols"], ["repeated_text", "direct_string", "vec_text"]
+                report["verified_symbols"], ["repeated_text", "direct_string", "vec_text", "erased_box_scalar"]
             )
-            self.assertEqual(report["verified_samples"], 96)
+            self.assertEqual(report["verified_samples"], 128)
 
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             (port / "closure_snapshot_test.blood").write_text("""namespace baport
@@ -103,6 +114,8 @@ test "closure snapshot arguments" {
     assert direct_string(1) == 45
     assert vec_text(0) == 206
     assert vec_text(1) == 511
+    assert erased_box_scalar(0) == 30
+    assert erased_box_scalar(1) == 32
 }
 """)
             checked = subprocess.run(
@@ -133,7 +146,7 @@ test "closure snapshot arguments" {
             subprocess.run([*CLI, source, port], check=True)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["custom_deref", "handwritten_vec", "cell_vec"]:
+            for name in ["custom_deref", "handwritten_vec", "cell_vec", "boxed_vec"]:
                 self.assertEqual(items[name]["todo"], "non-scalar closure argument", name)
 
 
