@@ -98,6 +98,34 @@ pub fn mutable_first(mut x: MutBuf) -> u8 {
     x[0] = 9;
     x[0]
 }
+
+pub fn asmut_swap_ends(x: &mut MutBuf) {
+    let n = x.data.len();
+    let buf = x.as_mut();
+    if n > 0 {
+        let a = buf[0];
+        let b = buf[n - 1];
+        buf[0] = b;
+        buf[n - 1] = a;
+    }
+}
+
+pub struct OffsetMutBuf {
+    pub data: Vec<u8>,
+}
+impl Deref for OffsetMutBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &self.data[1..] }
+}
+impl DerefMut for OffsetMutBuf {
+    fn deref_mut(&mut self) -> &mut [u8] { &mut self.data[1..] }
+}
+
+pub fn offset_asmut_first(x: &mut OffsetMutBuf) -> u8 {
+    let buf = x.as_mut();
+    buf[0] = 9;
+    buf[0]
+}
 '''
 
 MAIN = r'''
@@ -213,6 +241,19 @@ fn main() {
             blood_opt_u8(actual)
         );
     }
+    for (case, values) in [
+        (0usize, vec![5u8, 7, 11, 13]),
+        (1, vec![5u8]),
+        (2, Vec::<u8>::new()),
+    ] {
+        let mut buf = probe::MutBuf { data: values.clone() };
+        probe::asmut_swap_ends(&mut buf);
+        println!("    let mutbuf{case} = MutBuf {{ data: [{}] }}", blood_u8s(&values));
+        println!("    asmut_swap_ends(mut mutbuf{case})");
+        for (index, value) in buf.data.iter().enumerate() {
+            println!("    assert mutbuf{case}.data[{index}] == {value}u8");
+        }
+    }
     println!("}}");
 }
 '''
@@ -245,8 +286,10 @@ class OverloadedSliceDeref(unittest.TestCase):
                 "checked_window",
             ]:
                 self.assertIsNone(functions[name]["todo"], name)
+            self.assertIsNone(functions["asmut_swap_ends"]["todo"])
             self.assertEqual(functions["concrete_checked"]["todo"], "overloaded slice dereference")
             self.assertEqual(functions["mutable_first"]["todo"], "overloaded index")
+            self.assertIsNotNone(functions["offset_asmut_first"]["todo"])
 
             blood = (port / "port.blood").read_text()
             self.assertIn("fn deref(arg0: Self) -> Self_Target from { arg0 }", blood)

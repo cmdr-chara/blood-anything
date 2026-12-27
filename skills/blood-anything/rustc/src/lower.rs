@@ -8566,6 +8566,40 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                                 continue;
                             }
                         }
+                        // Slice `as_mut` is an identity after autoderef. When the
+                        // overloaded dereference is a MIR-proven borrow of one whole
+                        // Vec field, keep the local as that storage place instead of
+                        // materializing an unrepresentable mutable slice reference.
+                        if let Some(init) = local.init
+                            && local.els.is_none()
+                            && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = local.pat.kind
+                            && let E::MethodCall(_, receiver, [], _) = init.kind
+                            && let Some(method) = self.check.type_dependent_def_id(init.hir_id)
+                            && self.tcx.trait_of_assoc(method).is_some_and(|tr| {
+                                self.tcx.is_diagnostic_item(sym::AsMut, tr)
+                            })
+                            && matches!(self.check.expr_ty(init).kind(),
+                                ty::Ref(_, out, hir::Mutability::Mut) if out.is_slice())
+                            && matches!(self.check.expr_ty_adjusted(receiver).kind(),
+                                ty::Ref(_, adjusted, hir::Mutability::Mut) if adjusted.is_slice())
+                            && self.check.expr_ty(init).peel_refs()
+                                == self.check.expr_ty_adjusted(receiver).peel_refs()
+                            && self.check.expr_adjustments(receiver).iter().any(|adjustment| {
+                                matches!(adjustment.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_)))
+                            })
+                            && let Some(field) = self.deref_vec_field(
+                                self.check.expr_ty(receiver).peel_refs(),
+                                true,
+                            )
+                            && let E::Path(ref path) = receiver.kind
+                            && let Ok(base) = self.path(receiver, path)
+                        {
+                            self.bindings.insert(key, format!("{base}.{field}"));
+                            if let Some(root) = self.place_root(receiver) {
+                                self.aliases.insert(key, root);
+                            }
+                            continue;
+                        }
                         if crate::types::mutable_view(self.tcx, ty)
                             && let Some(init) = local.init
                             && let PatKind::Binding(
