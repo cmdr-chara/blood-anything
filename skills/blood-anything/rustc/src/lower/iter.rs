@@ -1302,6 +1302,62 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(name)
     }
 
+
+    // A checked contiguous mutable subslice is a write-through view of the
+    // same backing storage. Blood cannot iterate or mutate a freshly returned
+    // view directly in every position, so bind the proven view first.
+    fn partial_mutable_view(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+        prefix: &str,
+    ) -> Result<Option<String>, String> {
+        if !self.contains_partial_slice(expr) {
+            return Ok(None);
+        }
+        let mut range_lines = Vec::new();
+        let Some((base, start, end)) = self.subslice_dest(expr, &mut range_lines)? else {
+            return Ok(None);
+        };
+        lines.extend(range_lines);
+        let view = self.unique_local(format!("{prefix}{}", expr.hir_id.local_id.as_u32()));
+        self.program
+            .types
+            .helpers
+            .borrow_mut()
+            .insert("baChunkMut".to_owned());
+        lines.push(format!(
+            "let {view} = baChunkMut(mut {base}, {start}, {end})"
+        ));
+        Ok(Some(view))
+    }
+
+    fn mutable_partial_iteration_source(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        setup: &mut Vec<String>,
+    ) -> Result<Option<String>, String> {
+        if !self.contains_partial_slice(expr) {
+            return Ok(None);
+        }
+        self.partial_mutable_view(expr, setup, "baMutPart")?
+            .map(Some)
+            .ok_or_else(|| "mutable iteration over partial slice".into())
+    }
+
+    // Zip loops can retain a mutable slice iterator as a write-through place.
+    // Other expressions keep the ordinary exclusive-place rules.
+    fn exclusive_iteration_place(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<Option<String>, String> {
+        if let Some(view) = self.partial_mutable_view(expr, lines, "baPlacePart")? {
+            return Ok(Some(view));
+        }
+        self.exclusive_place(expr, lines)
+    }
+
     fn owned_array_input(&self, expr: &Expr<'tcx>) -> Option<usize> {
         self.owned_arrays.get(&self.expr_local(expr)?).copied()
     }
@@ -2378,6 +2434,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 } else {
                     ""
                 };
+                if !mode.is_empty()
+                    && let Some(partial) = self.mutable_partial_iteration_source(recv, setup)?
+                {
+                    return Ok((format!("mut {partial}"), false));
+                }
                 if !mode.is_empty() && self.contains_partial_slice(recv) {
                     return Err("mutable iteration over partial slice".into());
                 }
@@ -3157,6 +3218,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 ""
             };
+            if !mode.is_empty()
+                && let Some(partial) = self.mutable_partial_iteration_source(x, setup)?
+            {
+                return Ok((format!("mut {partial}"), false));
+            }
             if !mode.is_empty() && self.contains_partial_slice(x) {
                 return Err("mutable iteration over partial slice".into());
             }
@@ -7159,11 +7225,13 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 {
                     let mut left_setup = Vec::new();
                     let mut right_setup = Vec::new();
-                    if let Some(left_place) = self.exclusive_place(left_place_expr, &mut left_setup)?
-                        && let Some(right_place) = self.exclusive_place(right_place_expr, &mut right_setup)?
-                        && left_setup.is_empty()
-                        && right_setup.is_empty()
+                    if let Some(left_place) =
+                        self.exclusive_iteration_place(left_place_expr, &mut left_setup)?
+                        && let Some(right_place) =
+                            self.exclusive_iteration_place(right_place_expr, &mut right_setup)?
                     {
+                        setup.extend(left_setup);
+                        setup.extend(right_setup);
                         self.bindings.insert(left_key, format!("{left_place}[{binder}]"));
                         self.bindings.insert(right_key, format!("{right_place}[{binder}]"));
                         steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
@@ -7187,12 +7255,23 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     )
                 {
                     let mut place_setup = Vec::new();
-                    if let Some(place) = self.exclusive_place(place_expr, &mut place_setup)?
-                        && place_setup.is_empty()
+                    if let Some(place) =
+                        self.exclusive_iteration_place(place_expr, &mut place_setup)?
                     {
+                        // Method-call order evaluates the zip receiver before
+                        // its argument. A mutable left place is therefore
+                        // prepared first; a mutable right place only after
+                        // the left iterable.
                         let mut other_steps = Vec::new();
-                        let (other_source, indexable) =
-                            self.pipeline(other, true, &mut setup, &mut other_steps, &mut item)?;
+                        let (other_source, indexable) = if mutable_left {
+                            setup.extend(place_setup);
+                            self.pipeline(other, true, &mut setup, &mut other_steps, &mut item)?
+                        } else {
+                            let pipelined =
+                                self.pipeline(other, true, &mut setup, &mut other_steps, &mut item)?;
+                            setup.extend(place_setup);
+                            pipelined
+                        };
                         let positional_other = self.active_positional(&other_source, &mut other_steps);
                         if !(indexable || positional_other.is_some())
                             || (!other_steps.is_empty() && positional_other.is_none())
@@ -7238,7 +7317,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && let PatKind::Tuple([target, value], dots) = field.pat.kind
             && dots.as_opt_usize().is_none()
             && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = target.kind
-            && let Some(left) = self.exclusive_place(place, &mut setup)?
+            && let Some(left) = self.exclusive_iteration_place(place, &mut setup)?
         {
             // Write through the left element. A tuple would hold a copy.
             let (right, indexable) =
