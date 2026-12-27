@@ -632,16 +632,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(trait_name(self.tcx, owner))
     }
 
+    pub(super) fn clone_from_method(&self) -> Option<DefId> {
+        let owner = self.tcx.lang_items().clone_trait()?;
+        self.tcx
+            .associated_items(owner)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "clone_from")
+            .map(|item| item.def_id)
+    }
+
     // Even Copy types may override clone_from. Keep the destination slot
     // and let the actual Clone implementation observe its previous value.
     pub(super) fn clone_from_witness(&mut self, element: Ty<'tcx>) -> Option<String> {
         let owner = self.tcx.lang_items().clone_trait()?;
-        let method = self
-            .tcx
-            .associated_items(owner)
-            .in_definition_order()
-            .find(|item| item.name().as_str() == "clone_from")?
-            .def_id;
+        let method = self.clone_from_method()?;
         self.propagated_refs
             .borrow_mut()
             .push(ty::TraitRef::new(self.tcx, owner, [element]));

@@ -15548,22 +15548,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.tree_map_equality(e, receiver, ty, args);
         }
-        if self.program.types.tree_map(ty)
-            && name == "clone_from"
-            && args.len() == 1
-            && tcx
-                .trait_of_assoc(id)
-                .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Clone))
+        // Vec may invoke both clone and clone_from on its elements. Limit the
+        // structural copy to primitive elements with the global allocator.
+        if let [source] = args
+            && tcx.trait_of_assoc(id) == tcx.lang_items().clone_trait()
+            && self.clone_from_method() == Some(id)
+            && (self.program.types.tree_map(ty)
+                || matches!(ty.kind(), ty::Adt(def, params)
+                    if tcx.is_diagnostic_item(sym::Vec, def.did())
+                        && self.program.types.global_allocator(params)
+                        && params.type_at(0).is_primitive()
+                        && self.check.expr_ty(receiver).peel_refs() == ty
+                        && self.check.expr_ty(source).peel_refs() == ty
+                        && Self::builtin_read(&self.check, receiver)
+                        && Self::builtin_read(&self.check, source)))
         {
             if !self.local_field_place(receiver)
                 || ty.has_param()
                 || !self.program.types.snapshot_cloneable_data(ty)
                 || self.program.types.handwritten_clone_data(ty)
             {
-                return Err("map clone_from requires inert cloneable data".into());
+                return Err("clone_from requires inert cloneable data".into());
             }
             let recv = self.expr(receiver)?;
-            let source = self.expr(&args[0])?;
+            let source = self.expr(source)?;
             return Ok(format!("{recv} = ({source}).clone()"));
         }
         if self.program.types.tree_map(ty) {

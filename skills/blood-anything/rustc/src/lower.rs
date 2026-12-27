@@ -5640,15 +5640,113 @@ let {pair} = {value}[{at}].clone()
         })
     }
 
+    // A tuple of references used only as a match subject need not store a
+    // Blood mutable reference. Match structural snapshots and keep the first
+    // place for the same deferred payload store as a single enum match.
+    fn paired_enum_subject(
+        &self,
+        head: &'tcx Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)> {
+        let E::Tup([left, right]) = head.kind else {
+            return None;
+        };
+        let (ty::Ref(_, dst, hir::Mutability::Mut), ty::Ref(_, src, hir::Mutability::Not)) =
+            (self.check.expr_ty(left).kind(), self.check.expr_ty(right).kind())
+        else {
+            return None;
+        };
+        let def = dst.ty_adt_def()?;
+        if self.in_closure
+            || dst != src
+            || !def.is_enum()
+            || !def.did().is_local()
+            || !dst.is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
+            || !self.program.types.snapshot_cloneable_data(*dst)
+            || self.program.types.borrowed(*dst)
+        {
+            return None;
+        }
+        for expr in [left, right] {
+            let key = self.expr_local(expr)?;
+            if !matches!(self.tcx.parent_hir_node(key), hir::Node::Param(_))
+                || key.owner.def_id.to_def_id() != self.id
+                || !self.fixed_local(expr)
+                || self.check.expr_ty_adjusted(expr) != self.check.expr_ty(expr)
+            {
+                return None;
+            }
+        }
+        Some((left, right))
+    }
+
+    // Restrict the shared side to a whole reference or a single borrowed
+    // payload. Nested patterns may need extra guards or binding prologues.
+    fn paired_enum_patterns(
+        &self,
+        arm: &'tcx hir::Arm<'tcx>,
+    ) -> Option<(&'tcx Pat<'tcx>, &'tcx Pat<'tcx>)> {
+        let PatKind::Tuple([dst, src], rest) = arm.pat.kind else {
+            return None;
+        };
+        if rest.as_opt_usize().is_some() || arm.guard.is_some() {
+            return None;
+        }
+        match (dst.kind, src.kind) {
+            (
+                PatKind::Binding(hir::BindingMode::NONE, _, _, None),
+                PatKind::Binding(hir::BindingMode::NONE, _, _, None),
+            ) => {}
+            (PatKind::TupleStruct(..), PatKind::TupleStruct(_, [inner], dots))
+                if dots.as_opt_usize().is_none()
+                    && let PatKind::Binding(_, key, _, None) = inner.kind
+                    && self.check.pat_binding_modes().get(key) == Some(&hir::BindingMode::REF)
+                    && let E::MethodCall(_, _, [arg], _) = arm.body.kind
+                    && self.expr_local(arg) == Some(key) => {}
+            _ => return None,
+        }
+        Some((dst, src))
+    }
+
+    // A whole-value binding aliases the original destination. Only a direct
+    // replacement whose RHS cannot access that alias may bypass writeback.
+    fn paired_enum_replacement(
+        &mut self,
+        owner: &'tcx Expr<'tcx>,
+        key: hir::HirId,
+        body: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let E::Assign(place, value, _) = body.kind else {
+            return Err("paired enum replacement".into());
+        };
+        let mut scan = KeyUseScan {
+            check: &self.check,
+            key,
+            found: false,
+        };
+        intravisit::Visitor::visit_expr(&mut scan, value);
+        if scan.found
+            || !matches!(place.kind, E::Unary(UnOp::Deref, alias)
+            if self.expr_local(alias) == Some(key))
+        {
+            return Err("paired enum alias".into());
+        }
+        let place = self.expr(owner)?;
+        self.bindings.insert(key, place);
+        let result = self.expr(body);
+        self.bindings.remove(&key);
+        result
+    }
+
     fn refmut_writeback(
         &self,
         head: &'tcx Expr<'tcx>,
+        pat: &'tcx Pat<'tcx>,
         arm: &'tcx hir::Arm<'tcx>,
     ) -> Option<Writeback<'tcx>> {
         if arm.guard.is_some() {
             return None;
         }
-        let mut writeback = self.enum_payload(head, arm.pat)?;
+        let mut writeback = self.enum_payload(head, pat)?;
         let payload_ty = self
             .check
             .instantiate(self.check.node_type(writeback.key))
@@ -13118,7 +13216,17 @@ let {pair} = {value}[{at}].clone()
                 } else {
                     self.mutable_loan_match(head)?
                 };
-                let subject = if let Some(parsed) = parsed_result {
+                let pair = self.paired_enum_subject(head);
+                let subject = if let Some((left, right)) = pair {
+                    if !self.check.expr_ty(e).is_unit() {
+                        return Err("paired enum result".into());
+                    }
+                    format!(
+                        "(({}).clone(), ({}).clone())",
+                        self.expr(left)?,
+                        self.expr(right)?
+                    )
+                } else if let Some(parsed) = parsed_result {
                     let ok_ty = result_parts(self.tcx, self.check.expr_ty(head))
                         .map(|pair| pair.0)
                         .ok_or("parse Result shape")?;
@@ -13374,7 +13482,28 @@ let {pair} = {value}[{at}].clone()
                         ));
                         continue;
                     }
-                    if let Some(writeback) = self.refmut_writeback(head, arm) {
+                    let (owner, pat, peer) = if let Some((left, _)) = pair {
+                        let (dst, src) = self
+                            .paired_enum_patterns(arm)
+                            .ok_or("paired enum pattern")?;
+                        let peer = self.pattern(src)?;
+                        if let PatKind::Binding(_, key, ..) = dst.kind {
+                            let body = self.paired_enum_replacement(left, key, arm.body)?;
+                            cases.push(format!("(_, {peer}) => {body}"));
+                            continue;
+                        }
+                        (left, dst, Some(peer))
+                    } else {
+                        (head, arm.pat, None)
+                    };
+                    if let Some(writeback) = self.refmut_writeback(owner, pat, arm) {
+                        if peer.is_some()
+                            && !(self.direct_payload(owner, writeback.key)
+                                && matches!(arm.body.kind, E::MethodCall(_, receiver, ..)
+                                if self.expr_local(receiver) == Some(writeback.key)))
+                        {
+                            return Err("paired enum forwarding".into());
+                        }
                         let serial = arm.pat.hir_id.local_id.as_u32();
                         let source = self.unique_local(format!("baWsrc{serial}"));
                         let copy = self.unique_local(format!("baWcopy{serial}"));
@@ -13389,7 +13518,7 @@ let {pair} = {value}[{at}].clone()
                         };
                         let saved = self.bindings.insert(writeback.key, copy.clone());
                         let lowered = (|| {
-                            let enum_ty = self.ty(self.check.expr_ty(head).peel_refs())?;
+                            let enum_ty = self.ty(self.check.expr_ty(owner).peel_refs())?;
                             let mut lines = vec![format!("let {copy} = ({source}).clone()")];
                             if let Some(assignments) = writeback.assignments {
                                 self.register_payload_stores(
@@ -13431,8 +13560,15 @@ let {pair} = {value}[{at}].clone()
                         }
                         let body = lowered?;
                         let pattern = format!(".{} {{ field0: {source} }}", writeback.variant);
+                        let pattern = match peer {
+                            Some(peer) => format!("({pattern}, {peer})"),
+                            None => pattern,
+                        };
                         cases.push(format!("{pattern} => {body}"));
                         continue;
+                    }
+                    if pair.is_some() {
+                        return Err("paired enum payload".into());
                     }
                     let slice_plan = self.slice_pattern_plan(arm.pat)?;
                     let mut pattern = match destructured_error {
