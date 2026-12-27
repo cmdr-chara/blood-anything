@@ -2063,6 +2063,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String) => {
                 Some("\"\"".into())
             }
+            ty::Adt(..) if self.program.types.hash_map(ty) => {
+                self.ty(ty).ok()?;
+                Some("Map.new()".into())
+            }
+            ty::Adt(..) if self.program.types.hash_set(ty) => {
+                self.ty(ty).ok()?;
+                Some("Set.new()".into())
+            }
             ty::Adt(def, args) if def.is_struct() && def.did().is_local() => {
                 let tcx = self.tcx;
                 if !self.derived_struct_default(ty) {
