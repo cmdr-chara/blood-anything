@@ -346,7 +346,7 @@ pub fn json() {
     println!(
         "impl BaTrait_serde_Serializer<i64, MergedError, MergedPart, MergedPart, MergedPart, MergedPart, MergedPart, MergedPart, MergedPart> for MergedSer {{"
     );
-    for (kind, tag) in [("u64", 1), ("i64", 2), ("f64", 3)] {
+    for (kind, tag) in [("u64", 1), ("i64", 2), ("f64", 3), ("bool", 4)] {
         println!(
             "    fn serialize_{kind}(move arg0: Self, move arg1: {kind}) -> std.Result<i64, MergedError> {{ .Ok({tag}) }}"
         );
@@ -356,6 +356,9 @@ pub fn json() {
     object.insert("a".into(), Value::Bool(true));
     let encoded = serde_json::to_string(&object).unwrap();
     println!("{}", r#"
+    fn collect_seq_Vec_Value_(arg0: Self, arg1: Vec<Value>) -> std.Result<i64, MergedError> { .Ok(5) }
+    fn serialize_str(move arg0: Self, arg1: str) -> std.Result<i64, MergedError> { .Ok(6) }
+    fn serialize_unit(move arg0: Self) -> std.Result<i64, MergedError> { .Ok(7) }
     fn serialize_map(move arg0: Self, move arg1: Option<u64>) -> std.Result<MergedPart, MergedError> {
         match arg1 {
             .Some(n) => .Ok(MergedPart { remaining: n, text: "{".clone() }),
@@ -406,6 +409,7 @@ fn merged_tag(move r: std.Result<i64, MergedError>) -> i64 { match r { .Ok(v) =>
         "pub struct MergedVisitor {{ refuse: bool }}\nimpl BaTrait_serde_de_Visitor<i64> for MergedVisitor {{"
     );
     println!("    fn expecting(arg0: Self) -> str {{ \"a JSON value\" }}");
+    println!("    fn visit_enum_Ext_serde__de__value__CowStrDeserializer_Error_(arg0: Self, arg1: Ext_serde__de__value__CowStrDeserializer<Error>) -> std.Result<i64, Error> {{ .Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 0, 0)) }}");
     println!("{}", r#"    fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<i64, Error> { .Ok(if arg1 { 7 } else { 8 }) }
     fn visit_seq_value__de__SeqDeserializer(move arg0: Self, mut arg1: SeqDeserializer) -> std.Result<i64, Error> { .Ok(value__de__SeqDeserializer_size_hint(arg1).unwrap_or(0).to_i64()) }
     fn visit_seq_value__de__SeqRefDeserializer____(move arg0: Self, mut arg1: SeqRefDeserializer) -> std.Result<i64, Error> { .Ok(value__de__SeqRefDeserializer__de__size_hint(arg1).unwrap_or(0).to_i64()) }"#);

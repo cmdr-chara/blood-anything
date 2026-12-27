@@ -2590,18 +2590,16 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         let Some(owner) = self.tcx().trait_of_assoc(method) else {
             return Ok(None);
         };
-        // Only a plain Self instantiation is representable without the HIR
-        // call-site type argument recovery. Erased trait-object lifetimes do
-        // not affect the data representation of the single fmt protocol
-        // receiver, so those calls may carry additional region arguments.
+        // MIR supplies the method type arguments at the call site. The
+        // formatter protocol has a fixed receiver and erases only regions.
         let fmt_protocol = self.fmt_signature(method).is_some();
         let mut type_args = method_args.types();
         let Some(first_type) = type_args.next() else {
             return Ok(None);
         };
-        if type_args.next().is_some()
-            || method_args.iter().any(|arg| arg.as_const().is_some())
-            || (!fmt_protocol && method_args.len() != 1)
+        let extra_types = type_args.count();
+        if method_args.iter().any(|arg| arg.as_const().is_some())
+            || (fmt_protocol && extra_types != 0)
         {
             return Ok(None);
         }
@@ -2609,7 +2607,9 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         let operation_args = if fmt_protocol {
             method_args
         } else {
-            self.tcx().mk_args(&[implementor_ty.into()])
+            self.tcx().mk_args_from_iter(method_args.iter().enumerate().map(|(index, arg)| {
+                if index == 0 { implementor_ty.into() } else { arg }
+            }))
         };
         // A Rust predicate alone does not ensure a matching Blood
         // operation, e.g. the built-in Ord bound carries no synthetic impl.
@@ -2664,20 +2664,20 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         // still prove and inline the dependency's unique implementation; if
         // it cannot, emitting a trait operation would only produce a missing
         // impl in the final Blood package.
-        if !owner.is_local() {
-            let peeled = implementor_ty.peel_refs();
-            let representable = matches!(peeled.kind(), ty::Param(_) | ty::Alias(..))
-                || peeled
-                    .ty_adt_def()
-                    .is_some_and(|def| def.did().is_local());
-            if !representable {
-                return Ok(None);
-            }
+        let peeled = implementor_ty.peel_refs();
+        let parametric = matches!(peeled.kind(), ty::Param(_) | ty::Alias(..));
+        if !parametric
+            && (extra_types != 0
+                || (!owner.is_local() && !peeled.ty_adt_def().is_some_and(|def| def.did().is_local())))
+        {
+            return Ok(None);
         }
-        let identity_raw = self.tcx().fn_sig(method).instantiate_identity();
-        let identity_sig = self
-            .tcx()
-            .instantiate_bound_regions_with_erased(identity_raw.skip_normalization());
+        // A witness row is shared by all callers. A type parameter from
+        // one caller would escape its scope in the method declaration.
+        let method_types = super::traits::method_type_arguments(self.tcx(), method, operation_args);
+        if method_types.iter().any(|(_, ty)| ty.has_non_region_param()) {
+            return Ok(None);
+        }
         let raw_sig = self
             .tcx()
             .fn_sig(method)
@@ -2685,6 +2685,19 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         let sig = self
             .tcx()
             .instantiate_bound_regions_with_erased(raw_sig.skip_normalization());
+        // Keep the trait's own parameters formal, including Self. Substitute
+        // only the type arguments belonging to this method.
+        let parents = self.tcx().generics_of(owner).count();
+        let identity = ty::GenericArgs::identity_for_item(self.tcx(), method);
+        let declaration_args = self.tcx().mk_args_from_iter(
+            identity.iter().take(parents).chain(operation_args.iter().skip(parents)),
+        );
+        let declaration_sig = self.tcx().instantiate_bound_regions_with_erased(
+            self.tcx()
+                .fn_sig(method)
+                .instantiate(self.tcx(), declaration_args)
+                .skip_normalization(),
+        );
         if sig.inputs().len() != inputs.len()
             || sig.inputs().iter().any(|input| input.is_raw_ptr())
         {
@@ -2725,7 +2738,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     }));
                 }
             }
-            let receiver_ty = render_ty(identity_sig.inputs()[0])?;
+            let receiver_ty = render_ty(declaration_sig.inputs()[0])?;
             let method_name = self.tcx().item_name(method).as_str().to_owned();
             self.lower.operations.push(Operation {
                 owner,
@@ -2825,14 +2838,14 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             return Ok(None);
         }
         let mut params = Vec::new();
-        for (index, input) in identity_sig.inputs().iter().enumerate() {
+        for (index, input) in declaration_sig.inputs().iter().enumerate() {
             let mode = if mutable_inputs.contains(&index) { "mut " } else { "" };
             let Ok(rendered) = render_ty(*input) else {
                 return Ok(None);
             };
             params.push(format!("{mode}arg{index}: {rendered}"));
         }
-        let Ok(result) = render_ty(identity_sig.output()) else {
+        let Ok(result) = render_ty(declaration_sig.output()) else {
             return Ok(None);
         };
         let method_symbol = self.tcx().item_name(method);
@@ -2840,11 +2853,19 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         if method_name == "clone" && !self.tcx().is_lang_item(owner, LangItem::Clone) {
             return Ok(None);
         }
-        let name = if self.tcx().is_lang_item(owner, LangItem::Clone) && method_name == "clone" {
+        let mut suffix = String::new();
+        for (_, actual) in &method_types {
+            let Ok(rendered) = self.lower.program.types.signature_type(*actual) else {
+                return Ok(None);
+            };
+            suffix.push_str(&format!("_{rendered}").replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
+        }
+        let base_name = if self.tcx().is_lang_item(owner, LangItem::Clone) && method_name == "clone" {
             "clone_op".to_string()
         } else {
             method_name.to_string()
         };
+        let name = format!("{base_name}{suffix}");
         let shared_inputs: Vec<usize> = sig
             .inputs()
             .iter()
@@ -2877,7 +2898,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             error_value: false,
             constant: false,
             projection: None,
-            method_types: Vec::new(),
+            method_types,
             concrete_witness: false,
             nested_witness: None,
             byte_buffer_args: Vec::new(),

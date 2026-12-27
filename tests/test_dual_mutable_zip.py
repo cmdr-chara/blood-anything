@@ -37,7 +37,7 @@ pub fn taken(acc: &mut [u8], out: &mut [u8]) {
         *a = 4;
     }
 }
-pub fn computed_negative(acc: &mut [u8], out: &mut [u8]) {
+pub fn computed_partial(acc: &mut [u8], out: &mut [u8]) {
     for (a, p) in acc[1..].iter_mut().zip(out.iter_mut()) {
         *p = *a;
         *a = 3;
@@ -81,6 +81,10 @@ fn main() {
     let mut out = [8u8, 8];
     taken(&mut acc, &mut out);
     println!("taken_acc={:?} taken_out={:?}", acc, out);
+    let mut acc = [1u8, 2, 3];
+    let mut out = [8u8, 8];
+    computed_partial(&mut acc, &mut out);
+    println!("partial_acc={:?} partial_out={:?}", acc, out);
 }
 '''
             )
@@ -102,9 +106,8 @@ fn main() {
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["reset_generic", "reset_concrete", "inverted", "taken"]:
+            for name in ["reset_generic", "reset_concrete", "inverted", "taken", "computed_partial"]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
-            self.assertIsNotNone(items["computed_negative"]["todo"])
             self.assertIn("pub fn reset_generic__u8", (port / "port.blood").read_text())
 
             def blood_array(name):
@@ -139,6 +142,11 @@ test "dual mutable zip writes through both slices" {{
     taken(mut taken_acc, mut taken_out)
     assert taken_acc == {blood_array("taken_acc")}
     assert taken_out == {blood_array("taken_out")}
+    let partial_acc = [1u8, 2u8, 3u8]
+    let partial_out = [8u8, 8u8]
+    computed_partial(mut partial_acc, mut partial_out)
+    assert partial_acc == {blood_array("partial_acc")}
+    assert partial_out == {blood_array("partial_out")}
 }}
 '''
             )

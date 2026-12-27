@@ -11398,6 +11398,14 @@ let {pair} = {value}[{at}].clone()
                 // the place dereference is an identity on the erased value.
                 self.expr(x)
             }
+            E::Unary(UnOp::Deref, x)
+                if let Some(field) = self.deref_vec_field(self.check.expr_ty(x).peel_refs(), false) =>
+            {
+                // The MIR proof accepts only a Deref implementation that
+                // borrows one whole Vec field. The overloaded operation is
+                // therefore exactly that field selection, not user behavior.
+                Ok(format!("{}.{}", self.expr(x)?, field))
+            }
             E::Unary(UnOp::Deref, _) => Err("overloaded dereference".into()),
             E::Unary(UnOp::Neg, _) if wide_int(ty) => self.wide_value(e),
             E::Unary(op, x) => {
