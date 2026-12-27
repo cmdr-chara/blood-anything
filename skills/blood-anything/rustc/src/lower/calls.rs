@@ -3892,10 +3892,31 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    // A pointer reading shared elements needs a Freeze witness when the
+    // elements are generic. Restrict this to direct slice/Vec projections
+    // with plain indices and no intervening argument effects.
+    fn shared_pointer_reads(&self, fun: &'tcx Expr<'tcx>, args: &'tcx [Expr<'tcx>]) -> bool {
+        (self.fixed_local(fun) || (matches!(fun.kind, E::Field(..)) && self.local_field_place(fun)))
+            && args.iter().all(|arg| {
+                let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = arg.kind else {
+                    return false;
+                };
+                let E::Index(base, index, _) = place.kind else {
+                    return false;
+                };
+                let ty = self.check.expr_ty(base).peel_refs();
+                self.local_field_place(base)
+                    && (ty.is_slice() || ty.is_array()
+                        || ty.ty_adt_def().is_some_and(|d| self.tcx.is_diagnostic_item(sym::Vec, d.did())))
+                    && self.check.expr_ty(index).is_usize()
+                    && matches!(index.kind, E::Lit(_) | E::Path(_))
+                    && self.check.expr_ty(arg) == self.check.expr_ty_adjusted(arg)
+            })
+    }
+
     // A call through a function-pointer value binds the callee first (Rust
-    // evaluates it before the arguments). Reference arguments become owned
-    // snapshot copies, which matches the read-only use a non-capturing callee
-    // can make of them.
+    // evaluates it before the arguments). Shared references are read borrows
+    // of the original places, so no Clone or Drop is introduced.
     pub(super) fn fn_pointer_call(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -3957,8 +3978,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // of them. Only pure projections can inline into the call: an
                 // effectful referent would need a copying temporary.
                 let pure = Self::pure_projection(place);
-                if !self.check.expr_ty(place).is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id)) {
-                    return Err("fn pointer to shared mutable state".into());
+                let element = self.check.expr_ty(place);
+                if !element.is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id)) {
+                    let output = self.check.expr_ty(e);
+                    let ordering = output.ty_adt_def().is_some_and(|d| {
+                        Some(d.did()) == self.tcx.lang_items().ordering_enum()
+                    });
+                    if !matches!(element.kind(), ty::Param(_))
+                        || !self.shared_pointer_reads(fun, args)
+                        || !(output.is_primitive() || ordering)
+                    {
+                        return Err("fn pointer to shared mutable state".into());
+                    }
+                    let freeze = self.tcx.lang_items().freeze_trait().ok_or("Freeze trait")?;
+                    self.propagated_refs
+                        .borrow_mut()
+                        .push(ty::TraitRef::new(self.tcx, freeze, [element]));
                 }
                 let forwarding = matches!(place.kind, E::Path(_))
                     && place.hir_id == arg.hir_id

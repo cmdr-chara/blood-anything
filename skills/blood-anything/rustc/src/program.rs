@@ -6608,6 +6608,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     .instantiate(tcx, args)
                     .skip_normalization();
                 if !instantiated.self_ty().has_non_region_param() {
+                    // Only scalar implementations are emitted for Freeze.
+                    // A specialized call has its own concrete body and checks.
+                    if Some(instantiated.def_id) == tcx.lang_items().freeze_trait()
+                        && (!instantiated.self_ty().is_primitive()
+                            || crate::types::wide_int(instantiated.self_ty()))
+                        && program.functions[caller].calls.iter().any(|call| call.target == *callee)
+                    {
+                        program.functions.get_mut(caller).unwrap().todo
+                            .get_or_insert_with(|| "unsupported Freeze witness".into());
+                    }
                     if tcx.fn_trait_kind_from_def_id(instantiated.def_id).is_some()
                         && program.functions[caller].calls.iter().any(|call| call.target == *callee)
                     {
@@ -8126,6 +8136,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             definitions.push(declaration.clone());
         }
     }
+    let scalars = ["bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"];
+    if let Some(freeze) = tcx.lang_items().freeze_trait()
+        && used_external.contains(&trait_name(tcx, freeze))
+    {
+        let name = trait_name(tcx, freeze);
+        definitions.push(format!("pub trait {name} {{}}"));
+        for scalar in scalars {
+            definitions.push(format!("impl {name} for {scalar} {{}}"));
+        }
+    }
     if let Some(copy) = tcx.lang_items().copy_trait()
         && used_external.contains(&format!("{}.copy_value(", trait_name(tcx, copy)))
     {
@@ -8135,7 +8155,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         definitions.push(format!(
             "pub trait {name} {{ fn copy_value(move value: Self) -> Self from {{}} }}"
         ));
-        for scalar in ["bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"] {
+        for scalar in scalars {
             definitions.push(format!(
                 "impl {name} for {scalar} {{ fn copy_value(move value: Self) -> Self {{ value }} }}"
             ));

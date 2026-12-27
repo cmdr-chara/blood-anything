@@ -800,6 +800,107 @@ test "nested mutable zip and take" {
 """
 
 
+SHARED_SOURCE = r"""
+use std::cell::Cell;
+pub struct Slots<T> {
+    pub items: Vec<T>,
+    pub compare: fn(&T, &T) -> bool,
+}
+pub fn sort_pair<T>(s: &mut Slots<T>, first: usize, second: usize) {
+    if (s.compare)(&s.items[first], &s.items[second]) {
+        s.items.swap(first, second);
+    }
+}
+pub fn next<T>(s: &mut Slots<T>) {
+    sort_pair(s, 1, 2);
+    sort_pair(s, 0, 1);
+}
+pub fn run(s: &mut Slots<i32>) {
+    next(s);
+}
+pub fn reverse_if<T: Ord>(data: &mut [T], descending: bool) {
+    use std::cmp::Ordering;
+    let compare: fn(&T, &T) -> Ordering = if descending {
+        |a, b| b.cmp(a)
+    } else {
+        |a, b| a.cmp(b)
+    };
+    if compare(&data[0], &data[1]) == Ordering::Greater {
+        data.swap(0, 1);
+    }
+}
+pub fn ascending(data: &mut [i32]) {
+    reverse_if(data, false);
+}
+pub fn interior(s: &mut Slots<Cell<i32>>) {
+    next(s);
+}
+pub fn concrete_cell(s: &mut Slots<Cell<i32>>) {
+    sort_pair(s, 1, 2);
+}
+pub fn effect<T>(s: &mut Slots<T>, p: &mut usize) -> bool {
+    (s.compare)(&s.items[{ *p += 1; *p }], &s.items[0])
+}
+pub struct RefOperator<T> {
+    pub items: Vec<T>,
+    pub pick: fn(&T, &T) -> T,
+}
+pub fn select<T>(s: &RefOperator<T>) -> T {
+    (s.pick)(&s.items[0], &s.items[1])
+}
+"""
+
+SHARED_ORACLE = r"""
+fn main() {
+    let mut s = Slots { items: vec![5, 7, 2], compare: |a, b| a > b };
+    sort_pair(&mut s, 0, 2);
+    assert_eq!(s.items, [2, 7, 5]);
+    next(&mut s);
+    assert_eq!(s.items, [2, 5, 7]);
+    s.compare = |a, b| a < b;
+    run(&mut s);
+    assert_eq!(s.items, [7, 2, 5]);
+    sort_pair(&mut s, 1, 2);
+    assert_eq!(s.items, [7, 5, 2]);
+    let mut t = Slots { items: vec![5, 7, 2], compare: |a, b| a > b };
+    next(&mut t);
+    assert_eq!(t.items, [2, 5, 7]);
+    reverse_if(&mut t.items, true);
+    assert_eq!(t.items, [5, 2, 7]);
+    ascending(&mut t.items);
+    assert_eq!(t.items, [2, 5, 7]);
+    reverse_if(&mut t.items, true);
+    assert_eq!(t.items, [5, 2, 7]);
+}
+"""
+
+SHARED_NATIVE = r"""
+fn greater(a: i32, b: i32) -> bool { a > b }
+fn less(a: i32, b: i32) -> bool { a < b }
+test "shared element projections respect the current field and argument order" {
+    let s = Slots<i32> { items: [5i32,7,2].to_vec(), compare: greater }
+    sort_pair<i32>(mut s, 0, 2)
+    assert s.items[0] == 2 && s.items[1] == 7 && s.items[2] == 5
+    next<i32>(mut s)
+    assert s.items[0] == 2 && s.items[1] == 5 && s.items[2] == 7
+    s.compare = less
+    run(mut s)
+    assert s.items[0] == 7 && s.items[1] == 2 && s.items[2] == 5
+    @SORT_PAIR@(mut s, 1, 2)
+    assert s.items[0] == 7 && s.items[1] == 5 && s.items[2] == 2
+    let t = Slots<i32> { items: [5i32,7,2].to_vec(), compare: greater }
+    @NEXT@(mut t)
+    assert t.items[0] == 2 && t.items[1] == 5 && t.items[2] == 7
+    reverse_if<i32>(mut t.items, true)
+    assert t.items[0] == 5 && t.items[1] == 2 && t.items[2] == 7
+    ascending(mut t.items)
+    assert t.items[0] == 2 && t.items[1] == 5 && t.items[2] == 7
+    @REVERSE_IF@(mut t.items, true)
+    assert t.items[0] == 5 && t.items[1] == 2 && t.items[2] == 7
+}
+"""
+
+
 @unittest.skipUnless(
     shutil.which("blood") and shutil.which("rustup")
     and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
@@ -827,6 +928,13 @@ class FieldCallbacks(unittest.TestCase):
     def test_whole_loan_and_nested_mutable_zip(self):
         self.compare(
             LOAN_SOURCE, LOAN_ORACLE, LOAN_NATIVE, {"computed", "different"}, ("apply_delta",), 2,
+        )
+
+    def test_shared_element_pointer(self):
+        self.compare(
+            SHARED_SOURCE, SHARED_ORACLE, SHARED_NATIVE,
+            {"interior", "concrete_cell", "effect", "select"},
+            ("sort_pair", "next", "reverse_if"), 1,
         )
 
     def compare(self, rust, main, native, rejected, instances, count):
