@@ -44,6 +44,9 @@ enum MirShape<'tcx> {
     // The text is a stable assignable place behind a mutable reference, not
     // a copy of the referenced value.
     MutablePlace,
+    // rustc's metadata-only raw pointer. The erased text is the fat referent,
+    // but no data access through this shape is accepted.
+    MetadataPtr,
     Closure(
         rustc_span::def_id::DefId,
         ty::GenericArgsRef<'tcx>,
@@ -53,7 +56,11 @@ enum MirShape<'tcx> {
         variant: rustc_abi::VariantIdx,
         fields: Vec<MirValue<'tcx>>,
     },
-    FormatArgument(Box<MirValue<'tcx>>),
+    FormatArgument(FmtCtor, Box<MirValue<'tcx>>),
+    // Compiler-generated array of opaque formatting arguments. The element
+    // type is private to core, so it cannot be consumed by user operations;
+    // only the formatting constructor below may interpret it.
+    FormatArgumentArray(Vec<MirValue<'tcx>>),
     FormatTemplate(Vec<u8>),
     FormattedText,
     FormatArgumentsText,
@@ -175,6 +182,42 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         ))
                 })
                 .sum::<usize>()
+    }
+
+    // A local with one whole write whose value cannot subsequently be
+    // mutated through a projection, mutable borrow, or data raw pointer.
+    // Fake metadata pointers are exempt by rustc's own aliasing semantics.
+    fn frozen_after_single_write(&self, local: mir::Local) -> bool {
+        if self.assignments(local) != 1 {
+            return false;
+        }
+        for data in self.body.basic_blocks.iter() {
+            for statement in &data.statements {
+                match &statement.kind {
+                    mir::StatementKind::Assign(assign) => {
+                        if assign.0.local == local && !assign.0.projection.is_empty() {
+                            return false;
+                        }
+                        match &assign.1 {
+                            mir::Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place)
+                                if place.local == local =>
+                            {
+                                return false
+                            }
+                            mir::Rvalue::RawPtr(kind, place)
+                                if place.local == local
+                                    && *kind != mir::RawPtrKind::FakeForPtrMetadata =>
+                            {
+                                return false
+                            }
+                            _ => (),
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+        true
     }
 
     fn value(&mut self, text: String, ty: Ty<'tcx>) -> MirValue<'tcx> {
@@ -416,7 +459,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             MirShape::Adt { fields, .. } => {
                 fields.iter().any(|field| Self::shape_has_box_address(&field.shape))
             }
-            MirShape::FormatArgument(value) => Self::shape_has_box_address(&value.shape),
+            MirShape::FormatArgument(_, value) => Self::shape_has_box_address(&value.shape),
             _ => false,
         }
     }
@@ -461,6 +504,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     }))
                 {
                     return Ok(value);
+                }
+                if matches!(value.ty.kind(), ty::RawPtr(..)) {
+                    if matches!(value.shape, MirShape::MetadataPtr)
+                        || Self::shape_has_box_address(&value.shape)
+                    {
+                        // Copying a raw pointer copies no pointee. Keep either
+                        // rustc's metadata-only erasure or the tracked box
+                        // provenance; unproven data pointers remain rejected.
+                        return Ok(value);
+                    }
+                    return Err("machine move of data raw pointer".into());
                 }
                 let copy_ty = match value.ty.kind() {
                     ty::Ref(_, inner, hir::Mutability::Not) => *inner,
@@ -558,6 +612,25 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             return Ok(self.value(super::string_literal(text)?, ty));
         }
         if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
+            && !inner.is_str()
+            && !matches!(inner.kind(), ty::Array(..))
+        {
+            let mir::ConstValue::Scalar(scalar) = value else {
+                return Err(format!("mir indirect reference {ty}"));
+            };
+            let (provenance, offset) = scalar
+                .to_pointer(&self.tcx())
+                .into_pointer_or_addr()
+                .map_err(|_| format!("mir reference scalar {ty}"))?
+                .prov_and_relative_offset();
+            let GlobalAlloc::Memory(memory) = self.tcx().global_alloc(provenance.alloc_id()) else {
+                return Err(format!("mir shared reference {ty}"));
+            };
+            let mut value = self.allocation_value(*inner, memory.inner(), offset.bytes_usize())?;
+            value.ty = ty;
+            return Ok(value);
+        }
+        if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
             && let ty::Array(element, count) = inner.kind()
             && count.try_to_target_usize(self.tcx()) == Some(0)
         {
@@ -617,15 +690,16 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             && def.is_enum()
         {
             self.lower.ty(ty)?;
+            let enum_layout = self
+                .tcx()
+                .layout_of(
+                    ty::TypingEnv::post_analysis(self.tcx(), self.lower.id).as_query_input(ty),
+                )
+                .map_err(|_| format!("mir enum constant {ty}: {value:?}"))?;
             let bits = if def.variants().len() == 1 {
                 0
             } else {
-                let layout = self
-                    .tcx()
-                    .layout_of(
-                        ty::TypingEnv::post_analysis(self.tcx(), self.lower.id).as_query_input(ty),
-                    )
-                    .map_err(|_| format!("mir enum constant {ty}: {value:?}"))?;
+                let layout = enum_layout;
                 if layout.size.bits() == 0 {
                     0
                 } else if let Some(bits) = value.try_to_bits(layout.size) {
@@ -655,23 +729,107 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     self.lower.decode(bytes)
                 }
             };
-            let Some((variant, _)) = def
-                .discriminants(self.tcx())
-                .find(|(_, discr)| discr.val == bits)
-            else {
-                return Err(format!("mir enum discriminant {ty}"));
+            let layout_env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
+            let layout_cx = rustc_middle::ty::layout::LayoutCx::new(self.tcx(), layout_env);
+            let forced_variant = {
+                let mut candidates = def.variants().iter_enumerated().filter(|(index, _)| {
+                    !enum_layout.for_variant(&layout_cx, *index).is_uninhabited()
+                });
+                let only = candidates.next();
+                (only.is_some() && candidates.next().is_none()).then(|| only.expect("variant").0)
+            };
+            let variant = if let Some(variant) = forced_variant {
+                variant
+            } else {
+                let Some((variant, _)) = def
+                    .discriminants(self.tcx())
+                    .find(|(_, discr)| discr.val == bits)
+                else {
+                    return Err(format!("mir enum discriminant {ty}"));
+                };
+                variant
             };
             let variant_def = def.variant(variant);
+            let mut payloads = Vec::new();
             if !variant_def.fields.is_empty() {
-                return Err(format!("mir enum payload constant {ty}"));
+                let ty::Adt(_, args) = ty.kind() else {
+                    return Err(format!("mir enum payload constant {ty}"));
+                };
+                let variant_layout = enum_layout.for_variant(&layout_cx, variant);
+                for (field_index, field) in variant_def.fields.iter_enumerated() {
+                    let field_ty = self
+                        .tcx()
+                        .type_of(field.did)
+                        .instantiate(self.tcx(), args)
+                        .skip_normalization();
+                    if field_ty.is_unit() {
+                        payloads.push(MirValue {
+                            text: "()".into(),
+                            ty: field_ty,
+                            shape: MirShape::Plain,
+                        });
+                        continue;
+                    }
+                    if let Some(width) = self.lower.scalar_width(field_ty) {
+                        let offset = variant_layout.fields.offset(field_index.as_usize()).bytes_usize();
+                        let size = (width / 8) as usize;
+                        let field_bits = if let mir::ConstValue::Indirect { alloc_id, offset: base } = value {
+                            let GlobalAlloc::Memory(allocation) = self.tcx().global_alloc(alloc_id) else {
+                                return Err(format!("mir enum payload allocation {ty}"));
+                            };
+                            let bytes = allocation
+                                .inner()
+                                .inspect_with_uninit_and_ptr_outside_interpreter(
+                                    base.bytes_usize() + offset..base.bytes_usize() + offset + size,
+                                );
+                            self.lower.decode(bytes)
+                        } else {
+                            let shift = if self.tcx().data_layout.endian == rustc_abi::Endian::Little {
+                                offset * 8
+                            } else {
+                                enum_layout.size.bytes_usize().saturating_sub(offset + size) * 8
+                            };
+                            let mask = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
+                            (bits >> shift) & mask
+                        };
+                        payloads.push(self.scalar_const_value(field_ty, field_bits)?);
+                        continue;
+                    }
+                    let unit_struct = matches!(
+                        field_ty.kind(),
+                        ty::Adt(field_def, _)
+                            if field_def.is_struct()
+                                && field_def.non_enum_variant().fields.is_empty()
+                    );
+                    if !unit_struct {
+                        return Err(format!("mir enum payload constant {ty}: {field_ty}"));
+                    }
+                    let name = self.lower.ty(field_ty)?;
+                    payloads.push(MirValue {
+                        text: format!("{name} {{  }}"),
+                        ty: field_ty,
+                        shape: MirShape::Adt {
+                            variant: rustc_abi::VariantIdx::ZERO,
+                            fields: Vec::new(),
+                        },
+                    });
+                }
             }
-            let text = format!("{}.{}", self.lower.ty(ty)?, ident(variant_def.name));
+            let constructor = format!("{}.{}", self.lower.ty(ty)?, ident(variant_def.name));
+            let text = if payloads.is_empty() {
+                constructor
+            } else {
+                format!(
+                    "{constructor}({})",
+                    payloads.iter().map(|payload| payload.text.as_str()).collect::<Vec<_>>().join(", ")
+                )
+            };
             return Ok(MirValue {
                 text,
                 ty,
                 shape: MirShape::Adt {
                     variant,
-                    fields: Vec::new(),
+                    fields: payloads,
                 },
             });
         }
@@ -1196,10 +1354,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     }
                     MirShape::Closure(..) => Err("mir closure projection".into()),
                     MirShape::LocalTail(_)
-                    | MirShape::FormatArgument(_)
+                    | MirShape::FormatArgument(..)
+                    | MirShape::FormatArgumentArray(_)
                     | MirShape::FormatTemplate(_)
                     | MirShape::FormattedText
                     | MirShape::FormatArgumentsText => Err("mir format projection".into()),
+                    MirShape::MetadataPtr => Err("mir metadata pointer projection".into()),
                     MirShape::DynConcrete { .. } => Err("mir trait object projection".into()),
                     MirShape::ScalarConst(_)
                     | MirShape::ScalarRange { .. }
@@ -1405,6 +1565,21 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     ) -> Result<MirValue<'tcx>, String> {
         match value {
             mir::Rvalue::Use(operand, _) => self.eval_operand(operand, env),
+            mir::Rvalue::RawPtr(mir::RawPtrKind::FakeForPtrMetadata, place) => {
+                // rustc creates this raw pointer solely so `PtrMetadata` can
+                // inspect a fat pointer without imposing data aliasing rules.
+                // Data dereferences remain unsupported, so retaining the
+                // referent is exact for the only operation this value can use.
+                let value = self.eval_place(*place, env)?;
+                if Self::shape_has_box_address(&value.shape) {
+                    return Err("mir observable box address metadata pointer".into());
+                }
+                return Ok(MirValue {
+                    text: value.text,
+                    ty: dest_ty,
+                    shape: MirShape::MetadataPtr,
+                });
+            }
             mir::Rvalue::Ref(_, mir::BorrowKind::Shared, place) => {
                 // Blood erases shared references. The erasure copies the
                 // referent in machine mode, where a variable can be read
@@ -1708,8 +1883,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 Ok(result)
             }
             mir::Rvalue::UnaryOp(mir::UnOp::PtrMetadata, operand) => {
-                // Slice/str metadata is exactly the length in Blood.
-                let operand = self.eval_operand(operand, env)?;
+                // Slice/str metadata is exactly the length in Blood. Metadata
+                // reads do not consume or copy the pointee; avoid the clone that
+                // reference erasure would otherwise introduce for non-Copy data.
+                let operand = match operand {
+                    mir::Operand::Copy(place) | mir::Operand::Move(place) => {
+                        self.eval_place(*place, env)?
+                    }
+                    _ => self.eval_operand(operand, env)?,
+                };
                 if Self::shape_has_box_address(&operand.shape) {
                     return Err("mir observable box address metadata".into());
                 }
@@ -1962,10 +2144,23 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             parts.push(self.machine_duplicated_text(&value)?);
                         }
                         let text = format!("[{}]", parts.join(", "));
+                        let format_array = matches!(
+                            dest_ty.kind(),
+                            ty::Array(element, _)
+                                if matches!(element.kind(), ty::Adt(def, _)
+                                    if self.tcx().is_lang_item(def.did(), LangItem::FormatArgument))
+                        );
+                        let shape = if format_array
+                            && values.iter().all(|value| matches!(value.shape, MirShape::FormatArgument(..)))
+                        {
+                            MirShape::FormatArgumentArray(values)
+                        } else {
+                            MirShape::Tuple(values)
+                        };
                         Ok(MirValue {
                             text,
                             ty: dest_ty,
-                            shape: MirShape::Tuple(values),
+                            shape,
                         })
                     }
                     mir::AggregateKind::Adt(_, variant, adt_args, _, _) => {
@@ -3191,14 +3386,14 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     return Ok(self.diverging(self.instantiate(self.local_ty(destination.local))));
                 } else if self.tcx().crate_name(id.krate).as_str() == "core"
                     && self.tcx().def_path_str(id).contains("fmt::rt::Argument")
-                    && self.tcx().item_name(id).as_str() == "new_display"
+                    && let Some(ctor) = self.fmt_argument_constructor(id)
                     && inputs.len() == 1
                 {
                     let input = inputs[0].clone();
                     MirValue {
                         text: input.text.clone(),
                         ty: self.local_ty(destination.local),
-                        shape: MirShape::FormatArgument(Box::new(input)),
+                        shape: MirShape::FormatArgument(ctor, Box::new(input)),
                     }
                 } else if matches!(
                     self.tcx().crate_name(id.krate).as_str(),
@@ -3224,7 +3419,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     self.mir_format_arguments(
                         &inputs[0],
                         &inputs[1],
-                        destination.local.as_usize(),
+                        self.local_ty(destination.local),
                     )?
                 } else if self.tcx().intrinsic(id).is_some() {
                     if self
@@ -3622,6 +3817,23 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         if fields.is_empty() {
                             return Ok(format!("{}.{variant_name}", Self::constructor_path(&base)));
                         }
+                        let tuple_variant = variant.fields.iter().all(|field| {
+                            field.name
+                                .as_str()
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_digit())
+                        });
+                        if tuple_variant {
+                            let values = fields.iter().filter_map(|field| {
+                                field.split_once(": ").map(|(_, value)| value)
+                            }).collect::<Vec<_>>();
+                            return Ok(format!(
+                                "{}.{variant_name}({})",
+                                Self::constructor_path(&base),
+                                values.join(", ")
+                            ));
+                        }
                         return Ok(format!(
                             "{}.{variant_name} {{ {} }}",
                             Self::constructor_path(&base),
@@ -3666,6 +3878,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     }
 
     fn machine_local_type(&mut self, ty: Ty<'tcx>) -> Result<String, String> {
+        if let ty::RawPtr(inner, hir::Mutability::Not) = ty.kind()
+            && (inner.is_slice() || inner.is_str())
+        {
+            // Fake metadata-only raw pointers carry no observable address in
+            // the machine. Operations that would observe or use the pointer
+            // are rejected before this representation can affect semantics.
+            let reference = Ty::new_imm_ref(self.tcx(), self.tcx().lifetimes.re_erased, *inner);
+            return self.machine_local_type(reference);
+        }
         if let ty::Adt(def, _) = ty.kind()
             && self.tcx().is_lang_item(def.did(), crate::LangItem::String)
         {
@@ -3817,6 +4038,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     .borrow_mut()
                     .insert(local, (id, closure_args, captures));
                 continue;
+            }
+            if matches!(input.ty.kind(), ty::RawPtr(..)) {
+                return Err("machine raw pointer input".into());
             }
             let name = format!("baMa{}x{}", self.depth, local.as_usize());
             let rendered = self.machine_local_type(input.ty)?;
@@ -4116,7 +4340,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 if self.assignments(dest.local) != 1 {
                                     return Err("machine reassigned opaque local".into());
                                 }
-                                if let Err(type_error) = self.machine_local_type(value.ty) {
+                                if !matches!(value.shape, MirShape::FormatArgumentArray(_) | MirShape::MetadataPtr)
+                                    && let Err(type_error) = self.machine_local_type(value.ty)
+                                {
                                     return Err(format!(
                                         "machine opaque local type {}: {type_error}",
                                         value.ty
@@ -4132,8 +4358,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 if let Some(slot) = env.get_mut(&dest.local) {
                                     slot.shape = value.shape.clone();
                                 }
-                            } else if matches!(value.shape, MirShape::ScalarConst(_) | MirShape::ScalarRange { .. })
-                                && self.assignments(dest.local) == 1
+                            } else if (matches!(value.shape, MirShape::ScalarConst(_) | MirShape::ScalarRange { .. })
+                                && self.assignments(dest.local) == 1)
+                                || (matches!(
+                                    value.shape,
+                                    MirShape::FormatArgumentArray(_) | MirShape::FormatTemplate(_)
+                                ) && self.frozen_after_single_write(dest.local))
                             {
                                 if let Some(slot) = env.get_mut(&dest.local) {
                                     slot.shape = value.shape.clone();
@@ -5001,6 +5231,33 @@ if {old} < ({place}).1 {{
         }))
     }
 
+    // The format argument constructor selected by the compiler. The owner
+    // type is rustc's FormatArgument lang item; the method itself is part of
+    // the compiler formatting protocol and determines which trait is used.
+    fn fmt_argument_constructor(&self, id: DefId) -> Option<FmtCtor> {
+        let owner = self.tcx().impl_of_assoc(id)?;
+        let owner_ty = self
+            .tcx()
+            .type_of(owner)
+            .instantiate_identity()
+            .skip_normalization();
+        let ty::Adt(def, _) = owner_ty.peel_refs().kind() else {
+            return None;
+        };
+        if !self.tcx().is_lang_item(def.did(), LangItem::FormatArgument) {
+            return None;
+        }
+        match self.tcx().item_name(id).as_str() {
+            "new_display" => Some(FmtCtor::Display),
+            "new_debug" => Some(FmtCtor::Debug),
+            "new_binary" => Some(FmtCtor::Binary),
+            "new_octal" => Some(FmtCtor::Octal),
+            "new_lower_hex" => Some(FmtCtor::LowerHex),
+            "new_upper_hex" => Some(FmtCtor::UpperHex),
+            _ => None,
+        }
+    }
+
     fn machine_call(
         &mut self,
         id: rustc_span::def_id::DefId,
@@ -5008,6 +5265,80 @@ if {old} < ({place}).1 {{
         inputs: Vec<MirValue<'tcx>>,
         dest_ty: Ty<'tcx>,
     ) -> Result<MirValue<'tcx>, String> {
+        if self.machine && self.is_formatter_write_str(id) && inputs.len() == 2 {
+            if !matches!(inputs[0].shape, MirShape::MutablePlace) {
+                return Err("machine fmt receiver is not a stable place".into());
+            }
+            if !inputs[1].ty.peel_refs().is_str() {
+                return Err("machine fmt write value".into());
+            }
+            let output = self.lower.ty(dest_ty)?;
+            return Ok(MirValue {
+                text: format!(
+                    "{{ {}.push({})
+{output}.Ok(()) }}",
+                    inputs[0].text, inputs[1].text
+                ),
+                ty: dest_ty,
+                shape: MirShape::Plain,
+            });
+        }
+        if self.machine
+            && self.is_formatter_write_fmt(id)
+            && inputs.len() == 2
+            && matches!(inputs[1].shape, MirShape::FormatArgumentsText)
+        {
+            if !matches!(inputs[0].shape, MirShape::MutablePlace) {
+                return Err("machine fmt receiver is not a stable place".into());
+            }
+            let output = self.lower.ty(dest_ty)?;
+            return Ok(MirValue {
+                text: format!(
+                    "{{ {}.push((({}).text).clone())
+{output}.Ok(()) }}",
+                    inputs[0].text, inputs[1].text
+                ),
+                ty: dest_ty,
+                shape: MirShape::Plain,
+            });
+        }
+        if self.machine
+            && self.tcx().crate_name(id.krate).as_str() == "core"
+            && self.tcx().def_path_str(id).contains("fmt::rt::Argument")
+            && let Some(ctor) = self.fmt_argument_constructor(id)
+            && inputs.len() == 1
+        {
+            let input = inputs[0].clone();
+            return Ok(MirValue {
+                text: input.text.clone(),
+                ty: dest_ty,
+                shape: MirShape::FormatArgument(ctor, Box::new(input)),
+            });
+        }
+        if self.machine
+            && matches!(self.tcx().crate_name(id.krate).as_str(), "core" | "std")
+            && self.tcx().def_path_str(id).contains("fmt::Arguments")
+            && self.tcx().item_name(id).as_str() == "from_str"
+            && inputs.len() == 1
+        {
+            let text = format!("({}).clone()", inputs[0].text);
+            self.lower.program.types.fmt_arguments_used.set(true);
+            return Ok(MirValue {
+                text: format!(
+                    "BaFmtArguments {{ text: {text}, literal: Option<str>.Some({text}) }}"
+                ),
+                ty: dest_ty,
+                shape: MirShape::FormatArgumentsText,
+            });
+        }
+        if self.machine
+            && self.tcx().crate_name(id.krate).as_str() == "core"
+            && self.tcx().def_path_str(id).contains("fmt::Arguments")
+            && self.tcx().item_name(id).as_str() == "new"
+            && inputs.len() == 2
+        {
+            return self.mir_format_arguments(&inputs[0], &inputs[1], dest_ty);
+        }
         if inputs
             .iter()
             .any(|input| Self::shape_has_box_address(&input.shape))
@@ -5732,6 +6063,39 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // Render an external Debug implementation whose body is available in MIR.
+    // The body runs against an infallible string formatter; unsupported formatter
+    // state, manual errors and non-representable effects remain rejections.
+    pub(super) fn mir_external_debug_text(
+        &mut self,
+        instance: ty::Instance<'tcx>,
+        ty: Ty<'tcx>,
+        value: String,
+    ) -> Result<String, String> {
+        if !self.tcx.is_mir_available(instance.def_id()) {
+            return Err("fmt debug nonlocal metadata".into());
+        }
+        let body = self.tcx.optimized_mir(instance.def_id());
+        let receiver = MirValue {
+            text: value,
+            ty,
+            shape: MirShape::Plain,
+        };
+        let mut inline = MirInline {
+            lower: self,
+            body,
+            args: instance.args,
+            depth: 0,
+            aliases: std::cell::RefCell::new(HashMap::new()),
+            closures: std::cell::RefCell::new(HashMap::new()),
+            closure_refs: std::cell::RefCell::new(HashMap::new()),
+            machine: false,
+            has_bounds_check: false,
+            fmt_tail: false,
+        };
+        inline.eval_machine_fmt(instance, &receiver)
+    }
+
     // MIR machine locals use the same partial representation as the caller's
     // access-restricted view. This applies both to a shared reference to a
     // partial struct and to a transparently projected shared Arc payload.

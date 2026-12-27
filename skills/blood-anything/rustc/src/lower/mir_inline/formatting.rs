@@ -316,6 +316,75 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             )
     }
 
+    // Evaluate a concrete formatting implementation as a MIR state machine with
+    // the formatter represented by an infallible string buffer. Formatter writes
+    // append in control-flow order; a manually constructed Err still traps, as it
+    // would make the surrounding format operation fail rather than produce text.
+    pub(super) fn eval_machine_fmt(
+        &mut self,
+        instance: ty::Instance<'tcx>,
+        receiver: &MirValue<'tcx>,
+    ) -> Result<String, String> {
+        let tcx = self.tcx();
+        if !tcx.is_mir_available(instance.def_id()) {
+            return Err("fmt machine dispatch metadata".into());
+        }
+        let body = tcx.optimized_mir(instance.def_id());
+        if body.arg_count != 2 {
+            return Err("fmt machine dispatch arity".into());
+        }
+        // Shared slices erase to views in Blood. Keeping them as mutable
+        // machine state would require an owned snapshot model with exact
+        // loop/version semantics, which this specialized formatter does not
+        // have; reject those bodies rather than emit an ownership-invalid or
+        // temporally stale symbolic value.
+        if body.local_decls.iter().any(|local| {
+            matches!(
+                local.ty.kind(),
+                ty::Ref(_, inner, hir::Mutability::Not)
+                    if inner.is_slice() || inner.is_str()
+            )
+        }) {
+            return Err("fmt machine shared slice state".into());
+        }
+        let buf = self.lower.unique_local(format!("baMirMachineFmt{}", self.depth));
+        let result = format!("{buf}Result");
+        let mut inline = MirInline {
+            lower: self.lower,
+            body,
+            args: instance.args,
+            depth: self.depth + 1,
+            aliases: std::cell::RefCell::new(HashMap::new()),
+            closures: std::cell::RefCell::new(HashMap::new()),
+            closure_refs: std::cell::RefCell::new(HashMap::new()),
+            machine: true,
+            has_bounds_check: false,
+            fmt_tail: false,
+        };
+        let receiver_ty = inline.local_ty(mir::Local::from_usize(1));
+        let formatter_ty = inline.local_ty(mir::Local::from_usize(2));
+        let inputs = vec![
+            MirValue {
+                text: receiver.text.clone(),
+                ty: receiver_ty,
+                shape: MirShape::Plain,
+            },
+            MirValue {
+                text: buf.clone(),
+                ty: formatter_ty,
+                shape: MirShape::MutablePlace,
+            },
+        ];
+        let machine = inline.eval_machine(inputs)?;
+        let result_ty = inline.instantiate_ty(body.return_ty());
+        let rendered = self.lower.ty(result_ty)?;
+        Ok(format!(
+            "{{ let {buf} = \"\".clone()
+let {result}: {rendered} = {machine}
+match {result} {{ .Ok(()) => {buf}, .Err(_) => {{ assert false }} }} }}"
+        ))
+    }
+
     // Evaluate a concrete fmt-like implementation only when every reachable
     // control-flow arm ends in one infallible tail write. `write_str` contributes
     // its direct text and `write_fmt` contributes an already proven Arguments
@@ -403,6 +472,57 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     // Custom Display implementations can observe formatter state or interior
     // mutability, so only these demonstrably pure standard implementations
     // are rendered eagerly.
+    fn mir_fmt_push_ctor(
+        &mut self,
+        buf: &str,
+        ctor: FmtCtor,
+        value: &MirValue<'tcx>,
+        spec: Option<&FmtSpec>,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let radix = match ctor {
+            FmtCtor::Binary => Some((2, false)),
+            FmtCtor::Octal => Some((8, false)),
+            FmtCtor::LowerHex => Some((16, false)),
+            FmtCtor::UpperHex => Some((16, true)),
+            FmtCtor::Display if spec.is_none() => None,
+            _ => return Err("mir fmt constructor or spec".into()),
+        };
+        let Some((radix, upper)) = radix else {
+            return self.mir_fmt_push(buf, value, lines);
+        };
+        if spec.is_some_and(|spec| spec.sign_plus) {
+            return Err("mir fmt radix sign".into());
+        }
+        let ty = value.ty.peel_refs();
+        let Some(conv) = radix_bits(ty, &value.text) else {
+            return Err("mir fmt radix type".into());
+        };
+        self.lower.program.types.fmt_radix_used.set(true);
+        if let Some(spec) = spec {
+            // The compressed template parser has already rejected precision,
+            // alternate form and explicit alignment bits outside rustc's
+            // encodings. For dynamic width or nonzero padding the exact fill
+            // behavior is not represented here yet.
+            if !spec.zero_pad {
+                return Err("mir fmt radix padding".into());
+            }
+            let Some((false, width)) = spec.width else {
+                return Err("mir fmt radix width".into());
+            };
+            let width = format!("{width}u64");
+            let digits = self.lower.unique_local("baMirFmtDigits".to_owned());
+            lines.push(format!("let {digits} = \"\".clone()"));
+            lines.push(format!("baFmtRadix(mut {digits}, {conv}, {radix}u64, {upper})"));
+            lines.push(format!(
+                "if {width} > {digits}.len() {{ std.text.push_pad_start(mut {buf}, {digits}, {width}, std.text.Char(48u32)) }} else {{ {buf}.push({digits}) }}"
+            ));
+        } else {
+            lines.push(format!("baFmtRadix(mut {buf}, {conv}, {radix}u64, {upper})"));
+        }
+        Ok(())
+    }
+
     fn mir_fmt_push(
         &mut self,
         buf: &str,
@@ -483,13 +603,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         &mut self,
         template: &MirValue<'tcx>,
         args: &MirValue<'tcx>,
-        suffix: usize,
+        dest_ty: Ty<'tcx>,
     ) -> Result<MirValue<'tcx>, String> {
         let MirShape::FormatTemplate(bytes) = &template.shape else {
             return Err("mir fmt template".into());
         };
-        let MirShape::Tuple(constructors) = &args.shape else {
-            return Err("mir fmt constructor array".into());
+        let constructors = match &args.shape {
+            MirShape::FormatArgumentArray(constructors) | MirShape::Tuple(constructors) => constructors,
+            _ => return Err("mir fmt constructor array".into()),
         };
         let tokens = Lower::fmt_template(bytes).ok_or("mir fmt template encoding")?;
         let literal = tokens.iter().all(|token| matches!(token, FmtToken::Lit(_))).then(|| {
@@ -501,7 +622,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 })
                 .collect::<String>()
         });
-        let buf = self.lower.unique_local(format!("baMirFmt{suffix}"));
+        let buf = self.lower.unique_local("baMirFmt".to_owned());
         let mut lines = vec![format!("let {buf} = \"\".clone()")];
         for token in tokens {
             match token {
@@ -511,16 +632,13 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     }
                 }
                 FmtToken::Hole { position, spec } => {
-                    if spec.is_some() {
-                        return Err("mir fmt spec".into());
-                    }
                     let Some(argument) = constructors.get(position as usize) else {
                         return Err("mir fmt hole position".into());
                     };
-                    let MirShape::FormatArgument(value) = &argument.shape else {
+                    let MirShape::FormatArgument(ctor, value) = &argument.shape else {
                         return Err("mir fmt non-display argument".into());
                     };
-                    self.mir_fmt_push(&buf, value, &mut lines)?;
+                    self.mir_fmt_push_ctor(&buf, *ctor, value, spec.as_ref(), &mut lines)?;
                 }
             }
         }
@@ -532,7 +650,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             .unwrap_or_else(|| "Option<str>.None".into());
         Ok(MirValue {
             text: format!("BaFmtArguments {{ text: {rendered}, literal: {literal} }}"),
-            ty: self.local_ty(mir::Local::from_usize(suffix)),
+            ty: dest_ty,
             shape: MirShape::FormatArgumentsText,
         })
     }
