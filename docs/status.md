@@ -102,6 +102,7 @@ sh benchmarks/pz_lighting.sh "$pz_crates" "$oracle_dir/src"
 sed -n '/^pub struct ActionContextEvents {/,/^}/p; /^impl ActionContextEvents {/,/^}/p' "$pz_crates/pz-characters/src/character/state/action.rs" > "$oracle_dir/src/action_events.rs"
 sed -i '1i#[derive(Clone, Debug, Default)]' "$oracle_dir/src/action_events.rs"
 sed -n '/^fn read_internal(/,/^}/p' "$pz_crates/pz-network/src/raknet/connected.rs" > "$oracle_dir/src/read_internal.rs"
+sh benchmarks/pz_char_patterns.sh "$pz_crates" "$oracle_dir/src"
 for f in bytes util pool path request; do
     sed '/^\/\/!/d' "$pz_crates/pz-pathfind/src/$f.rs" > "$oracle_dir/src/pathfind_$f.rs"
 done
