@@ -6303,6 +6303,16 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         let order_free = validation || self.order_free_rebuild_loop(source, field.pat, some.body);
         self.hash_reduce = if order_free { 6 } else { 0 };
         let pipelined = self.pipeline(source, false, &mut setup, &mut steps, &mut item);
+        let pipelined = pipelined.or_else(|error| {
+            if self.check.expr_ty(source) == self.check.expr_ty(head)
+                && setup.is_empty()
+                && steps.is_empty()
+                && let Ok(range) = self.mapped_chunks(source, &mut setup, &mut steps, &mut item)
+            {
+                return Ok((range, false));
+            }
+            Err(error)
+        });
         self.hash_reduce = 0;
         let (source, _) = match pipelined {
             Ok(pipelined) => pipelined,

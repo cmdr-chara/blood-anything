@@ -6364,6 +6364,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut depths = vec![0usize; ids.len()];
     let mut cursor = 0;
     let mut seed_map: HashMap<Key, Vec<ty::TraitRef<'_>>> = HashMap::new();
+    let mut owned_slice_users = HashSet::new();
     let mut edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
     while cursor < ids.len() {
         let id = ids[cursor];
@@ -6471,7 +6472,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             lower.operations,
             lower.concrete_witnesses,
         );
+        let owned_slice_bounds = lower.owned_slice_bounds;
         let f = program.functions.get_mut(&id).unwrap();
+        for (owner, bound) in owned_slice_bounds {
+            ensure_generic_bound(&mut f.generics, &owner, &bound);
+            owned_slice_users.insert(id);
+        }
         for name in storable {
             for declaration in &mut f.generics {
                 if declaration == &name {
@@ -6782,6 +6788,15 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         );
     }
 
+    // A manual owned-slice witness belongs to the generic entry point.
+    // A caller needs its own proven implementation before forwarding it.
+    for function in program.functions.values_mut() {
+        if function.todo.is_none()
+            && function.calls.iter().any(|call| owned_slice_users.contains(&call.target))
+        {
+            function.todo = Some("unresolved owned slice witness".into());
+        }
+    }
     program.propagate(&ids);
     // Blood treats a declaration named main as a program root. A translated
     // library function that takes an injected service must instead be callable

@@ -20,6 +20,7 @@ fn main() {
     extra();
     clamp();
     scalar_map();
+    pixel_map();
 }
 
 fn column() {
@@ -272,10 +273,7 @@ fn scalar_map() {
     println!("test \"scalar image constructor\" {{");
     // Include trailing storage. ImageBuffer::iter() traverses the whole
     // underlying buffer even when there are fewer logical pixels.
-    for (i, (width, height, len)) in [(0, 0, 0), (0, 4, 0), (1, 1, 3), (2, 3, 18), (2, 1, 10)]
-        .into_iter()
-        .enumerate()
-    {
+    for (i, (width, height, len)) in CASES.into_iter().enumerate() {
         let data = (0..len).map(|n| (n * 31) as u8).collect::<Vec<_>>();
         let src = image::RgbImage::from_vec(width, height, data.clone()).unwrap();
         let out = imageproc::map::map_subpixels(&src, |x| u16::from(x) * 3 + 10);
@@ -295,6 +293,45 @@ fn scalar_map() {
         println!("assert out{i}.data.len() == {}", out.as_raw().len());
         for (j, v) in out.as_raw().iter().enumerate() {
             println!("assert out{i}.data[{j}] == {v}u16");
+        }
+    }
+    println!("}}");
+}
+
+const CASES: [(u32, u32, usize); 5] = [(0, 0, 0), (0, 4, 0), (1, 1, 3), (2, 3, 18), (2, 1, 10)];
+
+fn pixel_map() {
+    println!("test \"pixel map\" {{");
+    for (i, (width, height, len)) in CASES.into_iter().enumerate() {
+        let data = (0..len).map(|n| (n * 31) as u8).collect::<Vec<_>>();
+        let src = image::RgbImage::from_vec(width, height, data.clone()).unwrap();
+        let gray = imageproc::map::map_pixels(&src, |p| Luma([p[2]]));
+        let color = imageproc::map::map_pixels(&gray, |p| Rgb([p[0], 17, 42]));
+        println!(
+            "let img{i} = Ext_image__ImageBuffer<Ext_image__Rgb<u8>, Vec<u8>> {{
+                width: {width}, height: {height}, _phantom: (),
+                color: Ext_image__metadata__cicp__CicpRgb {{
+                    primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant
+                }}, data: {data:?}
+            }}
+            let gray{i} = map_pixels<u8, Ext_image__Rgb<u8>, u8, Ext_image__Luma<u8>>(
+                img{i}, {{ (x: Ext_image__Rgb<u8>) -> Ext_image__Luma<u8> =>
+                    Ext_image__Luma<u8> {{ field0: [x.field0[2]] }}
+                }}
+            )
+            let color{i} = map_pixels<u8, Ext_image__Luma<u8>, u8, Ext_image__Rgb<u8>>(
+                gray{i}, {{ (x: Ext_image__Luma<u8>) -> Ext_image__Rgb<u8> =>
+                    Ext_image__Rgb<u8> {{ field0: [x.field0[0], 17, 42] }}
+                }}
+            )"
+        );
+        for (name, values) in [("gray", gray.as_raw()), ("color", color.as_raw())] {
+            println!("assert {name}{i}.width == {width}");
+            println!("assert {name}{i}.height == {height}");
+            println!("assert {name}{i}.data.len() == {}", values.len());
+            for (j, v) in values.iter().enumerate() {
+                println!("assert {name}{i}.data[{j}] == {v}u8");
+            }
         }
     }
     println!("}}");

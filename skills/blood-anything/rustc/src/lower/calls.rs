@@ -9239,6 +9239,60 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some((loan_name, extraction_code, writeback, direct_place)))
     }
 
+    // Extending a Vec with a borrowed associated slice copies its elements
+    // immediately. Expose that snapshot as an owned operation: Blood views
+    // cannot escape the temporary receiver through a generic destination.
+    fn extend_projected_slice(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        source: &'tcx Expr<'tcx>,
+        element: Ty<'tcx>,
+    ) -> Code {
+        let tcx = self.tcx;
+        let E::MethodCall(_, value, [], _) = source.kind else {
+            return Err("extend_from_slice element".into());
+        };
+        let owner = self.check.expr_ty(value);
+        let ty::Param(param) = *owner.kind() else {
+            return Err("extend_from_slice owner".into());
+        };
+        let method = self.check.type_dependent_def_id(source.hir_id).ok_or("slice method")?;
+        let tr = tcx.trait_of_assoc(method).ok_or("slice trait")?;
+        let signature = tcx.fn_sig(method).instantiate_identity().skip_binder();
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        if self.key.args.is_some() || tr.is_local() || signature.safety().is_unsafe()
+            || !self.trait_bound_proven(tr, owner)
+            || self.check.node_args(source.hir_id).len() != 1
+            || !matches!(signature.inputs(), [input] if matches!(input.kind(),
+                ty::Ref(_, t, hir::Mutability::Not) if t.is_param(0)))
+            || !matches!(self.check.expr_ty(source).kind(), ty::Ref(_, t, hir::Mutability::Not)
+                if matches!(t.kind(), ty::Slice(elem) if *elem == element))
+            || !matches!(element.kind(), ty::Alias(_, alias)
+                if matches!(alias.kind, ty::AliasTyKind::Projection { def_id }
+                    if tcx.parent(def_id) == tr && alias.args.type_at(0) == owner))
+            || !tcx.type_is_copy_modulo_regions(env, owner)
+            || !tcx.type_is_copy_modulo_regions(env, element)
+        {
+            return Err("unproven associated slice copy".into());
+        }
+        let mut lines = Vec::new();
+        let place = self.exclusive_place(receiver, &mut lines)?.ok_or("owned slice destination")?;
+        let rendered = self.ty(element)?;
+        let value = self.expr(value)?;
+        let name = format!("BaOwned_{}_{}", crate::types::trait_name(tcx, tr), ident(tcx.item_name(method)));
+        let parameter = crate::types::type_param_name(param.name, param.index);
+        self.owned_slice_bounds.insert((parameter, format!("{name}<{rendered}>")));
+        self.program.types.witness_declarations.borrow_mut().insert(
+            name.clone(), format!("pub trait {name}<T> {{ fn snapshot(arg0: Self) -> Vec<T> }}")
+        );
+        let copy = self.unique_local("baSnapshot".into());
+        let index = self.unique_local("baSnapshotIndex".into());
+        lines.push(format!("let {copy}: Vec<{rendered}> = {name}.snapshot({value})"));
+        lines.push(format!("for {index} in 0..{copy}.len() {{ {place}.push(move {copy}[{index}].clone()) }}"));
+        lines.push("()".into());
+        Ok(block(&lines))
+    }
+
     pub(super) fn method(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -12691,7 +12745,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 _ => return Err("extend_from_slice receiver".into()),
             };
             if (!elem.is_numeric() && !elem.is_bool() && !elem.is_char()) || wide_int(elem) {
-                return Err("extend_from_slice element".into());
+                return self.extend_projected_slice(receiver, source, elem);
             }
             let mut lines = Vec::new();
             let Some(place) = self.exclusive_place(receiver, &mut lines)? else {

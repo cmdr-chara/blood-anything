@@ -89,6 +89,7 @@ num = "0.4"
                 ("column transform", 92),
                 ("convert reset", 360),
                 ("scalar image constructor", 46),
+                ("pixel map", 66),
             ]:
                 with self.subTest(name=name):
                     body = oracle.stdout.split(f'test "{name}"', 1)[1].split('test "', 1)[0]
