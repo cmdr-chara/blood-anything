@@ -2484,10 +2484,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             self.register_payload_stores(writes, owner, name, variant, &copy);
             format!(".{variant} {{ field0: {source} }}")
         } else {
-            for site in writes {
-                self.payload_stores
-                    .insert(site, format!("{owner} = .Some(({copy}).clone())"));
-            }
+            self.register_option_stores(writes, owner, &copy);
             format!(".Some({source})")
         };
         self.bindings.insert(key, copy.clone());
@@ -5442,6 +5439,76 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         }
     }
 
+    fn register_option_stores(&mut self, writes: Vec<hir::HirId>, owner: &str, copy: &str) {
+        let store = format!("{owner} = .Some(({copy}).clone())");
+        for site in writes {
+            self.payload_stores.insert(site, store.clone());
+        }
+    }
+
+    // A local bound by Option::as_mut().unwrap() has the same write-through
+    // contract as an if-let payload, but the borrow may end mid-block.
+    fn let_unwrapped_payload(
+        &mut self,
+        block: &'tcx hir::Block<'tcx>,
+        key: hir::HirId,
+        init: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let E::MethodCall(_, option, [], _) = init.kind else {
+            return Ok(false);
+        };
+        let E::MethodCall(_, receiver, [], _) = option.kind else {
+            return Ok(false);
+        };
+        if !self
+            .check
+            .type_dependent_def_id(init.hir_id)
+            .is_some_and(|id| self.is_option_unwrap(id))
+            || !self
+                .check
+                .type_dependent_def_id(option.hir_id)
+                .is_some_and(|id| {
+                    self.is_option_method(id) && self.tcx.item_name(id).as_str() == "as_mut"
+                })
+            || !self.builtin_projection(receiver)
+        {
+            return Ok(false);
+        }
+        let ty::Ref(_, item, hir::Mutability::Mut) = *self.check.expr_ty(init).kind() else {
+            return Ok(false);
+        };
+        let types = &self.program.types;
+        if self.check.expr_ty_adjusted(init) != self.check.expr_ty(init)
+            || types.option_payload(self.check.expr_ty(receiver).peel_refs()) != Some(item)
+            || !item.ty_adt_def().is_some_and(|def| {
+                (def.did().is_local() && def.is_struct())
+                    || self.tcx.is_diagnostic_item(sym::Vec, def.did())
+            })
+            || !types.snapshot_cloneable_data(item)
+            || types.borrowed(item)
+        {
+            return Ok(false);
+        }
+        let mut scan = PayloadUses::new(self, key);
+        intravisit::Visitor::visit_block(&mut scan, block);
+        if scan.violation {
+            return Err("unsafe Option::as_mut alias use".into());
+        }
+        let writes = scan.writes;
+        let owner = self
+            .exclusive_place(receiver, lines)?
+            .ok_or("Option::as_mut receiver place")?;
+        let source = self.unique_local(format!("baSource{}", key.local_id.as_u32()));
+        let copy = self.local_name(key);
+        self.register_option_stores(writes, &owner, &copy);
+        lines.push(format!(
+            "let {copy} = match {owner} {{ .Some({source}) => ({source}).clone(), .None => {{ assert false }} }}"
+        ));
+        self.bindings.insert(key, copy);
+        Ok(true)
+    }
+
     fn let_mut_payload(
         &mut self,
         block: &'tcx hir::Block<'tcx>,
@@ -7612,6 +7679,14 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         for (statement_index, stmt) in b.stmts.iter().enumerate() {
             match stmt.kind {
                 StmtKind::Let(local) => {
+                    if local.els.is_none()
+                        && let Some(init) = local.init
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
+                            local.pat.kind
+                        && self.let_unwrapped_payload(b, key, init, &mut lines)?
+                    {
+                        continue;
+                    }
                     if let (Some(init), Some(fallback)) = (local.init, local.els)
                         && let Some(line) = self.let_mut_payload(b, local.pat, init, fallback)?
                     {
@@ -12596,7 +12671,7 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
                 _ => false,
             };
         }
-        // Vec::push consumes the new value and leaves no outstanding loan.
+        // Vec::push and Vec::clear leave no outstanding loan.
         // Record the call itself as the store, just as for a Vec payload.
         if let E::Field(..) = place.kind
             && self.check.expr_ty_adjusted(path).peel_refs() == self.check.expr_ty(path).peel_refs()
@@ -12604,12 +12679,12 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
                 self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
             })
             && let Some((_, hir::Node::Expr(call))) = parents.peek().copied()
-            && let E::MethodCall(_, recv, [_], _) = call.kind
+            && let E::MethodCall(_, recv, _, _) = call.kind
             && recv.hir_id == place.hir_id
             && let Some(method) = self.check.type_dependent_def_id(call.hir_id)
             && self.tcx.trait_of_assoc(method).is_none()
             && self.tcx.crate_name(method.krate).as_str() == "alloc"
-            && self.tcx.item_name(method).as_str() == "push"
+            && matches!(self.tcx.item_name(method).as_str(), "push" | "clear")
         {
             self.writes.push(call.hir_id);
             return true;
@@ -12641,6 +12716,17 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
                 .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String));
         match parents.next() {
             Some((_, hir::Node::Expr(parent))) => match parent.kind {
+                E::Tup(_)
+                    if ty.ty_adt_def().is_some_and(|def| {
+                        def.is_enum()
+                            && def
+                                .variants()
+                                .iter()
+                                .all(|variant| variant.fields.is_empty())
+                    }) && self.check.expr_ty_adjusted(place) == ty =>
+                {
+                    true
+                }
                 E::Assign(lhs, ..) | E::AssignOp(_, lhs, _) if lhs.hir_id == place.hir_id => {
                     if wide_int(ty) || self.check.type_dependent_def_id(parent.hir_id).is_some() {
                         return false;
