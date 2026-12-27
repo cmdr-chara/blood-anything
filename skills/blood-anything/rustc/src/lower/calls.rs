@@ -3612,10 +3612,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             && key.args.is_none() && self.tcx.generics_of(key.id).count() > 0 {
             return Err("entry fold requires a verified instance".into());
         }
-        if key.args.is_some() && function.group_fold.is_none()
-            && self.program.functions.get(&Key::original(key.id)).is_some_and(|f| f.group_fold.is_some())
+        if key.args.is_some()
+            && let Some(original) = self.program.functions.get(&Key::original(key.id))
         {
-            return Err("unsupported group fold substitution".into());
+            if original.group_fold.is_some() && function.group_fold.is_none() {
+                return Err("unsupported group fold substitution".into());
+            }
+            if original.entry_fold.is_some() && function.entry_fold.is_none() {
+                return Err("unsupported entry fold substitution".into());
+            }
         }
         if function.any_type_id.is_some() {
             return Err("Any projection requires a borrowed host handle".into());
