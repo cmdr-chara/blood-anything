@@ -10367,6 +10367,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             return Ok(block(&lines));
         }
+        // A lazy initializer can cache absence as well as a value. Keep both
+        // layers in the slot and lend only the inner payload to the mapper.
+        if name == "map"
+            && let E::MethodCall(_, source, [], _) = receiver.kind
+            && let Some(method) = self.check.type_dependent_def_id(receiver.hir_id)
+            && self.is_option_method(method)
+            && self.tcx.item_name(method).as_str() == "as_ref"
+            && let Some((slot, init)) = self.optional_initializer(source)
+        {
+            return self.map_initialized_option(e, slot, init, arg);
+        }
         let input_snapshot = self.composite_option_snapshot(ty)?;
         let output_snapshot = self.composite_option_snapshot(output)?;
         self.with_option_snapshot(input_snapshot || output_snapshot, |lower| {
@@ -16114,6 +16125,49 @@ impl<'tcx> Lower<'_, 'tcx> {
         let method = self.check.type_dependent_def_id(receiver.hir_id)?;
         (self.is_option_method(method) && self.tcx.item_name(method).as_str() == "get_or_insert_with")
             .then_some((slot, init))
+    }
+
+    fn map_initialized_option(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        slot: &'tcx Expr<'tcx>,
+        init: &'tcx Expr<'tcx>,
+        mapper: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let types = &self.program.types;
+        let option = self.check.expr_ty(slot).peel_refs();
+        let output = self.check.expr_ty(e);
+        // A fixed place can be inspected again after initialization. Owned
+        // captures would need dropping before the mapper is constructed,
+        // including on a cache hit where the initializer never runs.
+        if !self.local_field_place(slot)
+            || types
+                .option_payload(option)
+                .and_then(|inner| types.option_payload(inner))
+                .is_none()
+            || types.borrowed(option)
+            || types.borrowed(output)
+            || !matches!(init.kind, E::Closure(c)
+                if self.tcx.closure_captures(c.def_id).iter().all(|capture| capture.is_by_ref()))
+            || !matches!(mapper.kind, E::Closure(_))
+        {
+            return Err("nested Option initializer".into());
+        }
+        let place = self.expr(slot)?;
+        let option = self.ty(option)?;
+        let output = self.ty(output)?;
+        let n = e.hir_id.local_id.as_u32();
+        let item = self.unique_local(format!("baPayload{n}"));
+        let mut lines = Vec::new();
+        let value = self.closure(init, &[], &mut lines)?;
+        lines.push(format!(
+            "if !{place}.is_some() {{ {place} = {option}.Some({value}) }}"
+        ));
+        let mapped = self.closure(mapper, &[&item], &mut lines)?;
+        lines.push(format!(
+            "match {place} {{ .Some(.Some({item})) => {output}.Some({mapped}), _ => {output}.None }}"
+        ));
+        Ok(block(&lines))
     }
 
     fn optional_vec_push(

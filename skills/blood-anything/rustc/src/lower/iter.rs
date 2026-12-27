@@ -1061,7 +1061,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // the original storage, even though &Cell itself is Copy.
         let outer = self.bindings.clone();
         for (i, capture) in self.tcx.closure_captures(closure.def_id).iter().enumerate() {
-            let ty = capture.place.base_ty;
+            let ty = self.check.instantiate(capture.place.base_ty);
             if self.has_interior_borrow(ty.peel_refs()) {
                 return Err("iterator capture with interior borrow".into());
             }

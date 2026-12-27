@@ -1765,6 +1765,30 @@ pub fn itertools() {
     }
     println!("}}");
 
+    for a in 0..=2 {
+        for b in 0..=2 {
+            let left = [11u32, 23].into_iter().skip(a);
+            let right = [37u32, 41].into_iter().skip(b);
+            let mut product = left.cartesian_product(right);
+            println!("test \"cartesian product from offsets {a} and {b}\" {{");
+            println!("    let left = PairIter {{ values: [11u32, 23u32], at: {a} }}");
+            println!("    let right = PairIter {{ values: [37u32, 41u32], at: {b} }}");
+            println!("    let p = cartesian_product<u32, PairIter, PairIter>(move left, move right)");
+            // Include repeated polls after exhaustion and a reset of the right cursor.
+            for _ in 0..6 {
+                let (low, high) = product.size_hint();
+                let high = high.unwrap();
+                println!("    assert adaptors__Product_I__J__size_hint<u32, PairIter, u32, PairIter>(p) == ({low}u64, Option<u64>.Some({high}u64))");
+                let expected = match product.next() {
+                    Some((x, y)) => format!("Some(({x}u32, {y}u32))"),
+                    None => "None".into(),
+                };
+                println!("    assert adaptors__Product_I__J__next<u32, PairIter, u32, PairIter>(mut p) == Option<(u32, u32)>.{expected}");
+            }
+            println!("}}");
+        }
+    }
+
     println!("test \"collect_vec constructor\" {{");
     for case in 0..2 {
         let left = PairIter { values: [10 + case, 20 + case], at: 0 };
