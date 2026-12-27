@@ -14,6 +14,7 @@ use rustc_span::kw;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod direct_result;
+pub(crate) mod field_callback;
 mod unsafe_bytes;
 pub(crate) mod unsafe_outparams;
 pub(crate) mod unsafe_utf8;
@@ -631,6 +632,8 @@ fn invokes_param<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> bool 
             if let hir::ExprKind::Call(fun, args) = expr.kind {
                 if let ty::Param(param) = self.check.expr_ty(fun).peel_refs().kind()
                     && param.index == self.index
+                    // A stored callback keeps its type and state in the owner.
+                    && !matches!(fun.kind, ExprKind::Field(..))
                 {
                     self.found = true;
                 }
@@ -6563,6 +6566,14 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     .instantiate(tcx, args)
                     .skip_normalization();
                 if !instantiated.self_ty().has_non_region_param() {
+                    if tcx.fn_trait_kind_from_def_id(instantiated.def_id).is_some()
+                        && program.functions[caller].calls.iter().any(|call| call.target == *callee)
+                    {
+                        // Concrete callbacks need a specialized body, not an
+                        // invented implementation for the erased closure type.
+                        program.functions.get_mut(caller).unwrap().todo
+                            .get_or_insert_with(|| "concrete callback witness".into());
+                    }
                     continue;
                 }
                 let entry = requirements.entry(*caller).or_default();
@@ -6628,7 +6639,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 .as_ref()
                 .is_some_and(|name| heads.iter().any(|head| head == name));
             let mut bound = trait_name(tcx, tr);
-            if writable && encodes_trait_type_parameters(tcx, tr) {
+            if writable && tcx.fn_trait_kind_from_def_id(tr).is_some() {
+                if let Some(callback) = field_callback::bound(&program.types, key.id, *requirement, &heads) {
+                    bound = callback;
+                } else {
+                    writable = false;
+                }
+            } else if writable && encodes_trait_type_parameters(tcx, tr) {
                 let mut arguments = Vec::new();
                 for arg in requirement.args.iter().skip(1) {
                     if arg.as_region().is_some() {

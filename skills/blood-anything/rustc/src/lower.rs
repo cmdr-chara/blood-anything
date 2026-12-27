@@ -714,6 +714,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         crate::types::shared_slice_through_refs(args.type_at(param.index as usize))
     }
 
+    fn constructor_argument(&self, expr: &Expr<'tcx>) -> bool {
+        let hir::Node::Expr(parent) = self.tcx.parent_hir_node(expr.hir_id) else {
+            return false;
+        };
+        let E::Call(fun, _) = parent.kind else {
+            return false;
+        };
+        matches!(self.check.expr_ty(fun).kind(), ty::FnDef(id, _)
+            if matches!(self.tcx.def_kind(*id), DefKind::Ctor(..)))
+    }
+
     fn constructor_name(&self, expr: &Expr<'tcx>) -> Code {
         let function = &self.program.functions[&self.key];
         if function.output_constructor == Some(expr.hir_id) {
@@ -11506,6 +11517,12 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             {
                 Ok("assert false".into())
             }
+            E::Call(fun, args)
+                if matches!(fun.kind, E::Field(..))
+                    && matches!(self.check.expr_ty(fun).kind(), ty::Param(_)) =>
+            {
+                self.field_callback(e, fun, args)
+            }
             E::Call(fun, args) => self.with_callee(fun, |lower| lower.call(e, fun, args)),
             E::MethodCall(_, receiver, args, _) => {
                 let call = self.method(e, receiver, args)?;
@@ -12223,13 +12240,22 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             value
                         }
                     };
+                    // A constructor keeps its payload. A generic indexed arm
+                    // must own its Copy value before joining an owned arm.
+                    let copy_index = matches!(match_ty.kind(), ty::Param(..))
+                        && matches!(arm.body.kind, E::Index(..))
+                        && self.constructor_argument(e)
+                        && self.tcx.type_is_copy_modulo_regions(
+                            ty::TypingEnv::post_analysis(self.tcx, self.id),
+                            match_ty,
+                        );
                     // A match returning either the trimmed input or a subslice
                     // must own the selected string before leaving the arm.
-                    let body = if crate::types::shared_str(match_ty)
+                    let snapshot_text = crate::types::shared_str(match_ty)
                         && self.program.functions[&self.key].snapshot_text
                         && !self.check.expr_ty(arm.body).is_never()
-                        && !self.contains_text_view(e)
-                    {
+                        && !self.contains_text_view(e);
+                    let body = if copy_index || snapshot_text {
                         format!("({body}).clone()")
                     } else {
                         body

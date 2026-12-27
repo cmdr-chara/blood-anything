@@ -1369,6 +1369,26 @@ impl<'tcx> Lower<'_, 'tcx> {
         // cannot select a trait witness on that tuple. Keep the Rust Self
         // type in the instance key so rustc resolves the individual calls.
         let trait_method = self.tcx.trait_of_assoc(target).is_some();
+        // A function pointer stored in a generic owner has a concrete Blood
+        // representation. Specialize the body so calls use that pointer
+        // directly; an erased closure would lose its identity and captures.
+        let stored_pointer = |index: usize, arg: ty::GenericArg<'tcx>| {
+            matches!(arg.as_type().map(|ty| ty.kind()), Some(ty::FnPtr(..)))
+                && !arg.has_non_region_param()
+                && self
+                    .program
+                    .functions
+                    .get(&Key::original(target))
+                    .is_some_and(|f| !f.callables.contains_key(&(index as u32)))
+                && self.tcx.param_env(target).caller_bounds().any(|clause| {
+                    let Some(bound) = clause.as_trait_clause() else {
+                        return false;
+                    };
+                    let bound = bound.skip_binder();
+                    bound.self_ty().is_param(index as u32)
+                        && self.tcx.fn_trait_kind_from_def_id(bound.def_id()).is_some()
+                })
+        };
         // Local trait bounds on &T and 128-bit integers also need the
         // original Rust type to distinguish implementations after erasure.
         let erased_witness = |index: usize, arg: ty::GenericArg<'tcx>| {
@@ -1382,6 +1402,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if args.len() == self.tcx.generics_of(target).count()
             && args.iter().enumerate().all(|(index, a)| {
                 a.as_type().is_some_and(supported)
+                    || stored_pointer(index, a)
                     || erased_witness(index, a)
                     || (trait_method && index == 0 && a.as_type().is_some_and(wide_int))
                     || a.as_region().is_some()
@@ -3706,6 +3727,62 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
+    pub(super) fn field_callback(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        fun: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        if !self.local_field_place(fun) {
+            return Err("computed callback owner".into());
+        }
+        let method = self
+            .check
+            .type_dependent_def_id(e.hir_id)
+            .ok_or("field call")?;
+        let owner = self.tcx.trait_of_assoc(method).ok_or("field call trait")?;
+        let reference = ty::TraitRef::new(self.tcx, owner, self.check.node_args(e.hir_id));
+        let (name, mutable, inputs) = crate::program::field_callback::witness(self.tcx, reference)
+            .ok_or("unsupported callback field")?;
+        if reference.self_ty() != self.check.expr_ty(fun) || inputs.len() != args.len() {
+            return Err("callback receiver adjustment".into());
+        }
+        let mode = if mutable { "mut " } else { "" };
+        let mut values = vec![format!("{mode}{}", self.expr(fun)?)];
+        for (arg, input) in args.iter().zip(inputs) {
+            if let ty::Ref(_, inner, hir::Mutability::Mut) = input.kind() {
+                let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = arg.kind else {
+                    return Err("callback reborrow".into());
+                };
+                if !self.local_field_place(place) || self.check.expr_ty(place) != *inner {
+                    return Err("computed mutable callback argument".into());
+                }
+                values.push(format!("mut {}", self.expr(place)?));
+                continue;
+            }
+            // Shared witnesses read Copy inputs. A mutable witness can
+            // consume affine inputs, so copy explicitly when Rust does.
+            let copy = self.tcx.type_is_copy_modulo_regions(
+                ty::TypingEnv::post_analysis(self.tcx, self.id),
+                input,
+            );
+            let value = self.expr(arg)?;
+            let value = if input.is_ref() || (!mutable && copy) {
+                value
+            } else if !mutable {
+                return Err("owned shared callback input".into());
+            } else if copy {
+                let temp = self.unique_local("baCopy".into());
+                format!("{{ let {temp}: {} = {value}; {temp}.clone() }}", self.ty(input)?)
+            } else {
+                format!("move {value}")
+            };
+            values.push(value);
+        }
+        self.propagated_refs.borrow_mut().push(reference);
+        Ok(format!("{name}.invoke({})", values.join(", ")))
+    }
+
     // Pure reads and arithmetic on them have no side effects and can inline
     // into a call: evaluation order against the other arguments is unobservable.
     fn pure_projection(expr: &Expr<'tcx>) -> bool {
@@ -3737,16 +3814,34 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("fn pointer callee".into());
         };
         let n = e.hir_id.local_id.as_u32();
-        let callee = self.unique_local(format!("baCallee{n}"));
-        let mut lines = vec![format!(
-            "let {callee}: {} = {}",
-            self.ty(callee_ty)?,
+        let copy_projections = args.iter().any(|arg| matches!(arg.kind, E::Field(..) | E::Index(..)))
+            && args.iter().all(|arg| {
+                let ty = self.check.expr_ty(arg);
+                !ty.is_ref()
+                    && ty == self.check.expr_ty_adjusted(arg)
+                    && self.tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                        ty,
+                    )
+            });
+        let mut lines = Vec::new();
+        let callee = if copy_projections && self.fixed_local(fun) {
+            // Keep the original parameter's borrow contract: rebinding a
+            // generic fn pointer makes Blood tie its output to local inputs.
             self.expr(fun)?
-        )];
+        } else {
+            let name = self.unique_local(format!("baCallee{n}"));
+            lines.push(format!(
+                "let {name}: {} = {}",
+                self.ty(callee_ty)?,
+                self.expr(fun)?
+            ));
+            name
+        };
         // Inlined locals are read at the call, after every bound argument has
         // run: a bound argument could have changed them by then.
         let by_value = |arg: &Expr<'tcx>| !self.check.expr_ty(arg).is_ref();
-        if args.iter().any(|arg| by_value(arg) && matches!(arg.kind, E::Path(_)))
+        if !copy_projections && args.iter().any(|arg| by_value(arg) && matches!(arg.kind, E::Path(_)))
             && args.iter().any(|arg| by_value(arg) && !Self::pure_projection(arg))
         {
             return Err("fn pointer argument order".into());
@@ -3779,7 +3874,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("fn pointer reference argument".into());
                 }
                 immediate.push(self.expr(place)?);
-            } else if Self::pure_projection(arg) && matches!(arg.kind, E::Path(_)) {
+            } else if !copy_projections && Self::pure_projection(arg) && matches!(arg.kind, E::Path(_)) {
                 // Only plain local reads inline: a projection into a mutably
                 // borrowed owner (a field or an element of self) would hold a
                 // read borrow of it across the call and clash with the owner's
@@ -3790,13 +3885,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 while let E::Use(inner, _) | E::DropTemps(inner) = cursor.kind {
                     cursor = inner;
                 }
-                if matches!(cursor.kind, E::Field(..) | E::Index(..)) {
+                let projection = matches!(cursor.kind, E::Field(..) | E::Index(..));
+                if projection && !copy_projections {
                     // A projection temporary would borrow its owner across the
                     // call and clash with the owner's mutation in the same body.
                     return Err("fn pointer projection argument".into());
                 }
                 immediate.push(String::new());
-                let text = self.expr(arg)?;
+                let mut text = self.expr(arg)?;
+                if copy_projections && matches!(cursor.kind, E::Field(..) | E::Index(..) | E::Path(_)) {
+                    text = format!("({text}).clone()");
+                }
                 let name = self.unique_local(format!("baFpArg{n}_{index}"));
                 lines.push(format!(
                     "let {name}: {} = {text}",

@@ -1,0 +1,268 @@
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SKILL = Path(__file__).resolve().parents[1] / "skills/blood-anything"
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+SOURCE = r"""
+pub struct Ops<T, F> {
+    pub data: Vec<T>,
+    pub first: F,
+    pub second: F,
+}
+impl<T: Copy, F: Fn(T, T) -> T> Ops<T, F> {
+    pub fn merge(&mut self, i: usize) {
+        self.data[i] = (self.first)(self.data[i + 1], self.data[i + 2]);
+    }
+    pub fn run(&mut self, i: usize) -> T {
+        self.merge(i);
+        (self.second)(self.data[i], self.data[i + 1])
+    }
+}
+pub fn concrete(o: &mut Ops<i32, fn(i32, i32) -> i32>) -> i32 {
+    o.run(0)
+}
+pub struct State<F> {
+    pub left: F,
+    pub right: F,
+    pub acc: i32,
+}
+impl<F: FnMut(&mut i32) -> i32> State<F> {
+    pub fn step(&mut self) -> i32 {
+        let a = (self.left)(&mut self.acc);
+        let b = (self.right)(&mut self.acc);
+        let c = (self.left)(&mut self.acc);
+        a * 10000 + b * 100 + c
+    }
+}
+pub fn relay<F: FnMut(&mut i32) -> i32>(s: &mut State<F>) -> i32 {
+    s.step()
+}
+pub fn order<F: Fn(i32, i32) -> i32>(o: &Ops<i32, F>, mut x: i32) -> i32 {
+    (o.first)(
+        {
+            x += 1;
+            x
+        },
+        {
+            x *= 3;
+            x
+        },
+    )
+}
+
+pub struct Key<F>(pub F);
+impl<F: FnMut(&i32) -> i32> Key<F> {
+    pub fn pair(&mut self, x: i32, y: i32) -> i32 {
+        (self.0)(&x) * 10 + (self.0)(&y)
+    }
+}
+
+pub struct Predicate<F>(pub F);
+impl<F: FnMut(&i32, &i32) -> bool> Predicate<F> {
+    pub fn choose(&mut self, x: i32, y: i32) -> i32 {
+        if (self.0)(&x, &y) { x } else { y }
+    }
+}
+pub struct Mapper<F>(pub F);
+impl<F> Mapper<F> {
+    pub fn map<A, B>(&mut self, value: A) -> B
+    where
+        F: FnMut(A) -> B,
+    {
+        (self.0)(value)
+    }
+}
+
+pub fn once<F: FnOnce(i32) -> i32>(m: Mapper<F>) -> i32 {
+    (m.0)(3)
+}
+pub fn temporary<F: FnMut(i32) -> i32>(f: F) -> i32 {
+    (Mapper(f).0)(1)
+}
+pub fn drop_capture(x: i32) -> i32 {
+    let text = x.to_string();
+    let mut m = Mapper(move |n: i32| n + text.len() as i32);
+    m.map(x)
+}
+pub fn reassign(mut f: fn(i32) -> i32, g: fn(i32) -> i32, x: i32) -> i32 {
+    f({
+        f = g;
+        x
+    }) + f(x)
+}
+"""
+
+ORACLE = r"""
+fn main() {
+    fn op(k: i32) -> impl Fn(i32, i32) -> i32 { move |x, y| k*x - y }
+    let mut s = Ops { data: vec![0, 7, 3], first: op(1), second: op(2) };
+    s.merge(0);
+    assert_eq!(s.data[0], 4);
+    assert_eq!(s.run(0), 1);
+    assert_eq!(order(&s, 3), -8);
+    let mut p: Ops<i32, fn(i32,i32) -> i32> = Ops {
+        data: vec![0, 7, 3], first: |x,y| x-y, second: |x,y| 2*x-y,
+    };
+    p.merge(0);
+    assert_eq!(p.data[0], 4);
+    assert_eq!(p.run(0), 1);
+    assert_eq!(concrete(&mut p), 1);
+
+    fn counter(mut count: i32) -> impl FnMut(&mut i32) -> i32 {
+        move |x| { count += 1; *x += count; *x }
+    }
+    let mut state = State { left: counter(1), right: counter(5), acc: 0 };
+    assert_eq!(state.step(), 20811);
+    assert_eq!(state.acc, 11);
+    assert_eq!(relay(&mut state), 152227);
+    assert_eq!(state.acc, 27);
+
+    let mut n = 0;
+    let mut keys = Key(|x: &i32| { n += 1; n*x });
+    assert_eq!(keys.pair(3, 4), 38);
+    assert_eq!(n, 2);
+    let mut count = 0;
+    let mut pred = Predicate(|x: &i32, y: &i32| { count += 1; x+count < *y });
+    assert_eq!(pred.choose(2, 4), 2);
+    assert_eq!(pred.choose(2, 4), 4);
+    let mut c = 2;
+    let mut m = Mapper(|xs: Vec<i32>| { c += 1; xs[0]-c });
+    assert_eq!(m.map(vec![11]), 8);
+    assert_eq!(c, 3);
+    assert_eq!(reassign(|x| x+5, |x| x-3, 1), 4);
+}
+"""
+
+NATIVE = r"""
+pub struct Op { factor: i32 }
+impl BaFnVV<i32, i32, i32> for Op {
+    fn invoke(this: Self, x: i32, y: i32) -> i32 { this.factor * x - y }
+}
+
+pub struct Counter { count: i32 }
+impl BaFnMutM<i32, i32> for Counter {
+    fn invoke(mut this: Self, mut x: i32) -> i32 {
+        this.count += 1
+        x += this.count
+        x
+    }
+}
+
+fn sub(a: i32, b: i32) -> i32 { a - b }
+fn twice(a: i32, b: i32) -> i32 { 2 * a - b }
+
+test "shared dispatch and order" {
+    let s = Ops { data: [0i32, 7, 3].to_vec(), first: Op { factor: 1 }, second: Op { factor: 2 } }
+    Ops_T__F__merge<i32,Op>(mut s, 0)
+    assert s.data[0] == 4
+    assert Ops_T__F__run<i32,Op>(mut s, 0) == 1
+    assert order<Op>(s, 3) == -8
+}
+
+test "fn pointer dispatch" {
+    let p: Ops<i32, fn(i32,i32) -> i32> = Ops { data: [0i32, 7, 3].to_vec(), first: sub, second: twice }
+    @MERGE@(mut p, 0)
+    assert p.data[0] == 4
+    assert @RUN@(mut p, 0) == 1
+    assert concrete(mut p) == 1
+}
+
+test "distinct mutable state" {
+    let s = State { left: Counter { count: 1 }, right: Counter { count: 5 }, acc: 0 }
+    assert State_F__step<Counter>(mut s) == 20811
+    assert s.left.count == 3 && s.right.count == 6 && s.acc == 11
+    assert relay<Counter>(mut s) == 152227
+    assert s.left.count == 5 && s.right.count == 7 && s.acc == 27
+}
+
+impl BaFnMutR<i32, i32> for Counter {
+    fn invoke(mut this: Self, x: i32) -> i32 {
+        this.count += 1
+        this.count * x
+    }
+}
+impl BaFnMutRR<i32, i32, bool> for Counter {
+    fn invoke(mut this: Self, x: i32, y: i32) -> bool {
+        this.count += 1
+        x + this.count < y
+    }
+}
+impl BaFnMutV<Vec<i32>, i32> for Counter {
+    fn invoke(mut this: Self, move xs: Vec<i32>) -> i32 {
+        this.count += 1
+        xs[0] - this.count
+    }
+}
+fn plus(x: i32) -> i32 { x + 5 }
+fn minus(x: i32) -> i32 { x - 3 }
+
+test "borrow, move and callee identity" {
+    let keys = Key { field0: Counter { count: 0 } }
+    assert Key_F__pair<Counter>(mut keys, 3, 4) == 38
+    assert keys.field0.count == 2
+    let pred = Predicate { field0: Counter { count: 0 } }
+    assert Predicate_F__choose<Counter>(mut pred, 2, 4) == 2
+    assert Predicate_F__choose<Counter>(mut pred, 2, 4) == 4
+    let m = Mapper { field0: Counter { count: 2 } }
+    assert Mapper_F__map<Counter, Vec<i32>, i32>(mut m, move [11i32].to_vec()) == 8
+    assert m.field0.count == 3
+    assert reassign(plus, minus, 1) == 4
+}
+"""
+
+
+@unittest.skipUnless(
+    shutil.which("blood") and shutil.which("rustup")
+    and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
+    "requires Blood and the pinned rustc-dev nightly",
+)
+class FieldCallbacks(unittest.TestCase):
+    def test_native_witnesses_and_pointer_instances(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "callbacks.rs"
+            source.write_text(SOURCE)
+            oracle = root / "oracle.rs"
+            oracle.write_text(SOURCE + ORACLE)
+            subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle, "-o", root / "oracle"],
+                check=True,
+            )
+            subprocess.run([root / "oracle"], check=True)
+            port = root / "port"
+            subprocess.run(
+                [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc", source, port],
+                check=True, stdout=subprocess.PIPE,
+            )
+            report = json.loads((port / "translation.json").read_text())
+            self.assertEqual(
+                {f["name"] for f in report["functions"] if f["todo"]},
+                {"once", "temporary", "drop_capture"},
+            )
+            native = NATIVE
+            for name in ("run", "merge"):
+                instance, = [
+                    item for item in report["instances"]
+                    if item["rust"] == f"Ops::<T, F>::{name}" and not item["todo"]
+                ]
+                native = native.replace(f"@{name.upper()}@", instance["name"])
+            with (port / "port.blood").open("a") as output:
+                output.write(native)
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "native-db"],
+                cwd=port, text=True, capture_output=True,
+                env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
+            )
+            log = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, log)
+            self.assertIn("executed=4 passed=4", log)
