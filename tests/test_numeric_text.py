@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -20,8 +21,17 @@ class NumericText(unittest.TestCase):
             self.assertEqual(report["verified_symbols"], ["probe"])
             self.assertEqual(report["verified_samples"], 64)
             (port / "sample_test.blood").write_text("namespace baport\n" + tests, encoding="utf-8")
-            for command in ("check", "test"):
-                subprocess.run(["blood", command], cwd=port, check=True)
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            checked = subprocess.check_output(
+                ["blood", "check", "--json", "--all-errors", "--db", Path(tmp) / "check.db"],
+                cwd=port, env=env, text=True,
+            )
+            self.assertEqual(json.loads(checked)["diagnostics"], [])
+            native = subprocess.check_output(
+                ["blood", "test", "--engine", "native", "--db", Path(tmp) / "native.db"],
+                cwd=port, env=env, text=True,
+            )
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native)
 
     def test_format_string_slices(self):
         self.translate(r"""
@@ -120,16 +130,30 @@ test "split and move both UTF-8 halves" {
         self.translate(r"""
 pub fn sci(x: f64) -> String { format!("{x:e}") }
 pub fn upper(x: f64) -> String { format!("[{x:E}]") }
+pub fn sci32(x: f32) -> String { format!("{x:e}") }
+pub fn upper32(x: f32) -> String { format!("[{x:E}]") }
+pub fn effect32(x: f32) -> String {
+    let mut count = 0u32;
+    let text = format!("{:e}", { count += 1; x });
+    format!("{}|{}", count, text)
+}
 pub fn probe(bits: u64) -> u64 {
     let x = f64::from_bits(bits);
+    let x32 = f32::from_bits(bits as u32);
     let mut result = 0u64;
     for b in sci(x).bytes() {
+        result = result.wrapping_mul(257).wrapping_add(b as u64);
+    }
+    for b in sci32(x32).bytes() {
+        result = result.wrapping_mul(257).wrapping_add(b as u64);
+    }
+    for b in effect32(x32).bytes() {
         result = result.wrapping_mul(257).wrapping_add(b as u64);
     }
     result
 }
 pub fn precision(x: f64) -> String { format!("{x:.3e}") }
-pub fn other(x: f32) -> String { format!("{x:e}") }
+pub fn precision32(x: f32) -> String { format!("{x:.3e}") }
 pub fn integer(x: u32) -> String { format!("{x:e}") }
 """, """
 test "nearest shortest rust exponent with halfway cases" {
@@ -143,8 +167,22 @@ test "nearest shortest rust exponent with halfway cases" {
     assert sci(f64.from_bits(18442240474082181120)) == "-inf"
     assert sci(f64.from_bits(18444492273895866368)) == "NaN"
     assert upper(0.0125) == "[1.25E-2]"
+    assert sci32(0.1f32) == "1e-1"
+    assert sci32(1000000.25f32) == "1.00000025e6"
+    assert sci32(2097152.25f32) == "2.0971523e6"
+    assert upper32(-2097152.25f32) == "[-2.0971523E6]"
+    assert sci32(f32.from_bits(864026624u32)) == "5.9604645e-8"
+    assert sci32(f32.from_bits(1u32)) == "1e-45"
+    assert sci32(f32.from_bits(2139095039u32)) == "3.4028235e38"
+    assert sci32(f32.from_bits(2147483648u32)) == "-0e0" && sci32(0.0f32) == "0e0"
+    assert sci32(f32.from_bits(2139095040u32)) == "inf"
+    assert sci32(f32.from_bits(4286578688u32)) == "-inf"
+    assert sci32(f32.from_bits(2143289344u32)) == "NaN"
+    assert upper32(0.0125f32) == "[1.25E-2]"
+    assert effect32(1.25f32) == "1|1.25e0"
+    assert effect32(f32.from_bits(1u32)) == "1|1e-45"
 }
-""", ["precision", "other", "integer"])
+""", ["precision", "precision32", "integer"])
 
     def test_find_and_contains_sets(self):
         self.translate(r"""

@@ -3670,6 +3670,8 @@ mod pz_font_metrics;
 mod pz_digit_escapes;
 mod pz_camera_frame;
 mod pz_controller_input;
+mod pz_float_text;
+mod pz_bullet_transforms;
 mod pz_file_names;
 mod pz_hearing;
 mod pz_lighting_levels;
@@ -4673,6 +4675,8 @@ fn main() -> std::io::Result<()> {
     pz_digit_escapes::generate(output)?;
     pz_camera_frame::generate(output)?;
     pz_controller_input::generate(output)?;
+    pz_float_text::generate(output)?;
+    pz_bullet_transforms::generate(output)?;
     pz_file_names::generate(output)?;
     pz_hearing::generate(output)?;
     pz_lighting_levels::generate(output)?;

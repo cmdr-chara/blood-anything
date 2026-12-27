@@ -3740,12 +3740,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
         if matches!(ctor, FmtCtor::LowerExp | FmtCtor::UpperExp) {
-            if spec.is_some() || !matches!(ty.kind(), ty::Float(ty::FloatTy::F64)) {
-                return Err("fmt exponential type or spec".into());
-            }
-            self.helper("baFmtExp");
+            let helper = match ty.kind() {
+                ty::Float(ty::FloatTy::F64) if spec.is_none() => "baFmtExp",
+                ty::Float(ty::FloatTy::F32) if spec.is_none() => "baFmtExp32",
+                _ => return Err("fmt exponential type or spec".into()),
+            };
+            self.helper(helper);
             let upper = ctor == FmtCtor::UpperExp;
-            lines.push(format!("baFmtExp(mut {buf}, {value}, {upper})"));
+            lines.push(format!("{helper}(mut {buf}, {value}, {upper})"));
             return Ok(());
         }
         let radix = match ctor {

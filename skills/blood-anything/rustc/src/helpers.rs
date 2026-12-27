@@ -278,16 +278,7 @@ const DECIMAL_128: &str = r#"fn baDecimal128(x: (u64, u64), signed: bool) -> str
 // the one farther from zero. For x = odd * 2^e, x / 10^scale is exactly
 // a half-integer iff e = scale - 1 and any denominator 5^scale divides
 // odd. Powers of five are 1 mod 4, so odd mod 4 tells which side is even.
-const FMT_EXP: &str = r#"fn baFmtExp(mut out: str, x: f64, upper: bool) {
-    if x.is_nan() { out.push("NaN"); return }
-    let bits = x.to_bits()
-    if (bits >> 63) != 0 { out.push("-") }
-    if x.is_infinite() { out.push("inf"); return }
-    let marker: str = if upper { "E" } else { "e" }
-    if x == 0.0 { out.push("0"); out.push(marker); out.push("0"); return }
-
-    let shortest: str = ""
-    std.text.push_f64_shortest_compact(mut shortest, x.abs())
+const FMT_EXP_DIGITS: &str = r#"fn baFmtExpDigits(mut out: str, shortest: str, marker: str, significand: u64, exponent: i64) {
     let digits: u64 = 0
     let scale: i64 = 0
     let fraction = false
@@ -308,12 +299,9 @@ const FMT_EXP: &str = r#"fn baFmtExp(mut out: str, x: f64, upper: bool) {
         }
     }
     while digits % 10 == 0 { digits /= 10; scale += 1 }
-    let exp = ((bits >> 52) & 2047).to_i64()
-    let significand = bits & 0x000fffffffffffffu64
-    if exp != 0 { significand |= 1u64 << 52 }
     let zeros = significand.trailing_zeros()
     let odd = significand >> zeros
-    let binary = (if exp == 0 { 1i64 } else { exp }) - 1075 + zeros.to_i64()
+    let binary = exponent + zeros.to_i64()
     // At a power of two the narrower lower interval can force Ryu to
     // choose the odd upper candidate already.
     if binary == scale - 1 && odd % 4 == 1 && digits % 2 == 0 {
@@ -327,6 +315,40 @@ const FMT_EXP: &str = r#"fn baFmtExp(mut out: str, x: f64, upper: bool) {
     if mantissa.len() > 1 { out.push("."); out.push(mantissa[1..]) }
     out.push(marker)
     std.text.push_i64(mut out, scale + mantissa.len().to_i64() - 1)
+}"#;
+
+const FMT_EXP: &str = r#"fn baFmtExp(mut out: str, x: f64, upper: bool) {
+    if x.is_nan() { out.push("NaN"); return }
+    let bits = x.to_bits()
+    if (bits >> 63) != 0 { out.push("-") }
+    if x.is_infinite() { out.push("inf"); return }
+    let marker: str = if upper { "E" } else { "e" }
+    if x == 0.0 { out.push("0"); out.push(marker); out.push("0"); return }
+
+    let shortest: str = ""
+    std.text.push_f64_shortest_compact(mut shortest, x.abs())
+    let exp = ((bits >> 52) & 2047).to_i64()
+    let significand = bits & 0x000fffffffffffffu64
+    if exp != 0 { significand |= 1u64 << 52 }
+    let exponent = (if exp == 0 { 1i64 } else { exp }) - 1075
+    baFmtExpDigits(mut out, shortest, marker, significand, exponent)
+}"#;
+
+const FMT_EXP32: &str = r#"fn baFmtExp32(mut out: str, x: f32, upper: bool) {
+    if x.is_nan() { out.push("NaN"); return }
+    let bits = x.to_bits()
+    if (bits >> 31) != 0 { out.push("-") }
+    if x.is_infinite() { out.push("inf"); return }
+    let marker: str = if upper { "E" } else { "e" }
+    if x == 0.0 { out.push("0"); out.push(marker); out.push("0"); return }
+
+    let shortest: str = ""
+    std.text.push_f32_shortest(mut shortest, x.abs())
+    let exp = ((bits >> 23) & 255).to_i64()
+    let significand = bits & 0x007fffffu32
+    if exp != 0 { significand |= 1u32 << 23 }
+    let exponent = (if exp == 0 { 1i64 } else { exp }) - 150
+    baFmtExpDigits(mut out, shortest, marker, significand.to_u64(), exponent)
 }"#;
 
 // Blood 0.0.19 canonicalizes -NaN to positive NaN. Rust preserves the sign.
@@ -1306,7 +1328,8 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baSplitBy" => &[CHAR_WIDTH, SPLIT_BY],
         "baParseSigned" => &[PARSE_SIGNED],
         "baParseF64" => &[PARSE_F64],
-        "baFmtExp" => &[FMT_EXP],
+        "baFmtExp" => &[FMT_EXP_DIGITS, FMT_EXP],
+        "baFmtExp32" => &[FMT_EXP_DIGITS, FMT_EXP32],
         "baDecimal128" => &[WIDE_NEG128, DECIMAL_DIGITS, DECIMAL_128],
         "baFloatDecimal" => &[WIDE_MUL_U128, include_str!("helpers/float_decimal.blood")],
         "baParseF32" => &[PARSE_F32],
