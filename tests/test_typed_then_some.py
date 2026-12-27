@@ -64,3 +64,59 @@ pub fn cells<'a>(keep: bool, values: &'a [Cell<u16>]) -> Option<&'a [Cell<u16>]>
 """)
         self.assertEqual(report["blocked"], 1)
         self.assertIn(report["functions"][0]["todo"], {"then_some payload", "escaping borrow"})
+
+    def blocked_todo(self, source, name):
+        report = self.translate(source)
+        row = next((f for f in report["functions"] if f["rust"].endswith(name)), None)
+        self.assertIsNotNone(row, report["functions"])
+        self.assertTrue(row["todo"], row)
+        return row["todo"]
+
+    def test_borrowed_record_payload_stays_blocked(self):
+        todo = self.blocked_todo(r"""
+pub struct Borrow<'a> { pub cells: &'a [std::cell::Cell<u16>] }
+pub fn cells<'a>(keep: bool, value: Borrow<'a>) -> Option<Borrow<'a>> {
+    keep.then_some(value)
+}
+""", "cells")
+        self.assertEqual(todo, "then_some payload")
+
+    def test_unresolved_generic_payload_stays_blocked(self):
+        todo = self.blocked_todo(r"""
+pub fn generic<T>(keep: bool, value: T) -> Option<T> {
+    keep.then_some(value)
+}
+""", "generic")
+        self.assertEqual(todo, "then_some payload")
+
+    def test_hidden_static_reference_payload_stays_blocked(self):
+        todo = self.blocked_todo(r"""
+pub struct HiddenStatic { pub values: &'static [u16] }
+pub fn hidden(keep: bool, value: HiddenStatic) -> Option<HiddenStatic> {
+    keep.then_some(value)
+}
+""", "hidden")
+        self.assertEqual(todo, "then_some payload")
+
+    def test_drop_payload_stays_blocked(self):
+        todo = self.blocked_todo(r"""
+pub struct OwnedDrop { pub text: String }
+impl Drop for OwnedDrop {
+    fn drop(&mut self) {}
+}
+pub fn dropped(keep: bool, value: OwnedDrop) -> Option<OwnedDrop> {
+    keep.then_some(value)
+}
+""", "dropped")
+        self.assertIn(todo, {"then_some payload", "unsupported item OwnedDrop"})
+
+    def test_owned_alias_payload_still_lowers(self):
+        report = self.translate(r"""
+pub struct Token { pub text: String, pub count: u32 }
+pub type OwnedToken = Token;
+pub fn alias(keep: bool, value: OwnedToken) -> Option<OwnedToken> {
+    keep.then_some(value)
+}
+""")
+        row = next(f for f in report["functions"] if f["rust"].endswith("alias"))
+        self.assertFalse(row["todo"], row)
