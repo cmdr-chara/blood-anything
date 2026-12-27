@@ -6223,6 +6223,37 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(format!("({})", fields.join(", ")))
             }
+            PatKind::TupleStruct(ref path, parts, dots) => {
+                let constructor = self
+                    .check
+                    .qpath_res(path, pat.hir_id)
+                    .opt_def_id()
+                    .ok_or("tuple struct constructor")?;
+                let parent = self.tcx.parent(constructor);
+                if self.tcx.def_kind(parent) == hir::def::DefKind::Variant
+                    || dots.as_opt_usize().is_some()
+                {
+                    return Err("tuple struct binding".into());
+                }
+                let fields = &self.tcx.adt_def(parent).non_enum_variant().fields;
+                if parts.len() != fields.len() {
+                    return Err("tuple struct binding arity".into());
+                }
+                let constructor = if parent.is_local() {
+                    self.program.types.name(parent)?
+                } else {
+                    self.program.types.external_name(parent)
+                };
+                let fields = parts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, part)| {
+                        self.tuple_binding(part, input_snapshot)
+                            .map(|part| format!("field{index}: {part}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(format!("{constructor} {{ {} }}", fields.join(", ")))
+            }
             PatKind::Ref(inner, ..) => self.tuple_binding(inner, input_snapshot),
             PatKind::Binding(hir::BindingMode::MUT, key, _, None)
                 if !self.check.pat_ty(pat).is_ref() =>
@@ -7542,8 +7573,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     let name = self.program.functions[&self.key].params[index].0.clone();
                     self.bind_parts(param.pat, &name, &mut lines)?;
                 }
-                if matches!(param.pat.kind, PatKind::Tuple(..))
-                    || matches!(param.pat.kind, PatKind::Ref(inner, ..) if matches!(inner.kind, PatKind::Tuple(..)))
+                if matches!(param.pat.kind, PatKind::Tuple(..) | PatKind::TupleStruct(..))
+                    || matches!(param.pat.kind, PatKind::Ref(inner, ..) if matches!(inner.kind, PatKind::Tuple(..) | PatKind::TupleStruct(..)))
                 {
                     let pat = self.tuple_binding(param.pat, true)?;
                     let (name, ty) = &self.program.functions[&self.key].params[index];

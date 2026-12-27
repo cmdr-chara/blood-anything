@@ -2879,7 +2879,7 @@ impl<'tcx> Function<'tcx> {
                 }
                 PatKind::Binding(_, _, name, None) => ident(name),
                 PatKind::Wild => format!("unused{index}"),
-                kind if matches!(kind, PatKind::Tuple(..))
+                kind if matches!(kind, PatKind::Tuple(..) | PatKind::TupleStruct(..))
                     || (matches!(kind, PatKind::Slice(_, None, []))
                         && matches!(ty.kind(), ty::Array(element, _) if crate::lower::scalar_default(*element).is_some()))
                     || matches!(kind, PatKind::Ref(inner, ..) if matches!(inner.kind, PatKind::Tuple(..))) =>
