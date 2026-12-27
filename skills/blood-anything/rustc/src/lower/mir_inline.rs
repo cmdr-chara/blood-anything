@@ -2661,9 +2661,18 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             .tcx()
             .instantiate_bound_regions_with_erased(raw_sig.skip_normalization());
         let identity_args = ty::GenericArgs::identity_for_item(self.tcx(), method);
+        let parents = self.tcx().generics_of(owner).count();
+        let formal_trait_parameter = |index: usize| {
+            crate::types::encodes_trait_type_parameters(self.tcx(), owner)
+                && index < parents
+                && index != 0
+                && identity_args.get(index).and_then(|arg| arg.as_type()).is_some_and(|ty| {
+                    matches!(ty.kind(), ty::Param(param) if param.name != rustc_span::kw::SelfUpper)
+                })
+        };
         let declaration_args = self.tcx().mk_args_from_iter(identity_args.iter().enumerate().map(
             |(index, arg)| {
-                if index == 0 {
+                if index == 0 || formal_trait_parameter(index) {
                     arg
                 } else {
                     operation_args.get(index).copied().unwrap_or(arg)
