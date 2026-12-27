@@ -107,6 +107,27 @@ use std::ops::{Deref, DerefMut};
 pub trait Unit: Copy { type Elem: Copy; const LIMIT: u32; }
 impl Unit for u32 { type Elem = u8; const LIMIT: u32 = 10; }
 pub struct Layer<B, P> { inner: Rows<B>, marker: std::marker::PhantomData<P> }
+impl<B, P: Unit> Layer<B, P> {
+    pub fn size(&self) -> usize { self.inner.length as usize }
+    pub fn cut(&mut self) -> &mut [P::Elem] where B: AsMut<[P::Elem]> {
+        let len = self.size();
+        &mut self.inner.data.as_mut()[..len]
+    }
+    pub fn scan(&self) -> &[P::Elem] where B: AsRef<[P::Elem]> {
+        &self.inner.data.as_ref()[..self.size()]
+    }
+}
+pub fn trim(layer: &mut Layer<Vec<u8>, u32>, x: u8) -> usize {
+    let part = layer.cut();
+    part[0] = x;
+    layer.scan().len()
+}
+pub fn cropped(x: u8) -> u32 {
+    let inner = Rows { data: vec![1u8, 2], length: 1 + (x % 2) as u32 };
+    let mut layer = Layer { inner, marker: std::marker::PhantomData };
+    let length = trim(&mut layer, x);
+    (length as u32) * 1000 + layer.inner.data[0] as u32 + layer.inner.data[1] as u32
+}
 impl<B> Rows<B> {
     pub fn checked<P: Unit>(&mut self) -> Result<Layer<&mut [P::Elem], P>, u32>
     where B: AsMut<[P::Elem]> {
@@ -252,6 +273,18 @@ test "views keep the original storage" {
     } else { assert false }
     assert nested(1) == 115
     assert nested(11) == 3303
+    let data = Rows<Vec<u8>> { data: [7u8, 8u8], length: 1 }
+    let outer = Layer<Vec<u8>, u32> { inner: data, marker: () }
+    let cropped = Layer_B__P__cut<u8, u32>(mut outer)
+    assert cropped.len() == 1
+    cropped[0] = 11
+    assert Layer_B__P__scan<u8, u32>(outer)[0] == 11
+    let sliced = Layer_B__P__cut__std__vec__Vec_u8__u32(mut outer)
+    sliced[0] = 13
+    assert Layer_B__P__scan__std__vec__Vec_u8__u32(outer)[0] == 13
+    assert trim(mut outer, 17) == 1
+    assert outer.inner.data[0] == 17
+    assert outer.inner.data[1] == 8
 }
 """
 
@@ -304,7 +337,8 @@ class FieldSliceViews(unittest.TestCase):
             subprocess.run([*CLI, source, port, "--verify", "--edges", "--count", "128"],
                            check=True, env=env, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
-            self.assertEqual({"compare", "update", "bounded", "nested"}, set(report["verified_symbols"]))
+            self.assertEqual({"compare", "update", "bounded", "nested", "cropped"},
+                             set(report["verified_symbols"]))
             blocked = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
             self.assertEqual(blocked, {
                 "opaque": "unproven slice container",

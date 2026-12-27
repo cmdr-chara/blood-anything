@@ -46,9 +46,16 @@ impl<'tcx> FieldSlice<'tcx> {
         }
         let element = match self.element.kind() {
             ty::Param(param) => args.get(param.index as usize)?.as_type()?,
-            // Projection arguments have been normalized by rustc for this
-            // instance. A different substitution needs its own signature.
+            // A concrete call to a generic view needs the projected
+            // element for its own arguments before selecting an instance.
             _ if args == self.args => self.element,
+            ty::Alias(..) if !args.has_non_region_param() => types
+                .tcx
+                .try_normalize_erasing_regions(
+                    ty::TypingEnv::fully_monomorphized(),
+                    ty::EarlyBinder::bind(types.tcx, self.element).instantiate(types.tcx, args),
+                )
+                .ok()?,
             _ => return None,
         };
         (params.type_at(0) == element).then_some(element)
@@ -205,6 +212,16 @@ fn optional_slice_source<'tcx>(
     if !tcx.is_lang_item(tcx.parent(ctor), crate::LangItem::OptionSome) {
         return None;
     }
+    let base = range_source(tcx, check, arg)?;
+    local_slice_source(tcx, check, block, base, false)
+}
+
+fn range_source<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    arg: &'tcx hir::Expr<'tcx>,
+) -> Option<&'tcx hir::Expr<'tcx>> {
+    use hir::ExprKind as E;
     let E::AddrOf(hir::BorrowKind::Ref, _, place) = arg.kind else {
         return None;
     };
@@ -222,7 +239,32 @@ fn optional_slice_source<'tcx>(
     {
         return None;
     }
-    local_slice_source(tcx, check, block, base, false)
+    Some(base)
+}
+
+// Every segment must be a direct field, including nested wrappers.
+// An overloaded dereference may run code or redirect to other storage.
+fn field_of<'tcx>(
+    check: &TypeckResults<'tcx>,
+    mut place: &'tcx hir::Expr<'tcx>,
+    root: hir::HirId,
+) -> bool {
+    while let hir::ExprKind::Field(parent, _) = place.kind {
+        if !check
+            .expr_adjustments(parent)
+            .iter()
+            .all(|adj| matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Builtin)))
+            || !check
+                .expr_ty(parent)
+                .peel_refs()
+                .ty_adt_def()
+                .is_some_and(|def| def.is_struct() && def.did().is_local())
+        {
+            return false;
+        }
+        place = parent;
+    }
+    loan_path_local(check, place) == Some(root)
 }
 
 // Follow the unique loan through Ok(Outer { inner: Inner { ... } }).
@@ -387,7 +429,19 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
             )
         }
         _ if !block.stmts.iter().all(metadata) => return None,
-        ty::Ref(..) => (sig.output(), tail, ViewResult::Slice),
+        ty::Ref(..) => {
+            use hir::intravisit::Visitor;
+            let mut exits = HasReturn { found: false };
+            exits.visit_expr(tail);
+            if exits.found {
+                return None;
+            }
+            (
+                sig.output(),
+                range_source(tcx, check, tail).unwrap_or(tail),
+                ViewResult::Slice,
+            )
+        }
         ty::Adt(def, args)
             if tcx.is_lang_item(def.did(), crate::LangItem::Option)
                 && crate::types::mutable_unit(args.type_at(0)) =>
@@ -451,9 +505,9 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
     let E::MethodCall(_, receiver, [], _) = expr.kind else {
         return None;
     };
-    let E::Field(base, _) = receiver.kind else {
+    if !matches!(receiver.kind, E::Field(..)) || !field_of(check, receiver, binding) {
         return None;
-    };
+    }
     let ty::Param(container) = *check.expr_ty(receiver).kind() else {
         return None;
     };
@@ -466,7 +520,10 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
                 && let ty::Param(p) = *alias.args.type_at(0).kind() =>
         {
             // Concrete shared holders already use the snapshot ABI.
-            if key.args.is_some() && mode == hir::Mutability::Not {
+            if key.args.is_some()
+                && mode == hir::Mutability::Not
+                && matches!(result, ViewResult::Holder(_))
+            {
                 return None;
             }
             p
@@ -496,14 +553,7 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
     } else {
         sym::AsRef
     };
-    if !tcx.is_diagnostic_item(expected, tr)
-        || loan_path_local(check, base) != Some(binding)
-        || !check
-            .expr_adjustments(base)
-            .iter()
-            .all(|adj| matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Builtin)))
-        || check.expr_ty(expr).peel_refs() != target
-    {
+    if !tcx.is_diagnostic_item(expected, tr) || check.expr_ty(expr).peel_refs() != target {
         return None;
     }
     let mut args = key
