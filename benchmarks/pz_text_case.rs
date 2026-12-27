@@ -92,16 +92,29 @@ pub(super) fn generate(output: &Path) -> std::io::Result<()> {
     tests.push_str("layer FontLog: BaStderr, FontLogCount {\n");
     tests.push_str("    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)\n");
     tests.push_str("    fn count() -> u64 { seen.load(std.sync.Ordering.Acquire) }\n");
-    tests.push_str("    fn write(text: str) { let ignored = seen.fetch_add(1u64, std.sync.Ordering.AcqRel) }\n");
+    tests.push_str(
+        "    fn write(text: str) {\n        let n = seen.fetch_add(1u64, std.sync.Ordering.AcqRel)\n        if n == 0u64 { assert text == \"WARN: missing or empty value \\\"fnt\\\"\\n\" }\n    }\n",
+    );
     tests.push_str("}\n");
 
     let font_cases = [
-        "VERSION = 1,font Small{    fnt = a.fnt,    img = a_0.png,}font Title{    fnt = t.fnt,    type = sdf,}",
-        "VERSION = 1,font Unicode🙂{ fnt = \"  é.fnt  \", img = \"  image🙂.png  \", type = \"  sdf  \",}",
-        "font X {fnt = x,}",
-        "VERSION = 1,wrong X {fnt = x,}",
+        (
+            "VERSION = 1,font Small{    fnt = a.fnt,    img = a_0.png,}font Title{    fnt = t.fnt,    type = sdf,}",
+            0,
+        ),
+        (
+            "VERSION = 1,font Unicode🙂{ fnt = \"  é.fnt  \", img = \"  image🙂.png  \", type = \"  sdf  \",}",
+            0,
+        ),
+        ("font X {fnt = x,}", 0),
+        ("VERSION = 1,wrong X {fnt = x,}", 0),
+        (
+            "VERSION = 1,font Good{fnt = good.fnt,}wrong X {fnt = x,}",
+            0,
+        ),
+        ("VERSION = 1,font MissingFnt{}", 1),
     ];
-    for (case, input) in font_cases.into_iter().enumerate() {
+    for (case, (input, warnings)) in font_cases.into_iter().enumerate() {
         let mut fonts = HashMap::new();
         let result = fonts_from_string(input, &mut fonts);
         writeln!(tests, "test \"font block state {case}\" {{").unwrap();
@@ -111,19 +124,19 @@ pub(super) fn generate(output: &Path) -> std::io::Result<()> {
             "        let fonts: Map<str, FontsFileFont> = Map.new()"
         )
         .unwrap();
-        writeln!(
-            tests,
-            "        assert (try fonts_from_string({}, mut fonts)).is_ok() == {}",
-            q(input),
-            result.is_ok()
-        )
-        .unwrap();
         if let Err(error) = &result {
             writeln!(
                 tests,
-                "        assert match (try fonts_from_string({}, mut fonts)) {{ .Err(e) => e.value == {}, _ => false }}",
+                "        assert match (try fonts_from_string({}, mut fonts)) {{ .Ok(_) => false, .Err(e) => e.value == {} }}",
                 q(input),
                 q(error),
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                tests,
+                "        assert match (try fonts_from_string({}, mut fonts)) {{ .Ok(_) => true, .Err(_) => false }}",
+                q(input),
             )
             .unwrap();
         }
@@ -147,7 +160,12 @@ pub(super) fn generate(output: &Path) -> std::io::Result<()> {
             option_assert("fonts", key, "r#type", font.r#type.as_deref(), &mut line);
             tests.push_str(&line.replacen("    assert", "        assert", 1));
         }
-        tests.push_str("        assert FontLogCount.count() == 0u64\n");
+        writeln!(
+            tests,
+            "        assert FontLogCount.count() == {}u64",
+            warnings
+        )
+        .unwrap();
         tests.push_str("    }\n}\n");
     }
     std::fs::write(output.join("text_case_test.blood"), tests)
