@@ -6,11 +6,11 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 
 import ba
+import verification_report as receipts
 from ba import require
 from verification_cases import assertions, suite_for
 from verification_rules import approved, infer, seal
@@ -122,8 +122,8 @@ def run_cli(root, compiler, rows, corrupt):
         if corrupt and not index:
             expected.update(
                 exit=expected["exit"] ^ 1,
-                stdout=expected["stdout"] + "AA==",
-                stderr=expected["stderr"] + "AA==",
+                stdout="" if expected["stdout"] else "AA==",
+                stderr="" if expected["stderr"] else "AA==",
             )
         try:
             ba.verify(actual, expected, label)
@@ -188,7 +188,10 @@ def classify(baseline, result):
     if not failures:
         return "survived"
     if any(
-        "assert failed" in detail or "_violation" in detail or ": different " in detail
+        "assert failed" in detail
+        or "requires_violation" in detail
+        or "ensures_violation" in detail
+        or ": different " in detail
         for detail in failures
     ):
         return "detected"
@@ -222,12 +225,9 @@ def mutations(files, compiler, baseline, limit, cli):
 REPLAY = Path("ba_replay.blood")
 
 
-def verify(options):
+def verify(options, files, compilers):
     root = options.port
-    compiler = shutil.which("blood")
-    require(compiler, "blood missing")
-    compiler = Path(compiler).resolve()
-    files = package(root)
+    compiler = compilers[0]["path"]
     suite = suite_for(root, options)
     cli = None
     if suite:
@@ -252,6 +252,14 @@ def verify(options):
         return report
     if suite and not cli:
         require(f"{suite.namespace}.ba_replay" in result["tests"], "missing replay")
+    if len(compilers) == 2:
+        second = execute(files, compilers[1]["path"], cli)
+        report.update(against=second)
+        if second.get("error") or second["failures"]:
+            return report
+        if sorted(second["tests"]) != sorted(result["tests"]):
+            report.update(error="different test inventory")
+            return report
     if options.action == "mutate":
         rows = list(mutations(files, compiler, result, options.limit, cli))
         counts = Counter(row["status"] for row in rows)
@@ -306,6 +314,16 @@ def main(argv):
     policy.add_argument("--spec", type=Path, help="frozen rules and examples for a new program")
     if action == "infer":
         parser.add_argument("--output", type=Path, required=True, help="new draft JSON")
+    else:
+        evidence = parser.add_mutually_exclusive_group()
+        evidence.add_argument(
+            "--output", type=Path, help="new report directory (JSON, JUnit and SVG)"
+        )
+        evidence.add_argument(
+            "--check-report", type=Path, help="validate a previous passing report"
+        )
+    if action == "verify":
+        parser.add_argument("--against", help="second Blood compiler executable")
     if action == "mutate":
         parser.add_argument("--limit", default=20, type=int, help="maximum sites (1..500)")
         parser.add_argument(
@@ -322,7 +340,23 @@ def main(argv):
         return
     if action == "mutate":
         require(1 <= options.limit <= 500, "invalid limit")
-    report = verify(options)
+    files = package(options.port)
+    identity = receipts.identity(options, files)
+    if options.check_report:
+        print(json.dumps(receipts.check(options.check_report, identity)))
+        return
+    if options.output:
+        require(not os.path.lexists(options.output), "report directory exists")
+    report = verify(options, files, identity["tools"]["compilers"])
+    if options.output:
+        require(
+            identity == receipts.identity(options, package(options.port)),
+            "inputs changed during verification",
+        )
+    report.update(identity)
+    report["checksum"] = receipts.checksum(report)
+    if options.output:
+        receipts.publish(options.output, report)
     print(json.dumps(report))
     if report["status"] != "PASS":
         raise SystemExit(1)

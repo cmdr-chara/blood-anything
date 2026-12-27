@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills/blood-anything/scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -81,7 +82,10 @@ pub fn valid(x: i32) -> bool { x < 4 && true }
 pub fn neg(x: i32) -> i32 { -x }
 test "positive" { assert valid(2) }
 """)
-        report = self.cli("mutate", self.port, "--strict", ok=False)
+        output = self.root / "fail"
+        report = self.cli("mutate", self.port, "--strict", "--output", output, ok=False)
+        self.assertEqual(ET.parse(output / "junit.xml").getroot().get("failures"), "3")
+        self.assertIn("fail", ET.parse(output / "badge.svg").getroot().get("aria-label"))
         self.assertEqual(
             [row["status"] for row in report["mutants"]],
             ["survived", "survived", "detected", "inconclusive"],
@@ -91,6 +95,62 @@ test "positive" { assert valid(2) }
         self.assertEqual(self.cli("mutate", self.port, "--limit", "1")["survived"], 1)
         path.write_text("namespace logic\npub fn one() -> i32 { 1 }\n")
         self.assertEqual(self.cli("verify", self.port, ok=False)["baseline"]["executed"], 0)
+
+    def test_receipt(self):
+        self.translate("pub fn twice(x:i32)->i32 { x + x }")
+        output = self.root / "receipt"
+        report = self.cli("verify", self.port, "--output", output)
+        self.assertEqual(json.loads((output / "report.json").read_text()), report)
+        self.assertEqual(ET.parse(output / "junit.xml").getroot().get("tests"), "1")
+        self.assertEqual(
+            self.cli("verify", self.port, "--check-report", output)["status"], "CURRENT"
+        )
+        self.assertIn(
+            "stale",
+            self.cli("verify", self.port, "--check-report", output, "--shuffle", "0", ok=False),
+        )
+        scripts = self.root / "scripts"
+        shutil.copytree(SCRIPTS, scripts, ignore=shutil.ignore_patterns("__pycache__"))
+        with (scripts / "verification.py").open("a") as code:
+            code.write("\n# changed\n")
+        check = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                scripts / "ba.py",
+                "verify",
+                self.port,
+                "--check-report",
+                output,
+            ],
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("stale", check.stderr)
+        (self.port / "extra.blood").write_text("namespace baport\n")
+        self.assertIn("stale", self.cli("verify", self.port, "--check-report", output, ok=False))
+
+    @unittest.skipUnless(sys.platform in ("linux", "darwin"), "requires a POSIX toolchain")
+    def test_against(self):
+        self.translate("pub fn twice(x:i32)->i32 { x + x }")
+        compiler = Path(shutil.which("blood")).resolve()
+        self.cli("verify", self.port, "--against", compiler, ok=False)
+        second = self.root / "blood"
+        shutil.copy2(compiler, second)
+        (self.root / "std-store").symlink_to(compiler.parent / "std-store")
+        report = self.cli("verify", self.port, "--against", second)
+        self.assertEqual(report["against"]["executed"], 1)
+        self.assertEqual(report["baseline"]["tests"], report["against"]["tests"])
+        second.write_text("""#!/bin/sh
+if [ "$1" = test ]; then
+    echo 'test "broken" { assert false }' >> port.blood
+fi
+exec blood "$@"
+""")
+        bad = self.cli("verify", self.port, "--against", second, ok=False)
+        self.assertEqual(bad["baseline"]["executed"], 1)
+        self.assertIn("baport.broken", bad["against"]["failures"])
 
     def test_independent_domains(self):
         self.translate("pub fn under(x:i32, y:i32) -> i32 { if x < 7 { y } else { 0 } }")

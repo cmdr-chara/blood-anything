@@ -301,7 +301,7 @@ def main():
 
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Conversion: app convert, plan, convert, export. See also app (React), lab, workspace, migrate, translate, live-http, bridge (FFI), mcp (stdio). Use COMMAND --help.",
+        epilog="Conversion: app convert, plan, convert, export. Verification: verify, mutate, calibrate, infer, approve, freeze. See also app (React), lab, workspace, migrate, translate, live-http, bridge (FFI), mcp (stdio). Use COMMAND --help.",
     )
     parser.add_argument(
         "action",

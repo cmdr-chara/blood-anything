@@ -23,7 +23,11 @@ class MCP(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as name:
             cmd = StdioServerParameters(
                 command=sys.executable,
-                env={k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH") if k in os.environ},
+                env={
+                    k: os.environ[k]
+                    for k in ("PATH", "LD_LIBRARY_PATH", "BLOOD_CC", "BLOOD_NO_VERDICT_CACHE")
+                    if k in os.environ
+                },
                 args=[str(BA), "mcp", name, *flags],
             )
             async with stdio_client(cmd) as pipes, ClientSession(*pipes) as session:
@@ -82,7 +86,16 @@ class MCP(unittest.IsolatedAsyncioTestCase):
 
     async def test_replay(self):
         async with self.session("--allow-write", "--allow-run") as (s, root):
-            self.assertEqual(len((await s.list_tools()).tools), 39)
+            self.assertTrue(
+                {
+                    "translate_verify",
+                    "verify_port",
+                    "seal_verification",
+                    "app_build",
+                    "workspace_build",
+                }
+                <= {t.name for t in (await s.list_tools()).tools}
+            )
             self.assertFalse((await s.call_tool("init")).isError)
             self.assertEqual((await s.call_tool("plan")).structuredContent["units"], {"example": 2})
             plan = root / ".blood-anything/plan.json"
@@ -128,6 +141,28 @@ class MCP(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(ret.isError, ret)
             self.assertEqual(ret.structuredContent["verified_samples"], 8)
+            result = await s.call_tool(
+                "verify_port", {"port": "verified", "action": "infer", "output": "draft.json"}
+            )
+            self.assertFalse(result.isError, result)
+            seal = await s.call_tool(
+                "seal_verification",
+                {
+                    "action": "approve",
+                    "source": "draft.json",
+                    "sha256": result.structuredContent["sha256"],
+                    "target": "approved.lock",
+                },
+            )
+            self.assertFalse(seal.isError, seal)
+            result = await s.call_tool(
+                "verify_port",
+                {"port": "verified", "contracts": "approved.lock", "output": "evidence"},
+            )
+            self.assertFalse(result.isError, result)
+            self.assertEqual(result.structuredContent["baseline"]["executed"], 1)
+            self.assertTrue((root / "evidence/junit.xml").exists())
+            self.assertTrue((await s.call_tool("verify_port", {"port": "../outside"})).isError)
 
     @unittest.skipUnless(shutil.which("blood") and shutil.which("rustc"), "native tools required")
     async def test_migrate_unit(self):

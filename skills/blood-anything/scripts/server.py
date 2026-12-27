@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import signal
 import sys
+from typing import Literal
 
 HERE = Path(__file__).resolve().parent
 SKILL = HERE.parent
@@ -170,6 +171,17 @@ def main():
     if args.allow_write:
 
         @server.tool()
+        async def seal_verification(
+            action: Literal["approve", "freeze"], source: str, sha256: str, target: str
+        ) -> dict[str, object]:
+            """After explicit user approval of this digest, seal a contract draft or program spec."""
+            return json.loads(
+                await invoke(
+                    action, local(source), "--sha256", sha256, "--output", local(target, new=True)
+                )
+            )
+
+        @server.tool()
         async def init() -> str:
             """Create the initial project plan and handoff. Refuses existing state."""
             return await invoke("init", root)
@@ -258,6 +270,54 @@ def main():
             return await invoke("shadow", root, *options(unit), "--trace", local(trace))
 
         if args.allow_write:
+
+            @server.tool()
+            async def verify_port(
+                port: str,
+                action: Literal["verify", "infer", "calibrate", "mutate"] = "verify",
+                source: str | None = None,
+                cases: str | None = None,
+                function: str | None = None,
+                exhaustive: tuple[int, int] | None = None,
+                boundaries: bool = False,
+                thresholds: list[int] | None = None,
+                shuffle: int | None = None,
+                contracts: str | None = None,
+                spec: str | None = None,
+                against: str | None = None,
+                limit: int | None = None,
+                strict: bool = False,
+                output: str | None = None,
+                check_report: str | None = None,
+            ) -> dict[str, object]:
+                """Rebuild trusted Blood in isolation. Use project-relative paths, including the second compiler."""
+                params: list[Path | str | int] = [local(port)]
+                for flag, value in (
+                    ("--source", source),
+                    ("--cases", cases),
+                    ("--contracts", contracts),
+                    ("--spec", spec),
+                    ("--against", against),
+                    ("--check-report", check_report),
+                    ("--output", output),
+                ):
+                    if value is not None:
+                        params.extend([flag, local(value, new=flag == "--output")])
+                if function is not None:
+                    params.append("--function=" + function)
+                if exhaustive is not None:
+                    params.extend(["--exhaustive", *exhaustive])
+                for point in thresholds or []:
+                    params.extend(["--threshold", point])
+                if shuffle is not None:
+                    params.extend(["--shuffle", shuffle])
+                if limit is not None:
+                    params.extend(["--limit", limit])
+                if boundaries:
+                    params.append("--boundaries")
+                if strict:
+                    params.append("--strict")
+                return json.loads(await invoke(action, *params))
 
             @server.tool()
             async def app_build(
