@@ -86,6 +86,32 @@ pub fn cap5(s: u8) -> u64 { let mut t = vec![s]; let r: u64 = (0..3u64).map(move
 
 
 class MutableWindowsTest(unittest.TestCase):
+    def test_zipped_and_bounded_chunks(self):
+        self.verify(r"""
+pub fn update(seed: u8) -> u64 {
+    let mut bytes = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    let input = [seed, 21u8, 22, 23, 24, 25, 26];
+    let mut order = 0u64;
+    let start = (seed % 4) as usize;
+    let stop = 11 - (seed % 3) as usize;
+    let length = (seed % 8) as usize;
+    for (target, source) in bytes[{ order += 1; start }..stop]
+        .chunks_exact_mut({ order = order * 10 + 2; 3 })
+        .zip(input[..length].chunks_exact({ order = order * 10 + 3; 2 }))
+    {
+        if source[0] == 1 { continue; }
+        target[..2].copy_from_slice(source);
+    }
+    for row in bytes[start..].chunks_exact_mut(3).take((seed % 3) as usize) {
+        row[1..][..1].fill(seed);
+    }
+    for byte in &bytes {
+        order = order.wrapping_mul(31).wrapping_add(*byte as u64);
+    }
+    order
+}
+""")
+
     def verify(self, source):
         with tempfile.TemporaryDirectory() as root:
             path, out = Path(root, "probe.rs"), Path(root, "out")

@@ -1482,12 +1482,38 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         {
             return Ok(None);
         }
-        let Some(base_place) = self.exclusive_place(base, lines)? else {
+        let base_place = if let Some(view) = self.mutable_subslice_view(base, lines)? {
+            view
+        } else if let Some(place) = self.exclusive_place(base, lines)? {
+            place
+        } else {
             return Ok(None);
         };
         Ok(self
             .checked_edit_range(&base_place, index, lines)?
             .map(|(start, end)| (base_place, start, end)))
+    }
+
+    // Keep the write-through borrow when a ranged slice is itself the
+    // receiver of another slice operation.
+    fn mutable_subslice_view(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<Option<String>, String> {
+        let Some((place, start, end)) = self.subslice_dest(expr, lines)? else {
+            return Ok(None);
+        };
+        let view = self.unique_local(format!("baSliceView{}", expr.hir_id.local_id.as_u32()));
+        self.program
+            .types
+            .helpers
+            .borrow_mut()
+            .insert("baChunkMut".to_owned());
+        let limit = self.unique_local(format!("baSliceLimit{}", expr.hir_id.local_id.as_u32()));
+        lines.push(format!("let {limit}: u64 = {end}"));
+        lines.push(format!("let {view} = baChunkMut(mut {place}, {start}, {limit})"));
+        Ok(Some(view))
     }
 
     fn checked_edit_range(

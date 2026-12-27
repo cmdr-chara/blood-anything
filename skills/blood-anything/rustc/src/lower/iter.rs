@@ -6620,6 +6620,19 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         // Exact chunks use symbolic write-through windows. Partial chunks
         // need a slice view of the actual (possibly shorter) final window.
         let mut chunks_source = source;
+        let mut zipped_chunks = None;
+        if let E::MethodCall(_, left, [right], _) = source.kind
+            && self.iterator_method(source, "zip")
+            && let Some(left_id) = self.check.type_dependent_def_id(left.hir_id)
+            && self.inherent_slice_method(left_id, &["chunks_exact_mut"])
+            && let Some(right_id) = self.check.type_dependent_def_id(right.hir_id)
+            && self.inherent_slice_method(right_id, &["chunks_exact"])
+            && let PatKind::Tuple([first, second], dots) = field.pat.kind
+            && dots.as_opt_usize().is_none()
+        {
+            zipped_chunks = Some((first, second, right));
+            chunks_source = left;
+        }
         let mut enumerated_chunks = false;
         if let E::MethodCall(_, inner, [], _) = chunks_source.kind
             && self.iterator_method(chunks_source, "enumerate")
@@ -6659,12 +6672,19 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 return Err("mutable exact chunks payload".into());
             }
             let mut place_setup = Vec::new();
-            let Some(source_place) = self.exclusive_place(base, &mut place_setup)? else {
-                return Err("mutable exact chunks place".into());
+            let window = self.mutable_subslice_view(base, &mut setup)?;
+            let bounded = window.is_some();
+            let source_place = if let Some(window) = window {
+                window
+            } else {
+                let Some(place) = self.exclusive_place(base, &mut place_setup)? else {
+                    return Err("mutable exact chunks place".into());
+                };
+                if !place_setup.is_empty() || self.contains_partial_slice(base) {
+                    return Err("computed mutable exact chunks place".into());
+                }
+                place
             };
-            if !place_setup.is_empty() || self.contains_partial_slice(base) {
-                return Err("computed mutable exact chunks place".into());
-            }
             let suffix = head.hir_id.local_id.as_u32();
             let width_name = self.unique_local(format!("baChunkWidth{suffix}"));
             let total = self.unique_local(format!("baExactChunksLen{suffix}"));
@@ -6690,7 +6710,22 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             steps.push(format!("let {current}: u64 = {at}"));
             steps.push(format!("{at} = {at} + 1"));
 
-            let (index_pat, chunk_pat) = if enumerated_chunks {
+            // The right-hand iterator is constructed after the mutable
+            // chunks. Both exact iterators discard their own remainder.
+            let (index_pat, chunk_pat) = if let Some((target, input, right)) = zipped_chunks {
+                let mut right_steps = Vec::new();
+                let mut right_item = current.clone();
+                let (other, _) =
+                    self.pipeline(right, true, &mut setup, &mut right_steps, &mut right_item)?;
+                let other = self
+                    .active_positional(&other, &mut right_steps)
+                    .ok_or("chunk zip source")?;
+                let limit = self.zip_length(source, &total, &other.len, None, &mut setup)?;
+                setup.push(format!("{total} = {limit}"));
+                steps.extend(right_steps);
+                self.bind_pattern(input, &right_item, &mut steps)?;
+                (None, target)
+            } else if enumerated_chunks {
                 let PatKind::Tuple([index_pat, chunk_pat], dots) = field.pat.kind else {
                     return Err("mutable exact chunks pattern".into());
                 };
@@ -6713,7 +6748,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             if let Some(index_pat) = index_pat {
                 self.bind_pattern(index_pat, &current, &mut steps)?;
             }
-            let lowered = if partial {
+            let lowered = if partial || bounded || zipped_chunks.is_some() {
                 // A returned view retains the mutable loan in Blood. A local
                 // slice expression alone would create a read-only borrow.
                 if !matches!(chunk_pat.kind, PatKind::Binding(hir::BindingMode::NONE, ..)) {
