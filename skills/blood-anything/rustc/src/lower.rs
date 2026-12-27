@@ -2167,6 +2167,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    fn pattern_unused_in_arm(&self, pat: &Pat<'tcx>, arm: &hir::Arm<'tcx>) -> bool {
+        let PatKind::Binding(_, key, _, None) = pat.kind else {
+            return false;
+        };
+        let mut scan = BindingUseScan {
+            check: &self.check,
+            key,
+            found: false,
+        };
+        <BindingUseScan as intravisit::Visitor>::visit_expr(&mut scan, arm.body);
+        if let Some(guard) = arm.guard {
+            <BindingUseScan as intravisit::Visitor>::visit_expr(&mut scan, guard);
+        }
+        !scan.found
+    }
+
     fn assignment_writebacks(&self, place: &'tcx Expr<'tcx>) -> Vec<String> {
         self.writebacks
             .iter()
@@ -11853,34 +11869,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                                 .tcx
                                 .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultErr)
                             {
-                                match fields {
-                                    [inner] if matches!(inner.kind, PatKind::Wild) => true,
-                                    [inner] if let PatKind::Binding(
-                                        hir::BindingMode::NONE,
-                                        key,
-                                        _,
-                                        None,
-                                    ) = inner.kind =>
-                                    {
-                                        let mut scan = BindingUseScan {
-                                            check: &self.check,
-                                            key,
-                                            found: false,
-                                        };
-                                        <BindingUseScan as intravisit::Visitor>::visit_expr(
-                                            &mut scan,
-                                            arm.body,
-                                        );
-                                        if let Some(guard) = arm.guard {
-                                            <BindingUseScan as intravisit::Visitor>::visit_expr(
-                                                &mut scan,
-                                                guard,
-                                            );
-                                        }
-                                        !scan.found
-                                    }
-                                    _ => false,
-                                }
+                                matches!(fields, [inner]
+                                    if matches!(inner.kind, PatKind::Wild)
+                                        || self.pattern_unused_in_arm(inner, arm))
                             } else {
                                 self.tcx
                                     .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultOk)

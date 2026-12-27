@@ -65,6 +65,16 @@ pub fn radix_error_used(text: &str) -> Result<u32, String> {
         Err(e) => Err(format!("bad radix: {e}")),
     }
 }
+
+pub fn radix_error_closure(text: &str) -> Result<u32, String> {
+    match u32::from_str_radix(text, 16) {
+        Ok(value) => Ok(value),
+        Err(e) => {
+            let show = || format!("bad radix: {e}");
+            Err(show())
+        }
+    }
+}
 '''
 
 ORACLE = SOURCE + r'''
@@ -106,6 +116,7 @@ class ParseResultMatch(unittest.TestCase):
             for name in ["hex_value", "utf8_len", "parsed_len", "radix_order"]:
                 self.assertIsNone(items[name]["todo"], name)
             self.assertIsNotNone(items["radix_error_used"]["todo"])
+            self.assertIsNotNone(items["radix_error_closure"]["todo"])
 
             (port / "parse_match_test.blood").write_text('''namespace baport
 test "parse Result match" {
