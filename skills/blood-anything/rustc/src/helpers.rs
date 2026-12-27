@@ -990,6 +990,51 @@ const STABLE_ORDER: &str =
     order
 }";
 
+
+// Stable merge order for text keys. Blood str is heap-owned rather than Copy,
+// but comparisons only read the immutable bytes; the permutation is the same
+// stable order as the scalar helper.
+const STABLE_ORDER_STR: &str =
+    "fn baStableOrderStr(some: [bool], keys: [str]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..keys.len() {
+        order.push(i)
+    }
+    let width: u64 = 1
+    while width < order.len() {
+        let next: Vec<u64> = []
+        let from: u64 = 0
+        while from < order.len() {
+            let left: u64 = from
+            let mid: u64 = if from + width < order.len() { from + width } else { order.len() }
+            let right: u64 = mid
+            let end: u64 = if mid + width < order.len() { mid + width } else { order.len() }
+            while left < mid || right < end {
+                let take: bool = if left == mid {
+                    true
+                } else if right == end {
+                    false
+                } else {
+                    let a: u64 = order[left]
+                    let b: u64 = order[right]
+                    if some[a] != some[b] { some[a] } else { some[a] && keys[b] < keys[a] }
+                }
+                if take {
+                    next.push(order[right])
+                    right += 1
+                } else {
+                    next.push(order[left])
+                    left += 1
+                }
+            }
+            from = end
+        }
+        order = next
+        width = width * 2
+    }
+    order
+}";
+
 // Rust Debug text uses the Unicode printable table of the pinned toolchain.
 // Quotes and the reverse solidus are printable scalar values even though the
 // debug escaper always writes them in escaped form.
@@ -1163,6 +1208,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baReadUtf16" => &[UTF16_CURSOR],
         "baReadText" => &[READ_TEXT],
         "baStableOrder" => &[STABLE_ORDER],
+        "baStableOrderStr" => &[STABLE_ORDER_STR],
         "baRotate" => &[ROTATE],
         "baApplyOrder" => &[APPLY_ORDER],
         "baTrim" => &[WHITESPACE, CHAR_WIDTH, TRIM_START, TRIM_END, TRIM],

@@ -7377,14 +7377,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             _ => (key, false),
         };
-        if !(scalar.is_integral() && !wide_int(scalar) || scalar.is_char()) {
+        let text_key = scalar.peel_refs().is_str()
+            || scalar
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::String));
+        if !(scalar.is_integral() && !wide_int(scalar) || scalar.is_char() || text_key) {
             return Err("sort key".into());
         }
         let mut lines = Vec::new();
         let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
             return Err("sort receiver".into());
         };
-        self.helper("baStableOrder");
+        self.helper(if text_key { "baStableOrderStr" } else { "baStableOrder" });
         self.helper("baApplyOrder");
         let n = e.hir_id.local_id.as_u32();
         let [item, keys, some, order, at] = ["baItem", "baKeys", "baSome", "baOrder", "baAt"]
@@ -7398,13 +7402,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             steps.push(format!("{keys}.push({at}.unwrap_or({default}))"));
         } else {
             steps.push(format!("{some}.push(true)"));
-            steps.push(format!("{keys}.push({value})"));
+            if text_key {
+                // The key vector owns immutable text even when Rust compares
+                // through a short-lived &str. Copying those bytes is exact.
+                steps.push(format!("{keys}.push(({value}).clone())"));
+            } else {
+                steps.push(format!("{keys}.push({value})"));
+            }
         }
         let sorted = block(&[
             format!("let {keys}: Vec<{}> = []", self.ty(scalar)?),
             format!("let {some}: Vec<bool> = []"),
             format!("for {item} in {place} {}", block(&steps)),
-            format!("let {order}: Vec<u64> = baStableOrder({some}, {keys})"),
+            format!(
+                "let {order}: Vec<u64> = {}({some}, {keys})",
+                if text_key { "baStableOrderStr" } else { "baStableOrder" }
+            ),
             format!(
                 "baApplyOrder<{}>(mut {place}, mut {order})",
                 self.ty(element)?
@@ -13003,6 +13016,34 @@ impl<'tcx> Lower<'_, 'tcx> {
             )
         {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
+        }
+        if name == "eq"
+            && let [other] = args
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::PartialEq))
+        {
+            let textual = |ty: Ty<'tcx>| {
+                let peeled = ty.peel_refs();
+                peeled.is_str()
+                    || peeled
+                        .ty_adt_def()
+                        .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String))
+            };
+            if textual(self.check.expr_ty(receiver)) && textual(self.check.expr_ty(other)) {
+                // Every str/String PartialEq implementation selected here is
+                // the standard byte equality. Copying immutable text preserves
+                // the receiver-then-argument evaluation order without moving
+                // either borrowed operand.
+                let suffix = e.hir_id.local_id.as_u32();
+                let left = self.unique_local(format!("baEqLeft{suffix}"));
+                let right = self.unique_local(format!("baEqRight{suffix}"));
+                return Ok(block(&[
+                    format!("let {left}: str = ({}).clone()", self.expr(receiver)?),
+                    format!("let {right}: str = ({}).clone()", self.expr(other)?),
+                    format!("{left} == {right}"),
+                ]));
+            }
         }
         if self.program.types.tree_map(ty)
             && name == "eq"

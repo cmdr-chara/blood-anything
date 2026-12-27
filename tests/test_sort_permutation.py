@@ -136,7 +136,6 @@ pub fn forwarded_cmp(v: &mut [u32], n: &std::cell::Cell<u32>) {
     let cmp = |a: &u32, b: &u32| { n.set(n.get() + 1); a.cmp(b) };
     v.sort_by(|a, b| cmp(a, b));
 }
-pub fn text_key(v: &mut [String]) { v.sort_by_key(|x| x.clone()); }
 """)
         self.assertEqual({f["rust"]: f["todo"] for f in report["functions"]}, {
             "stateful_key": "sort key",
@@ -146,5 +145,4 @@ pub fn text_key(v: &mut [String]) { v.sort_by_key(|x| x.clone()); }
             "local_cell_key": "sort key",
             "forwarded_key": "sort key",
             "forwarded_cmp": "sort comparator captures",
-            "text_key": "sort key",
         })
