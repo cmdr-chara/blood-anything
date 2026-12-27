@@ -6132,6 +6132,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("{}.from_bits({value})", self.ty(dest)?)
             });
         }
+        if let Some(code) = self.clock_constructor(e, id, args)? {
+            return Ok(code);
+        }
         if args.is_empty()
             && Self::inherent_lang_method(tcx, id, LangItem::MaybeUninit, &["uninit"])
         {
