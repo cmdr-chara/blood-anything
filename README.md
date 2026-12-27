@@ -104,7 +104,7 @@ BA=skills/blood-anything/scripts/ba.py
 python3 "$BA" app convert invoice.py invoice-port --cases inputs.json
 ~~~
 
-For C or Bash functions, use `plan` to inspect the file, `convert` to compare results and `export` to reuse a native process from Node.js. Clang supplies the C syntax tree. Bash comparisons require a Blood implementation. [Examples, supported syntax and worker API](skills/blood-anything/references/conversion.md)
+For Ruby, Go, C or Bash functions, use `plan` to inspect the file and `convert` to compare results. Clang supplies the C syntax tree. Bash comparisons require a Blood implementation. Use `function` to compare values and streams across runtimes, `export` for a persistent numeric worker, or `activate --shadow` to check a Python or JS caller. [Examples, supported syntax and worker API](skills/blood-anything/references/conversion.md)
 
 ## Use a coding agent
 

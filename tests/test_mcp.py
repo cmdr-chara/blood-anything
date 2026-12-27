@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import shutil
 import os
@@ -23,7 +24,8 @@ class MCP(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as name:
             cmd = StdioServerParameters(
                 command=sys.executable,
-                env={k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH") if k in os.environ},
+                env={k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH", "BLOOD_CC",
+                                               "BLOOD_NO_VERDICT_CACHE") if k in os.environ},
                 args=[str(BA), "mcp", name, *flags],
             )
             async with stdio_client(cmd) as pipes, ClientSession(*pipes) as session:
@@ -42,6 +44,7 @@ class MCP(unittest.IsolatedAsyncioTestCase):
                     "projects",
                     "doctor",
                     "workspace_plan",
+                    "function_plan",
                     "map",
                     "obligations",
                     "cases",
@@ -53,6 +56,7 @@ class MCP(unittest.IsolatedAsyncioTestCase):
                 },
             )
             self.assertEqual((await s.call_tool("scan")).structuredContent, {"blood": 1})
+            self.assertTrue((await s.call_tool("function_plan", {"source": "file.c"})).isError)
             self.assertEqual((await s.call_tool("analyze")).structuredContent["count"], 1)
             self.assertTrue((await s.call_tool("gate")).isError)
             self.assertGreater(len((await s.list_resources()).resources), 10)
@@ -82,7 +86,7 @@ class MCP(unittest.IsolatedAsyncioTestCase):
 
     async def test_replay(self):
         async with self.session("--allow-write", "--allow-run") as (s, root):
-            self.assertEqual(len((await s.list_tools()).tools), 39)
+            self.assertEqual(len((await s.list_tools()).tools), 45)
             self.assertFalse((await s.call_tool("init")).isError)
             self.assertEqual((await s.call_tool("plan")).structuredContent["units"], {"example": 2})
             plan = root / ".blood-anything/plan.json"
@@ -113,10 +117,41 @@ class MCP(unittest.IsolatedAsyncioTestCase):
             (root / "calc.blood").write_text("namespace calc\npub fn answer() -> u64 { 42 }\n")
             ret = await s.call_tool("bridge", {"source": "calc.blood", "target": "output"})
             self.assertFalse(ret.isError, ret)
+            (root / "output/BloodBridge.cs").unlink()
+            ret = await s.call_tool("bridge_regenerate", {"target": "output"})
+            self.assertFalse(ret.isError, ret)
+            self.assertTrue((root / "output/BloodBridge.cs").is_file())
             ret = await s.call_tool("bridge_build", {"target": "output"})
             self.assertFalse(ret.isError, ret)
             for path in ["bridge.h", "libba_bridge.a", "libba_bridge.so"]:
                 self.assertTrue((root / "output" / path).is_file())
+
+    @unittest.skipUnless(shutil.which("blood") and shutil.which("ruby")
+                         and importlib.util.find_spec("tree_sitter_ruby")
+                         and importlib.util.find_spec("tree_sitter_python"), "Ruby, Blood, grammars")
+    async def test_function_port(self):
+        async with self.session("--allow-write", "--allow-run") as (s, root):
+            (root / "size.rb").write_text("def width(s, n); s.length + n; end\n")
+            (root / "rows").write_text('[["é",2],["🍁",3]]')
+            original = "def width(s, n): return len(s) + n\n"
+            (root / "caller.py").write_text(original)
+            source = {"source": "size.rb", "function": "width", "types": "str,i64->i64"}
+            result = await s.call_tool("function_plan", source)
+            self.assertFalse(result.isError, result)
+            self.assertEqual(result.structuredContent["functions"][0]["decision"], "automatic")
+            result = await s.call_tool("function_convert", {**source, "cases": "rows", "target": "out"})
+            self.assertFalse(result.isError, result)
+            self.assertEqual(result.structuredContent["matched"], 2)
+            caller = {"source": "caller.py", "function": "width", "cases": "rows"}
+            result = await s.call_tool("function_compare", {**caller, "against": "out"})
+            self.assertFalse(result.isError, result)
+            result = await s.call_tool("caller_activate", {**caller, "worker": "out", "shadow": True})
+            self.assertFalse(result.isError, result)
+            self.assertIn("_ba_worker", (root / "caller.py").read_text())
+            result = await s.call_tool("caller_restore", {"source": "caller.py"})
+            self.assertFalse(result.isError, result)
+            self.assertEqual((root / "caller.py").read_text(), original)
+            self.assertTrue((await s.call_tool("caller_restore", {"source": "../bad.py"})).isError)
 
     @unittest.skipUnless(shutil.which("blood") and shutil.which("rustc"), "native tools required")
     async def test_translation(self):

@@ -25,14 +25,16 @@ Each server instance binds one project at startup. The SDK handles initializatio
 
 | Startup flag | Additional tools | Behavior |
 | --- | --- | --- |
-| None | scan, plan, analyze, projects, doctor, map, obligations, cases, log, report, contract, worth_it, app_inspect, workspace_plan | Read-only inspection |
-| --allow-write | init, bridge, translate, app_port | Create state or generate new files under the configured root |
-| --allow-run | record, diff, bench, gate, bridge_build, go, profile, hotspots, drift, fuzz, replay, shadow, explore, app_replay | Run trusted programs or compile code. Can also write recordings, results and build artifacts |
-| Both flags | enable, disable, handoff, translate_verify, migrate_unit, workspace_build, app_build | Change the local router selection or export a verified executable |
+| None | scan, plan, analyze, projects, doctor, map, obligations, cases, log, report, contract, worth_it, app_inspect, workspace_plan, function_plan | Read-only inspection. C planning needs run access for Clang |
+| --allow-write | init, bridge, translate, app_port, bridge_regenerate | Create state, generate files or replace generated bindings |
+| --allow-run | record, diff, bench, gate, bridge_build, go, profile, hotspots, drift, fuzz, replay, shadow, explore, app_replay, function_compare | Run trusted programs or compile code. Can also write recordings, results and build artifacts |
+| Both flags | enable, disable, handoff, translate_verify, migrate_unit, workspace_build, app_build, function_convert, caller_activate, caller_restore | Verify workers, switch callers and export executables |
 
 Use workspace_plan with a project-relative source directory. Use workspace_build on trusted sources with a dedicated cache directory and inspect report.json after a failed run. Both require the optional grammar packages in the server environment. The bridge tool accepts batch=true for unary numeric Rust slice wrappers. Read [workspace.md](workspace.md) for scope and examples.
 
-Append flags as separate args. For trusted projects, combine the two flags to expose all 39 tools. Restart after changing flags. There is no tool to escalate access or replace a recording. The native compiler and linker must be on the server's PATH.
+Append flags as separate args. For trusted projects, combine the two flags to expose all tools. Restart after changing flags. There is no tool to escalate access or replace a recording. The native compiler and linker must be on the server's PATH.
+
+For [function conversion](conversion.md), install requirements-ast.txt in the server environment. Call function_plan with `{"source":"width.rb","function":"width","types":"str,i64->i64"}`. Add `"target":"ruby-port","cases":"widths.json"` for function_convert. Call function_compare with `{"source":"caller.py","function":"width","cases":"widths.json","against":"ruby-port"}`. Omit against to return observations. Call caller_activate with the same source, function, cases and `"worker":"ruby-port","shadow":true`. Call caller_restore with `{"source":"caller.py"}`. For an existing FFI directory call bridge_regenerate with `{"target":"generated"}`.
 
 Example sequence with both flags:
 

@@ -377,6 +377,9 @@ def main():
             """Compile a trusted generated directory into native libraries with Blood."""
             return await invoke("bridge", local(target), "--build")
 
+    from port_mcp import register
+
+    register(server, args, local, invoke)
     server.run(transport="stdio")
 
 
