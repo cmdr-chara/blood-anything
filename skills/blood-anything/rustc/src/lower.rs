@@ -11853,7 +11853,34 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                                 .tcx
                                 .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultErr)
                             {
-                                matches!(fields, [inner] if matches!(inner.kind, PatKind::Wild))
+                                match fields {
+                                    [inner] if matches!(inner.kind, PatKind::Wild) => true,
+                                    [inner] if let PatKind::Binding(
+                                        hir::BindingMode::NONE,
+                                        key,
+                                        _,
+                                        None,
+                                    ) = inner.kind =>
+                                    {
+                                        let mut scan = BindingUseScan {
+                                            check: &self.check,
+                                            key,
+                                            found: false,
+                                        };
+                                        <BindingUseScan as intravisit::Visitor>::visit_expr(
+                                            &mut scan,
+                                            arm.body,
+                                        );
+                                        if let Some(guard) = arm.guard {
+                                            <BindingUseScan as intravisit::Visitor>::visit_expr(
+                                                &mut scan,
+                                                guard,
+                                            );
+                                        }
+                                        !scan.found
+                                    }
+                                    _ => false,
+                                }
                             } else {
                                 self.tcx
                                     .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultOk)
@@ -11863,6 +11890,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     });
                 let parsed_result = if error_payload_unused {
                     self.parse_number(head)?
+                        .or(self.parse_radix(head)?)
+                        .or(self.utf8_text(head)?)
                 } else {
                     None
                 };
@@ -12825,6 +12854,38 @@ struct KeyUseScan<'a, 'tcx> {
     check: &'a Checked<'tcx>,
     key: hir::HirId,
     found: bool,
+}
+
+struct BindingUseScan<'a, 'tcx> {
+    check: &'a Checked<'tcx>,
+    key: hir::HirId,
+    found: bool,
+}
+
+impl<'tcx> intravisit::Visitor<'tcx> for BindingUseScan<'_, 'tcx> {
+    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        match e.kind {
+            E::Closure(closure)
+                if self
+                    .check
+                    .tcx
+                    .upvars_mentioned(closure.def_id)
+                    .is_some_and(|captures| captures.contains_key(&self.key)) =>
+            {
+                self.found = true;
+            }
+            E::Path(ref path)
+                if matches!(
+                    self.check.qpath_res(path, e.hir_id),
+                    Res::Local(id) if id == self.key
+                ) =>
+            {
+                self.found = true;
+            }
+            _ => (),
+        }
+        intravisit::walk_expr(self, e);
+    }
 }
 
 struct WriteScan<'a, 'b, 'tcx> {
