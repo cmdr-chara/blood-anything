@@ -295,6 +295,85 @@ fn main() {
 """
 
 
+SLICE = r"""
+pub trait Pack: Copy {
+    type Word: Copy;
+    fn words(&mut self) -> &mut [Self::Word];
+}
+#[derive(Copy, Clone)]
+pub struct Small(pub [u8; 3]);
+#[derive(Copy, Clone)]
+pub struct Big { pub extra: u16, pub data: [u16; 4] }
+impl Pack for Small {
+    type Word = u8;
+    fn words(&mut self) -> &mut [u8] { &mut self.0 }
+}
+impl Pack for Big {
+    type Word = u16;
+    fn words(&mut self) -> &mut [u16] { &mut self.data }
+}
+pub trait Source {
+    type Item: Pack;
+    fn read(&self) -> Self::Item;
+    fn write(&mut self, item: Self::Item);
+}
+impl Source for Small {
+    type Item = Self;
+    fn read(&self) -> Self { *self }
+    fn write(&mut self, item: Self) { *self = item; }
+}
+impl Source for Big {
+    type Item = Self;
+    fn read(&self) -> Self { *self }
+    fn write(&mut self, item: Self) { *self = item; }
+}
+pub fn swap<S: Source>(src: &mut S) {
+    let mut item = src.read();
+    let values = item.words();
+    let first = values[0];
+    values[0] = values[2];
+    values[2] = first;
+    src.write(item);
+}
+pub fn small(x: &mut Small) { swap(x); }
+pub fn big(x: &mut Big) { swap(x); }
+"""
+
+SLICE_ORACLE = r"""
+fn main() {
+    println!("namespace baport");
+    macro_rules! verify {
+        ($ty:ident, $scalar:ident, $caller:ident, $value:expr, $field:tt, $name:expr, $extra:expr) => {{
+            let mut sample = $value;
+            let before = sample.$field;
+            $caller(&mut sample);
+            let after = sample.$field;
+            let ty = stringify!($ty);
+            let scalar = stringify!($scalar);
+            let field = $name;
+            let extra = $extra;
+            println!("test \"scoped slice {ty}\" {{");
+            for (i, call) in [
+                format!("swap<{ty}, {ty}, {scalar}>"),
+                format!("swap__{ty}"),
+                stringify!($caller).to_owned(),
+            ].iter().enumerate() {
+                println!("    let x{i} = {ty} {{ {extra}{field}: {before:?} }}");
+                println!("    {call}(mut x{i})");
+                println!("    assert x{i}.{field} == {after:?}");
+                if !extra.is_empty() {
+                    println!("    assert x{i}.extra == 91");
+                }
+            }
+            println!("}}");
+        }};
+    }
+    verify!(Small, u8, small, Small([0, 200, 255]), 0, "field0", "");
+    verify!(Big, u16, big, Big { extra: 91, data: [65535, 0, 462, 831] }, data, "data", "extra: 91, ");
+}
+"""
+
+
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class NestedProjections(unittest.TestCase):
     def translate(self, source):
@@ -317,6 +396,25 @@ class NestedProjections(unittest.TestCase):
 
     def test_projected_deref_read(self):
         self.check_native(DEREF, DEREF_ORACLE, 6)
+
+    def test_scoped_slice_dispatch(self):
+        self.check_native(SLICE, SLICE_ORACLE, 2)
+
+    def test_scoped_slice_rejects_effectful_projection(self):
+        report = self.translate(SLICE.replace(
+            "{ &mut self.0 }", "{ self.0[1] = 5; &mut self.0 }",
+        ))
+        blocked = [f["name"] for f in report["functions"] if f["todo"]]
+        self.assertIn("small", blocked)
+        self.assertNotIn("big", blocked)
+        code = (self.port / "port.blood").read_text()
+        self.assertNotIn("BaSlice_BaTrait_Pack_words<u8> for Small", code)
+
+    def test_scoped_slice_rejects_escaping_local(self):
+        report = self.translate(SLICE.replace(
+            "src.write(item);", "src.write(item); let _ = first;",
+        ))
+        self.assertIn("swap", [f["name"] for f in report["functions"] if f["todo"]])
 
     def test_ambiguous_projected_implementor(self):
         report = self.translate(DEREF + r"""

@@ -179,14 +179,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("unresolved state default".into());
         }
         let body = tcx.optimized_mir(id);
-        if body.arg_count != args.len() || args.len() + 1 != f.params.len() {
+        if body.arg_count != args.len() || args.len() + usize::from(f.state_mut) != f.params.len() {
             return Err("default arity".into());
         }
         // MIR may reuse or ignore an input. Only substitute direct shared
         // parameters: evaluating one again cannot drop a temporary, panic,
         // move the value or invoke a user-provided Deref.
         for (index, arg) in args.iter().enumerate().skip(1) {
-            if self.origin(arg) != Some(index)
+            if !matches!(arg.kind, E::Path(_))
+                || self.origin(arg) != Some(index)
                 || !matches!(
                     self.check.expr_ty(arg).kind(),
                     ty::Ref(_, _, hir::Mutability::Not)
@@ -228,6 +229,38 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .get(&key)
                 .ok_or("unknown state operation")?;
             let arg = &args[index];
+            if !f.state_mut {
+                if !instance.def_id().is_local()
+                    || index == 0
+                    || callee.state_mut
+                    || callee.error != f.error
+                    || callee.error_value
+                    || callee.caller_context.is_some()
+                    || track_caller(tcx, instance.def_id())
+                    || callee.params.len() != 2
+                    || callee.params[0].1 != f.params[0].1
+                {
+                    return Err("unsupported local default operation".into());
+                }
+                let mut key = self.call_key(instance.def_id(), instance.args)?;
+                // For a concrete str, resolve the trait implementation in
+                // the specialized body instead of requiring a text witness.
+                if instance.args.len() == 1
+                    && instance.args[0].as_type().is_some_and(|t| t.is_str())
+                    && self.check.expr_ty(arg).peel_refs().is_str()
+                {
+                    key.args = Some(instance.args);
+                }
+                lines.push(self.invoke_instantiated(
+                    key,
+                    &[&args[0], arg],
+                    None,
+                    Some(instance.args),
+                    None,
+                    None,
+                )?);
+                continue;
+            }
             if !callee.state_mut
                 || callee.params.len() != 3
                 || callee.error != f.error

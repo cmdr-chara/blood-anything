@@ -474,6 +474,10 @@ fn print_field_impls() {
     for (name, modulus) in [("FieldMod7", 7u64), ("FieldMod13", 13u64)] {
         println!("@derive(Copy)");
         println!("pub struct {name} {{ a: u64 }}");
+        println!("impl BaTrait_std_marker_Copy for {name} {{");
+        println!("    fn copy_value(value: Self) -> Self {{ value }}");
+        println!("    fn copy_result(move value: Self) -> Self {{ value }}");
+        println!("}}");
         println!("@derive(Copy)");
         println!("pub struct {name}Elements {{  }}");
         println!("impl BaTrait_std_iter_Iterator<{name}> for {name}Elements {{  }}");
@@ -4608,6 +4612,8 @@ impl BaTrait_serde_de_Visitor<(u64, u64)> for WideProbe {
     fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_str_error__Error(move arg0: Self, arg1: str) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_enum_value__de__EnumDeserializer(move arg0: Self, move arg1: EnumDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_enum_value__de__EnumRefDeserializer____(move arg0: Self, move arg1: EnumRefDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_enum_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_i128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<(u64, u64), Error> { .Ok(arg1) }

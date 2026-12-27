@@ -6574,6 +6574,12 @@ fn regex_set_matches() {
                 println!("    assert {prefix}_matched(set, {i}u64) == {}", matches.matched(i));
             }
             let capacity = matches.len();
+            let mut borrowed = matches.iter();
+            println!("    let borrowed = {prefix}_iter(set)");
+            println!("    assert {prefix}Iter__a__fmt_debug(borrowed) == {:?}", format!("{borrowed:?}"));
+            let last = borrowed.next_back().map_or("Option<u64>.None".to_string(), |n| format!("Option<u64>.Some({n}u64)"));
+            println!("    assert {prefix}Iter__a__next_back(mut borrowed) == {last}");
+            println!("    assert {prefix}Iter__a__fmt_debug(borrowed) == {:?}", format!("{borrowed:?}"));
             let mut iter = matches.into_iter();
             println!("    let iter = {prefix}_into_iter(move set)");
             println!("    assert iter.it == (0u64, {capacity}u64)");
@@ -6615,7 +6621,7 @@ fn regex_capture_names() {
             format!("Option<Option<str>>.Some({})", render_item(item))
         })
     }
-    fn emit<'n, I: Iterator<Item = Option<&'n str>>>(
+    fn emit<'n, I: Iterator<Item = Option<&'n str>> + std::fmt::Debug>(
         make: impl Fn() -> I,
         kind: &str,
         case: usize,
@@ -6664,6 +6670,7 @@ fn regex_capture_names() {
         println!("    let names = regex__{kind}__Regex_capture_names({groups})");
         let prefix = format!("regex__{kind}__CaptureNames__r");
         let mut oracle = make();
+        println!("    assert {prefix}__fmt_debug(names) == {:?}", format!("{oracle:?}"));
         assert_eq!(oracle.size_hint(), (len, Some(len)));
         println!(
             "    assert {prefix}__size_hint(names) == ({len}u64, Option<u64>.Some({len}u64))"
@@ -6676,6 +6683,7 @@ fn regex_capture_names() {
                 render_next(expected)
             );
             let remaining = len - index - 1;
+            println!("    assert {prefix}__fmt_debug(names) == {:?}", format!("{oracle:?}"));
             assert_eq!(oracle.size_hint(), (remaining, Some(remaining)));
             println!(
                 "    assert {prefix}__size_hint(names) == ({remaining}u64, Option<u64>.Some({remaining}u64))"

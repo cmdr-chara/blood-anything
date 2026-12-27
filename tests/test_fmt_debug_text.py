@@ -192,6 +192,66 @@ def installed():
 
 @unittest.skipUnless(installed(), "requires rustc and Blood")
 class FormatDebugText(unittest.TestCase):
+    def test_debug_witness_for_parameters_and_nested_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            port = root / "port"
+            source = root / "lib.rs"
+            source.write_text(r'''
+#[derive(Debug)]
+pub struct Record<T> { pub item: T, pub previous: Option<T> }
+pub fn show<T: core::fmt::Debug>(x: &T) -> String { format!("{:?}", x) }
+pub fn forward<T: core::fmt::Debug>(x: &T) -> String { show(x) }
+pub fn number(x: i32) -> String { forward(&x) }
+pub fn boolean(x: bool) -> String { forward(&x) }
+pub fn record(x: i32) -> String { format!("{:?}", Record {item: x, previous: Some(7)}) }
+pub fn float(x: f32) -> String { forward(&x) }
+''')
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            runner = root / "main.rs"
+            runner.write_text(source.read_text() + r'''
+fn main() {
+    println!("{}", number(i32::MIN));
+    println!("{}", boolean(false));
+    println!("{}", record(-23));
+    println!("{}", show(&u64::MAX));
+}
+''')
+            subprocess.run(["rustc", runner, "-o", root / "runner"], check=True)
+            integer, boolean, record, unsigned = map(
+                blood_string, subprocess.check_output([root / "runner"], text=True).splitlines()
+            )
+            self.assertIn("// TODO float ", (port / "port.blood").read_text())
+            (port / "behavior.blood").write_text(f'''namespace baport
+test "generic debug and concrete dispatch" {{
+    let low = -2147483647i32 - 1i32
+    assert show<i32>(low) == {integer}
+    assert forward<i32>(low) == {integer}
+    assert show__i32(low) == {integer}
+    assert forward__i32(low) == {integer}
+    assert number(low) == {integer}
+    assert show<u64>(18446744073709551615u64) == {unsigned}
+    assert show<bool>(false) == {boolean}
+    assert show__bool(false) == {boolean}
+    assert boolean(false) == {boolean}
+    let entry = Record<i32> {{ item: -23i32, previous: Option<i32>.Some(7i32) }}
+    assert Record_T__fmt_debug<i32>(entry) == {record}
+    assert Record_T__fmt_debug__i32(entry) == {record}
+    assert record(-23i32) == {record}
+}}
+''')
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            checked = subprocess.check_output(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
+                cwd=port, env=env,
+            )
+            self.assertEqual(json.loads(checked)["diagnostics"], [])
+            output = subprocess.check_output(
+                ["blood", "test", "--engine", "native", "--db", root / "native.db"],
+                cwd=port, env=env, text=True,
+            )
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", output)
+
     def test_unicode_debug_text_matches_rust(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

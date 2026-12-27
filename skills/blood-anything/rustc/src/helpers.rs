@@ -250,7 +250,30 @@ const SPLIT_ONCE: &str = "fn baSplitOnce(s: str, by: str) -> Option<(str, str)> 
     .Some(((s[0..at]).clone(), (s[at + by.len()..]).clone()))
 }";
 
-// Accumulate below zero so the minimum value needs no special case.
+// Divide in base 2^32 by 10^9. Each carried remainder is below 10^9,
+// so adjoining the next limb fits in a u64. At most three recursive steps.
+const DECIMAL_DIGITS: &str = r#"fn baDecimalDigits(mut out: str, low: u64, high: u64) {
+    if high == 0 {
+        std.text.push_u64(mut out, low)
+    } else {
+        let base: u64 = 1000000000u64
+        let mid: u64 = ((high % base) << 32) | (low >> 32)
+        let last: u64 = ((mid % base) << 32) | (low & 4294967295u64)
+        let quotient: u64 = ((mid / base) << 32) | (last / base)
+        baDecimalDigits(mut out, quotient, high / base)
+        std.text.push_u64_pad_start(mut out, last % base, 9u64, std.text.Char(48u32))
+    }
+}"#;
+
+const DECIMAL_128: &str = r#"fn baDecimal128(x: (u64, u64), signed: bool) -> str {
+    let out = "".clone()
+    let negative = signed && (x.1 >> 63) == 1
+    if negative { out.push("-") }
+    let magnitude = if negative { baWideNeg128(x) } else { x }
+    baDecimalDigits(mut out, magnitude.0, magnitude.1)
+    out
+}"#;
+
 // Blood's Ryu chooses the even shortest decimal at a tie. Rust chooses
 // the one farther from zero. For x = odd * 2^e, x / 10^scale is exactly
 // a half-integer iff e = scale - 1 and any denominator 5^scale divides
@@ -990,6 +1013,51 @@ const STABLE_ORDER: &str =
     order
 }";
 
+
+// Stable merge order for text keys. Blood str is heap-owned rather than Copy,
+// but comparisons only read the immutable bytes; the permutation is the same
+// stable order as the scalar helper.
+const STABLE_ORDER_STR: &str =
+    "fn baStableOrderStr(some: [bool], keys: [str]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..keys.len() {
+        order.push(i)
+    }
+    let width: u64 = 1
+    while width < order.len() {
+        let next: Vec<u64> = []
+        let from: u64 = 0
+        while from < order.len() {
+            let left: u64 = from
+            let mid: u64 = if from + width < order.len() { from + width } else { order.len() }
+            let right: u64 = mid
+            let end: u64 = if mid + width < order.len() { mid + width } else { order.len() }
+            while left < mid || right < end {
+                let take: bool = if left == mid {
+                    true
+                } else if right == end {
+                    false
+                } else {
+                    let a: u64 = order[left]
+                    let b: u64 = order[right]
+                    if some[a] != some[b] { some[a] } else { some[a] && keys[b] < keys[a] }
+                }
+                if take {
+                    next.push(order[right])
+                    right += 1
+                } else {
+                    next.push(order[left])
+                    left += 1
+                }
+            }
+            from = end
+        }
+        order = next
+        width = width * 2
+    }
+    order
+}";
+
 // Rust Debug text uses the Unicode printable table of the pinned toolchain.
 // Quotes and the reverse solidus are printable scalar values even though the
 // debug escaper always writes them in escaped form.
@@ -1165,7 +1233,9 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baReadUtf16" => &[UTF16_CURSOR],
         "baReadText" => &[READ_TEXT],
         "baStableOrder" => &[STABLE_ORDER],
+        "baStableOrderStr" => &[STABLE_ORDER_STR],
         "baRotate" => &[ROTATE],
+        "baVecLoan" => &["fn baVecLoan<T>(mut v: Vec<T>) -> [T] from { v } { v[..] }"],
         "baApplyOrder" => &[APPLY_ORDER],
         "baTrim" => &[WHITESPACE, CHAR_WIDTH, TRIM_START, TRIM_END, TRIM],
         "baTrimBy" => &[CHAR_WIDTH, TRIM_BY],
@@ -1180,6 +1250,8 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baParseSigned" => &[PARSE_SIGNED],
         "baParseF64" => &[PARSE_F64],
         "baFmtExp" => &[FMT_EXP],
+        "baDecimal128" => &[WIDE_NEG128, DECIMAL_DIGITS, DECIMAL_128],
+        "baFloatDecimal" => &[WIDE_MUL_U128, include_str!("helpers/float_decimal.blood")],
         "baParseF32" => &[PARSE_F32],
         "baParseUnsigned" => &[PARSE_UNSIGNED],
         "baParseWide" => &[PARSE_WIDE],

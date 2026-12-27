@@ -164,7 +164,7 @@ for probe in "$repo"/benchmarks/std_cmp/*_probe.rs; do
   #   seeds; train_naive_bayes uses iterator patterns outside this block so the
   #   bayes model is hand-built while predict_naive_bayes/gaussian_log_pdf are
   #   compared verbatim. trans_fxprobe.rs probes receivers/arguments with side
-  #   effects and unsuffixed literals. trans_negprobe.rs checks exp_m1, ln_1p and log with a base.
+  #   effects and unsuffixed literals. trans_negprobe.rs checks exp_m1, ln_1p and acosh.
   #   Bitwise exactness of the BaFfi/libm path was established against the system
   #   libm on 373 inputs x 7 functions incl. +-0.0, subnormals and extremes.
   # case_probe*.rs — block C (Unicode casing): the blood implementation uses

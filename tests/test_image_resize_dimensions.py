@@ -161,8 +161,8 @@ test "resize dimensions direct extremes" {
             source = root / "probe.rs"
             source.write_text(
                 r"""
-pub fn static_log() -> f64 {
-    f64::log(100.0, 10.0)
+pub fn static_acosh() -> f64 {
+    f64::acosh(100.0)
 }
 """
             )
@@ -172,8 +172,8 @@ pub fn static_log() -> f64 {
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
             self.assertEqual(
-                items["static_log"]["todo"],
-                "call to std::f64::<impl f64>::log",
+                items["static_acosh"]["todo"],
+                "call to std::f64::<impl f64>::acosh",
             )
 
 

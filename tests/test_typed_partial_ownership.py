@@ -11,6 +11,17 @@ from test_typed_partial_struct_update import (
 
 
 DEP = DEP_ARC_DERIVED + r'''
+impl Config {
+    pub fn write(mut self, x: u64, y: u8) -> Config {
+        self.a = Some(x);
+        self.b = Some(y);
+        self
+    }
+    pub fn overwrite_hidden(mut self) -> Config {
+        self.hidden = Some(None);
+        self
+    }
+}
 impl Drop for Prefilter {
     fn drop(&mut self) { (self.imp)(); }
 }
@@ -59,6 +70,17 @@ pub fn run(n: u64) -> (u64, u8, u64, u8) {
 }
 
 pub fn transfer(value: Config) -> Config { value.set_a(3) }
+pub fn write_unknown(value: Config) -> Config { value.write(7, 5) }
+pub fn write_hidden() -> Config { Config::new().overwrite_hidden() }
+pub fn direct(n: u64, trace: &mut u8) -> (u64, u64, u8) {
+    let mut owner = create();
+    owner.cfg = owner.cfg.clone()
+        .write({ *trace += 1; n }, { *trace *= 3; *trace });
+    let (first, _) = read(&owner.cfg);
+    owner.cfg = owner.cfg.clone().set_a(42);
+    let (last, b) = read(&owner.cfg);
+    (first, last, b)
+}
 pub fn discard(value: Config) -> u64 { partialdep::discard(value) }
 pub fn replace(value: &mut Config) { *value = Config::new(); }
 pub fn temporary() -> u64 { partialdep::temporary() }
@@ -68,12 +90,15 @@ ORACLE = r'''
 use std::sync::{Arc, atomic::{AtomicUsize, Ordering::SeqCst}};
 fn main() {
     assert_eq!(partialapp::run(11), (11, 7, 42, 8));
+    let mut trace = 2;
+    assert_eq!(partialapp::direct(12, &mut trace), (12, 42, 9));
+    assert_eq!(trace, 9);
     let count = Arc::new(AtomicUsize::new(0));
     let counter = count.clone();
     let mut value = partialdep::occupied(Arc::new(move || {
         counter.fetch_add(1, SeqCst);
     }));
-    let transferred = partialapp::transfer(value.clone());
+    let transferred = partialapp::write_unknown(partialapp::transfer(value.clone()));
     assert_eq!(count.load(SeqCst), 0);
     assert_eq!(partialapp::discard(transferred), 5);
     assert_eq!(count.load(SeqCst), 1);
@@ -104,9 +129,9 @@ class PartialOwnership(unittest.TestCase):
             subprocess.run(["cargo", "+" + TOOLCHAIN, "run", "--quiet"], cwd=app, check=True)
             (app / "src/main.rs").unlink()
             todos = self.translate(app)
-            for name in ("create", "update", "run"):
+            for name in ("create", "update", "run", "direct"):
                 self.assertIsNone(todos[name], name)
-            for name in ("transfer", "discard", "replace", "temporary"):
+            for name in ("transfer", "write_unknown", "write_hidden", "discard", "replace", "temporary"):
                 self.assertIsNotNone(todos[name], name)
 
             port = root / "port"
@@ -114,6 +139,9 @@ class PartialOwnership(unittest.TestCase):
 
 test "private owner" {
     assert run(11) == (11u64, 7u8, 42u64, 8u8)
+    let trace: u8 = 2
+    assert direct(12, mut trace) == (12u64, 42u64, 9u8)
+    assert trace == 9
 }
 ''')
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
@@ -134,6 +162,7 @@ test "private owner" {
             "fn destructure(Owner { cfg }: &mut Owner) -> &mut Config { cfg }",
             "fn cross(x: &mut Owner, y: &Owner) { x.cfg = y.cfg.clone(); }",
             "fn populate(x: &mut Owner) { x.cfg = x.cfg.clone().hide_outer(); }",
+            "fn overwrite(x: &mut Owner) { x.cfg = x.cfg.clone().overwrite_hidden(); }",
         ):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
                 app = self.project(Path(tmp), APP + change)

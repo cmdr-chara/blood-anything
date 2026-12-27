@@ -437,6 +437,8 @@ fn merged_tag(move r: std.Result<i64, MergedError>) -> i64 { match r { .Ok(v) =>
     println!(
         "    fn visit_unit_error__Error(move arg0: Self) -> std.Result<i64, Error> {{ if arg0.refuse {{ .Err(Error {{ err: ErrorImpl {{ code: ErrorCode.ExpectedColon, line: 3, column: 4 }} }}) }} else {{ .Ok(4) }} }}"
     );
+    println!("    fn visit_enum_value__de__EnumDeserializer(move arg0: Self, move arg1: EnumDeserializer) -> std.Result<i64, Error> {{ std.Result<i64, Error>.Err(Error {{ err: ErrorImpl {{ code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 }} }}) }}");
+    println!("    fn visit_enum_value__de__EnumRefDeserializer____(move arg0: Self, move arg1: EnumRefDeserializer) -> std.Result<i64, Error> {{ std.Result<i64, Error>.Err(Error {{ err: ErrorImpl {{ code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 }} }}) }}");
     println!("    fn visit_enum_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<i64, Error> {{ std.Result<i64, Error>.Err(Error {{ err: ErrorImpl {{ code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 }} }}) }}");
     println!("    fn visit_newtype_struct__value__Value(move arg0: Self, arg1: Value) -> std.Result<i64, Error> {{ std.Result<i64, Error>.Err(Error {{ err: ErrorImpl {{ code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 }} }}) }}");
     println!("    fn visit_newtype_struct_value__Value(move arg0: Self, move arg1: Value) -> std.Result<i64, Error> {{ std.Result<i64, Error>.Err(Error {{ err: ErrorImpl {{ code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 }} }}) }}");

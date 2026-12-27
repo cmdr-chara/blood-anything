@@ -97,6 +97,7 @@ pub struct MutableImageProbe {{ data: [u8; 16], width: u32, height: u32 }}");
     }}
 }}");
     println!("impl BaTrait_images_generic_image_GenericImageView<Luma<u8>> for MutableImageProbe {{");
+    println!("    fn pixel_CHANNEL_COUNT() -> u8 {{ 1u8 }}");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (arg0.width, arg0.height) }}");
     println!("    fn width(arg0: Self) -> u32 {{ arg0.width }}");
     println!("    fn height(arg0: Self) -> u32 {{ arg0.height }}");
@@ -964,6 +965,7 @@ pub fn image_trait_defaults() {
     println!("    ((out * 255.0f32) + 0.5f32).to_u8()");
     println!("}}");
     println!("impl BaTrait_images_generic_image_GenericImageView<Rgba<u8>> for TestView {{");
+    println!("    fn pixel_CHANNEL_COUNT() -> u8 {{ 4u8 }}");
     println!("    fn dimensions(this: Self) -> (u32, u32) {{ test_view_dimensions(this) }}");
     println!("    fn width(this: Self) -> u32 {{ this.w }}");
     println!("    fn height(this: Self) -> u32 {{ this.h }}");
@@ -1382,6 +1384,8 @@ pub fn json() {
             "    fn visit_{name}_error__Error(move arg0: Self{arg}) -> std.Result<Seen, Error> {{ traced(arg0, {kind}, {bits}) }}"
         );
     }
+    println!("    fn visit_enum_value__de__EnumDeserializer(move arg0: Self, move arg1: EnumDeserializer) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
+    println!("    fn visit_enum_value__de__EnumRefDeserializer____(move arg0: Self, move arg1: EnumRefDeserializer) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
     println!("    fn visit_enum_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
     println!("    fn visit_newtype_struct__value__Value(move arg0: Self, arg1: Value) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
     println!("    fn visit_newtype_struct_value__Value(move arg0: Self, move arg1: Value) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");

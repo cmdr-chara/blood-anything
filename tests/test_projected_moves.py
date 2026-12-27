@@ -284,6 +284,602 @@ test "a getter reads the same field after mutation" {
 """
 
 
+LOANS = """
+use std::borrow::BorrowMut;
+pub fn advance<T: BorrowMut<[u32]>>(input: &mut T) -> usize {
+    let xs = input.borrow_mut();
+    let mut at = xs.len();
+    for (i, value) in xs.iter().enumerate().rev() {
+        if *value == 0 { continue }
+        at = i;
+        break;
+    }
+    if at < xs.len() { xs[at] -= 1 }
+    at
+}
+pub fn twice(input: &mut Vec<u32>) -> usize {
+    advance(input) * 10 + advance(input)
+}
+"""
+
+LOAN_ORACLE = """
+struct Tracked { calls: u32, data: Vec<u32> }
+impl std::borrow::Borrow<[u32]> for Tracked {
+    fn borrow(&self) -> &[u32] { &self.data[1..] }
+}
+impl BorrowMut<[u32]> for Tracked {
+    fn borrow_mut(&mut self) -> &mut [u32] {
+        self.calls += 1;
+        &mut self.data[1..]
+    }
+}
+fn main() {
+    let mut x = vec![2u32, 1, 1, 0];
+    assert_eq!(advance(&mut x), 2);
+    assert_eq!(advance::<Vec<u32>>(&mut x), 1);
+    assert_eq!(twice(&mut x), 0);
+    assert_eq!(x, vec![0; 4]);
+    assert_eq!(advance(&mut x), 4);
+    let mut y = Tracked { calls: 0, data: vec![4, 2, 1] };
+    assert_eq!(advance(&mut y), 1);
+    assert_eq!(y.calls, 1);
+    assert_eq!(y.data, vec![4, 2, 0]);
+    assert_eq!(advance(&mut y), 0);
+    assert_eq!(y.calls, 2);
+    assert_eq!(y.data, vec![4, 1, 0]);
+}
+"""
+
+LOAN_DIRECT = """
+namespace baport
+struct Tracked { calls: u32, data: Vec<u32> }
+impl BaTrait_std_borrow_BorrowMut for Tracked {
+    fn borrow_mut__u32_(mut arg0: Tracked) -> [u32] {
+        arg0.calls += 1
+        arg0.data[1..]
+    }
+}
+test "one mutable loan per call" {
+    let x: Vec<u32> = [2, 1, 1, 0]
+    assert advance<Vec<u32>>(mut x) == 2
+    assert advance__std__vec__Vec_u32_(mut x) == 1
+    assert twice(mut x) == 0
+    assert x[0] == 0
+    assert advance<Vec<u32>>(mut x) == 4
+    let y = Tracked { calls: 0, data: [4, 2, 1] }
+    assert advance<Tracked>(mut y) == 1
+    assert y.calls == 1
+    assert y.data[2] == 0
+    assert advance<Tracked>(mut y) == 0
+    assert y.calls == 2
+    assert y.data[1] == 1
+    assert y.data[0] == 4
+}
+"""
+
+
+PARTIAL = """
+pub trait Feed {
+    type Item;
+    fn take(&mut self) -> Self::Item;
+}
+pub trait Pick<T> {
+    type Out;
+    fn choose<F: Feed<Item = T>>(&self, src: &mut F) -> Self::Out;
+}
+impl<T> Pick<T> for Vec<u32> {
+    type Out = T;
+    fn choose<F: Feed<Item = T>>(&self, src: &mut F) -> T {
+        if self.len() > 1 { let _unused = src.take(); }
+        src.take()
+    }
+}
+pub struct State<F, P> { pub src: F, pub picks: P }
+impl<F: Feed, P: Pick<F::Item>> State<F,P> {
+    pub fn step(&mut self) -> P::Out { self.picks.choose(&mut self.src) }
+}
+pub fn run<S: Feed>(st: &mut State<S, Vec<u32>>) -> S::Item { st.step() }
+pub struct Token { pub n: u32 }
+pub struct Source { pub n: u32 }
+impl Feed for Source {
+    type Item = Token;
+    fn take(&mut self) -> Token { self.n += 1; Token { n: self.n } }
+}
+pub fn concrete(st: &mut State<Source, Vec<u32>>) -> Token { run(st) }
+pub struct Resource { pub n: u32 }
+impl Drop for Resource { fn drop(&mut self) { panic!() } }
+impl Feed for Resource {
+    type Item = u32;
+    fn take(&mut self) -> u32 { self.n }
+}
+pub fn reject(st: &mut State<Resource, Vec<u32>>) -> u32 { run(st) }
+"""
+
+PARTIAL_ORACLE = """
+fn main() {
+    let mut st = State { src: Source { n: 0 }, picks: vec![2u32] };
+    assert_eq!(st.picks.choose(&mut st.src).n, 1);
+    st.picks.push(3);
+    assert_eq!(st.step().n, 3);
+    assert_eq!(run(&mut st).n, 5);
+    assert_eq!(concrete(&mut st).n, 7);
+    assert_eq!(st.src.n, 7);
+}
+"""
+
+PARTIAL_DIRECT = """
+namespace baport
+test "vector impl retains the generic source and non Copy item" {
+    let st = State<Source, Vec<u32>> { src: Source { n: 0 }, picks: [2] }
+    let a = std__vec__Vec_u32__choose<Token, Source>(st.picks, mut st.src)
+    assert a.n == 1
+    st.picks.push(3)
+    let b = State_F__P__step__F_std__vec__Vec_u32_<Token, Source>(mut st)
+    assert b.n == 3
+    let c = run<Token, Source>(mut st)
+    assert c.n == 5
+    let d = concrete(mut st)
+    assert d.n == 7
+    assert st.src.n == 7
+}
+"""
+
+
+SHARED_METHOD = """
+pub trait Score {
+    type Point;
+    fn score(&self) -> u32;
+}
+pub struct Table<S: Score> { pub src: S, pub factor: u32 }
+pub trait Lookup<T> {
+    type Out;
+    fn read<S: Score<Point = T>>(&self, table: &Table<S>) -> Self::Out;
+}
+pub struct Token { pub n: u32 }
+impl<T> Lookup<T> for Vec<u32> {
+    type Out = Token;
+    fn read<S: Score<Point = T>>(&self, table: &Table<S>) -> Token {
+        Token { n: table.src.score() * table.factor + self.len() as u32 }
+    }
+}
+pub struct State<S: Score, K> { pub table: Table<S>, pub keys: K }
+impl<S: Score, K: Lookup<S::Point>> State<S, K> {
+    pub fn step(&mut self) -> K::Out {
+        self.table.factor += 1;
+        self.keys.read(&self.table)
+    }
+    pub fn through(&mut self) -> K::Out { self.step() }
+}
+pub fn run<X: Score>(st: &mut State<X, Vec<u32>>) -> Token { st.through() }
+pub struct Game { pub n: u32 }
+impl Score for Game {
+    type Point = u32;
+    fn score(&self) -> u32 { self.n }
+}
+pub fn concrete(st: &mut State<Game, Vec<u32>>) -> Token { run(st) }
+pub fn temporary<S: Score, K: Lookup<S::Point>>(src: S, keys: K) -> K::Out {
+    keys.read(&Table { src, factor: 1 })
+}
+"""
+
+SHARED_METHOD_ORACLE = """
+fn main() {
+    let mut st = State {
+        table: Table { src: Game { n: 3 }, factor: 0 },
+        keys: vec![1u32],
+    };
+    assert_eq!(st.step().n, 4);
+    assert_eq!(st.through().n, 7);
+    st.keys.push(2);
+    assert_eq!(st.step().n, 11);
+    assert_eq!(st.through().n, 14);
+    assert_eq!(run(&mut st).n, 17);
+    assert_eq!(concrete(&mut st).n, 20);
+    assert_eq!(st.table.factor, 6);
+}
+"""
+
+SHARED_METHOD_DIRECT = """
+namespace baport
+impl BaTrait_Lookup<u32, Token> for Vec<u32> {}
+impl BaMethod_Lookup_read<Table<Game>, Token> for Vec<u32> {
+    fn invoke(arg0: Vec<u32>, arg1: Table<Game>) -> Token {
+        std__vec__Vec_u32__read<u32, Game>(arg0, arg1)
+    }
+}
+test "forward a generic method over a nested shared source" {
+    let table = Table<Game> { src: Game { n: 3 }, factor: 0 }
+    let st = State<Game, Vec<u32>> { table: move table, keys: [1] }
+    let a = State_S__K__step<u32, Game, Token, Vec<u32>>(mut st)
+    assert a.n == 4
+    let b = State_S__K__through<u32, Game, Token, Vec<u32>>(mut st)
+    assert b.n == 7
+    st.keys.push(2)
+    let c = State_S__K__step__S_std__vec__Vec_u32_<u32, Game>(mut st)
+    assert c.n == 11
+    let d = State_S__K__through__S_std__vec__Vec_u32_<u32, Game>(mut st)
+    assert d.n == 14
+    let e = run<u32, Game>(mut st)
+    assert e.n == 17
+    let f = concrete(mut st)
+    assert f.n == 20
+    assert st.table.factor == 6
+}
+"""
+
+
+BORROWED_FOLD = r"""
+pub struct Steps { pub left: u32 }
+pub struct Cursor { pub n: u32 }
+impl Iterator for Steps {
+    type Item = Cursor;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.left == 0 { return None; }
+        self.left -= 1;
+        Some(Cursor { n: self.left })
+    }
+}
+pub fn twice<B, F>(mut it: Steps, mut init: B, mut f: F) -> B
+where F: FnMut(B, Cursor) -> B {
+    init = it.by_ref().fold(init, &mut f);
+    it.left = 2;
+    it.by_ref().fold(init, &mut f)
+}
+pub fn use_it(it: Steps) -> u32 {
+    twice(it, 0u32, |n, x| n * 10 + x.n)
+}
+pub struct Bad { pub left: u32 }
+impl Iterator for Bad {
+    type Item = Cursor;
+    fn next(&mut self) -> Option<Self::Item> { None }
+    fn by_ref(&mut self) -> &mut Self { panic!() }
+}
+pub fn reject<B, F>(mut it: Bad, init: B, mut f: F) -> B
+where F: FnMut(B, Cursor) -> B {
+    it.by_ref().fold(init, &mut f)
+}
+pub struct Shortcut;
+impl Iterator for Shortcut {
+    type Item = Cursor;
+    fn next(&mut self) -> Option<Self::Item> { None }
+    fn try_fold<B, F, R>(&mut self, _: B, _: F) -> R { panic!() }
+}
+pub fn shortcut<B, F>(mut it: Shortcut, init: B, mut f: F) -> B
+where F: FnMut(B, Cursor) -> B {
+    it.by_ref().fold(init, &mut f)
+}
+pub struct Rows<I: Iterator> { pub source: I }
+impl<I: Iterator> Iterator for Rows<I> {
+    type Item = Vec<I::Item>;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.source.next() {
+            Some(value) => Some(vec![value]),
+            None => None,
+        }
+    }
+}
+pub fn rows<I: Iterator, B, F>(mut it: Rows<I>, init: B, mut f: F) -> B
+where F: FnMut(B, Vec<I::Item>) -> B {
+    it.by_ref().fold(init, &mut f)
+}
+pub fn counted(it: Rows<Steps>) -> u32 {
+    rows(it, 0u32, |n, x| n * 10 + x[0].n)
+}
+pub struct Guard;
+impl Drop for Guard { fn drop(&mut self) { panic!() } }
+pub fn drops(it: Steps, init: Guard) -> Guard {
+    twice(it, init, |a, _| a)
+}
+"""
+
+FOLD_ORACLE = """
+fn main() {
+    let out = twice(Steps { left: 3 }, Cursor { n: 0 }, |a, x| Cursor { n: a.n * 10 + x.n });
+    assert_eq!(out.n, 21010);
+    assert_eq!(use_it(Steps { left: 3 }), 21010);
+    assert_eq!(use_it(Steps { left: 0 }), 10);
+    let rows = Rows { source: Steps { left: 3 } };
+    assert_eq!(counted(rows), 210);
+    assert!(std::panic::catch_unwind(|| reject(Bad { left: 1 }, 0, |a, _| a)).is_err());
+    assert!(std::panic::catch_unwind(|| shortcut(Shortcut, 0, |a, _| a)).is_err());
+    assert!(std::panic::catch_unwind(|| drop(drops(Steps { left: 2 }, Guard))).is_err());
+}
+"""
+
+FOLD_DIRECT = """
+namespace baport
+test "move each cursor and accumulator across repeated borrows" {
+    let it = Steps { left: 3 }
+    let a = Cursor { n: 0 }
+    let out = twice<Cursor>(move it, move a, { (move n: Cursor, move x: Cursor) -> Cursor =>
+        Cursor { n: n.n * 10 + x.n }
+    })
+    assert out.n == 21010
+    assert use_it(move Steps { left: 3 }) == 21010
+    assert use_it(move Steps { left: 0 }) == 10
+}
+test "forward an owned vector of associated items" {
+    let a = Rows<Steps> { source: Steps { left: 3 } }
+    let b = Rows<Steps> { source: Steps { left: 3 } }
+    let c = Rows<Steps> { source: Steps { left: 3 } }
+    assert Rows_I__next<Cursor, Steps>(mut a).is_some()
+    assert a.source.left == 2
+    let out = rows<Cursor, Steps, u32>(move b, move 0u32, {
+        (move n: u32, move x: Vec<Cursor>) -> u32 => n * 10 + x[0].n
+    })
+    assert out == 210
+    assert counted(move c) == 210
+}
+"""
+
+
+PROJECTED_ITERATOR = r"""
+pub trait Drain<S>: Sized {
+    type Iter: Iterator<Item = Self>;
+}
+pub struct Slot<S, T: Drain<S>> {
+    pub marker: S,
+    pub values: T::Iter,
+}
+impl<S, T: Drain<S>> Slot<S, T> {
+    pub fn pull(&mut self) -> Option<T> {
+        self.values.next()
+    }
+}
+pub struct Token { pub n: u32 }
+pub struct Steps { pub left: u32 }
+impl Iterator for Steps {
+    type Item = Token;
+    fn next(&mut self) -> Option<Token> {
+        if self.left == 0 { return None; }
+        self.left -= 1;
+        Some(Token { n: self.left })
+    }
+}
+impl Drain<u32> for Token { type Iter = Steps; }
+pub fn caller(x: &mut Slot<u32, Token>) -> Option<Token> { x.pull() }
+pub fn next_token<S, T: Drain<S>>(x: &mut Slot<S, T>) -> Option<T> { x.pull() }
+pub trait Loose<S> {
+    type Iter: Iterator;
+}
+pub fn borrowed_only_here<S, T: Loose<S>>(x: &mut T::Iter) -> Option<T>
+where T::Iter: Iterator<Item = T> {
+    x.next()
+}
+pub struct Count { pub left: u32 }
+impl Iterator for Count {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.left == 0 { return None; }
+        self.left -= 1;
+        Some(self.left)
+    }
+}
+impl Drain<u32> for u32 { type Iter = Count; }
+pub fn scalar(x: &mut Slot<u32, u32>) -> Option<u32> { x.pull() }
+"""
+
+PROJECTED_ITERATOR_ORACLE = """
+fn main() {
+    let mut a = Slot::<u32, Token> { marker: 0, values: Steps { left: 2 } };
+    assert_eq!(a.pull().unwrap().n, 1);
+    assert_eq!(next_token(&mut a).unwrap().n, 0);
+    assert!(a.pull().is_none());
+    let mut b = Slot::<u32, u32> { marker: 0, values: Count { left: 2 } };
+    assert_eq!(b.pull(), Some(1));
+    assert_eq!(scalar(&mut b), Some(0));
+    assert_eq!(scalar(&mut b), None);
+}
+"""
+
+PROJECTED_ITERATOR_DIRECT = """
+namespace baport
+impl BaTrait_Drain<u32, Steps> for Token {
+    fn iter_next(mut arg0: Steps) -> Option<Token> { Steps_next(mut arg0) }
+}
+test "the iterator yields the owner of its projection" {
+    let a = Slot<u32, Token, Steps> { marker: 0, values: Steps { left: 2 } }
+    let first = Slot_S__T__pull<u32, Steps, Token>(mut a)
+    assert first.is_some()
+    if first is .Some(x) { assert x.n == 1 }
+    let second = next_token<u32, Steps, Token>(mut a)
+    assert second.is_some()
+    if second is .Some(x) { assert x.n == 0 }
+    assert Slot_S__T__pull<u32, Steps, Token>(mut a).is_none()
+    let b = Slot<u32, u32, Count> { marker: 0, values: Count { left: 2 } }
+    assert Slot_S__T__pull__u32_u32(mut b).unwrap_or(42u32) == 1
+    assert scalar(mut b).unwrap_or(42u32) == 0
+    assert scalar(mut b).is_none()
+}
+"""
+
+
+PROJECTED_FROM = r"""
+pub trait Build<Marker, Input> {
+    type State: From<Input>;
+}
+pub fn start<T: Build<M, S>, S, M>(x: S) -> T::State { T::State::from(x) }
+pub fn relay<Src, Tag, Dst: Build<Tag, Src>>(x: Src) -> Dst::State {
+    start::<Dst, Src, Tag>(x)
+}
+pub struct Source { pub n: u32 }
+pub struct Token { pub n: u32 }
+pub struct State { pub left: u32 }
+impl From<Source> for State {
+    fn from(input: Source) -> Self { State { left: input.n + 1 } }
+}
+impl From<u32> for State {
+    fn from(input: u32) -> Self { State { left: input + 2 } }
+}
+impl Build<u8, Source> for Token { type State = State; }
+impl Build<u8, u32> for u32 { type State = State; }
+pub fn scalar(x: u32) -> State { start::<u32, u32, u8>(x) }
+pub fn other<T: Build<M, S>, S, M>(x: M) -> T::State
+where T::State: From<M> { T::State::from(x) }
+pub struct Guard { pub n: u32 }
+impl Drop for Guard { fn drop(&mut self) { panic!() } }
+impl From<Guard> for State {
+    fn from(input: Guard) -> Self { State { left: input.n } }
+}
+impl Build<u8, Guard> for u64 { type State = State; }
+pub fn drop_input(x: Guard) -> State { start::<u64, Guard, u8>(x) }
+pub fn again(x: u32) -> u32 { scalar(x).left + x }
+"""
+
+PROJECTED_FROM_ORACLE = """
+fn main() {
+    assert_eq!(start::<Token, Source, u8>(Source { n: 3 }).left, 4);
+    assert_eq!(relay::<Source, u8, Token>(Source { n: 4 }).left, 5);
+    assert_eq!(start::<u32, u32, u8>(3).left, 5);
+    assert_eq!(scalar(4).left, 6);
+    assert_eq!(again(4), 10);
+    assert!(std::panic::catch_unwind(|| drop_input(Guard { n: 4 })).is_err());
+}
+"""
+
+PROJECTED_FROM_DIRECT = """
+namespace baport
+impl BaTrait_Build<u8, Source, State> for Token {
+    fn state_from_Input(move arg0: Source) -> State { State_from(move arg0) }
+}
+test "consume the declared input even when caller indices differ" {
+    let a = start<State, Token, Source, u8>(move Source { n: 3 })
+    let b = relay<Source, u8, State, Token>(move Source { n: 4 })
+    assert a.left == 4
+    assert b.left == 5
+    assert start__u32_u32_u8(3).left == 5
+    assert scalar(4).left == 6
+    assert again(4) == 10
+}
+"""
+
+
+FORWARD_FOLD = """
+pub trait Drain: Sized {
+    type Iter: Iterator<Item = Self>;
+}
+pub struct Token {
+    pub n: u32,
+}
+pub struct Feed {
+    pub n: u32,
+}
+pub struct Slot<T: Drain> {
+    pub iter: T::Iter,
+}
+impl Drain for Token {
+    type Iter = Feed;
+}
+impl Iterator for Feed {
+    type Item = Token;
+    fn next(&mut self) -> Option<Token> {
+        None
+    }
+    fn fold<B, F>(self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, Token) -> B,
+    {
+        let next = f(init, Token { n: self.n });
+        f(next, Token { n: 5 })
+    }
+}
+pub fn drain<T: Drain, B, F>(x: Slot<T>, init: B, f: F) -> B
+where
+    F: FnMut(B, T) -> B,
+{
+    x.iter.fold(init, f)
+}
+pub fn relay<B, T: Drain, F>(x: Slot<T>, init: B, mut f: F, head: T) -> B
+where
+    F: FnMut(B, T) -> B,
+{
+    let acc = f(init, head);
+    drain(x, acc, f)
+}
+pub struct Guard {
+    pub n: u32,
+}
+impl Drop for Guard {
+    fn drop(&mut self) {
+        panic!()
+    }
+}
+pub fn opaque(x: Slot<Token>) -> u32 {
+    drain(x, 1, |n, _| n + 1)
+}
+pub fn drops(x: Slot<Token>, init: Guard) -> Guard {
+    drain(x, init, |g, _| g)
+}
+pub struct Numbers;
+impl Drain for u32 {
+    type Iter = Numbers;
+}
+impl Iterator for Numbers {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        None
+    }
+    fn fold<B, F>(self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, u32) -> B,
+    {
+        f(init, 5)
+    }
+}
+pub fn specialized<T: Drain>(x: Slot<T>, init: u32) -> u32 {
+    x.iter.fold(init, |n, _| n + 1)
+}
+pub fn after(init: u32) -> u32 {
+    specialized::<u32>(Slot { iter: Numbers }, init) + init
+}
+"""
+
+FORWARD_FOLD_ORACLE = """
+fn main() {
+    let slot = || Slot::<Token> { iter: Feed { n:4 } };
+    assert_eq!(slot().iter.next().is_none(), true);
+    let start = Token { n:1 };
+    let result = drain(slot(), start, |a,b| Token { n:a.n*10+b.n });
+    assert_eq!(result.n,145);
+    let mut c = 0u32;
+    let result = relay(slot(), Token { n:1 }, |a,b| {
+        c += 1;
+        Token { n: a.n*10+b.n+c }
+    }, Token { n:2 });
+    assert_eq!(result.n,1368);
+    assert_eq!(c,3);
+    assert_eq!(specialized::<u32>(Slot { iter:Numbers },1),2);
+    assert_eq!(specialized::<u32>(Slot { iter:Numbers },2),3);
+    assert_eq!(after(3),7);
+    assert_eq!(opaque(slot()),3);
+    assert!(std::panic::catch_unwind(|| drop(drops(slot(), Guard { n:4 }))).is_err());
+}
+"""
+
+FORWARD_FOLD_DIRECT = """
+namespace baport
+impl BaIteratorFold<Token, Token> for Feed {
+    fn fold(move iter: Feed, move init: Token, f: (move Token, move Token) -> Token) -> Token {
+        Feed_fold<Token>(move iter, move init, f)
+    }
+}
+fn step(move a: Token, move b: Token) -> Token { Token { n: a.n * 10 + b.n } }
+test "dispatch to fold" {
+    let x = Slot<Token, Feed> { iter: Feed { n: 4 } }
+    assert drain<Feed, Token, Token>(move x, move Token { n: 1 }, step).n == 145
+    let y = Slot<Token, Feed> { iter: Feed { n: 4 } }
+    let c = 0u32
+    assert relay<Token, Feed, Token>(move y, move Token { n: 1 }, { (move a: Token, move b: Token) -> Token => { c += 1; Token { n: a.n * 10 + b.n + c } } }, move Token { n: 2 }).n == 1368
+    assert c == 3
+    let z = Slot<u32, Numbers> { iter: Numbers {} }
+    assert specialized<Numbers, u32>(move z, 1) == 2
+    let w = Slot<u32, Numbers> { iter: Numbers {} }
+    assert specialized__u32(move w, 2) == 3
+    assert after(3) == 7
+}
+"""
+
+
 @unittest.skipUnless(
     shutil.which("rustup") and shutil.which("blood")
     and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
@@ -334,6 +930,50 @@ class ProjectedMoves(unittest.TestCase):
         generated = self.compare(GETTERS, GETTER_ORACLE, GETTER_DIRECT, 1)
         self.assertIn("Counts_I__current<I>(x.info)", generated)
         self.assertRegex(generated, r"// TODO trap_call .*generic argument that moves")
+
+    def test_partial_receiver_selects_the_generic_method(self):
+        generated = self.compare(PARTIAL, PARTIAL_ORACLE, PARTIAL_DIRECT, 1)
+        self.assertIn("std__vec__Vec_u32__choose<F_Item, F>(this.picks, mut this.src)", generated)
+        self.assertRegex(generated, r"// TODO reject .*Resource")
+
+    def test_shared_method_witness_follows_the_receiver(self):
+        generated = self.compare(
+            SHARED_METHOD, SHARED_METHOD_ORACLE, SHARED_METHOD_DIRECT, 1,
+        )
+        self.assertIn("BaMethod_Lookup_read.invoke(this.keys, this.table)", generated)
+        self.assertRegex(generated, r"// TODO temporary .*shared method reborrow")
+
+    def test_reborrow_iterator_and_callback_for_fold(self):
+        generated = self.compare(BORROWED_FOLD, FOLD_ORACLE, FOLD_DIRECT, 2)
+        self.assertIn("move Vec<I_Item>", generated)
+        self.assertRegex(generated, r"// TODO reject .*borrowed iterator override")
+        self.assertRegex(generated, r"// TODO shortcut .*borrowed iterator override")
+        self.assertRegex(generated, r"// TODO drops .*Guard")
+
+    def test_reborrow_projected_iterator_yielding_its_owner(self):
+        generated = self.compare(
+            PROJECTED_ITERATOR, PROJECTED_ITERATOR_ORACLE, PROJECTED_ITERATOR_DIRECT, 1,
+        )
+        self.assertIn("BaTrait_Drain.iter_next<T>(mut this.values)", generated)
+        self.assertRegex(generated, r"// TODO borrowed_only_here .*uninferable static")
+        self.assertRegex(generated, r"// TODO caller .*concrete trait witness")
+
+    def test_projected_from_uses_the_declared_trait_parameter(self):
+        generated = self.compare(PROJECTED_FROM, PROJECTED_FROM_ORACLE, PROJECTED_FROM_DIRECT, 1)
+        self.assertIn("fn state_from_Input(move arg0: Input) -> Self_State", generated)
+        self.assertRegex(generated, r"// TODO other .*generic trait operation argument")
+        self.assertRegex(generated, r"// TODO drop_input .*Guard")
+
+    def test_forward_fold_keeps_the_override_and_mutable_callback(self):
+        generated = self.compare(FORWARD_FOLD, FORWARD_FOLD_ORACLE, FORWARD_FOLD_DIRECT, 1)
+        self.assertIn("BaIteratorFold.fold<T_Iter>(move x.iter, move init, f)", generated)
+        self.assertRegex(generated, r"// TODO opaque .*propagated trait requirement")
+        self.assertRegex(generated, r"// TODO drops .*Guard")
+
+    def test_borrow_mut_dispatches_once_and_keeps_the_subslice(self):
+        generated = self.compare(LOANS, LOAN_ORACLE, LOAN_DIRECT, 1)
+        self.assertIn("impl BaTrait_std_borrow_BorrowMut for Vec<u32>", generated)
+        self.assertIn("baVecLoan(mut input)", generated)
 
 
 if __name__ == "__main__":

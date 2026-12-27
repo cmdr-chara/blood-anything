@@ -165,6 +165,17 @@ pub fn shared_str(ty: Ty<'_>) -> bool {
     matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str())
 }
 
+// Nested immutable references to immutable text carry no extra mutable state.
+// Rebinding such a local can be represented by replacing the owned text copy,
+// just as for the direct &str representation.
+pub fn nested_shared_str(ty: Ty<'_>) -> bool {
+    match ty.kind() {
+        ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str() => true,
+        ty::Ref(_, inner, hir::Mutability::Not) => nested_shared_str(*inner),
+        _ => false,
+    }
+}
+
 pub fn shared_slice(ty: Ty<'_>) -> bool {
     matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if matches!(inner.kind(), ty::Slice(element) if !element.walk().any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))))
 }
@@ -861,7 +872,7 @@ fn tcx_type_is_copy<'tcx>(tcx: TyCtxt<'tcx>, env: ty::TypingEnv<'tcx>, value: Ty
     tcx.type_is_copy_modulo_regions(env, value)
 }
 
-fn replace_type_token(ty: &str, token: &str, replacement: &str) -> String {
+pub(crate) fn replace_type_token(ty: &str, token: &str, replacement: &str) -> String {
     let mut out = String::new();
     let mut part = String::new();
     let flush = |part: &mut String, out: &mut String| {
@@ -3242,6 +3253,33 @@ impl<'tcx> Types<'tcx> {
     // of the aggregate; every use recomputes and passes the same projection.
     fn adt_projection_fields(&self, id: DefId) -> Vec<Ty<'tcx>> {
         self.adt_projection_fields_at(id, 0)
+    }
+
+    // A nested adapter such as Fuse<I> contributes I::Item to its
+    // enclosing aggregate's layout even when the signature omits I::Item.
+    pub(crate) fn uses_iterator_item_field(
+        &self,
+        ty: Ty<'tcx>,
+        owner: DefId,
+        index: u32,
+    ) -> bool {
+        let ty::Adt(def, args) = ty.peel_refs().kind() else {
+            return false;
+        };
+        if !def.did().is_local() || !self.tcx.is_lang_item(owner, crate::LangItem::Iterator) {
+            return false;
+        }
+        self.adt_projection_fields(def.did()).into_iter().any(|field| {
+            let ty::Alias(_, alias) = field.kind() else {
+                return false;
+            };
+            let ty::Param(p) = alias.args.type_at(0).kind() else {
+                return false;
+            };
+            matches!(alias.kind, ty::AliasTyKind::Projection { def_id }
+                if self.tcx.parent(def_id) == owner)
+                && matches!(args.type_at(p.index as usize).kind(), ty::Param(p) if p.index == index)
+        })
     }
 
     fn adt_projection_fields_at(&self, id: DefId, depth: u32) -> Vec<Ty<'tcx>> {

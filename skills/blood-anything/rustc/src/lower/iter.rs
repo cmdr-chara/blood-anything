@@ -2939,7 +2939,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // represented as a Blood collection. Lower the terminal loop directly:
     // conversion to the iterator state happens once, next mutates that state
     // before the mapper runs, and the mapper still runs once per yielded item.
-    fn opaque_map_pipeline(
+    pub(super) fn opaque_map_pipeline(
         &mut self,
         recv: &'tcx Expr<'tcx>,
         setup: &mut Vec<String>,
@@ -2993,6 +2993,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(next_call))
     }
 
+    pub(super) fn opaque_loop(next: &str, binder: &str, steps: &[String]) -> String {
+        let iteration = format!(
+            "match {next} {{ .Some({binder}) => {}, .None => break }}",
+            block(steps)
+        );
+        format!("while true {}", block(&[iteration]))
+    }
+
     // These adapters can discard a value, but never replace it with a
     // borrow from the source. The surviving payload can move into collect.
     fn filter_map_output(&self, mut recv: &Expr<'tcx>) -> bool {
@@ -3019,6 +3027,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .is_some_and(|owner| self.tcx.is_lang_item(owner, crate::LangItem::Iterator))
                     && self.tcx.item_name(id).as_str() == name
             })
+    }
+
+    fn iterator_next_witness(&mut self, owner: DefId, next: DefId) -> String {
+        self.operations.push(Operation {
+            owner,
+            method: next,
+            name: "next".into(),
+            declaration: "fn next(mut arg0: Self) -> Option<Self_Item>".into(),
+            result: "Option<Self_Item>".into(),
+            arg_count: 1,
+            fallible: false,
+            error_value: false,
+            constant: false,
+            projection: None,
+            method_types: Vec::new(),
+            concrete_witness: false,
+            nested_witness: None,
+            byte_buffer_args: Vec::new(),
+        });
+        crate::types::trait_name(self.tcx, owner)
     }
 
     // Vec::extend consumes each owned item directly. For a bounded reborrow
@@ -3075,23 +3103,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let inner = self.unique_local(format!("baInner{n}"));
         let current = self.unique_local(format!("baCurrent{n}"));
         let item = self.unique_local(format!("baElement{n}"));
-        let witness = crate::types::trait_name(tcx, owner);
-        self.operations.push(Operation {
-            owner,
-            method: next,
-            name: "next".into(),
-            declaration: "fn next(mut arg0: Self) -> Option<Self_Item>".into(),
-            result: "Option<Self_Item>".into(),
-            arg_count: 1,
-            fallible: false,
-            error_value: false,
-            constant: false,
-            projection: None,
-            method_types: Vec::new(),
-            concrete_witness: false,
-            nested_witness: None,
-            byte_buffer_args: Vec::new(),
-        });
+        let witness = self.iterator_next_witness(owner, next);
         setup.push(format!("let {count}: u64 = {}", self.expr(limit)?));
         setup.push(format!(
             "while {count} > 0 {{
@@ -3968,6 +3980,58 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(block(&setup));
             }
         }
+        // The core &mut I fold forwards through try_fold. On a local
+        // iterator with both by_ref and try_fold inherited from Iterator,
+        // the default consumes next() until the first None. Reborrow the
+        // same iterator and callback, preserving their states across folds.
+        if let ("fold", [init, callback]) = (name, args)
+            && self.iterator_method(e, "fold")
+            && let E::MethodCall(_, base, [], _) = recv.kind
+            && self.iterator_method(recv, "by_ref")
+            && let Some(by_ref) = self.check.type_dependent_def_id(recv.hir_id)
+            && let Some(owner) = self.tcx.lang_items().iterator_trait()
+            && let iterator = self.check.expr_ty(base)
+            && iterator.ty_adt_def().is_some_and(|def| def.did().is_local())
+            && matches!(self.check.expr_ty(recv).kind(),
+                ty::Ref(_, inner, hir::Mutability::Mut) if *inner == iterator)
+            && self.check.node_args(e.hir_id).type_at(0) == self.check.expr_ty(recv)
+            && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, callee) = callback.kind
+            && let ty::Param(param) = self.check.expr_ty(callee).kind()
+            && self.program.functions[&self.key].callables.contains_key(&param.index)
+            && self.expr_local(callee).is_some()
+            && self.expr_local(base).is_some()
+            && self.expr_local(init).is_some()
+            && self.check.expr_ty(init) == self.check.expr_ty(e)
+            && self.check.expr_adjustments(init).is_empty()
+        {
+            let tcx = self.tcx;
+            let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            let by_ref_site = self.check.node_args(recv.hir_id);
+            if by_ref_site.type_at(0) != iterator
+                || !ty::Instance::try_resolve(tcx, env, by_ref, by_ref_site)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|instance| instance.def_id() == by_ref)
+                || traits::iterator_try_fold_overridden(tcx, env, owner, iterator)
+            {
+                return Err("borrowed iterator override".into());
+            }
+            let next = tcx.lang_items().get(crate::LangItem::IteratorNext)
+                .ok_or("missing iterator next")?;
+            let (target, types) = self.resolved(next, tcx.mk_args(&[iterator.into()]));
+            if !target.is_local() || track_caller(tcx, target) {
+                return Err("borrowed iterator next".into());
+            }
+            let key = self.call_key(target, types)?;
+            let next = self.invoke_instantiated(key, &[base], None, Some(types), None, None)?;
+            let initial = self.value(init)?;
+            let output = self.ty(self.check.expr_ty(e))?;
+            let update = self.iterator_callback(callback, &[&acc, &binder], &mut setup)?;
+            setup.push(format!("let {acc}: {output} = {initial}"));
+            setup.push(format!("while {next} is .Some({binder}) {{ {acc} = {update} }}"));
+            setup.push(acc);
+            return Ok(block(&setup));
+        }
         if let ("for_each", [callback]) = (name, args)
             && matches!(recv.kind, E::Path(_))
             && let ty::Param(param) = self.check.expr_ty(recv).peel_refs().kind()
@@ -4082,17 +4146,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         let hash_rule = if self.order_free_chain(recv) { hash_rule } else { 0 };
         self.hash_reduce = hash_rule;
         let mut opaque_loop = None;
+        let result_collect = name == "collect" && result_parts(self.tcx, out).is_some();
+        let previous_cr = self.closure_result_value;
+        if result_collect {
+            self.closure_result_value = true;
+        }
         let pipelined = if name == "collect" {
-            match self.opaque_map_pipeline(recv, &mut setup, &mut steps, &mut item)? {
-                Some(loopinfo) => {
+            match self.opaque_map_pipeline(recv, &mut setup, &mut steps, &mut item) {
+                Ok(Some(loopinfo)) => {
                     opaque_loop = Some(loopinfo);
                     Ok(("baOpaque".into(), false))
                 }
-                None => self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item),
+                Ok(None) => self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item),
+                Err(error) => Err(error),
             }
         } else {
             self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item)
         };
+        self.closure_result_value = previous_cr;
         self.hash_reduce = 0;
         let (source, indexable) = pipelined?;
         self.seal_positions(&source, &mut steps);
@@ -4262,6 +4333,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty = self.ty(self.check.expr_ty(e))?;
         let mut acc_ty = ty.clone();
         let mut collect_wrap = None;
+        let mut collect_string_result = None;
         let mut captures = Vec::new();
         let (init, update) = match (name, args) {
             // Rust's floating-point Sum preserves -0.0 for empty iterators.
@@ -4538,7 +4610,51 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 let ty::Adt(def, args) = self.check.expr_ty(e).kind() else {
                     return Err("collect target".into());
                 };
-                if self.tcx.is_lang_item(def.did(), crate::LangItem::String) {
+                if let Some((collected, error_ty)) = result_parts(self.tcx, out)
+                    && matches!(collected.kind(), ty::Adt(string_def, _)
+                        if self.tcx.is_lang_item(string_def.did(), crate::LangItem::String))
+                {
+                    // Result::from_iter short-circuits on the first Err and
+                    // does not consume later items. The tuple accumulator keeps
+                    // the text and the first affine error apart until the end.
+                    if self.program.types.borrowed(error_ty) {
+                        return Err("collect result error".into());
+                    }
+                    let id = self
+                        .tcx
+                        .get_diagnostic_item(sym::IteratorItem)
+                        .ok_or("iterator item")?;
+                    let projection = Ty::new_projection(
+                        self.tcx,
+                        ty::IsRigid::No,
+                        id,
+                        [self.check.expr_ty(recv)],
+                    );
+                    let element = self
+                        .tcx
+                        .try_normalize_erasing_regions(
+                            ty::TypingEnv::post_analysis(self.tcx, self.id),
+                            ty::Unnormalized::new_wip(projection),
+                        )
+                        .map_err(|_| "unresolved result iterator item")?;
+                    let Some((piece, item_error)) = result_parts(self.tcx, element) else {
+                        return Err("collect result item".into());
+                    };
+                    if item_error != error_ty || !piece.peel_refs().is_char() {
+                        return Err("collect result item".into());
+                    }
+                    let error_blood = self.ty(error_ty)?;
+                    acc_ty = format!("(str, Option<{error_blood}>)");
+                    collect_string_result = Some(error_blood.clone());
+                    let piece_name = self.unique_local(format!("baCollectPiece{n}"));
+                    let error_name = self.unique_local(format!("baCollectError{n}"));
+                    (
+                        format!("(\"\", Option<{error_blood}>.None)"),
+                        format!(
+                            "match {item} {{ .Ok({piece_name}) => std.text.push_scalar(mut {acc}.0, {piece_name}), .Err({error_name}) => {{{acc} = (({acc}.0).clone(), Option<{error_blood}>.Some({error_name}))\n    break\n}} }}"
+                        ),
+                    )
+                } else if self.tcx.is_lang_item(def.did(), crate::LangItem::String) {
                     // String also implements FromIterator for strings and
                     // string slices. Only char items are Unicode scalars.
                     let id = self
@@ -4706,17 +4822,20 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         setup.extend(captures);
         let result = if let Some((outer, field)) = collect_wrap {
             format!("{outer} {{ {field}: {acc} }}")
+        } else if let Some(error_blood) = collect_string_result.as_ref() {
+            format!(
+                "match move {acc} {{ (baCollectText, .Some(baCollectFailure)) => std.Result<str, {error_blood}>.Err(baCollectFailure), (baCollectText, .None) => std.Result<str, {error_blood}>.Ok(baCollectText) }}"
+            )
         } else {
             acc
         };
         if let Some(next_call) = opaque_loop {
-            let iteration = format!(
-                "match {next_call} {{ .Some({binder}) => {}, .None => break }}",
-                block(&steps)
-            );
-            setup.extend([format!("while true {}", block(&[iteration])), result]);
+            setup.extend([Self::opaque_loop(&next_call, &binder, &steps), result]);
         } else {
             setup.extend([format!("for {binder} in {source} {}", block(&steps)), result]);
+        }
+        if collect_string_result.is_some() {
+            self.std_results.insert(e.hir_id);
         }
         Ok(block(&setup))
     }
@@ -5240,6 +5359,47 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         let (valid, inserts) =
             self.rebuild_effect_expr_with_fresh(body, key, &outputs, &fresh, 0);
         valid && inserts > 0
+    }
+
+    // A tree of slice iterators has no per-item effects. Match each leaf
+    // against the corresponding binding so a mutable element remains a
+    // write through to its own slice, even inside nested pairs.
+    fn slice_zip_places(
+        &self,
+        source: &'tcx Expr<'tcx>,
+        pat: &'tcx Pat<'tcx>,
+        places: &mut Vec<(hir::HirId, &'tcx Expr<'tcx>)>,
+    ) -> bool {
+        if let E::MethodCall(_, left, [right], _) = source.kind
+            && self.iterator_method(source, "zip")
+            && let PatKind::Tuple([first, second], dots) = pat.kind
+            && dots.as_opt_usize().is_none()
+        {
+            return self.slice_zip_places(left, first, places)
+                && self.slice_zip_places(right, second, places);
+        }
+        let E::MethodCall(_, place, [], _) = source.kind else {
+            return false;
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = pat.kind else {
+            return false;
+        };
+        let ty = self.check.expr_ty(place).peel_refs();
+        if !self
+            .check
+            .type_dependent_def_id(source.hir_id)
+            .is_some_and(|id| self.inherent_slice_method(id, &["iter", "iter_mut"]))
+            || !self.local_field_place(place)
+            || !(ty.is_array()
+                || ty.is_slice()
+                || ty.ty_adt_def()
+                    .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did())))
+            || !matches!(self.check.pat_ty(pat).kind(), ty::Ref(_, item, _) if item.is_primitive())
+        {
+            return false;
+        }
+        places.push((key, place));
+        true
     }
 
     fn zip_length(
@@ -5982,6 +6142,34 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             setup.push(format!("while {condition} {}", block(&steps)));
             return Ok(block(&setup));
         }
+        // A reversed Enumerate over a slice keeps its original ordinals.
+        // Reborrow the local slice until the loop exits, then allow writes
+        // through the same mutable view. Step before break/continue.
+        if let E::MethodCall(_, enumerate, [], _) = source.kind
+            && self.iterator_method(source, "rev")
+            && let E::MethodCall(_, iter, [], _) = enumerate.kind
+            && self.iterator_method(enumerate, "enumerate")
+            && let E::MethodCall(_, place, [], _) = iter.kind
+            && let Some(method) = self.check.type_dependent_def_id(iter.hir_id)
+            && self.inherent_slice_method(method, &["iter"])
+            && self.expr_local(place).is_some()
+            && crate::types::mutable_slice(self.check.expr_ty(place))
+            && let ty::Slice(element) = self.check.expr_ty(place).peel_refs().kind()
+            && element.is_primitive()
+            && let PatKind::Tuple([index, item], dots) = field.pat.kind
+            && dots.as_opt_usize().is_none()
+            && let PatKind::Binding(hir::BindingMode::NONE, idx, _, None) = index.kind
+            && let PatKind::Binding(hir::BindingMode::NONE, value, _, None) = item.kind
+        {
+            let place = self.expr(place)?;
+            setup.push(format!("let {binder}: u64 = {place}.len()"));
+            self.bindings.insert(idx, binder.clone());
+            self.bindings.insert(value, format!("{place}[{binder}]"));
+            steps.push(format!("{binder} -= 1"));
+            steps.push(self.loop_body(head.hir_id, false, some.body)?);
+            setup.push(format!("while {binder} > 0 {}", block(&steps)));
+            return Ok(block(&setup));
+        }
         if let E::MethodCall(rev, inner, [], _) = source.kind
             && rev.ident.name.as_str() == "rev"
             && let E::MethodCall(iter, place, [], _) = inner.kind
@@ -6006,15 +6194,21 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         // element with its index. The index is the blood loop variable, so
         // continue cannot repeat or skip an element, and len is read once
         // before the loop, exactly the borrow Rust holds for the iteration.
-        if let E::MethodCall(enumerate, inner, [], _) = source.kind
-            && enumerate.ident.name.as_str() == "enumerate"
-            && let E::MethodCall(iter, place, [], _) = inner.kind
-            && iter.ident.name.as_str() == "iter_mut"
-            && [source, inner].iter().all(|x| {
-                self.check
-                    .type_dependent_def_id(x.hir_id)
-                    .is_some_and(|id| self.tcx.crate_name(id.krate).as_str() == "core")
-            })
+        let mut enumerated = source;
+        let mut limits = Vec::new();
+        while let E::MethodCall(_, inner, [count], _) = enumerated.kind {
+            let skip = self.iterator_method(enumerated, "skip");
+            if !skip && !self.iterator_method(enumerated, "take") {
+                break;
+            }
+            limits.push((skip, count));
+            enumerated = inner;
+        }
+        if let E::MethodCall(_, inner, [], _) = enumerated.kind
+            && self.iterator_method(enumerated, "enumerate")
+            && let E::MethodCall(_, place, [], _) = inner.kind
+            && let Some(id) = self.check.type_dependent_def_id(inner.hir_id)
+            && self.inherent_slice_method(id, &["iter_mut"])
             && let ty = self.check.expr_ty(place).peel_refs()
             && (ty.is_array()
                 || ty.is_slice()
@@ -6029,10 +6223,30 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         {
             let len = self.unique_local(format!("baEnumLen{}", source.hir_id.local_id.as_u32()));
             setup.push(format!("let {len}: u64 = {place}.len()"));
+            // Enumerate precedes every adapter, so indices remain absolute.
+            // Evaluate counts once in receiver order, even on an empty slice.
+            // Clamp before adding to avoid overflow at usize::MAX.
+            let mut start = "0".to_owned();
+            for (skip, count) in limits.into_iter().rev() {
+                let n = count.hir_id.local_id.as_u32();
+                let limit = self.unique_local(format!("baEnumLimit{n}"));
+                setup.push(format!("let {limit}: u64 = {}", self.expr(count)?));
+                if skip {
+                    let next = self.unique_local(format!("baEnumStart{n}"));
+                    setup.push(format!(
+                        "let {next}: u64 = if {limit} < {len} - {start} {{ {start} + {limit} }} else {{ {len} }}"
+                    ));
+                    start = next;
+                } else {
+                    setup.push(format!(
+                        "if {limit} < {len} - {start} {{ {len} = {start} + {limit} }}"
+                    ));
+                }
+            }
             self.bindings.insert(index_key, binder.clone());
             self.bindings.insert(key, format!("{place}[{binder}]"));
             steps.push(self.expr(some.body)?);
-            setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
+            setup.push(format!("for {binder} in {start}..{len} {}", block(&steps)));
             return Ok(block(&setup));
         }
         // zip with one mutable fixed-size-chunk side. The mutable target is
@@ -6054,6 +6268,23 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         {
             zip_source = inner;
             zip_take = Some(limit);
+        }
+        let mut places = Vec::new();
+        if self.slice_zip_places(zip_source, field.pat, &mut places) && places.len() > 2 {
+            let mut length = zip_take.map(|limit| self.expr(limit)).transpose()?;
+            for (key, expr) in places {
+                let place = self.expr(expr)?;
+                self.bindings.insert(key, format!("{place}[{binder}]"));
+                let next = format!("{place}.len()");
+                length = Some(match length {
+                    Some(previous) => self.zip_length(expr, &previous, &next, None, &mut setup)?,
+                    None => next,
+                });
+            }
+            let len = length.ok_or("empty zip")?;
+            steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
+            setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
+            return Ok(block(&setup));
         }
         if let E::MethodCall(zip, left, [right], _) = zip_source.kind
             && zip.ident.name.as_str() == "zip"
@@ -6292,6 +6523,52 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         if let PatKind::Binding(_, iter_key, _, None) = outer.pat.kind {
             let source_ty = self.check.expr_ty(source);
             let iterator_ty = self.check.expr_ty(head);
+            // IntoIterator for &mut I returns the borrow itself, and its
+            // Iterator::next delegates to I. Keep the caller's place live
+            // through each step, including early exits from the loop body.
+            if source_ty == iterator_ty
+                && let ty::Ref(_, inner, hir::Mutability::Mut) = *source_ty.kind()
+                && self.expr_local(source).is_some()
+                && let Some(tr) = self.tcx.lang_items().iterator_trait()
+                && let E::Call(fun, [_]) = scrutinee.kind
+                && let E::Path(ref path) = fun.kind
+                && let Some(next) = self.check.qpath_res(path, fun.hir_id).opt_def_id()
+                && self.tcx.is_lang_item(next, crate::LangItem::IteratorNext)
+                && (matches!(inner.kind(), ty::Param(param)
+                    if self.caller_param_has_trait(param.index, tr)
+                        && self.program.functions[&self.key].traits.contains(&(tr, param.index)))
+                    || (!inner.has_non_region_param()
+                        && inner.ty_adt_def().is_some_and(|def| def.did().is_local())
+                        && self.trait_bound_proven(tr, inner)))
+                && self.stream_item(inner).is_none()
+            {
+                // Generic fn pointers use a read ABI and cannot carry an
+                // owned accumulator back through the loop.
+                if normalized_signature(self.tcx, self.key)?.inputs().iter().any(|ty| {
+                    matches!(ty.kind(), ty::FnPtr(..)) && ty.has_non_region_param()
+                }) {
+                    return Err("borrowed iterator generic fn pointer".into());
+                }
+                let site = self.tcx.mk_args(&[inner.into()]);
+                let advance = if matches!(inner.kind(), ty::Param(_)) {
+                    self.call_operation_with_site(
+                        scrutinee, tr, next, &[source], false, Some(site),
+                    )?
+                } else {
+                    let (target, actual) = self.resolved(next, site);
+                    if !target.is_local() {
+                        return Err("borrowed iterator next".into());
+                    }
+                    let key = self.call_key(target, actual)?;
+                    self.invoke_instantiated(key, &[source], None, Some(actual), None, None)?
+                };
+                self.bind_pattern(field.pat, &item, &mut steps)?;
+                steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
+                let body = block(&steps);
+                return Ok(format!(
+                    "while true {{ match move {advance} {{ .Some({binder}) => {body}, .None => break }} }}"
+                ));
+            }
             // A generic IntoIterator can produce a different state type.
             // Lower rustc's conversion and next calls through their existing
             // witnesses instead of treating the source as the iterator.
@@ -6305,7 +6582,19 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             // itself is not one of the directly representable sources.
             let local_into_iterator = source_ty != iterator_ty
                 && matches!(iterator_ty.kind(), ty::Adt(def, _) if def.did().is_local());
-            if generic_into || local_iterator || local_into_iterator {
+            // For &mut I where I: Iterator, IntoIterator is the identity and
+            // Iterator::next forwards to the original mutable state.
+            let next = if source_ty == iterator_ty
+                && self.fixed_local(source)
+                && let ty::Ref(_, inner, hir::Mutability::Mut) = source_ty.kind()
+                && matches!(inner.kind(), ty::Param(_))
+                && self.stream_item(*inner).is_none()
+                && let Some(next) = self.tcx.lang_items().get(crate::LangItem::IteratorNext)
+                && let Some(owner) = self.bound_trait(next, *inner)
+            {
+                let witness = self.iterator_next_witness(owner, next);
+                Some(format!("{witness}.next(mut {})", self.expr(source)?))
+            } else if generic_into || local_iterator || local_into_iterator {
                 let suffix = head.hir_id.local_id.as_u32();
                 let iterator = self.unique_local(format!("baIterator{suffix}"));
                 let ty = self.ty(iterator_ty)?;
@@ -6314,9 +6603,13 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 } else {
                     self.expr(head)?
                 };
-                self.bindings.insert(iter_key, iterator.clone());
-                let next = self.expr(scrutinee)?;
                 setup.push(format!("let {iterator}: {ty} = {value}"));
+                self.bindings.insert(iter_key, iterator);
+                Some(self.expr(scrutinee)?)
+            } else {
+                None
+            };
+            if let Some(next) = next {
                 let mut loop_steps = Vec::new();
                 self.bind_pattern(field.pat, &item, &mut loop_steps)?;
                 let body = self.labeled(head.hir_id, false, |this| this.expr(some.body))?;
@@ -6337,6 +6630,16 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         let order_free = validation || self.order_free_rebuild_loop(source, field.pat, some.body);
         self.hash_reduce = if order_free { 6 } else { 0 };
         let pipelined = self.pipeline(source, false, &mut setup, &mut steps, &mut item);
+        let pipelined = pipelined.or_else(|error| {
+            if self.check.expr_ty(source) == self.check.expr_ty(head)
+                && setup.is_empty()
+                && steps.is_empty()
+                && let Ok(range) = self.mapped_chunks(source, &mut setup, &mut steps, &mut item)
+            {
+                return Ok((range, false));
+            }
+            Err(error)
+        });
         self.hash_reduce = 0;
         let chunk_source = source;
         let (source, _) = match pipelined {
@@ -6457,7 +6760,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
     }
 }
 
-fn recv_item<'tcx>(
+pub(super) fn recv_item<'tcx>(
     tcx: rustc_middle::ty::TyCtxt<'tcx>,
     env: ty::TypingEnv<'tcx>,
     iterator: Ty<'tcx>,

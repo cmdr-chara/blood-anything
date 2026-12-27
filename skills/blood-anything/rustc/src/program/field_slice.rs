@@ -12,22 +12,81 @@ pub struct FieldSlice<'tcx> {
     pub element: Ty<'tcx>,
     pub result: ViewResult,
     pub borrow: hir::HirId,
+    pub getter: Option<Vec<String>>,
 }
 
 pub enum ViewResult {
     Slice,
     Holder(hir::HirId),
-    Fallible { holders: Vec<hir::HirId> },
+    Fallible {
+        holders: Vec<hir::HirId>,
+    },
+    Consumed {
+        holders: Vec<hir::HirId>,
+        payload: hir::HirId,
+    },
+    Expect {
+        call: hir::HirId,
+        expect: hir::HirId,
+    },
+    Forward {
+        holder: hir::HirId,
+        call: hir::HirId,
+    },
     Indexed(hir::HirId),
+    OptionalHolder,
+    SharedElement,
 }
 
 impl<'tcx> FieldSlice<'tcx> {
+    pub fn copied_element(&self) -> bool {
+        matches!(self.result, ViewResult::SharedElement)
+    }
+
     pub fn fallible(&self) -> bool {
-        matches!(self.result, ViewResult::Fallible { .. })
+        matches!(
+            self.result,
+            ViewResult::Fallible { .. } | ViewResult::Consumed { .. } | ViewResult::Forward { .. }
+        )
+    }
+
+    pub fn consumed(&self) -> bool {
+        matches!(self.result, ViewResult::Consumed { .. })
+    }
+
+    pub fn moved_payload(&self, site: hir::HirId) -> bool {
+        matches!(self.result, ViewResult::Consumed { payload, .. } if payload == site)
+    }
+
+    pub fn forwards(&self, site: hir::HirId) -> bool {
+        matches!(self.result, ViewResult::Forward { call, .. } | ViewResult::Expect { call, .. } if call == site)
+    }
+
+    pub fn expects(&self, site: hir::HirId) -> bool {
+        matches!(self.result, ViewResult::Expect { expect, .. } if expect == site)
+    }
+
+    pub fn lender(&self, site: hir::HirId) -> bool {
+        matches!(
+            self.result,
+            ViewResult::Expect { .. } | ViewResult::OptionalHolder
+        ) && site == self.borrow
+    }
+
+    pub fn optional_holder(&self) -> bool {
+        matches!(self.result, ViewResult::OptionalHolder)
+    }
+
+    pub fn returns_holder(&self) -> bool {
+        matches!(
+            self.result,
+            ViewResult::Expect { .. } | ViewResult::Holder(_)
+        )
     }
 
     pub fn nested_holder(&self, site: hir::HirId) -> bool {
-        matches!(&self.result, ViewResult::Fallible { holders } if holders.contains(&site))
+        matches!(&self.result, ViewResult::Fallible { holders } | ViewResult::Consumed { holders, .. } if holders.contains(&site))
+            || matches!(self.result, ViewResult::Forward { holder, .. } if holder == site)
     }
 
     pub fn constructor(&self) -> Option<hir::HirId> {
@@ -71,12 +130,24 @@ impl<'tcx> FieldSlice<'tcx> {
                 types.blood(error)?
             ));
         }
-        if self.constructor().is_none() && !self.fallible() {
+        if self.copied_element() {
+            let element = self
+                .element(types, self.args)
+                .ok_or("unproven slice element")?;
+            return Ok(format!("Option<{}>", types.blood(element)?));
+        }
+        if matches!(self.result, ViewResult::Slice | ViewResult::Indexed(_)) {
             return types.blood(output);
         }
         let ty::Adt(def, args) = *output.kind() else {
             return Err("expected slice holder".into());
         };
+        if self.optional_holder() && types.tcx.is_lang_item(def.did(), crate::LangItem::Option) {
+            return Ok(format!(
+                "Option<{}>",
+                self.output_type(types, args.type_at(0))?
+            ));
+        }
         let params = args
             .types()
             .map(|ty| types.blood(ty))
@@ -119,15 +190,58 @@ fn lookup_source<'tcx>(
         .then_some(source)
 }
 
-// Follow an immutable local binding to its initializer and check that
-// all exits before the tail are empty or carry only an owned error.
-fn local_slice_source<'tcx>(
+// Option::and_then runs the lookup only on Some. Keep the ordinary
+// callback lowering for both the index computation and the closure body.
+fn shared_lookup<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    tail: &'tcx hir::Expr<'tcx>,
+) -> Option<&'tcx hir::Expr<'tcx>> {
+    use hir::ExprKind as E;
+    let (lookup, parameter) = if let E::MethodCall(_, head, [callback], _) = tail.kind
+        && let E::Closure(closure) = callback.kind
+    {
+        let method = check.type_dependent_def_id(tail.hir_id)?;
+        let ty::Adt(def, args) = *check.expr_ty(head).kind() else {
+            return None;
+        };
+        if !tcx.is_lang_item(def.did(), crate::LangItem::Option)
+            || !args.type_at(0).is_usize()
+            || tcx.trait_of_assoc(method).is_some()
+            || tcx.crate_name(method.krate).as_str() != "core"
+            || tcx.item_name(method).as_str() != "and_then"
+        {
+            return None;
+        }
+        let body = tcx.hir_body(closure.body);
+        let [parameter] = body.params else {
+            return None;
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, id, _, None) = parameter.pat.kind else {
+            return None;
+        };
+        (body.value, Some(id))
+    } else {
+        (tail, None)
+    };
+    let E::MethodCall(_, source, [index], _) = lookup.kind else {
+        return None;
+    };
+    if parameter.is_some() && loan_path_local(check, index) != parameter {
+        return None;
+    }
+    let method = check.type_dependent_def_id(lookup.hir_id)?;
+    (inherent_slice_method(tcx, method, &["get"]) && check.expr_ty(index).is_usize())
+        .then_some(source)
+}
+
+// All exits before the tail are empty or carry only an owned error.
+fn valid_exits<'tcx>(
     tcx: TyCtxt<'tcx>,
     check: &TypeckResults<'tcx>,
     block: &'tcx hir::Block<'tcx>,
-    base: &'tcx hir::Expr<'tcx>,
     fallible: bool,
-) -> Option<&'tcx hir::Expr<'tcx>> {
+) -> bool {
     use hir::ExprKind as E;
     use hir::intravisit::Visitor;
     struct Exits<'a, 'tcx> {
@@ -168,7 +282,6 @@ fn local_slice_source<'tcx>(
             }
         }
     }
-    let local = loan_path_local(check, base)?;
     let mut exits = Exits {
         tcx,
         check,
@@ -176,7 +289,18 @@ fn local_slice_source<'tcx>(
         other: false,
     };
     exits.visit_block(block);
-    if exits.other {
+    !exits.other
+}
+
+fn local_slice_source<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    block: &'tcx hir::Block<'tcx>,
+    base: &'tcx hir::Expr<'tcx>,
+    fallible: bool,
+) -> Option<&'tcx hir::Expr<'tcx>> {
+    let local = loan_path_local(check, base)?;
+    if !valid_exits(tcx, check, block, fallible) {
         return None;
     }
     block.stmts.iter().find_map(|stmt| {
@@ -244,7 +368,7 @@ fn range_source<'tcx>(
 
 // Every segment must be a direct field, including nested wrappers.
 // An overloaded dereference may run code or redirect to other storage.
-fn field_of<'tcx>(
+pub(super) fn field_of<'tcx>(
     check: &TypeckResults<'tcx>,
     mut place: &'tcx hir::Expr<'tcx>,
     root: hir::HirId,
@@ -267,9 +391,281 @@ fn field_of<'tcx>(
     loan_path_local(check, place) == Some(root)
 }
 
+// The usual generic getter ABI snapshots a Copy field. A slice cannot
+// borrow a temporary Vec. Inline only a pure, inherent reference projection
+// on the same owner, with no user-defined adjustments anywhere on its path.
+fn getter_path<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    receiver: &'tcx hir::Expr<'tcx>,
+    binding: hir::HirId,
+) -> Option<Vec<String>> {
+    use hir::ExprKind as E;
+    let E::MethodCall(_, base, [], _) = receiver.kind else {
+        return None;
+    };
+    let target = check.type_dependent_def_id(receiver.hir_id)?;
+    let imp = tcx.impl_of_assoc(target)?;
+    if !target.is_local()
+        || matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: true })
+        || loan_path_local(check, base) != Some(binding)
+        || !check
+            .expr_adjustments(base)
+            .iter()
+            .chain(check.expr_adjustments(receiver))
+            .all(|adj| {
+                matches!(
+                    adj.kind,
+                    Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+                )
+            })
+    {
+        return None;
+    }
+    let body = tcx.hir_body_owned_by(target.expect_local());
+    let [param] = body.params else { return None };
+    let PatKind::Binding(hir::BindingMode::NONE, root, _, None) = param.pat.kind else {
+        return None;
+    };
+    let E::Block(block, None) = body.value.kind else {
+        return None;
+    };
+    let tail = block.expr?;
+    let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = tail.kind else {
+        return None;
+    };
+    let callee = tcx.typeck_body(body.id());
+    if !block.stmts.is_empty()
+        || !callee.expr_adjustments(tail).iter().all(|adj| {
+            matches!(
+                adj.kind,
+                Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+            )
+        })
+        || !callee.expr_adjustments(place).is_empty()
+        || !field_of(callee, place, root)
+        || !matches!(
+            callee.pat_ty(param.pat).kind(),
+            ty::Ref(_, _, hir::Mutability::Not)
+        )
+    {
+        return None;
+    }
+    loan_field_path(callee, place, root).filter(|path| !path.is_empty())
+}
+
 // Follow the unique loan through Ok(Outer { inner: Inner { ... } }).
 // Every layer holds the same mutable slice parameter. Metadata and
 // errors must be owned Copy values, independent of the loan.
+fn success_payload<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    tail: &'tcx hir::Expr<'tcx>,
+) -> Option<&'tcx hir::Expr<'tcx>> {
+    let hir::ExprKind::Call(fun, [arg]) = tail.kind else {
+        return None;
+    };
+    let ty::FnDef(ctor, _) = *check.expr_ty(fun).kind() else {
+        return None;
+    };
+    (matches!(tcx.def_kind(ctor), DefKind::Ctor(..))
+        && tcx.is_lang_item(tcx.parent(ctor), crate::LangItem::ResultOk))
+    .then_some(arg)
+}
+
+// A by-value validator may inspect a slice and move its holder into
+// Ok, either directly or field by field. Specialize only the storage. Every other
+// field must be owned Copy data and every earlier return an owned Err.
+fn consumed_holder<'tcx>(
+    types: &Types<'tcx>,
+    id: DefId,
+    sig: ty::FnSig<'tcx>,
+) -> Option<FieldSlice<'tcx>> {
+    use hir::{ExprKind as E, intravisit::Visitor};
+    let tcx = types.tcx;
+    let [input] = sig.inputs() else { return None };
+    let ty::Adt(owner, params) = *input.kind() else {
+        return None;
+    };
+    let [storage] = params.as_slice() else {
+        return None;
+    };
+    let storage = storage.as_type()?;
+    let ty::Param(param) = *storage.kind() else {
+        return None;
+    };
+    let (value, error) = result_parts(tcx, sig.output())?;
+    let ty::Adt(output, args) = *value.kind() else {
+        return None;
+    };
+    let owned = |ty| {
+        !types.borrowed(ty)
+            && tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, id), ty)
+    };
+    if !owned(error)
+        || ![owner, output]
+            .iter()
+            .all(|def| def.is_struct() && def.did().is_local() && !def.has_dtor(tcx))
+        || args.types().next()? != storage
+        || !args.types().skip(1).all(owned)
+    {
+        return None;
+    }
+    let mut lender = None;
+    for field in owner.all_fields() {
+        let ty = field.ty(tcx, params).skip_normalization();
+        if ty == storage {
+            if lender.replace(field.name).is_some() {
+                return None;
+            }
+        } else if !owned(ty) {
+            return None;
+        }
+    }
+    let body = tcx.hir_body_owned_by(id.expect_local());
+    let check = tcx.typeck_body(body.id());
+    let PatKind::Binding(hir::BindingMode(hir::ByRef::No, _), binding, _, None) =
+        body.params[0].pat.kind
+    else {
+        return None;
+    };
+    let E::Block(block, None) = body.value.kind else {
+        return None;
+    };
+    if !valid_exits(tcx, check, block, true) {
+        return None;
+    }
+    let holder = success_payload(tcx, check, block.expr?)?;
+    let E::Struct(_, fields, hir::StructTailExpr::None) = holder.kind else {
+        return None;
+    };
+    let mut payload = None;
+    let mut holders = vec![holder.hir_id];
+    for field in fields {
+        if check.expr_ty_adjusted(field.expr) == *input {
+            if loan_path_local(check, field.expr) == Some(binding) {
+                payload = Some(field.expr.hir_id);
+                continue;
+            }
+            let E::Struct(_, parts, hir::StructTailExpr::None) = field.expr.kind else {
+                return None;
+            };
+            holders.push(field.expr.hir_id);
+            for part in parts {
+                let E::Field(base, name) = part.expr.kind else {
+                    return None;
+                };
+                if loan_path_local(check, base) != Some(binding)
+                    || name.name != part.ident.name
+                    || !check.expr_adjustments(part.expr).is_empty()
+                {
+                    return None;
+                }
+                if name.name == lender? {
+                    payload = Some(part.expr.hir_id);
+                }
+            }
+        } else if !owned(check.expr_ty_adjusted(field.expr)) {
+            return None;
+        }
+    }
+    struct Access<'a, 'tcx> {
+        check: &'a TypeckResults<'tcx>,
+        binding: hir::HirId,
+        field: rustc_span::Symbol,
+        payload: hir::HirId,
+        invalid: bool,
+        uses: Vec<&'tcx hir::Expr<'tcx>>,
+    }
+    impl<'tcx> Visitor<'tcx> for Access<'_, 'tcx> {
+        fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+            if expr.hir_id == self.payload {
+                return;
+            }
+            if let E::MethodCall(_, receiver, [], _) = expr.kind
+                && let E::Field(base, field) = receiver.kind
+                && field.name == self.field
+                && loan_path_local(self.check, base) == Some(self.binding)
+            {
+                self.uses.push(expr);
+                return;
+            }
+            if let E::Field(base, field) = expr.kind
+                && loan_path_local(self.check, base) == Some(self.binding)
+            {
+                self.invalid |= field.name == self.field;
+                return;
+            }
+            self.invalid |= loan_path_local(self.check, expr) == Some(self.binding)
+                || matches!(expr.kind, E::Closure(..));
+            hir::intravisit::walk_expr(self, expr);
+        }
+    }
+    let mut access = Access {
+        check,
+        binding,
+        field: lender?,
+        payload: payload?,
+        invalid: false,
+        uses: Vec::new(),
+    };
+    access.visit_block(block);
+    let [borrow] = access.uses.as_slice() else {
+        return None;
+    };
+    if access.invalid {
+        return None;
+    }
+    let method = check.type_dependent_def_id(borrow.hir_id)?;
+    let view = check.expr_ty(borrow);
+    let ty::Slice(element) = *view.peel_refs().kind() else {
+        return None;
+    };
+    let ty::Ref(_, slice, mode) = *view.kind() else {
+        return None;
+    };
+    let conversion = if mode == hir::Mutability::Mut {
+        // The validator only observes the slice before moving it. Any
+        // other access would need an independent reborrow proof.
+        let hir::Node::Expr(parent) = tcx.parent_hir_node(borrow.hir_id) else {
+            return None;
+        };
+        if !matches!(parent.kind, E::MethodCall(_, recv, [], _) if recv.hir_id == borrow.hir_id)
+            || !inherent_slice_method(tcx, check.type_dependent_def_id(parent.hir_id)?, &["len"])
+        {
+            return None;
+        }
+        sym::AsMut
+    } else {
+        sym::AsRef
+    };
+    if !tcx.is_diagnostic_item(conversion, tcx.trait_of_assoc(method)?)
+        || check.node_args(borrow.hir_id).type_at(0) != storage
+        || !matches!(element.kind(), ty::Alias(_, alias)
+            if alias.args.len() == 1 && matches!(alias.args.type_at(0).kind(), ty::Param(p) if p.index != param.index))
+    {
+        return None;
+    }
+    let container = param.index as usize;
+    let mut args = ty::GenericArgs::identity_for_item(tcx, id).to_vec();
+    args[container] = Ty::new_ref(tcx, tcx.lifetimes.re_erased, slice, mode).into();
+    let args = tcx.mk_args(&args);
+    if !valid_substitution(tcx, id, args) {
+        return None;
+    }
+    Some(FieldSlice {
+        args,
+        container,
+        element,
+        result: ViewResult::Consumed {
+            holders,
+            payload: payload?,
+        },
+        borrow: borrow.hir_id,
+        getter: None,
+    })
+}
+
 fn fallible_holder<'tcx>(
     types: &Types<'tcx>,
     id: DefId,
@@ -288,20 +684,51 @@ fn fallible_holder<'tcx>(
         return None;
     };
     let view = args.types().next()?;
+    if crate::types::shared_slice(view)
+        && owned(error)
+        && block.stmts.is_empty()
+        && valid_exits(tcx, check, block, true)
+        && let E::MethodCall(_, holder, [], _) = block.expr?.kind
+        && check.expr_adjustments(holder).is_empty()
+        && let E::Struct(_, fields, hir::StructTailExpr::None) = holder.kind
+        && let ty::Adt(def, params) = *check.expr_ty(holder).kind()
+        && def.is_struct()
+        && def.did().is_local()
+        && !def.has_dtor(tcx)
+        && params.len() == 1
+        && crate::types::shared_slice(params[0].as_type()?)
+        && params.type_at(0).peel_refs()
+            == tcx
+                .try_normalize_erasing_regions(
+                    ty::TypingEnv::post_analysis(tcx, id),
+                    ty::Unnormalized::new_wip(view.peel_refs()),
+                )
+                .ok()?
+    {
+        let mut source = None;
+        for field in fields {
+            let ty = check.expr_ty_adjusted(field.expr);
+            if ty == params.type_at(0) {
+                if source.replace(field.expr).is_some() {
+                    return None;
+                }
+            } else if !owned(ty) {
+                return None;
+            }
+        }
+        return Some((
+            view,
+            source?,
+            ViewResult::Forward {
+                holder: holder.hir_id,
+                call: block.expr?.hir_id,
+            },
+        ));
+    }
     if !crate::types::mutable_slice(view) || !owned(error) {
         return None;
     }
-    let E::Call(fun, [arg]) = block.expr?.kind else {
-        return None;
-    };
-    let ty::FnDef(ctor, _) = *check.expr_ty(fun).kind() else {
-        return None;
-    };
-    if !matches!(tcx.def_kind(ctor), DefKind::Ctor(..))
-        || !tcx.is_lang_item(tcx.parent(ctor), crate::LangItem::ResultOk)
-    {
-        return None;
-    }
+    let arg = success_payload(tcx, check, block.expr?)?;
     let mut holders = Vec::new();
     let mut current = arg;
     while let E::Struct(_, fields, hir::StructTailExpr::None) = current.kind {
@@ -360,7 +787,44 @@ fn valid_substitution<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, args: ty::GenericArgsR
     })
 }
 
+// Result::expect invokes Debug on failure. An assertion can model the
+// panic only if formatting the discarded error cannot run user code.
+fn inert_debug<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, ty: Ty<'tcx>) -> Option<()> {
+    if ty.is_primitive() {
+        return Some(());
+    }
+    let ty::Adt(def, params) = *ty.kind() else {
+        return None;
+    };
+    let env = ty::TypingEnv::post_analysis(tcx, id);
+    if !params.is_empty() || !tcx.type_is_copy_modulo_regions(env, ty) {
+        return None;
+    }
+    let tr = tcx.get_diagnostic_item(sym::Debug)?;
+    let fmt = tcx
+        .associated_items(tr)
+        .in_definition_order()
+        .find(|item| item.name().as_str() == "fmt")?;
+    let instance =
+        ty::Instance::try_resolve(tcx, env, fmt.def_id, tcx.mk_args(&[ty.into()])).ok()??;
+    if !builtin_derived_impl(tcx, tcx.impl_of_assoc(instance.def_id())?, tr, sym::Debug) {
+        return None;
+    }
+    for field in def.all_fields() {
+        inert_debug(tcx, id, field.ty(tcx, params).skip_normalization())?;
+    }
+    Some(())
+}
+
 pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSlice<'tcx>> {
+    prove_view(types, key, true)
+}
+
+fn prove_view<'tcx>(
+    types: &Types<'tcx>,
+    key: Key<'tcx>,
+    allow_chain: bool,
+) -> Option<FieldSlice<'tcx>> {
     use hir::ExprKind as E;
     let tcx = types.tcx;
     let id = key.id;
@@ -379,7 +843,11 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
         return None;
     }
     let ty::Ref(region, owner, mode) = *input.kind() else {
-        return None;
+        return if key.args.is_none() {
+            consumed_holder(types, id, sig)
+        } else {
+            None
+        };
     };
     let ty::Adt(owner_def, owner_args) = *owner.kind() else {
         return None;
@@ -396,6 +864,95 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
     };
     let tail = block.expr?;
     let check = tcx.typeck_body(body.id());
+    let direct_receiver = |call: &'tcx hir::Expr<'tcx>| {
+        let E::MethodCall(_, base, [], _) = call.kind else {
+            return false;
+        };
+        loan_path_local(check, base) == Some(binding)
+            && check.expr_adjustments(base).iter().all(|adj| {
+                matches!(
+                    adj.kind,
+                    Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+                )
+            })
+            && check.expr_adjustments(call).is_empty()
+            && check.node_args(call.hir_id) == ty::GenericArgs::identity_for_item(tcx, id)
+    };
+    // A direct call wrapped in Some transfers the same loan. Only descend
+    // into a method declared to return a struct, never another Option.
+    if allow_chain
+        && rest.is_empty()
+        && block.stmts.is_empty()
+        && let ty::Adt(option, args) = *sig.output().kind()
+        && tcx.is_lang_item(option.did(), crate::LangItem::Option)
+        && let ty::Adt(_, params) = *args.type_at(0).kind()
+        && let ty::Ref(out_region, _, out_mode) = *params.types().next()?.kind()
+        && out_region == region
+        && out_mode == mode
+        && let E::Call(fun, [call]) = tail.kind
+        && let ty::FnDef(ctor, _) = *check.expr_ty(fun).kind()
+        && matches!(tcx.def_kind(ctor), DefKind::Ctor(..))
+        && tcx.is_lang_item(tcx.parent(ctor), crate::LangItem::OptionSome)
+        && direct_receiver(call)
+    {
+        let target = check.type_dependent_def_id(call.hir_id)?;
+        let output = tcx
+            .fn_sig(target)
+            .instantiate_identity()
+            .skip_normalization()
+            .skip_binder()
+            .output();
+        if !output.ty_adt_def()?.is_struct() {
+            return None;
+        }
+        let lender = prove_view(types, Key { id: target, ..key }, true)?;
+        if !lender.returns_holder() || !valid_substitution(tcx, id, lender.args) {
+            return None;
+        }
+        return Some(FieldSlice {
+            borrow: call.hir_id,
+            result: ViewResult::OptionalHolder,
+            ..lender
+        });
+    }
+    // A direct lender and a consuming validator compose if the first call
+    // uses the same type arguments and the only possible origin is self.
+    if allow_chain
+        && block.stmts.is_empty()
+        && let E::MethodCall(_, call, [message], _) = tail.kind
+        && matches!(message.kind, E::Lit(_))
+        && let Some((_, error)) = result_parts(tcx, check.expr_ty(call))
+        && let E::MethodCall(_, holder, [], _) = call.kind
+        && direct_receiver(holder)
+        && check.expr_adjustments(call).is_empty()
+        && check.expr_adjustments(tail).is_empty()
+        && let ty::Adt(_, output) = *sig.output().kind()
+        && let ty::Ref(out_region, _, out_mode) = *output.types().next()?.kind()
+        && out_region == region
+        && out_mode == mode
+    {
+        let expect = check.type_dependent_def_id(tail.hir_id)?;
+        if tcx.trait_of_assoc(expect).is_some()
+            || tcx.crate_name(expect.krate).as_str() != "core"
+            || tcx.item_name(expect).as_str() != "expect"
+        {
+            return None;
+        }
+        inert_debug(tcx, id, error)?;
+        let target = check.type_dependent_def_id(holder.hir_id)?;
+        let lender = prove_view(types, Key { id: target, ..key }, false)?;
+        if lender.constructor().is_none() || !valid_substitution(tcx, id, lender.args) {
+            return None;
+        }
+        return Some(FieldSlice {
+            borrow: holder.hir_id,
+            result: ViewResult::Expect {
+                call: call.hir_id,
+                expect: tail.hir_id,
+            },
+            ..lender
+        });
+    }
     let range = range_source(tcx, check, tail);
     // Metadata can be computed before the borrow. Keep its evaluation
     // in the ordinary statements path, with no competing live lender.
@@ -430,6 +987,39 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
                 ViewResult::Slice,
             )
         }
+        ty::Adt(def, args)
+            if tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                && matches!(args.type_at(0).kind(), ty::Ref(_, _, hir::Mutability::Mut)) =>
+        {
+            // Bounds checks and the index calculation stay in source order.
+            // Only the final lookup can return a loan, including when the
+            // element is an associated type of the other parameter.
+            if !valid_exits(tcx, check, block, false) {
+                return None;
+            }
+            let source = lookup_source(tcx, check, tail)?;
+            (args.type_at(0), source, ViewResult::Indexed(binding))
+        }
+        ty::Adt(def, args)
+            if tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                && let ty::Ref(_, element, hir::Mutability::Not) = *args.type_at(0).kind()
+                && valid_exits(tcx, check, block, false) =>
+        {
+            // The signature binder was removed above. An element such as
+            // dyn Trait + 'a can still mention a lifetime bound by it.
+            let concrete = match *element.kind() {
+                ty::Param(param) => key.args.map(|args| args.type_at(param.index as usize)),
+                _ => Some(element),
+            };
+            if let Some(ty) = concrete
+                && (ty.has_escaping_bound_vars()
+                    || !tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, id), ty))
+            {
+                return None;
+            }
+            let source = shared_lookup(tcx, check, tail)?;
+            (args.type_at(0), source, ViewResult::SharedElement)
+        }
         _ if !block.stmts.iter().all(metadata) => return None,
         ty::Ref(..) => {
             use hir::intravisit::Visitor;
@@ -439,13 +1029,6 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
                 return None;
             }
             (sig.output(), range.unwrap_or(tail), ViewResult::Slice)
-        }
-        ty::Adt(def, args)
-            if tcx.is_lang_item(def.did(), crate::LangItem::Option)
-                && crate::types::mutable_unit(args.type_at(0)) =>
-        {
-            let source = lookup_source(tcx, check, tail)?;
-            (args.type_at(0), source, ViewResult::Indexed(binding))
         }
         ty::Adt(def, args)
             if def.is_struct() && def.did().is_local() && !def.has_dtor(tcx) && args.len() == 1 =>
@@ -493,7 +1076,7 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
         )
         .ok()?;
     let (element, target) = match result {
-        ViewResult::Indexed(_) => (target, Ty::new_slice(tcx, target)),
+        ViewResult::Indexed(_) | ViewResult::SharedElement => (target, Ty::new_slice(tcx, target)),
         _ if let ty::Slice(element) = *target.kind() => (element, target),
         _ => return None,
     };
@@ -524,10 +1107,19 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
         }
         _ => return None,
     };
-    if !matches!(receiver.kind, E::Field(..)) || !field_of(check, receiver, binding) {
-        return None;
-    }
-    let ty::Param(container) = *check.expr_ty(receiver).kind() else {
+    let storage = check.expr_ty(receiver);
+    let (getter, storage) =
+        if matches!(receiver.kind, E::Field(..)) && field_of(check, receiver, binding) {
+            (None, storage)
+        } else if mode == hir::Mutability::Not
+            && let ty::Ref(_, inner, hir::Mutability::Not) = *storage.kind()
+            && check.node_args(expr.hir_id).type_at(0) == inner
+        {
+            (Some(getter_path(tcx, check, receiver, binding)?), inner)
+        } else {
+            return None;
+        };
+    let ty::Param(container) = *storage.kind() else {
         return None;
     };
     let index = container.index as usize;
@@ -560,9 +1152,9 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
         }
         _ => false,
     };
-    if !owner_args.types().any(|ty| ty == check.expr_ty(receiver))
+    if !owner_args.types().any(|ty| ty == storage)
         || element_param == container
-        || !standard_receiver
+        || (!standard_receiver && getter.is_none())
     {
         return None;
     }
@@ -599,6 +1191,7 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
         element,
         result,
         borrow: expr.hir_id,
+        getter,
     };
     view.element(types, args)?;
     Some(view)

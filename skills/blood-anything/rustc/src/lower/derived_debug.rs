@@ -1,6 +1,28 @@
 use super::*;
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // Debug for slice::Iter uses the remaining slice. The snapshot stores
+    // both cursors, so neither consumed prefix nor suffix is visible.
+    pub(super) fn fmt_debug_slice_iter(
+        &mut self,
+        buf: &str,
+        element: ty::Ty<'tcx>,
+        value: String,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        if !self.program.types.inert_snapshot_element(element) {
+            return Err("fmt debug slice iterator element".into());
+        }
+        let iter = self.unique_local("baDebugIter".into());
+        let remaining = self.unique_local("baDebugRemaining".into());
+        lines.push(format!("let {iter} = {value}"));
+        lines.push(format!("let {remaining} = {iter}.0[{iter}.1.0..{iter}.1.1]"));
+        lines.push(format!("{buf}.push(\"Iter(\")"));
+        self.fmt_debug_push_sequence(buf, element, remaining, lines)?;
+        lines.push(format!("{buf}.push(\")\")"));
+        Ok(())
+    }
+
     // An automatically derived Debug implementation has semantics fixed by
     // the derive expansion: for a struct it is debug_struct/debug_tuple over
     // every field in declaration order. External impls cannot be lowered as

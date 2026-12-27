@@ -12,7 +12,24 @@ DEP = r"""
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct Frame<T>(pub [T; 2]);
+impl<T> std::ops::Index<usize> for Frame<T> {
+    type Output = T;
+    #[inline(always)]
+    fn index(&self, i: usize) -> &T { &self.0[i ^ 1] }
+}
+pub trait Fetch<T> {
+    unsafe fn fetch(&self, start: usize, end: usize) -> Frame<T>;
+}
+impl<T: Copy> Fetch<T> for [T] {
+    #[inline(always)]
+    unsafe fn fetch(&self, start: usize, end: usize) -> Frame<T> {
+        *Frame::read(self.get_unchecked(start..end))
+    }
+}
 impl<T: Copy> Frame<T> {
+    pub unsafe fn single(values: &[T], i: usize) -> Frame<T> {
+        Frame([*values.get_unchecked(i); 2])
+    }
     #[inline(never)]
     pub fn read(values: &[T]) -> &Self {
         assert_eq!(values.len(), 2);
@@ -38,7 +55,7 @@ impl<T: Copy> Opaque<T> {
 """
 
 APP = r"""
-use dep::{Frame, Opaque};
+use dep::{Fetch, Frame, Opaque};
 
 pub trait Select {
     type Item;
@@ -59,17 +76,47 @@ pub fn run(values: &[u32], index: usize) -> u32 {
 pub fn prefix(values: &[u32]) -> u32 { Frame::prefix(values).0[0] }
 pub fn opaque(values: &[u32]) -> u32 { Opaque::read(values).0[0] }
 pub fn identity(values: &[u32]) -> usize { Frame::identity(values) }
+pub fn range_read(values: &[u32], n: usize, i: usize) -> u32 {
+    assert!(n <= values.len());
+    assert!(n >= 1);
+    let mut state = 1;
+    let value = unsafe { values.fetch({ state += 1; 1 }, { state *= 3; n }) }
+        [{ state += 2; i }];
+    value + state
+}
+pub fn scalar(values: &[u32], i: usize) -> u32 {
+    assert!(i < values.len());
+    unsafe { Frame::single(values, i).0[0] }
+}
+unsafe fn pair(values: &[u32], pos: (usize, usize)) -> [u32; 2] {
+    [values.fetch(pos.0, pos.1)[0], values.fetch(pos.0, pos.1)[1]]
+}
+pub fn select_pair(values: &[u32], i: usize) -> u32 {
+    assert!(values.len() >= 3);
+    unsafe { pair(values, (1, 3))[i] }
+}
+unsafe fn mixed(values: &[u32], i: usize) -> u32 {
+    values.fetch(i, i + 2)[0] + *values.as_ptr()
+}
+unsafe fn changed(values: &mut [u32], i: usize) -> u32 {
+    values[i] = 0;
+    values.fetch(i, i + 2)[0]
+}
+unsafe fn unrelated(values: &[u32], i: usize) -> u32 { values[i] }
 """
 
 ORACLE = r"""
-use app::{choose, run};
+use app::{choose, range_read, run, select_pair};
 use dep::Frame;
 
 fn main() {
     let values = [11, 23];
     for i in 0..2 {
-        println!("{} {}", choose(Frame::read(&values), i), run(&values, i));
+        println!("{} {} {} {}", choose(Frame::read(&values), i), run(&values, i),
+                 range_read(&[5, 11, 23, 37], 3, i), select_pair(&[5, 11, 23], i));
     }
+    assert!(std::panic::catch_unwind(|| range_read(&[5, 11, 23], 3, 2)).is_err());
+    assert!(std::panic::catch_unwind(|| range_read(&[5, 11, 23], 2, 0)).is_err());
     for invalid in [&[11][..], &[11, 23, 41][..]] {
         assert!(std::panic::catch_unwind(|| run(invalid, 0)).is_err());
     }
@@ -86,6 +133,12 @@ test "short" {
 }
 test "long" {
     assert run([11, 23, 41], 0) == 22u32
+}
+test "badindex" {
+    let value = range_read([5, 11, 23], 3, 2)
+}
+test "badwidth" {
+    let value = range_read([5, 11, 23], 2, 0)
 }
 test "dispatch" {
     let frame = Ext_dep__Frame<u32> { field0: [11, 23] }
@@ -118,9 +171,11 @@ class LocalSliceWitness(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             todos = {f["name"]: f["todo"] for f in report["functions"] + report["instances"]}
             for name in ("choose", "choose__dep__Frame_u32_", "dep__Frame_T__at",
-                         "dep__Frame_T__at__u32", "run"):
-                self.assertIsNone(todos[name], name)
-            for name in ("opaque", "prefix", "identity"):
+                         "dep__Frame_T__at__u32", "run", "range_read", "pair", "select_pair"):
+                self.assertIsNone(todos[name], (name, todos))
+            for name in ("mixed", "changed", "unrelated"):
+                self.assertEqual(todos[name], "unsafe or variadic function", name)
+            for name in ("opaque", "prefix", "identity", "scalar"):
                 self.assertTrue(todos[name], name)
 
             samples = rust.stdout.splitlines()
@@ -128,13 +183,16 @@ class LocalSliceWitness(unittest.TestCase):
             with (port / "manual_test.blood").open("w") as out:
                 out.write(BLOOD)
                 for index, sample in enumerate(samples):
-                    value, called = sample.split()
+                    value, called, ranged, paired = sample.split()
                     for name in ("choose<u32, Ext_dep__Frame<u32>>", "choose__dep__Frame_u32_",
                                  "dep__Frame_T__at<u32>", "dep__Frame_T__at__u32"):
                         out.write(f"    assert {name}(frame, {index}) == {value}u32\n")
                     out.write(f"    assert run([11, 23], {index}) == {called}u32\n")
+                    out.write(f"    assert range_read([5, 11, 23, 37], 3, {index}) == {ranged}u32\n")
+                    out.write(f"    assert pair([5, 11, 23], (1, 3))[{index}] == {paired}u32\n")
+                    out.write(f"    assert select_pair([5, 11, 23], {index}) == {paired}u32\n")
                 out.write("}\n")
-            for case in ("dispatch", "short", "long"):
+            for case in ("dispatch", "short", "long", "badindex", "badwidth"):
                 result = subprocess.run(
                     ["blood", "test", case, "--engine", "native", "--db", root / "db"], cwd=port,
                     env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
@@ -147,4 +205,5 @@ class LocalSliceWitness(unittest.TestCase):
                 else:
                     self.assertNotEqual(result.returncode, 0, output)
                     self.assertIn("executed=1 passed=0 failed=1", output, output)
-                    self.assertIn("blood trap: assertion_failed in baport:baport.run", output, output)
+                    name = "range_read" if case.startswith("bad") else "run"
+                    self.assertIn(f"blood trap: assertion_failed in baport:baport.{name}", output, output)

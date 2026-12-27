@@ -19,45 +19,56 @@ DRIVER = Path(__file__).resolve().parent.parent / "rustc"
 TOOLCHAIN = re.search(r'channel = "([^"]+)"', (DRIVER / "rust-toolchain.toml").read_text())[1]
 
 
-def verified_memchr(command, cwd, env):
-    """Bind the byte-search intrinsics to the audited crates.io release only."""
+# Audited releases and archive checksums from the driver's Cargo.lock.
+INTRINSICS = {
+    "memchr": ("2.8.4", "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36", "src/memchr.rs"),
+    "itoa": ("1.0.19", "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4", "src/lib.rs"),
+    "zmij": ("1.0.23", "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b", "src/lib.rs"),
+}
+
+
+def verified_source(units, name, version, checksum, definition):
+    targets = {(unit["pkg_id"], unit["target"]["src_path"]) for unit in units
+               if unit["target"]["name"] == name}
+    if len(targets) != 1:
+        return None
+    package, entry = targets.pop()
+    if package != f"registry+https://github.com/rust-lang/crates.io-index#{name}@{version}":
+        return None
+    root = Path(entry).parent.parent
+    if Path(entry) != root / "src/lib.rs" or root.name != f"{name}-{version}":
+        return None
+    # Cargo can reuse a modified registry tree. Verify both the archive
+    # and the extracted modules called by the public entry points.
+    archive = root.parents[2] / "cache" / root.parent.name / (root.name + ".crate")
+    with archive.open("rb") as stream:
+        if hashlib.sha256(stream.read()).hexdigest() != checksum:
+            return None
+        stream.seek(0)
+        with tarfile.open(fileobj=stream, mode="r:gz") as crate:
+            for item in crate:
+                if item.isfile() and (root.parent / item.name).read_bytes() != crate.extractfile(item).read():
+                    return None
+    return str(root / definition)
+
+
+def verify_intrinsics(command, cwd, env):
+    # Use the same root, features and Cargo config as the translation. A
+    # path patch can keep both the crate name and the package version.
     try:
-        # Use the same root, features and Cargo config as the translation. A
-        # path patch can keep both the crate name and the package version.
-        graph = json.loads(subprocess.check_output(
+        units = json.loads(subprocess.check_output(
             [*command, "-Zunstable-options", "--unit-graph"], cwd=cwd, env=env,
             stderr=subprocess.DEVNULL, timeout=120,
-        ))
-        targets = {(unit["pkg_id"], unit["target"]["src_path"]) for unit in graph["units"]
-                   if unit["target"]["name"] == "memchr"}
-        if len(targets) != 1:
-            return None
-        package, entry = targets.pop()
-        if package != "registry+https://github.com/rust-lang/crates.io-index#memchr@2.8.4":
-            return None
-        root = Path(entry).parent.parent
-        if Path(entry) != root / "src/lib.rs" or root.name != "memchr-2.8.4":
-            return None
-        # Also check the unpacked sources. Cargo can reuse a modified local
-        # registry tree, and memchr.rs dispatches into architecture modules.
-        archive = root.parents[2] / "cache" / root.parent.name / (root.name + ".crate")
-        with archive.open("rb") as stream:
-            # crates.io checksum recorded in the driver's Cargo.lock.
-            if hashlib.sha256(stream.read()).hexdigest() != (
-                "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
-            ):
-                return None
-            stream.seek(0)
-            with tarfile.open(fileobj=stream, mode="r:gz") as crate:
-                for item in crate:
-                    if item.isfile():
-                        path = root.parent / item.name
-                        if path.read_bytes() != crate.extractfile(item).read():
-                            return None
-        return str(root / "src/memchr.rs")
-    except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError):
-        # An unavailable proof only disables these intrinsics.
-        return None
+        ))["units"]
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return
+    for name, release in INTRINSICS.items():
+        try:
+            verified = verified_source(units, name, *release)
+        except (OSError, ValueError, KeyError, IndexError, tarfile.TarError):
+            continue
+        if verified:
+            env["BA_VERIFIED_" + name.upper()] = verified
 
 
 def analyze(source, stage, edition, workspace=False):
@@ -75,7 +86,8 @@ def analyze(source, stage, edition, workspace=False):
     env = dict(os.environ, BA_SYSROOT=sysroot, BA_REPORT=str(report))
     env.pop("BA_CARGO", None)
     env.pop("BA_WORKSPACE", None)
-    env.pop("BA_VERIFIED_MEMCHR", None)
+    for name in INTRINSICS:
+        env.pop("BA_VERIFIED_" + name.upper(), None)
     loader = {"darwin": "DYLD_LIBRARY_PATH", "win32": "PATH"}.get(sys.platform, "LD_LIBRARY_PATH")
     lib = Path(sysroot) / ("bin" if os.name == "nt" else "lib")
     env[loader] = os.pathsep.join(filter(None, [str(lib), env.get(loader)]))
@@ -92,10 +104,8 @@ def analyze(source, stage, edition, workspace=False):
         cargo = [*rustup, "cargo", *config]
         action = ["check", "--workspace"] if workspace else ["rustc", "--lib", "--profile", "check"]
         command = [*cargo, *action, "--manifest-path", source]
-        verified = verified_memchr(command, source.parent, env)
+        verify_intrinsics(command, source.parent, env)
         env.update(RUSTC_WORKSPACE_WRAPPER=str(driver), BA_CARGO=marker)
-        if verified:
-            env["BA_VERIFIED_MEMCHR"] = verified
         if workspace:
             return cargo_workspace.analyze_workspace(source, stage, rustup, config, env)
         cmd = [*command, "--quiet", "--", marker]

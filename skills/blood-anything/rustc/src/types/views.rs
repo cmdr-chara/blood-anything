@@ -249,6 +249,7 @@ impl<'tcx> Types<'tcx> {
         let mut rendered = Vec::new();
         let mut partial = false;
         let mut has_direct_field = false;
+        let exclusive = self.exclusive_view_field(id);
         for field in tcx.adt_def(id).all_fields() {
             let ty = tcx
                 .type_of(field.did)
@@ -313,6 +314,9 @@ impl<'tcx> Types<'tcx> {
                         name
                     }
                 })
+            } else if exclusive == Some(field.name) {
+                partial = true;
+                self.blood(ty.peel_refs()).ok()
             } else if self.shared_record_field(ty, env) {
                 partial = true;
                 self.blood(projected).ok()
@@ -443,6 +447,47 @@ impl<'tcx> Types<'tcx> {
                 summaries,
             },
         );
+    }
+
+    // A single exclusive borrow plus scalar state can cross a mutable
+    // boundary as one record. Its owner supplies the referent in place,
+    // so neither construction nor returning the record by value is valid.
+    pub(crate) fn exclusive_view_field(&self, id: DefId) -> Option<Symbol> {
+        let tcx = self.tcx;
+        let def = tcx.adt_def(id);
+        if !id.is_local()
+            || !def.is_struct()
+            || def.has_dtor(tcx)
+            || def.non_enum_variant().fields.len() < 2
+        {
+            return None;
+        }
+        let mut loan = None;
+        for field in def.all_fields() {
+            let ty = tcx
+                .type_of(field.did)
+                .instantiate_identity()
+                .skip_normalization();
+            if ty.is_bool() || ty.is_char() || ty.is_integral() {
+                continue;
+            }
+            let ty::Ref(_, inner, hir::Mutability::Mut) = *ty.kind() else {
+                return None;
+            };
+            let record = inner.ty_adt_def()?;
+            if loan.is_some()
+                || !record.did().is_local()
+                || !record.is_struct()
+                || record.has_dtor(tcx)
+                || !self.names.contains_key(&record.did())
+                || inner.has_aliases()
+                || self.borrowed(inner)
+            {
+                return None;
+            }
+            loan = Some(field.name);
+        }
+        loan
     }
 
     pub(crate) fn option_payload(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
@@ -1469,6 +1514,18 @@ impl<'tcx> Uses<'_, 'tcx> {
                         continue;
                     }
                     let Some(nested) = nested else {
+                        if let ty::Ref(_, target, hir::Mutability::Mut) = *ty.kind()
+                            && self.types.exclusive_view_field(current) == Some(field.name)
+                        {
+                            self.check_adjustments(parent)?;
+                            if matches!(base.kind, E::Path(_))
+                                && matches!(check.expr_ty(base).kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                                && self.reborrows_exclusive(parent, target)
+                            {
+                                return Ok(());
+                            }
+                            break;
+                        }
                         if self.types.shared_record_field(ty, self.env) {
                             let Some((_, hir::Node::Expr(next))) = parents.next() else {
                                 break;
@@ -1532,6 +1589,52 @@ impl<'tcx> Uses<'_, 'tcx> {
             "whole use of partial struct {}",
             tcx.def_path_str(current)
         ))
+    }
+
+    // Keep the reference itself fixed. The referent can be borrowed by
+    // a checked method or passed to a visitor, possibly in a transparent
+    // one-field wrapper. Reject redirection, stores and escaping aliases.
+    fn reborrows_exclusive(&self, field: &'tcx hir::Expr<'tcx>, target: Ty<'tcx>) -> bool {
+        let tcx = self.types.tcx;
+        let check = self.check;
+        let mut parents = tcx.hir_parent_iter(field.hir_id);
+        let Some((_, hir::Node::Expr(next))) = parents.next() else {
+            return false;
+        };
+        if matches!(next.kind, E::MethodCall(_, recv, _, _) if recv.hir_id == field.hir_id) {
+            return !self.types.borrowed(check.expr_ty(next))
+                && matches!(check.expr_ty_adjusted(field).kind(), ty::Ref(_, inner, _) if *inner == target)
+                && self.borrowed_input(next, field.hir_id) == target.ty_adt_def().map(|d| d.did());
+        }
+        let Some((_, hir::Node::Expr(borrow))) = parents.next() else {
+            return false;
+        };
+        if !matches!(next.kind, E::Unary(hir::UnOp::Deref, _))
+            || !matches!(borrow.kind, E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, _))
+            || !check.expr_adjustments(field).is_empty()
+            || !check.expr_adjustments(next).is_empty()
+        {
+            return false;
+        }
+        let argument = if let hir::Node::ExprField(field) = tcx.parent_hir_node(borrow.hir_id) {
+            let hir::Node::Expr(wrapper) = tcx.parent_hir_node(field.hir_id) else {
+                return false;
+            };
+            if !matches!(wrapper.kind, E::Struct(_, [_], hir::StructTailExpr::None))
+                || super::loan_wrapper_inner(tcx, check.expr_ty(wrapper)) != Some(target)
+            {
+                return false;
+            }
+            wrapper
+        } else {
+            borrow
+        };
+        let hir::Node::Expr(call) = tcx.parent_hir_node(argument.hir_id) else {
+            return false;
+        };
+        matches!(call.kind, E::MethodCall(_, recv, [arg], _)
+            if arg.hir_id == argument.hir_id && matches!(check.expr_ty(recv).kind(), ty::Param(_)))
+            && !self.types.borrowed(check.expr_ty(call))
     }
 
     // Imported workspace callees have already passed the same input_type check.

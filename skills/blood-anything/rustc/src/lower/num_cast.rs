@@ -15,6 +15,10 @@ fn num_cast_method(tcx: TyCtxt<'_>, method: DefId) -> bool {
     {
         return false;
     }
+    verified_cast_source(tcx, method)
+}
+
+fn verified_cast_source(tcx: TyCtxt<'_>, method: DefId) -> bool {
     let file = tcx
         .sess
         .source_map()
@@ -96,13 +100,17 @@ pub(crate) fn num_cast_impl<'tcx>(
     channel: Ty<'tcx>,
 ) -> Option<String> {
     let (from, to) = match operation.name.as_str() {
+        "baToF64" if to_f64_method(tcx, operation.method) => (channel, tcx.types.f64),
         "baNumCastToI32" => (channel, tcx.types.i32),
         "baNumCastToF32" => (channel, tcx.types.f32),
         "baNumCastFromI32" => (tcx.types.i32, channel),
         "baNumCastFromF32" => (tcx.types.f32, channel),
+        "baNumCastFromF64" => (tcx.types.f64, channel),
         _ => return None,
     };
-    if !num_cast_method(tcx, operation.method) || !numeric(tcx, channel) {
+    if !(num_cast_method(tcx, operation.method) || to_f64_method(tcx, operation.method))
+        || !numeric(tcx, channel)
+    {
         return None;
     }
     let declaration = operation.declaration.replace("Self", &number_name(channel));
@@ -110,7 +118,27 @@ pub(crate) fn num_cast_impl<'tcx>(
     Some(format!("{declaration} {{ {body} }}"))
 }
 
+fn to_f64_method(tcx: TyCtxt<'_>, method: DefId) -> bool {
+    !method.is_local()
+        && tcx.crate_name(method.krate).as_str() == "num_traits"
+        && tcx.def_path_str(method) == "num_traits::ToPrimitive::to_f64"
+        && verified_cast_source(tcx, method)
+}
+
 impl<'tcx> Lower<'_, 'tcx> {
+    pub(super) fn nested_to_f64(&mut self, method: DefId, value: &'tcx Expr<'tcx>) -> Option<Code> {
+        let channel = self.check.expr_ty(value);
+        if !self.program.functions[&self.key]
+            .nested_projections
+            .contains_key(&channel)
+            || !to_f64_method(self.tcx, method)
+            || !matches!(self.check.expr_ty_adjusted(value).kind(), ty::Ref(_, inner, hir::Mutability::Not) if *inner == channel)
+        {
+            return None;
+        }
+        self.channel_conversion(method, value, channel, "baToF64", "Self", "f64")
+    }
+
     pub(super) fn num_cast(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -145,9 +173,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             (to, "baNumCastFromI32", "i32", "Self")
         } else if from == tcx.types.f32 {
             (to, "baNumCastFromF32", "f32", "Self")
+        } else if from == tcx.types.f64 {
+            (to, "baNumCastFromF64", "f64", "Self")
         } else {
             return None;
         };
+        self.channel_conversion(method, value, channel, name, input, output)
+    }
+
+    fn channel_conversion(
+        &mut self,
+        method: DefId,
+        value: &'tcx Expr<'tcx>,
+        channel: Ty<'tcx>,
+        name: &str,
+        input: &str,
+        output: &str,
+    ) -> Option<Code> {
+        let tcx = self.tcx;
         let f = &self.program.functions[&self.key];
         let &(Some(owner), ref parameter) = f.nested_projections.get(&channel)? else {
             return None;

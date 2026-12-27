@@ -276,8 +276,8 @@ class StdBatch3BodiesTest(unittest.TestCase):
                 cwd=ROOT, capture_output=True)
             report = json.loads((out / "translation.json").read_text())
             blocked = {f["name"] for f in report["functions"] if f["todo"]}
-            self.assertEqual(blocked, {"p_rev"})
-            for name in ("p_hand", "p_nest", "p_genm", "p_disc", "p_disch", "p_zero", "p_gen", "p_sl", "p_slf"):
+            self.assertEqual(blocked, set())
+            for name in ("p_rev", "p_hand", "p_nest", "p_genm", "p_disc", "p_disch", "p_zero", "p_gen", "p_sl", "p_slf"):
                 self.assertNotIn(name, blocked)
                 self.assertIn(name, report["verified_symbols"])
 

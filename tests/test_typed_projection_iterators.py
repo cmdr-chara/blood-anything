@@ -58,9 +58,9 @@ pub fn remaining<I: Iterator, F: FnMut(I::Item) -> bool>(mut it: I, f: F) -> Opt
             blocked = {item["name"] for item in report["functions"] if item["todo"]}
             self.assertEqual(
                 blocked,
-                {"digits", "reverse", "from_iter", "unrelated"},
+                {"reverse", "unrelated"},
             )
-            for name in ("remaining", "indirect"):
+            for name in ("remaining", "indirect", "digits", "from_iter"):
                 self.assertIsNone(
                     next(item for item in report["functions"] if item["name"] == name)["todo"]
                 )
@@ -85,6 +85,23 @@ impl BaTrait_std_iter_Iterator<i32> for RangeProbe {
         out
     }
 }
+impl BaTrait_std_iter_IntoIterator<i32, RangeProbe> for RangeProbe {
+    fn into_iter(move arg0: Self) -> RangeProbe { arg0 }
+}
+impl BaIteratorFold<i32, i32> for RangeProbe {
+    fn fold(move iter: Self, move init: i32, f: (move i32, move i32) -> i32) -> i32 {
+        let acc = init
+        while BaTrait_std_iter_Iterator.next(mut iter) is .Some(x) {
+            acc = f(move acc, move x)
+        }
+        acc
+    }
+}
+fn append_digit(move a: i32, move b: i32) -> i32 { a * 10 + b }
+test "forward fold on iterator and into iterator" {
+    assert digits<i32, RangeProbe, i32>(move probe(2), move 1, append_digit) == 1234
+    assert from_iter<i32, RangeProbe, RangeProbe, i32>(move probe(3), move 2, append_digit) == 234
+}
 fn third(move b: i32) -> bool { assert b < 4; b == 3 }
 fn probe(lo: i32) -> RangeProbe { RangeProbe { lo: lo, hi: 5 } }
 test "virtual any keeps short circuit state" {
@@ -98,7 +115,7 @@ test "virtual any keeps short circuit state" {
                 text=True,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("executed=1", result.stdout + result.stderr)
+            self.assertIn("executed=2", result.stdout + result.stderr)
 
     def test_local_iterator_reduction_witnesses_differentially(self):
         with tempfile.TemporaryDirectory() as temporary:

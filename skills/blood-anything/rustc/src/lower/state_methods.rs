@@ -1,5 +1,13 @@
 use super::*;
 use std::collections::BTreeMap;
+mod writeback;
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Storage {
+    Loan,
+    Owned,
+    Writeback,
+}
 
 // A dependency can accept a generic by-value argument instantiated with
 // either &mut L or an affine wrapper of &mut L. These are distinct Rust
@@ -11,9 +19,14 @@ pub(crate) struct LoanOperation {
     name: String,
     host: String,
     error: String,
+    storage: Storage,
 }
 
 impl LoanOperation {
+    pub(super) fn writeback_for(&self, receiver: &str) -> bool {
+        self.storage == Storage::Writeback && self.receiver == receiver
+    }
+
     pub(crate) fn dispatch_bound(&self) -> String {
         format!(
             "{}<{}, {}, {}>",
@@ -44,7 +57,153 @@ pub(crate) struct StateMethod {
     flag: bool,
 }
 
+// Rebind the two arguments of an inherited default on a generic receiver.
+// Concrete calls still require a specialization verified by rustc.
+fn method_arguments(site: ty::GenericArgsRef<'_>) -> Option<String> {
+    if site.len() != 2 || site.types().count() != 2 {
+        return None;
+    }
+    let (ty::Param(f), ty::Param(w)) = (site.type_at(0).kind(), site.type_at(1).kind()) else {
+        return None;
+    };
+    Some(format!(
+        "{}, {}",
+        type_param_name(f.name, f.index),
+        type_param_name(w.name, w.index)
+    ))
+}
+
+pub(super) fn dispatch_arguments<'tcx>(
+    program: &Program<'tcx>,
+    key: Key<'tcx>,
+    site: ty::GenericArgsRef<'tcx>,
+) -> Option<String> {
+    let target = program.functions.get(&key)?;
+    if !key.is_original()
+        || target.state_input
+        || target.state_output
+        || !target.loan_operations.is_empty()
+        || target.state_methods.is_empty()
+    {
+        return None;
+    }
+    let tcx = program.types.tcx;
+    let owner = tcx.trait_of_assoc(key.id)?;
+    let declared = method_arguments(ty::GenericArgs::identity_for_item(tcx, key.id))?;
+    if target.state_methods.iter().any(|(bound, method)| {
+        method.owner != owner || *bound != format!("{}<{declared}>", method.name)
+    }) {
+        return None;
+    }
+    method_arguments(site)
+}
+
 impl<'tcx> Lower<'_, 'tcx> {
+    // A default can call another overridable method on the same Self and
+    // writer. Bind those operations to the same witness at every call.
+    pub(super) fn default_state_dispatch(
+        &self,
+        owner: DefId,
+        site: ty::GenericArgsRef<'tcx>,
+    ) -> bool {
+        self.key.is_original()
+            && self.tcx.trait_of_assoc(self.id) == Some(owner)
+            && self.tcx.generics_of(self.id).count() == 2
+            && site == ty::GenericArgs::identity_for_item(self.tcx, self.id)
+            && self.program.functions[&self.key]
+                .effects
+                .mutable
+                .contains(&0)
+            && self.program.functions[&self.key]
+                .effects
+                .mutable
+                .contains(&1)
+    }
+
+    // A method on an exclusive loan (or its single-field owner) can pass
+    // it to a dependency operation directly without splitting a state tag.
+    pub(super) fn direct_loan_method(&self) -> bool {
+        let tcx = self.tcx;
+        if !self.key.is_original()
+            || !tcx.opt_associated_item(self.id).is_some_and(|item| {
+                item.is_method() && item.trait_item_def_id().is_some_and(|id| !id.is_local())
+            })
+        {
+            return false;
+        }
+        let Ok(sig) = normalized_signature(tcx, self.key) else {
+            return false;
+        };
+        let [input, .., last] = sig.inputs() else {
+            return false;
+        };
+        input.has_non_region_param()
+            && matches!(last.kind(), ty::Ref(_, t, hir::Mutability::Not) if matches!(t.kind(),ty::Param(_)))
+            && (matches!(input.kind(),ty::Ref(_, t, hir::Mutability::Mut) if t.is_adt())
+                || crate::types::loan_wrapper_inner(tcx, *input).is_some())
+            && result_parts(tcx, sig.output()).is_some_and(|(ok, _)| ok.is_unit())
+    }
+
+    // Move the last binding only for the block's tail expression. It would
+    // drop first on exit, and the unit result cannot retain the reborrow.
+    pub(super) fn local_loan(&self, e: &Expr<'tcx>, args: &[&Expr<'tcx>]) -> bool {
+        let [_, argument] = args else { return false };
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = argument.kind else {
+            return false;
+        };
+        let Some(key) = self.expr_local(place) else {
+            return false;
+        };
+        if !self.key.is_original() || !self.result_exits.contains(&e.hir_id) {
+            return false;
+        }
+        let Some(local) = self.id.as_local() else {
+            return false;
+        };
+        let body = self.tcx.hir_body_owned_by(local);
+        let E::Block(block, None) = body.value.kind else {
+            return false;
+        };
+        let Some(stmt) = block.stmts.last() else {
+            return false;
+        };
+        let StmtKind::Let(binding) = stmt.kind else {
+            return false;
+        };
+        let ty = self.check.expr_ty(place);
+        let ty::Adt(def, params) = *ty.kind() else {
+            return false;
+        };
+        let Ok(sig) = normalized_signature(self.tcx, self.key) else {
+            return false;
+        };
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let owned = &self.program.functions[&self.key].owned;
+        block.expr.is_some_and(|tail| tail.hir_id == e.hir_id)
+            && matches!(binding.pat.kind, PatKind::Binding(hir::BindingMode::MUT, id, _, None) if id == key)
+            && binding
+                .init
+                .is_some_and(|init| self.check.expr_ty(init) == ty)
+            && !self.origins.contains_key(&key)
+            && !self.bindings.contains_key(&key)
+            && ty.has_non_region_param()
+            && def.is_struct()
+            && def.did().is_local()
+            && !def.has_dtor(self.tcx)
+            && def.all_fields().all(|field| {
+                let field_ty = field.ty(self.tcx, params).skip_normalization();
+                if field_ty.has_aliases() {
+                    return false;
+                }
+                !field_ty.needs_drop(self.tcx, env)
+                    || owned
+                        .iter()
+                        .any(|&index| sig.inputs().get(index) == Some(&field_ty))
+            })
+            && crate::types::loan_wrapper_inner(self.tcx, ty).is_none()
+            && self.check.expr_adjustments(argument).is_empty()
+    }
+
     pub(super) fn loan_operation(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -79,14 +238,28 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !ok.is_unit()
             || error.has_non_region_param()
             || !matches!(receiver.kind, E::Path(_))
+            || self.check.expr_adjustments(receiver).iter().any(|a| {
+                !matches!(
+                    a.kind,
+                    Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+                )
+            })
             || !matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, t, hir::Mutability::Not) if *t == site.type_at(0))
         {
             return Err("indirect loan operation".into());
         }
         let actual = site.type_at(1);
+        let f = &self.program.functions[&self.key];
         let (host, kind, mut base) = match *actual.kind() {
             ty::Ref(_, host, hir::Mutability::Mut) => {
                 (host, "Ref".to_string(), argument.peel_borrows())
+            }
+            ty::Adt(def, _)
+                if !f.state_mut
+                    && let Some(host) = crate::types::loan_wrapper_inner(tcx, actual)
+                    && self.check.expr_ty(argument) == actual =>
+            {
+                (host, self.program.types.name(def.did())?, *argument)
             }
             ty::Adt(def, _)
                 if let Some(host) = crate::types::loan_wrapper_inner(tcx, actual)
@@ -102,26 +275,49 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             base = inner;
         }
-        let f = &self.program.functions[&self.key];
-        if !matches!(base.kind, E::Path(ref path) if matches!(self.check.qpath_res(path,base.hir_id), Res::Local(id)
-            if self.bindings.get(&id) == Some(&f.params[0].0)))
-            || self.ty(host)? != f.params[0].1
-        {
+        let same_loan = if f.state_mut {
+            matches!(base.kind, E::Path(ref path) if matches!(self.check.qpath_res(path,base.hir_id), Res::Local(id)
+                if self.bindings.get(&id) == Some(&f.params[0].0)))
+        } else {
+            self.state_owner(base)
+                && f.effects.mutable.contains(&0)
+                && tcx.erase_and_anonymize_regions(self.check.expr_ty(base))
+                    == tcx.erase_and_anonymize_regions(actual)
+                && (self.check.expr_ty(base).peel_refs() == host
+                    || crate::types::loan_wrapper_inner(tcx, self.check.expr_ty(base))
+                        == Some(host))
+        };
+        let (loan, owns_local) = if same_loan && self.ty(host)? == f.params[0].1 {
+            (f.params[0].0.clone(), false)
+        } else if self.local_loan(e, args) && self.check.expr_ty(base) == host {
+            (self.expr(base)?, true)
+        } else {
             return Err("unrelated external loan".into());
-        }
+        };
         let name = format!("BaLoan_{}_{kind}", self.program.types.external_name(method));
-        self.loan_operations.insert(LoanOperation {
+        let operation = LoanOperation {
             original_bound: crate::types::trait_name(tcx, tcx.parent(method)),
             name: name.clone(),
             receiver: type_param_name(p.name, p.index),
             host: self.ty(host)?,
             error: self.ty(error)?,
-        });
-        Ok(format!(
-            "{name}.run<BaProvider>({}, mut {})",
-            self.expr(receiver)?,
-            f.params[0].0
-        ))
+            storage: if owns_local {
+                Storage::Owned
+            } else {
+                Storage::Loan
+            },
+        };
+        let value = self.expr(receiver)?;
+        let call = if owns_local {
+            format!(
+                "{name}_owned<{}, {}, {}, BaProvider>({value}, move {loan})",
+                operation.receiver, operation.host, operation.error
+            )
+        } else {
+            format!("{name}.run<BaProvider>({value}, mut {loan})")
+        };
+        self.loan_operations.insert(operation);
+        Ok(call)
     }
 
     pub(super) fn state_method(
@@ -152,18 +348,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("unsupported state method signature".into());
         }
-        let (ty::Param(f), ty::Param(w)) = (site.type_at(0).kind(), site.type_at(1).kind()) else {
-            return Err("indirect state method parameters".into());
-        };
-        let receiver = type_param_name(f.name, f.index);
-        let writer = type_param_name(w.name, w.index);
+        let parameters = method_arguments(site).ok_or("indirect state method parameters")?;
         let default = self
             .program
             .functions
             .get(&Key::original(method))
             .ok_or("missing method default")?;
         let name = format!("BaMethod_{}", default.name);
-        let bound = format!("{name}<{receiver}, {writer}>");
+        let bound = format!("{name}<{parameters}>");
         let result = format!("std.Result<(), {}>", self.ty(error)?);
         let mut values = Vec::new();
         for (index, arg) in args.iter().enumerate() {
@@ -186,6 +378,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 values.push(format!("mut {}", self.expr(arg)?));
             } else if matches!(arg.kind, E::Lit(_))
+                || (self.check.expr_ty(arg).is_bool() && self.expr_local(arg).is_some())
                 || matches!(arg.kind, E::Binary(op, left, right) if op.node == hir::BinOpKind::Eq
                     && matches!(left.kind, E::Unary(UnOp::Deref, inner) if self.check.expr_ty(inner).is_ref()
                         && matches!(inner.kind,E::Path(_)))
@@ -212,9 +405,36 @@ impl<'tcx> Lower<'_, 'tcx> {
 
 // Split loans may only be forwarded with the same referent. Restrict these
 // edges to identical generic declarations so the witness remains in scope.
-pub(crate) fn propagate_state_methods<'tcx>(program: &mut Program<'tcx>, ids: &[Key<'tcx>]) {
+pub(crate) fn propagate_state_methods<'tcx>(
+    program: &mut Program<'tcx>,
+    ids: &[Key<'tcx>],
+    edges: &[(Key<'tcx>, Key<'tcx>, ty::GenericArgsRef<'tcx>)],
+) {
     loop {
         let mut changed = false;
+        for &(caller, callee, site) in edges {
+            let Some(args) = dispatch_arguments(program, callee, site) else {
+                continue;
+            };
+            let target = &program.functions[&callee];
+            if target.todo.is_some()
+                || !program.functions[&caller]
+                    .calls
+                    .iter()
+                    .any(|call| call.target == callee)
+            {
+                continue;
+            }
+            let methods = target
+                .state_methods
+                .values()
+                .map(|method| (format!("{}<{args}>", method.name), method.clone()))
+                .collect::<Vec<_>>();
+            let f = program.functions.get_mut(&caller).unwrap();
+            let old = f.state_methods.len();
+            f.state_methods.extend(methods);
+            changed |= old != f.state_methods.len();
+        }
         for &key in ids {
             let function = &program.functions[&key];
             if function.todo.is_some() || !(function.state_input || function.state_output) {
@@ -225,7 +445,9 @@ pub(crate) fn propagate_state_methods<'tcx>(program: &mut Program<'tcx>, ids: &[
             let mut required = Vec::new();
             for call in &function.calls {
                 let callee = &program.functions[&call.target];
-                methods.extend(callee.state_methods.clone());
+                if callee.state_input || callee.state_output {
+                    methods.extend(callee.state_methods.clone());
+                }
                 if callee.state_mut {
                     for declaration in &callee.generics {
                         if let Some((name, _)) = declaration.split_once(':')
@@ -277,6 +499,7 @@ pub(crate) fn emit_state_methods<'tcx>(
     let tcx = program.types.tcx;
     let mut emitted = HashSet::new();
     let mut external = HashSet::new();
+    let mut owned = HashSet::new();
     let mut available = HashMap::<DefId, HashSet<String>>::new();
     for key in ids {
         let f = &program.functions[key];
@@ -287,6 +510,19 @@ pub(crate) fn emit_state_methods<'tcx>(
             let name = &operation.name;
             if external.insert(name) {
                 definitions.push(format!("pub trait {name}<V, L, E> {{ fn run(value: V, mut loan: L) -> std.Result<(), E> }}"));
+            }
+            // A local containing immutable views is not a writable place in
+            // Blood. Move its final use to an owned parameter and reborrow
+            // there. The provider still only receives the exclusive loan.
+            if operation.storage == Storage::Owned && owned.insert(name) {
+                definitions.push(format!(
+                    "fn {name}_owned<V, L, E, P: {name}<V, L, E>>(value: V, move local: L) -> std.Result<(), E> {{\n    {name}.run<P>(value, mut local)\n}}"
+                ));
+            }
+            if operation.storage == Storage::Writeback && owned.insert(name) {
+                definitions.push(format!(
+                    "fn {name}_restore<V, L, E, P: {name}<V, L, E>>(value: V, move local: L) -> (L, std.Result<(), E>) {{\n    let result = {name}.run<P>(value, mut local)\n    (move local, move result)\n}}"
+                ));
             }
         }
         for method in f.state_methods.values() {

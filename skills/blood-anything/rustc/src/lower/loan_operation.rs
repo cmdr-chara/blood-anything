@@ -88,6 +88,42 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(arg)
     }
 
+    // An explicit reborrow of a mutable field of an exclusive parameter
+    // can be passed in place. Do not evaluate a base twice or discard an
+    // overloaded deref, a computed index, or an adjusted wrapper field.
+    fn projected_loan(&self, loan: &'tcx Expr<'tcx>, target: Ty<'tcx>) -> Option<(usize, String)> {
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, deref) = loan.kind else {
+            return None;
+        };
+        let E::Unary(UnOp::Deref, field) = deref.kind else {
+            return None;
+        };
+        let E::Field(base, name) = field.kind else {
+            return None;
+        };
+        let ty::Ref(_, owner, hir::Mutability::Mut) = *self.check.expr_ty(base).kind() else {
+            return None;
+        };
+        let types = &self.program.types;
+        if !types.is_partial_view(owner)
+            || types.exclusive_view_field(owner.ty_adt_def()?.did())? != name.name
+            || !matches!(self.check.expr_ty(field).kind(),
+                ty::Ref(_, inner, hir::Mutability::Mut) if *inner == target)
+            || !self.check.expr_adjustments(field).is_empty()
+            || !self.check.expr_adjustments(deref).is_empty()
+            || self
+                .check
+                .expr_adjustments(base)
+                .iter()
+                .any(|a| !matches!(a.kind, Adjust::Deref(DerefAdjustKind::Builtin)))
+        {
+            return None;
+        }
+        let slot = self.parameter_index(base)?;
+        let param = &self.program.functions[&self.key].params[slot].0;
+        Some((slot, format!("{param}.{}", ident(name))))
+    }
+
     pub(super) fn visitor_operation(
         &mut self,
         method: DefId,
@@ -127,9 +163,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         }
 
-        // Only forward the original mutable parameter, or the sole field
-        // of a transparent wrapper with no destructor. No computed places,
-        // overloaded derefs, aliases or user code at the loan boundary.
+        // Forward a parameter or its checked exclusive projection.
         let actual = site.get(input.index as usize)?.as_type()?;
         let (place, target) = match *actual.kind() {
             ty::Ref(_, inner, hir::Mutability::Mut) => {
@@ -149,14 +183,35 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let target = crate::types::loan_wrapper_inner(tcx, actual)?;
                 let place = if matches!(loan.kind, E::Call(..)) {
                     self.constructed_loan(loan, target)?
+                } else if let E::Struct(_, [field], hir::StructTailExpr::None) = loan.kind {
+                    if !matches!(
+                        field.expr.kind,
+                        E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, _)
+                    ) || self.check.expr_adjustments(field.expr).iter().any(|a| {
+                        !matches!(
+                            a.kind,
+                            Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+                        )
+                    }) {
+                        return None;
+                    }
+                    field.expr
                 } else {
                     loan
                 };
                 (place, target)
             }
         };
-        let slot = self.parameter_index(place)?;
         let types = &self.program.types;
+        let target_name = types.signature_type(target).ok()?;
+        let (slot, input_place) = if let Some(slot) = self.parameter_index(place) {
+            if function.params[slot].1 != target_name {
+                return None;
+            }
+            (slot, function.params[slot].0.clone())
+        } else {
+            self.projected_loan(place, target)?
+        };
         let data = target.ty_adt_def()?;
         if !data.did().is_local()
             || data.has_dtor(tcx)
@@ -170,12 +225,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             || !function.effects.mutable.contains(&slot)
             || tcx.erase_and_anonymize_regions(actual)
                 != tcx.erase_and_anonymize_regions(self.check.expr_ty(loan))
-            || function.params[slot].1 != types.signature_type(target).ok()?
         {
             return None;
         }
         let output = normalized_signature(tcx, self.key).ok()?.output();
-        let (value, error) = result_parts(tcx, output)?;
+        let (returned, error) = result_parts(tcx, output)?;
+        let result = self.check.expr_ty(call);
+        let (value, call_error) = result_parts(tcx, result)?;
+        let erase = |ty| tcx.erase_and_anonymize_regions(ty);
+        if erase(call_error) != erase(error)
+            || (erase(value) != erase(returned)
+                && !types
+                    .option_payload(returned)
+                    .is_some_and(|inner| erase(inner) == erase(value)))
+        {
+            return None;
+        }
         let ty::Alias(_, projection) = value.kind() else {
             return None;
         };
@@ -186,14 +251,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             || projection.args.type_at(0) != site.type_at(0)
             || error.has_non_region_param()
             || types.borrowed(error)
-            || tcx.erase_and_anonymize_regions(output)
-                != tcx.erase_and_anonymize_regions(self.check.expr_ty(call))
         {
             return None;
         }
         let channel = function.error.as_ref()?;
         let mut name = format!("BaLoan_{}_{}", function.name, tcx.item_name(method));
-        if matches!(loan.kind, E::Call(..)) {
+        if matches!(loan.kind, E::Call(..) | E::Struct(..)) {
             // Distinct wrapper types can have the same Blood referent
             // and result but select different Rust implementations.
             name.push_str(&format!("_{}", call.hir_id.local_id.as_u32()));
@@ -203,8 +266,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             receiver: type_param_name(param.name, param.index),
             bound: format!(
                 "{name}<{}, std.Result<{}, {}>>",
-                function.params[slot].1,
-                function.output,
+                target_name,
+                types.signature_type(value).ok()?,
                 types.signature_type(error).ok()?
             ),
             name: name.clone(),
@@ -220,7 +283,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.visitor_operations.push(operation);
         let invoke = format!(
             "{name}.invoke(move {}, mut {})",
-            function.params[visitor].0, function.params[slot].0
+            function.params[visitor].0, input_place
         );
         if capture {
             Some(invoke)

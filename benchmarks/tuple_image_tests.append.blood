@@ -10,6 +10,7 @@ fn rgba_tuple_blend_channel(bg: u8, fg: u8, bg_alpha: f32, fg_alpha: f32, alpha:
 }
 
 impl baport.BaTrait_images_generic_image_GenericImageView<Rgba<u8>> for TestImage {
+    fn pixel_CHANNEL_COUNT() -> u8 { 4u8 }
     fn dimensions(this: Self) -> (u32, u32) { (this.width, this.height) }
     fn width(this: Self) -> u32 { this.width }
     fn height(this: Self) -> u32 { this.height }

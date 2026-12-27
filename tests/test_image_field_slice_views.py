@@ -12,11 +12,90 @@ ROOT = Path(__file__).resolve().parents[1]
 CLI = [sys.executable, ROOT / "skills/blood-anything/scripts/ba.py", "translate", "--rustc"]
 IMAGE = os.environ.get("BA_IMAGE_CHECKOUT")
 
+ORDER_SOURCE = r"""
+use std::cmp::Ordering;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind { A, B, C }
+impl PartialOrd for Kind {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        match (*self, *other) {
+            (Kind::A, Kind::B) => Some(Ordering::Greater),
+            (Kind::B, Kind::A) => Some(Ordering::Less),
+            (Kind::A, Kind::A) | (Kind::B, Kind::B) | (Kind::C, Kind::C) => Some(Ordering::Equal),
+            _ => None,
+        }
+    }
+    fn lt(&self, other: &Self) -> bool { *self == Kind::C && *other == Kind::A }
+}
+pub fn comparisons(a: Kind, b: Kind) -> u32 {
+    (a < b) as u32 + 2*(a <= b) as u32 + 4*(a >= b) as u32 + 8*(a > b) as u32
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Axis(i32, u32);
+pub fn middle(x: i32, y: i32, z: i32) -> u32 {
+    let mut axes = [Axis(x, 7), Axis(y, 9), Axis(z, 2)];
+    axes.sort();
+    axes[1].1
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd)]
+pub struct Custom(i32);
+impl Ord for Custom {
+    fn cmp(&self, other: &Self) -> Ordering { other.0.cmp(&self.0) }
+}
+pub fn custom(values: &mut [Custom]) { values.sort(); }
+"""
+
+
+@unittest.skipUnless(shutil.which("blood") and shutil.which("rustup"), "requires Blood and rustup")
+class LayoutOrdering(unittest.TestCase):
+    def test_ordering_and_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "input.rs"
+            source.write_text(ORDER_SOURCE)
+            port = root / "port"
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            subprocess.run([*CLI, source, port, "--verify", "--edges", "--count", "128"],
+                           check=True, env=env, stdout=subprocess.DEVNULL)
+            report = json.loads((port / "translation.json").read_text())
+            self.assertIn("middle", report["verified_symbols"])
+            blocked = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
+            self.assertEqual(blocked["custom"], "sort of a non-scalar element")
+            source.write_text(ORDER_SOURCE + r"""
+fn main() {
+    use Kind::*;
+    for a in [A, B, C] {
+        for b in [A, B, C] {
+            println!("{}", comparisons(a, b));
+        }
+    }
+}
+""")
+            subprocess.run(["rustc", source, "-o", root / "oracle"], check=True)
+            results = subprocess.check_output([root / "oracle"], text=True).splitlines()
+            pairs = [(a, b) for a in "ABC" for b in "ABC"]
+            lines = ['namespace baport', 'test "override and default methods" {']
+            for (a, b), result in zip(pairs, results, strict=True):
+                lines.append(f"assert comparisons(.{a}, .{b}) == {result}u32")
+            lines.append("assert middle(1, 1, 1) == 7u32")
+            (port / "compare_test.blood").write_text("\n".join(lines + ["}"]))
+            result = subprocess.run(["blood", "test", "--engine", "native", "compare_test.blood"],
+                                    cwd=port, env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("executed=1 passed=1", result.stdout + result.stderr)
+
 ORACLE = r"""
-use image::{ColorType, FlatSamples, GrayImage, Luma};
-use image::flat::{Error, SampleLayout};
+use image::{ColorType, FlatSamples, GenericImage, GenericImageView, GrayImage, Luma};
+use image::flat::{Error, SampleLayout, NormalForm::*};
 
 fn main() {
+    let mut buffer = GrayImage::from_raw(2, 1, vec![7, 9]).unwrap();
+    let rect = image::math::Rect::from_xy_ranges(1..2, 0..1);
+    let mut crop = image::SubImage::new(&mut buffer, rect);
+    assert_eq!(crop.inner().width(), 2);
+    crop.inner_mut().as_mut()[0] = 52;
+    assert_eq!(crop.inner().as_raw(), &[52, 9]);
+    assert_eq!(buffer.as_raw(), &[52, 9]);
     let mut src = GrayImage::from_raw(2, 1, vec![7, 9]).unwrap();
     let view = src.as_flat_samples_mut();
     assert_eq!(view.layout.width, 2);
@@ -24,6 +103,12 @@ fn main() {
     view.samples[0] = 43;
     assert_eq!(src.as_flat_samples().samples[0], 43);
     assert_eq!(src.as_flat_samples().layout.height, 1);
+    assert_eq!(src.as_pixel_view().image_slice(), &[43, 9]);
+    src.as_pixel_view_mut().image_mut_slice()[1] = 77;
+    assert_eq!(src.as_raw(), &[43, 77]);
+    assert_eq!(src.to_pixel_view().unwrap().image_slice(), &[43, 77]);
+    src.to_pixel_view_mut().unwrap().image_mut_slice()[1] = 81;
+    assert_eq!(src.as_raw(), &[43, 81]);
     assert_eq!(image::DynamicImage::ImageLuma8(src).as_flat_samples_u8().unwrap().samples[0], 43);
     let mut src = GrayImage::from_raw(2, 1, vec![7, 9, 11]).unwrap();
     let pixels = src.subpixels_mut();
@@ -43,9 +128,12 @@ fn main() {
     assert_eq!(src.as_slice::<u8>()[0], 35);
     *src.get_mut_sample::<u8>(0, 1, 0).unwrap() = 64;
     assert_eq!(src.samples[1], 64);
+    assert_eq!(src.get_sample::<u8>(0, 1, 0), Some(&64));
+    assert_eq!(src.get_sample::<u8>(1, 1, 0), None);
     assert!(src.get_mut_sample::<u8>(1, 1, 0).is_none());
     src.layout.width = 3;
     assert!(src.get_mut_sample::<u8>(0, 2, 0).is_none());
+    assert_eq!(src.get_sample::<u8>(0, 2, 0), None);
     assert!(src.image_slice::<u8>().is_none());
     assert!(src.image_mut_slice::<u8>().is_none());
     assert!(matches!(src.as_view_with_mut_samples::<Luma<u8>>(), Err(Error::TooLarge)));
@@ -61,13 +149,56 @@ fn main() {
     let mut outer = src.as_view_with_mut_samples::<Luma<u8>>().unwrap();
     assert_eq!(outer.samples().len(), 2);
     assert_eq!(outer.image_mut_slice().len(), 1);
+    *outer.get_mut_sample(0, 0, 0).unwrap() = 15;
+    assert_eq!(outer.samples()[0], 15);
+    assert_eq!(outer.image_slice(), &[15]);
+    assert_eq!(outer.get_sample(0, 0, 0), Some(&15));
+    assert_eq!(outer.get_sample(0, 1, 0), None);
+    assert!(outer.get_mut_sample(0, 1, 0).is_none());
     outer.image_mut_slice()[0] = 17;
     assert_eq!(src.samples, [17, 13]);
     src.samples = vec![21, 23];
     let mut modified = src.as_view_mut::<Luma<u8>>().unwrap();
+    *modified.get_mut_sample(0, 0, 0).unwrap() = 27;
+    assert_eq!(modified.image_slice(), &[27]);
+    assert_eq!(modified.get_sample(0, 0, 0), Some(&27));
+    assert_eq!(modified.get_sample(1, 0, 0), None);
+    assert!(modified.get_mut_sample(1, 0, 0).is_none());
     modified.image_mut_slice()[0] = 29;
     assert_eq!(modified.image_slice(), &[29]);
     assert_eq!(src.samples[1], 23);
+
+    src.layout = SampleLayout::row_major_packed(1, 2, 1);
+    assert_eq!(src.as_view::<Luma<u8>>().unwrap().image_slice(), &[29, 23]);
+    src.as_view_mut::<Luma<u8>>().unwrap().image_mut_slice()[1] = 33;
+    assert_eq!(src.samples, [29, 33]);
+    let upgraded = src.as_view_with_mut_samples::<Luma<u8>>().unwrap().try_upgrade().unwrap();
+    assert_eq!(upgraded.image_slice(), &[29, 33]);
+    assert_eq!(src.clone().try_into_buffer::<Luma<u8>>().unwrap().as_raw(), &[29, 33]);
+    src.layout = SampleLayout::row_major_packed(1, 3, 1);
+    assert!(matches!(src.as_view::<Luma<u8>>(), Err(Error::TooLarge)));
+    assert!(matches!(src.as_view_mut::<Luma<u8>>(), Err(Error::TooLarge)));
+    assert!(matches!(src.clone().try_into_buffer::<Luma<u8>>(), Err((Error::TooLarge, _))));
+    src.layout = SampleLayout::row_major_packed(2, 3, 1);
+    assert!(matches!(src.as_view::<Luma<u8>>(), Err(Error::ChannelCountMismatch(2, 1))));
+    assert!(matches!(src.as_view_mut::<Luma<u8>>(), Err(Error::ChannelCountMismatch(2, 1))));
+    src.layout.width_stride = 1;
+    assert!(matches!(src.as_view_mut::<Luma<u8>>(), Err(Error::NormalFormRequired(PixelPacked))));
+    for (channels, channel_stride, width, width_stride, height, height_stride) in [
+        (3, 1, 2, 3, 4, 6), (3, 1, 2, 12, 4, 3), (2, 1, 4, 3, 3, 13),
+        (2, 12, 4, 1, 3, 4), (2, 1, 3, 1, 2, 2), (1, 1, 2, 1, 1, 2),
+        (1, 1, 0, 1, 3, 0), (1, 1, 2, usize::MAX, 1, 2),
+        (3, usize::MAX, 2, usize::MAX, 2, usize::MAX),
+        (2, 1, 2, usize::MAX-1, 2, usize::MAX),
+    ] {
+        src.layout = SampleLayout {channels, channel_stride, width, width_stride, height, height_stride};
+        print!("{channels} {channel_stride} {width} {width_stride} {height} {height_stride}");
+        print!(" {}", src.has_aliased_samples());
+        for form in [Unaliased, PixelPacked, ImagePacked, RowMajorPacked, ColumnMajorPacked] {
+            print!(" {}", src.is_normal(form));
+        }
+        println!();
+    }
 }
 """
 
@@ -91,6 +222,28 @@ impl BaTrait_traits_Pixel<u8> for Luma<u8> {
     fn to_luma_alpha(arg0: Luma<u8>) -> LumaA<u8> { LumaA<u8> { field0: [arg0.field0[0],255u8] } }
 }
 
+priv fn lendImage<T>(mut source: Vec<T>) -> SubImage<[T]> from { source } {
+    SubImage<[T]> { inner: SubImageInner<[T]> {
+        image: source[..1], xoffset: 1, yoffset: 0, xstride: 1, ystride: 1
+    } }
+}
+
+test "subimage reborrows the original image" {
+    let rgb = CicpRgb { primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }
+    let src: Vec<ImageBuffer<Luma<u8>, Vec<u8>>> = [
+        ImageBuffer<Luma<u8>, Vec<u8>> { width: 2, height: 1, _phantom: (), color: rgb, data: [7u8, 9u8] }
+    ]
+    let crop = lendImage<ImageBuffer<Luma<u8>, Vec<u8>>>(mut src)
+    let read = images__sub_image__SubImage_I__inner<ImageBuffer<Luma<u8>, Vec<u8>>>(crop)
+    assert read.len() == 1
+    assert read[0].width == 2
+    let write = images__sub_image__SubImage_I__inner_mut<ImageBuffer<Luma<u8>, Vec<u8>>>(mut crop)
+    write[0].data[0] = 52
+    assert images__sub_image__SubImage_I__inner<ImageBuffer<Luma<u8>, Vec<u8>>>(crop)[0].data[0] == 52
+    assert src[0].data[0] == 52
+    assert src[0].data[1] == 9
+}
+
 test "pixels lend with layout and color" {
     let rgb = CicpRgb { primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }
     let src = ImageBuffer<Luma<u8>, Vec<u8>> { width: 2, height: 1, _phantom: (), color: rgb, data: [7u8, 9u8] }
@@ -102,6 +255,18 @@ test "pixels lend with layout and color" {
     let read = images__buffer__ImageBuffer_P__Container__as_flat_samples<u8, Luma<u8>>(src)
     assert read.samples[0] == 43u8
     assert read.layout.height == 1
+    let view = images__buffer__ImageBuffer_P__Container__as_pixel_view<u8, Luma<u8>>(src)
+    assert view.inner.samples[0] == 43
+    let edit = images__buffer__ImageBuffer_P__Container__as_pixel_view_mut<u8, Luma<u8>>(mut src)
+    edit.inner.samples[1] = 77
+    assert src.data[1] == 77
+    if images__buffer__ImageBuffer_P__Container__to_pixel_view<u8, Luma<u8>>(src) is .Some(read_view) {
+        assert read_view.inner.samples[1] == 77
+    } else { assert false }
+    if images__buffer__ImageBuffer_P__Container__to_pixel_view_mut<u8, Luma<u8>>(mut src) is .Some(write_view) {
+        write_view.inner.samples[1] = 81
+    } else { assert false }
+    assert src.data[1] == 81
     let specialized = images__buffer__ImageBuffer_P__Container__as_flat_samples__color__Luma_u8__std__vec__Vec_u8_(src)
     assert specialized.samples[0] == 43u8
     let wrapped = DynamicImage.ImageLuma8 { field0: src }
@@ -126,11 +291,16 @@ test "lend image samples" {
         slot[0] = 64u8
     }
     assert src.samples[1] == 64u8
+    if images__flat__FlatSamples_Buffer__get_sample<u8>(src, 0, 1, 0) is .Some(value) {
+        assert value == 64
+    } else { assert false }
+    if images__flat__FlatSamples_Buffer__get_sample<u8>(src, 1, 1, 0) is .Some(bad) { assert false }
     if images__flat__FlatSamples_Buffer__get_mut_sample<u8>(mut src, 1u8, 1u32, 0u32) is .Some(bad) {
         bad[0] = 71u8
         assert false
     }
     src.layout.width = 3u32
+    if images__flat__FlatSamples_Buffer__get_sample<u8>(src, 0, 2, 0) is .Some(short) { assert false }
     if images__flat__FlatSamples_Buffer__get_mut_sample<u8>(mut src, 0u8, 2u32, 0u32) is .Some(short) {
         short[0] = 72u8
         assert false
@@ -183,6 +353,22 @@ test "subranges" {
     let layout = SampleLayout { channels: 1, channel_stride: 1, width: 1, width_stride: 1, height: 1, height_stride: 2 }
     let src = FlatSamples_2<Vec<u8>> { samples: [11u8, 13u8], layout: layout, color_hint: .Some(.L8) }
     let outer = View<Vec<u8>, Luma<u8>> { inner: src, phantom: () }
+    if images__flat__View_Buffer__P__get_mut_sample<u8, Luma<u8>>(mut outer, 0, 0, 0) is .Some(slot) {
+        slot[0] = 15
+    } else { assert false }
+    assert outer.inner.samples[0] == 15
+    let shared = images__flat__View_Buffer__P__image_slice<u8, Luma<u8>>(outer)
+    assert shared.len() == 1
+    assert shared[0] == 15
+    if images__flat__View_Buffer__P__get_sample<u8, Luma<u8>>(outer, 0, 0, 0) is .Some(sample) {
+        assert sample == 15
+    } else { assert false }
+    if images__flat__View_Buffer__P__get_sample<u8, Luma<u8>>(outer, 0, 1, 0) is .Some(bad) {
+        assert false
+    }
+    if images__flat__View_Buffer__P__get_mut_sample<u8, Luma<u8>>(mut outer, 0, 1, 0) is .Some(bad) {
+        assert false
+    }
     let sub = images__flat__View_Buffer__P__image_mut_slice<u8, Luma<u8>>(mut outer)
     assert sub.len() == 1
     sub[0] = 17
@@ -190,6 +376,19 @@ test "subranges" {
     assert outer.inner.samples[1] == 13
     let data = FlatSamples_2<Vec<u8>> { samples: [21u8, 23u8], layout: layout, color_hint: .None }
     let modified = ViewMut<Vec<u8>, Luma<u8>> { inner: data, phantom: () }
+    if images__flat__ViewMut_Buffer__P__get_mut_sample<u8, Luma<u8>>(mut modified, 0, 0, 0) is .Some(slot) {
+        slot[0] = 27
+    } else { assert false }
+    assert modified.inner.samples[0] == 27
+    if images__flat__ViewMut_Buffer__P__get_sample<u8, Luma<u8>>(modified, 0, 0, 0) is .Some(sample) {
+        assert sample == 27
+    } else { assert false }
+    if images__flat__ViewMut_Buffer__P__get_sample<u8, Luma<u8>>(modified, 1, 0, 0) is .Some(bad) {
+        assert false
+    }
+    if images__flat__ViewMut_Buffer__P__get_mut_sample<u8, Luma<u8>>(mut modified, 1, 0, 0) is .Some(bad) {
+        assert false
+    }
     let crop = images__flat__ViewMut_Buffer__P__image_mut_slice<u8, Luma<u8>>(mut modified)
     crop[0] = 29
     let read = images__flat__ViewMut_Buffer__P__image_slice<u8, Luma<u8>>(modified)
@@ -209,7 +408,81 @@ test "mutate pixels" {
     src.width = 0u32
     assert images__buffer__ImageBuffer_P__Container__subpixels_mut<u8, Luma<u8>>(mut src).len() == 0
 }
+
+test "normal form, channels, capacity and ownership" {
+    let layout = SampleLayout { channels: 1, channel_stride: 1, width: 2, width_stride: 1, height: 1, height_stride: 2 }
+    let src = FlatSamples_2<Vec<u8>> { samples: [29u8, 23u8], layout: layout, color_hint: .None }
+    if images__flat__FlatSamples_Buffer__as_view<u8, Luma<u8>>(src) is .Ok(shared) {
+        assert shared.inner.samples[0] == 29u8
+        assert shared.inner.samples[1] == 23u8
+    } else { assert false }
+    if images__flat__FlatSamples_Buffer__as_view_mut<u8, Luma<u8>>(mut src) is .Ok(view) {
+        view.inner.samples[1] = 33u8
+    } else { assert false }
+    assert src.samples[1] == 33u8
+    let owned = View<Vec<u8>, Luma<u8>> { inner: src.clone(), phantom: () }
+    if images__flat__View_Buffer__P__try_upgrade<Vec<u8>, Luma<u8>>(move owned) is .Ok(upgraded) {
+        assert upgraded.inner.samples[0] == 29u8
+        assert upgraded.inner.samples[1] == 33u8
+    } else { assert false }
+    let data = src.clone()
+    if images__flat__FlatSamples_Buffer__try_into_buffer<Vec<u8>, u8, Luma<u8>>(move data) is .Ok(buffer) {
+        assert buffer.data[0] == 29u8
+        assert buffer.data[1] == 33u8
+    } else { assert false }
+    src.layout.width = 3u32
+    src.layout.height_stride = 3u64
+    if images__flat__FlatSamples_Buffer__as_view<u8, Luma<u8>>(src) is .Err(tiny) {
+        assert tiny is .TooLarge
+    } else { assert false }
+    if images__flat__FlatSamples_Buffer__as_view_mut<u8, Luma<u8>>(mut src) is .Err(short) {
+        assert short is .TooLarge
+    } else { assert false }
+    let small = src.clone()
+    if images__flat__FlatSamples_Buffer__try_into_buffer<Vec<u8>, u8, Luma<u8>>(move small) is .Err(pair) {
+        let (error, original) = pair
+        assert error is .TooLarge
+        assert original.samples[1] == 33u8
+    } else { assert false }
+    src.layout.channels = 2u8
+    src.layout.width_stride = 2u64
+    src.layout.height_stride = 6u64
+    if images__flat__FlatSamples_Buffer__as_view<u8, Luma<u8>>(src) is .Err(channels) {
+        if channels is .ChannelCountMismatch { field0: a, field1: b } {
+            assert a == 2u8
+            assert b == 1u8
+        } else { assert false }
+    } else { assert false }
+    if images__flat__FlatSamples_Buffer__as_view_mut<u8, Luma<u8>>(mut src) is .Err(wrong) {
+        if wrong is .ChannelCountMismatch { field0: a, field1: b } {
+            assert a == 2u8
+            assert b == 1u8
+        } else { assert false }
+    } else { assert false }
+    src.layout.width_stride = 1u64
+    if images__flat__FlatSamples_Buffer__as_view_mut<u8, Luma<u8>>(mut src) is .Err(invalid) {
+        if invalid is .NormalFormRequired { field0: form } {
+            assert form is .PixelPacked
+        } else { assert false }
+    } else { assert false }
+}
 """
+
+
+def layout_checks(oracle):
+    fields = "channels channel_stride width width_stride height height_stride".split()
+    forms = "Unaliased PixelPacked ImagePacked RowMajorPacked ColumnMajorPacked".split()
+    lines = ['test "layout matrix from Rust" {']
+    for i, row in enumerate(oracle.splitlines()):
+        *values, alias, unaliased, pixel, image, major, column = row.split()
+        layout = ", ".join(f"{k}: {v}" for k, v in zip(fields, values, strict=True))
+        lines.append(f"let layout{i} = SampleLayout {{ {layout} }}")
+        lines.append(f"let src{i} = FlatSamples_2<Vec<u8>> {{ samples: [], layout: layout{i}, color_hint: .None }}")
+        lines.append(f"assert images__flat__FlatSamples_Buffer__has_aliased_samples<Vec<u8>>(src{i}) == {alias}")
+        for form, expected in zip(forms, [unaliased, pixel, image, major, column], strict=True):
+            lines.append(f"assert images__flat__SampleLayout_is_normal(layout{i}, .{form}) == {expected}")
+            lines.append(f"assert images__flat__FlatSamples_Buffer__is_normal<Vec<u8>>(src{i}, .{form}) == {expected}")
+    return "\n".join(lines + ["}"])
 
 
 @unittest.skipUnless(IMAGE and shutil.which("blood") and shutil.which("cargo"),
@@ -226,15 +499,25 @@ class ImageFieldSliceViews(unittest.TestCase):
                 '[dependencies]\nimage = { path = ' + json.dumps(str(image)) +
                 ', default-features = false }\n'
             )
-            subprocess.run(["cargo", "run", "--quiet"], cwd=root, check=True)
+            oracle = subprocess.check_output(["cargo", "run", "--quiet"], cwd=root, text=True)
+            self.assertEqual(len(oracle.splitlines()), 10)
             port = root / "port"
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             subprocess.run([*CLI, image / "Cargo.toml", port], check=True, env=env,
                            stdout=subprocess.DEVNULL)
             check = subprocess.check_output(["blood", "check", "--json", "--all-errors"], cwd=port)
             self.assertTrue(json.loads(check)["ok"])
-            (port / "views_test.blood").write_text(NATIVE)
+            direct = port / "views_test.blood"
+            direct.write_text(NATIVE + layout_checks(oracle))
             result = subprocess.run(["blood", "test", "--engine", "native", "views_test.blood"],
                                     cwd=port, env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("executed=6 passed=6", result.stdout + result.stderr)
+            self.assertIn("executed=9 passed=9", result.stdout + result.stderr)
+            direct.write_text(NATIVE.replace("view.inner.samples[1] = 33u8", """
+                let second = images__flat__FlatSamples_Buffer__as_mut_slice<u8>(mut src)
+                view.inner.samples[1] = second[0]
+            """))
+            conflict = subprocess.run(["blood", "test", "--engine", "native", direct.name],
+                                      cwd=port, env=env, text=True, capture_output=True)
+            self.assertNotEqual(conflict.returncode, 0)
+            self.assertIn("live_view", conflict.stdout + conflict.stderr)

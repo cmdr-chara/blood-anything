@@ -372,6 +372,8 @@ impl BaTrait_serde_de_Visitor<u64> for SeqProbe {
     fn visit_newtype_struct__value__Value(move arg0: Self, arg1: Value) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected newtype")) }
     fn visit_newtype_struct_value__Value(move arg0: Self, move arg1: Value) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected newtype")) }
     fn visit_newtype_struct_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected newtype")) }
+    fn visit_enum_value__de__EnumDeserializer(move arg0: Self, move arg1: EnumDeserializer) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected enum")) }
+    fn visit_enum_value__de__EnumRefDeserializer____(move arg0: Self, move arg1: EnumRefDeserializer) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected enum")) }
     fn visit_enum_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected enum")) }
 }
 @derive(Copy)
@@ -420,6 +422,12 @@ impl BaTrait_serde_de_Visitor<u64> for WitnessProbe {
     fn visit_newtype_struct__value__Value(move arg0: Self, arg1: Value) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(3000 + probe_code(arg1)) }
     fn visit_newtype_struct_value__Value(move arg0: Self, move arg1: Value) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(3000 + probe_code(arg1)) }
     fn visit_newtype_struct_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(3003 + baCowStrRead(arg1.key).len()) }
+    fn visit_enum_value__de__EnumDeserializer(move arg0: Self, move arg1: EnumDeserializer) -> std.Result<u64, Error> {
+        match (try value__de__EnumDeserializer_variant_seed<u64, WitnessLength>(move arg1, WitnessLength { })) { .Ok(pair) => std.Result<u64, Error>.Ok(4000 + pair.0), .Err(e) => std.Result<u64, Error>.Err(e.value) }
+    }
+    fn visit_enum_value__de__EnumRefDeserializer____(move arg0: Self, move arg1: EnumRefDeserializer) -> std.Result<u64, Error> {
+        match (try value__de__EnumRefDeserializer__de__variant_seed<u64, WitnessLength>(move arg1, WitnessLength { })) { .Ok(pair) => std.Result<u64, Error>.Ok(4000 + pair.0), .Err(e) => std.Result<u64, Error>.Err(e.value) }
+    }
     fn visit_enum_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<u64, Error> {
         match (try value__de__BorrowedCowStrDeserializer__de__variant_seed<u64, WitnessLength>(move arg1, WitnessLength { })) { .Ok(pair) => std.Result<u64, Error>.Ok(4000 + pair.0), .Err(e) => std.Result<u64, Error>.Err(e.value) }
     }

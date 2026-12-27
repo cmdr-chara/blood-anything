@@ -11,6 +11,12 @@ ROOT = Path(__file__).resolve().parents[1]
 CLI = [sys.executable, ROOT / "skills/blood-anything/scripts/ba.py", "translate", "--rustc"]
 
 SOURCE = r"""
+pub trait Input {}
+pub struct State<T, U>(T, U);
+impl<T, U> State<T, U> {
+    // The trait object's lifetime is bound by the method signature.
+    pub fn input(&self) -> Option<&dyn Input> { None }
+}
 pub struct Rows<B> { pub data: B, pub length: u32 }
 impl<B> Rows<B> {
     pub fn read<T>(&self) -> Rows<&[T]> where B: AsRef<[T]> {
@@ -23,6 +29,9 @@ impl<B> Rows<B> {
     pub fn slice_mut<T>(&mut self) -> &mut [T] where B: AsMut<[T]> { self.data.as_mut() }
     pub fn limit(&self) -> Option<usize> {
         if self.length > 10 { None } else { Some(self.length as usize) }
+    }
+    pub fn at_limit<T>(&self) -> Option<&T> where B: AsRef<[T]> {
+        self.limit().and_then(|index| self.data.as_ref().get(index))
     }
     pub fn prefix<T>(&self) -> Option<&[T]> where B: AsRef<[T]> {
         let n = self.limit()?;
@@ -46,6 +55,13 @@ impl<B> Rows<B> {
             None => None,
         }
     }
+}
+pub fn probe(rows: &Rows<Vec<u8>>) -> u8 {
+    if let Some(value) = rows.at_limit() { *value } else { 0 }
+}
+pub fn probe_at(pos: u8) -> u8 {
+    let rows = Rows { data: vec![2, 3, 5], length: pos as u32 };
+    probe(&rows)
 }
 pub fn run(rows: &mut Rows<Vec<u32>>, x: u32) -> u32 {
     let r = rows.lend();
@@ -109,6 +125,11 @@ impl Unit for u32 { type Elem = u8; const LIMIT: u32 = 10; }
 pub struct Layer<B, P> { inner: Rows<B>, marker: std::marker::PhantomData<P> }
 impl<B, P: Unit> Layer<B, P> {
     pub fn size(&self) -> usize { self.inner.length as usize }
+    pub fn at(&mut self, pos: usize) -> Option<&mut P::Elem> where B: AsMut<[P::Elem]> {
+        if pos >= self.size() { return None; }
+        let index = pos + 1;
+        self.inner.data.as_mut().get_mut(index)
+    }
     pub fn cut(&mut self) -> &mut [P::Elem] where B: AsMut<[P::Elem]> {
         let len = self.size();
         &mut self.inner.data.as_mut()[..len]
@@ -116,6 +137,39 @@ impl<B, P: Unit> Layer<B, P> {
     pub fn scan(&self) -> &[P::Elem] where B: AsRef<[P::Elem]> {
         &self.inner.data.as_ref()[..self.size()]
     }
+    pub fn storage(&self) -> &B { &self.inner.data }
+    pub fn head(&self) -> &[P::Elem] where B: AsRef<[P::Elem]> {
+        &self.storage().as_ref()[..self.size()]
+    }
+    pub fn item(&self, index: usize) -> Option<&P::Elem> where B: AsRef<[P::Elem]> {
+        if index >= self.size() { return None; }
+        self.storage().as_ref().get(index)
+    }
+    pub fn guarded_storage(&self) -> &B {
+        assert!(self.inner.length != 0);
+        &self.inner.data
+    }
+    pub fn guarded(&self) -> &[P::Elem] where B: AsRef<[P::Elem]> {
+        &self.guarded_storage().as_ref()[..self.size()]
+    }
+}
+pub fn held(layer: &Layer<Vec<u8>, u32>, index: u8) -> u8 {
+    if let Some(item) = layer.item(index as usize) { return *item; }
+    layer.head()[0]
+}
+pub fn read_item(index: u8) -> u8 {
+    let inner = Rows { data: vec![11u8, 23], length: 2 };
+    let layer = Layer { inner, marker: std::marker::PhantomData };
+    held(&layer, index)
+}
+pub fn patch(layer: &mut Layer<Vec<u8>, u32>, x: u8, pos: usize) -> u8 {
+    if let Some(slot) = layer.at(pos) { *slot = x; }
+    layer.inner.data[1]
+}
+pub fn indexed(x: u8, pos: u8) -> u8 {
+    let inner = Rows { data: vec![11u8, 23], length: 2 };
+    let mut layer = Layer { inner, marker: std::marker::PhantomData };
+    patch(&mut layer, x, pos as usize)
 }
 pub fn trim(layer: &mut Layer<Vec<u8>, u32>, x: u8) -> usize {
     let part = layer.cut();
@@ -152,8 +206,8 @@ pub fn nested(n: u32) -> u32 {
     let size = modify(&mut rows, 15);
     size * 100 + rows.data[0] as u32
 }
-pub struct Frame<P: Unit, B> { items: B, count: u32, marker: std::marker::PhantomData<P> }
-impl<P: Unit, B: Deref<Target = [P::Elem]>> Frame<P, B> {
+pub struct Frame<P: Format, B> { items: B, count: u32, marker: std::marker::PhantomData<P> }
+impl<P: Format, B: Deref<Target = [P::Elem]>> Frame<P, B> {
     fn amount(count: u32) -> Option<usize> {
         if count > 10 { None } else { Some(count as usize) }
     }
@@ -169,6 +223,42 @@ impl<P: Unit, B: Deref<Target = [P::Elem]>> Frame<P, B> {
         let length = self.advance();
         Rows { data: self.items.as_mut(), length }
     }
+    pub fn projected(&mut self) -> Layer<&mut [P::Elem], P> where B: DerefMut {
+        self.project().validate_mut().expect("invalid count")
+    }
+    pub fn optional(&mut self) -> Option<Layer<&mut [P::Elem], P>> where B: DerefMut {
+        Some(self.projected())
+    }
+}
+impl<B> Rows<B> {
+    pub fn validate_mut<P: Format>(mut self) -> Result<Layer<B, P>, u32>
+    where B: AsMut<[P::Elem]> {
+        if self.data.as_mut().len() < self.length as usize { return Err(2); }
+        Ok(Layer {
+            inner: Rows { data: self.data, length: self.length },
+            marker: std::marker::PhantomData,
+        })
+    }
+}
+pub fn chain(src: &mut Frame<u32, Vec<u8>>, x: u8) -> u32 {
+    let result = src.projected();
+    result.inner.data[0] = x;
+    result.inner.length
+}
+pub fn chained(x: u8) -> u32 {
+    let mut src = Frame { items: vec![2u8, 3], count: 0, marker: std::marker::PhantomData };
+    let length = chain(&mut src, x);
+    1000 * src.count + 500 * length + src.items[0] as u32
+}
+pub fn optional_write(src: &mut Frame<u32, Vec<u8>>, x: u8) -> u32 {
+    if let Some(view) = src.optional() {
+        view.inner.data[1] = x;
+    }
+    1000 * src.count + src.items[1] as u32
+}
+pub fn optional_call(x: u8) -> u32 {
+    let mut src = Frame { items: vec![2u8, 3], count: 0, marker: std::marker::PhantomData };
+    optional_write(&mut src, x)
 }
 pub fn write(src: &mut Frame<u32, Vec<u8>>, x: u8) -> u32 {
     let r = src.project();
@@ -186,6 +276,30 @@ impl<B: Restricted> Rows<B> {
     pub fn restricted<T>(&mut self) -> Rows<&mut [T]> where B: AsMut<[T]> {
         Rows { data: self.data.as_mut(), length: self.length }
     }
+}
+
+pub trait Format: Copy { type Elem: Copy; fn limit() -> u32; }
+impl Format for u32 { type Elem = u8; fn limit() -> u32 { 10 } }
+impl<B> Rows<B> {
+    pub fn lend_read<P: Format>(&self) -> Result<Layer<&[P::Elem], P>, u32>
+    where B: AsRef<[P::Elem]> {
+        Rows { data: self.data.as_ref(), length: self.length }.validate()
+    }
+    pub fn validate<P: Format>(self) -> Result<Layer<B, P>, u32>
+    where B: AsRef<[P::Elem]> {
+        if self.length > P::limit() { return Err(1); }
+        if self.data.as_ref().len() < self.length as usize { return Err(2); }
+        Ok(Layer { inner: self, marker: std::marker::PhantomData })
+    }
+}
+pub fn inspect(rows: &Rows<Vec<u8>>) -> u32 {
+    if let Ok(layer) = rows.lend_read::<u32>() {
+        return layer.inner.data[0] as u32;
+    }
+    42
+}
+pub fn reading(n: u32) -> u32 {
+    inspect(&Rows { data: vec![7u8, 8], length: n })
 }
 """
 
@@ -272,7 +386,43 @@ test "views keep the original storage" {
     assert write(mut src, 66) == 4
     assert src.items[0] == 66
     assert src.count == 4
+    src.count = 0
+    let a = Frame_P__B__projected<u8, u32>(mut src)
+    a.inner.data[0] = 21
+    assert src.items[0] == 21
+    assert src.count == 1
+    let b = Frame_P__B__projected__u32_std__vec__Vec_u8_(mut src)
+    b.inner.data[0] = 23
+    assert src.items[0] == 23
+    assert src.count == 2
+    src.count = 0
+    assert chain(mut src, 42) == 1
+    assert src.items[0] == 42
+    assert chained(9) == 1509
+    src.count = 0
+    if Frame_P__B__optional<u8, u32>(mut src) is .Some(view) {
+        view.inner.data[1] = 33
+    } else { assert false }
+    assert src.items[1] == 33
+    if Frame_P__B__optional__u32_std__vec__Vec_u8_(mut src) is .Some(view) {
+        view.inner.data[1] = 35
+    } else { assert false }
+    assert src.items[1] == 35
+    assert src.count == 2
+    src.count = 0
+    assert optional_write(mut src, 37) == 1037
+    assert optional_call(41) == 1041
     let storage = Rows<Vec<u8>> { data: [9u8, 11u8], length: 1 }
+    if Rows_B__at_limit<u8>(storage) is .Some(value) {
+        assert value == 11
+    } else { assert false }
+    if Rows_B__at_limit__std__vec__Vec_u8__u8(storage) is .Some(value) {
+        assert value == 11
+    } else { assert false }
+    assert probe(storage) == 11
+    assert probe_at(2) == 5
+    assert probe_at(3) == 0
+    assert probe_at(11) == 0
     if Rows_B__checked<u8, u32>(mut storage) is .Ok(layer) {
         assert layer.inner.length == 1
         assert layer.inner.data.len() == 2
@@ -285,11 +435,28 @@ test "views keep the original storage" {
     assert storage.data[1] == 23
     assert modify(mut storage, 25u8) == 1
     assert storage.data[0] == 25
+    if Rows_B__lend_read<u8, u32>(storage) is .Ok(shared) {
+        assert shared.inner.data[0] == 25u8
+    } else { assert false }
+    if Rows_B__lend_read__std__vec__Vec_u8__u32(storage) is .Ok(concrete) {
+        assert concrete.inner.data[1] == 23u8
+    } else { assert false }
+    assert inspect(storage) == 25u32
+    let shared_input = Rows<[u8]> { data: storage.data[..], length: 1 }
+    if Rows_B__validate<u8, u32>(move shared_input) is .Ok(accepted) {
+        assert accepted.inner.data[0] == 25u8
+    } else { assert false }
     storage.length = 3
+    if Rows_B__lend_read<u8, u32>(storage) is .Err(short_read) {
+        assert short_read == 2u32
+    } else { assert false }
     if Rows_B__checked<u8, u32>(mut storage) is .Err(short_error) {
         assert short_error == 2
     } else { assert false }
     storage.length = 11
+    if Rows_B__lend_read__std__vec__Vec_u8__u32(storage) is .Err(invalid) {
+        assert invalid == 1u32
+    } else { assert false }
     if Rows_B__checked__std__vec__Vec_u8__u32(mut storage) is .Err(limit_error) {
         assert limit_error == 1
     } else { assert false }
@@ -307,6 +474,47 @@ test "views keep the original storage" {
     assert trim(mut outer, 17) == 1
     assert outer.inner.data[0] == 17
     assert outer.inner.data[1] == 8
+    assert Layer_B__P__head<u8, u32>(outer).len() == 1
+    assert Layer_B__P__head__std__vec__Vec_u8__u32(outer)[0] == 17
+    if Layer_B__P__item<u8, u32>(outer, 0) is .Some(item) {
+        assert item == 17
+    } else { assert false }
+    if Layer_B__P__item__std__vec__Vec_u8__u32(outer, 1) is .Some(bad) { assert false }
+    assert held(outer, 1) == 17
+    assert read_item(1) == 23
+    assert read_item(2) == 11
+    if Layer_B__P__at<u8, u32>(mut outer, 0) is .Some(slot) {
+        slot[0] = 29
+    } else { assert false }
+    assert outer.inner.data[1] == 29
+    if Layer_B__P__at__std__vec__Vec_u8__u32(mut outer, 0) is .Some(slot) {
+        slot[0] = 31
+    } else { assert false }
+    assert outer.inner.data[1] == 31
+    assert patch(mut outer, 37, 0) == 37
+    assert indexed(41, 0) == 41
+    assert indexed(41, 1) == 23
+    assert indexed(41, 2) == 23
+}
+"""
+
+CHAIN_CONFLICT = r"""namespace baport
+test "a validated view precludes a new loan" {
+    let frame = Frame<u32, Vec<u8>> { items: [1u8, 2u8], count: 0, marker: () }
+    let view = Frame_P__B__projected<u8, u32>(mut frame)
+    let other = Frame_P__B__project<u8, u32>(mut frame)
+    view.inner.data[0] = 7
+    other.data[1] = 9
+}
+"""
+
+SHARED_CONFLICT = r"""namespace baport
+test "shared view through move blocks writes" {
+    let rows = Rows<Vec<u8>> { data: [1u8, 2u8], length: 2 }
+    if Rows_B__lend_read<u8, u32>(rows) is .Ok(view) {
+        rows.data[0] = 3u8
+        assert view.inner.data[0] == 1u8
+    }
 }
 """
 
@@ -359,18 +567,23 @@ class FieldSliceViews(unittest.TestCase):
             subprocess.run([*CLI, source, port, "--verify", "--edges", "--count", "128"],
                            check=True, env=env, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
-            self.assertEqual({"compare", "update", "bounded", "nested", "cropped"},
-                             set(report["verified_symbols"]))
+            self.assertEqual({
+                "compare", "update", "bounded", "nested", "cropped", "reading", "indexed",
+                "chained", "optional_call", "read_item", "probe_at",
+            }, set(report["verified_symbols"]))
             blocked = {f["name"]: f["todo"] for f in report["functions"] if f["todo"]}
             self.assertEqual(blocked, {
                 "opaque": "unproven slice container",
                 "indirect": "unproven slice container",
                 "unknown": "unproven slice container",
                 "Rows_B__restricted": "escaping borrow",
+                "Layer_B__P__guarded": "generic trait operation argument",
             })
             generated = "\n".join(path.read_text() for path in port.glob("*.blood"))
+            self.assertIn("State_T__U__input<T, U>", generated)
             self.assertIn("Rows_B__lend<T>(mut this: Rows<Vec<T>>) -> Rows<[T]> from { this }", generated)
             self.assertIn("Rows_B__slice<T>(this: Rows<Vec<T>>) -> [T] from { this }", generated)
+            self.assertIn("Rows_B__at_limit<T: Copy>(this: Rows<Vec<T>>) -> Option<T> from { this }", generated)
             self.assertIn("Rows_B__cell<T>(mut this: Rows<Vec<T>>, pos: u64) -> Option<[T]> from { this }", generated)
             self.assertNotIn("this.data.clone()", generated)
             self.assertNotIn(".to_vec()", generated)
@@ -388,6 +601,12 @@ class FieldSliceViews(unittest.TestCase):
             oracle = root / "oracle.rs"
             oracle.write_text(SOURCE + r"""
 fn main() {
+    let mut src = Frame::<u32, _> { items: vec![1u8, 2], count: 2, marker: std::marker::PhantomData };
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = src.projected();
+    }));
+    assert!(failed.is_err());
+    assert_eq!(src.count, 3);
     for count in [0, 1, 3, 11] {
         let result = std::panic::catch_unwind(|| {
             let mut src = Frame { items: vec![1u8, 2], count, marker: std::marker::PhantomData };
@@ -403,6 +622,20 @@ fn main() {
 """)
             subprocess.run(["rustc", "--edition=2024", oracle, "-o", root / "check"], check=True)
             subprocess.run([root / "check"], check=True, stderr=subprocess.PIPE)
+            oracle.write_text(SOURCE + r"""
+fn main() {
+    let mut rows = Rows { data: vec![1u8, 2], length: 2 };
+    if let Ok(view) = rows.lend_read::<u32>() {
+        let other = rows.slice_mut::<u8>();
+        other[0] = 3;
+        assert_eq!(view.inner.data[0], 1);
+    }
+}
+""")
+            rejected = subprocess.run(["rustc", "--edition=2024", oracle, "-o", root / "check"],
+                                      text=True, capture_output=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("E0502", rejected.stderr)
             for count, reason in [(3, "bounds_check"), (11, "assertion_failed")]:
                 direct.write_text(f"""namespace baport
 test "invalid length" {{
@@ -416,7 +649,18 @@ test "invalid length" {{
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(f"blood trap: {reason} in baport:baport.Frame_P__B__clip", result.stdout)
 
-            for conflict in (CONFLICT, OPTION_CONFLICT, RESULT_CONFLICT):
+            direct.write_text("""namespace baport
+test "invalid view" {
+    let src = Frame<u32, Vec<u8>> { items: [1u8, 2u8], count: 2, marker: () }
+    let view = Frame_P__B__projected<u8, u32>(mut src)
+    assert view.inner.length == 3
+}
+""")
+            result = subprocess.run(command, cwd=port, env=env, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("blood trap: assertion_failed in baport:baport.Frame_P__B__projected", result.stdout)
+            for conflict in (CONFLICT, OPTION_CONFLICT, RESULT_CONFLICT, SHARED_CONFLICT, CHAIN_CONFLICT):
                 direct.write_text(conflict)
                 result = subprocess.run(command, cwd=port, env=env, text=True,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
