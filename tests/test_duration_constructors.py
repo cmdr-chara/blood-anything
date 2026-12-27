@@ -26,6 +26,10 @@ pub fn generic_duration<T: Copy>(value: T, nanos: u64) -> (T, Duration) {
     (value, Duration::from_nanos(nanos))
 }
 pub fn caller(nanos: u64) -> (u8, Duration) { generic_duration(7u8, nanos) }
+pub fn effectful(count: &mut u64, x: u64) -> (Duration, u64) {
+    let duration = Duration::from_nanos({ *count += 1; x });
+    (duration, *count)
+}
 '''
 
 ORACLE_MAIN = r'''
@@ -44,6 +48,9 @@ fn main() {
         let nested = caller(v);
         println!("caller {v} {} {}", nested.1.as_secs(), nested.1.subsec_nanos());
     }
+    let mut count = 10u64;
+    let effect = effectful(&mut count, 1_234_567_890);
+    println!("effect 1234567890 {} {} {}", effect.0.as_secs(), effect.0.subsec_nanos(), effect.1);
 }
 '''
 
@@ -89,7 +96,7 @@ class DurationConstructors(unittest.TestCase):
             )
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
             rows = subprocess.check_output([binary], text=True).splitlines()
-            self.assertEqual(len(rows), 60)
+            self.assertEqual(len(rows), 61)
 
             port = root / "port"
             translated = subprocess.run([*CLI, source, port], capture_output=True, text=True)
@@ -100,7 +107,8 @@ class DurationConstructors(unittest.TestCase):
 
             lines = ["namespace baport", "", 'test "duration constructors" {']
             for row in rows:
-                kind, value, secs, nanos = row.split()
+                parts = row.split()
+                kind, value, secs, nanos = parts[:4]
                 expected = f"BaDuration {{ secs: {secs}u64, nanos: {nanos}u32 }}"
                 if kind in {"secs", "millis", "micros", "nanos"}:
                     function = "seconds" if kind == "secs" else kind
@@ -109,10 +117,19 @@ class DurationConstructors(unittest.TestCase):
                     lines.append(f"    let direct{value} = generic_duration<u8>(7u8, {value}u64)")
                     lines.append(f"    assert direct{value}.0 == 7u8")
                     lines.append(f"    assert direct{value}.1 == {expected}")
+                    lines.append(f"    let concrete{value} = generic_duration__u8(7u8, {value}u64)")
+                    lines.append(f"    assert concrete{value}.0 == 7u8")
+                    lines.append(f"    assert concrete{value}.1 == {expected}")
                 elif kind == "caller":
                     lines.append(f"    let nested{value} = caller({value}u64)")
                     lines.append(f"    assert nested{value}.0 == 7u8")
                     lines.append(f"    assert nested{value}.1 == {expected}")
+                elif kind == "effect":
+                    lines.append("    let effect_count = 10u64")
+                    lines.append(f"    let effected = effectful(mut effect_count, {value}u64)")
+                    lines.append(f"    assert effected.0 == {expected}")
+                    lines.append(f"    assert effected.1 == {parts[4] if len(parts) > 4 else '11'}u64")
+                    lines.append("    assert effect_count == 11u64")
             lines.append("}")
             (port / "duration_constructors_test.blood").write_text("\n".join(lines) + "\n")
 
@@ -133,7 +150,7 @@ class DurationConstructors(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout + native.stderr)
+            self.assertIn("ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout + native.stderr)
 
     def test_same_named_local_constructor_keeps_rust_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -215,4 +232,4 @@ fn main() {{
                 text=True,
             )
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout + native.stderr)
+            self.assertIn("ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout + native.stderr)
