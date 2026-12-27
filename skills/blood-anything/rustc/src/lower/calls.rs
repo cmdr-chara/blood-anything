@@ -15879,7 +15879,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let base = tcx.type_of(imp).skip_binder();
                 base.ty_adt_def() == ty.ty_adt_def()
             });
-            if inherent && matches!(name, "insert" | "remove") && args.len() == 1 {
+            if inherent && matches!(name, "insert" | "remove" | "contains") && args.len() == 1 {
                 return self.edit_tree_set(receiver, ty, name, args);
             }
         }
@@ -17044,6 +17044,7 @@ impl<'tcx> Lower<'_, 'tcx> {
 }}"
                 ));
             }
+            "contains" => lines.push(format!("!({missing})")),
             _ => unreachable!(),
         }
         Ok(block(&lines))

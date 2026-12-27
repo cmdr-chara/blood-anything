@@ -1599,7 +1599,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         let owner = self.tcx.trait_of_assoc(method);
                         let set_edit = self.tcx.is_diagnostic_item(
                             rustc_span::Symbol::intern("BTreeSet"), def.did(),
-                        ) && owner.is_none() && matches!(name.as_str(), "insert" | "remove");
+                        ) && owner.is_none() && matches!(name.as_str(), "insert" | "remove" | "contains");
                         let map_cursor = self.tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did())
                             && match name.as_str() {
                                 "iter" | "keys" | "values" | "into_values" | "insert" | "remove"
