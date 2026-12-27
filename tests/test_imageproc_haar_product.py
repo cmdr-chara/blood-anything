@@ -40,6 +40,24 @@ FEATURE_SIZE_SOURCE = '''fn feature_size(feature_type: HaarFeatureType, block_si
     )
 }'''
 
+
+ENUMERATE_FEATURES_SOURCE = '''pub fn enumerate_haar_features(frame_width: u8, frame_height: u8) -> Vec<HaarFeature> {
+    let frame_size = Size::new(frame_width, frame_height);
+
+    let feature_types = [
+        HaarFeatureType::TwoRegionHorizontal,
+        HaarFeatureType::ThreeRegionHorizontal,
+        HaarFeatureType::TwoRegionVertical,
+        HaarFeatureType::ThreeRegionVertical,
+        HaarFeatureType::FourRegion,
+    ];
+
+    feature_types
+        .into_iter()
+        .flat_map(|feature_type| haar_features_of_type(feature_type, frame_size))
+        .collect()
+}'''
+
 HAAR_FEATURES_SOURCE = '''fn haar_features_of_type(
     feature_type: HaarFeatureType,
     frame_size: Size<Pixels>,
@@ -155,6 +173,7 @@ class ImageprocHaarProduct(unittest.TestCase):
             FEATURE_POSITIONS_SOURCE,
             FEATURE_SIZE_SOURCE,
             HAAR_FEATURES_SOURCE,
+            ENUMERATE_FEATURES_SOURCE,
         ]:
             self.assertIn(source, haar)
 
@@ -167,7 +186,7 @@ class ImageprocHaarProduct(unittest.TestCase):
             self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["block_sizes", "feature_positions", "haar_features_of_type"]:
+            for name in ["block_sizes", "feature_positions", "haar_features_of_type", "enumerate_haar_features"]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
             self.assertIsNone(items["morphology__Mask_square"]["todo"], items["morphology__Mask_square"]["todo"])
 
@@ -187,6 +206,8 @@ class ImageprocHaarProduct(unittest.TestCase):
                 + FEATURE_SIZE_SOURCE
                 + "\n\n"
                 + HAAR_FEATURES_SOURCE
+                + "\n\n"
+                + ENUMERATE_FEATURES_SOURCE
                 + r'''
 
 fn size_expr(kind: &str, width: u8, height: u8) -> String {
@@ -268,6 +289,30 @@ fn main() {
             println!("      assert hf{case}[{index}].block_size.height == {}u8", value.block_size.height);
         }
         println!("    }}");
+    }
+    for (case, width, height) in [(0u8, 2u8, 2u8), (1u8, 3u8, 2u8), (2u8, 4u8, 3u8)] {
+        let values = enumerate_haar_features(width, height);
+        println!("    let enum{case} = enumerate_haar_features({width}u8, {height}u8)");
+        println!("    assert enum{case}.len() == {}", values.len());
+        let mut indexes: Vec<usize> = (0..values.len().min(8)).collect();
+        for extra in [values.len() / 2, values.len().saturating_sub(1)] {
+            if extra < values.len() && !indexes.contains(&extra) {
+                indexes.push(extra);
+            }
+        }
+        for index in indexes {
+            let value = values[index];
+            println!("      assert enum{case}[{index}].left == {}u8", value.left);
+            println!("      assert enum{case}[{index}].top == {}u8", value.top);
+            println!("      assert enum{case}[{index}].block_size.width == {}u8", value.block_size.width);
+            println!("      assert enum{case}[{index}].block_size.height == {}u8", value.block_size.height);
+            let positive = matches!(value.sign, Sign::Positive);
+            println!(
+                "      assert match enum{case}[{index}].sign {{ .Positive => {}, .Negative => {} }}",
+                if positive { "true" } else { "false" },
+                if positive { "false" } else { "true" }
+            );
+        }
     }
     println!("}}");
 }
