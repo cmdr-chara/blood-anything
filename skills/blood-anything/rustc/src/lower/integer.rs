@@ -493,7 +493,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let suffix = e.hir_id.local_id.as_u32();
         // The pow loop mutates both operands. A computed RHS may also
         // overwrite the receiver's source, so snapshot both in Rust order.
-        let snapshot = matches!(name, "pow" | "midpoint")
+        let snapshot = matches!(name, "pow" | "saturating_pow" | "midpoint" | "next_multiple_of")
             || args.iter().any(|arg| !self.simple_integer_chain(arg));
         let mut lines = Vec::new();
         let mut operand = |expr: &'tcx Expr<'tcx>, prefix: &str| -> Code {
@@ -605,6 +605,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.push(format!("let {power}: {ty} = 1"));
                 lines.push(format!("while {y} > 0 {{\n    if ({y} & 1) == 1 {{ {power} = {power} * {x} }}\n    {y} = {y} >> 1\n    if {y} > 0 {{ {x} = {x} * {x} }}\n}}"));
                 power
+            }
+            ("saturating_pow", [_]) if !integer.is_signed() => {
+                // Exponentiation by squaring is monotone for unsigned values,
+                // so saturating each partial product is equivalent to the
+                // checked-power-then-MAX primitive implementation. Skip the
+                // final square: it cannot change the already saturated result.
+                let power = self.unique_local(format!("baPower{suffix}"));
+                lines.push(format!("let {power}: {ty} = 1"));
+                lines.push(format!("while {y} > 0 {{\n    if ({y} & 1) == 1 {{ {power} = {power}.saturating_mul({x}) }}\n    {y} = {y} >> 1\n    if {y} > 0 {{ {x} = {x}.saturating_mul({x}) }}\n}}"));
+                power
+            }
+            ("next_multiple_of", [_]) if !integer.is_signed() => {
+                let remainder = self.unique_local(format!("baRemainder{suffix}"));
+                lines.push(format!("let {remainder}: {ty} = {x} % {y}"));
+                format!("if {remainder} == 0 {{ {x} }} else {{ {x} + ({y} - {remainder}) }}")
             }
             ("wrapping_div", [_]) => {
                 lines.push(format!("assert {y} != 0"));
