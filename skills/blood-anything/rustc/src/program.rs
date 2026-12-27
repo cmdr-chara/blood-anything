@@ -1108,6 +1108,20 @@ struct TraitUses {
     nested: HashSet<(NestedProjection, u32)>,
 }
 
+fn record_ordered_params<'tcx>(value: Ty<'tcx>, comparisons: &mut HashSet<u32>) {
+    match value.kind() {
+        ty::Param(param) => {
+            comparisons.insert(param.index);
+        }
+        ty::Tuple(fields) => {
+            for field in fields.iter() {
+                record_ordered_params(field, comparisons);
+            }
+        }
+        _ => {}
+    }
+}
+
 struct TraitUseScan<'a, 'tcx> {
     comparisons: HashSet<u32>,
     iterator_cursors: HashSet<u32>,
@@ -1579,13 +1593,12 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     // on the key's native ordering even without an explicit comparison.
                     if let ty::Adt(def, args) = input.kind()
                         && let Some(key) = args.types().next()
-                        && let ty::Param(param) = key.kind()
                     {
                         let name = self.tcx.item_name(method);
                         let owner = self.tcx.trait_of_assoc(method);
                         let set_edit = self.tcx.is_diagnostic_item(
                             rustc_span::Symbol::intern("BTreeSet"), def.did(),
-                        ) && owner.is_none() && matches!(name.as_str(), "insert" | "remove");
+                        ) && owner.is_none() && matches!(name.as_str(), "insert" | "remove" | "pop_first" | "pop_last");
                         let map_operation = self.tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did())
                             && match name.as_str() {
                                 "insert" | "remove" | "contains_key" | "get" | "get_mut"
@@ -1600,7 +1613,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                                 _ => false,
                             };
                         if set_edit || map_operation {
-                            self.comparisons.insert(param.index);
+                            record_ordered_params(key, &mut self.comparisons);
                         }
                     }
                     self.option_default(method, output);
@@ -1638,9 +1651,8 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     && let ty::Adt(def, args) = self.check.expr_ty(base).peel_refs().kind()
                     && self.tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did())
                     && let Some(key) = args.types().next()
-                    && let ty::Param(param) = key.kind()
                 {
-                    self.comparisons.insert(param.index);
+                    record_ordered_params(key, &mut self.comparisons);
                 }
                 if let Some(deref) = self.tcx.lang_items().deref_trait()
                     && let ty::Param(param) = self.check.expr_ty(base).peel_refs().kind()
@@ -1705,6 +1717,17 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         && let Some(clone) = self.tcx.lang_items().clone_trait()
                     {
                         self.uses.insert((clone, param.index));
+                    }
+                    // A for loop over an ordered map or set uses the key's
+                    // native ordering through the desugared IntoIterator call.
+                    if self.tcx.is_lang_item(method, crate::LangItem::IntoIterIntoIter)
+                        && let [source] = call_args
+                        && let ty::Adt(def, tree_args) = self.check.expr_ty(source).peel_refs().kind()
+                        && (self.tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did())
+                            || self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("BTreeSet"), def.did()))
+                        && let Some(key) = tree_args.types().next()
+                    {
+                        record_ordered_params(key, &mut self.comparisons);
                     }
                     // The for-loop conversion on &mut I returns the very
                     // same reference. Its implicit next records Iterator on I.

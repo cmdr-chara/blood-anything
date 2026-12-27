@@ -72,6 +72,25 @@ pub fn slice_write(n: i32) -> i32 {
     a[0]
 }
 
+pub struct Counter { value: i32 }
+
+pub fn effect_guard(n: i32) -> i32 {
+    let n = n % 3;
+    let mut counter = Counter { value: 0 };
+    let result = match n {
+        x if {
+            counter.value += 1;
+            x > 0
+        } => 100 + x,
+        x if {
+            counter.value += 10;
+            x == 0
+        } => 200,
+        _ => 300,
+    };
+    result * 1000 + counter.value
+}
+
 pub fn cell_guard(c: &std::cell::Cell<i32>) -> i32 {
     match c {
         x if {
@@ -91,7 +110,7 @@ pub fn cell_guard(c: &std::cell::Cell<i32>) -> i32 {
             report = json.loads((port / "translation.json").read_text())
             todos = {item["name"]: item["todo"] for item in report["functions"]}
             self.assertEqual(
-                report["verified_symbols"], ["slice_guard", "guard_shadow", "or_range"]
+                report["verified_symbols"], ["slice_guard", "guard_shadow", "or_range", "effect_guard"]
             )
             self.assertEqual(todos["tagged_error"], "destructured error")
             self.assertIsNotNone(todos["slice_write"])

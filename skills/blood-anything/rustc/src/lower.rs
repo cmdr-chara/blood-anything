@@ -38,7 +38,7 @@ mod wide_division;
 use crate::program::{
     Call, Effects, Key, Program, builtin_derived_impl, normalized_signature, track_caller,
 };
-use crate::types::{Code, dynamic, ident, result_parts, type_param_name, wide_int};
+use crate::types::{Code, dynamic, ident, result_parts, type_param_name, wide_int, wide_int_data};
 use byte_cursor::ByteCursor;
 pub(crate) use constants::ConstantExpr;
 use hir::intravisit;
@@ -12690,7 +12690,28 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 } else {
                     None
                 };
+                let cascade_guards = !result
+                    && arms.len() <= 8
+                    && arms.iter().all(|arm| {
+                        arm.guard.is_none_or(|guard| !matches!(guard.kind, E::Let(_)))
+                    })
+                    && self.tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                        self.check.expr_ty(head),
+                    )
+                    && arms.iter().any(|arm| {
+                        arm.guard.is_some_and(|guard| {
+                            let mut scan = ComplexGuardScan {
+                                check: &self.check,
+                                generic: false,
+                                effect: false,
+                            };
+                            intravisit::Visitor::visit_expr(&mut scan, guard);
+                            scan.generic || scan.effect
+                        })
+                    });
                 let mut cases = Vec::new();
+                let mut cascade_entries = Vec::new();
                 let mut guarded_arm = None;
                 for (index, arm) in arms.iter().enumerate() {
                     let mut destructured_error = None;
@@ -12950,7 +12971,13 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         pattern = format!("{pattern} {joint} ({})", implicit_guards.join(" && "));
                         has_guard = true;
                     }
+                    if cascade_guards
+                        && (has_guard || slice_plan.is_some() || !at_prologues.is_empty())
+                    {
+                        return Err("match guard cascade pattern".into());
+                    }
                     let mut arm_condition = None;
+                    let mut guard_text = None;
                     if let Some(guard) = arm.guard {
                         if matches!(guard.kind, E::Let(_)) {
                             return Err("match guard".into());
@@ -12980,7 +13007,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         // string literal followed by an unconditional wildcard
                         // can test its guard inside the catch-all arm instead.
                         // A single literal has no bindings or backtracking.
-                        if crate::types::shared_str(self.check.expr_ty(head))
+                        if cascade_guards {
+                            guard_text = Some(guard);
+                        } else if crate::types::shared_str(self.check.expr_ty(head))
                             && let [fallback] = &arms[index + 1..]
                             && fallback.guard.is_none()
                             && matches!(fallback.pat.kind, PatKind::Wild)
@@ -13088,7 +13117,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     } else {
                         Self::prepend_prologue(at_prologues, body)
                     };
-                    if let Some((condition, optional)) = arm_condition {
+                    if cascade_guards {
+                        cascade_entries.push((pattern, guard_text, body, unconditional_pattern(arm.pat)));
+                    } else if let Some((condition, optional)) = arm_condition {
                         guarded_arm = Some((condition, body, optional));
                     } else if let Some((condition, yes, optional)) = guarded_arm.take() {
                         cases.push(format!("{condition} {{ {yes} }} else {{ {body} }}"));
@@ -13098,6 +13129,17 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     } else {
                         cases.push(format!("{pattern} => {body}"));
                     }
+                }
+                if cascade_guards {
+                    if cascade_entries.len() != arms.len() {
+                        return Err("match guard cascade".into());
+                    }
+                    let name = self.unique_local(format!(
+                        "baGuardSubject{}",
+                        head.hir_id.local_id.as_u32()
+                    ));
+                    let matched = guard_cascade_match(&name, &cascade_entries, 0);
+                    return Ok(block(&[format!("let {name} = {subject}"), matched]));
                 }
                 if range_without_fallback {
                     // rustc's exhaustiveness proof makes this arm unreachable;
@@ -13120,6 +13162,41 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             _ => Err("unsupported match source".into()),
         }
     }
+}
+
+fn unconditional_pattern(pat: &hir::Pat<'_>) -> bool {
+    match pat.kind {
+        PatKind::Wild | PatKind::Binding(_, _, _, None) => true,
+        PatKind::Ref(inner, ..) => unconditional_pattern(inner),
+        PatKind::Tuple(fields, _) => fields.iter().all(unconditional_pattern),
+        _ => false,
+    }
+}
+
+fn guard_cascade_match(
+    subject: &str,
+    entries: &[(String, Option<String>, String, bool)],
+    index: usize,
+) -> String {
+    if index >= entries.len() {
+        return "{ assert false }".into();
+    }
+    let mut cases = Vec::new();
+    for next in index..entries.len() {
+        let (pattern, guard, body, irrefutable) = &entries[next];
+        let body = if let Some(guard) = guard {
+            let fallback = guard_cascade_match(subject, entries, next + 1);
+            format!("if ({guard}) {{ {body} }} else {{ {fallback} }}")
+        } else {
+            body.clone()
+        };
+        let marker = if guard.is_some() { " if true" } else { "" };
+        cases.push(format!("{pattern}{marker} => {body}"));
+        if *irrefutable && guard.is_none() {
+            break;
+        }
+    }
+    format!("match {subject} {{ {} }}", cases.join(", "))
 }
 
 struct StructVariantField {
@@ -13694,6 +13771,20 @@ impl<'tcx> intravisit::Visitor<'tcx> for KeyUseScan<'_, 'tcx> {
         if !self.found {
             intravisit::walk_expr(self, e);
         }
+    }
+}
+
+struct ComplexGuardScan<'a, 'tcx> {
+    check: &'a Checked<'tcx>,
+    generic: bool,
+    effect: bool,
+}
+
+impl<'tcx> intravisit::Visitor<'tcx> for ComplexGuardScan<'_, 'tcx> {
+    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        self.generic |= self.check.expr_ty(e).has_non_region_param();
+        self.effect |= matches!(e.kind, E::Assign(..) | E::AssignOp(..) | E::Index(..));
+        intravisit::walk_expr(self, e);
     }
 }
 

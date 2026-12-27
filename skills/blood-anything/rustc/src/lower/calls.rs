@@ -2194,7 +2194,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // A custom Rust Ord implementation can reverse the natural ordering.
     // Only forward parameters with the same bound or use built-in scalar order.
     // Types whose `<` in Blood is the `Ord` Rust uses.
-    fn blood_ordered(&self, ty: Ty<'tcx>) -> bool {
+    pub(super) fn blood_ordered(&self, ty: Ty<'tcx>) -> bool {
         matches!(ty.kind(), ty::Param(p)
             if self.program.functions[&self.key].ordered.contains(&p.index))
             || ty.is_integral()
@@ -2204,6 +2204,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             || ty
                 .ty_adt_def()
                 .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String))
+            || matches!(ty.kind(), ty::Tuple(fields)
+                if !fields.is_empty() && fields.iter().all(|field| self.blood_ordered(field)))
     }
 
     fn check_ordering(&self, key: Key<'tcx>, args: ty::GenericArgsRef<'tcx>) -> Result<(), String> {
@@ -2280,7 +2282,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             // A generic Ord operation sees the two limbs of a wide integer,
             // not Rust's signed or unsigned integer comparison.
-            if !self.blood_ordered(arg) || wide_int(arg) {
+            if !self.blood_ordered(arg) || wide_int_data(arg) {
                 return Err(format!("unsupported ordering for {arg}"));
             }
         }
@@ -15054,7 +15056,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let base = tcx.type_of(imp).skip_binder();
                 base.ty_adt_def() == ty.ty_adt_def()
             });
-            if inherent && matches!(name, "insert" | "remove") && args.len() == 1 {
+            if inherent
+                && (matches!(name, "insert" | "remove") && args.len() == 1
+                    || matches!(name, "pop_first" | "pop_last") && args.is_empty())
+            {
                 return self.edit_tree_set(receiver, ty, name, args);
             }
         }
@@ -16185,17 +16190,39 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(element) = self.program.types.tree_set_parts(ty) else {
             return Err("ordered set receiver".into());
         };
-        if !self.blood_ordered(element) || wide_int(element) {
+        if !self.blood_ordered(element) || wide_int_data(element) {
             return Err(format!("unsupported ordering for {element}"));
         }
         let mut lines = Vec::new();
         let Some(recv) = self.exclusive_place(receiver, &mut lines)? else {
             return Err("ordered set edit receiver".into());
         };
+        let element_ty = self.ty(element)?;
+        if matches!(name, "pop_first" | "pop_last") {
+            let n = receiver.hir_id.local_id.as_u32();
+            let out = self.unique_local(format!("baSetPopOut{n}"));
+            let value = self.unique_local(format!("baSetPopValue{n}"));
+            lines.push(format!("let {out}: Option<{element_ty}> = Option<{element_ty}>.None"));
+            let index = if name == "pop_first" {
+                "0".into()
+            } else {
+                format!("{recv}.len() - 1")
+            };
+            lines.push(format!(
+                "if {recv}.len() != 0 {}",
+                block(&[
+                    format!(
+                        "let {value}: {element_ty} = match (try {recv}.remove({index})) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
+                    ),
+                    format!("{out} = Option<{element_ty}>.Some({value})"),
+                ])
+            ));
+            lines.push(out);
+            return Ok(block(&lines));
+        }
         let n = args[0].hir_id.local_id.as_u32();
         let key = self.unique_local(format!("baSetKey{n}"));
-        let key_ty = self.ty(element)?;
-        lines.push(format!("let {key}: {key_ty} = {}", self.expr(&args[0])?));
+        lines.push(format!("let {key}: {element_ty} = {}", self.expr(&args[0])?));
         let at = self.unique_local(format!("baSetAt{n}"));
         lines.push(format!("let {at}: u64 = 0u64"));
         lines.push(format!(
@@ -16247,7 +16274,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let pair = format!("({}, {})", self.ty(key)?, self.ty(value)?);
             return self.append_map(receiver, &args[0], key, &pair);
         }
-        if !matches!(root.kind, E::Path(_)) || !self.blood_ordered(key) || wide_int(key) {
+        if !matches!(root.kind, E::Path(_)) || !self.blood_ordered(key) || wide_int_data(key) {
             return Err("map edit requires a direct receiver and an ordered scalar key".into());
         }
         // The standard Index impl takes a borrowed key. A downstream

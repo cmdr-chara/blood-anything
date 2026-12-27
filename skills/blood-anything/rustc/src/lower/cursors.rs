@@ -1,4 +1,5 @@
 use super::{Lower, block, with_setup};
+use crate::types::wide_int_data;
 use hir::{Expr, ExprKind};
 use rustc_middle::ty::{self, Ty};
 
@@ -77,15 +78,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if !shape_ok {
             return Err("ordered cursor item shape".into());
         }
-        let ordered_key = key.is_integral()
-            || key.is_bool()
-            || key.is_char()
-            || key.is_str()
-            || key
-                .ty_adt_def()
-                .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String))
-            || matches!(key.kind(), ty::Param(param)
-                if self.program.functions[&self.key].ordered.contains(&param.index));
+        let ordered_key = self.blood_ordered(key) && !wide_int_data(key);
         if !ordered_key {
             return Err("ordered cursor key ordering".into());
         }

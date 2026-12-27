@@ -3282,6 +3282,38 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // `for pair in &map` and `for key in &set` iterate the container
         // through the shared IntoIterator impl without naming a method.
+        if self.program.types.tree_map(ty) || self.program.types.tree_set(ty) {
+            if matches!(self.check.expr_ty(x).kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+                return Err("ordered iterator receiver".into());
+            }
+            let (key, value) = if let Some((key, value)) = self.program.types.tree_map_parts(ty) {
+                (key, Some(value))
+            } else if let Some(key) = self.program.types.tree_set_parts(ty) {
+                (key, None)
+            } else {
+                return Err("ordered iterator shape".into());
+            };
+            let ordered_key = self.blood_ordered(key) && !wide_int_data(key);
+            if !ordered_key {
+                return Err("ordered iterator key ordering".into());
+            }
+            let shared = self.check.expr_ty(x).is_ref();
+            if shared
+                && (!self.program.types.snapshot_cloneable_data(key)
+                    || value.is_some_and(|value| !self.program.types.snapshot_cloneable_data(value)))
+            {
+                return Err("ordered iterator snapshot clone".into());
+            }
+            if shared {
+                // Shared iteration snapshots the ordered sequence at once, so
+                // the receiver need not be a stable place: even an indexed or
+                // otherwise computed map is evaluated exactly once here.
+                let source = self.expr(x)?;
+                return Ok((format!("move ({source}).clone()"), false));
+            }
+            let source = self.collection(x, true, setup)?;
+            return Ok((format!("move {source}"), false));
+        }
         if self.program.types.hash_map(ty) || self.program.types.hash_set(ty) {
             if self.hash_reduce == 0 {
                 return Err("hash iteration order".into());

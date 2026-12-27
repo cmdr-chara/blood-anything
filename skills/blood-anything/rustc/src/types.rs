@@ -39,6 +39,11 @@ pub fn wide_int(ty: Ty<'_>) -> bool {
     )
 }
 
+pub fn wide_int_data(ty: Ty<'_>) -> bool {
+    wide_int(ty)
+        || matches!(ty.kind(), ty::Tuple(fields) if fields.iter().any(wide_int_data))
+}
+
 
 // A type no value of can ever exist: the never type, an empty enum, an enum
 // whose every variant carries an uninhabited field, or a struct/tuple with at
