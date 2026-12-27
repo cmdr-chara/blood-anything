@@ -2018,18 +2018,33 @@ impl<'tcx> Lower<'_, 'tcx> {
             // arguments are all scalars rather than asking Blood for an
             // unavailable external blanket implementation.
             ty::Adt(def, params) if !def.did().is_local() && def.is_struct() => {
+                let projects_from_actual = |part: Ty<'tcx>| {
+                    let ty::Alias(_, alias) = part.kind() else { return false };
+                    let ty::AliasTyKind::Projection { def_id } = alias.kind else { return false };
+                    !def_id.is_local() && alias.args.len() == 1
+                        && matches!(alias.args.type_at(0).kind(), ty::Param(param)
+                            if args.get(param.index as usize).and_then(|a| a.as_type()) == Some(t))
+                };
+                // An associated input converted into a scalar needs the
+                // concrete provider just like a projected return.
+                let projected_conversion = || {
+                    self.tcx.param_env(target).caller_bounds().any(|clause| {
+                        let Some(bound) = clause.as_trait_clause().and_then(|b| b.no_bound_vars()) else {
+                            return false;
+                        };
+                        bound.polarity == ty::ClausePolarity::Positive
+                            && self.tcx.is_diagnostic_item(sym::Into, bound.def_id())
+                            && projects_from_actual(bound.self_ty())
+                            && matches!(bound.trait_ref.args.type_at(1).kind(), ty::Param(dest)
+                                if args.get(dest.index as usize).and_then(|a| a.as_type()).is_some_and(scalar))
+                    })
+                };
                 !params.is_empty()
                     && params.iter().all(|p| p.as_type().is_some_and(scalar))
                     && self.program.types.is_copy(t)
-                    && projected_output.is_some_and(|output| {
-                        output.walk().filter_map(|part| part.as_type()).any(|part| {
-                            let ty::Alias(_, alias) = part.kind() else { return false };
-                            let ty::AliasTyKind::Projection { def_id } = alias.kind else { return false };
-                            !def_id.is_local() && alias.args.len() == 1
-                                && matches!(alias.args.type_at(0).kind(), ty::Param(param)
-                                    if args.get(param.index as usize).and_then(|a| a.as_type()) == Some(t))
-                        })
-                    })
+                    && (projected_output.is_some_and(|output| {
+                        output.walk().filter_map(|part| part.as_type()).any(projects_from_actual)
+                    }) || projected_conversion())
             }
             ty::Adt(def, params) if def.did().is_local() && !params.is_empty() => {
                 (params.iter().all(|p| p.as_type().is_some_and(scalar))
@@ -11424,19 +11439,38 @@ impl<'tcx> Lower<'_, 'tcx> {
         source: &'tcx Expr<'tcx>,
         element: Ty<'tcx>,
     ) -> Code {
+        let mut lines = Vec::new();
+        let place = self.exclusive_place(receiver, &mut lines)?.ok_or("owned slice destination")?;
+        let copy = self.projected_slice_snapshot(source, element, &mut lines)?;
+        let index = self.unique_local("baSnapshotIndex".into());
+        lines.push(format!("for {index} in 0..{copy}.len() {{ {place}.push(move {copy}[{index}].clone()) }}"));
+        lines.push("()".into());
+        Ok(block(&lines))
+    }
+
+    pub(super) fn projected_slice_snapshot(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        element: Ty<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Code {
         let tcx = self.tcx;
         let E::MethodCall(_, value, [], _) = source.kind else {
-            return Err("extend_from_slice element".into());
+            return Err("associated slice method".into());
         };
-        let owner = self.check.expr_ty(value);
+        let owner = match *self.check.expr_ty(value).kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) => inner,
+            _ => self.check.expr_ty(value),
+        };
         let ty::Param(param) = *owner.kind() else {
-            return Err("extend_from_slice owner".into());
+            return Err("associated slice owner".into());
         };
         let method = self.check.type_dependent_def_id(source.hir_id).ok_or("slice method")?;
         let tr = tcx.trait_of_assoc(method).ok_or("slice trait")?;
         let signature = tcx.fn_sig(method).instantiate_identity().skip_binder();
         let env = ty::TypingEnv::post_analysis(tcx, self.id);
         if self.key.args.is_some() || tr.is_local() || signature.safety().is_unsafe()
+            || track_caller(tcx, method)
             || !self.trait_bound_proven(tr, owner)
             || self.check.node_args(source.hir_id).len() != 1
             || self.check.node_args(source.hir_id).type_at(0) != owner
@@ -11452,8 +11486,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("unproven associated slice copy".into());
         }
-        let mut lines = Vec::new();
-        let place = self.exclusive_place(receiver, &mut lines)?.ok_or("owned slice destination")?;
         let rendered = self.ty(element)?;
         let value = self.expr(value)?;
         let snapshot = if self.component_ops.is_some() {
@@ -11468,11 +11500,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             format!("{name}.snapshot")
         };
         let copy = self.unique_local("baSnapshot".into());
-        let index = self.unique_local("baSnapshotIndex".into());
         lines.push(format!("let {copy}: Vec<{rendered}> = {snapshot}({value})"));
-        lines.push(format!("for {index} in 0..{copy}.len() {{ {place}.push(move {copy}[{index}].clone()) }}"));
-        lines.push("()".into());
-        Ok(block(&lines))
+        Ok(copy)
     }
 
     pub(super) fn method(

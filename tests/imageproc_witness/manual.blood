@@ -1,4 +1,7 @@
 namespace baport
+impl BaTrait_std_convert_Into<f32> for u8 {
+    fn into_T(move x: u8) -> f32 { x.to_f32() }
+}
 impl BaTrait_definitions_Clamp<i32> for u8 {
     fn clamp_T(move x: i32) -> Self { u8_clamp_3(x) }
 }

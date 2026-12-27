@@ -1046,15 +1046,26 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("iterator callback is not a closure".into());
         };
         let body = self.tcx.hir_body(closure.body);
+        if body.params.len() != names.len() {
+            return Err("closure arity".into());
+        }
+        let bindings = body.params.iter().zip(names).map(|(param, name)| (param.pat, *name));
+        self.inline_iterator_closure(closure, bindings, setup)
+    }
+
+    fn inline_iterator_closure<'a>(
+        &mut self,
+        closure: &'tcx hir::Closure<'tcx>,
+        bindings: impl IntoIterator<Item = (&'tcx Pat<'tcx>, &'a str)>,
+        setup: &mut Vec<String>,
+    ) -> Code {
+        let body = self.tcx.hir_body(closure.body);
         // A closure's Err is an iterator item. Inlining it as a Blood failure
         // would instead exit the enclosing function, even for map(...).count().
         if result_parts(self.tcx, self.check.expr_ty(body.value)).is_some()
             && !self.closure_result_value
         {
             return Err("Result-valued iterator callback".into());
-        }
-        if body.params.len() != names.len() {
-            return Err("closure arity".into());
         }
         // Bind owned captures once, before later arguments can reinitialize
         // the moved-from variable. A moved &mut or &Cell still points at
@@ -1086,15 +1097,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             if ty.is_ref() && !self.program.types.cloneable_data(ty) {
                 self.bindings.insert(key, source);
             } else {
-                let name =
-                    self.unique_local(format!("baCapture{}_{i}", expr.hir_id.local_id.as_u32()));
+                let id = self.tcx.local_def_id_to_hir_id(closure.def_id);
+                let name = self.unique_local(format!("baCapture{}_{i}", id.local_id.as_u32()));
                 setup.push(format!("let {name}: {} = {source}", self.ty(ty)?));
                 self.bindings.insert(key, name);
             }
         }
         let mut locals = Vec::new();
-        for (param, name) in body.params.iter().zip(names) {
-            self.bind_pattern(param.pat, name, &mut locals)?;
+        for (pattern, name) in bindings {
+            self.bind_pattern(pattern, name, &mut locals)?;
         }
         let previous = self.in_closure;
         let previous_output = self.closure_output;
@@ -5048,6 +5059,96 @@ impl<'tcx> Lower<'_, 'tcx> {
         ))
     }
 
+    // Keep the exclusive half of a zip as a place. Materializing the pair
+    // would detach writes from the slice, even when both elements are Copy.
+    fn mutable_zip_for_each(
+        &mut self,
+        zip: &'tcx Expr<'tcx>,
+        target: &'tcx Expr<'tcx>,
+        source: &'tcx Expr<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let E::Closure(closure) = callback.kind else {
+            return Err("mutable zip callback".into());
+        };
+        let body = self.tcx.hir_body(closure.body);
+        let [param] = body.params else {
+            return Err("mutable zip arity".into());
+        };
+        let PatKind::Tuple([left, right], dots) = param.pat.kind else {
+            return Err("mutable zip pair".into());
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = left.kind else {
+            return Err("mutable zip binding".into());
+        };
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let ty::Slice(element) = *self.check.expr_ty(source).peel_refs().kind() else {
+            return Err("mutable zip shared slice".into());
+        };
+        if dots.as_opt_usize().is_some()
+            || !matches!(right.kind, PatKind::Ref(inner, ..)
+                if matches!(inner.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None)))
+            || !matches!(self.check.pat_ty(left).kind(), ty::Ref(_, item, hir::Mutability::Mut)
+                if self.tcx.type_is_copy_modulo_regions(env, *item))
+            || !self.tcx.type_is_copy_modulo_regions(env, element)
+            || self.tcx.closure_captures(closure.def_id).iter().any(|capture| {
+                !capture.is_by_ref() && !self.tcx.type_is_copy_modulo_regions(env, capture.place.base_ty)
+            })
+        {
+            return Err("mutable zip requires Copy elements and captures".into());
+        }
+        // An iterator item may outlive the callback in Rust. Only dereference
+        // it in place, never bind or pass the reference itself.
+        struct Uses<'a, 'tcx> {
+            key: hir::HirId,
+            check: &'a Checked<'tcx>,
+            escapes: bool,
+        }
+        impl<'tcx> Visitor<'tcx> for Uses<'_, 'tcx> {
+            fn visit_pat(&mut self, pat: &'tcx Pat<'tcx>) {
+                self.escapes |= matches!(pat.kind, PatKind::Binding(mode, ..)
+                    if mode != hir::BindingMode::NONE && mode != hir::BindingMode::MUT);
+                intravisit::walk_pat(self, pat);
+            }
+
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                let is_item = |e: &Expr<'_>| matches!(e.kind, E::Path(hir::QPath::Resolved(_, path))
+                    if path.res == Res::Local(self.key));
+                if matches!(expr.kind, E::Unary(UnOp::Deref, inner) if is_item(inner)) {
+                    self.escapes |= !self.check.expr_adjustments(expr).is_empty();
+                    return;
+                }
+                self.escapes |= is_item(expr) || matches!(expr.kind, E::Closure(..) | E::AddrOf(..));
+                intravisit::walk_expr(self, expr);
+            }
+        }
+        let mut uses = Uses { key, check: &self.check, escapes: false };
+        uses.visit_expr(body.value);
+        if uses.escapes {
+            return Err("escaping mutable zip item".into());
+        }
+        let mut setup = Vec::new();
+        let place = self.exclusive_place(target, &mut setup)?.ok_or("mutable zip place")?;
+        let other = if matches!(element.kind(), ty::Alias(..)) && matches!(source.kind, E::MethodCall(..)) {
+            self.projected_slice_snapshot(source, element, &mut setup)?
+        } else {
+            let other = self.unique_local("baZipSource".into());
+            setup.push(format!("let {other} = {}", self.expr(source)?));
+            other
+        };
+        let len = self.zip_length(zip, &format!("{place}.len()"), &format!("{other}.len()"), None, &mut setup)?;
+        let index = self.unique_local("baZipIndex".into());
+        let slot = format!("{place}[{index}]");
+        let item = format!("{other}[{index}]");
+        let step = self.inline_iterator_closure(
+            closure,
+            [(left, slot.as_str()), (right, item.as_str())],
+            &mut setup,
+        )?;
+        setup.push(format!("for {index} in 0..{len} {}", block(&[step])));
+        Ok(block(&setup))
+    }
+
     pub(super) fn reduce(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -5193,6 +5294,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             setup.push(format!("while {next} is .Some({binder}) {{ {acc} = {update} }}"));
             setup.push(acc);
             return Ok(block(&setup));
+        }
+        if let ("for_each", [callback]) = (name, args)
+            && self.iterator_method(e, "for_each")
+            && let E::MethodCall(_, left, [right], _) = recv.kind
+            && self.iterator_method(recv, "zip")
+            && crate::types::shared_slice(self.check.expr_ty(right))
+            && let E::MethodCall(_, target, [], _) = left.kind
+            && matches!(self.check.expr_ty(target).peel_refs().kind(), ty::Slice(_) | ty::Array(..))
+            && crate::types::mutable_slice(self.check.expr_ty_adjusted(target))
+            && self.check.type_dependent_def_id(left.hir_id)
+                .is_some_and(|id| self.inherent_slice_method(id, &["iter_mut"]))
+        {
+            return self.mutable_zip_for_each(recv, target, right, callback);
         }
         if let ("for_each", [callback]) = (name, args)
             && matches!(recv.kind, E::Path(_))

@@ -19,6 +19,7 @@ fn main() {
     circle();
     extra();
     clamp();
+    channels();
     scalar_map();
     pixel_map();
 }
@@ -263,6 +264,32 @@ fn clamp() {
                     "assert a{tag}[{i}] == {}i32 && b{tag}[{i}] == {}u8",
                     acc[i], dst[i]
                 );
+            }
+        }
+    }
+    println!("}}");
+}
+
+fn channels() {
+    println!("test \"accumulate channels\" {{");
+    for (i, weight) in [-1.25f32, 0.0, 2.5].into_iter().enumerate() {
+        for n in 0..=4 {
+            let initial = [2.0f32, -7.5, 1.0, 99.0];
+            let mut rgb = initial;
+            let mut gray = initial;
+            accumulate(&mut rgb[..n], &Rgb([0u8, 37, 255]), weight);
+            accumulate(&mut gray[..n], &Luma([213u8]), weight);
+            for (j, (function, pixel, mode, expected)) in [
+                ("accumulate<u8, Ext_image__Rgb<u8>, f32>", "Rgb<u8> { field0: [0, 37, 255] }", "move ", rgb),
+                ("accumulate<u8, Ext_image__Luma<u8>, f32>", "Luma<u8> { field0: [213] }", "move ", gray),
+                ("accumulate__image__Luma_u8__f32", "Luma<u8> { field0: [213] }", "", gray),
+            ].into_iter().enumerate() {
+                let a = format!("a{i}_{n}_{j}");
+                println!("let {a}: [f32; 4] = {initial:?}");
+                println!("{function}(mut {a}[0..{n}], Ext_image__{pixel}, {mode}{weight:?}f32)");
+                for (k, value) in expected.into_iter().enumerate() {
+                    println!("assert {a}[{k}].to_bits() == {}u32", value.to_bits());
+                }
             }
         }
     }

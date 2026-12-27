@@ -1717,28 +1717,32 @@ impl<'tcx> Lower<'_, 'tcx> {
         ).then_some((tr, self.check.instantiate(target)))
     }
 
-    // For a local Trait<T>::convert(T) -> Self, the caller may already
-    // declare both Self and T as Blood generics. Use the exact Rust bound
-    // so T stays in scope and conflicting instances fail in propagation.
-    fn local_conversion_bound(
+    // Both the projection and the other endpoint must be caller generics.
+    // Dispatch on the projection itself so T stays in scope, including
+    // when the projection is the source of an Into<T> conversion.
+    fn projected_conversion_bound(
         &self,
         tr: DefId,
         method: DefId,
         site: ty::GenericArgsRef<'tcx>,
     ) -> Option<(String, ty::TraitRef<'tcx>)> {
         let tcx = self.tcx;
-        if !tr.is_local() || site.len() != 2 || tcx.generics_of(tr).count() != 2 {
+        let into = tcx.is_diagnostic_item(rustc_span::sym::Into, tr);
+        if (!tr.is_local() && !into) || site.len() != 2 || tcx.generics_of(tr).count() != 2 {
             return None;
         }
-        let input = site[1].as_type()?;
-        if !matches!(input.kind(), ty::Param(_))
+        let parameter = site[1].as_type()?;
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        if !matches!(parameter.kind(), ty::Param(_))
             || !encodes_trait_type_parameters(tcx, tr)
-            || !tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, self.id), input)
+            || !tcx.type_is_copy_modulo_regions(env, parameter)
+            || (into && !tcx.type_is_copy_modulo_regions(env, site.type_at(0)))
         {
             return None;
         }
         let sig = tcx.fn_sig(method).instantiate_identity().skip_binder();
-        if !matches!(sig.inputs(), [arg] if arg.is_param(1)) || !sig.output().is_param(0) {
+        let (from, to) = if into { (0, 1) } else { (1, 0) };
+        if !matches!(sig.inputs(), [arg] if arg.is_param(from)) || !sig.output().is_param(to) {
             return None;
         }
         tcx.param_env(self.id).caller_bounds().find_map(|clause| {
@@ -2153,7 +2157,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(bound) = projected_bound {
             self.propagated_refs.borrow_mut().push(bound);
         }
+        let direct_bound = self.projected_conversion_bound(tr, method, site);
         if method_has_receiver
+            && direct_bound.is_none()
             && projected_bound.is_none()
             && let Some(receiver) = args.first()
             && let ty::Alias(_, alias) = self.check.expr_ty(receiver).peel_refs().kind()
@@ -2180,7 +2186,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         let parents = tcx.generics_of(tr).count();
-        let direct_bound = self.local_conversion_bound(tr, method, site);
         if projection.is_none() && direct_bound.is_none() {
             let function = &self.program.functions[&self.key];
             // R: Transform<I::Item> dispatches on R. Its trait parameters
@@ -2906,7 +2911,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             let copy_place = dereferenced || (!temporary_operand && !owned_root && !slice_owner);
             if call_mode == "move "
                 && copy_place
-                && matches!(site_ty.kind(), ty::Param(_))
+                && (matches!(site_ty.kind(), ty::Param(_))
+                    || direct_bound.is_some() && implementor == Some(site_ty))
                 && self.tcx.type_is_copy_modulo_regions(
                     ty::TypingEnv::post_analysis(self.tcx, self.id),
                     site_ty,
