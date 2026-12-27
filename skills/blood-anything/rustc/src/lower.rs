@@ -7435,17 +7435,39 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     return Ok(format!(".{variant}({})", self.pattern(inner)?));
                 }
                 if self.tcx.def_kind(parent) != hir::def::DefKind::Variant
-                    || dots.as_opt_usize().is_some()
-                    || parts.is_empty()
+                    || (parts.is_empty() && dots.as_opt_usize().is_none())
                 {
                     return Err("tuple constructor pattern".into());
                 }
-                // Local tuple variants use named fields in the generated enum.
+                // Tuple variants use named fields in the generated enum. A
+                // rest pattern omits the fields rustc permits dropping; fields
+                // after it count back from the end of the variant.
+                if parts.is_empty() {
+                    return Ok(format!(".{} {{ .. }}", ident(variant)));
+                }
+                let enum_id = self.tcx.parent(parent);
+                let arity = self
+                    .tcx
+                    .adt_def(enum_id)
+                    .variant_with_id(parent)
+                    .fields
+                    .len();
+                let rest = dots.as_opt_usize();
                 let mut fields = Vec::new();
                 for (index, part) in parts.iter().enumerate() {
-                    fields.push(format!("field{index}: {}", self.pattern(part)?));
+                    let field = match rest {
+                        Some(position) if index >= position => arity - (parts.len() - index),
+                        _ => index,
+                    };
+                    fields.push(format!("field{field}: {}", self.pattern(part)?));
                 }
-                Ok(format!(".{} {{ {} }}", ident(variant), fields.join(", ")))
+                let rest = if rest.is_some() { ", .." } else { "" };
+                Ok(format!(
+                    ".{} {{ {}{} }}",
+                    ident(variant),
+                    fields.join(", "),
+                    rest
+                ))
             }
             PatKind::Expr(p) => match p.kind {
                 PatExprKind::Lit { ref lit, negated } => {

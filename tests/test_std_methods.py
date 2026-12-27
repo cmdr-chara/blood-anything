@@ -230,7 +230,7 @@ pub fn sizeof_vec_stays_todo() -> u32 { 1 }
         )
         self.assertIn("swap_field_pair", set(report.get("verified_symbols", [])))
 
-    def test_sizeof_non_scalar_stays_todo(self):
+    def test_sizeof_non_scalar_uses_rustc_layout(self):
         source = self.root / "neg2.rs"
         source.write_text("""
 pub fn sizeof_non_scalar(x: u32) -> u64 {
@@ -241,9 +241,7 @@ pub fn anchor(x: u32) -> u32 { x }
 """)
         output = self.root / "out3"
         report, functions = self.translate(source, output)
-        self.assertEqual(
-            functions["sizeof_non_scalar"].get("todo"), "size_of of a non-scalar type"
-        )
+        self.assertIsNone(functions["sizeof_non_scalar"].get("todo"))
 
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")

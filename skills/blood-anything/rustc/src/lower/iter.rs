@@ -626,73 +626,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ));
             }
         }
-        if matches!(tcx.crate_name(id.krate).as_str(), "core" | "std")
-            && tcx.trait_of_assoc(id).is_none()
-            && let Some(imp) = tcx.impl_of_assoc(id)
-            && matches!(
-                tcx.type_of(imp).skip_binder().kind(),
-                ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)
-            )
-        {
-            match (name.as_str(), names) {
-                ("floor" | "to_bits", [item]) => return Ok(format!("({item}).{name}()")),
-                // Keep the numeric operand on NaN and select the right
-                // operand on ties, including opposite signed zeroes.
-                ("min" | "max", [a, b]) => {
-                    let op = if name.as_str() == "min" { "<" } else { ">" };
-                    return Ok(format!(
-                        "if {b} != {b} || {a} {op} {b} {{ {a} }} else {{ {b} }}"
-                    ));
-                }
-                _ => {}
-            }
-        }
-        if let [item] = names
-            && matches!(tcx.crate_name(id.krate).as_str(), "core" | "alloc")
-            && tcx.trait_of_assoc(id).is_none()
-            && let Some(imp) = tcx.impl_of_assoc(id)
-        {
-            let owner = tcx.type_of(imp).skip_binder();
-            if name.as_str() == "to_vec" && owner.is_slice() {
-                let element = args.skip_binder().type_at(0);
-                if element.has_non_region_param()
-                    || self.program.types.borrowed(element)
-                    || !self.plain_copy_data(element)
-                    || self.handwritten_clone(element)
-                {
-                    return Err("unsupported slice clone callback".into());
-                }
-                return Ok(format!("({item}).to_vec()"));
-            }
-            if matches!(name.as_str(), "len" | "is_empty")
-                && (owner.is_slice()
-                    || owner.ty_adt_def().is_some_and(|def| {
-                        tcx.is_diagnostic_item(sym::Vec, def.did())
-                            || tcx.is_lang_item(def.did(), crate::LangItem::String)
-                    }))
-            {
-                return Ok(format!("({item}).{name}()"));
-            }
-            if owner.is_char() && name.as_str() == "len_utf16" {
-                // Rust chars are Unicode scalar values, never surrogates.
-                return Ok(format!("if {item} < 65536 {{ 1u64 }} else {{ 2u64 }}"));
-            }
-            if (owner.is_char() || owner == tcx.types.u8)
-                && let Some(predicate) = calls::ascii_predicate(name.as_str())
-            {
-                return Ok(calls::ascii_ranges(item, predicate));
-            }
-            if owner.is_char() {
-                if let Some(helper) = match name.as_str() {
-                    "from_u32" => Some("baCharFromU32"),
-                    "len_utf8" => Some("baCharWidth"),
-                    _ => crate::helpers::char_predicate(name.as_str()).map(|(helper, _)| helper),
-                } {
-                    self.helper(helper);
-                    return Ok(format!("{helper}({item})"));
-                }
-            }
-        }
         self.closure(expr, names, setup)
     }
 
@@ -780,6 +713,98 @@ impl<'tcx> Lower<'_, 'tcx> {
                         format!("{cast}.to_{dest}()"),
                     ])
                 });
+            }
+        }
+        if matches!(expr.kind, E::Path(_))
+            && let ty::FnDef(id, args) = *self.check.expr_ty(expr).kind()
+        {
+            let tcx = self.tcx;
+            let name = tcx.item_name(id);
+            if matches!(tcx.crate_name(id.krate).as_str(), "core" | "std")
+                && tcx.trait_of_assoc(id).is_none()
+                && let Some(imp) = tcx.impl_of_assoc(id)
+                && matches!(
+                    tcx.type_of(imp).skip_binder().kind(),
+                    ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)
+                )
+            {
+                match (name.as_str(), names) {
+                    ("floor" | "to_bits", [item]) => return Ok(format!("({item}).{name}()")),
+                    // Keep the numeric operand on NaN and select the right
+                    // operand on ties, including opposite signed zeroes.
+                    ("min" | "max", [a, b]) => {
+                        let op = if name.as_str() == "min" { "<" } else { ">" };
+                        return Ok(format!(
+                            "if {b} != {b} || {a} {op} {b} {{ {a} }} else {{ {b} }}"
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if let [item] = names
+                && matches!(tcx.crate_name(id.krate).as_str(), "core" | "alloc")
+                && tcx.trait_of_assoc(id).is_none()
+                && let Some(imp) = tcx.impl_of_assoc(id)
+            {
+                let owner = tcx.type_of(imp).skip_binder();
+                if name.as_str() == "as_ref"
+                    && owner.ty_adt_def().is_some_and(|def| {
+                        tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                    })
+                {
+                    // Option::as_ref rewraps a shared payload. A Blood snapshot
+                    // can stand in for it only if the representations coincide.
+                    let signature = tcx.fn_sig(id).instantiate(tcx, args.skip_binder());
+                    let signature = tcx.instantiate_bound_regions_with_erased(signature.skip_normalization());
+                    let input = signature.inputs()[0].peel_refs();
+                    let target = args.skip_binder().type_at(0);
+                    if self.ty(input)? != self.ty(signature.output())?
+                        || !self.program.types.cloneable_data(target)
+                        || self.handwritten_clone(target)
+                    {
+                        return Err("Option::as_ref callback representation".into());
+                    }
+                    return Ok((*item).to_string());
+                }
+                if name.as_str() == "to_vec" && owner.is_slice() {
+                    let element = args.skip_binder().type_at(0);
+                    if element.has_non_region_param()
+                        || self.program.types.borrowed(element)
+                        || !self.plain_copy_data(element)
+                        || self.handwritten_clone(element)
+                    {
+                        return Err("unsupported slice clone callback".into());
+                    }
+                    return Ok(format!("({item}).to_vec()"));
+                }
+                if matches!(name.as_str(), "len" | "is_empty")
+                    && (owner.is_slice()
+                        || owner.ty_adt_def().is_some_and(|def| {
+                            tcx.is_diagnostic_item(sym::Vec, def.did())
+                                || tcx.is_lang_item(def.did(), crate::LangItem::String)
+                        }))
+                {
+                    return Ok(format!("({item}).{name}()"));
+                }
+                if owner.is_char() && name.as_str() == "len_utf16" {
+                    // Rust chars are Unicode scalar values, never surrogates.
+                    return Ok(format!("if {item} < 65536 {{ 1u64 }} else {{ 2u64 }}"));
+                }
+                if (owner.is_char() || owner == tcx.types.u8)
+                    && let Some(predicate) = calls::ascii_predicate(name.as_str())
+                {
+                    return Ok(calls::ascii_ranges(item, predicate));
+                }
+                if owner.is_char() {
+                    if let Some(helper) = match name.as_str() {
+                        "from_u32" => Some("baCharFromU32"),
+                        "len_utf8" => Some("baCharWidth"),
+                        _ => crate::helpers::char_predicate(name.as_str()).map(|(helper, _)| helper),
+                    } {
+                        self.helper(helper);
+                        return Ok(format!("{helper}({item})"));
+                    }
+                }
             }
         }
         let E::Closure(closure) = expr.kind else {

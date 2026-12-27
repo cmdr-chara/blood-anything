@@ -1107,6 +1107,27 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.program.types.global_allocator(source_args)
     }
 
+    // On Unix the standard conversion from str/String (owned or shared) to
+    // PathBuf stores exactly the same bytes. Custom AsRef<OsStr> impls can
+    // run arbitrary code and are rejected by the type check.
+    fn path_text_conversion(&self, id: DefId, arg: &Expr<'tcx>, dest: Ty<'tcx>) -> bool {
+        let tcx = self.tcx;
+        let conversion = tcx.trait_of_assoc(id).is_some_and(|tr| {
+            tcx.is_diagnostic_item(sym::From, tr) || tcx.is_diagnostic_item(sym::Into, tr)
+        });
+        let source = self.check.expr_ty(arg).peel_refs();
+        conversion
+            && tcx.sess.target.options.families.iter().any(|family| family == "unix")
+            && dest
+                .peel_refs()
+                .ty_adt_def()
+                .is_some_and(|def| crate::types::is_std_path_buf(tcx, def.did()))
+            && (source.is_str()
+                || source
+                    .ty_adt_def()
+                    .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String)))
+    }
+
     // Every text type is an owned copy in Blood, so these only differ in Rust.
     fn text_conversion(&self, id: DefId, arg: &Expr<'tcx>, dest: Ty<'tcx>) -> bool {
         let tcx = self.tcx;
@@ -6034,27 +6055,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             if target.has_non_region_param() {
                 return Err("size_of of a generic type".into());
             }
-            let bytes: u64 = match target.kind() {
-                ty::Bool => 1,
-                ty::Char => 4,
-                ty::Int(kind) => match kind {
-                    ty::IntTy::I8 => 1,
-                    ty::IntTy::I16 => 2,
-                    ty::IntTy::I32 => 4,
-                    ty::IntTy::I64 | ty::IntTy::Isize => 8,
-                    ty::IntTy::I128 => 16,
-                },
-                ty::Uint(kind) => match kind {
-                    ty::UintTy::U8 => 1,
-                    ty::UintTy::U16 => 2,
-                    ty::UintTy::U32 => 4,
-                    ty::UintTy::U64 | ty::UintTy::Usize => 8,
-                    ty::UintTy::U128 => 16,
-                },
-                ty::Float(ty::FloatTy::F32) => 4,
-                ty::Float(ty::FloatTy::F64) => 8,
-                _ => return Err("size_of of a non-scalar type".into()),
-            };
+            let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            let layout = tcx
+                .layout_of(env.as_query_input(target))
+                .map_err(|_| "size_of of a type without a known layout")?;
+            let bytes = layout.size.bytes();
             return Ok(format!("{bytes}u64"));
         }
         if matches!(
@@ -6091,11 +6096,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         ) {
             return Ok("assert false".into());
         }
-        // panic_display formats one argument through Display before
-        // unwinding. The value is still evaluated for its own effects;
-        // the formatting itself reads through a shared reference, and the
-        // payload is outside the supported ABI, so diverging afterwards is
-        // exact.
+        // Both reading the argument and running Display must be inert.
         if matches!(
             tcx.def_path_str(id).as_str(),
             "core::panicking::panic_display" | "std::rt::panic_display"
@@ -6105,14 +6106,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             while let E::AddrOf(_, _, inner) = value.kind {
                 value = inner;
             }
-            if !matches!(
-                self.check.expr_ty_adjusted(value).peel_refs().kind(),
-                ty::Str
-            ) {
+            if !self.inert_panic_input(value)
+                || !self.inert_format_data(self.check.expr_ty_adjusted(value), false)
+            {
                 return Err("panic display payload".into());
             }
             let name = self.unique_local(format!("baPanicDisp{}", e.hir_id.local_id.as_u32()));
-            let mut lines = vec![format!("let {name} = {}", self.expr(value)?)];
+            let mut lines = vec![format!(
+                "let {name}: {} = {}",
+                self.ty(self.check.expr_ty(value))?,
+                self.expr(value)?
+            )];
             lines.push("assert false".into());
             return Ok(block(&lines));
         }
@@ -6345,6 +6349,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.text_conversion(id, arg, self.check.expr_ty(e))
         {
             return Ok(format!("({}).clone()", self.expr(arg)?));
+        }
+        if let [arg] = args
+            && self.path_text_conversion(id, arg, self.check.expr_ty(e))
+        {
+            return self.path_from_text(e, arg);
         }
         if let [arg] = args
             && let Some(value) = self.shared_slice_conversion(id, arg, self.check.expr_ty(e))?
@@ -8888,6 +8897,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                     _ => return Err("Option::as_deref box representation".into()),
                 }
             }
+            // Rc/Arc records admitted by shared_handle_data already have the
+            // same immutable value representation as their deref target, and
+            // the standard deref itself runs no user code.
+            ty::Adt(..) if self.program.types.shared_handle_data(payload) => {
+                let Some(target) = self.program.types.shared_handle_target(payload) else {
+                    return Err("Option::as_deref shared target".into());
+                };
+                let ty::Adt(output_def, output_args) = self.check.expr_ty(e).kind() else {
+                    return Err("Option::as_deref shared output".into());
+                };
+                if !self.tcx.is_lang_item(output_def.did(), LangItem::Option) {
+                    return Err("Option::as_deref shared output".into());
+                }
+                let output_target = output_args.type_at(0).peel_refs();
+                if output_target != target || self.ty(payload)? != self.ty(output_target)? {
+                    return Err("Option::as_deref shared representation".into());
+                }
+                None
+            }
             _ => return Err("Option::as_deref payload".into()),
         };
         if let Some(element) = element {
@@ -9869,45 +9897,183 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
+    // The trap cannot stand in for a call, a mutation or an earlier panic.
+    // Check adjustments on every projection to exclude user-defined Deref.
+    fn inert_panic_input(&self, value: &Expr<'tcx>) -> bool {
+        if !Self::builtin_read(&self.check, value) {
+            return false;
+        }
+        match value.kind {
+            E::Lit(_) => true,
+            E::Path(path) => matches!(self.check.qpath_res(&path, value.hir_id), Res::Local(_)),
+            E::Field(base, _) | E::AddrOf(_, hir::Mutability::Not, base) => {
+                self.inert_panic_input(base)
+            }
+            E::Cast(source, _) => {
+                self.check.expr_ty(source).is_numeric()
+                    && self.check.expr_ty(value).is_numeric()
+                    && self.inert_panic_input(source)
+            }
+            // Writes to an owned integer local are still emitted, including
+            // the overflow check. A write through a reference is observable.
+            E::Block(block, None) => {
+                block.stmts.iter().all(|stmt| {
+                    let StmtKind::Semi(write) = stmt.kind else {
+                        return false;
+                    };
+                    let E::AssignOp(_, place, rhs) = write.kind else {
+                        return false;
+                    };
+                    matches!(place.kind, E::Path(_))
+                        && self.check.expr_ty(place).is_integral()
+                        && self.check.type_dependent_def_id(write.hir_id).is_none()
+                        && self.inert_panic_input(place)
+                        && self.inert_panic_input(rhs)
+                }) && block.expr.is_some_and(|tail| self.inert_panic_input(tail))
+            }
+            E::Tup(fields) => fields.iter().all(|field| self.inert_panic_input(field)),
+            E::MethodCall(_, receiver, [rhs], _) => {
+                self.check.expr_ty(receiver).is_integral()
+                    && self.check.type_dependent_def_id(value.hir_id).is_some_and(|id| {
+                        self.tcx.crate_name(id.krate).as_str() == "core"
+                            && self.tcx.inherent_impl_of_assoc(id).is_some()
+                            && matches!(self.tcx.item_name(id).as_str(),
+                                "wrapping_add" | "wrapping_sub" | "wrapping_mul")
+                    })
+                    && self.inert_panic_input(receiver)
+                    && self.inert_panic_input(rhs)
+            }
+            E::MethodCall(_, receiver, [], _) => {
+                matches!(self.check.expr_ty(receiver).peel_refs().kind(), ty::Slice(_))
+                    && self.check.type_dependent_def_id(value.hir_id).is_some_and(|id| {
+                        self.tcx.crate_name(id.krate).as_str() == "core"
+                            && self.tcx.inherent_impl_of_assoc(id).is_some()
+                            && self.tcx.item_name(id).as_str() == "len"
+                    })
+                    && self.inert_panic_input(receiver)
+            }
+            _ => false,
+        }
+    }
+
+    fn inert_format_data(&self, ty: Ty<'tcx>, debug: bool) -> bool {
+        let ty = ty.peel_refs();
+        let string = ty
+            .ty_adt_def()
+            .is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::String));
+        if ty.is_primitive() || ty.is_str() || string {
+            return true;
+        }
+        if let ty::Tuple(fields) = ty.kind() {
+            return fields
+                .iter()
+                .all(|field| self.inert_format_data(field, debug));
+        }
+        debug && crate::program::inert_debug_format(self.tcx, self.id, ty).is_some()
+    }
+
+    // Extract the captured expressions of a panic formatting payload together
+    // with the formatting constructor chosen by rustc. The expressions are
+    // still lowered before the trap, so effects and an earlier panic in the
+    // payload keep Rust's order; only the final formatting implementation has
+    // to be inert.
     fn scalar_format_args<'a>(&self, message: &'a Expr<'tcx>) -> Option<Vec<&'a Expr<'tcx>>> {
         let E::Block(args, None) = message.kind else {
             return None;
         };
-        let [inputs, _] = args.stmts else {
+        let [inputs, constructors] = args.stmts else {
             return None;
         };
-        let StmtKind::Let(local) = inputs.kind else {
+        let StmtKind::Let(inputs_local) = inputs.kind else {
             return None;
         };
-        let tuple = local.init?;
+        let StmtKind::Let(constructors_local) = constructors.kind else {
+            return None;
+        };
+        let tuple = inputs_local.init?;
+        let constructor_array = constructors_local.init?;
         let E::Tup(values) = tuple.kind else {
             return None;
         };
-        if values.is_empty() {
+        let E::Array(constructor_calls) = constructor_array.kind else {
+            return None;
+        };
+        if values.is_empty() || !values.iter().all(|arg| self.inert_panic_input(arg)) {
             return None;
         }
-        values
-            .iter()
-            .map(|arg| {
-                let mut value = arg;
-                while let E::AddrOf(_, _, inner) = value.kind {
-                    value = inner;
-                }
-                let ty = self.check.expr_ty(value).peel_refs();
-                fn format_data(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
-                    let string = ty
-                        .ty_adt_def()
-                        .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String));
-                    ty.is_primitive()
-                        || ty.is_str()
-                        || string
-                        || matches!(ty.kind(), ty::Tuple(fields) if fields.iter().all(|field| {
-                            format_data(tcx, field)
-                        }))
-                }
-                format_data(self.tcx, ty).then_some(value)
-            })
-            .collect()
+        let PatKind::Binding(_, inputs_key, _, None) = inputs_local.pat.kind else {
+            return None;
+        };
+        let mut referenced = vec![false; values.len()];
+        for constructor_call in constructor_calls {
+            let E::Call(constructor, [argument]) = constructor_call.kind else {
+                return None;
+            };
+            let ty::FnDef(constructor_id, constructor_args) =
+                *self.check.expr_ty(constructor).kind()
+            else {
+                return None;
+            };
+            if self.tcx.crate_name(constructor_id.krate).as_str() != "core" {
+                return None;
+            }
+            let Some(owner) = self.tcx.inherent_impl_of_assoc(constructor_id) else {
+                return None;
+            };
+            let owner_ty = self.tcx.type_of(owner).instantiate_identity().skip_normalization();
+            if !owner_ty
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::FormatArgument))
+            {
+                return None;
+            }
+            let debug = match self.tcx.item_name(constructor_id).as_str() {
+                "new_display" => false,
+                "new_debug" => true,
+                _ => return None,
+            };
+            let Some(formatted) = constructor_args.skip_binder().get(1).and_then(|arg| arg.as_type()) else {
+                return None;
+            };
+            let E::Field(base, field) = argument.kind else {
+                return None;
+            };
+            let E::Path(path) = base.kind else {
+                return None;
+            };
+            if self.check.qpath_res(&path, base.hir_id) != Res::Local(inputs_key) {
+                return None;
+            }
+            let Ok(index) = field.name.as_str().parse::<usize>() else {
+                return None;
+            };
+            if index >= values.len() {
+                return None;
+            }
+            let ty::Ref(_, actual, hir::Mutability::Not) = *self.check.expr_ty(argument).kind()
+            else {
+                return None;
+            };
+            if actual != formatted || !self.inert_format_data(formatted, debug) {
+                return None;
+            }
+            referenced[index] = true;
+        }
+        if referenced.iter().any(|seen| !seen) {
+            return None;
+        }
+        Some(
+            values
+                .iter()
+                .map(|arg| {
+                    let mut value = arg;
+                    while let E::AddrOf(_, _, inner) = value.kind {
+                        value = inner;
+                    }
+                    value
+                })
+                .collect(),
+        )
     }
 
     // A mutable method through an owned Box runs on the unique payload while
@@ -12114,6 +12280,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if args.is_empty() && self.text_conversion(id, receiver, self.check.expr_ty(e)) {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
+        }
+        if args.is_empty() && self.path_text_conversion(id, receiver, self.check.expr_ty(e)) {
+            return self.path_from_text(e, receiver);
         }
         if args.is_empty()
             && let Some(value) = self.shared_slice_conversion(id, receiver, self.check.expr_ty(e))?
@@ -15063,6 +15232,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                     format!("let {x}: {float} = {receiver}"),
                     format!("let {b}: {float} = {base}"),
                     format!("BaFfi.{symbol}({x}) / BaFfi.{symbol}({b})"),
+                ]))
+            })());
+        }
+        if name == "fract" && args.is_empty() {
+            return Some((|| {
+                // core::f32/f64::math::fract is exactly `x - trunc(x)`. Keep
+                // the subtraction in Blood rather than approximating it with
+                // a host routine, preserving signs, infinities and NaNs.
+                let n = e.hir_id.local_id.as_u32();
+                let x = self.unique_local(format!("baFract{n}"));
+                let mapped = self.ty(ty)?;
+                let receiver = self.expr(receiver)?;
+                Ok(block(&[
+                    format!("let {x}: {mapped} = {receiver}"),
+                    format!("{x} - {x}.trunc()"),
                 ]))
             })());
         }

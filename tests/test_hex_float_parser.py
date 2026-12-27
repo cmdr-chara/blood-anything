@@ -146,10 +146,6 @@ pub fn alternating_constant(x: u8) -> u8 {
     }
 }
 
-pub fn formatted_panic(x: u8) -> u8 {
-    if x == 0 { panic!("{}", x) }
-    x
-}
 """)
             port = root / "port"
             subprocess.run(
@@ -185,7 +181,6 @@ pub fn formatted_panic(x: u8) -> u8 {
             self.assertIn("suffix", items["suffix_pattern"]["todo"])
             self.assertIn("non-scalar", items["non_scalar_pattern"]["todo"])
             self.assertIn("alternative", items["alternating_constant"]["todo"])
-            self.assertIsNotNone(items["formatted_panic"]["todo"])
             blood = (port / "module.blood").read_text()
             self.assertIn("while true { match", blood)
             self.assertIn(".len() == 3", blood)

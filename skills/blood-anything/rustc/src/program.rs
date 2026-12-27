@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod direct_result;
 pub(crate) mod field_callback;
 mod field_slice;
+pub(crate) use field_slice::inert_debug as inert_debug_format;
 mod entry_fold;
 mod group_fold;
 mod reference_field;

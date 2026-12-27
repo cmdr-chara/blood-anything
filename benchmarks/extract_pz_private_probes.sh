@@ -1,0 +1,42 @@
+#!/bin/sh
+set -eu
+crates=$1
+out=$2
+test "$(git -C "$crates/.." rev-parse HEAD)" = 1049195dbbef05fd72a2dead13ce44478d17441f
+
+# Compile the original types in the probe module to initialize private fields.
+sed '/^\/\/!/d' "$crates/pz-worldgen/src/pzby.rs" > "$out/pzby_extracted.rs"
+sed -n '/^struct Overlap {/,/^}/p; /^impl Overlap {/,/^}/p' \
+    "$crates/pz-worldgen/src/basements.rs" > "$out/overlap_extracted.rs"
+grep -q 'fn check(&self, h: &PzbyHeader' "$out/overlap_extracted.rs"
+
+# Keep the struct, its derives, constructor and predicate.
+awk '
+    /^pub struct PendingRender {/ { print previous; copy = 1 }
+    copy { print }
+    /^    pub fn has_rebuilds/ { predicate = 1 }
+    predicate && /^    }/ { print "}"; exit }
+    { previous = $0 }
+' "$crates/pz-world-render/src/invalidate.rs" > "$out/pending_render_extracted.rs"
+grep -q 'pub fn has_rebuilds' "$out/pending_render_extracted.rs"
+lib=$crates/pz-gpu/src/lib.rs
+state=$crates/pz-gpu/src/state.rs
+
+{
+    sed -n '/^\/\/\/ Render target kinds/,/^}/p' "$state"
+    echo
+    sed -n '/^\/\/\/ Where a pass draws\./,/^}/p' "$lib" | sed 's/^enum PassTarget/pub enum PassTarget/'
+    echo
+    sed -n '/^impl PassTarget {/,/^}/p' "$lib"
+    cat <<'RS'
+
+pub fn kind_probe(target: PassTarget) -> TargetKind {
+    target.kind()
+}
+RS
+} > "$out/pass_target_extracted.rs"
+
+grep -q '^pub enum TargetKind' "$out/pass_target_extracted.rs"
+grep -q '^pub enum PassTarget' "$out/pass_target_extracted.rs"
+grep -q '^impl PassTarget' "$out/pass_target_extracted.rs"
+grep -q 'PassTarget::Sky(..)' "$out/pass_target_extracted.rs"
