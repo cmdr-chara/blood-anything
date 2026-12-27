@@ -425,6 +425,112 @@ test "vector impl retains the generic source and non Copy item" {
 """
 
 
+SNAPSHOT_PARTIAL = """
+use std::cell::Cell;
+
+pub trait Position { fn position(&self) -> u32; }
+#[derive(Clone, Copy)]
+pub struct CopyReader { pos: u32 }
+impl Position for CopyReader { fn position(&self) -> u32 { self.pos } }
+pub struct SliceReader<'a> { bytes: &'a [u8], index: usize }
+impl<'a> Position for SliceReader<'a> {
+    fn position(&self) -> u32 { self.bytes.len() as u32 + self.index as u32 }
+}
+pub struct CellReader<'a> { bytes: &'a [u8], index: Cell<u32> }
+impl<'a> Position for CellReader<'a> {
+    fn position(&self) -> u32 { self.bytes.len() as u32 + self.index.get() }
+}
+
+pub trait Visit {
+    type Out;
+    fn visit(self, value: u32) -> Self::Out;
+}
+pub struct Plus(pub u32);
+impl Visit for Plus {
+    type Out = u32;
+    fn visit(self, value: u32) -> u32 { value + self.0 }
+}
+#[derive(Clone, Copy)]
+pub struct CopyPlus(pub u32);
+impl Visit for CopyPlus {
+    type Out = u32;
+    fn visit(self, value: u32) -> u32 { value + self.0 }
+}
+
+pub struct Parser<R> { read: R, scratch: Vec<u8> }
+fn apply(f: impl FnOnce(u32) -> u32) -> u32 { f(2) }
+impl<R: Position> Parser<R> {
+    fn error(&self, code: u32) -> u32 {
+        self.read.position() + code + self.scratch.len() as u32
+    }
+    pub fn fix(&self) -> u32 { apply(move |code| self.error(code)) }
+    pub fn finish<V: Visit>(&mut self, visitor: V) -> V::Out {
+        self.scratch.push(1);
+        visitor.visit(self.fix())
+    }
+}
+
+pub fn run<V: Visit>(n: u32, visitor: V) -> V::Out {
+    let data = [n as u8, 2, 3];
+    let mut parser = Parser {
+        read: SliceReader {
+            bytes: &data[..((n % 3 + 1) as usize)],
+            index: (n % 2) as usize,
+        },
+        scratch: vec![4],
+    };
+    parser.finish(visitor)
+}
+pub fn concrete(n: u32) -> u32 { run(n, Plus(3)) }
+pub fn copy_case(n: u32) -> u32 {
+    let mut parser = Parser {
+        read: CopyReader { pos: n % 7 },
+        scratch: vec![n as u8],
+    };
+    parser.finish(CopyPlus(3))
+}
+pub fn reject<V: Visit>(n: u32, visitor: V) -> V::Out {
+    let data = [n as u8, 2];
+    let mut parser = Parser {
+        read: CellReader { bytes: &data, index: Cell::new(n % 2) },
+        scratch: vec![4],
+    };
+    parser.finish(visitor)
+}
+"""
+
+SNAPSHOT_PARTIAL_ORACLE = """
+fn main() {
+    assert_eq!(run(5, Plus(3)), 11);
+    assert_eq!(run(4, Plus(7)), 13);
+    assert_eq!(concrete(5), 11);
+    assert_eq!(copy_case(5), 12);
+    assert_eq!(copy_case(11), 11);
+}
+"""
+
+SNAPSHOT_PARTIAL_DIRECT = """
+namespace baport
+fn slice_parser() -> Parser<SliceReader> {
+    Parser<SliceReader> { read: SliceReader { bytes: [1u8, 2u8], index: 1u64 }, scratch: [4u8] }
+}
+fn copy_parser() -> Parser<CopyReader> {
+    Parser<CopyReader> { read: CopyReader { pos: 5u32 }, scratch: [7u8] }
+}
+test "snapshot receiver partial instance keeps visitor generic" {
+    assert run<u32, Plus>(5u32, move Plus { field0: 3 }) == 11
+    assert run<u32, Plus>(4u32, move Plus { field0: 7 }) == 13
+    assert concrete(5u32) == 11
+    assert copy_case(5u32) == 12
+    assert copy_case(11u32) == 11
+    let copy = copy_parser()
+    assert Parser_R__finish<CopyReader, u32, CopyPlus>(mut copy, move CopyPlus { field0: 3 }) == 12
+    let slice = slice_parser()
+    assert Parser_R__finish__SliceReader_____V<u32, Plus>(mut slice, move Plus { field0: 3 }) == 10
+}
+"""
+
+
 SHARED_METHOD = """
 pub trait Score {
     type Point;
@@ -935,6 +1041,24 @@ class ProjectedMoves(unittest.TestCase):
         generated = self.compare(PARTIAL, PARTIAL_ORACLE, PARTIAL_DIRECT, 1)
         self.assertIn("std__vec__Vec_u32__choose<F_Item, F>(this.picks, mut this.src)", generated)
         self.assertRegex(generated, r"// TODO reject .*Resource")
+
+    def test_snapshot_receiver_partial_instance_keeps_visitor_generic(self):
+        generated = self.compare(
+            SNAPSHOT_PARTIAL,
+            SNAPSHOT_PARTIAL_ORACLE,
+            SNAPSHOT_PARTIAL_DIRECT,
+            1,
+        )
+        self.assertIn(
+            "pub fn Parser_R__finish__SliceReader_____V<V_Out, V: BaTrait_Visit<V_Out>>",
+            generated,
+        )
+        self.assertIn(
+            "pub fn Parser_R__finish<R: Copy + BaTrait_Position, V_Out, V: Copy + BaTrait_Visit<V_Out>>",
+            generated,
+        )
+        self.assertIn("Parser_R__finish__SliceReader_____V(mut parser, move visitor)", generated)
+        self.assertRegex(generated, r"// TODO reject .*borrowed generic argument CellReader")
 
     def test_shared_method_witness_follows_the_receiver(self):
         generated = self.compare(

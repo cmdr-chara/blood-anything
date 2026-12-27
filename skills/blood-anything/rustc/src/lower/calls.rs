@@ -1601,6 +1601,69 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty::Adt(_, fields) = receiver.kind() else {
             return None;
         };
+        // A legacy Copy bound on a receiver type parameter is often only the
+        // price of capturing a shared receiver in the generic erasure. Once
+        // that parameter is a finite snapshot type, keep the other type
+        // parameters generic and prove the receiver operations on the partial
+        // instance instead of rejecting the concrete substitution.
+        let mut receiver_substitutions = Vec::new();
+        let mut partial_receiver_valid = true;
+        for (index, actual) in args.iter().enumerate() {
+            if actual.as_region().is_some() {
+                continue;
+            }
+            if actual.as_const().is_some() {
+                if actual != identity[index] {
+                    partial_receiver_valid = false;
+                    break;
+                }
+                continue;
+            }
+            let Some(actual_ty) = actual.as_type() else {
+                continue;
+            };
+            let Some(identity_ty) = identity[index].as_type() else {
+                continue;
+            };
+            if actual_ty == identity_ty || matches!(actual_ty.kind(), ty::Param(_)) {
+                continue;
+            }
+            let receiver_param = fields.iter().any(|arg| arg == identity[index]);
+            let needs_snapshot_instance = self
+                .program
+                .functions
+                .get(&Key::original(target))
+                .is_some_and(|function| {
+                    function.copies.contains(&(index as u32)) || function.copy_relaxed
+                })
+                && !self.program.types.is_copy(actual_ty)
+                && self.program.types.snapshot_cloneable_data(actual_ty);
+            if receiver_param
+                && !actual_ty.has_non_region_param()
+                && needs_snapshot_instance
+            {
+                receiver_substitutions.push(index);
+            } else {
+                partial_receiver_valid = false;
+                break;
+            }
+        }
+        if partial_receiver_valid && !receiver_substitutions.is_empty() {
+            let mixed = tcx.mk_args_from_iter(identity.iter().enumerate().map(
+                |(index, param)| {
+                    if receiver_substitutions.contains(&index) {
+                        args[index]
+                    } else {
+                        param
+                    }
+                },
+            ));
+            return Some(Key {
+                id: target,
+                args: Some(tcx.erase_and_anonymize_regions(mixed)),
+                array_views: 0,
+            });
+        }
         let mut concrete = None;
         for (index, actual) in args.iter().enumerate() {
             if !fields.iter().any(|arg| arg == identity[index]) {
