@@ -5152,6 +5152,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(&index) = self.program.functions[&self.key].virtual_calls.get(&e.hir_id) {
             return self.bound_callback(index, args);
         }
+        if let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() {
+            let panic_entry = [
+                rustc_span::sym::panic_fmt,
+                rustc_span::sym::panic_impl,
+                rustc_span::sym::panic_display,
+                rustc_span::sym::panic_bounds_check,
+                rustc_span::sym::panic_nounwind,
+                rustc_span::sym::panic_cannot_unwind,
+                rustc_span::sym::panic_misaligned_pointer_dereference,
+                rustc_span::sym::panic_null_pointer_dereference,
+                rustc_span::sym::panic_null_reference_constructed,
+            ]
+            .iter()
+            .any(|sym| self.tcx.is_diagnostic_item(*sym, id));
+            let lang_entry = self.tcx.is_lang_item(id, LangItem::PanicFmt)
+                || self.tcx.is_lang_item(id, LangItem::ConstPanicFmt);
+            if (panic_entry || lang_entry) && self.check.expr_ty(e).is_never() {
+                // These entries never return. The formatting payload is used
+                // only for the panic message, while Blood exposes the same
+                // failure as a trap.
+                return Ok("assert false".into());
+            }
+        }
         if let E::Path(ref path) = fun.kind
             && let Res::Local(key) = self.check.qpath_res(path, fun.hir_id)
             && let Some(&closure) = self.local_closures.get(&key)
