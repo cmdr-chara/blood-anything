@@ -2509,6 +2509,89 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 return Ok((format!("{mode}{source}"), mode.is_empty()));
             }
+            if op.as_str() == "cartesian_product"
+                && let [other] = args
+                && self
+                    .tcx
+                    .trait_of_assoc(id)
+                    .is_some_and(|tr| self.tcx.def_path_str(tr).as_str() == "itertools::Itertools")
+            {
+                let range_element = |ty: Ty<'tcx>| {
+                    if let ty::Adt(def, args) = ty.kind()
+                        && self.tcx.is_lang_item(def.did(), crate::LangItem::Range)
+                    {
+                        Some(args.type_at(0))
+                    } else {
+                        None
+                    }
+                };
+                let left_element = range_element(self.check.expr_ty(recv).peel_refs())
+                    .ok_or("cartesian product range")?;
+                let right_element = range_element(self.check.expr_ty(other).peel_refs())
+                    .ok_or("cartesian product range")?;
+                let small = |ty: Ty<'tcx>| {
+                    matches!(
+                        ty.kind(),
+                        ty::Uint(ty::UintTy::U8)
+                            | ty::Uint(ty::UintTy::U16)
+                            | ty::Uint(ty::UintTy::U32)
+                    )
+                };
+                if !small(left_element) || !small(right_element) {
+                    return Err("cartesian product range".into());
+                }
+                let Some((left_start, left_end, left_inclusive)) =
+                    self.range_bounds(recv, setup)?
+                else {
+                    return Err("cartesian product range".into());
+                };
+                let Some((right_start, right_end, right_inclusive)) =
+                    self.range_bounds(other, setup)?
+                else {
+                    return Err("cartesian product range".into());
+                };
+                if left_inclusive || right_inclusive {
+                    return Err("cartesian product inclusive range".into());
+                }
+                let n = x.hir_id.local_id.as_u32();
+                let left_len = self.unique_local(format!("baProductLeftLen{n}"));
+                let right_len = self.unique_local(format!("baProductRightLen{n}"));
+                let total = self.unique_local(format!("baProductLen{n}"));
+                let length = |start: &str, end: &str| {
+                    let start64 = format!("({start}).to_u64()");
+                    let end64 = format!("({end}).to_u64()");
+                    format!(
+                        "if {start64} >= {end64} {{ 0 }} else {{ {end64} - {start64} }}"
+                    )
+                };
+                setup.push(format!(
+                    "let {left_len}: u64 = {}",
+                    length(&left_start, &left_end)
+                ));
+                setup.push(format!(
+                    "let {right_len}: u64 = {}",
+                    length(&right_start, &right_end)
+                ));
+                setup.push(format!("let {total}: u64 = {left_len} * {right_len}"));
+                let left_pos = self.unique_local(format!("baProductLeft{n}"));
+                let right_pos = self.unique_local(format!("baProductRight{n}"));
+                let left_offset = self.unique_local(format!("baProductLeftOffset{n}"));
+                let right_offset = self.unique_local(format!("baProductRightOffset{n}"));
+                let left_value = self.unique_local(format!("baProductLeftValue{n}"));
+                let right_value = self.unique_local(format!("baProductRightValue{n}"));
+                let pair = self.unique_local(format!("baProductPair{n}"));
+                let left_ty = self.ty(left_element)?;
+                let right_ty = self.ty(right_element)?;
+                steps.push(format!("let {left_pos}: u64 = {item} / {right_len}"));
+                steps.push(format!("let {right_pos}: u64 = {item} % {right_len}"));
+                steps.push(format!("let {left_offset}: {left_ty} = {left_pos}.to_{left_ty}()"));
+                steps.push(format!("let {right_offset}: {right_ty} = {right_pos}.to_{right_ty}()"));
+                steps.push(format!("let {left_value} = {left_start} + {left_offset}"));
+                steps.push(format!("let {right_value} = {right_start} + {right_offset}"));
+                steps.push(format!("let {pair} = ({left_value}, {right_value})"));
+                *item = pair;
+                return Ok((format!("0..{total}"), false));
+            }
             if self
                 .tcx
                 .trait_of_assoc(id)
