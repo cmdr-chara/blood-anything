@@ -5595,7 +5595,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let float = tcx.type_of(imp).instantiate_identity().skip_normalization()
             && float.is_floating_point()
         {
-            if let Some(code) = self.float_method(e, float, arg, tcx.item_name(id).as_str(), rest) {
+            if let Some(code) = self.float_method(e, float, arg, tcx.item_name(id).as_str(), rest, id) {
                 return code;
             }
             match (tcx.item_name(id).as_str(), rest) {
@@ -10856,7 +10856,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if ty.is_floating_point()
             && !id.is_local()
             && tcx.trait_of_assoc(id).is_none()
-            && let Some(code) = self.float_method(e, ty, receiver, name, args)
+            && let Some(code) = self.float_method(e, ty, receiver, name, args, id)
         {
             return code;
         }
@@ -13196,6 +13196,111 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
+    // Prove from rustc MIR that primitive `float::log` is exactly
+    // `ln(self) / ln(base)`. The small symbolic interpreter only accepts a
+    // single straight-line path made of copies, the log intrinsic and float
+    // division; every other operation or effect keeps the method blocked.
+    fn float_log_quotient(&self, id: DefId, ty: Ty<'tcx>) -> bool {
+        use rustc_middle::mir::{self, TerminatorKind};
+
+        #[derive(Clone, PartialEq)]
+        enum Step {
+            Receiver,
+            Base,
+            Log(Box<Step>),
+            Div(Box<Step>, Box<Step>),
+        }
+
+        let tcx = self.tcx;
+        let body = tcx.optimized_mir(id);
+        if body.arg_count != 2 || body.return_ty() != ty {
+            return false;
+        }
+        let mut env = HashMap::new();
+        env.insert(mir::Local::from_u32(1), Step::Receiver);
+        env.insert(mir::Local::from_u32(2), Step::Base);
+        let operand = |env: &HashMap<mir::Local, Step>, operand: &mir::Operand<'tcx>| {
+            let (mir::Operand::Move(place) | mir::Operand::Copy(place)) = operand else {
+                return None;
+            };
+            if !place.projection.is_empty() {
+                return None;
+            }
+            env.get(&place.local).cloned()
+        };
+        let mut at = mir::START_BLOCK;
+        let mut visited = HashSet::new();
+        loop {
+            if !visited.insert(at) {
+                return false;
+            }
+            for statement in &body[at].statements {
+                match &statement.kind {
+                    mir::StatementKind::StorageLive(_) | mir::StatementKind::StorageDead(_) => (),
+                    mir::StatementKind::Assign(assign) => {
+                        let (place, rvalue) = &**assign;
+                        if !place.projection.is_empty() {
+                            return false;
+                        }
+                        let value = match rvalue {
+                            mir::Rvalue::Use(source, _) => operand(&env, source),
+                            mir::Rvalue::BinaryOp(mir::BinOp::Div, operands) => {
+                                let left = operand(&env, &operands.0);
+                                let right = operand(&env, &operands.1);
+                                match (left, right) {
+                                    (Some(left), Some(right)) => {
+                                        Some(Step::Div(Box::new(left), Box::new(right)))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        let Some(value) = value else {
+                            return false;
+                        };
+                        env.insert(place.local, value);
+                    }
+                    _ => return false,
+                }
+            }
+            match &body[at].terminator().kind {
+                TerminatorKind::Goto { target } => at = *target,
+                TerminatorKind::Return => {
+                    let expected = Step::Div(
+                        Box::new(Step::Log(Box::new(Step::Receiver))),
+                        Box::new(Step::Log(Box::new(Step::Base))),
+                    );
+                    return env.get(&mir::RETURN_PLACE) == Some(&expected);
+                }
+                TerminatorKind::Call {
+                    func,
+                    args,
+                    destination,
+                    target: Some(next),
+                    ..
+                } if args.len() == 1 => {
+                    let ty::FnDef(callee, nested) = *func.ty(&body.local_decls, tcx).kind() else {
+                        return false;
+                    };
+                    let nested = nested.skip_binder();
+                    let intrinsic = tcx.intrinsic(callee).is_some_and(|intrinsic| {
+                        intrinsic.name == sym::log && nested.type_at(0) == ty
+                    });
+                    if !intrinsic || !destination.projection.is_empty() {
+                        return false;
+                    }
+                    let Some(input) = operand(&env, &args[0].node) else {
+                        return false;
+                    };
+                    env.insert(destination.local, Step::Log(Box::new(input)));
+                    at = *next;
+                }
+                _ => return false,
+            }
+        }
+    }
+
     fn float_method(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -13203,6 +13308,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         name: &str,
         args: &'tcx [Expr<'tcx>],
+        id: DefId,
     ) -> Option<Code> {
         if matches!(name, "to_be_bytes" | "to_le_bytes" | "to_ne_bytes") && args.is_empty() {
             return Some(self.encode_bytes(e, ty, receiver, name));
@@ -13246,6 +13352,27 @@ impl<'tcx> Lower<'_, 'tcx> {
                         "while true {{\n    if {left} % 2 != 0 {{ {power} = {power} * {base} }}\n    {left} = {left} / 2\n    if {left} == 0 {{ break }}\n    {base} = {base} * {base}\n}}"
                     ),
                     format!("if {exponent_name} < 0 {{ 1.0 / {power} }} else {{ {power} }}"),
+                ]))
+            })());
+        }
+        if name == "log"
+            && let [base] = args
+            && self.float_log_quotient(id, ty)
+        {
+            return Some((|| {
+                let n = e.hir_id.local_id.as_u32();
+                let x = self.unique_local(format!("baLogValue{n}"));
+                let b = self.unique_local(format!("baLogBase{n}"));
+                let float = self.ty(ty)?;
+                let f32 = matches!(ty.kind(), ty::Float(ty::FloatTy::F32));
+                let symbol = if f32 { "logf" } else { "log" };
+                let receiver = self.expr(receiver)?;
+                let base = self.expr(base)?;
+                self.effects.needs.insert("BaFfi".into());
+                Ok(block(&[
+                    format!("let {x}: {float} = {receiver}"),
+                    format!("let {b}: {float} = {base}"),
+                    format!("BaFfi.{symbol}({x}) / BaFfi.{symbol}({b})"),
                 ]))
             })());
         }

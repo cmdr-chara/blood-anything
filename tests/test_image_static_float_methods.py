@@ -216,7 +216,7 @@ test "static float methods direct bodies" {
             probe = root / "probe.rs"
             probe.write_text(
                 r"""
-pub fn edge_bits() -> [u64; 10] {
+pub fn edge_bits() -> [u64; 28] {
     let nan32 = f32::from_bits(0x7fc00001);
     let nan64 = f64::from_bits(0x7ff8000000000001);
     [
@@ -230,6 +230,24 @@ pub fn edge_bits() -> [u64; 10] {
         f64::powf(-0.0f64, 3.0).to_bits(),
         f64::floor(nan64).to_bits(),
         f64::powi(-0.0f64, 3).to_bits(),
+        f32::log(8.0f32, 2.0f32).to_bits() as u64,
+        8.0f32.log(2.0f32).to_bits() as u64,
+        0.0f32.log(10.0f32).to_bits() as u64,
+        (-0.0f32).log(10.0f32).to_bits() as u64,
+        (-1.0f32).log(10.0f32).to_bits() as u64,
+        nan32.log(2.0f32).to_bits() as u64,
+        8.0f32.log(nan32).to_bits() as u64,
+        f64::log(8.0f64, 2.0f64).to_bits(),
+        8.0f64.log(2.0f64).to_bits(),
+        0.0f64.log(10.0f64).to_bits(),
+        (-0.0f64).log(10.0f64).to_bits(),
+        (-1.0f64).log(10.0f64).to_bits(),
+        nan64.log(2.0f64).to_bits(),
+        8.0f64.log(nan64).to_bits(),
+        f64::MAX.log(2.0f64).to_bits(),
+        f64::MIN_POSITIVE.log(10.0f64).to_bits(),
+        1.0f64.log(1.0f64).to_bits(),
+        f64::INFINITY.log(2.0f64).to_bits(),
     ]
 }
 """
@@ -252,7 +270,7 @@ fn main() { println!("{:?}", edge_bits()); }
                 part.strip() + "u64"
                 for part in run.stdout.strip().strip("[]").split(",")
             ]
-            self.assertEqual(len(values), 10)
+            self.assertEqual(len(values), 28)
 
             port = root / "port"
             result = subprocess.run([*CLI, probe, port], capture_output=True, text=True)
@@ -264,7 +282,9 @@ fn main() { println!("{:?}", edge_bits()); }
                 """namespace baport
 
 test "qualified float nan bits and signed zeroes" {
-    assert edge_bits() == [%s]
+    provide { BaFfi } {
+        assert edge_bits() == [%s]
+    }
 }
 """
                 % ", ".join(values)
@@ -289,7 +309,7 @@ test "qualified float nan bits and signed zeroes" {
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
             self.assertIn("executed=1 passed=1 failed=0", native.stdout + native.stderr)
 
-    def test_unproven_static_float_operation_stays_todo(self):
+    def test_qualified_static_log_matches_rust_bits(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "probe.rs"
@@ -300,15 +320,46 @@ pub fn static_log() -> f64 {
 }
 '''
             )
+            oracle = root / "oracle.rs"
+            oracle.write_text(
+                r'''
+fn main() { println!("{}", f64::log(100.0, 10.0).to_bits()); }
+'''
+            )
+            binary = root / "oracle"
+            compiled = subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", oracle, "-o", binary],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+            expected = subprocess.check_output([binary], text=True).strip()
             port = root / "port"
             result = subprocess.run([*CLI, source, port], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            self.assertEqual(
-                items["static_log"]["todo"],
-                "call to std::f64::<impl f64>::log",
+            self.assertIsNone(items["static_log"]["todo"])
+            (port / "static_log.blood").write_text(
+                f'''namespace baport
+
+test "qualified static log bits" {{
+    provide {{ BaFfi }} {{
+        assert static_log().to_bits() == {expected}u64
+    }}
+}}
+'''
             )
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            native = subprocess.run(
+                ["blood", "--db", str(root / "log-test-db"), "test", "--engine", "native", "static_log.blood"],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("executed=1 passed=1 failed=0", native.stdout + native.stderr)
 
 
 if __name__ == "__main__":
