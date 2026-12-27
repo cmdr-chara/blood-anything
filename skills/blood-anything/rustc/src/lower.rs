@@ -1162,6 +1162,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if let Some(place) = self.loan_receivers.get(&expr.hir_id) {
             return Ok(Some(place.clone()));
         }
+        if let Some(place) = self.expr_substitutions.get(&expr.hir_id) {
+            return Ok(Some(place.clone()));
+        }
         match expr.kind {
             E::Path(_) => {
                 let reference = self.check.expr_ty(expr).is_ref();

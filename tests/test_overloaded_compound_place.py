@@ -31,6 +31,7 @@ impl AddAssign<u64> for Acc {
 }
 fn index_effect(order: &mut u64, at: usize) -> usize { *order = *order * 10 + 1; at }
 fn rhs_effect(order: &mut u64, value: u64) -> u64 { *order = *order * 10 + 2; value }
+fn text_effect(order: &mut u64) -> &'static str { *order = *order * 10 + 2; "x" }
 pub fn overloaded_index_probe(n: i32) -> u64 {
     let mut values = [Acc(1), Acc(10)];
     let mut order = 0u64;
@@ -73,6 +74,13 @@ pub fn overloaded_deref_probe(n: i32) -> u64 {
     let mut rows = DerefRows(vec![Acc(1)]);
     rows[(n.rem_euclid(1)) as usize] += 2;
     rows[0].0
+}
+pub fn string_index_probe(n: i32) -> u64 {
+    let mut values = vec![String::from("a"), String::from("b")];
+    let mut order = 0u64;
+    let at = (n.rem_euclid(2)) as usize;
+    values[index_effect(&mut order, at)] += text_effect(&mut order);
+    order * 100 + values[0].len() as u64 * 10 + values[1].len() as u64
 }
 '''
 
@@ -152,9 +160,9 @@ class OverloadedCompoundPlace(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             self.assertEqual(
                 report["verified_symbols"],
-                ["overloaded_index_probe", "nested_field_probe", "plain_field_probe", "nocopy_probe"],
+                ["overloaded_index_probe", "nested_field_probe", "plain_field_probe", "nocopy_probe", "string_index_probe"],
             )
-            self.assertEqual(report["verified_samples"], 128)
+            self.assertEqual(report["verified_samples"], 160)
             functions = {item["rust"]: item for item in report["functions"]}
             self.assertEqual(functions["overloaded_deref_probe"]["todo"], "overloaded compound place")
 
