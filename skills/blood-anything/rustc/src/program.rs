@@ -604,10 +604,22 @@ fn callable<'tcx>(
     // for Copy. Concrete types must be Freeze: interior mutability behind a
     // shared reference would freeze at the snapshot copy.
     let freeze = |ty: ty::Ty<'tcx>| {
+        // Types containing a type parameter cannot be proven Freeze
+        // generically even when every concrete instantiation would be;
+        // like bare parameters they are governed at instantiation.
+        // Format glue and panic locations already have an owned
+        // representation in the translator, so they carry no snapshot
+        // freezing risk either.
         ty.peel_refs()
             .walk()
             .filter_map(|part| part.as_type())
-            .filter(|inner| !matches!(inner.kind(), ty::Ref(..) | ty::Param(_)))
+            .filter(|inner| {
+                !matches!(inner.kind(), ty::Ref(..) | ty::Param(_))
+                    && !inner.has_non_region_param()
+                    && !types.format_arguments(*inner)
+                    && !types.panic_location(*inner)
+                    && !matches!(inner.kind(), ty::Dynamic(..))
+            })
             .all(|inner| inner.is_freeze(tcx, env))
     };
     // Before erasure, every shared reference in the output must be tied to
