@@ -6849,6 +6849,95 @@ impl<'tcx> Program<'tcx> {
     // exactly the impl proved by rustc, its shape, its associated types and
     // every exercised operation forwarding to a translated body with a
     // compatible ABI and effects.
+    // Row coherence at the rustc type level, never at the rendered
+    // text: Blood cannot express a witness parametric in a variable the
+    // implementor does not carry, so a use-site-concrete method parameter
+    // is incoherent when any of its trait bounds would need exactly such
+    // a witness. That happens whenever the bound trait is lifted - its
+    // synthetic Blood form carries method-level parameters as trait type
+    // arguments, which stay formal inside the row - or when the clause
+    // arguments themselves mention a row-formal parameter. Copy and Sized
+    // need no witness anywhere. Shared by validation and emission so the
+    // two can never disagree about which rows Blood would accept.
+    pub(crate) fn row_forwarding_coherent(
+        &self,
+        method: DefId,
+        operation: &Operation<'tcx>,
+        formal_indices: &[u32],
+    ) -> bool {
+        let tcx = self.types.tcx;
+        let method_param_indices: Vec<u32> = tcx
+            .generics_of(method)
+            .own_params
+            .iter()
+            .filter(|param| {
+                matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                    && !formal_indices.contains(&param.index)
+            })
+            .map(|param| param.index)
+            .collect();
+        for clause in tcx.param_env(method).caller_bounds() {
+            let Some(trait_clause) = clause.as_trait_clause() else {
+                continue;
+            };
+            let clause = trait_clause.skip_binder();
+            if tcx.is_lang_item(clause.trait_ref.def_id, crate::LangItem::Sized)
+                || Some(clause.trait_ref.def_id) == tcx.lang_items().copy_trait()
+            {
+                continue;
+            }
+            let ty::Param(self_param) = clause.trait_ref.self_ty().kind() else {
+                continue;
+            };
+            if !method_param_indices.contains(&self_param.index) {
+                continue;
+            }
+            // Does this parameter instantiate concretely at the use site?
+            // A parametric instantiation stays formal in the row and the
+            // bound is declared there instead.
+            let canonical = tcx
+                .generics_of(method)
+                .own_params
+                .iter()
+                .find(|param| param.index == self_param.index)
+                .map(|param| crate::types::type_param_name(param.name, param.index));
+            let instantiation = canonical.and_then(|name| {
+                operation
+                    .method_types
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, ty)| *ty)
+            });
+            let concrete = match instantiation {
+                Some(ty) => !ty.has_non_region_param(),
+                None => false,
+            };
+            if !concrete {
+                continue;
+            }
+            let bound_trait = clause.trait_ref.def_id;
+            let lifted = !lifted_param_order(
+                &self
+                    .exercised_operations(bound_trait)
+                    .into_values()
+                    .collect::<Vec<_>>(),
+            )
+            .is_empty();
+            let mentions_formal = clause
+                .trait_ref
+                .args
+                .iter()
+                .filter_map(|arg| arg.as_type())
+                .flat_map(|ty| ty.walk())
+                .filter_map(|arg| arg.as_type())
+                .any(|ty| matches!(ty.kind(), ty::Param(p) if formal_indices.contains(&p.index)));
+            if lifted || mentions_formal {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(crate) fn parametric_witness_definition(
         &self,
         tr: DefId,
@@ -7140,32 +7229,10 @@ impl<'tcx> Program<'tcx> {
                 };
                 instantiation_args.push(rendered);
             }
-            if for_emission {
-                for declaration in &function.generics {
-                    let Some((head, rest)) = declaration.split_once(':') else {
-                        continue;
-                    };
-                    let head = head.trim();
-                    if impl_names.iter().any(|name| name == head) {
-                        continue;
-                    }
-                    // A method-level parameter instantiated concretely at
-                    // the use site: bounds coupling it with an impl
-                    // parameter have no expressible witness in the row.
-                    // Blood cannot express a witness parametric in a
-                    // variable the implementor does not carry: any trait
-                    // bound on a use-site-concrete parameter may need
-                    // exactly such a witness inside the row, because the
-                    // synthetic traits carry the impl parameters as type
-                    // arguments even when the rendered bound does not show
-                    // them. Only the built-in Copy bound needs no witness.
-                    let needs_witness = rest
-                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                        .any(|token| !token.is_empty() && token != "Copy" && token != head);
-                    if needs_witness {
-                        return None;
-                    }
-                }
+            if for_emission
+                && !self.row_forwarding_coherent(method, operation, &own_params.iter().map(|param| param.index).collect::<Vec<_>>())
+            {
+                return None;
             }
             if generic_names.is_empty() {
                 generic_names = impl_names.clone();
@@ -12768,39 +12835,46 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 // Blood checker would refuse the row, poisoning every
                 // dependent. The validation side is unaffected: concrete
                 // instances inline the selected bodies without any row.
-                let row_formal: Vec<String> = function
-                    .generics
-                    .iter()
-                    .zip(&explicit)
-                    .filter_map(|(generic, value)| {
-                        let head = generic.split(':').next().unwrap_or("").trim();
-                        (head == value.as_str()).then(|| head.to_owned())
-                    })
-                    .collect();
-                let mut incoherent = false;
-                for (generic, value) in function.generics.iter().zip(&explicit) {
-                    let Some((head, rest)) = generic.split_once(':') else {
-                        continue;
-                    };
-                    let head = head.trim();
-                    if row_formal.iter().any(|name| name == head) {
-                        continue;
-                    }
-                    let value_is_formal = value
-                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                        .any(|token| row_formal.iter().any(|name| name == token));
-                    if value_is_formal {
-                        continue;
-                    }
-                    let needs_witness = rest
-                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                        .any(|token| !token.is_empty() && token != "Copy" && token != head);
-                    if needs_witness {
-                        incoherent = true;
-                        break;
-                    }
-                }
-                if incoherent {
+                // Row-level coherence by rustc type identity through the
+                // same predicate validation uses: the parameters that stay
+                // formal in the row are exactly the lifted method parameters
+                // plus the implementor parameters, identified positionally.
+                let formal_indices: Vec<u32> = {
+                    let method_generics = tcx.generics_of(key.id);
+                    let mut indices: Vec<u32> = operation
+                        .method_types
+                        .iter()
+                        .filter(|(_, ty)| matches!(ty.kind(), ty::Param(_)))
+                        .filter_map(|(name, _)| {
+                            method_generics
+                                .own_params
+                                .iter()
+                                .find(|param| {
+                                    crate::types::type_param_name(param.name, param.index) == *name
+                                })
+                                .map(|param| param.index)
+                        })
+                        .collect();
+                    let extra: Vec<u32> = method_generics
+                        .own_params
+                        .iter()
+                        .filter(|param| {
+                            matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                                && !indices.contains(&param.index)
+                        })
+                        .filter(|param| {
+                            explicit.iter().zip(&function.generics).any(|(value, generic)| {
+                                let head = generic.split(':').next().unwrap_or("").trim();
+                                head == crate::types::type_param_name(param.name, param.index)
+                                    && head == value.as_str()
+                            })
+                        })
+                        .map(|param| param.index)
+                        .collect();
+                    indices.extend(extra);
+                    indices
+                };
+                if !program.row_forwarding_coherent(key.id, operation, &formal_indices) {
                     supported = false;
                     break;
                 }
