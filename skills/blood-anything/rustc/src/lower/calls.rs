@@ -2812,6 +2812,82 @@ impl<'tcx> Lower<'_, 'tcx> {
         // post-translation validation can revoke it when the impl cannot
         // supply every exercised operation.
         self.solver_witnesses.borrow_mut().push((tr, arg));
+        // The impl's own where-clauses become requirements at every use of
+        // the witness: applying `impl<E: Error> Tr for T<E>` at T<X> needs
+        // X: Error, which Blood resolves textually. Instantiate the impl
+        // clauses with the implementor's arguments and propagate them like
+        // any other witnessed bound.
+        let imp = self
+            .program
+            .selected_parametric_impl(tr, arg)
+            .expect("selection checked above");
+        let ty::Adt(_, adt_args) = arg.kind() else {
+            unreachable!()
+        };
+        let imp_params: Vec<_> = tcx
+            .generics_of(imp)
+            .own_params
+            .iter()
+            .filter(|param| matches!(param.kind, ty::GenericParamDefKind::Type { .. }))
+            .collect();
+        if imp_params.len() == adt_args.len() {
+            // The impl's clauses number every parameter including lifetimes,
+            // so the substitution must supply them all: lifetimes erase,
+            // type parameters map to the implementor arguments in order.
+            let mut full_args: Vec<ty::GenericArg> = Vec::new();
+            let mut types_iter = adt_args.iter();
+            let mut shape_mismatch = false;
+            for param in &tcx.generics_of(imp).own_params {
+                match param.kind {
+                    ty::GenericParamDefKind::Lifetime => {
+                        full_args.push(tcx.lifetimes.re_erased.into());
+                    }
+                    ty::GenericParamDefKind::Type { .. } => {
+                        let Some(arg) = types_iter.next() else {
+                            shape_mismatch = true;
+                            break;
+                        };
+                        full_args.push(arg);
+                    }
+                    ty::GenericParamDefKind::Const { .. } => {
+                        shape_mismatch = true;
+                        break;
+                    }
+                }
+            }
+            let impl_args = tcx.mk_args_from_iter(full_args.iter().copied());
+            for (unnormalized, _) in tcx
+                .explicit_clauses_of(imp)
+                .instantiate_identity(tcx)
+                .iter()
+                .filter(|_| !shape_mismatch)
+            {
+                let kind = unnormalized.skip_normalization();
+                // Higher-ranked clauses cannot be inspected before binding;
+                // only simple trait clauses on plain type parameters carry
+                // a propagatable requirement.
+                if !kind.kind().bound_vars().is_empty() {
+                    continue;
+                }
+                let rustc_middle::ty::ClauseKind::Trait(bound) = kind.kind().skip_binder() else {
+                    continue;
+                };
+                if bound.trait_ref.def_id == tr
+                    || tcx.is_lang_item(bound.trait_ref.def_id, crate::LangItem::Sized)
+                {
+                    continue;
+                }
+                if !matches!(bound.trait_ref.self_ty().kind(), ty::Param(_)) {
+                    continue;
+                }
+                let instantiated = ty::EarlyBinder::bind(tcx, bound.trait_ref)
+                    .instantiate(tcx, impl_args)
+                    .skip_normalization();
+                if matches!(instantiated.self_ty().kind(), ty::Param(_)) {
+                    self.propagated_refs.borrow_mut().push(instantiated);
+                }
+            }
+        }
         true
     }
 
@@ -3003,9 +3079,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         // A captureless closure is self-contained, so no substitution is
         // needed on top of its concrete types.
         let closure_check = crate::lower::Checked {
-            raw: self.tcx.typeck(local),
-            poisoned: false,
-            tcx: self.tcx,
+            raw: Some(self.tcx.typeck(local)),
+                        tcx: self.tcx,
             args: None,
         };
         let outer = self.bindings.clone();
@@ -3864,9 +3939,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         let body = tcx.hir_maybe_body_owned_by(local)?;
         let (binding, tail) = crate::types::views::getter_tail(body)?;
         let check = Checked {
-            raw: tcx.typeck(local),
-            poisoned: false,
-            tcx,
+            raw: Some(tcx.typeck(local)),
+                        tcx,
             args: Some(instance.args),
         };
         if !matches!(check.pat_ty(body.params[0].pat).kind(), ty::Ref(_, _, hir::Mutability::Not))
@@ -4749,7 +4823,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 let Some(local) = crate::program::unsafe_outparams::uninit_as_mut_ptr_local(
                     self.tcx,
-                    self.check.raw,
+                    self.check.tables(),
                     arg,
                 ) else {
                     return Err("unproven raw out-parameter argument".into());
@@ -4800,7 +4874,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let (_, _, binding) = self
                     .program
                     .types
-                    .rc_identity_forward(self.check.raw, arg)
+                    .rc_identity_forward(self.check.tables(), arg)
                     .filter(|&(id, position, _)| id == key.id && position == index)
                     .ok_or("call requires an Rc allocation identity")?;
                 values.push(self.rc_identity_token(binding)?.to_owned());
@@ -6830,7 +6904,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(format!("BaFfi.{symbol}({})", operands.join(", ")));
             }
         }
-        if let Some([left, right]) = self.program.types.rc_ptr_eq(self.check.raw, e) {
+        if let Some([left, right]) = self.program.types.rc_ptr_eq(self.check.tables(), e) {
             return Ok(format!(
                 "({}.token == {}.token)",
                 self.rc_identity_token(left)?,
@@ -8091,7 +8165,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(block(&lines));
             }
             if let Some(uninit) =
-                crate::program::unsafe_utf8::byte_source(self.tcx, self.check.raw, bytes)
+                crate::program::unsafe_utf8::byte_source(self.tcx, self.check.tables(), bytes)
             {
                 let copied = self.unique_local(format!("baUtf8Bytes{suffix}"));
                 let at = self.unique_local(format!("baUtf8At{suffix}"));
@@ -13396,7 +13470,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Ok(format!("{}[..]", self.expr(receiver)?));
         }
-        if let Some(read) = self.program.types.optional_rc_member(self.check.raw, e) {
+        if let Some(read) = self.program.types.optional_rc_member(self.check.tables(), e) {
             let slot = format!("{}.{}", self.expr(read.base)?, read.name);
             return Ok(if read.predicate {
                 format!("(match {slot} {{ .Some(flag) => flag, .None => false }})")
@@ -14033,7 +14107,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let mut scan = Scan {
             tcx: self.tcx,
-            check: self.check.raw,
+            check: self.check.tables(),
             seen: HashSet::new(),
             found: false,
         };
@@ -16875,7 +16949,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.unwrap_option_call(self.check.expr_ty(e), &recv, false);
         }
         if option && self.is_option_unwrap(id) {
-            if let Some(field) = self.program.types.optional_projection(self.check.raw, e) {
+            if let Some(field) = self.program.types.optional_projection(self.check.tables(), e) {
                 return Ok(Self::unwrap_read(&self.expr(field)?));
             }
             if let Some(place) = self.mutable_slice_place(e)? {

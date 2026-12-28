@@ -9433,6 +9433,45 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         program.functions.get_mut(caller).unwrap().todo
                             .get_or_insert_with(|| "concrete callback witness".into());
                     }
+                    // A propagated bound on a concrete local type - the
+                    // shape solver-forwarded impl clauses take - resolves
+                    // in Blood only when the concrete row exists. Emit it
+                    // through the same witness channel when rustc proves a
+                    // positive local impl; anything else is not this
+                    // propagation's business and keeps its own handling.
+                    if !tr.is_local()
+                        && matches!(input.kind(), ty::Adt(def, _) if def.did().is_local())
+                        && !crate::types::exact_size_iterator(tcx).is_some_and(|x| x == tr)
+                    {
+                        use rustc_infer::infer::TyCtxtInferExt;
+                        use rustc_infer::traits::Obligation;
+                        use rustc_middle::traits::ObligationCause;
+                        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+                        let trait_ref = ty::TraitRef::new(tcx, tr, [input]);
+                        let infcx = tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+                        let obligation = Obligation::new(
+                            tcx,
+                            ObligationCause::dummy(),
+                            ty::ParamEnv::empty(),
+                            trait_ref,
+                        );
+                        if infcx.predicate_must_hold_modulo_regions(&obligation) {
+                            if !program.types.trait_implementations.contains_key(&tr) {
+                                let local: Vec<_> = tcx
+                                    .all_impls(tr)
+                                    .filter(|&imp| {
+                                        imp.is_local()
+                                            && tcx.impl_polarity(imp) == ty::ImplPolarity::Positive
+                                    })
+                                    .collect();
+                                program.types.trait_implementations.insert(tr, local);
+                            }
+                            concrete_witnesses
+                                .entry(*caller)
+                                .or_default()
+                                .push((tr, input));
+                        }
+                    }
                     // The formatter operation can be discovered only in the
                     // dependency's blanket impl. Check the concrete receiver
                     // even when the caller reaches it through generic wrappers.

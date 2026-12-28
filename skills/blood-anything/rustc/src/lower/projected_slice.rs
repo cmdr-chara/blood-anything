@@ -117,7 +117,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(owner) = tcx.trait_of_assoc(method) else {
             return Ok(None);
         };
-        let element = self.check.raw.expr_ty(place);
+        let element = self.check.tables().expr_ty(place);
         let ty::Alias(_, item) = element.kind() else {
             return Ok(None);
         };
@@ -140,15 +140,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             || tcx.parent(def_id) != owner
             || item.args.len() != 1
             || tcx.generics_of(method).count() != 1
-            || self.check.raw.node_args(base.hir_id).type_at(0) != source
+            || self.check.tables().node_args(base.hir_id).type_at(0) != source
             || !self.trait_bound_proven(owner, source)
             || track_caller(tcx, method)
             || !tcx.type_is_copy_modulo_regions(env, source)
             || !tcx.type_is_copy_modulo_regions(env, element)
             || !self.builtin_index(base, index)
             || self.expr_local(receiver).is_none()
-            || self.check.raw.expr_ty(receiver).peel_refs() != source
-            || !matches!(self.check.raw.expr_ty(base).kind(), ty::Ref(_, slice, m)
+            || self.check.tables().expr_ty(receiver).peel_refs() != source
+            || !matches!(self.check.tables().expr_ty(base).kind(), ty::Ref(_, slice, m)
                 if *m == mode && matches!(slice.kind(), ty::Slice(t) if *t == element))
         {
             return Ok(None);
@@ -234,7 +234,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let E::MethodCall(_, receiver, [], _) = init.kind else {
             return Ok(None);
         };
-        let ty::Ref(_, slice, hir::Mutability::Mut) = *self.check.raw.expr_ty(init).kind() else {
+        let ty::Ref(_, slice, hir::Mutability::Mut) = *self.check.tables().expr_ty(init).kind() else {
             return Ok(None);
         };
         let ty::Slice(element) = *slice.kind() else {
@@ -269,7 +269,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             || !owner.is_local()
             || tcx.generics_of(method).count() != 1
             || associated_types(tcx, owner) != [def_id]
-            || item.args.type_at(0) != self.check.raw.expr_ty(receiver)
+            || item.args.type_at(0) != self.check.tables().expr_ty(receiver)
             || !matches!(self.check.expr_ty_adjusted(receiver).kind(), ty::Ref(_, inner, hir::Mutability::Mut) if *inner == actual)
             || self.origins.contains_key(&local)
             || track_caller(tcx, method)
@@ -289,7 +289,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let env = ty::TypingEnv::post_analysis(tcx, self.id);
         if !tcx.type_is_copy_modulo_regions(env, element)
-            || !tcx.type_is_copy_modulo_regions(env, self.check.raw.expr_ty(receiver))
+            || !tcx.type_is_copy_modulo_regions(env, self.check.tables().expr_ty(receiver))
             || !b.stmts[..index].iter().any(|stmt| matches!(stmt.kind, StmtKind::Let(binding)
                 if matches!(binding.pat.kind, PatKind::Binding(hir::BindingMode::MUT, id, _, None) if id == local)))
         {
@@ -319,7 +319,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             if uses.keys.iter().any(|&id| {
                 id != key
                     && (id == local
-                        || !tcx.type_is_copy_modulo_regions(env, self.check.raw.node_type(id)))
+                        || !tcx.type_is_copy_modulo_regions(env, self.check.tables().node_type(id)))
             }) {
                 return Err("projected slice capture".into());
             }
@@ -331,7 +331,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         && !later.keys.contains(&id)
                         && tcx.type_is_copy_modulo_regions(
                             env,
-                            self.check.raw.pat_ty(binding.pat),
+                            self.check.tables().pat_ty(binding.pat),
                         ) => {}
                 StmtKind::Semi(expr)
                     if let E::Assign(lhs, _, _) = expr.kind

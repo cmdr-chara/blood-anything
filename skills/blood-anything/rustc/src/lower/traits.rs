@@ -2436,7 +2436,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty::AliasTyKind::Projection { def_id } = alias.kind else {
             return None;
         };
-        let output = self.check.raw.expr_ty(e);
+        let output = self.check.tables().expr_ty(e);
         if self.program.types.borrowed(output)
             || !output.walk().filter_map(|arg| arg.as_type()).any(|part| {
                 let ty::Alias(_, result) = part.kind() else {
@@ -2457,8 +2457,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             && matches!(borrow.kind, Adjust::Borrow(_))
             && deref.target == target
             && tcx.lang_items().deref_trait() == Some(tcx.parent(def_id))
-            && alias.args.type_at(0) == self.check.raw.expr_ty(receiver)
-            && self.check.raw.node_args(e.hir_id).type_at(0) == target
+            && alias.args.type_at(0) == self.check.tables().expr_ty(receiver)
+            && self.check.tables().node_args(e.hir_id).type_at(0) == target
         ).then_some((tr, self.check.instantiate(target)))
     }
 
@@ -2604,7 +2604,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         output: Ty<'tcx>,
     ) -> Option<Code> {
         let tcx = self.tcx;
-        let ty::FnDef(method, args) = *self.check.raw.expr_ty(expr).kind() else {
+        let ty::FnDef(method, args) = *self.check.tables().expr_ty(expr).kind() else {
             return None;
         };
         let tr = tcx.trait_of_assoc(method)?;

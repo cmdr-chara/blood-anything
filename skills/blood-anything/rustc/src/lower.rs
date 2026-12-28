@@ -131,24 +131,26 @@ pub struct FmtSpec {
 // Typeck results describe the generic HIR. Rebind type-bearing queries
 // using the same rustc arguments that instantiated the signature.
 struct Checked<'tcx> {
-    raw: &'tcx TypeckResults<'tcx>,
+    // External standalone translations have no typeck of their own: None.
+    // Every read - through the method table or the Deref implementation -
+    // funnels into tables(), which fails loudly instead of answering with
+    // another body's tables.
+    raw: Option<&'tcx TypeckResults<'tcx>>,
     tcx: TyCtxt<'tcx>,
     args: Option<ty::GenericArgsRef<'tcx>>,
-    // External standalone translations have no typeck of their own. The
-    // field carries a placeholder only because the reference type demands
-    // one; any actual read is a bug in the machine evaluator, so it fails
-    // loudly here instead of answering with another body's tables.
-    poisoned: bool,
+}
+
+impl<'tcx> Checked<'tcx> {
+    fn tables(&self) -> &'tcx TypeckResults<'tcx> {
+        self.raw
+            .expect("external translation consulted typeck tables")
+    }
 }
 
 impl<'tcx> std::ops::Deref for Checked<'tcx> {
     type Target = TypeckResults<'tcx>;
     fn deref(&self) -> &Self::Target {
-        assert!(
-            !self.poisoned,
-            "external translation consulted typeck tables"
-        );
-        self.raw
+        self.tables()
     }
 }
 
@@ -160,7 +162,7 @@ impl<'tcx> Checked<'tcx> {
         let raw = ty::EarlyBinder::bind(self.tcx, value).instantiate(self.tcx, args);
         let ty = raw.skip_normalization();
         if ty.has_aliases() && args.has_non_region_param() && !ty.has_escaping_bound_vars() {
-            let env = ty::TypingEnv::post_analysis(self.tcx, self.raw.hir_owner.def_id);
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.tables().hir_owner.def_id);
             return self.tcx.try_normalize_erasing_regions(env, raw).unwrap_or(ty);
         }
         if ty.has_aliases() && !ty.has_non_region_param() && !ty.has_escaping_bound_vars() {
@@ -172,16 +174,16 @@ impl<'tcx> Checked<'tcx> {
         ty
     }
     fn expr_ty(&self, expr: &Expr<'_>) -> Ty<'tcx> {
-        self.instantiate(self.raw.expr_ty(expr))
+        self.instantiate(self.tables().expr_ty(expr))
     }
     fn expr_ty_adjusted(&self, expr: &Expr<'_>) -> Ty<'tcx> {
-        self.instantiate(self.raw.expr_ty_adjusted(expr))
+        self.instantiate(self.tables().expr_ty_adjusted(expr))
     }
     fn pat_ty(&self, pat: &Pat<'_>) -> Ty<'tcx> {
-        self.instantiate(self.raw.pat_ty(pat))
+        self.instantiate(self.tables().pat_ty(pat))
     }
     fn node_args(&self, site: hir::HirId) -> ty::GenericArgsRef<'tcx> {
-        self.instantiate(self.raw.node_args(site))
+        self.instantiate(self.tables().node_args(site))
     }
 }
 
@@ -750,16 +752,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             id,
             key,
             check: Checked {
-                raw: if id.is_local() {
-                    tcx.typeck(id.expect_local())
-                } else {
-                    tcx.typeck(
-                        tcx.hir_body_owners()
-                            .next()
-                            .expect("external translation needs one local body"),
-                    )
-                },
-                poisoned: !id.is_local(),
+                raw: id.is_local().then(|| tcx.typeck(id.expect_local())),
                 tcx,
                 args: key.args.or_else(|| {
                     program.functions[&key].field_slice.as_ref().map(|view| view.args)
@@ -6091,9 +6084,9 @@ let {pair} = {value}[{at}].clone()
                 return Ok(false);
             }
             (owner, None)
-        } else if let Some(payload) = self.program.types.mutable_loan_payload(self.check.raw.expr_ty(init))
+        } else if let Some(payload) = self.program.types.mutable_loan_payload(self.check.tables().expr_ty(init))
             && let Some((base, field)) = crate::program::optional_loan_field(
-                &self.program.types, self.check.raw, init, payload,
+                &self.program.types, self.check.tables(), init, payload,
             )
         {
             (base, Some(field))
@@ -10491,7 +10484,7 @@ let {pair} = {value}[{at}].clone()
                         if self
                             .program
                             .types
-                            .optional_projection(self.check.raw, init)
+                            .optional_projection(self.check.tables(), init)
                             .is_some()
                         {
                             lines.push(format!("let {} = {value}", self.local_name(key)));
@@ -10500,7 +10493,7 @@ let {pair} = {value}[{at}].clone()
                         let place = self
                             .program
                             .types
-                            .rc_projection(self.check.raw, place)
+                            .rc_projection(self.check.tables(), place)
                             .unwrap_or(place);
                         if !matches!(place.kind, E::Path(_)) {
                             let shared = matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Not));
@@ -12421,7 +12414,7 @@ let {pair} = {value}[{at}].clone()
     }
 
     fn expr_unadjusted(&mut self, e: &'tcx Expr<'tcx>) -> Code {
-        if let Some(binding) = self.program.types.rc_projection(self.check.raw, e) {
+        if let Some(binding) = self.program.types.rc_projection(self.check.tables(), e) {
             return self.expr(binding);
         }
         let ty = self.check.expr_ty(e);
@@ -12503,7 +12496,7 @@ let {pair} = {value}[{at}].clone()
             return Err("overloaded slice dereference".into());
         }
         if let Some((table, index)) =
-            crate::program::unsafe_utf8::unchecked_range(self.tcx, self.check.raw, e)
+            crate::program::unsafe_utf8::unchecked_range(self.tcx, self.check.tables(), e)
         {
             let source = self.expr(table)?;
             return self.slice_range_expr(table, index, source);

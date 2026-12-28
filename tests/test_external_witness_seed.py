@@ -151,5 +151,130 @@ class ExternalWitnessSeed(unittest.TestCase):
             self.assertEqual(seeded, [])
 
 
+    def test_serde_shape_lifetime_bound_chain(self):
+        # The real serde shape: lifetime-parametric trait with a bounded
+        # associated error type, static generic Number::deserialize, and a
+        # concrete marker impl of the bound trait. The whole chain must
+        # translate, check, and match the Rust reference outputs.
+        dep = """
+pub trait Error: Sized {}
+
+pub trait Deserializer<'de>: Sized {
+    type Error: Error;
+    fn deserialize_any_u64(self) -> Result<u64, Self::Error>;
+}
+
+pub struct I128Deserializer<E> {
+    value: u64,
+    marker: std::marker::PhantomData<E>,
+}
+
+impl<E> I128Deserializer<E> {
+    pub fn new(value: u64) -> Self {
+        I128Deserializer { value, marker: std::marker::PhantomData }
+    }
+}
+
+impl<'de, E> Deserializer<'de> for I128Deserializer<E>
+where
+    E: Error,
+{
+    type Error = E;
+    fn deserialize_any_u64(self) -> Result<u64, E> {
+        Ok(self.value)
+    }
+}
+"""
+        app = """
+use depwit::{Deserializer, Error, I128Deserializer};
+
+pub struct Number(pub u64);
+
+pub struct NumError;
+impl Error for NumError {}
+
+pub trait Deserialize<'de>: Sized {
+    fn deserialize_number<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>;
+}
+
+impl<'de> Deserialize<'de> for Number {
+    fn deserialize_number<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any_u64().map(Number)
+    }
+}
+
+pub fn visit_i128<E>(value: u64) -> Result<Number, E>
+where
+    E: Error,
+{
+    let de = I128Deserializer::<E>::new(value % 200);
+    Number::deserialize_number(de)
+}
+
+pub fn probe(x: u32) -> u32 {
+    match visit_i128::<NumError>((x % 100) as u64) {
+        Ok(n) => n.0 as u32,
+        Err(_) => 0,
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            depd = root / "dep"
+            appd = root / "app"
+            (depd / "src").mkdir(parents=True)
+            (appd / "src").mkdir(parents=True)
+            (depd / "Cargo.toml").write_text(
+                '[package]\nname = "depwit"\nversion = "0.1.0"\nedition = "2021"\n'
+            )
+            (depd / "src" / "lib.rs").write_text(dep)
+            (appd / "Cargo.toml").write_text(
+                '[package]\nname = "appwit"\nversion = "0.1.0"\nedition = "2021"\n'
+                "\n[dependencies]\ndepwit = { path = \"../dep\" }\n"
+            )
+            (appd / "src" / "lib.rs").write_text(app)
+            out = root / "out"
+            subprocess.run(
+                [*CLI, str(appd / "Cargo.toml"), str(out)],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=600,
+            )
+            report = json.loads((out / "translation.json").read_text())
+            by_name = {f["name"]: f for f in report["functions"]}
+            self.assertIsNone(by_name["probe"].get("todo"))
+            self.assertIsNone(by_name["visit_i128"].get("todo"))
+            blood = (out / "port.blood").read_text()
+            # The impl bound is preserved on the witness, propagated into the
+            # generic caller, and the concrete marker row is emitted.
+            self.assertIn("impl<E: BaTrait_depwit_Error>", blood)
+            self.assertIn("E: BaTrait_depwit_Error", blood)
+            self.assertIn("impl BaTrait_depwit_Error for NumError", blood)
+            checks = "\n".join(
+                f"    assert probe({x}u32) == {y}u32" for x, y in REFERENCE.items()
+            )
+            (out / "direct_test.blood").write_text(
+                'namespace baport\n\ntest "serde-shape chain matches rust" {\n'
+                + checks
+                + "\n}\n"
+            )
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--json", "--db", out / "db"],
+                cwd=out,
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+            outcome = json.loads(result.stdout)
+            self.assertEqual(outcome["passed"], 1)
+            self.assertEqual(outcome["failed"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

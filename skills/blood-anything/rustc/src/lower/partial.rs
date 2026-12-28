@@ -311,17 +311,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(proof) = Partial::new(self, ty) else {
             return false;
         };
-        if proof.source(self.check.raw, expr, None, 0) {
+        if proof.source(self.check.tables(), expr, None, 0) {
             return true;
         }
         let mut current = expr;
         while let E::MethodCall(_, recv, _, _) = current.kind {
             if self.check.type_dependent_def_id(current.hir_id) == self.tcx.lang_items().clone_fn()
             {
-                let Some(slot) = field_key(self.check.raw, recv) else {
+                let Some(slot) = field_key(self.check.tables(), recv) else {
                     return false;
                 };
-                return proof.source(self.check.raw, expr, Some(slot), 0)
+                return proof.source(self.check.tables(), expr, Some(slot), 0)
                     && self.private_empty_slot(recv);
             }
             current = recv;
