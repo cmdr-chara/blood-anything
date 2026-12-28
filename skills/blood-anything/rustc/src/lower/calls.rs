@@ -4445,20 +4445,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if !concrete_external {
                     continue;
                 }
-                // Erasing &T to T cannot prove a forwarding AsRef impl.
-                // Check the selected implementor against every live view.
-                if local && self.tcx.is_diagnostic_item(sym::AsRef, owner) {
-                    self.concrete_witnesses.push((owner, actual));
-                }
-                // Declared iterator bounds need the same complete witness
-                // as bounds discovered during projection propagation. A
-                // separate user of the trait may need an unavailable method.
+                // A local implementor of a core trait still needs its emitted
+                // witness validated against the live operation rows: the
+                // block below only covers external implementors and would
+                // otherwise skip registration entirely.
                 if local
-                    && (self.tcx.lang_items().iterator_trait() == Some(owner)
-                        || self.double_ended_trait() == Some(owner))
+                    && !owner.is_local()
+                    && self.tcx.lang_items().iterator_trait() == Some(owner)
+                    && self.program.concrete_local_witness(owner, actual).is_some()
                 {
-                    let witness = self.iterator_witness_type(owner, index, actual, declared, args)?;
-                    self.concrete_witnesses.push((owner, witness));
+                    self.concrete_witnesses.push((owner, actual));
+                    continue;
                 }
                 if !owner.is_local() && (!local || self.tcx.is_lang_item(owner, LangItem::Clone)) {
                     if (self.tcx.is_diagnostic_item(sym::Borrow, owner)

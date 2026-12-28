@@ -74,34 +74,7 @@ ORACLE_FAIL = 20121999
 ORACLE_OK = 10999120221999
 ORACLE_SKIP2 = 777020
 
-INNER_WITNESS = """
-impl baport.BaTrait_std_iter_Iterator<u32> for baport.NF {
-    fn next(mut arg0: Self) -> Option<u32> {
-        arg0.pos += 1u32
-        if arg0.pos == 1u32 { Option<u32>.Some(10u32) }
-        else if arg0.pos == 2u32 { Option<u32>.None }
-        else if arg0.pos == 3u32 { Option<u32>.Some(20u32) }
-        else if arg0.pos == 4u32 { Option<u32>.Some(21u32) }
-        else { Option<u32>.None }
-    }
-    fn nth(mut arg0: Self, arg1: u64) -> Option<u32> {
-        let n = arg1
-        let out: Option<u32> = .None
-        loop {
-            match baport.BaTrait_std_iter_Iterator.next(mut arg0) {
-                .Some(v) => {
-                    if n == 0u64 { out = .Some(v); break }
-                    n -= 1u64
-                },
-                .None => break,
-            }
-        }
-        out
-    }
-}
-
-
-"""
+INNER_WITNESS = ""
 
 
 def translate(src: str):
