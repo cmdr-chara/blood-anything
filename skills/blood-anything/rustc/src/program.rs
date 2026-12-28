@@ -8216,7 +8216,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
     let mut composite_edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
     let mut fused_items = Vec::new();
-    let mut cascade_retries: HashMap<Key, usize> = HashMap::new();
+    let mut cascade_ready: HashSet<DefId> = HashSet::new();
+    let mut cascade_retried: HashSet<(Key, DefId)> = HashSet::new();
     while cursor < ids.len() {
         // External generic impl methods demanded by the conditional witness
         // surface join the worklist like any requested instance: rustc
@@ -8441,47 +8442,50 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         f.effects = effects;
         f.calls = calls;
         cursor += 1;
-        if cursor == ids.len() {
-            // Conditional witnesses are registered optimistically during the
-            // first lowering of a caller, before the demanded external
-            // methods have been lowered. Once every method of the impl is
-            // clean the dependent callers are re-queued so their acceptance
-            // reflects the lowered reality; retries are bounded because
-            // lowering is deterministic.
-            let dependents = program.conditional_dependents.borrow().clone();
-            for (imp, caller) in dependents {
-                let ready = tcx
-                    .associated_items(imp)
-                    .in_definition_order()
-                    .filter(|item| matches!(item.kind, ty::AssocKind::Fn { .. }))
-                    .all(|item| {
-                        program
-                            .functions
-                            .get(&Key::original(item.def_id))
-                            .is_some_and(|function| function.todo.is_none())
-                    });
-                if !ready {
+        // Conditional witnesses are registered optimistically during the
+        // first lowering of a caller, before the demanded external methods
+        // have been lowered. Impl readiness is monotone inside the worklist
+        // (a lowered method is never re-lowered), so each impl turns ready
+        // at most once: exactly then its dependent callers are re-queued,
+        // wherever the cursor stands. A caller is retried at most once per
+        // impl it depends on — termination comes from the finite set of
+        // impls, not from any counter, and a blocked method simply never
+        // turns its impl ready, so no caller is ever reactivated by it.
+        let dependents = program.conditional_dependents.borrow().clone();
+        for (imp, caller) in dependents {
+            if cascade_ready.contains(&imp) {
+                continue;
+            }
+            let ready = tcx
+                .associated_items(imp)
+                .in_definition_order()
+                .filter(|item| matches!(item.kind, ty::AssocKind::Fn { .. }))
+                .all(|item| {
+                    program
+                        .functions
+                        .get(&Key::original(item.def_id))
+                        .is_some_and(|function| function.todo.is_none())
+                });
+            if !ready {
+                continue;
+            }
+            cascade_ready.insert(imp);
+            let retry_keys: Vec<Key> = program
+                .functions
+                .keys()
+                .filter(|key| key.id == caller)
+                .copied()
+                .collect();
+            for key in retry_keys {
+                if program.functions[&key].todo.is_none() {
                     continue;
                 }
-                let retry_keys: Vec<Key> = program
-                    .functions
-                    .keys()
-                    .filter(|key| key.id == caller)
-                    .copied()
-                    .collect();
-                for key in retry_keys {
-                    if program.functions[&key].todo.is_none() {
-                        continue;
-                    }
-                    let count = cascade_retries.entry(key).or_insert(0);
-                    if *count >= 4 {
-                        continue;
-                    }
-                    *count += 1;
-                    program.functions.get_mut(&key).unwrap().todo = None;
-                    depths.push(0);
-                    ids.push(key);
+                if !cascade_retried.insert((key, imp)) {
+                    continue;
                 }
+                program.functions.get_mut(&key).unwrap().todo = None;
+                depths.push(0);
+                ids.push(key);
             }
         }
     }
@@ -9464,10 +9468,14 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             item["code"] = json!(code);
             // Automatically derived implementations are lowered so callers
             // can use them, but they are not inventory: the count of bodies
-            // rustc writes by hand does not include them.
+            // rustc writes by hand does not include them. Dependency-crate
+            // MIR bodies lowered on demand are internal witness support in
+            // exactly the same sense: they carry no source body of this
+            // crate, so they never count as translated or blocked rows.
             if tcx
                 .impl_of_assoc(id.id)
                 .is_some_and(|imp| tcx.is_automatically_derived(imp))
+                || !id.id.is_local()
             {
                 derived.push(item);
             } else {
