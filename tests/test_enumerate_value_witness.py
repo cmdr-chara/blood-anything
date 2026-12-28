@@ -61,6 +61,83 @@ pub fn drive() -> u64 {
 
 ORACLE = 1010202040
 
+SOUNDNESS = """
+pub struct Trick { pub pos: u32, pub polls: u32 }
+impl Iterator for Trick {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        self.polls += 1;
+        if self.pos < 2 { self.pos += 1; Some(self.pos * 10) } else { None }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (7, Some(7))
+    }
+}
+pub fn take_hint<I: Iterator>(it: I) -> usize {
+    it.size_hint().0
+}
+pub fn take_one<I: Iterator>(mut it: I) -> Option<I::Item> {
+    it.next()
+}
+pub fn drive_hint() -> u64 {
+    take_hint(Trick { pos: 0, polls: 0 }.enumerate()) as u64
+}
+pub fn drive_nested() -> u64 {
+    match take_one(Trick { pos: 0, polls: 0 }.enumerate().enumerate()) {
+        Some((oi, (ii, x))) => oi as u64 * 10000 + ii as u64 * 100 + x as u64,
+        None => 0,
+    }
+}
+pub fn drive_past_none() -> u64 {
+    let mut e = Trick { pos: 0, polls: 0 }.enumerate();
+    let mut acc = 0u64;
+    for _ in 0..5 {
+        match e.next() {
+            Some((i, x)) => acc = acc * 100 + i as u64 * 10 + x as u64 / 10,
+            None => acc = acc * 100 + 99,
+        }
+    }
+    acc
+}
+"""
+
+NEGATIVE_FOLD = """
+pub struct Seq { pub pos: u32 }
+impl Iterator for Seq {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.pos < 3 { self.pos += 1; Some(self.pos * 10) } else { None }
+    }
+}
+pub fn fold_it<I: Iterator>(it: I) -> u64 {
+    it.fold(0u64, |acc, _| acc + 1)
+}
+pub fn drive() -> u64 {
+    fold_it(Seq { pos: 0 }.enumerate())
+}
+"""
+
+NEGATIVE_UNTRANSLATABLE_HINT = """
+pub struct Weird { pub pos: u32 }
+impl Iterator for Weird {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.pos < 3 { self.pos += 1; Some(self.pos * 10) } else { None }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (unsafe { core::arch::asm!("nop"); 5usize }, Some(9))
+    }
+}
+pub fn take_hint<I: Iterator>(it: I) -> usize {
+    it.size_hint().0
+}
+pub fn drive() -> u64 {
+    take_hint(Weird { pos: 2 }.enumerate()) as u64
+}
+"""
+
+
+
 
 def translate(src: str):
     tmp = pathlib.Path(tempfile.mkdtemp())
@@ -113,6 +190,35 @@ class EnumerateValueWitnessTest(unittest.TestCase):
     def test_unsupported_operation_refused(self):
         data, _ = translate(NEGATIVE_COUNT)
         self.assertIsNone(entry(data, "count_rest")["todo"])
+        self.assertEqual(entry(data, "drive")["todo"], "concrete trait witness")
+
+    def test_custom_size_hint_override_nested_past_none(self):
+        if not installed():
+            self.skipTest("requires blood")
+        data, out = translate(SOUNDNESS)
+        for name in ["drive_hint", "drive_nested", "drive_past_none"]:
+            self.assertIsNone(entry(data, name)["todo"], name)
+        test = out / "sound_test.blood"
+        test.write_text(
+            'test "custom hint" {\n    assert baport.drive_hint() == 7u64\n}\n'
+            'test "nested" {\n    assert baport.drive_nested() == 10u64\n}\n'
+            'test "past none" {\n    assert baport.drive_past_none() == 112999999u64\n}\n'
+        )
+        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+        env["PATH"] = "/home/ubuntu/.local/ba-tools-023:" + env.get("PATH", "")
+        result = subprocess.run(
+            ["blood", "--db", str(out / "blooddb"), "test", "--engine", "native", "sound_test.blood"],
+            cwd=out, env=env, capture_output=True, text=True,
+        )
+        self.assertIn("passed=3", result.stdout + result.stderr, result.stdout + result.stderr)
+
+    def test_fold_through_enumerate_refused(self):
+        data, _ = translate(NEGATIVE_FOLD)
+        self.assertIsNone(entry(data, "fold_it")["todo"])
+        self.assertEqual(entry(data, "drive")["todo"], "concrete trait witness")
+
+    def test_untranslatable_size_hint_not_defaulted(self):
+        data, _ = translate(NEGATIVE_UNTRANSLATABLE_HINT)
         self.assertEqual(entry(data, "drive")["todo"], "concrete trait witness")
 
 
