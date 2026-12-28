@@ -2857,9 +2857,22 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             return Ok(None);
         }
         // A witness row is shared by all callers. A type parameter from
-        // one caller would escape its scope in the method declaration.
+        // one caller would escape its scope in the method declaration, so a
+        // parametric method argument is admitted only as a plain type
+        // parameter and lifted to a parameter of the synthetic trait: the
+        // declaration renders the method's own formal parameter canonically
+        // and the trait carries it as a shared type parameter. Projections
+        // and other composed parametric types cannot lift this way.
         let method_types = super::traits::method_type_arguments(self.tcx(), method, operation_args);
-        if method_types.iter().any(|(_, ty)| ty.has_non_region_param()) {
+        let lifted_method_types: Vec<(String, Ty<'tcx>)> = method_types
+            .iter()
+            .filter(|(_, ty)| ty.has_non_region_param())
+            .map(|(name, ty)| (name.clone(), *ty))
+            .collect();
+        if lifted_method_types
+            .iter()
+            .any(|(_, ty)| !matches!(ty.kind(), ty::Param(_)))
+        {
             return Ok(None);
         }
         let raw_sig = self
@@ -2873,8 +2886,31 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         // only the type arguments belonging to this method.
         let parents = self.tcx().generics_of(owner).count();
         let identity = ty::GenericArgs::identity_for_item(self.tcx(), method);
+        // Lifted method parameters stay formal in the declaration: the
+        // synthetic trait binds them, so the rendered signature names the
+        // method's own canonical parameter instead of any caller scope.
         let declaration_args = self.tcx().mk_args_from_iter(
-            identity.iter().take(parents).chain(operation_args.iter().skip(parents)),
+            identity.iter().enumerate().map(|(index, arg)| {
+                if index < parents
+                    || lifted_method_types
+                        .iter()
+                        .any(|(lifted, _)| {
+                            self.tcx()
+                                .generics_of(method)
+                                .own_params
+                                .iter()
+                                .any(|param| {
+                                    param.index as usize == index
+                                        && crate::types::type_param_name(param.name, param.index)
+                                            == *lifted
+                                })
+                        })
+                {
+                    arg
+                } else {
+                    operation_args[index]
+                }
+            }),
         );
         let declaration_sig = self.tcx().instantiate_bound_regions_with_erased(
             self.tcx()
@@ -3027,7 +3063,15 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         }
         let mut params = Vec::new();
         for (index, input) in declaration_sig.inputs().iter().enumerate() {
-            let mode = if mutable_inputs.contains(&index) { "mut " } else { "" };
+            // A witness operation consumes every by-value input exactly like
+            // the Rust method does; only references stay shared (or mutable).
+            let mode = if mutable_inputs.contains(&index) {
+                "mut "
+            } else if matches!(input.kind(), ty::Ref(..)) {
+                ""
+            } else {
+                "move "
+            };
             let Ok(rendered) = render_ty(*input) else {
                 return Ok(None);
             };
@@ -3042,7 +3086,10 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             return Ok(None);
         }
         let mut suffix = String::new();
-        for (_, actual) in &method_types {
+        for (method_key, actual) in &method_types {
+            if lifted_method_types.iter().any(|(lifted, _)| lifted == method_key) {
+                continue;
+            }
             let Ok(rendered) = self.lower.program.types.signature_type(*actual) else {
                 return Ok(None);
             };

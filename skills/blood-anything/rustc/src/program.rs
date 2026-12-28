@@ -274,6 +274,81 @@ pub struct Function<'tcx> {
     pub read_dispatch: std::cell::Cell<bool>,
 }
 
+
+// Trait bounds in a function signature are written before the body lowers,
+// so they cannot mention method type arguments that only the operations
+// reveal. Once the operations are known, every bound mentioning the
+// synthetic trait is completed with the lifted parameters in declaration
+// order: the same criterion the trait emission uses, shared by construction.
+fn generics_with_lifted_bounds<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    generics: &[String],
+    operations: &[Operation<'tcx>],
+) -> Vec<String> {
+    let mut lifted: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for operation in operations {
+        let mut types: Vec<(&String, &Ty)> = Vec::new();
+        for (method_key, actual) in &operation.method_types {
+            if actual.has_non_region_param()
+                && matches!(actual.kind(), ty::Param(_))
+                && !types.iter().any(|(existing, _)| existing.as_str() == method_key.as_str())
+            {
+                types.push((method_key, actual));
+            }
+        }
+        if types.is_empty() {
+            continue;
+        }
+        let name = trait_name(tcx, operation.owner);
+        let entry = lifted.entry(name).or_default();
+        for (_, actual) in types {
+            let ty::Param(param) = actual.kind() else {
+                continue;
+            };
+            let rendered = crate::types::type_param_name(param.name, param.index);
+            if !entry.contains(&rendered) {
+                entry.push(rendered);
+            }
+        }
+    }
+    if lifted.is_empty() {
+        return generics.to_vec();
+    }
+    generics
+        .iter()
+        .map(|generic| {
+            for (name, types) in &lifted {
+                let needle = format!("{name}<");
+                if let Some(at) = generic.find(&needle) {
+                    let insert_at = at + needle.len();
+                    let head = &generic[..insert_at];
+                    let tail = &generic[insert_at..];
+                    if let Some(close) = tail.find('>') {
+                        let existing = &tail[..close];
+                        let missing: Vec<_> = types
+                            .iter()
+                            .filter(|ty| !existing.split(',').map(|part| part.trim()).any(|part| part == ty.as_str()))
+                            .collect();
+                        if !missing.is_empty() {
+                            let addition = missing
+                                .iter()
+                                .map(|ty| ty.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            return format!(
+                                "{head}{existing}, {addition}{}",
+                                &tail[close..]
+                            );
+                        }
+                    }
+                }
+            }
+            generic.clone()
+        })
+        .collect()
+}
+
+
 fn type_may_hide_borrowed_source<'tcx>(
     tcx: TyCtxt<'tcx>,
     types: &Types<'tcx>,
@@ -5580,6 +5655,7 @@ impl<'tcx> Function<'tcx> {
 
     fn code(
         &self,
+        tcx: TyCtxt<'tcx>,
         body: &str,
         public: bool,
         called_in_crate: bool,
@@ -5609,6 +5685,7 @@ impl<'tcx> Function<'tcx> {
         } else {
             self.generics.clone()
         };
+        generics = generics_with_lifted_bounds(tcx, &generics, &self.operations);
         if self.operations.is_empty() {
             for operation in &self.loan_operations {
                 operation.relax_receiver(&mut generics);
@@ -5730,7 +5807,7 @@ impl<'tcx> Function<'tcx> {
                 }
                 let mut head2 = format!("{vis} fn {}", self.name);
                 if !self.generics.is_empty() {
-                    head2.push_str(&format!("<{}>", self.generics.join(", ")));
+                    head2.push_str(&format!("<{}>", generics_with_lifted_bounds(tcx, &self.generics, &self.operations).join(", ")));
                 }
                 head2.push_str(&format!("({args2})"));
                 if self.output != "()" {
@@ -5820,6 +5897,14 @@ pub struct Program<'tcx> {
     // re-seed it, or callers with a valid pre-existing fallback would be
     // captured by a key that can never succeed.
     pub failed_instances: std::cell::RefCell<HashSet<Key<'tcx>>>,
+    // Concrete substitutions at call sites that instantiate a generic body
+    // whose synthetic trait carries lifted method parameters: (trait,
+    // implementor blood name) -> (implementor type, concrete vectors). The
+    // only source of witness rows for lifted operations, because rustc
+    // proves each instantiation by monomorphizing it.
+    pub lifted_instantiations: std::cell::RefCell<
+        HashMap<(DefId, String), (Ty<'tcx>, BTreeSet<Vec<String>>)>,
+    >,
 }
 
 const REPEATED_BOUND: &str = "two instances of one parameterized trait";
@@ -6037,12 +6122,33 @@ impl<'tcx> Program<'tcx> {
     pub(crate) fn witness_impls(&self, tr: DefId) -> Vec<(DefId, Ty<'tcx>, String)> {
         let tcx = self.types.tcx;
         let mut rows = Vec::new();
-        for &imp in self
-            .types
-            .trait_implementations
-            .get(&tr)
-            .into_iter()
-            .flatten()
+        // A trait whose operations lift method-level type parameters onto the
+        // synthetic witness is exercised through generic bodies, so the
+        // propagation-driven registration never sees a concrete implementor.
+        // The impl rows are still keyed by exact concrete type equality, and
+        // validation proves each use through the same builder the emission
+        // uses, so considering every positive local impl cannot select an
+        // implementation rustc would not.
+        let lifted = self.exercised_operations(tr).values().any(|operation| {
+            operation
+                .method_types
+                .iter()
+                .any(|(_, ty)| matches!(ty.kind(), ty::Param(_)))
+        });
+        let registered: Vec<DefId> = if lifted {
+            tcx.all_impls(tr)
+                .filter(|&imp| imp.is_local() && tcx.impl_polarity(imp) == ty::ImplPolarity::Positive)
+                .collect()
+        } else {
+            self.types
+                .trait_implementations
+                .get(&tr)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect()
+        };
+        for &imp in &registered
         {
             let ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
             if ty.has_non_region_param() || wide_int(ty) || crate::types::uninhabited_ty(tcx, ty, 0)
@@ -6417,6 +6523,41 @@ impl<'tcx> Program<'tcx> {
 
     fn concrete_local_witness_supported(&self, owner: DefId, actual: Ty<'tcx>) -> bool {
         let tcx = self.types.tcx;
+        // Lifted method parameters are witnessed only by the concrete rows
+        // collected from real instances: the implementor is supported exactly
+        // when the shared builder emits a row for it and reports no conflict.
+        {
+            let operations = self.exercised_operations(owner);
+            if operations.values().any(|operation| {
+                operation
+                    .method_types
+                    .iter()
+                    .any(|(_, ty)| matches!(ty.kind(), ty::Param(_)))
+            }) {
+                let associated: Vec<DefId> = tcx
+                    .associated_items(owner)
+                    .in_definition_order()
+                    .filter(|item| item.is_type())
+                    .map(|item| item.def_id)
+                    .collect();
+                let (_, conflicted, covered) = self.lifted_concrete_rows(
+                    owner,
+                    &crate::types::trait_name(tcx, owner),
+                    &associated,
+                    &operations,
+                );
+                let erased = tcx.erase_and_anonymize_regions(actual);
+                if conflicted
+                    .iter()
+                    .any(|ty| tcx.erase_and_anonymize_regions(*ty) == erased)
+                {
+                    return false;
+                }
+                return covered
+                    .iter()
+                    .any(|ty| tcx.erase_and_anonymize_regions(*ty) == erased);
+            }
+        }
         if tcx.lang_items().iterator_trait() == Some(owner)
             && crate::types::is_std_iter_fuse(tcx, actual)
             && let ty::Adt(def, args) = actual.kind()
@@ -7302,6 +7443,181 @@ impl<'tcx> Program<'tcx> {
                 .is_some()
     }
 
+    // Concrete witness rows for operations whose method-level type
+    // parameters are lifted onto the synthetic trait. Blood rejects both a
+    // generic impl parameter absent from the implementor type and two rows
+    // whose Self types unify, so the only representable shape is one row per
+    // proven (implementor, substitution) pair. The pairs are exactly the
+    // instances rustc monomorphized: an instance exists only when a real
+    // concrete use required it, so the rows cover every use and never invent
+    // one. Validation and emission share this builder, and an implementor
+    // reaching the trait with two distinct substitutions is a conflict that
+    // refuses every dependent rather than silently picking one row.
+    pub(crate) fn lifted_concrete_rows(
+        &self,
+        tr: DefId,
+        name: &str,
+        associated: &[DefId],
+        operations: &BTreeMap<String, Operation<'tcx>>,
+    ) -> (Vec<String>, Vec<Ty<'tcx>>, Vec<Ty<'tcx>>) {
+        let tcx = self.types.tcx;
+        let lifted_order: Vec<String> = {
+            let mut names: Vec<String> = operations
+                .values()
+                .flat_map(|operation| {
+                    operation.method_types.iter().filter_map(|(n, ty)| {
+                        matches!(ty.kind(), ty::Param(_)).then(|| n.clone())
+                    })
+                })
+                .collect();
+            names.sort();
+            names.dedup();
+            names
+        };
+        if lifted_order.is_empty() {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        let mut rows = Vec::new();
+        let mut conflicted = Vec::new();
+        let mut covered = Vec::new();
+        for ((owner, implementor), (implementor_ty, vectors)) in
+            self.lifted_instantiations.borrow().iter()
+        {
+            if *owner != tr {
+                continue;
+            }
+            if vectors.len() > 1 {
+                // Two distinct substitutions for the same implementor can
+                // never both be rows, and picking either would be silent:
+                // refuse every dependent instead.
+                conflicted.push(*implementor_ty);
+                continue;
+            }
+            let Some(vector) = vectors.iter().next() else {
+                continue;
+            };
+            // Every exercised operation must forward to a rendered method
+            // body at this substitution, or the row would be partial.
+            let Some(imp) = operator_impl(tcx, tr, *implementor_ty) else {
+                continue;
+            };
+            let mut trait_substitutions: Vec<(String, String)> = Vec::new();
+            let mut arguments: Vec<String> = Vec::new();
+            let mut row_supported = true;
+            for &item in associated {
+                let Some(implemented) = implemented_type(tcx, *implementor_ty, item) else {
+                    row_supported = false;
+                    break;
+                };
+                let Ok(rendered) = self.types.blood(implemented) else {
+                    row_supported = false;
+                    break;
+                };
+                arguments.push(rendered);
+            }
+            if !row_supported {
+                continue;
+            }
+            for (name, value) in lifted_order.iter().zip(vector.iter()) {
+                trait_substitutions.push((name.clone(), value.clone()));
+            }
+            let mut method_rows = Vec::new();
+            for operation in operations.values() {
+                let target = tcx
+                    .impl_item_implementor_ids(imp)
+                    .get(&operation.method)
+                    .copied()
+                    .unwrap_or(operation.method);
+                let key = Key::original(target);
+                let Some(function) = self.functions.get(&key) else {
+                    row_supported = false;
+                    break;
+                };
+                if function.todo.is_some() {
+                    row_supported = false;
+                    break;
+                }
+                // The method's own type parameters instantiate with the
+                // concrete vector entries in canonical order.
+                let method_generics = tcx.generics_of(target);
+                let mut instantiation_args = Vec::new();
+                for param in &method_generics.own_params {
+                    if !matches!(param.kind, ty::GenericParamDefKind::Type { .. }) {
+                        continue;
+                    }
+                    let canonical = crate::types::type_param_name(param.name, param.index);
+                    let Some(position) = lifted_order.iter().position(|n| *n == canonical)
+                    else {
+                        row_supported = false;
+                        break;
+                    };
+                    instantiation_args.push(vector[position].clone());
+                }
+                if !row_supported {
+                    break;
+                }
+                let instantiation = if instantiation_args.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", instantiation_args.join(", "))
+                };
+                let Some(inputs) = operation_input_parts(&operation.declaration) else {
+                    row_supported = false;
+                    break;
+                };
+                let params: Vec<String> = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (mode, ty))| {
+                        let concrete = concrete_operation_type(
+                            ty,
+                            tcx,
+                            &associated,
+                            &arguments,
+                            &trait_substitutions,
+                            implementor,
+                        );
+                        format!("{mode}arg{index}: {concrete}")
+                    })
+                    .collect();
+                let result = concrete_operation_type(
+                    &operation.result,
+                    tcx,
+                    &associated,
+                    &arguments,
+                    &trait_substitutions,
+                    implementor,
+                );
+                let forward: Vec<String> = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (mode, _))| format!("{mode}arg{index}"))
+                    .collect();
+                method_rows.push(format!(
+                    "fn {}({}) -> {} {{ {}{}({}) }}",
+                    operation.name,
+                    params.join(", "),
+                    result,
+                    function.name,
+                    instantiation,
+                    forward.join(", ")
+                ));
+            }
+            if !row_supported {
+                continue;
+            }
+            let mut witness_arguments: Vec<String> = arguments.clone();
+            witness_arguments.extend(vector.iter().cloned());
+            rows.push(format!(
+                "impl {name}<{}> for {implementor} {{\n    {}\n}}",
+                witness_arguments.join(", "),
+                method_rows.join("\n    ")
+            ));
+            covered.push(*implementor_ty);
+        }
+        (rows, conflicted, covered)
+    }
+
     fn validate_concrete_witnesses(
         &mut self,
         ids: &[Key<'tcx>],
@@ -7445,7 +7761,7 @@ impl<'tcx> Program<'tcx> {
             ..Function::default()
         };
         let f = self.functions.get_mut(&key).unwrap();
-        f.component_body = variant.code(&body, false, true, None, false);
+        f.component_body = variant.code(self.types.tcx, &body, false, true, None, false);
         f.component_name = variant.name;
         f.component_ops = ops;
     }
@@ -8822,13 +9138,30 @@ pub(crate) fn implemented_type<'tcx>(
     // additional lifetime/type/const arguments; even when rustc accepts the
     // count check, constructing the projection without those arguments can
     // ICE. Ordinary associated types have no own parameters.
-    if !tcx.generics_of(item).own_params.is_empty()
-        || tcx.generics_of(item).count() != 1
-        || implementor.has_non_region_param()
-    {
+    if !tcx.generics_of(item).own_params.is_empty() || implementor.has_non_region_param() {
         return None;
     }
-    let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, [implementor]);
+    // The projection args are the implementor for Self plus an erased
+    // lifetime for every lifetime parameter of the trait; type or const
+    // parameters beyond Self cannot be supplied here, because the associated
+    // type could depend on them.
+    let mut args = Vec::new();
+    let item_generics = tcx.generics_of(item);
+    let item_params: Vec<_> = (0..item_generics.count())
+        .map(|i| item_generics.param_at(i, tcx))
+        .collect();
+    for param in &item_params {
+        match &param.kind {
+            ty::GenericParamDefKind::Type { .. } if param.name == rustc_span::kw::SelfUpper => {
+                args.push(implementor.into());
+            }
+            ty::GenericParamDefKind::Lifetime => {
+                args.push(tcx.lifetimes.re_erased.into());
+            }
+            _ => return None,
+        }
+    }
+    let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, tcx.mk_args(&args));
     tcx.try_normalize_erasing_regions(
         ty::TypingEnv::fully_monomorphized(),
         ty::Unnormalized::new_wip(projection),
@@ -9453,6 +9786,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         std_range_iterator_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
         failed_instances: std::cell::RefCell::new(HashSet::new()),
+        lifted_instantiations: std::cell::RefCell::new(HashMap::new()),
         global_names: used,
     };
     for &key in &ids {
@@ -10838,11 +11172,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             .source_map()
             .span_to_diagnostic_string(tcx.def_span(id.id).source_callsite());
         if f.todo.is_none() && f.read_dispatch.get() {
-            definitions.push(f.code(&bodies[&id], false, true, None, true));
+            definitions.push(f.code(tcx, &bodies[&id], false, true, None, true));
         }
         let code = match &f.todo {
             Some(reason) => format!("// TODO {path} at {loc}: {reason}").replace(['\n', '\r'], " "),
             None => f.code(
+                tcx,
                 &bodies[&id],
                 tcx.visibility(id.id).is_public() && id.array_views == 0,
                 program
@@ -10988,6 +11323,17 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 .iter()
                 .map(|&item| projection_name(tcx, "Self", item)),
         );
+        // Method type arguments that stayed parametric at the use site are
+        // lifted to shared parameters of the synthetic trait: the operation
+        // declaration names the method's canonical parameter, so the trait
+        // must bind exactly that name for the dispatch to typecheck.
+        for operation in operations.values() {
+            for (method_key, actual) in &operation.method_types {
+                if actual.has_non_region_param() && !params.contains(method_key) {
+                    params.push(method_key.clone());
+                }
+            }
+        }
         let nested = operations.values().find_map(|op| {
             op.nested_witness
                 .filter(|w| w.slice.is_none())
@@ -11842,7 +12188,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         arguments[index].clone()
                     } else if nested.is_some_and(|path| path.parameter(tcx) == name) {
                         arguments[associated.len()].clone()
-                    } else if let Some((_, actual)) = operation
+                    } else if let Some((lifted_method_name, actual)) = operation
                         .method_types
                         .iter()
                         .find(|(method_name, _)| method_name == name)
@@ -11864,6 +12210,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                             Some(arguments[index].clone())
                         } else if !normalized.has_non_region_param() {
                             program.types.blood(normalized).ok()
+                        } else if matches!(normalized.kind(), ty::Param(_)) {
+                            // A lifted method parameter is bound by the
+                            // synthetic trait itself: the forwarding instance
+                            // keeps it formal under its canonical name and the
+                            // impl row is emitted generic over it.
+                            Some((*lifted_method_name).clone())
                         } else {
                             None
                         };
@@ -12077,13 +12429,39 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
             let mut witness_arguments = trait_arguments.clone();
             witness_arguments.extend(arguments.iter().cloned());
+            let lifted: Vec<String> = {
+                let mut names: Vec<String> = operations
+                    .values()
+                    .flat_map(|operation| {
+                        operation.method_types.iter().filter_map(|(name, ty)| {
+                            matches!(ty.kind(), ty::Param(_)).then(|| name.clone())
+                        })
+                    })
+                    .collect();
+                names.sort();
+                names.dedup();
+                names
+            };
+            witness_arguments.extend(lifted.iter().cloned());
             let arguments = if witness_arguments.is_empty() {
                 String::new()
             } else {
                 format!("<{}>", witness_arguments.join(", "))
             };
+            // Blood rejects an impl parameter that does not appear in the
+            // implementor type, so a lifted operation on a non-parametric
+            // implementor is witnessed only by the concrete rows collected
+            // from the rendered instances below, never by a generic row.
+            if !lifted.is_empty() && !implementor_ty.has_non_region_param() {
+                continue;
+            }
+            let impl_generics = if lifted.is_empty() {
+                String::new()
+            } else {
+                format!("<{}>", lifted.join(", "))
+            };
             let definition = format!(
-                "impl {name}{arguments} for {implementor} {{\n    {}\n}}",
+                "impl{impl_generics} {name}{arguments} for {implementor} {{\n    {}\n}}",
                 methods.join("\n    ")
             );
             if !definitions.contains(&definition) {

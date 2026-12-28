@@ -4,6 +4,7 @@ use crate::program::strip_trivial_hir;
 use hir::def::DefKind;
 use rustc_middle::ty::TypeVisitableExt;
 use rustc_span::sym;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(PartialEq)]
 enum ClosureForm {
@@ -5476,6 +5477,96 @@ impl<'tcx> Lower<'_, 'tcx> {
                         self.loan_forward = Some(key);
                     }
                     generic_suffix = format!("<{}>", mapped.join(", "));
+                    // Record the concrete substitution for every lifted
+                    // trait bound this instantiation exercises: the rows can
+                    // only ever be needed where a concrete use exists, and
+                    // rustc has already proven each of these instantiations.
+                    let mut lifted_traits: HashMap<DefId, Vec<String>> = HashMap::new();
+                    for operation in &function.operations {
+                        let lifted: Vec<String> = operation
+                            .method_types
+                            .iter()
+                            .filter(|(_, ty)| matches!(ty.kind(), ty::Param(_)))
+                            .map(|(name, _)| name.clone())
+                            .collect();
+                        if !lifted.is_empty() {
+                            lifted_traits.entry(operation.owner).or_insert(lifted.clone());
+                        }
+                    }
+                    for (witness_trait, lifted) in lifted_traits {
+                        let mut implementor_index = None;
+                        for clause in self.tcx.param_env(key.id).caller_bounds() {
+                            let Some(bound) = clause.as_trait_clause() else {
+                                continue;
+                            };
+                            let tr = bound.skip_binder();
+                            if tr.def_id() != witness_trait {
+                                continue;
+                            }
+                            if let ty::Param(param) = tr.self_ty().kind() {
+                                implementor_index = Some(param.index);
+                            }
+                        }
+                        let Some(implementor_index) = implementor_index else {
+                            continue;
+                        };
+                        let Some(implementor) = actual_types.get(&implementor_index) else {
+                            continue;
+                        };
+                        if implementor.has_non_region_param() {
+                            // A parametric implementor carries the bound
+                            // upward: no resolution happens inside this body.
+                            continue;
+                        }
+                        // Blood resolves witnesses eagerly inside generic
+                        // bodies: a concrete implementor reaching the trait
+                        // with a still-formal lifted parameter can never
+                        // typecheck, however the rows are shaped. The call
+                        // itself is unrepresentable; concrete uses are
+                        // covered by the fully monomorphic instances.
+                        if vector_is_formal(self.tcx, key.id, &lifted, &actual_types) {
+                            return Err("concrete witness at a formal lifted parameter".into());
+                        }
+                        let Ok(implementor_name) = self.program.types.blood(*implementor) else {
+                            continue;
+                        };
+                        let callee_generics = self.tcx.generics_of(key.id);
+                        let mut vector = Vec::new();
+                        let mut vector_supported = true;
+                        for lifted_name in &lifted {
+                            let Some(param) = (0..callee_generics.count())
+                                .map(|i| callee_generics.param_at(i, self.tcx))
+                                .find(|param| {
+                                    crate::types::type_param_name(param.name, param.index)
+                                        == *lifted_name
+                                })
+                            else {
+                                vector_supported = false;
+                                break;
+                            };
+                            let Some(actual) = actual_types.get(&param.index) else {
+                                vector_supported = false;
+                                break;
+                            };
+                            if actual.has_non_region_param() {
+                                vector_supported = false;
+                                break;
+                            }
+                            let Ok(rendered) = self.program.types.blood(*actual) else {
+                                vector_supported = false;
+                                break;
+                            };
+                            vector.push(rendered);
+                        }
+                        if !vector_supported {
+                            continue;
+                        }
+                        let mut collected = self.program.lifted_instantiations.borrow_mut();
+                        let entry = collected
+                            .entry((witness_trait, implementor_name))
+                            .or_insert_with(|| (*implementor, BTreeSet::new()));
+                        entry.1.insert(vector);
+                    }
                 }
             }
         }
@@ -20255,4 +20346,29 @@ pub(super) fn ascii_ranges(value: &str, predicate: fn(&u8) -> bool) -> String {
         });
     }
     tests.join(" || ")
+}
+
+// True when any lifted parameter of the callee instantiates to a type that
+// is still parametric in the caller.
+fn vector_is_formal<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callee: DefId,
+    lifted: &[String],
+    actual_types: &HashMap<u32, Ty<'tcx>>,
+) -> bool {
+    let callee_generics = tcx.generics_of(callee);
+    for lifted_name in lifted {
+        let Some(param) = (0..callee_generics.count())
+            .map(|i| callee_generics.param_at(i, tcx))
+            .find(|param| crate::types::type_param_name(param.name, param.index) == *lifted_name)
+        else {
+            return true;
+        };
+        match actual_types.get(&param.index) {
+            Some(actual) if !actual.has_non_region_param() => {}
+            Some(_) => return true,
+            None => return true,
+        }
+    }
+    false
 }
