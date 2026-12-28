@@ -1606,6 +1606,16 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         }
     }
 
+    // Pure structural data whose move semantics the erased representation
+    // preserves exactly: no destructor, no interior mutability, no reference
+    // or pointer anywhere in the tree, no handwritten Clone whose extra
+    // copies a fallback could observe. Zero-sized types qualify trivially:
+    // they carry no observable identity. Anything outside this set must not
+    // cross a machine boundary as a value.
+    fn machine_affine_data(&self, ty: Ty<'tcx>, depth: u32) -> bool {
+        self.lower.machine_affine_data_impl(ty, depth)
+    }
+
     // Append-only dynamic formatting can test the same enum in several
     // residual branches. Rust reached that representation through a Copy (or
     // an immutable borrow of a Copy enum), so duplicating it is exact; Blood
@@ -2746,6 +2756,29 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             return Ok(None);
         }
         let implementor_ty = self.normalize_ty(first_type);
+        // A concrete implementor whose method rustc resolves exactly is
+        // better served by the direct body: the move transport and the
+        // affine machine apply, and no witness table entry is needed.
+        if !implementor_ty.has_non_region_param()
+            && inputs.iter().all(|input| {
+                input.ty.is_numeric()
+                    || input.ty.is_bool()
+                    || input.ty.is_char()
+                    || self.machine_affine_data(input.ty, 0)
+            })
+            && (self.machine_erased_copy(output_ty, 0) || self.machine_affine_data(output_ty, 0))
+        {
+            // Defer to the direct body only when the affine transport can
+            // actually carry the call; anything else keeps the witness path.
+            let env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
+            if let Ok(Some(instance)) = ty::Instance::try_resolve(self.tcx(), env, method, method_args)
+                && instance.def_id() != method
+                && instance.def_id().is_local()
+                && self.tcx().is_mir_available(instance.def_id())
+            {
+                return Ok(None);
+            }
+        }
         let operation_args = if fmt_protocol {
             method_args
         } else {
@@ -7670,9 +7703,15 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
     ) -> Result<MirValue<'tcx>, String> {
         // Local helpers can cross this boundary by value only. A reference
         // or a destructor requires the caller's normal alias and drop tracking.
+        // Pure structural data is exact under the move semantics that
+        // structured evaluation preserves; anything else stays rejected.
         if resolved.is_local()
-            && (!inputs.iter().all(|arg| arg.ty.is_numeric() || arg.ty.is_bool() || arg.ty.is_char())
-                || !self.machine_erased_copy(dest_ty, 0))
+            && (!inputs.iter().all(|arg| {
+                arg.ty.is_numeric()
+                    || arg.ty.is_bool()
+                    || arg.ty.is_char()
+                    || self.machine_affine_data(arg.ty, 0)
+            }) || !(self.machine_erased_copy(dest_ty, 0) || self.machine_affine_data(dest_ty, 0)))
         {
             return Err("machine local call with non-scalar inputs or non-copy result".into());
         }
@@ -8580,6 +8619,45 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&[value.text]))
     }
 
+    // Pure structural data whose move semantics the erased representation
+    // preserves exactly. See the MirInline use sites for the boundary rule.
+    pub(super) fn machine_affine_data_impl(&self, ty: Ty<'tcx>, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        if ty.is_unit() || ty.is_numeric() || ty.is_bool() || ty.is_char() {
+            return true;
+        }
+        let env = self
+            .program
+            .types
+            .typing_env
+            .borrow()
+            .unwrap_or_else(ty::TypingEnv::fully_monomorphized);
+        if ty.needs_drop(self.tcx, env)
+            || !ty.is_freeze(self.tcx, env)
+            || self.handwritten_clone(ty)
+        {
+            return false;
+        }
+        match ty.kind() {
+            ty::Tuple(fields) => fields
+                .iter()
+                .all(|field| self.machine_affine_data_impl(field, depth + 1)),
+            ty::Array(inner, size) => {
+                !matches!(size.kind(), ty::ConstKind::Param(_))
+                    && self.machine_affine_data_impl(*inner, depth + 1)
+            }
+            ty::Adt(def, args) => !def.is_box()
+                && def
+                    .all_fields()
+                    .all(|field| {
+                        self.machine_affine_data_impl(field.ty(self.tcx, args).skip_norm_wip(), depth + 1)
+                    }),
+            _ => false,
+        }
+    }
+
     pub(super) fn inline_mir_call(
         &mut self,
         id: DefId,
@@ -8718,6 +8796,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(None);
         }
+
         let body = self.tcx.optimized_mir(id);
         if body.arg_count != hir_args.len() {
             return Ok(None);
