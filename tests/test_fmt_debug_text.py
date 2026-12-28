@@ -795,6 +795,88 @@ test "generic debug and concrete dispatch" {{
             )
             self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", output)
 
+    def test_debug_wrapper_with_a_cycle_uses_the_selected_impl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            port = root / "port"
+            source = root / "lib.rs"
+            source.write_text(r'''
+use std::iter::Cycle;
+#[derive(Debug)]
+pub struct Window<I, T> { pub iter: I, pub last: Option<T> }
+#[derive(Debug)]
+pub struct Rolling<T> { pub inner: Window<Cycle<Cursor>, T>, pub len: usize }
+#[derive(Debug,Clone)]
+pub struct Cursor(pub u32);
+impl Iterator for Cursor {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> { self.0 += 1; Some(self.0) }
+}
+pub fn read<T: std::fmt::Debug>(w: &Rolling<T>) -> String {
+    format!("{w:?}")
+}
+pub fn direct(w: &Rolling<i32>) -> String { read(w) }
+pub fn relay(w: &Rolling<i32>) -> String { direct(w) }
+pub struct Custom<I>(pub I);
+impl<I> std::fmt::Debug for Custom<I> {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("custom") }
+}
+#[derive(Debug)]
+pub struct Wrapped<I>(pub Custom<Cycle<I>>);
+''')
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            runner = root / "main.rs"
+            runner.write_text(source.read_text() + r'''
+fn main() {
+    let mut iter = Cursor(10).cycle();
+    assert_eq!(iter.next(), Some(11));
+    let mut w = Rolling { inner: Window { iter, last: None }, len: 3 };
+    println!("{}", relay(&w));
+    w.inner.last = Some(i32::MIN);
+    println!("{}", relay(&w));
+    println!("{:?}", Wrapped(Custom(w.inner.iter)));
+}
+''')
+            subprocess.run(["rustc", runner, "-o", root / "runner"], check=True)
+            empty, filled, custom = map(
+                blood_string, subprocess.check_output([root / "runner"], text=True).splitlines()
+            )
+            (port / "behavior.blood").write_text(f'''namespace baport
+test "derived wrapper preserves the cycle and calls custom Debug" {{
+    let w = Rolling<i32> {{
+        inner: Window<Ext_std__iter__Cycle<Cursor>, i32> {{
+            iter: Ext_std__iter__Cycle<Cursor> {{
+                orig: Cursor {{ field0: 10 }}, iter: Cursor {{ field0: 11 }}
+            }},
+            last: Option<i32>.None
+        }},
+        len: 3
+    }}
+    assert Rolling_T__fmt_debug<i32>(w) == {empty}
+    assert read<i32>(w) == {empty}
+    w.inner.last = Option<i32>.Some(-2147483647i32 - 1i32)
+    assert Rolling_T__fmt_debug<i32>(w) == {filled}
+    assert Rolling_T__fmt_debug__i32(w) == {filled}
+    assert read<i32>(w) == {filled}
+    assert read__i32(w) == {filled}
+    assert direct(w) == {filled}
+    assert relay(w) == {filled}
+    assert w.inner.iter.orig.field0 == 10
+    assert w.inner.iter.iter.field0 == 11
+    let other = Wrapped<Cursor> {{
+        field0: Custom<Ext_std__iter__Cycle<Cursor>> {{ field0: move w.inner.iter }}
+    }}
+    assert Wrapped_I__fmt_debug<Cursor>(other) == {custom}
+}}
+''')
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            subprocess.run(["blood", "check", "--db", root / "check.db"], cwd=port, env=env, check=True)
+            output = subprocess.check_output(
+                ["blood", "test", "--engine", "native", "--db", root / "native.db"],
+                cwd=port, env=env, text=True,
+            )
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", output)
+
     def test_cell_fields_observe_refcell_borrows_without_consuming_the_payload(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

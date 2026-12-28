@@ -182,6 +182,33 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(())
     }
 
+    // A local wrapper instantiated with an adapter cannot pass that adapter
+    // to a generic Debug witness. Inspect its derived fields in place too.
+    pub(super) fn debug_adapter_view(&self, ty: Ty<'tcx>) -> bool {
+        let adapter = |arg| crate::types::std_iter_adaptor(self.tcx, arg).is_some();
+        if adapter(ty) {
+            return true;
+        }
+        let ty::Adt(def, args) = *ty.kind() else { return false };
+        if !def.did().is_local() || !def.is_struct() || !args.types().any(adapter)
+            || self.program.types.is_partial_view(ty)
+        {
+            return false;
+        }
+        // Inspect the field declarations before substitution. Each descent
+        // must reach a type argument or its iterator item, never a recursive
+        // wrapper. The shape check below also verifies the substituted fields.
+        def.non_enum_variant().fields.iter().all(|field| {
+            let declared = self.tcx.type_of(field.did).instantiate_identity().skip_normalization();
+            let payload = self.program.types.option_payload(declared).unwrap_or(declared);
+            matches!(payload.kind(), ty::Param(_))
+                || matches!(payload.kind(), ty::Alias(_, alias)
+                    if matches!(alias.kind, ty::AliasTyKind::Projection { def_id }
+                        if self.tcx.is_diagnostic_item(sym::IteratorItem, def_id))
+                    && matches!(alias.args.type_at(0).kind(), ty::Param(_)))
+        })
+    }
+
     // An automatically derived Debug implementation has semantics fixed by
     // the derive expansion: for a struct it is debug_struct/debug_tuple over
     // every field in declaration order. Borrow generic adapter fields in
@@ -205,7 +232,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let env = ty::TypingEnv::post_analysis(tcx, self.id);
         match ty::Instance::try_resolve(tcx, env, fmt.def_id, tcx.mk_args(&[ty.into()])).ok()? {
             Some(instance) => {
-                if instance.def_id().is_local()
+                if (instance.def_id().is_local() && !self.debug_adapter_view(ty))
                     || !self.builtin_debug_derive(tcx.impl_of_assoc(instance.def_id())?, tr)
                 {
                     return None;
@@ -221,7 +248,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // The adapter representation exposes its fields in place, including
         // the optional inner iterator of Fuse. Formatting must not invoke
         // Clone on the iterator or require a Clone bound on its item type.
-        let by_view = crate::types::std_iter_adaptor(tcx, ty).is_some();
+        let by_view = self.debug_adapter_view(ty);
         let observable_copy = |ty: ty::Ty<'tcx>| {
             !ty.is_freeze(tcx, env)
                 || !self.program.types.cloneable_data(ty)
@@ -245,6 +272,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 raw.skip_normalization()
             };
+            if by_view && def.did().is_local() {
+                let payload = self.program.types.option_payload(field_ty).unwrap_or(field_ty);
+                if !matches!(payload.kind(), ty::Param(_) | ty::Alias(..))
+                    && crate::types::std_iter_adaptor(tcx, payload).is_none()
+                    && !payload.is_primitive()
+                {
+                    return None;
+                }
+            }
             if !by_view && observable_copy(field_ty) {
                 return None;
             }
@@ -263,7 +299,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some((type_name, tuple, fields)) = self.fmt_debug_derived_struct_shape(ty) else {
             return Ok(false);
         };
-        let by_view = crate::types::std_iter_adaptor(self.tcx, ty).is_some();
+        let by_view = self.debug_adapter_view(ty);
         let bind = if by_view {
             value
         } else {

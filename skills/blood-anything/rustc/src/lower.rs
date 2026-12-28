@@ -5373,7 +5373,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             && self.fmt_debug_derived_struct_shape(ty).is_some()
         {
             let mut text = self.expr(arg)?;
-            if crate::types::std_iter_adaptor(self.tcx, ty).is_some()
+            if self.debug_adapter_view(ty)
                 && !Self::fmt_repeatable_through_refs(arg)
             {
                 let bind = self.unique_local(format!("baFmtAdapter{}", arg.hir_id.local_id.as_u32()));
