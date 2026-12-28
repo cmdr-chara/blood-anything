@@ -3341,6 +3341,7 @@ impl<'tcx> Types<'tcx> {
         self.tree_map_parts(ty).is_some()
     }
 
+
     // A BTreeSet has the same value semantics as its sorted unique element
     // sequence for the value operations lowered here. The standard allocator
     // check mirrors BTreeMap; replacement allocators can have allocation or

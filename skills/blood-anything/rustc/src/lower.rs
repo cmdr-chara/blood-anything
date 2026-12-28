@@ -5724,6 +5724,29 @@ let {pair} = {value}[{at}].clone()
                     "{{ match {loan_name}[1] {{ .{variant} {{ field0: baWbVec }} => {{ let baWbCopy = (baWbVec).clone(); baWbCopy[{index}] = ({loan_name}[0]).clone(); {owner_place} = .{variant}(baWbCopy) }}, _ => () }} }}"
                 )
             }
+            crate::program::LoanProjectionKind::EnumVariantKeyed(variant, _, _, field) => {
+                let Some(key) = caller_index else {
+                    return String::new();
+                };
+                // The same two-slot shape as the indexed writeback, but the
+                // reinsertion probes the key in the sorted pair storage of
+                // the untouched owner copy. The probe is guaranteed to hit:
+                // the key was present when the loan was taken and the
+                // exclusive borrow proves nobody else mutated the map.
+                let pairs = match field {
+                    Some(field) => format!("baWbMap.{field}"),
+                    None => "baWbMap".to_string(),
+                };
+                let rebuild = match field {
+                    Some(field) => format!(
+                        "{{ let baWbCopy = (baWbMap).clone(); baWbCopy.{field} = move baWbPairs; {owner_place} = .{variant}(baWbCopy) }}"
+                    ),
+                    None => format!("{owner_place} = .{variant}(move baWbPairs)"),
+                };
+                format!(
+                    "{{ match {loan_name}[1] {{ .{variant} {{ field0: baWbMap }} => {{ let baWbPairs = ({pairs}).clone(); let baWbAt: u64 = 0; while baWbAt < baWbPairs.len() && baWbPairs[baWbAt].0 < {key} {{ baWbAt = baWbAt + 1 }}; if baWbAt < baWbPairs.len() && baWbPairs[baWbAt].0 == {key} {{ baWbPairs[baWbAt] = (({key}).clone(), ({loan_name}[0]).clone()); {rebuild} }} }}, _ => () }} }}"
+                )
+            }
             crate::program::LoanProjectionKind::OptionalField(field) => {
                 format!("{owner_place}.{field} = .Some({payload})")
             }
@@ -10369,6 +10392,24 @@ let {pair} = {value}[{at}].clone()
                     "match {owner} {{ .{variant} {{ field0: baLoanVec }} => {{ let {idx_local}: u64 = {index}; if {idx_local} < baLoanVec.len() {{ {option}.Some([(baLoanVec[{idx_local}]).clone(), ({owner}).clone()]) }} else {{ {option}.None }} }}, _ => {option}.None }}"
                 )]))
             }
+            crate::program::LoanProjectionKind::EnumVariantKeyed(variant, key_id, _, field) => {
+                let payload_ty = self.ty(loan.payload)?;
+                let option = format!("Option<Vec<{payload_ty}>>");
+                let key_expr = match self.tcx.hir_node(*key_id) {
+                    hir::Node::Expr(expr) => expr,
+                    _ => return Err("loan key expression".into()),
+                };
+                let key = self.expr(key_expr)?;
+                let key_local = self.unique_local(format!("baLoanKey{}", key_id.local_id.as_u32()));
+                let at_local = self.unique_local(format!("baLoanAt{}", key_id.local_id.as_u32()));
+                let pairs = match field {
+                    Some(field) => format!("baLoanMap.{field}"),
+                    None => "baLoanMap".to_string(),
+                };
+                Ok(block(&[format!(
+                    "match {owner} {{ .{variant} {{ field0: baLoanMap }} => {{ let {key_local} = {key}; let {at_local}: u64 = 0; while {at_local} < {pairs}.len() && {pairs}[{at_local}].0 < {key_local} {{ {at_local} = {at_local} + 1 }}; if {at_local} < {pairs}.len() && {pairs}[{at_local}].0 == {key_local} {{ {option}.Some([({pairs}[{at_local}].1).clone(), ({owner}).clone()]) }} else {{ {option}.None }} }}, _ => {option}.None }}"
+                )]))
+            }
             crate::program::LoanProjectionKind::OptionalField(field) => {
                 Ok(block(&[format!(
                     "match {owner}.{field} {{ .Some(value) => [(value).clone()], .None => {{ assert false }} }}"
@@ -14491,7 +14532,8 @@ let {pair} = {value}[{at}].clone()
                     {
                         let binding = self.local_name(key);
                         let body = self.loan_arm(&loan.kind, *owner_root, key, arm.body, self.check.expr_ty(e))?;
-                        let caller_index = if let crate::program::LoanProjectionKind::EnumVariantIndexed(_, _, param) =
+                        let caller_index = if let crate::program::LoanProjectionKind::EnumVariantIndexed(_, _, param)
+                            | crate::program::LoanProjectionKind::EnumVariantKeyed(_, _, param, _) =
                             &loan.kind
                         {
                             self.loan_caller_index_text(head, *param)?
@@ -14504,7 +14546,7 @@ let {pair} = {value}[{at}].clone()
                         let mut prologue = Vec::new();
                         let caller_index = if let Some(index) = caller_index {
                             let cap = self.unique_local(format!("baWbIdx{}", arm.pat.hir_id.local_id.as_u32()));
-                            prologue.push(format!("let {cap}: u64 = {index}"));
+                            prologue.push(format!("let {cap} = {index}"));
                             Some(cap)
                         } else {
                             None

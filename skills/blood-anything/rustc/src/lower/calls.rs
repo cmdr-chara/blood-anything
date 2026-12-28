@@ -12475,7 +12475,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             crate::program::LoanProjectionKind::MapValue(_) => Some(loan.kind.slot(&loan_name)),
             _ => None,
         };
-        let caller_index = if let crate::program::LoanProjectionKind::EnumVariantIndexed(_, _, param) =
+        let caller_index = if let crate::program::LoanProjectionKind::EnumVariantIndexed(_, _, param)
+            | crate::program::LoanProjectionKind::EnumVariantKeyed(_, _, param, _) =
             &loan.kind
         {
             self.loan_caller_index_text(extraction, *param)?
