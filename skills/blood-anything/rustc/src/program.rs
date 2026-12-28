@@ -1948,7 +1948,7 @@ fn match_impl_type<'tcx>(
     }
 }
 
-fn marker_or_auto_trait(tcx: TyCtxt<'_>, owner: DefId) -> bool {
+pub(crate) fn marker_or_auto_trait(tcx: TyCtxt<'_>, owner: DefId) -> bool {
     let path = tcx.def_path_str(owner);
     path.starts_with("core::marker::")
         || path.starts_with("std::marker::")
@@ -5600,18 +5600,26 @@ impl<'tcx> Program<'tcx> {
                 })
                 .collect();
             let args = tcx.mk_args(&args);
-            let proven = tcx.param_env(imp).caller_bounds().all(|clause| {
-                let predicate = ty::EarlyBinder::bind(tcx, clause)
-                    .instantiate(tcx, args)
-                    .skip_normalization();
-                let obligation = Obligation::new(
-                    tcx,
-                    ObligationCause::dummy(),
-                    ty::ParamEnv::empty(),
-                    predicate,
-                );
-                infcx.predicate_must_hold_modulo_regions(&obligation)
-            });
+            // A parametric actual inside a generic caller can never prove
+            // the impl bounds in the empty environment; it does not need to.
+            // rustc already resolved the impl statically at the use site,
+            // the emitted row is conditional on the impl's own bounds, and
+            // the caller-side requirement is written into the signature by
+            // bound propagation. Only a concrete actual must satisfy the
+            // bounds unconditionally.
+            let proven = actual.has_non_region_param()
+                || tcx.param_env(imp).caller_bounds().all(|clause| {
+                    let predicate = ty::EarlyBinder::bind(tcx, clause)
+                        .instantiate(tcx, args)
+                        .skip_normalization();
+                    let obligation = Obligation::new(
+                        tcx,
+                        ObligationCause::dummy(),
+                        ty::ParamEnv::empty(),
+                        predicate,
+                    );
+                    infcx.predicate_must_hold_modulo_regions(&obligation)
+                });
             if proven {
                 candidates.push((imp, ty));
             }

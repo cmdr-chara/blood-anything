@@ -2941,7 +2941,61 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                 .borrow_mut()
                 .push(ty::TraitRef::new(self.tcx(), owner, [implementor_ty]));
         }
-        if !implementor_ty.has_non_region_param() && !owner.is_local() {
+        // A parametric-but-concrete implementor (an ADT constructor over
+        // the caller's own type parameters) cannot itself be a generic
+        // bound in the Blood signature: bounds quantify type parameters
+        // only. rustc resolves the impl statically, so the caller's real
+        // requirement is the impl's own bounds instantiated with the
+        // implementor arguments; those are expressed in caller parameters
+        // and writable. Propagate them alongside the witness use.
+        if implementor_ty.has_non_region_param()
+            && matches!(implementor_ty.kind(), ty::Adt(..))
+        {
+            if let Some((imp, map)) = self
+                .lower
+                .resolve_impl_mapped(owner, implementor_ty, true)
+            {
+                let tcx = self.tcx();
+                let generics = tcx.generics_of(imp);
+                let impl_args: Option<Vec<ty::GenericArg<'tcx>>> = generics
+                    .own_params
+                    .iter()
+                    .map(|param| match param.kind {
+                        ty::GenericParamDefKind::Type { .. } => {
+                            map.get(&param.index).copied().map(Into::into)
+                        }
+                        _ => Some(tcx.lifetimes.re_erased.into()),
+                    })
+                    .collect();
+                if let Some(impl_args) = impl_args {
+                    let impl_args = tcx.mk_args(&impl_args);
+                    for clause in tcx.param_env(imp).caller_bounds() {
+                        let Some(bound) = clause.as_trait_clause() else {
+                            continue;
+                        };
+                        let instantiated = ty::EarlyBinder::bind(tcx, bound.skip_binder())
+                            .instantiate(tcx, impl_args)
+                            .skip_normalization();
+                        // Sizedness, Copy and the auto traits are part of
+                        // Blood's type system itself: marker bounds carry no
+                        // witness information and cannot be written.
+                        if crate::program::marker_or_auto_trait(tcx, instantiated.def_id()) {
+                            continue;
+                        }
+                        if matches!(instantiated.self_ty().kind(), ty::Param(..)) {
+                            self.lower
+                                .propagated_refs
+                                .borrow_mut()
+                                .push(instantiated.trait_ref);
+                        }
+                    }
+                }
+            }
+        }
+        if !owner.is_local()
+            && (!implementor_ty.has_non_region_param()
+                || matches!(implementor_ty.kind(), ty::Adt(..)))
+        {
             // A concrete implementor inside an inlined external body never
             // passed through the caller's own ordering scan: register it in
             // the same witness surface a direct local call would use, so
