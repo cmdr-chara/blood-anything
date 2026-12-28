@@ -6055,6 +6055,11 @@ pub struct Program<'tcx> {
     // in the implementor type itself. Emission renders exactly these rows
     // and validation accepts exactly what emission can render.
     pub parametric_rows: std::cell::RefCell<Vec<(DefId, Ty<'tcx>, Key<'tcx>)>>,
+    // Bounds a body must carry in its signature because a parametric row it
+    // uses requires them on the implementor's parameters: (dependent, blood
+    // parameter name, blood bound). Recorded during validation, applied to
+    // the generics before any signature is rendered.
+    pub parametric_row_bounds: std::cell::RefCell<Vec<(Key<'tcx>, String, String)>>,
 }
 
 const REPEATED_BOUND: &str = "two instances of one parameterized trait";
@@ -6272,67 +6277,80 @@ impl<'tcx> Program<'tcx> {
     // impl's self type with the forwarding body's parameters in the positions
     // the impl itself binds. Anything that does not match structurally is not
     // a carrying witness at all.
-    pub(crate) fn resolve_carrying_impl(&self, tr: DefId, arg: Ty<'tcx>) -> Option<DefId> {
+    // Exact structural resolution of a carrying implementor, returning the
+    // impl and the positional mapping from its own parameter indices to the
+    // forwarding body's types. The scan never peels references: `T` and `&T`
+    // are different implementors with potentially different impls, and the
+    // row must bind the type exactly as written. Combined with the rustc
+    // obligation proof at validation time, a unique structural match is the
+    // impl rustc selected, because coherence admits no overlapping
+    // candidate; anything ambiguous or merely approximate refuses.
+    pub(crate) fn resolve_carrying_impl(
+        &self,
+        tr: DefId,
+        arg: Ty<'tcx>,
+    ) -> Option<(DefId, HashMap<u32, Ty<'tcx>>)> {
         let tcx = self.types.tcx;
-        let ty::Adt(arg_def, arg_args) = arg.peel_refs().kind() else {
+        // The trait reference validated at the use site carries exactly the
+        // self type and nothing else; a trait with further type parameters
+        // would make that construction inexact, so it is refused here as
+        // well as at emission.
+        if tcx
+            .generics_of(tr)
+            .own_params
+            .iter()
+            .any(|param| {
+                matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                    && param.name != rustc_span::kw::SelfUpper
+            })
+        {
             return None;
-        };
+        }
+        fn match_types<'tcx>(
+            formal: Ty<'tcx>,
+            actual: Ty<'tcx>,
+            mapping: &mut HashMap<u32, Ty<'tcx>>,
+        ) -> bool {
+            match (formal.kind(), actual.kind()) {
+                (ty::Param(param), ty::Param(_)) => match mapping.entry(param.index) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(actual);
+                        true
+                    }
+                    std::collections::hash_map::Entry::Occupied(slot) => *slot.get() == actual,
+                },
+                (ty::Adt(formal_def, formal_args), ty::Adt(actual_def, actual_args))
+                    if formal_def.did() == actual_def.did()
+                        && formal_args.len() == actual_args.len() =>
+                {
+                    formal_args.iter().zip(actual_args.iter()).all(|(f, a)| {
+                        match (f.as_type(), a.as_type()) {
+                            (Some(ft), Some(at)) => match_types(ft, at, mapping),
+                            (None, None) => f == a,
+                            _ => false,
+                        }
+                    })
+                }
+                _ => formal == actual,
+            }
+        }
         let mut found = None;
         for imp in tcx.all_impls(tr) {
             let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
-            let ty::Adt(imp_def, imp_args) = self_ty.kind() else {
-                continue;
-            };
-            if imp_def.did() != arg_def.did() || imp_args.len() != arg_args.len() {
-                continue;
-            }
-            // Every parameter of the impl must map consistently to a type
-            // parameter of the forwarding body. A concrete or repeated
-            // position cannot be bound by the row's own formals.
-            let mut mapping = HashMap::<u32, u32>::new();
-            let mut consistent = true;
-            for (imp_arg, actual) in imp_args.iter().zip(arg_args.iter()) {
-                let (Some(imp_ty), Some(actual_ty)) = (imp_arg.as_type(), actual.as_type()) else {
-                    if imp_arg != actual {
-                        consistent = false;
-                    }
-                    continue;
-                };
-                let consistent_pair = match (imp_ty.kind(), actual_ty.kind()) {
-                    (ty::Param(formal), ty::Param(actual_param)) => {
-                        match mapping.entry(formal.index) {
-                            std::collections::hash_map::Entry::Vacant(slot) => {
-                                slot.insert(actual_param.index);
-                                true
-                            }
-                            std::collections::hash_map::Entry::Occupied(slot) => {
-                                *slot.get() == actual_param.index
-                            }
-                        }
-                    }
-                    _ => imp_ty == actual_ty,
-                };
-                if !consistent_pair {
-                    consistent = false;
-                    break;
-                }
-            }
-            if !consistent {
+            // Negative impls and impls whose self type is not even the same
+            // constructor cannot be this row; the structural match decides.
+            let mut mapping = HashMap::new();
+            if !match_types(self_ty, arg, &mut mapping) {
                 continue;
             }
             if found.is_some() {
                 return None;
             }
-            found = Some(imp);
+            found = Some((imp, mapping));
         }
         found
     }
 
-    // Render one parametric carrying row, or None when anything the row
-    // would need is not expressible. Blood requires every operation of the
-    // trait declaration, so a single missing or incoherent method withholds
-    // the whole row. Validation admits the same witness only when this
-    // returns Some, keeping the two sides unified by construction.
     pub(crate) fn parametric_row_definition(
         &self,
         tr: DefId,
@@ -6340,7 +6358,7 @@ impl<'tcx> Program<'tcx> {
         operations: &BTreeMap<String, Operation<'tcx>>,
     ) -> Option<String> {
         let tcx = self.types.tcx;
-        let imp = self.resolve_carrying_impl(tr, arg)?;
+        let (imp, _) = self.resolve_carrying_impl(tr, arg)?;
         if tcx
             .generics_of(tr)
             .own_params
@@ -6463,11 +6481,27 @@ impl<'tcx> Program<'tcx> {
                 Some(existing) if *existing != function.generics => return None,
                 _ => {}
             }
-            let formal_names: Vec<String> = function
-                .generics
+            // Formal names come from rustc parameter identity, never from
+            // splitting the rendered declaration: the impl method inherits
+            // the impl's parameters in the same positions, so positional
+            // naming is exact by construction.
+            let impl_generics = tcx.generics_of(imp);
+            let positional_names: Vec<String> = impl_generics
+                .own_params
                 .iter()
-                .map(|generic| generic.split(':').next().unwrap_or("").trim().to_owned())
+                .filter_map(|param| match param.kind {
+                    ty::GenericParamDefKind::Type { .. }
+                        if param.name != rustc_span::kw::SelfUpper =>
+                    {
+                        Some(crate::types::type_param_name(param.name, param.index))
+                    }
+                    _ => None,
+                })
                 .collect();
+            if positional_names.len() != function.generics.len() {
+                return None;
+            }
+            let formal_names = positional_names;
             let instantiation = if function.generics.is_empty() {
                 String::new()
             } else {
@@ -9285,6 +9319,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         cross_impls: std::cell::RefCell::new(Vec::new()),
         operation_identities: std::cell::RefCell::new(HashMap::new()),
         parametric_rows: std::cell::RefCell::new(Vec::new()),
+        parametric_row_bounds: std::cell::RefCell::new(Vec::new()),
         global_names: used,
     };
     for &key in &ids {
@@ -10541,6 +10576,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         for (key, item) in fused_items {
             let f = program.functions.get_mut(&key).unwrap();
             ensure_generic_bound(&mut f.generics, &item, clone_name);
+        }
+    }
+    // Signature bounds required by parametric rows are recorded during
+    // validation and applied here, before any signature is rendered.
+    for (key, name, bound) in program.parametric_row_bounds.borrow().iter() {
+        if let Some(f) = program.functions.get_mut(key) {
+            ensure_generic_bound(&mut f.generics, name, bound);
         }
     }
     // Consistency of parametric carrying rows: a body admitted through a
