@@ -6868,12 +6868,15 @@ impl<'tcx> Program<'tcx> {
     // synthesized_blanket_trait_forwarding; both must change together.
     fn unique_blanket_forwarding_supported(&self, tr: DefId, actual: Ty<'tcx>) -> bool {
         let tcx = self.types.tcx;
+        // Same row set the emission groups under this trait's name:
+        // operations carrying a nested witness are filed under the nested
+        // trait instead and never belong to the plain row set here.
         let operations: BTreeMap<String, Operation> = self
             .functions
             .values()
             .filter(|f| f.todo.is_none())
             .flat_map(|f| &f.operations)
-            .filter(|op| op.owner == tr)
+            .filter(|op| op.owner == tr && op.nested_witness.is_none())
             .map(|op| (op.name.clone(), op.clone()))
             .collect();
         // Validation uses exactly the emission map: an implementor is
