@@ -8207,8 +8207,18 @@ fn iterator_terminal_trait_default(
 // arithmetic size hints are effect-free, and adapters whose only effects
 // are the inner iterator's, resolved recursively.
 fn iterator_collect_row<'tcx>(tcx: TyCtxt<'tcx>, operation: &Operation<'tcx>) -> bool {
-    tcx.is_lang_item(operation.owner, crate::LangItem::Iterator)
-        && (operation.name.starts_with("item_collect") || operation.name.starts_with("item_from_iter"))
+    if !tcx.is_lang_item(operation.owner, crate::LangItem::Iterator) {
+        return false;
+    }
+    // The row identity is the Rust method fixed at the use site: collect is
+    // only witness-shaped when its target type parameter is a Vec, and the
+    // supporting from_iter row carries the same Vec target. Both forms are
+    // reached exclusively through Vec collection lowering.
+    let vec_target = operation.method_types.iter().any(|(_, ty)| {
+        ty.ty_adt_def()
+            .is_some_and(|def| tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
+    });
+    matches!(tcx.item_name(operation.method).as_str(), "collect" | "from_iter") && vec_target
 }
 
 fn size_hint_def_id(tcx: TyCtxt<'_>, owner: DefId) -> Option<DefId> {
@@ -8781,7 +8791,7 @@ fn enumerate_iterator_implementation<'tcx>(
             reduction
         } else if matches!(tcx.item_name(operation.method).as_str(), "all" | "any") {
             return None;
-        } else if operation.name.starts_with("item_collect") || operation.name.starts_with("collect_Vec") {
+        } else if iterator_collect_row(tcx, operation) {
             format!(
                 "fn {}(move arg0: Self) -> Vec<(u64, I_Item)> {{
     let out: Vec<(u64, I_Item)> = []
@@ -8872,19 +8882,6 @@ fn enumerate_iterator_implementation<'tcx>(
         {name}.item_cmp<I>(arg0.1, arg1.1)
     }}
 }}"
-            ),
-            "item_collect_Vec_Self_Item_" | "collect_Vec_Self_Item_" => format!(
-                "fn {}(move arg0: Self) -> Vec<(u64, I_Item)> {{
-    let out: Vec<(u64, I_Item)> = []
-    while true {{
-        match {name}.next(mut arg0) {{
-            .Some(v) => out.push(v),
-            .None => break,
-        }}
-    }}
-    out
-}}",
-                operation.name
             ),
             "next" => format!(
                 "fn next(mut arg0: Self) -> Option<(u64, I_Item)> {{
@@ -8999,6 +8996,20 @@ fn fuse_iterator_implementation<'tcx>(
             reduction
         } else if matches!(tcx.item_name(operation.method).as_str(), "all" | "any") {
             return None;
+        } else if iterator_collect_row(tcx, operation) {
+            format!(
+                "fn {}(move arg0: Self) -> Vec<I_Item> {{
+    let out: Vec<I_Item> = []
+    while true {{
+        match {name}.next(mut arg0) {{
+            .Some(v) => out.push(v),
+            .None => break,
+        }}
+    }}
+    out
+}}",
+                operation.name
+            )
         } else {
             match operation.name.as_str() {
                 "count" => format!(
@@ -9031,19 +9042,6 @@ fn fuse_iterator_implementation<'tcx>(
                     "fn item_lt(arg0: I_Item, arg1: I_Item) -> bool {{
     {name}.item_lt<I>(arg0, arg1)
 }}"
-                ),
-                "item_collect_Vec_Self_Item_" | "collect_Vec_Self_Item_" => format!(
-                    "fn {}(move arg0: Self) -> Vec<I_Item> {{
-    let out: Vec<I_Item> = []
-    while true {{
-        match {name}.next(mut arg0) {{
-            .Some(v) => out.push(v),
-            .None => break,
-        }}
-    }}
-    out
-}}",
-                    operation.name
                 ),
                 "last" => format!(
                     "fn last(move arg0: Self) -> Option<I_Item> {{
