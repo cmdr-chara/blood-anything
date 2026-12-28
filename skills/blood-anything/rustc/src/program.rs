@@ -3782,12 +3782,25 @@ impl<'tcx> Function<'tcx> {
                         matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
                             && Some(tr.def_id()) == tcx.lang_items().copy_trait()
                     });
+                    // Share the local registration: a projection such as
+                    // `V::Value` in the signature is only renderable once the
+                    // trait bound on the parameter has been emitted with its
+                    // symbolic associated types.
+                    let traits = self.projected_traits(types, id, param, sig, &HashSet::new());
+                    let mut bounds = String::new();
                     if copy_bound {
                         self.copies.insert(param.index);
-                        self.generics.push(format!("{name}: Copy"));
+                        bounds.push_str("Copy");
                     } else {
                         self.copy_relaxed = true;
-                        self.generics.push(name);
+                    }
+                    if bounds.is_empty() && traits.is_empty() {
+                        self.generics.push(name)
+                    } else if bounds.is_empty() {
+                        self.generics
+                            .push(format!("{name}:{}", traits.replacen(" + ", " ", 1)))
+                    } else {
+                        self.generics.push(format!("{name}: {bounds}{traits}"))
                     }
                 }
                 ty::GenericParamDefKind::Const { .. } => {
@@ -3804,7 +3817,7 @@ impl<'tcx> Function<'tcx> {
                 return Err("external borrowed input data".into());
             }
             let name = format!("arg{index}");
-            let mapped = types.signature_type(ty)?;
+            let mapped = self.signature_type_with_current_projections(types, ty)?;
             let copy = tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, id), ty);
             if !copy || ty.has_non_region_param() {
                 self.owned.insert(index);
@@ -3823,13 +3836,13 @@ impl<'tcx> Function<'tcx> {
         }
         let mut output = output;
         if let Some((value, error)) = crate::types::result_parts(tcx, output) {
-            let vb = types.signature_type(value)?;
-            let eb = types.blood(error)?;
+            let vb = self.signature_type_with_current_projections(types, value)?;
+            let eb = self.blood_with_current_projections(types, error)?;
             self.output = format!("std.Result<{vb}, {eb}>");
             self.error_value = true;
             return Ok(());
         }
-        self.output = types.signature_type(output)?;
+        self.output = self.signature_type_with_current_projections(types, output)?;
         let _ = errors;
         let _ = &mut output;
         Ok(())
@@ -5122,6 +5135,21 @@ impl<'tcx> Function<'tcx> {
             .projection_substitutions
             .replace(self.projection_substitutions.clone());
         let result = types.blood(ty);
+        types.projections.replace(projections);
+        types.projection_types.replace(projection_types);
+        types.projection_substitutions.replace(substitutions);
+        result
+    }
+
+    fn signature_type_with_current_projections(&self, types: &Types<'tcx>, ty: ty::Ty<'tcx>) -> Code {
+        let projections = types.projections.replace(self.projections.clone());
+        let projection_types = types
+            .projection_types
+            .replace(self.projection_types.clone());
+        let substitutions = types
+            .projection_substitutions
+            .replace(self.projection_substitutions.clone());
+        let result = types.signature_type(ty);
         types.projections.replace(projections);
         types.projection_types.replace(projection_types);
         types.projection_substitutions.replace(substitutions);
