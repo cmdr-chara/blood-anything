@@ -223,7 +223,7 @@ fn mir_tuple_text(parts: &[String]) -> String {
 #[derive(Clone)]
 enum ConstructorField<'tcx> {
     Input(usize),
-    Zst(Ty<'tcx>),
+    Const(mir::Operand<'tcx>),
 }
 
 struct ConstructorShape<'tcx> {
@@ -379,7 +379,20 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         tcx: rustc_middle::ty::TyCtxt<'tcx>,
         id: rustc_span::def_id::DefId,
     ) -> Option<ConstructorShape<'tcx>> {
-        if !tcx.is_mir_available(id) {
+        Self::constructor_shape_fueled(tcx, id, 4)
+    }
+
+    // A pure constructor either aggregates its inputs directly or delegates
+    // whole to exactly one inner constructor, threading a subset of its
+    // inputs unchanged. The delegation composes: the inner field recipe is
+    // re-expressed in terms of the outer call inputs, so the parent machine
+    // evaluates the whole chain as one construction. Fuel bounds the chain.
+    fn constructor_shape_fueled(
+        tcx: rustc_middle::ty::TyCtxt<'tcx>,
+        id: rustc_span::def_id::DefId,
+        fuel: usize,
+    ) -> Option<ConstructorShape<'tcx>> {
+        if fuel == 0 || !tcx.is_mir_available(id) {
             return None;
         }
         let body = tcx.optimized_mir(id);
@@ -390,16 +403,21 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         }
         // The control flow must be a single linear chain from the entry block
         // to the return: any conditional edge could skip or repeat effects,
-        // so only Goto/Drop terminators may forward the walk. Blocks off the
-        // chain are unreachable by construction and never execute.
+        // so only Goto/Drop/one constructor Call terminators may forward the
+        // walk. Blocks off the chain are unreachable and never execute.
         let mut order: Vec<mir::BasicBlock> = Vec::new();
         let mut cursor = mir::START_BLOCK;
         let mut returned = false;
+        let mut calls = 0usize;
         for _ in 0..body.basic_blocks.len() + 1 {
             order.push(cursor);
             match &body.basic_blocks[cursor].terminator().kind {
                 mir::TerminatorKind::Goto { target } => cursor = *target,
                 mir::TerminatorKind::Drop { target, .. } => cursor = *target,
+                mir::TerminatorKind::Call { target: Some(target), .. } => {
+                    calls += 1;
+                    cursor = *target;
+                }
                 mir::TerminatorKind::Return => {
                     returned = true;
                     break;
@@ -407,11 +425,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 _ => return None,
             }
         }
-        if !returned {
+        if !returned || calls > 1 {
             return None;
         }
         let mut shape: Option<ConstructorShape> = None;
         let mut consumed: Vec<mir::Local> = Vec::new();
+        // delegation: callee id, operands, destination local, chain position
+        let mut delegation: Option<(rustc_span::def_id::DefId, Vec<mir::Operand<'tcx>>, mir::Local, usize)> = None;
+        // locals chaining the delegation result into the return place
+        let mut result_chain: Vec<mir::Local> = Vec::new();
         for (position, block) in order.iter().enumerate() {
             let data = &body.basic_blocks[*block];
             for statement in &data.statements {
@@ -423,18 +445,28 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         match rvalue {
                             mir::Rvalue::Use(mir::Operand::Move(place), _)
                                 if place.projection.is_empty()
-                                    && input_of.contains_key(&place.local)
                                     && dest.projection.is_empty() =>
                             {
-                                let source = input_of[&place.local];
-                                input_of.insert(dest.local, source);
+                                if input_of.contains_key(&place.local) {
+                                    let source = input_of[&place.local];
+                                    input_of.insert(dest.local, source);
+                                } else if result_chain.contains(&place.local)
+                                    || delegation.as_ref().is_some_and(|(.., dlocal, _)| *dlocal == place.local)
+                                {
+                                    if !result_chain.contains(&place.local) {
+                                        result_chain.push(place.local);
+                                    }
+                                    result_chain.push(dest.local);
+                                } else {
+                                    return None;
+                                }
                             }
                             mir::Rvalue::Aggregate(kind, operands)
                                 if dest.local == mir::RETURN_PLACE
                                     && dest.projection.is_empty()
                                     && matches!(**kind, mir::AggregateKind::Adt(..)) =>
                             {
-                                if shape.is_some() {
+                                if shape.is_some() || delegation.is_some() {
                                     return None;
                                 }
                                 let mir::AggregateKind::Adt(_, variant, ..) = &**kind else {
@@ -450,21 +482,29 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                             let Some(&input) = input_of.get(&place.local) else {
                                                 return None;
                                             };
-                                            if matches!(operand, mir::Operand::Move(..))
-                                                && !consumed.contains(&input)
-                                            {
+                                            // rustc can emit Copy for the final
+                                            // use of a non-Copy input inside a
+                                            // constructor: operationally it is the
+                                            // consuming move and the parameter
+                                            // drops stay dead. For genuinely Copy
+                                            // inputs the drops are glue-free
+                                            // anyway, so either way the operand
+                                            // discharges the input.
+                                            if !consumed.contains(&input) {
                                                 consumed.push(input);
                                             }
                                             fields.push(ConstructorField::Input(input.as_usize()));
                                         }
                                         mir::Operand::Constant(constant) => {
-                                            let constant_ty = constant.const_.ty();
-                                            let zero_sized = matches!(constant_ty.kind(), ty::Closure(_, cargs) if cargs.as_closure().upvar_tys().is_empty())
-                                                || constant_ty.is_unit();
-                                            if !zero_sized {
+                                            // Constants are context-free only
+                                            // when their type does not depend on
+                                            // the callee's generics: the parent
+                                            // machine evaluates them as they are,
+                                            // exactly like the callee would.
+                                            if constant.const_.ty().has_non_region_param() {
                                                 return None;
                                             }
-                                            fields.push(ConstructorField::Zst(constant_ty));
+                                            fields.push(ConstructorField::Const(operand.clone()));
                                         }
                                         _ => return None,
                                     }
@@ -482,26 +522,116 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     _ => return None,
                 }
             }
-            // Input drops are dead exactly because the input was moved into
-            // the aggregate — but only when the drop runs after the write.
-            // A drop earlier on the chain would destroy live content, and a
-            // drop of anything not tracing to an input is unaccounted for.
-            if let mir::TerminatorKind::Drop { place, .. } = &data.terminator().kind {
-                let Some(shape_ref) = &shape else {
-                    return None;
-                };
-                if !place.projection.is_empty() || position < shape_ref.written_at {
-                    return None;
+            match &data.terminator().kind {
+                mir::TerminatorKind::Drop { place, .. } => {
+                    // Input drops are dead exactly because the input was
+                    // consumed — but only when the drop runs at or after the
+                    // construction point. Earlier it destroys live content.
+                    let constructed_at = shape.as_ref().map(|s| s.written_at)
+                        .or(delegation.as_ref().map(|(.., pos)| *pos));
+                    let Some(constructed_at) = constructed_at else {
+                        return None;
+                    };
+                    if !place.projection.is_empty() || position < constructed_at {
+                        return None;
+                    }
+                    if !input_of.contains_key(&place.local) {
+                        return None;
+                    }
                 }
-                if !input_of.contains_key(&place.local) {
+                mir::TerminatorKind::Call { func, args, destination, .. } => {
+                    if shape.is_some() || delegation.is_some() {
+                        return None;
+                    }
+                    if !destination.projection.is_empty() {
+                        return None;
+                    }
+                    let func_ty = func.ty(&body.local_decls, tcx);
+                    let ty::FnDef(callee, _) = *func_ty.kind() else {
+                        return None;
+                    };
+                    delegation = Some((callee, args.iter().map(|arg| arg.node.clone()).collect(), destination.local, position));
+                }
+                _ => {}
+            }
+        }
+        // The return place must receive the construction: either the direct
+        // aggregate write or the delegation result chained through moves.
+        if let Some((callee, call_args, dlocal, call_position)) = delegation {
+            if shape.is_some() {
+                return None;
+            }
+            // The result chain must end at the return place.
+            let chained = result_chain.last().copied() == Some(mir::RETURN_PLACE)
+                || dlocal == mir::RETURN_PLACE;
+            if !chained {
+                return None;
+            }
+            // Every sized outer input must be consumed into the delegation
+            // call operands exactly once per path.
+            let mut call_consumed: Vec<mir::Local> = Vec::new();
+            let mut operand_sources: Vec<Option<ConstructorField<'tcx>>> = Vec::new();
+            for operand in &call_args {
+                match operand {
+                    mir::Operand::Move(place) | mir::Operand::Copy(place) => {
+                        if !place.projection.is_empty() {
+                            return None;
+                        }
+                        let Some(&input) = input_of.get(&place.local) else {
+                            return None;
+                        };
+                        if !call_consumed.contains(&input) {
+                            call_consumed.push(input);
+                        }
+                        operand_sources.push(Some(ConstructorField::Input(input.as_usize())));
+                    }
+                    mir::Operand::Constant(constant) => {
+                        if constant.const_.ty().has_non_region_param() {
+                            return None;
+                        }
+                        operand_sources.push(Some(ConstructorField::Const(operand.clone())));
+                    }
+                    _ => return None,
+                }
+            }
+            for index in 1..=body.arg_count {
+                let input_ty = body.local_decls[mir::Local::from_usize(index)].ty;
+                let zst = matches!(input_ty.kind(), ty::Closure(_, cargs) if cargs.as_closure().upvar_tys().is_empty())
+                    || input_ty.is_unit();
+                if zst {
+                    continue;
+                }
+                if !call_consumed.contains(&mir::Local::from_usize(index)) {
                     return None;
                 }
             }
+            let inner = Self::constructor_shape_fueled(tcx, callee, fuel - 1)?;
+            if inner.arg_count != call_args.len() {
+                return None;
+            }
+            // Compose: inner field Input(i) reads the i-th inner parameter,
+            // which is the i-th operand of the delegation call — itself an
+            // outer input or a zero-sized constant.
+            let mut fields = Vec::new();
+            for field in &inner.fields {
+                match field {
+                    ConstructorField::Input(inner_input) => {
+                        let source = operand_sources.get(inner_input - 1).cloned().flatten()?;
+                        fields.push(source.clone());
+                    }
+                    ConstructorField::Const(operand) => {
+                        fields.push(ConstructorField::Const(operand.clone()));
+                    }
+                }
+            }
+            return Some(ConstructorShape {
+                variant: inner.variant,
+                fields,
+                written_at: call_position,
+                arg_count: body.arg_count,
+            });
         }
         let shape = shape?;
-        // Every sized input must end up in the aggregate exactly once per
-        // path. Copy operands need no consumption: their type is provably
-        // copy in every instantiation, so nothing is dropped at all.
         for index in 1..=shape.arg_count {
             let input_ty = body.local_decls[mir::Local::from_usize(index)].ty;
             let zst = matches!(input_ty.kind(), ty::Closure(_, cargs) if cargs.as_closure().upvar_tys().is_empty())
@@ -520,6 +650,30 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     // A shape bearing a closure anywhere inside can never materialize:
     // the closure fields have no Blood text. Such values exist only as
     // virtual fieldwise shapes for dissolution consumers.
+    // A type that can carry a closure anywhere inside: directly, through a
+    // type parameter, or nested in the generic arguments of an aggregate.
+    // The virtual-constructor gate uses this because closure-bearing-ness is
+    // structural — the receiver of an adapter chain already hides a closure
+    // inside its own fields even when its outer type is fully concrete.
+    fn type_may_bear_closure(ty: Ty<'tcx>, depth: usize) -> bool {
+        if depth > 6 {
+            return true;
+        }
+        match ty.kind() {
+            ty::Closure(..) | ty::Param(_) | ty::Alias(..) | ty::Infer(..) => true,
+            ty::Adt(_, args) => args
+                .types()
+                .any(|inner| Self::type_may_bear_closure(inner, depth + 1)),
+            ty::Tuple(types) => types
+                .iter()
+                .any(|inner| Self::type_may_bear_closure(inner, depth + 1)),
+            ty::Ref(_, inner, _) | ty::Slice(inner) | ty::Array(inner, _) => {
+                Self::type_may_bear_closure(*inner, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
     fn shape_bears_closure(shape: &MirShape<'tcx>) -> bool {
         match shape {
             MirShape::Closure(..) => true,
@@ -5089,6 +5243,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         }
         let mut text = base.text;
         let mut ty = base.ty;
+        if text.is_empty() && !place.projection.is_empty() {
+            return Err("machine write through virtual base".into());
+        }
         for elem in place.projection {
             match elem {
                 mir::PlaceElem::Deref => {
@@ -5934,14 +6091,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     // never re-evaluates their operands.
                     let constructor_shape = Self::constructor_shape(self.tcx(), id).filter(|shape| {
                         shape.fields.iter().any(|field| match field {
-                            ConstructorField::Zst(zst_ty) => {
-                                matches!(zst_ty.kind(), ty::Closure(..))
+                            ConstructorField::Const(operand) => {
+                                matches!(operand.ty(&self.body.local_decls, self.tcx()).kind(), ty::Closure(..))
                             }
                             ConstructorField::Input(input) => {
                                 args.get(input - 1).is_some_and(|arg| {
-                                    let arg_ty = self.place_ty_of(&arg.node);
-                                    matches!(arg_ty.kind(), ty::Closure(..))
-                                        || arg_ty.has_non_region_param()
+                                    Self::type_may_bear_closure(self.place_ty_of(&arg.node), 0)
                                 })
                             }
                         })
@@ -5978,12 +6133,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                     };
                                     field_values.push(value.clone());
                                 }
-                                ConstructorField::Zst(zst_ty) => {
-                                    let zst_ty = self.instantiate_ty(*zst_ty);
-                                    if let ty::Closure(closure_id, closure_args) = zst_ty.kind() {
+                                ConstructorField::Const(operand) => {
+                                    let operand_ty = self.place_ty_of(operand);
+                                    if let ty::Closure(closure_id, closure_args) = operand_ty.kind()
+                                        && closure_args.as_closure().upvar_tys().is_empty()
+                                    {
                                         field_values.push(MirValue {
                                             text: String::new(),
-                                            ty: zst_ty,
+                                            ty: operand_ty,
                                             shape: MirShape::Closure(
                                                 *closure_id,
                                                 closure_args,
@@ -5991,11 +6148,13 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                             ),
                                         });
                                     } else {
-                                        field_values.push(MirValue {
-                                            text: "()".into(),
-                                            ty: zst_ty,
-                                            shape: MirShape::Plain,
-                                        });
+                                        match self.eval_operand(operand, &env) {
+                                            Ok(value) => field_values.push(value),
+                                            Err(_) => {
+                                                evaluation_failed = true;
+                                                break;
+                                            }
+                                        }
                                     }
                                 }
                             }
