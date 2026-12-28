@@ -74,5 +74,34 @@ class VecLoanAffineTest(unittest.TestCase):
         self.assertIsNone(body[key], body[key])
 
 
+CELL_SRC = """
+use std::collections::VecDeque;
+use std::cell::Cell;
+pub struct It { c: Cell<u32> }
+impl It {
+    pub fn bump(&self) { self.c.set(self.c.get() + 1) }
+}
+pub struct MP {
+    buf: VecDeque<It>,
+}
+impl MP {
+    pub fn mutate_through_view(&mut self) {
+        if let Some(r) = self.buf.front() {
+            r.bump();
+        }
+    }
+}
+"""
+
+
+class VecLoanMutationRefusalTest(unittest.TestCase):
+    def test_mutation_through_view_refused(self):
+        # Blood silently drops writes through affine indexed views, so any
+        # mutation use of the confined payload must refuse the body.
+        data, _ = translate(CELL_SRC)
+        body = {f["rust"].split("(")[0]: f["todo"] for f in data["functions"]}
+        key = [k for k in body if "mutate_through_view" in k][0]
+        self.assertEqual(body[key], "vector loan payload mutation", body[key])
+
 if __name__ == "__main__":
     unittest.main()
