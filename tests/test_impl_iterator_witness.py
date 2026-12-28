@@ -62,6 +62,61 @@ pub fn caller_empty() -> f64 {
     let data: [f64; 0] = [];
     consume_refs(data.iter())
 }
+
+pub fn enumerate_sum<'a>(it: impl Iterator<Item = &'a f64>) -> f64 {
+    let mut total = 0.0;
+    for (i, x) in it.enumerate() {
+        total += *x * (i as f64);
+    }
+    total
+}
+
+pub fn caller_enumerate() -> f64 {
+    let data = [1.0f64, 2.0, 3.0];
+    enumerate_sum(data.iter())
+}
+
+pub fn ema_like<'a>(it: impl Iterator<Item = &'a f64>, window: usize) -> Vec<f64> {
+    let alpha = 2.0 / (1.0 + window as f64);
+    it.enumerate()
+        .scan(0.0f64, move |ma, (i, price)| {
+            *ma = if i <= window {
+                if i == 0 { *price } else { f64::midpoint(*ma, *price) }
+            } else {
+                alpha * price + (1.0 - alpha) * *ma
+            };
+            Some(*ma)
+        })
+        .collect()
+}
+
+pub fn caller_ema() -> f64 {
+    let data = [2.0f64, 5.0, 3.0, 8.2, 6.0, 9.0, 10.0];
+    let r = ema_like(data.iter(), 3);
+    r.iter().sum()
+}
+
+pub fn identity<'a>(it: impl Iterator<Item = &'a f64>) -> impl Iterator<Item = &'a f64> {
+    it
+}
+
+pub fn caller_identity() -> f64 {
+    let data = [1.0f64, 2.0, 3.0];
+    consume_refs(identity(data.iter()))
+}
+
+pub fn scan_none_stops<'a>(it: impl Iterator<Item = &'a f64>) -> usize {
+    it.scan(0.0f64, |acc, x| {
+        *acc += x;
+        if *acc > 4.0 { None } else { Some(*acc) }
+    })
+    .count()
+}
+
+pub fn caller_scan_none() -> f64 {
+    let data = [1.0f64, 2.0, 3.0, 4.0];
+    scan_none_stops(data.iter()) as f64
+}
 """
 
 ORACLE = r"""
@@ -71,6 +126,10 @@ fn main() {
     println!("ci {}", implprobe::caller_indirect());
     println!("cg {}", implprobe::caller_generic_direct());
     println!("ce {}", implprobe::caller_empty());
+    println!("cen {}", implprobe::caller_enumerate());
+    println!("cem {}", implprobe::caller_ema());
+    println!("csn {}", implprobe::caller_scan_none());
+    println!("cid {}", implprobe::caller_identity());
 }
 """
 
@@ -80,6 +139,10 @@ CALLS = [
     ("caller_indirect", "ci"),
     ("caller_generic_direct", "cg"),
     ("caller_empty", "ce"),
+    ("caller_enumerate", "cen"),
+    ("caller_ema", "cem"),
+    ("caller_scan_none", "csn"),
+    ("caller_identity", "cid"),
 ]
 
 
@@ -130,7 +193,7 @@ class ImplIteratorWitness(unittest.TestCase):
         items = {f["rust"]: f for f in report["functions"]}
         for name, _ in CALLS:
             self.assertIsNone(items[name]["todo"], f"{name}: {items[name]['todo']}")
-        for name in ["consume_refs", "consume_generic", "relay"]:
+        for name in ["consume_refs", "consume_generic", "relay", "enumerate_sum", "ema_like", "scan_none_stops", "identity"]:
             self.assertIsNone(items[name]["todo"], f"{name}: {items[name]['todo']}")
 
         tests = []
