@@ -9720,6 +9720,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // the comparator cannot make the number or order of comparisons visible:
     // captures are read-only, and the body is limited to transparent reads,
     // primitive comparisons and pure primitive inherent operations.
+    #[allow(dead_code)]
     pub(super) fn transparent_select_comparator(&self, callback: &'tcx Expr<'tcx>) -> bool {
         let callback = match callback.kind {
             E::Path(ref path)

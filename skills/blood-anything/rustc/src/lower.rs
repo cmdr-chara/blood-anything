@@ -1941,6 +1941,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // mutable parts are symbolic disjoint windows over the sorted owner; the
     // middle element is not representable as a separate Blood value yet, so
     // it must be discarded.
+    #[allow(dead_code)]
     fn mutable_select_nth_binding(
         &mut self,
         pat: &'tcx Pat<'tcx>,
@@ -9375,12 +9376,6 @@ let {pair} = {value}[{at}].clone()
                     if let Some(init) = local.init
                         && local.els.is_none()
                         && self.mutable_split_at_binding(local.pat, init, &mut lines)?
-                    {
-                        continue;
-                    }
-                    if let Some(init) = local.init
-                        && local.els.is_none()
-                        && self.mutable_select_nth_binding(local.pat, init, &mut lines)?
                     {
                         continue;
                     }
