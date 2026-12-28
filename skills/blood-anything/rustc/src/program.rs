@@ -1532,6 +1532,16 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     {
                         self.iterator_cursors.insert(param.index);
                     }
+                    if Some(tr) == self.tcx.lang_items().iterator_trait()
+                        && matches!(self.tcx.item_name(method).as_str(), "min_by" | "max_by")
+                        && let hir::ExprKind::MethodCall(_, base, [], _) = receiver.kind
+                        && let Some(adapter) = self.check.type_dependent_def_id(receiver.hir_id)
+                        && self.tcx.trait_of_assoc(adapter) == Some(tr)
+                        && self.tcx.item_name(adapter).as_str() == "enumerate"
+                        && let ty::Param(param) = self.check.expr_ty_adjusted(base).kind()
+                    {
+                        self.iterator_cursors.insert(param.index);
+                    }
                     // A short-circuiting reduction over an opaque IntoIter
                     // needs the original cursor even through forwarders.
                     // The implicit into_iter of a for loop can still stream.
@@ -5675,6 +5685,30 @@ impl<'tcx> Program<'tcx> {
             })
     }
 
+    // An Iterator witness can require Ord::cmp on its associated Item.
+    // Resolve the projection before choosing the scalar comparison. A
+    // user-defined Ord must still dispatch to the actual Rust impl.
+    fn projected_integer_cmp(&self, op: &Operation, implementor: Ty<'tcx>) -> Option<String> {
+        let tcx = self.types.tcx;
+        let (assoc, _) = op.projection?;
+        if !tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, assoc)
+            || !tcx.is_diagnostic_item(rustc_span::sym::Ord, tcx.trait_of_assoc(op.method)?)
+            || tcx.item_name(op.method).as_str() != "cmp"
+        {
+            return None;
+        }
+        let item = implemented_type(tcx, implementor, assoc)?;
+        if !item.is_integral() || wide_int(item) {
+            return None;
+        }
+        let input = self.types.blood(item).ok()?;
+        let body = ordering_expression("arg0", "arg1", &op.result);
+        Some(format!(
+            "fn {}(arg0: {input}, arg1: {input}) -> {} {{ {body} }}",
+            op.name, op.result
+        ))
+    }
+
     fn concrete_local_witness_supported(&self, owner: DefId, actual: Ty<'tcx>) -> bool {
         let tcx = self.types.tcx;
         if tcx.lang_items().iterator_trait() == Some(owner)
@@ -5765,6 +5799,9 @@ impl<'tcx> Program<'tcx> {
                 }
                 continue;
             }
+            if self.projected_integer_cmp(operation, implementor_ty).is_some() {
+                continue;
+            }
             let key = self.witness_key(operation, imp, implementor_ty);
             if !self
                 .functions
@@ -5800,6 +5837,13 @@ impl<'tcx> Program<'tcx> {
                                     if tcx.def_kind(owner) == DefKind::AssocFn {
                                         let env = ty::TypingEnv::post_analysis(tcx, id.id);
                                         crate::lower::iterator_method_overridden(tcx, env, owner, actual)
+                                            // Enumerated comparisons use the concrete cursor's
+                                            // next and potentially an associated item comparison.
+                                            // Check the complete impl even through forwarders.
+                                            || (tcx.item_name(owner).as_str() == "enumerate"
+                                                && tcx.lang_items().iterator_trait().is_some_and(|tr| {
+                                                    !self.concrete_local_witness_supported(tr, actual)
+                                                }))
                                     } else if tcx.lang_items().iterator_trait() == Some(owner) {
                                         let env = ty::TypingEnv::post_analysis(tcx, id.id);
                                         crate::lower::iterator_try_fold_overridden(
@@ -7017,6 +7061,10 @@ fn primitive_trait_implementor_valid(trait_path: &str, implementor: &str) -> boo
         return false;
     }
     true
+}
+
+pub(crate) fn ordering_expression(x: &str, y: &str, order: &str) -> String {
+    format!("if {x} < {y} {{ {order}.Less }} else if {x} > {y} {{ {order}.Greater }} else {{ {order}.Equal }}")
 }
 
 fn primitive_operation(method: &str, args: usize) -> Option<&'static str> {
@@ -9722,6 +9770,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
             let mut methods = Vec::new();
             for operation in operations.values() {
+                if let Some(method) = program.projected_integer_cmp(operation, implementor_ty) {
+                    methods.push(method);
+                    continue;
+                }
                 if let Some(method) = crate::lower::num_cast_impl(tcx, operation, implementor_ty) {
                     methods.push(method);
                     continue;

@@ -182,6 +182,95 @@ fn main() {
                             + "\n    ".join(assertions) + "\n}\n")
             self.check_and_native(root, port, test)
 
+    def test_owned_enumerate_checks_fold_dispatch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "positions.rs"
+            source.write_text(r"""
+pub struct Steps(pub u32, pub u32);
+impl Iterator for Steps {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.0 >= self.1 { return None; }
+        let old = self.0;
+        self.0 += 1;
+        Some(old % 3)
+    }
+}
+pub fn maximum<I: Iterator<Item = u32>>(it: I) -> Option<usize> {
+    it.enumerate().max_by(|x, y| x.1.cmp(&y.1)).map(|x| x.0)
+}
+pub fn outer(n: u32) -> Option<usize> { maximum(Steps(0, n)) }
+pub fn projected<I: Iterator>(it: I) -> Option<usize> where I::Item: Ord {
+    it.enumerate().max_by(|x, y| Ord::cmp(&x.1, &y.1)).map(|x| x.0)
+}
+pub fn via_projection(n: u32) -> Option<usize> { projected(Steps(0, n)) }
+pub fn forward<I: Iterator>(it: I) -> Option<usize> where I::Item: Ord {
+    projected(it)
+}
+pub struct Words(pub bool);
+impl Iterator for Words {
+    type Item = String;
+    fn next(&mut self) -> Option<String> {
+        if self.0 { return None; }
+        self.0 = true;
+        Some(String::new())
+    }
+}
+pub fn missing() -> Option<usize> { forward(Words(false)) }
+pub fn indirect(n: u32) -> Option<usize> { forward(Steps(0, n)) }
+pub struct Override(pub bool);
+impl Iterator for Override {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.0 { return None; }
+        self.0 = true;
+        Some(0)
+    }
+    fn fold<B, F: FnMut(B, u32) -> B>(self, val: B, mut f: F) -> B { f(val, 1) }
+}
+pub fn custom() -> Option<usize> { maximum(Override(false)) }
+""")
+            oracle = root / "oracle.rs"
+            oracle.write_text(source.read_text() + r"""
+fn main() {
+    assert_eq!(custom(), Some(1));
+    assert_eq!(missing(), Some(0));
+    for n in 0..12 {
+        assert_eq!(outer(n), via_projection(n));
+        assert_eq!(outer(n), indirect(n));
+        println!("{n} {}", outer(n).unwrap_or(99));
+    }
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", binary], check=True)
+            rows = subprocess.check_output([binary], text=True).splitlines()
+            self.assertEqual(len(rows), 12)
+            port = root / "port"
+            self.translate(source, port)
+            report = json.loads((port / "translation.json").read_text())
+            blocked = {item["name"]: item["todo"] for item in report["functions"] if item["todo"]}
+            self.assertEqual(blocked, {
+                "custom": "concrete trait witness",
+                "missing": "concrete trait witness",
+            })
+            lines = ['namespace baport', '', 'test "owned cursor positions" {']
+            for row in rows:
+                n, index = row.split()
+                want = "Option<u64>.None" if index == "99" else f"Option<u64>.Some({index}u64)"
+                cursor = f"Steps {{ field0: 0, field1: {n} }}"
+                lines.append(f"    assert maximum<Steps>(move {cursor}) == {want}")
+                lines.append(f"    assert outer({n}) == {want}")
+                lines.append(f"    assert projected<u32, Steps>(move {cursor}) == {want}")
+                lines.append(f"    assert via_projection({n}) == {want}")
+                lines.append(f"    assert forward<u32, Steps>(move {cursor}) == {want}")
+                lines.append(f"    assert indirect({n}) == {want}")
+            lines.append("}")
+            test = port / "positions_test.blood"
+            test.write_text("\n".join(lines) + "\n")
+            self.check_and_native(root, port, test)
+
     def test_boxed_ranges_and_rainwater_match_rust(self):
         real = CHECKOUT / "src/dynamic_programming/trapped_rainwater.rs"
         if not real.exists():

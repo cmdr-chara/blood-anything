@@ -114,9 +114,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             "max" => format!("if {x} > {y} {{ {x} }} else {{ {y} }}"),
             "cmp" => {
                 let order = self.ty(self.check.expr_ty(e))?;
-                format!(
-                    "if {x} < {y} {{ {order}.Less }} else if {x} > {y} {{ {order}.Greater }} else {{ {order}.Equal }}"
-                )
+                crate::program::ordering_expression(&x, &y, &order)
             }
             _ => return Err("unsupported ordering method".into()),
         };

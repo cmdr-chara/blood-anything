@@ -44,7 +44,7 @@ class OwnedVecRFold(unittest.TestCase):
                 f'itertools={{ path={json.dumps(str(CHECKOUT.resolve()))} }}\n'
             )
             main = """
-use itertools::put_back_n;
+use itertools::{put_back_n, Itertools};
 
 fn combine(mut acc: String, item: String) -> String {
     acc.push('|');
@@ -65,6 +65,20 @@ fn main() {
     println!("{}", run(&["a", "b"], &[]));
     println!("{}", run(&[], &["d", "e"]));
     println!("{}", run(&[], &[]));
+    for len in 0..=5 {
+        for bits in 0..1u32 << len {
+            let values = (0..len).map(|i| if bits & (1 << i) == 0 {
+                String::from("alpha")
+            } else {
+                String::from("beta")
+            }).collect::<Vec<_>>();
+            let iter = || values.clone().into_iter();
+            println!("{} {} {} {} {} {}", len, bits,
+                iter().position_max().unwrap_or(99), iter().position_min().unwrap_or(99),
+                iter().position_max_by(|a,b| b.cmp(a)).unwrap_or(99),
+                iter().position_min_by(|a,b| b.cmp(a)).unwrap_or(99));
+        }
+    }
 }
 """
             (root / "oracle/src/main.rs").write_text(main)
@@ -76,7 +90,8 @@ fn main() {
             )
             self.assertEqual(oracle_run.returncode, 0, oracle_run.stdout + oracle_run.stderr)
             expected = oracle_run.stdout.splitlines()
-            self.assertEqual(len(expected), len(cases))
+            positions = expected[len(cases):]
+            self.assertEqual(len(positions), 63)
 
             port = root / "port"
             translated = subprocess.run(
@@ -102,6 +117,25 @@ fn main() {
                     f"      assert out{index} == {json.dumps(want)} }}",
                 ])
             lines.append("}")
+            lines.extend([
+                "impl BaTrait_std_cmp_Eq for str {}",
+                "impl BaTrait_Itertools<str> for Tail {}",
+                "priv fn descending(a: str, b: str) -> Ext_std__cmp__Ordering {",
+                "    BaTrait_std_iter_Iterator.item_cmp<Tail>(b, a)",
+                "}",
+                'test "extremal positions of owned strings" {',
+            ])
+            methods = ("position_max", "position_min", "position_max_by", "position_min_by")
+            for row in positions:
+                length, bits, *results = map(int, row.split())
+                values = ["beta" if bits & (1 << i) else "alpha" for i in range(length)]
+                elements = ", ".join(f'"{value}".clone()' for value in reversed(values))
+                for method, result in zip(methods, results, strict=True):
+                    callback = ", descending" if method.endswith("_by") else ""
+                    call = f"{method}<str, Tail>(move Tail {{ items: [{elements}] }}{callback})"
+                    want = ".None" if result == 99 else f".Some({result}u64)"
+                    lines.append(f"    assert {call} == Option<u64>{want}")
+            lines.append("}")
             test = port / "owned_vec_rfold_test.blood"
             test.write_text("\n".join(lines) + "\n")
             env = {
@@ -116,7 +150,7 @@ fn main() {
                 env=env,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", result.stdout)
+            self.assertIn("listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0", result.stdout)
             check = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check-db"],
                 cwd=port,

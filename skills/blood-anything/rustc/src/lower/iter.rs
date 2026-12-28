@@ -565,7 +565,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Match ergonomics can borrow each field of an affine pair. These
         // bindings are projections into the pair, with no materialized copy.
         let ty = self.check.pat_ty(root);
+        // A whole enumerated pair can also be bound as a single place.
+        // Projecting the index or borrowing the item never copies the item.
+        let whole_pair = matches!(root.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None))
+            && matches!(ty.peel_refs().kind(), ty::Tuple(fields)
+                if fields.len() == 2 && fields[0] == self.tcx.types.usize
+                && matches!(fields[1].kind(), ty::Alias(_, alias)
+                if matches!(alias.kind, ty::AliasTyKind::Projection { def_id }
+                    if self.tcx.is_diagnostic_item(sym::IteratorItem, def_id))));
         if matches!(ty.peel_refs().kind(), ty::Tuple(_))
+            && !whole_pair
             && !matches!(pat.kind, PatKind::Tuple(parts, _) if parts.iter().all(|part| {
                 match part.kind {
                     PatKind::Wild => true,
@@ -4484,6 +4493,44 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.opaque_iterator_state(source_ty, iterator_ty, initial, into_call.hir_id, setup)
     }
 
+    // Enumerate::fold forwards to the underlying fold. The equivalent
+    // next loop needs both methods on the owned cursor to be defaults.
+    fn opaque_enumerate_pipeline(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        setup: &mut Vec<String>,
+        steps: &mut Vec<String>,
+        item: &mut String,
+    ) -> Result<Option<String>, String> {
+        let E::MethodCall(_, base, [], _) = recv.kind else { return Ok(None) };
+        let ty = self.check.expr_ty(base);
+        let ty::Param(param) = ty.kind() else { return Ok(None) };
+        if !self.iterator_method(recv, "enumerate") || !matches!(base.kind, E::Path(_))
+            || self.check.expr_ty_adjusted(base) != ty
+        {
+            return Ok(None);
+        }
+        let tcx = self.tcx;
+        let owner = tcx.lang_items().iterator_trait().ok_or("Iterator")?;
+        let enumerate = self.check.type_dependent_def_id(recv.hir_id).ok_or("enumerate")?;
+        let fold = tcx.associated_items(owner).in_definition_order()
+            .find(|method| method.name().as_str() == "fold")
+            .ok_or("Iterator::fold")?;
+        self.default_reductions.insert((enumerate, param.index));
+        self.default_reductions.insert((fold.def_id, param.index));
+        let next = tcx.lang_items().get(crate::LangItem::IteratorNext).ok_or("Iterator::next")?;
+        let reference = Ty::new_mut_ref(tcx, tcx.lifetimes.re_erased, ty);
+        let site = tcx.mk_args(&[reference.into()]);
+        let call = self.call_operation_with_site(base, owner, next, &[base], false, Some(site))?;
+        let count = self.unique_local("baEnumerate".into());
+        let pair = self.unique_local("baEnumerated".into());
+        setup.push(format!("let {count}: u64 = 0"));
+        steps.push(format!("let {pair} = ({count}, {item})"));
+        steps.push(format!("{count} += 1"));
+        *item = pair;
+        Ok(Some(call))
+    }
+
     // A lazy `map` over a generic IntoIterator projection cannot be
     // represented as a Blood collection. Lower the terminal loop directly:
     // conversion to the iterator state happens once, next mutates that state
@@ -6314,6 +6361,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.resolved(id, self.check.node_args(e.hir_id)).0 == id
         {
             self.direct_opaque_iterator_pipeline(id, recv, &mut setup)
+        } else if matches!(name, "max_by" | "min_by") {
+            self.opaque_enumerate_pipeline(recv, &mut setup, &mut steps, &mut item)
         } else {
             Ok(None)
         };
@@ -6686,7 +6735,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                             return Err("iterator comparison item".into());
                         }
                     }
-                    if !self.plain_copy_data(payload) {
+                    if opaque_loop.is_none() && !self.plain_copy_data(payload) {
                         return Err("iterator comparison item".into());
                     }
                 }
