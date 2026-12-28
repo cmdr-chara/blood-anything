@@ -15643,6 +15643,22 @@ let {pair} = {value}[{at}].clone()
                     // from arithmetic guards.
                     cases.push("_ => { assert false }".into());
                 }
+                // A by-value Some binding copies the payload out of the
+                // shared node. A Blood view cannot be stored by the arm.
+                if let E::Field(base, _) = head.kind
+                    && let node = self.check.expr_ty_adjusted(base).peel_refs()
+                    && node.ty_adt_def().is_some_and(|def| {
+                        self.program.types.binary_trees.contains_key(&def.did())
+                    })
+                    && arms.iter().all(|arm| arm.guard.is_none()
+                        && (self.some_binding(arm.pat).is_some() || self.none_pattern(arm.pat)))
+                    && self.tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                        self.check.expr_ty(head),
+                    )
+                {
+                    return Ok(format!("match move ({subject}).clone() {{ {} }}", cases.join(", ")));
+                }
                 let move_subject = arms.iter().any(|arm| self.pattern_moves_value(arm.pat))
                     && self.temporary_match_subject(head);
                 let move_keyword = if move_subject { "move " } else { "" };

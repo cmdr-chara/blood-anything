@@ -16618,6 +16618,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.unwrap_option_call(self.check.expr_ty(e), &recv, false);
         }
         if option && self.is_option_unwrap(id) {
+            if let Some(child) = self.open_child_argument(e)? {
+                return Ok(child);
+            }
             if let Some(field) = self.program.types.optional_projection(self.check.raw, e) {
                 return Ok(Self::unwrap_read(&self.expr(field)?));
             }

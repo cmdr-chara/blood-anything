@@ -93,6 +93,51 @@ impl<'tcx> Visitor<'tcx> for Scan<'_, '_, 'tcx> {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // A shared child may be passed to a local function after its Option
+    // has been checked. The loan ends at the call and cannot escape.
+    fn unwrapped_child(&self, expr: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+        let E::MethodCall(_, borrow, [], _) = expr.kind else {
+            return None;
+        };
+        let E::MethodCall(_, edge, [], _) = borrow.kind else {
+            return None;
+        };
+        let E::Field(base, name) = edge.kind else {
+            return None;
+        };
+        let node = self.check.expr_ty_adjusted(base).peel_refs();
+        self.program.types.binary_edge(node, name.name)?;
+        let method = self.check.type_dependent_def_id(borrow.hir_id)?;
+        let unwrap = self.check.type_dependent_def_id(expr.hir_id)?;
+        let hir::Node::Expr(call) = self.tcx.hir_node(self.tcx.parent_hir_id(expr.hir_id)) else {
+            return None;
+        };
+        (self.is_option_method(method)
+            && self.tcx.item_name(method).as_str() == "as_ref"
+            && self.is_option_unwrap(unwrap)
+            && self.box_copy_adjustment(expr)
+            && matches!(self.check.expr_ty_adjusted(expr).kind(),
+                ty::Ref(_, target, hir::Mutability::Not) if *target == node)
+            && matches!(call.kind, E::Call(fun, _) if matches!(self.check.expr_ty(fun).kind(),
+                ty::FnDef(id, _) if id.is_local()))
+            && !self.program.types.borrowed(self.check.expr_ty(call)))
+        .then_some(edge)
+    }
+
+    pub(super) fn open_child_argument(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let Some(edge) = self.unwrapped_child(expr) else {
+            return Ok(None);
+        };
+        self.require_tree_snapshot(self.check.expr_ty_adjusted(expr).peel_refs())?;
+        let child = self.expr(edge)?;
+        Ok(Some(format!(
+            "(match move {child} {{ .Some(boxed) => boxed, .None => {{ assert false }} }})"
+        )))
+    }
+
     // Only a Box update or a shared snapshot consumed by a direct call
     // can pass through the private representation. A mutable projection
     // into a temporary would discard the caller's write.
@@ -107,6 +152,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         match parent.kind {
             E::Assign(lhs, ..) if lhs.hir_id == edge.hir_id => self.box_copy_adjustment(base),
             E::MethodCall(_, receiver, [], _) if receiver.hir_id == edge.hir_id => {
+                if let Some((_, hir::Node::Expr(unwrap))) = parents.next()
+                    && self
+                        .unwrapped_child(unwrap)
+                        .is_some_and(|child| child.hir_id == edge.hir_id)
+                {
+                    return true;
+                }
                 self.box_copy_adjustment(base)
                     && self
                         .check
@@ -201,6 +253,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("recursive cursor lender".into());
         }
+        self.require_tree_snapshot(node)?;
+        let value = self.expr(place)?;
+        lines.push(format!(
+            "let {}: {} = ({value}).clone()",
+            self.local_name(key),
+            self.ty(node)?
+        ));
+        Ok(())
+    }
+
+    fn require_tree_snapshot(&mut self, node: Ty<'tcx>) -> Result<(), String> {
         let ty::Adt(_, args) = node.kind() else {
             return Err("recursive cursor type".into());
         };
@@ -224,12 +287,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else if scalar_default(item).is_none() || wide_int(item) {
             return Err("recursive cursor element".into());
         }
-        let value = self.expr(place)?;
-        lines.push(format!(
-            "let {}: {} = ({value}).clone()",
-            self.local_name(key),
-            self.ty(node)?
-        ));
         Ok(())
     }
 

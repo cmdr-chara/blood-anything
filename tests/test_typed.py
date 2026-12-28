@@ -1397,6 +1397,17 @@ pub fn walk<T: Copy>(root: &Branch<T>, out: &mut Vec<(Option<T>, u32)>) {
     visit(&root.a, out);
     visit(&root.b, out);
 }
+pub fn leftmost<T: Copy>(node: &Branch<T>) -> T {
+    match node.mark {
+        Some(item) => item,
+        None => leftmost(node.a.as_ref().unwrap()),
+    }
+}
+pub fn first(node: &Branch<u32>) -> u32 { leftmost(node) }
+pub fn relay(node: &Branch<u32>) -> u32 { first(node) }
+pub fn escaped<T>(node: &Branch<T>) -> &Branch<T> { node.a.as_ref().unwrap() }
+pub fn interior<'a>(node: &Branch<&'a Cell<u32>>) -> u32 { leftmost(node).get() }
+pub fn temporary(make: fn() -> Branch<u32>) -> u32 { first(make().a.as_ref().unwrap()) }
 pub fn query<T: Ord + Borrow<u32>>(t: &Table<T>, key: &u32) -> u32 { t.values[key] }
 pub struct Interior<T> { pub values: BTreeMap<T, Cell<u32>> }
 pub fn mutate<T: Ord>(t: &Interior<T>, key: &T) { t.values[key].set(5); }
@@ -1407,7 +1418,7 @@ pub fn project<T: Ord>(get: fn() -> Table<T>, key: &T) -> u32 { get().values[key
         port = self.root / "table"
         _, functions = self.translate(source, port)
         self.assertEqual({name for name, f in functions.items() if f["todo"]},
-                         {"query", "mutate", "alias", "project"})
+                         {"query", "mutate", "alias", "project", "escaped", "interior", "temporary"})
         oracle = self.root / "oracle.rs"
         oracle.write_text(source.read_text() + """
 fn main() {
@@ -1420,6 +1431,7 @@ fn main() {
             let mut out = Vec::new();
             walk(&table.tree, &mut out);
             assert_eq!(out, [(Some(x), 1), (Some(y), 2), (None, 3)]);
+            assert_eq!(relay(&table.tree), x);
             println!("{x} {y} {} {} {}", outer(&table, 0), outer(&table, 11), outer(&table, 22));
         }
     }
@@ -1435,6 +1447,10 @@ fn main() {
             lines.append(f"""
 test "postorder {x} {y}" {{
     let tree = build<u32>({x}, {y})
+    assert leftmost<u32>(tree) == {x}
+    assert leftmost__u32(tree) == {x}
+    assert first(tree) == {x}
+    assert relay(tree) == {x}
     let out: Vec<(Option<u32>, u32)> = []
     walk<u32>(tree, mut out)
     assert out.len() == 3
