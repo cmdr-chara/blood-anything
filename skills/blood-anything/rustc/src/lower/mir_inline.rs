@@ -2570,47 +2570,47 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             return Ok(None);
         }
         let receiver = self.normalize_ty(inputs[0].ty.peel_refs());
-        if !matches!(receiver.kind(), ty::Slice(_) | ty::Str) {
-            return Ok(None);
-        }
-        let index_ty = self.normalize_ty(inputs[1].ty.peel_refs());
-        let ty::Adt(def, index_args) = index_ty.kind() else {
-            return Ok(None);
-        };
-        if !self.tcx().is_lang_item(def.did(), LangItem::Range) {
-            return Ok(None);
-        }
-        let variant = def.non_enum_variant();
-        let is_range = variant.fields.len() == 2
-            && variant
-                .fields
-                .get(rustc_abi::FieldIdx::from_usize(0))
-                .is_some_and(|field| field.name.as_str() == "start")
-            && variant
-                .fields
-                .get(rustc_abi::FieldIdx::from_usize(1))
-                .is_some_and(|field| field.name.as_str() == "end")
-            && variant.fields.iter().all(|field| {
-                self.instantiate_ty(field.ty(self.tcx(), index_args).skip_norm_wip()) == self.tcx().types.usize
-            });
-        if !is_range {
+        // Vec's shared Index derefs through the whole backing buffer, so the
+        // vector text indexes exactly like the slice it covers.
+        let is_vec = matches!(receiver.kind(), ty::Adt(def, args)
+            if self.tcx().is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                && self.lower.program.types.global_allocator(args));
+        if !matches!(receiver.kind(), ty::Slice(_) | ty::Str) && !is_vec {
             return Ok(None);
         }
         let slice = format!("baMirSlice{seed}");
-        let bounds = format!("baMirRange{seed}");
-        let range = format!("{slice}[{bounds}.0..{bounds}.1]");
+        let receiver_len = format!("{slice}.len()");
+        let Some((start, end)) = self.machine_range_bounds(&inputs[1], &receiver_len) else {
+            return Ok(None);
+        };
+        let range = format!("{slice}[{start}..{end}]");
+        // A shared borrow cannot be mutated while it is live, so copying
+        // primitive elements into an owned vector at creation reads exactly
+        // the same values as any later use. Unlike the view, the owned
+        // snapshot may cross machine statements. Non-primitive elements
+        // keep the zero-copy view form, whose uses stay expression-local.
+        let element = match receiver.kind() {
+            ty::Slice(element) => Some(*element),
+            ty::Adt(_, args) => Some(args.type_at(0)),
+            _ => None,
+        };
         let snapshot = match receiver.kind() {
             ty::Str => format!(
-                "assert std.text.is_char_boundary({slice}, {bounds}.0) && std.text.is_char_boundary({slice}, {bounds}.1)\n({range}).clone()"
+                "assert std.text.is_char_boundary({slice}, {start}) && std.text.is_char_boundary({slice}, {end})\n({range}).clone()"
             ),
+            _ if element.is_some_and(|element| {
+                element.is_primitive() && !wide_int(element) && !element.is_str()
+            }) =>
+            {
+                format!("({range}).to_vec()")
+            }
             _ => range,
         };
         let text = format!(
             "{{ let {slice} = {}
-let {bounds} = {}
-assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
+assert {start} <= {end} && {end} <= {slice}.len()
 {snapshot} }}",
-            inputs[0].text, inputs[1].text
+            inputs[0].text
         );
         Ok(Some(MirValue {
             text,
@@ -4542,19 +4542,23 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 }
                 for variant in def.variants() {
                     let mut fields = Vec::new();
+                    let mut zeros = Vec::new();
+                    let mut zeros_tuple = true;
                     let mut possible = true;
                     for (index, field) in variant.fields.iter().enumerate() {
                         let field_ty =
                             self.normalize_ty(field.ty(self.tcx(), args).skip_normalization());
                         match self.machine_zero(field_ty) {
                             Ok(zero) => {
-                                let name = if field
+                                let tuple_digit = field
                                     .name
                                     .as_str()
                                     .chars()
                                     .next()
-                                    .is_some_and(|c| c.is_ascii_digit())
-                                {
+                                    .is_some_and(|c| c.is_ascii_digit());
+                                zeros_tuple = zeros_tuple && tuple_digit;
+                                zeros.push(zero.clone());
+                                let name = if tuple_digit {
                                     format!("field{index}")
                                 } else {
                                     ident(field.name)
@@ -4571,6 +4575,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         let variant_name = ident(variant.name);
                         if fields.is_empty() {
                             return Ok(format!("{}.{variant_name}", Self::constructor_path(&base)));
+                        }
+                        // Tuple variants use the positional constructor: std
+                        // types like Result name their payload fields in
+                        // Blood, so a field0/field1 literal would not type
+                        // there even though the value is never observed.
+                        if zeros_tuple {
+                            return Ok(format!(
+                                "{}.{variant_name}({})",
+                                Self::constructor_path(&base),
+                                zeros.join(", ")
+                            ));
                         }
                         return Ok(format!(
                             "{}.{variant_name} {{ {} }}",
@@ -6531,6 +6546,18 @@ if (match {out} {{ .None => (0i64), .Some(_) => (1i64) }}) == (0i64) {{
         &self,
         input: &MirValue<'tcx>,
     ) -> Result<(Ty<'tcx>, Option<u64>, String, String), String> {
+        if let ty::Adt(def, args) = input.ty.peel_refs().kind()
+            && self.tcx().is_diagnostic_item(rustc_span::sym::Vec, def.did())
+            && self.lower.program.types.global_allocator(args)
+            && matches!(input.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+            && matches!(input.shape, MirShape::MutablePlace)
+        {
+            // Vec's slice IndexMut derefs through the whole backing buffer:
+            // its provenance is the full length of the vector storage.
+            let element = self.normalize_ty(args.type_at(0));
+            let align = self.mutable_element_alignment(element)?;
+            return Ok((element, align, "0u64".into(), format!("{}.len()", input.text)));
+        }
         let ty::Slice(raw_element) = *input.ty.peel_refs().kind() else {
             return Err("machine mutable slice receiver".into());
         };
@@ -6546,6 +6573,54 @@ if (match {out} {{ .None => (0i64), .Some(_) => (1i64) }}) == (0i64) {{
             _ => return Err("machine mutable slice provenance".into()),
         };
         Ok((element, align, start, end))
+    }
+
+    // Bounds of any usize range kind as absolute (start, end) indices into
+    // the receiver. RangeTo starts at zero, RangeFrom ends at the receiver
+    // length and RangeFull covers everything. Positional fields are exact
+    // because these are fixed core structs.
+    fn machine_range_bounds(&self, value: &MirValue<'tcx>, receiver_len: &str) -> Option<(String, String)> {
+        let ty::Adt(range_def, _) = value.ty.kind() else {
+            return None;
+        };
+        let tcx = self.tcx();
+        if tcx.is_lang_item(range_def.did(), LangItem::RangeFull) {
+            return Some(("0u64".into(), receiver_len.into()));
+        }
+        let ranged = tcx.is_lang_item(range_def.did(), LangItem::Range)
+            || tcx.is_lang_item(range_def.did(), LangItem::RangeTo)
+            || tcx.is_lang_item(range_def.did(), LangItem::RangeFrom);
+        if !ranged {
+            return None;
+        }
+        let ty::Adt(_, range_args) = value.ty.kind() else {
+            return None;
+        };
+        if range_args.types().next() != Some(tcx.types.usize) {
+            return None;
+        }
+        // Positional shape fields follow the declaration order; the textual
+        // fallback uses the fixed core field names because Blood renders
+        // these structs with named fields.
+        let field = |position: usize, name: &str| -> Option<String> {
+            if let MirShape::Adt { fields, .. } = &value.shape {
+                fields.get(position).map(|part| part.text.clone())
+            } else {
+                Some(format!("({}).{name}", value.text))
+            }
+        };
+        if tcx.is_lang_item(range_def.did(), LangItem::Range) {
+            // std Range is the integer tuple (start, end) in Blood, unlike
+            // the struct representation of the partial range kinds.
+            return Some((field(0, "0")?, field(1, "1")?));
+        }
+        if tcx.is_lang_item(range_def.did(), LangItem::RangeTo) {
+            return Some(("0u64".into(), field(0, "end")?));
+        }
+        if tcx.is_lang_item(range_def.did(), LangItem::RangeFrom) {
+            return Some((field(0, "start")?, receiver_len.into()));
+        }
+        None
     }
 
     fn integer_range_bounds(&self, value: &MirValue<'tcx>) -> Option<(String, String)> {
@@ -6685,26 +6760,24 @@ if (match {out} {{ .None => (0i64), .Some(_) => (1i64) }}) == (0i64) {{
             if !matches!(out.kind(), ty::Slice(out_element) if *out_element == element) {
                 return Err("machine checked mutable slice type".into());
             }
-            let ty::Adt(range_def, range_args) = index.ty.kind() else {
+            let receiver_len = format!("({base_end} - {base_start})");
+            let Some((range_start, range_end)) =
+                self.machine_range_bounds(index, &receiver_len)
+            else {
                 return Err("machine checked mutable index".into());
-            };
-            if !self.tcx().is_lang_item(range_def.did(), LangItem::Range)
-                || range_args.type_at(0) != self.tcx().types.usize
-            {
-                return Err("machine checked mutable index".into());
-            }
-            let Some((range_start, range_end)) = self.integer_range_bounds(index) else {
-                return Err("machine checked mutable range".into());
             };
             let add = |left: String, right: String| {
                 if left == "0u64" { right } else { format!("({left} + {right})") }
             };
-            let receiver_len = format!("({base_end} - {base_start})");
-            let setup = block(&[
-                format!("assert {range_start} <= {range_end}"),
-                format!("assert {range_end} <= {receiver_len}"),
-                "()".into(),
-            ]);
+            let mut tests = Vec::new();
+            if range_start != "0u64" {
+                tests.push(format!("assert {range_start} <= {range_end}"));
+            }
+            if range_end != receiver_len {
+                tests.push(format!("assert {range_end} <= {receiver_len}"));
+            }
+            tests.push("()".into());
+            let setup = block(&tests);
             return Ok(Some(MirValue {
                 text: input.text.clone(),
                 ty: dest_ty,
@@ -6798,6 +6871,49 @@ if (match {out} {{ .None => (0i64), .Some(_) => (1i64) }}) == (0i64) {{
         let (constructor_id, _) = self.lower.resolved(id, nested_args);
         if let Some(value) = self.mutable_slice_constructor(constructor_id, &inputs, dest_ty)? {
             return Ok(value);
+        }
+        // copy_from_slice copies bitwise: no Clone or user code runs, and
+        // the length test panics before any write. The destination view
+        // already carries its own bounds proofs from construction; the
+        // element-wise loop writes only inside that proven range. Element
+        // reads of a Copy primitive are exact; anything else is refused
+        // conservatively because a generic read would need the Copy
+        // witness this machine does not carry.
+        if self.lower.inherent_slice_method(constructor_id, &["copy_from_slice"])
+            && let [dest, source] = inputs.as_slice()
+            && dest_ty.is_unit()
+        {
+            let MirShape::MutSliceAddress { element, start, end, projection: None, .. } =
+                &dest.shape
+            else {
+                return Err("machine copy_from_slice destination".into());
+            };
+            if !element.is_primitive() || wide_int(*element) || element.is_str() {
+                return Err("machine copy_from_slice element".into());
+            }
+            let seed = inputs.len() + self.depth;
+            let src = format!("baMirCopySrc{seed}");
+            let at = format!("baMirCopyAt{seed}");
+            let length = format!("({end} - {start})");
+            let base = dest.text.clone();
+            let target = if start == "0u64" {
+                format!("{base}[{at}]")
+            } else {
+                format!("{base}[({start} + {at})]")
+            };
+            let text = format!(
+                "{{ let {src} = {}
+assert {src}.len() == {length}
+let {at}: u64 = 0
+while {at} < {src}.len() {{ {target} = {src}[{at}]; {at} = {at} + 1 }}
+() }}",
+                source.text
+            );
+            return Ok(MirValue {
+                text,
+                ty: dest_ty,
+                shape: MirShape::Plain,
+            });
         }
         if let Some(view) = self.projected_mut_view(id, nested_args, &inputs, dest_ty)? {
             return Ok(view);
