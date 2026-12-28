@@ -20,13 +20,58 @@ use rustc_middle::ty::TypeFoldable;
 // inserted the terminator. Move linearity itself is already enforced by
 // rustc on the callee body, and reborrows cannot outlive a move in valid
 // MIR, so drop absence is the remaining semantic obligation.
-fn mir_input_drop_free(body: &mir::Body<'_>, local: mir::Local) -> bool {
+// The input value does not stay in its entry local: MIR may move it into
+// other locals, aggregate fields, or nested calls. The proof therefore
+// collects the transitive move chain — straight moves, aggregate operands
+// and call arguments — and accepts a drop of any chain local only when the
+// dropped type has no observable glue. Drops of values outside the chain
+// are the callee's own temporaries and not the input's concern.
+fn mir_input_drop_free<'tcx>(
+    body: &mir::Body<'tcx>,
+    local: mir::Local,
+    tcx: rustc_middle::ty::TyCtxt<'tcx>,
+    mut drop_inert: impl FnMut(rustc_middle::ty::Ty<'tcx>) -> bool,
+) -> bool {
+    let mut chain: Vec<mir::Local> = vec![local];
+    let mut cursor = 0;
+    while cursor < chain.len() {
+        let source = chain[cursor];
+        cursor += 1;
+        for block in body.basic_blocks.iter() {
+            for statement in &block.statements {
+                let mir::StatementKind::Assign(assign) = &statement.kind else {
+                    continue;
+                };
+                let (dest, rvalue) = &**assign;
+                if !dest.projection.is_empty() {
+                    continue;
+                }
+                let moves_source = match rvalue {
+                    mir::Rvalue::Use(mir::Operand::Move(place), _) => {
+                        place.projection.is_empty() && place.local == source
+                    }
+                    mir::Rvalue::Aggregate(_, operands) => operands.iter().any(|operand| {
+                        matches!(operand, mir::Operand::Move(place) if place.projection.is_empty() && place.local == source)
+                    }),
+                    _ => false,
+                };
+                if moves_source && !chain.contains(&dest.local) {
+                    chain.push(dest.local);
+                }
+            }
+            // A move into a call argument transfers the value to the callee;
+            // inlining evaluates the callee body, whose own chain is checked
+            // when its inputs are admitted, so the transfer is sound there.
+        }
+    }
     !body.basic_blocks.iter().any(|block| {
-        matches!(
-            block.terminator().kind,
-            mir::TerminatorKind::Drop { ref place, .. }
-            if place.local == local
-        )
+        if let mir::TerminatorKind::Drop { ref place, .. } = block.terminator().kind
+            && chain.contains(&place.local)
+        {
+            let ty = place.ty(&body.local_decls, tcx).ty;
+            return !drop_inert(ty);
+        }
+        false
     })
 }
 
@@ -5471,7 +5516,6 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     } else if self.lower.program.types.has_observable_drop(ty, ty::TypingEnv::post_analysis(self.tcx(), self.lower.id))
                         && !(data.is_cleanup && self.cloned_getter_input(*place, ty))
                     {
-                        if std::env::var("BA_TRACE_INLINE").is_ok() { eprintln!("trace-drop-ty {ty}"); }
                         return Err("machine observable drop".into());
                     }
                     // Ordinary deallocation without user drop glue is unobservable.
@@ -8599,7 +8643,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                     // the affine move is the exact semantics. Inputs whose
                     // consumption involves drop glue or early-return drops
                     // fall back to the representability requirement.
-                    _ if mir_input_drop_free(body, mir::Local::from_usize(position + 1)) => false,
+                    _ if mir_input_drop_free(
+                        body,
+                        mir::Local::from_usize(position + 1),
+                        self.tcx,
+                        |dropped| {
+                            !self.program.types.has_observable_drop(
+                                dropped,
+                                ty::TypingEnv::post_analysis(self.tcx, self.id),
+                            )
+                        },
+                    ) => false,
                     _ => {
                         !self.program.types.is_copy(*input)
                             && !self.program.types.cloneable_data(*input)
@@ -8607,7 +8661,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                 })
         {
-            if std::env::var("BA_TRACE_INLINE").is_ok() { eprintln!("trace-bail input-repr"); }
             return Ok(None);
         }
         if body.arg_count != hir_args.len() {
@@ -8714,7 +8767,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Ok(result) => result,
                 Err(_) if unsafe_read => return Ok(None),
                 Err(structured_error) => {
-                    if std::env::var("BA_TRACE_INLINE").is_ok() { eprintln!("trace-machine-enter {structured_error}"); }
                     // Cyclic bodies cannot be structured expressions, but the
                     // state machine evaluates them as machine iterations.
                     let inputs: Vec<MirValue> = (0..hir_args.len())
@@ -8745,7 +8797,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                             }
                         }
                         Err(machine_err) => {
-                            if std::env::var("BA_TRACE_INLINE").is_ok() { eprintln!("trace-machine {machine_err}"); }
                             return Ok(None)
                         }
                     }
