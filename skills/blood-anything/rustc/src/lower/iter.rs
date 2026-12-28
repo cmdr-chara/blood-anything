@@ -7693,9 +7693,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                         ty::Param(_) | ty::Alias(..)
                     )
                 {
-                    if std::env::var("BA_DBG_PIPE").is_ok() {
-                        eprintln!("terminal-wall: {} recv {:?}", name, self.check.expr_ty(recv));
-                    }
                     return Err(format!("iterator terminal {name}"));
                 }
                 if let ty::Adt(_, types) = self.check.expr_ty(e).kind() {
@@ -8208,12 +8205,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     return Err("collect target".into());
                 }
             }
-            _ => {
-                if std::env::var("BA_DBG_PIPE").is_ok() {
-                    eprintln!("terminal-wall-8208: {}", name);
-                }
-                return Err(format!("iterator terminal {name}"));
-            }
+            _ => return Err(format!("iterator terminal {name}")),
         };
         steps.push(update);
         setup.push(format!("let {acc}: {acc_ty} = {init}"));
