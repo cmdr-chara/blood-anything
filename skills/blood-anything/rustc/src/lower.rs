@@ -11575,6 +11575,222 @@ let {pair} = {value}[{at}].clone()
         Ok(lines)
     }
 
+    // A match on `place.front()`, `place.back()` or `place.get(index)` of a
+    // Vec or VecDeque whose element cannot be snapshotted: rustc confines the
+    // borrow to the arms, so reading the element in place as a Blood view is
+    // exact for every use the borrow checker accepts. Anything Blood cannot
+    // represent (escape, mutation of the owner while the view is live) is
+    // rejected by the Blood checker itself, so the translation fails closed.
+    fn vec_loan_match_candidate(&self, head: &'tcx Expr<'tcx>) -> bool {
+        let E::MethodCall(segment, receiver, args, _) = head.kind else {
+            return false;
+        };
+        if !matches!(segment.ident.name.as_str(), "front" | "back" | "get") {
+            return false;
+        }
+        let Some(id) = self.check.type_dependent_def_id(head.hir_id) else {
+            return false;
+        };
+        if self.tcx.trait_of_assoc(id).is_some() {
+            return false;
+        }
+        let ty = self.check.expr_ty_adjusted(receiver).peel_refs();
+        let ty::Adt(def, params) = ty.kind() else {
+            return false;
+        };
+        let vec = self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did());
+        let deque = self
+            .tcx
+            .is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did());
+        if !vec && !deque {
+            return false;
+        }
+        if vec && !matches!(segment.ident.name.as_str(), "get") {
+            return false;
+        }
+        if matches!(segment.ident.name.as_str(), "get") != (args.len() == 1) {
+            return false;
+        }
+        if segment.ident.name.as_str() == "get" {
+            // Vec get indexes elements; VecDeque shares the same emulation.
+            if !self.check.expr_ty(&args[0]).is_usize() {
+                return false;
+            }
+        }
+        let element = params.type_at(0);
+        !self.program.types.cloneable_data(element)
+    }
+
+    fn vec_loan_match(
+        &mut self,
+        head: &'tcx Expr<'tcx>,
+        arms: &'tcx [hir::Arm<'tcx>],
+    ) -> Code {
+        let E::MethodCall(segment, receiver, args, _) = head.kind else {
+            return Err("vector loan match".into());
+        };
+        let name = segment.ident.name.as_str();
+        if arms.len() != 2 {
+            return Err("vector loan match arms".into());
+        }
+        // The receiver must be a pure place: it is evaluated once in Rust but
+        // appears in both the length test and the indexed read here.
+        let mut base = receiver;
+        while let E::DropTemps(inner) | E::Use(inner, _) = base.kind {
+            base = inner;
+        }
+        let mut cursor = base;
+        loop {
+            match cursor.kind {
+                E::Path(_) => break,
+                E::Field(inner, _) => cursor = inner,
+                _ => return Err("computed vector loan receiver".into()),
+            }
+        }
+        // Split the arms into the payload arm and the empty arm.
+        let mut payload_arm = None;
+        let mut empty_arm = None;
+        for arm in arms {
+            if arm.guard.is_some() {
+                return Err("vector loan match guard".into());
+            }
+            match arm.pat.kind {
+                PatKind::TupleStruct(ref qpath, [pat], _)
+                    if matches!(
+                        self.check.qpath_res(qpath, arm.pat.hir_id),
+                        Res::Def(hir::def::DefKind::Ctor(..), ctor)
+                            if self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionSome)
+                    ) =>
+                {
+                    let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = pat.kind else {
+                        return Err("vector loan payload pattern".into());
+                    };
+                    payload_arm = Some((arm, key));
+                }
+                PatKind::Struct(ref qpath, [], _)
+                    if matches!(
+                        self.check.qpath_res(qpath, arm.pat.hir_id),
+                        Res::Def(hir::def::DefKind::Ctor(..), ctor)
+                            if self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionNone)
+                    ) =>
+                {
+                    empty_arm = Some(arm);
+                }
+                PatKind::Wild => empty_arm = Some(arm),
+                _ => return Err("vector loan match pattern".into()),
+            }
+        }
+        let (Some((some_arm, key)), Some(none_arm)) = (payload_arm, empty_arm) else {
+            return Err("vector loan match arms".into());
+        };
+        let n = head.hir_id.local_id.as_u32();
+        let len = self.unique_local(format!("baVecLen{n}"));
+        let view = self.unique_local(format!("baVecView{n}"));
+        let recv = self.expr(receiver)?;
+        let mut lines = Vec::new();
+        lines.push(format!("let {len}: u64 = {recv}.len()"));
+        let index = match name {
+            "front" => "0u64".to_string(),
+            "back" => format!("{len} - 1u64"),
+            _ => {
+                let at = self.unique_local(format!("baVecAt{n}"));
+                let value = self.expr(&args[0])?;
+                lines.push(format!("let {at}: u64 = {value}"));
+                at
+            }
+        };
+        let empty = self.expr(none_arm.body)?;
+        self.bindings.insert(key, view.clone());
+        let yes = self.expr(some_arm.body);
+        let yes = yes?;
+        let out_of_range = if name == "get" {
+            format!("{index} >= {len}")
+        } else {
+            format!("{len} == 0u64")
+        };
+        lines.push(format!(
+            "(if {out_of_range} {{ {empty} }} else {{ let {view} = {recv}[{index}]\n{yes} }})"
+        ));
+        Ok(block(&lines))
+    }
+
+    // The if-let form of the confined vector loan: `if let Some(x) =
+    // place.front()/back()/get(i)` with an affine element reads the element
+    // in place as a Blood view inside the taken branch only.
+    fn vec_loan_conditional(
+        &mut self,
+        cond: &'tcx Expr<'tcx>,
+        yes: &'tcx Expr<'tcx>,
+        no: Option<&'tcx Expr<'tcx>>,
+    ) -> Result<Option<String>, String> {
+        let E::Let(local) = cond.kind else {
+            return Ok(None);
+        };
+        if !self.vec_loan_match_candidate(local.init) {
+            return Ok(None);
+        }
+        let E::MethodCall(segment, receiver, args, _) = local.init.kind else {
+            return Ok(None);
+        };
+        let name = segment.ident.name.as_str();
+        let PatKind::TupleStruct(ref qpath, [pat], _) = local.pat.kind else {
+            return Err("vector loan conditional pattern".into());
+        };
+        if !matches!(
+            self.check.qpath_res(qpath, local.pat.hir_id),
+            Res::Def(hir::def::DefKind::Ctor(..), ctor)
+                if self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionSome)
+        ) {
+            return Err("vector loan conditional constructor".into());
+        }
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = pat.kind else {
+            return Err("vector loan conditional binding".into());
+        };
+        let mut base = receiver;
+        while let E::DropTemps(inner) | E::Use(inner, _) = base.kind {
+            base = inner;
+        }
+        let mut cursor = base;
+        loop {
+            match cursor.kind {
+                E::Path(_) => break,
+                E::Field(inner, _) => cursor = inner,
+                _ => return Err("computed vector loan receiver".into()),
+            }
+        }
+        let n = local.init.hir_id.local_id.as_u32();
+        let len = self.unique_local(format!("baVecLen{n}"));
+        let view = self.unique_local(format!("baVecView{n}"));
+        let recv = self.expr(receiver)?;
+        let mut lines = Vec::new();
+        lines.push(format!("let {len}: u64 = {recv}.len()"));
+        let index = match name {
+            "front" => "0u64".to_string(),
+            "back" => format!("{len} - 1u64"),
+            _ => {
+                let at = self.unique_local(format!("baVecAt{n}"));
+                let value = self.expr(&args[0])?;
+                lines.push(format!("let {at}: u64 = {value}"));
+                at
+            }
+        };
+        let out_of_range = if name == "get" {
+            format!("{index} >= {len}")
+        } else {
+            format!("{len} == 0u64")
+        };
+        self.bindings.insert(key, view.clone());
+        let yes = self.expr(yes)?;
+        let branch = format!("{{ let {view} = {recv}[{index}]\n{yes} }}");
+        let test = if no.is_some() {
+            format!("if {out_of_range} {} else {branch}", self.expr(no.unwrap())?)
+        } else {
+            format!("if !({out_of_range}) {branch}")
+        };
+        lines.push(test);
+        Ok(Some(block(&lines)))
+    }
+
     fn statements(&mut self, b: &'tcx hir::Block<'tcx>) -> Code {
         let mut lines = self.statement_lines(b)?;
         if let Some(tail) = b.expr
@@ -15184,6 +15400,11 @@ let {pair} = {value}[{at}].clone()
                 Ok(code)
             }
             E::If(cond, yes, no)
+                if let Some(code) = self.vec_loan_conditional(cond, yes, no)? =>
+            {
+                Ok(code)
+            }
+            E::If(cond, yes, no)
                 if let Some(code) = self.conditional_writeback(cond, yes, no)? =>
             {
                 Ok(code)
@@ -15579,6 +15800,11 @@ let {pair} = {value}[{at}].clone()
                 // converted error unchanged, which is exactly map_err in a
                 // propagation position.
                 self.map_err_block(head, receiver, conversion)
+            }
+            E::Match(head, arms, MatchSource::Normal)
+                if self.vec_loan_match_candidate(head) =>
+            {
+                return self.vec_loan_match(head, arms);
             }
             E::Match(head, arms, MatchSource::Normal) => {
                 // A unit pattern covers every possible value. Blood rejects
