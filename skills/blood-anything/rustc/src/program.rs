@@ -6884,7 +6884,16 @@ impl<'tcx> Program<'tcx> {
         let Ok(implementor) = self.types.blood(actual) else {
             return false;
         };
-        implementors.contains_key(&implementor)
+        // The Blood-erased name alone is not enough: a distinct rustc type
+        // erasing to the same implementor — another instantiation of a
+        // generic iterator — is accepted only when the stored implementor
+        // type is the same rustc type with regions erased. Otherwise the
+        // required witness has no emitted impl to forward to.
+        let Some((implementor_ty, _, _)) = implementors.get(&implementor) else {
+            return false;
+        };
+        tcx.erase_and_anonymize_regions(*implementor_ty)
+            == tcx.erase_and_anonymize_regions(actual)
     }
 
     fn validate_concrete_witnesses(
@@ -8126,8 +8135,8 @@ fn unique_blanket_forwarding_impls<'tcx>(
     program: &Program<'tcx>,
     tr: DefId,
     operations: &BTreeMap<String, Operation<'tcx>>,
-) -> BTreeMap<String, (BTreeMap<String, String>, Vec<String>)> {
-    let mut proven: BTreeMap<String, (BTreeMap<String, String>, Vec<String>)> = BTreeMap::new();
+) -> BTreeMap<String, (Ty<'tcx>, BTreeMap<String, String>, Vec<String>)> {
+    let mut proven: BTreeMap<String, (Ty<'tcx>, BTreeMap<String, String>, Vec<String>)> = BTreeMap::new();
     if operations.is_empty() {
         return proven;
     }
@@ -8275,7 +8284,7 @@ fn unique_blanket_forwarding_impls<'tcx>(
         if failed {
             continue;
         }
-        proven.insert(implementor, (row_map, trait_args));
+        proven.insert(implementor, (implementor_ty, row_map, trait_args));
     }
     proven
 }
@@ -8289,7 +8298,7 @@ fn synthesized_blanket_trait_forwarding<'tcx>(
 ) -> Vec<String> {
     unique_blanket_forwarding_impls(tcx, program, tr, operations)
         .into_iter()
-        .map(|(implementor, (row_map, trait_args))| {
+        .map(|(implementor, (_, row_map, trait_args))| {
             let mut methods = Vec::new();
             for (row, operation) in operations {
                 let Some(instance) = row_map.get(row) else {
