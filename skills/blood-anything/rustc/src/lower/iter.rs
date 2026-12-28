@@ -1461,6 +1461,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             return Ok(Some((access, len)));
         }
+        if let E::Path(ref path) = expr.kind
+            && self.fixed_local(expr)
+            && let Some(field) = self.deref_vec_field(self.check.expr_ty(expr).peel_refs(), true)
+        {
+            let base = self.path(expr, path)?;
+            return Ok(Some((
+                format!("{base}.{field}[{binder}]"),
+                format!("{base}.{field}.len()"),
+            )));
+        }
         let Some(place) = self.exclusive_iteration_place(expr, lines)? else {
             return Ok(None);
         };
@@ -4917,6 +4927,144 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(block(&setup)))
     }
 
+    fn zip_tuple_pieces(
+        &self,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Result<(&'tcx Pat<'tcx>, &'tcx Pat<'tcx>), String> {
+        let mut indirect = false;
+        let expr = match callback.kind {
+            E::Path(ref path)
+                if let Res::Local(key) = self.check.qpath_res(path, callback.hir_id)
+                    && let Some(&local) = self.local_closures.get(&key) =>
+            {
+                indirect = true;
+                local
+            }
+            _ => callback,
+        };
+        let E::Closure(closure) = expr.kind else {
+            return Err("mutable zip callback is not a closure".into());
+        };
+        if indirect && !self.tcx.closure_captures(closure.def_id).is_empty() {
+            return Err("mutable zip callback capture".into());
+        }
+        let body = self.tcx.hir_body(closure.body);
+        if body.params.len() != 1 {
+            return Err("mutable zip callback pattern".into());
+        }
+        let PatKind::Tuple([left, right], dots) = body.params[0].pat.kind else {
+            return Err("mutable zip callback pattern".into());
+        };
+        if dots.as_opt_usize().is_some() {
+            return Err("mutable zip callback pattern".into());
+        }
+        Ok((left, right))
+    }
+
+    // `iter_mut().zip(other).for_each` is an indexed write-through scan. Bind
+    // the tuple pieces directly: a materialized Blood tuple would detach the
+    // mutable element view from its backing storage.
+    fn mutable_zip_for_each(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
+        if name != "for_each" || args.len() != 1 {
+            return Ok(None);
+        }
+        let E::MethodCall(zip, left, [right], _) = recv.kind else {
+            return Ok(None);
+        };
+        if zip.ident.name.as_str() != "zip" || !self.iterator_method(recv, "zip") {
+            return Ok(None);
+        }
+        let mutable_place = |expr: &'tcx Expr<'tcx>| {
+            if let E::MethodCall(iter, place, [], _) = expr.kind
+                && iter.ident.name.as_str() == "iter_mut"
+                && self
+                    .check
+                    .type_dependent_def_id(expr.hir_id)
+                    .is_some_and(|id| self.inherent_slice_method(id, &["iter_mut"]))
+            {
+                return Some(place);
+            }
+            if let ty::Ref(_, inner, hir::Mutability::Mut) = self.check.expr_ty(expr).kind()
+                && matches!(inner.kind(), ty::Array(..) | ty::Slice(..))
+            {
+                return Some(expr);
+            }
+            None
+        };
+        let left_mutable = mutable_place(left);
+        let right_mutable = mutable_place(right);
+        if left_mutable.is_some() == right_mutable.is_some() {
+            return Ok(None);
+        }
+        let mutable_left = left_mutable.is_some();
+        let place_expr = left_mutable.or(right_mutable).unwrap();
+        let other = if mutable_left { right } else { left };
+        let (left_pat, right_pat) = self.zip_tuple_pieces(&args[0])?;
+        let mutable_pat = if mutable_left { left_pat } else { right_pat };
+        let other_pat = if mutable_left { right_pat } else { left_pat };
+        let PatKind::Binding(hir::BindingMode::NONE, _, _, None) = mutable_pat.kind else {
+            return Err("mutable zip pattern".into());
+        };
+        if !matches!(
+            self.check.instantiate(self.check.node_type(mutable_pat.hir_id)).kind(),
+            ty::Ref(_, _, hir::Mutability::Mut)
+        ) {
+            return Err("mutable zip pattern".into());
+        }
+        let n = recv.hir_id.local_id.as_u32();
+        let index = self.unique_local(format!("baZipIndex{n}"));
+        let len = self.unique_local(format!("baZipLen{n}"));
+        let mut setup = Vec::new();
+        let mut place_setup = Vec::new();
+        let Some((mutable_access, mutable_len)) =
+            self.mutable_iteration_indexed_place(place_expr, &mut place_setup, &index)?
+        else {
+            return Ok(None);
+        };
+        let mut other_steps = Vec::new();
+        let mut item = index.clone();
+        // Method-call order evaluates the zip receiver before its argument.
+        let (other_source, indexable) = if mutable_left {
+            setup.extend(place_setup);
+            self.pipeline_mode(other, true, &mut setup, &mut other_steps, &mut item, true)?
+        } else {
+            let pipelined =
+                self.pipeline_mode(other, true, &mut setup, &mut other_steps, &mut item, true)?;
+            setup.extend(place_setup);
+            pipelined
+        };
+        let positional_other = self.active_positional(&other_source, &mut other_steps);
+        if !(indexable || positional_other.is_some())
+            || (!other_steps.is_empty() && positional_other.is_none())
+        {
+            return Err("zip iterable".into());
+        }
+        let other_value = if positional_other.is_some() {
+            item.clone()
+        } else {
+            format!("{other_source}[{index}]")
+        };
+        let body = self.closure_with_tuple_pieces(
+            &args[0],
+            &[(mutable_pat, mutable_access), (other_pat, other_value)],
+            &mut setup,
+        )?;
+        let other_len = positional_other
+            .map(|positional| positional.len)
+            .unwrap_or_else(|| format!("{other_source}.len()"));
+        setup.push(format!(
+            "let {len} = if {mutable_len} < {other_len} {{ {mutable_len} }} else {{ {other_len} }}"
+        ));
+        other_steps.push(body);
+        setup.push(format!("for {index} in 0..{len} {}", block(&other_steps)));
+        Ok(Some(block(&setup)))
+    }
+
     // A mutable `chunks_mut(width).enumerate().for_each` terminal is a
     // write-through scan over disjoint contiguous windows. Materialize each
     // chunk as a mutable view only inside its iteration; the final chunk may
@@ -5380,6 +5528,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(value);
         }
         if let Some(value) = self.mutable_chunks_for_each(recv, name, args)? {
+            return Ok(value);
+        }
+        if let Some(value) = self.mutable_zip_for_each(recv, name, args)? {
             return Ok(value);
         }
         if let Some(value) = self.integer_range_terminal(recv, name, args)? {

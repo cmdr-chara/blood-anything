@@ -2108,6 +2108,149 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ty::GenericParamDefKind::Type { .. } | ty::GenericParamDefKind::Const { .. }
             )
         });
+        // A caller can put a bound directly on one of its associated types
+        // (`P::Subpixel: Into<K>`). Blood already reifies that projection as
+        // a type parameter, so the operation is exact when rustc's call site
+        // is that very bound: dispatch the projection parameter through the
+        // original trait witness. This is deliberately narrower than the
+        // general projection receiver machinery below, which concerns
+        // operations of the trait that defines the projection.
+        let method_has_receiver_early = tcx
+            .opt_associated_item(method)
+            .is_some_and(|item| item.is_method());
+        if method_has_receiver_early
+            && payload.is_none()
+            && let [receiver] = args
+            && !method_own_generics
+            && !track_caller(tcx, method)
+            && crate::types::associated_types(tcx, tr).is_empty()
+            && encodes_trait_type_parameters(tcx, tr)
+        {
+            let identity_sig = tcx.instantiate_bound_regions_with_erased(
+                tcx.fn_sig(method).instantiate_identity().skip_normalization(),
+            );
+            if identity_sig.safety().is_safe()
+                && identity_sig.inputs().len() == 1
+                && identity_sig.inputs()[0] == tcx.types.self_param
+                && !identity_sig.output().is_ref()
+                && let ty::Alias(_, alias) = self.check.expr_ty(receiver).peel_refs().kind()
+                && let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
+                && let ty::Param(param) = alias.args.type_at(0).kind()
+                && tcx.parent(assoc) != tr
+            {
+                let outer = tcx.parent(assoc);
+                let name = projection_name(
+                    tcx,
+                    projection_owner_name(param.name, param.index),
+                    assoc,
+                );
+                let exact_bound = tcx.param_env(self.id).caller_bounds().any(|clause| {
+                    clause.as_trait_clause().is_some_and(|bound| {
+                        bound.no_bound_vars().is_some_and(|bound| {
+                            bound.polarity == ty::ClausePolarity::Positive
+                                && bound.def_id() == tr
+                                && bound.trait_ref.args == site
+                                && bound.self_ty().peel_refs()
+                                    == self.check.expr_ty(receiver).peel_refs()
+                        })
+                    })
+                });
+                let mut trait_arguments = Vec::new();
+                let mut arguments_render = true;
+                for formal in &tcx.generics_of(tr).own_params {
+                    if formal.name == rustc_span::kw::SelfUpper {
+                        continue;
+                    }
+                    let Some(actual) = site
+                        .get(formal.index as usize)
+                        .and_then(|arg| arg.as_type())
+                    else {
+                        arguments_render = false;
+                        break;
+                    };
+                    let Ok(rendered) = self.ty(actual) else {
+                        arguments_render = false;
+                        break;
+                    };
+                    trait_arguments.push(rendered);
+                }
+                let owner_name = trait_name(tcx, tr);
+                let witness_bound = if trait_arguments.is_empty() {
+                    owner_name.clone()
+                } else {
+                    format!("{owner_name}<{}>", trait_arguments.join(", "))
+                };
+                let bound_declared = self.program.functions[&self.key]
+                    .generics
+                    .iter()
+                    .any(|declaration| {
+                        declaration
+                            .strip_prefix(&format!("{name}: "))
+                            .is_some_and(|bounds| {
+                                bounds.split(" + ").any(|bound| bound == witness_bound)
+                            })
+                    });
+                if exact_bound
+                    && tcx.def_kind(outer) == hir::def::DefKind::Trait
+                    && self.program.functions[&self.key]
+                        .traits
+                        .contains(&(outer, param.index))
+                    && self.program.functions[&self.key].projections.contains(&name)
+                    && arguments_render
+                    && bound_declared
+                {
+                    let result = self
+                        .program
+                        .types
+                        .in_trait(tr, |types| types.signature_type(identity_sig.output()))?;
+                    let mut suffix = String::new();
+                    for formal in &tcx.generics_of(tr).own_params {
+                        if formal.name != rustc_span::kw::SelfUpper
+                            && matches!(formal.kind, ty::GenericParamDefKind::Type { .. })
+                        {
+                            suffix.push('_');
+                            suffix.push_str(&type_param_name(formal.name, formal.index));
+                        }
+                    }
+                    let method_name = tcx.item_name(method);
+                    let operation_name = format!("{method_name}{suffix}");
+                    self.operations.push(Operation {
+                        owner: tr,
+                        method,
+                        declaration: format!(
+                            "fn {operation_name}(move arg0: Self) -> {result}"
+                        ),
+                        result,
+                        name: operation_name.clone(),
+                        arg_count: 1,
+                        fallible: false,
+                        error_value: false,
+                        constant: false,
+                        projection: None,
+                        method_types: Vec::new(),
+                        concrete_witness: false,
+                        byte_buffer_args: Vec::new(),
+                        nested_witness: None,
+                    });
+                    let mut value = self.direct_value(receiver)?;
+                    let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+                    if tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(tcx, self.id),
+                        receiver_ty,
+                    ) {
+                        let copy = tcx.lang_items().copy_trait().ok_or("Copy trait")?;
+                        self.propagated_refs
+                            .borrow_mut()
+                            .push(ty::TraitRef::new(tcx, copy, [receiver_ty]));
+                        value = format!("{}.copy_value({value})", trait_name(tcx, copy));
+                    }
+                    return Ok(format!(
+                        "{}.{operation_name}<{name}>(move {value})",
+                        trait_name(tcx, tr)
+                    ));
+                }
+            }
+        }
         let projection_self = site
             .iter()
             .find_map(|arg| arg.as_type())

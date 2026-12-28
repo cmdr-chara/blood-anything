@@ -4404,13 +4404,47 @@ impl<'tcx> Function<'tcx> {
                         || tcx.is_diagnostic_item(rustc_span::sym::Debug, nested)
                         || tcx.is_lang_item(nested, crate::LangItem::Copy)
                         || tcx.fn_trait_kind_from_def_id(nested).is_some()
-                        || tcx.generics_of(nested).count() != 1
                         || !associated_types(tcx, nested).is_empty()
                     {
                         continue;
                     }
+                    let mut trait_arguments = Vec::new();
+                    let mut representable = true;
+                    for formal in &tcx.generics_of(nested).own_params {
+                        if formal.name == rustc_span::kw::SelfUpper {
+                            continue;
+                        }
+                        if !matches!(formal.kind, ty::GenericParamDefKind::Type { .. })
+                            || !encodes_trait_type_parameters(tcx, nested)
+                        {
+                            representable = false;
+                            break;
+                        }
+                        let Some(actual) = bound
+                            .trait_ref
+                            .args
+                            .get(formal.index as usize)
+                            .and_then(|arg| arg.as_type())
+                        else {
+                            representable = false;
+                            break;
+                        };
+                        let Ok(rendered) = self.blood_with_current_projections(types, actual) else {
+                            representable = false;
+                            break;
+                        };
+                        trait_arguments.push(rendered);
+                    }
+                    if !representable {
+                        continue;
+                    }
                     self.nested_traits.insert(nested);
-                    bounds.push(trait_name(tcx, nested));
+                    let owner_name = trait_name(tcx, nested);
+                    if trait_arguments.is_empty() {
+                        bounds.push(owner_name);
+                    } else {
+                        bounds.push(format!("{owner_name}<{}>", trait_arguments.join(", ")));
+                    }
                 }
                 bounds.sort();
                 bounds.dedup();
