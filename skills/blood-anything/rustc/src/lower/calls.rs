@@ -16094,6 +16094,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push("()".into());
             return Ok(block(&lines));
         }
+        // Shrinking capacity never changes the sequence contents. The memory
+        // migration is a move rather than a user-visible clone or drop, and a
+        // shrink cannot exceed the already allocated byte capacity; allocation
+        // failure itself is outside the deterministic machine model. Keep the
+        // receiver evaluation exactly once and otherwise make it a no-op.
+        if is(sym::Vec)
+            && name == "shrink_to_fit"
+            && adt.is_some_and(|def| def.krate == id.krate)
+            && tcx.trait_of_assoc(id).is_none()
+            && args.is_empty()
+            && let ty::Adt(_, params) = ty.kind()
+            && self.program.types.global_allocator(params)
+        {
+            let mut lines = Vec::new();
+            self.vector_edit_place(receiver, &mut lines)?;
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
         if string
             && matches!(name, "reserve" | "reserve_exact")
             && self.inherent_string_method(id)
