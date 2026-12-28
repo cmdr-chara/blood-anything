@@ -240,6 +240,55 @@ pub fn probe(x: u32) -> u32 {
             self.assertIsNone(todos[name])
         self.assertIsNone(todos["probe"])
 
+    def test_method_call_loan_consumption(self):
+        # `key.index_or_insert(v)` is a method call whose loan input sits in
+        # a later argument position: the extraction owner is the argument at
+        # the loan input, with the receiver counting as position zero.
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+
+trait Index {
+    fn index_or_insert<'v>(&self, v: &'v mut Val) -> &'v mut Val;
+}
+
+impl Index for str {
+    fn index_or_insert<'v>(&self, v: &'v mut Val) -> &'v mut Val {
+        match v {
+            Val::Obj(map) => map.entry(self.to_owned()).or_insert(Val::N(0)),
+            _ => panic!("cannot access key"),
+        }
+    }
+}
+
+fn insert_with(v: &mut Val, key: &str, with: u32) {
+    let loan = key.index_or_insert(v);
+    *loan = Val::N(with);
+}
+
+fn total(v: &Val) -> u32 {
+    match v {
+        Val::Obj(map) => map.values().map(|it| match it { Val::N(n) => *n, _ => 0 }).sum(),
+        _ => 0,
+    }
+}
+
+pub fn probe(x: u32) -> u32 {
+    let mut owner = Val::Obj(BTreeMap::new());
+    insert_with(&mut owner, "first", 100);
+    let a = total(&owner);
+    insert_with(&mut owner, "first", x % 13 + 1);
+    let b = total(&owner);
+    insert_with(&mut owner, "zz", 7);
+    let c = total(&owner);
+    a * 1000000 + b * 1000 + c
+}
+""")
+        assert todos is not None
+        self.assertIsNone(todos["insert_with"])
+        self.assertIsNone(todos["probe"])
+
     def test_negative_insert_result_escapes(self):
         """The entry itself escaping into a variable is not the immediate
         composition and stays rejected."""

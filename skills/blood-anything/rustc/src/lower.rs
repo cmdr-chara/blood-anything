@@ -5781,7 +5781,15 @@ let {pair} = {value}[{at}].clone()
         let key = self.call_key(target, types).ok()?;
         let loan = self.program.functions.get(&key)?.loan_projection.clone()?;
         let owner = match extraction.kind {
-            E::MethodCall(_, receiver, _, _) if loan.input == 0 => receiver,
+            // The receiver is the first argument of a method call: the loan
+            // input can sit there or in any later position.
+            E::MethodCall(_, receiver, rest, _) => {
+                if loan.input == 0 {
+                    receiver
+                } else {
+                    rest.get(loan.input - 1)?
+                }
+            }
             E::Call(_, args) => args.get(loan.input)?,
             _ => return None,
         };
