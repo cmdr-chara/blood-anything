@@ -108,6 +108,50 @@ where
 """
 
 
+# The outer Item embeds a NESTED projection: the composite rendering
+# would spell a synthetic name whose owner trait cannot be proven
+# (homonymous projections collapse to one name), so the propagation
+# must refuse conservatively.
+NESTED_PROJECTION = """
+pub struct Fl<I, T>
+where
+    T: IntoIterator,
+{
+    iter: std::iter::Fuse<I>,
+    inner: Option<T::IntoIter>,
+}
+impl<I, T> Iterator for Fl<I, T>
+where
+    I: Iterator<Item = Result<T::IntoIter, u64>>,
+    T: IntoIterator<Item = u32>,
+    T::IntoIter: IntoIterator<Item = u32>,
+{
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        match self.iter.next() {
+            Some(Ok(_ok)) => None,
+            Some(Err(_)) => None,
+            None => None,
+        }
+    }
+}
+impl<I, T> DoubleEndedIterator for Fl<I, T>
+where
+    I: DoubleEndedIterator<Item = Result<T::IntoIter, u64>>,
+    T: IntoIterator<Item = u32>,
+    T::IntoIter: IntoIterator<Item = u32> + DoubleEndedIterator,
+{
+    fn next_back(&mut self) -> Option<u32> {
+        match self.iter.next_back() {
+            Some(Ok(_ok)) => None,
+            Some(Err(_)) => None,
+            None => None,
+        }
+    }
+}
+"""
+
+
 class DoubleEndedPropagation(unittest.TestCase):
     def test_next_back_translates_with_exact_witness(self):
         out = translate_fixture(DOUBLE_ENDED_FLATTEN)
@@ -127,6 +171,16 @@ class DoubleEndedPropagation(unittest.TestCase):
         items = {f["rust"]: f for f in report["functions"]}
         self.assertIsNone(items["drive_back"]["todo"])
         self.assertIsNone(items["drive_back2"]["todo"])
+
+
+    def test_nested_projection_item_refused(self):
+        # `Result<T::IntoIter, u64>` embeds a nested projection: no
+        # witness may be written for it, not even a wrong one.
+        out = translate_fixture(NESTED_PROJECTION)
+        report = json.loads((out / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        key = next(k for k in items if "next_back" in k)
+        self.assertIsNotNone(items[key]["todo"])
 
 
 if __name__ == "__main__":
