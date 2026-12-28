@@ -388,9 +388,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             let owner = self.check.expr_ty_adjusted(payload_base).ty_adt_def()?;
             let index = self.check.field_index(payload_inner.hir_id);
+            // Only builtin derefs may carry the path to the field: an
+            // overloaded Deref runs user code with arbitrary effects, and
+            // only the reference-to-node autoderef is inert by construction.
+            let overloaded = self
+                .check
+                .expr_adjustments(payload_base)
+                .iter()
+                .any(|adj| matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_))));
             if owner.non_enum_variant().fields[index].did != chain.payload
                 || local_path_binding(self.check.raw, payload_base) != Some(node_hir)
                 || !self.check.expr_adjustments(payload_inner).is_empty()
+                || overloaded
             {
                 return None;
             }
@@ -420,6 +429,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             .copied()?;
         let element = self.check.instantiate(chain.element);
         if !(element.is_numeric() || element.is_bool() || element.is_char()) {
+            return None;
+        }
+        // The signature must preserve the borrow exactly as rustc resolved
+        // it: a shared self receiver — a mutable one would expose mutation
+        // of the chain interior — and a return of Option behind a shared
+        // reference to the payload element. Any other shape is a different
+        // observation entirely.
+        let sig = self.tcx.fn_sig(self.id).instantiate_identity().skip_binder();
+        let [self_ty, ..] = sig.inputs() else { return None };
+        if !matches!(self_ty.kind(), ty::Ref(_, _, hir::Mutability::Not)) {
+            return None;
+        }
+        let ty::Adt(ret_option, ret_args) = *sig.output().kind() else {
+            return None;
+        };
+        if !self.tcx.is_lang_item(ret_option.did(), crate::LangItem::Option) {
+            return None;
+        }
+        let ty::Ref(_, ret_element, hir::Mutability::Not) = *ret_args.type_at(0).kind() else {
+            return None;
+        };
+        if self.check.instantiate(ret_element) != element {
             return None;
         }
         let [self_param] = body.params else { return None };
@@ -463,6 +494,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         // A guard can run arbitrary effects before either arm, so even one
         // that looks inert is unproven.
         if none_arm.guard.is_some() || some_arm.guard.is_some() {
+            return None;
+        }
+        // The empty arm pattern itself must be the None constructor,
+        // resolved by rustc to the variant: a wildcard or plain binding
+        // also matches the occupied case and would answer empty on a full
+        // chain, which rustc accepts but is never the peek observation.
+        let PatKind::Expr(none_pat_expr) = none_arm.pat.kind else {
+            return None;
+        };
+        let PatExprKind::Path(ref none_pat_path) = none_pat_expr.kind else {
+            return None;
+        };
+        let Res::Def(DefKind::Ctor(..), none_pat_ctor) =
+            self.check.qpath_res(none_pat_path, none_pat_expr.hir_id)
+        else {
+            return None;
+        };
+        if !self.tcx.is_lang_item(self.tcx.parent(none_pat_ctor), crate::LangItem::OptionNone) {
             return None;
         }
         // The empty arm body must be the None variant constructor itself,

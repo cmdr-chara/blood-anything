@@ -197,6 +197,17 @@ impl<T> Stack<T> {
 }
 """
 
+NEGATIVE_PEEK_WILD = r"""
+impl<T> Stack<T> {
+    pub fn peek(&self) -> Option<&T> {
+        match self.head.as_ref() {
+            _ => None,
+            Some(node) => Some(&node.elem),
+        }
+    }
+}
+"""
+
 NEGATIVE_PEEK_ALT = r"""
 fn fallback_none<T>() -> Option<T> {
     None
@@ -322,6 +333,7 @@ class ChainIter(unittest.TestCase):
             ("interposed deref yield", NEGATIVE_INTERPOSED_DEREF),
             ("peek guard with effects", NEGATIVE_PEEK_GUARD),
             ("peek fallback path", NEGATIVE_PEEK_ALT),
+            ("peek wildcard arm", NEGATIVE_PEEK_WILD),
         ]:
             sub = tmp / label.replace(" ", "_")
             sub.mkdir()
