@@ -831,6 +831,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(None);
         }
+        // Primitive numeric conversions can only come from the standard
+        // library: downstream crates cannot implement the foreign conversion
+        // traits for primitive types. The surviving `From` conversions are
+        // lossless, so Blood's typed scalar conversion is exact.
+        if (source.is_numeric() || source.is_bool())
+            && target.is_numeric()
+            && !crate::types::wide_int(source)
+            && !crate::types::wide_int(target)
+        {
+            let target_ty = self.ty(target)?;
+            if source.is_bool() {
+                return Ok(Some(format!(
+                    "(if {item} {{ 1{target_ty} }} else {{ 0{target_ty} }})"
+                )));
+            }
+            return Ok(Some(format!("({item}).to_{target_ty}()")));
+        }
         let Some((key, name)) = self.find_error_conversion(source, target) else {
             return Ok(None);
         };
@@ -839,7 +856,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             handles_error: false,
             origins: vec![None],
         });
-        Ok(Some(format!("{name}(move {item})")))
+        let input = if self.tcx.type_is_copy_modulo_regions(
+            ty::TypingEnv::post_analysis(self.tcx, self.id),
+            source,
+        ) {
+            item.to_string()
+        } else {
+            format!("move {item}")
+        };
+        Ok(Some(format!("{name}({input})")))
     }
 
     pub(super) fn iterator_callback(
@@ -1093,9 +1118,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 nested_witness: None,
                 byte_buffer_args: Vec::new(),
             });
-            // The iterator item binding is produced for this single call and
-            // is not reused. Moving it is exact even for Copy implementors.
-            return Ok(format!("{owner}.{name}(move {item})"));
+            // A `.copied()` input still arrives as a Blood borrow. Detach
+            // bitwise Copy data through the Copy witness; non-Copy inputs
+            // are already owned by the iterator and can be moved directly.
+            let input = if self.tcx.type_is_copy_modulo_regions(
+                ty::TypingEnv::post_analysis(self.tcx, self.id),
+                source,
+            ) {
+                format!("move {}.copy_value({item})", self.copy_witness(source)?)
+            } else {
+                format!("move {item}")
+            };
+            return Ok(format!("{owner}.{name}({input})"));
         }
         let name = tcx.item_name(id);
         if let [left, right] = names
@@ -2593,7 +2627,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Option<PipelinePosition> {
         let positional = self.pipeline_positions.get(source).cloned();
         self.seal_positions(source, steps);
-        positional
+        positional.or_else(|| self.composite_positions.get(source).cloned())
     }
 
     fn position_len(
@@ -4179,7 +4213,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                             *item = pair;
                             return Ok((source, false));
                         }
-                        if let Some(ordinal) = left_ordinal
+                        if let Some(ordinal) = left_ordinal.or(nested_zip)
                             && let Some(left_len) = source.strip_prefix("0..")
                             && !steps
                                 .iter()
@@ -4276,7 +4310,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 part(1, right_value)
                             ));
                             *item = pair;
-                            return Ok((format!("0..{len}"), false));
+                            let indexed = format!("0..{len}");
+                            // The pair pipeline itself can be the left input of
+                            // another zip. It has no single leaf index token, so
+                            // keep it outside pipeline_positions: later skip/rev
+                            // adapters must use their exact stateful lowering.
+                            self.composite_positions.insert(
+                                indexed.clone(),
+                                PipelinePosition {
+                                    len,
+                                    ops: Vec::new(),
+                                    token: self.unique_local(format!("baZipCompositeIndex{n}")),
+                                    ordinal,
+                                },
+                            );
+                            return Ok((indexed, false));
                         }
                         if !indexable {
                             return Err("zip source".into());
