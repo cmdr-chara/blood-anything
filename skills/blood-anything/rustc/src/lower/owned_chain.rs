@@ -361,6 +361,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return None;
                 }
                 let root = types.chain_field(self.check.raw, place, chain.head)?;
+                // The snapshot copies the flat payload buffer while the
+                // shared borrow makes mutation impossible. That copy is only
+                // exact for payloads rustc proves bitwise-copyable (scalars
+                // here): anything else could carry interior sharing the flat
+                // copy would duplicate, so the machine stays unsupported.
+                let element = self.check.instantiate(chain.element);
+                // Only scalar payloads are admissible: their clone is the
+                // bitwise copy rustc guarantees, with no user-observable
+                // behavior. Any other Copy type may carry a manual or
+                // derived Clone whose proof would require field-by-field
+                // body analysis; refuse them conservatively.
+                let copyable =
+                    element.is_numeric() || element.is_bool() || element.is_char();
+                if !copyable {
+                    return None;
+                }
                 let owner = self.bindings.get(&root)?.clone();
                 let name = ident(self.tcx.item_name(chain.head));
                 self.chain_uses.insert(place.hir_id);
@@ -380,7 +396,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let owner_impl = self.tcx.impl_of_assoc(self.id)?;
         let self_ty = self.tcx.type_of(owner_impl).instantiate_identity().skip_normalization();
         let iter_adt = self_ty.ty_adt_def()?;
-        self.program.types.chain_iter(iter_adt.did())?;
+        let chain = self.program.types.chain_iter(iter_adt.did())?;
         if self.tcx.item_name(self.id).as_str() != "next" {
             return None;
         }
@@ -419,16 +435,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return None;
         }
+        // Every binding is verified by HirId, never by shape alone: the
+        // receiver base must be exactly the self parameter of this body,
+        // and every node mention must be the closure's own parameter, so no
+        // interposed call or side effect can hide inside the machine step.
+        let [self_param] = body.params else { return None };
+        let self_hir = binding(self_param.pat)?;
         let E::Field(self_base, _) = receiver.kind else {
             return None;
         };
-        if !matches!(self_base.kind, E::Path(_)) {
+        if local_path_binding(self.check.raw, self_base) != Some(self_hir) {
             return None;
         }
         let E::Closure(closure) = closure.kind else {
             return None;
         };
         let closure_body = self.tcx.hir_body(closure.body);
+        let [node_param] = closure_body.params else { return None };
+        let node_hir = binding(node_param.pat)?;
         let E::Block(closure_block, None) = closure_body.value.kind else {
             return None;
         };
@@ -447,7 +471,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         let E::Field(dest_base, _) = dest.kind else {
             return None;
         };
-        if !matches!(dest_base.kind, E::Path(_)) {
+        if local_path_binding(self.check.raw, dest_base) != Some(self_hir) {
+            return None;
+        }
+        // Both cursor field accesses must be the iterator's only field,
+        // proven by the single-field struct shape in chain_iter.
+        if self.check.field_index(receiver.hir_id) != self.check.field_index(dest.hir_id) {
             return None;
         }
         let E::MethodCall(_, link_place, [], _) = source.kind else {
@@ -459,16 +488,41 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return None;
         }
-        if !matches!(link_place.kind, E::Field(..)) {
+        // The link source must be exactly the chain's next field read off
+        // the closure parameter: field DefId and binding HirId together,
+        // so a different field or an interposed compute cannot pass.
+        let E::Field(link_base, _) = link_place.kind else {
             return None;
+        };
+        {
+            let owner = self.check.expr_ty_adjusted(link_base).ty_adt_def()?;
+            let index = self.check.field_index(link_place.hir_id);
+            // Receiver autoref adjustments are part of the proven as_deref
+            // call itself, not an interposed effect; the interposition that
+            // matters is excluded by the direct field-on-binding shape.
+            if owner.non_enum_variant().fields[index].did != chain.next
+                || local_path_binding(self.check.raw, link_base) != Some(node_hir)
+            {
+                return None;
+            }
         }
         // The yield is the shared reference to the payload: after erasure
         // the copy of inert scalar data is the same observation.
         let E::AddrOf(_, _, payload_inner) = yield_expr.kind else {
             return None;
         };
-        if !matches!(payload_inner.kind, E::Field(..)) {
+        let E::Field(payload_base, _) = payload_inner.kind else {
             return None;
+        };
+        {
+            let owner = self.check.expr_ty_adjusted(payload_base).ty_adt_def()?;
+            let index = self.check.field_index(payload_inner.hir_id);
+            if owner.non_enum_variant().fields[index].did != chain.payload
+                || local_path_binding(self.check.raw, payload_base) != Some(node_hir)
+                || !self.check.expr_adjustments(payload_inner).is_empty()
+            {
+                return None;
+            }
         }
         let name = &self.program.functions[&self.key].params[0].0;
         Some(block(&[format!("(try {name}.pop()).ok()")]))
