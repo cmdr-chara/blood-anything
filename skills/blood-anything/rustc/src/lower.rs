@@ -394,6 +394,7 @@ pub struct Lower<'a, 'tcx> {
     chunk_origins: HashMap<hir::HirId, slice_origin::ChunkOrigin<'tcx>>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     chars_snapshots: HashSet<hir::HirId>,
+    readthrough_wildcards: HashSet<hir::HirId>,
     char_cursors: HashMap<hir::HirId, text::CharCursor>,
     text_splits: HashSet<hir::HirId>,
     pipeline_positions: HashMap<String, PipelinePosition>,
@@ -764,6 +765,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             chunk_origins: HashMap::new(),
             lazy_iterators: HashMap::new(),
             chars_snapshots: HashSet::new(),
+            readthrough_wildcards: HashSet::new(),
             char_cursors: HashMap::new(),
             text_splits: HashSet::new(),
             pipeline_positions: HashMap::new(),
@@ -8614,12 +8616,13 @@ let {pair} = {value}[{at}].clone()
     }
 
     // A shared-reference binding of a type that may carry interior
-    // mutability is still sound to copy at the match head when the arm uses
-    // it exactly once, in place, as the receiver of a clone. No user code can
-    // observe the original between the match head and such a use: the scan
-    // rejects every other operation in the arm that could mutate through
-    // interior mutability or store the reference for later observation.
-    fn immediate_clone_only_use(&self, key: hir::HirId) -> bool {
+    // mutability can be lowered read-through: the pattern position becomes
+    // a wildcard and the use is rewritten as a projection of the live
+    // match subject. No copy is taken at the match head, so every read —
+    // and every effect in the arm — observes exactly the state Rust would.
+    // The binding may be used exactly once, as the direct receiver of a
+    // clone resolved without autoderef, and never inside a closure.
+    fn readthrough_clone_use(&self, key: hir::HirId) -> bool {
         let mut arm_body = None;
         for (_, node) in self.tcx.hir_parent_iter(key) {
             match node {
@@ -8635,19 +8638,31 @@ let {pair} = {value}[{at}].clone()
             }
         }
         let Some(body) = arm_body else { return false };
-        let mut scan = CloneOnlyUseScan {
+        let mut scan = ReadthroughUseScan {
             tcx: self.tcx,
             check: &self.check,
             key,
-            saw_use: false,
+            uses: 0,
+            clone_use: false,
             violation: false,
+            closure_depth: 0,
         };
         intravisit::Visitor::visit_expr(&mut scan, body);
-        scan.saw_use && !scan.violation
+        scan.uses == 1 && scan.clone_use && !scan.violation
     }
 
     fn pattern(&mut self, pat: &'tcx Pat<'tcx>) -> Code {
         match pat.kind {
+            PatKind::Binding(
+                hir::BindingMode::NONE | hir::BindingMode::MUT | hir::BindingMode::REF,
+                key,
+                _,
+                None,
+            ) if self.readthrough_wildcards.contains(&key) => {
+                // The payload is re-bound live by the nested re-match inside
+                // the arm; the outer position must not copy it.
+                Ok("_".into())
+            }
             PatKind::Binding(
                 hir::BindingMode::NONE | hir::BindingMode::MUT | hir::BindingMode::REF,
                 key,
@@ -8670,7 +8685,7 @@ let {pair} = {value}[{at}].clone()
                         || (!inner
                             .is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
                             && !self.program.types.cloneable_data(*inner)))
-                    && !self.immediate_clone_only_use(key)
+                    && !self.readthrough_wildcards.contains(&key)
                 {
                     return Err("mutable pattern alias".into());
                 }
@@ -14987,7 +15002,120 @@ let {pair} = {value}[{at}].clone()
                 let mut cases = Vec::new();
                 let mut guarded_arm = None;
                 let mut shared_guard_binding = None;
+                let mut readthrough_registered: Vec<hir::HirId> = Vec::new();
                 for (index, arm) in arms.iter().enumerate() {
+                    for previous in readthrough_registered.drain(..) {
+                        self.bindings.remove(&previous);
+                        self.readthrough_wildcards.remove(&previous);
+                    }
+                    let mut arm_readthrough: Vec<(hir::HirId, usize)> = Vec::new();
+                    // A binding over shared possibly-interior-mutable data
+                    // that is used exactly once as a clone receiver is
+                    // lowered read-through: uses become projections of the
+                    // live match subject, so arm effects observe exactly the
+                    // states Rust would produce them from.
+                    let readthrough_fields: Vec<(usize, hir::HirId, &Pat<'_>)> = match arm.pat.kind {
+                        PatKind::TupleStruct(_, fields, _)
+                            if fields.iter().all(|field| matches!(
+                                field.kind,
+                                PatKind::Binding(
+                                    hir::BindingMode::NONE | hir::BindingMode::REF,
+                                    _,
+                                    _,
+                                    None,
+                                ) | PatKind::Wild
+                            )) =>
+                        fields
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(position, field)| match field.kind {
+                                PatKind::Binding(
+                                    hir::BindingMode::NONE | hir::BindingMode::REF,
+                                    key,
+                                    _,
+                                    None,
+                                ) => Some((position, key, field)),
+                                _ => None,
+                            })
+                            .collect(),
+                        PatKind::Struct(ref qpath, fields, _) => {
+                            // Field positions follow the declaration order,
+                            // not the order the pattern lists them in.
+                            let resolution = self
+                                .check
+                                .qpath_res(qpath, arm.pat.hir_id)
+                                .opt_def_id();
+                            let variant_fields = resolution.and_then(|resolved| {
+                                // A struct-variant pattern resolves to the
+                                // variant itself; a struct pattern resolves
+                                // to the constructor whose parent is the
+                                // struct definition.
+                                let owner = match self.tcx.def_kind(resolved) {
+                                    hir::def::DefKind::Variant => resolved,
+                                    _ => self.tcx.parent(resolved),
+                                };
+                                match self.tcx.def_kind(owner) {
+                                    hir::def::DefKind::Variant => self
+                                        .tcx
+                                        .adt_def(self.tcx.parent(owner))
+                                        .variants()
+                                        .iter()
+                                        .find(|v| v.def_id == owner)
+                                        .map(|v| &v.fields),
+                                    hir::def::DefKind::Struct => self
+                                        .tcx
+                                        .adt_def(owner)
+                                        .variants()
+                                        .iter()
+                                        .next()
+                                        .map(|v| &v.fields),
+                                    _ => None,
+                                }
+                            });
+                            match variant_fields {
+                                Some(declared) if fields.iter().all(|field| matches!(
+                                    field.pat.kind,
+                                    PatKind::Binding(
+                                        hir::BindingMode::NONE | hir::BindingMode::REF,
+                                        _,
+                                        _,
+                                        None,
+                                    ) | PatKind::Wild
+                                )) => fields
+                                    .iter()
+                                    .filter_map(|field| {
+                                        let PatKind::Binding(
+                                            hir::BindingMode::NONE | hir::BindingMode::REF,
+                                            key,
+                                            _,
+                                            None,
+                                        ) = field.pat.kind else { return None };
+                                        let position = declared
+                                            .iter()
+                                            .position(|f| f.name == field.ident.name)?;
+                                        Some((position, key, field.pat))
+                                    })
+                                    .collect(),
+                                _ => Vec::new(),
+                            }
+                        }
+                        _ => Vec::new(),
+                    };
+                    if pair.is_none() && !readthrough_fields.is_empty()
+                    {
+                        for (position, key, field) in readthrough_fields {
+                            let binding_ty =
+                                self.check.instantiate(self.check.node_type(key));
+                            let needs = matches!(binding_ty.kind(), ty::Ref(_, inner, hir::Mutability::Not)
+                                if !inner.is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
+                                    && !self.program.types.cloneable_data(*inner));
+                            if needs && self.readthrough_clone_use(key) {
+                                self.readthrough_wildcards.insert(key);
+                                readthrough_registered.push(key);
+                                arm_readthrough.push((key, position));
+                            }
+                        }
+                    }
                     let mut destructured_error = None;
                     if result && let PatKind::TupleStruct(ref path, [inner], _) = arm.pat.kind {
                         let ctor = self
@@ -15454,6 +15582,24 @@ let {pair} = {value}[{at}].clone()
                     } else {
                         Self::prepend_prologue(mutable_rebinds, body)
                     };
+                    let body = if arm_readthrough.is_empty() {
+                        body
+                    } else {
+                        // Re-match the live subject inside the arm and bind
+                        // the payload exactly where the clone uses it. No
+                        // copy is taken at the outer match head: the clone
+                        // reads the state Rust would observe at that point.
+                        let mut nested = pattern.clone();
+                        for (key, position) in &arm_readthrough {
+                            let name = self.local_name(*key);
+                            let wildcard = format!("field{position}: _");
+                            let bound = format!("field{position}: {name}");
+                            nested = nested.replacen(&wildcard, &bound, 1);
+                        }
+                        format!(
+                            "match {subject} {{ {nested} => {body}, _ => {{ assert false }} }}"
+                        )
+                    };
                     if let Some((condition, optional)) = arm_condition {
                         guarded_arm = Some((condition, body, optional));
                     } else if let Some((condition, yes, optional)) = guarded_arm.take() {
@@ -15464,6 +15610,10 @@ let {pair} = {value}[{at}].clone()
                     } else {
                         cases.push(format!("{pattern} => {body}"));
                     }
+                }
+                for previous in readthrough_registered.drain(..) {
+                    self.bindings.remove(&previous);
+                    self.readthrough_wildcards.remove(&previous);
                 }
                 if range_without_fallback {
                     // rustc's exhaustiveness proof makes this arm unreachable;
@@ -15525,74 +15675,63 @@ struct PayloadUses<'a, 'tcx> {
     violation: bool,
 }
 
-// Scan one match arm for the in-place-clone relaxation: the reference
-// binding may appear only as the receiver of a clone, and the arm may not
-// contain any other call, assignment, mutable borrow, or closure that could
-// mutate shared interior state or carry the reference somewhere it would
-// observe a later mutation.
-struct CloneOnlyUseScan<'a, 'tcx> {
+// Scan one match arm for the read-through relaxation: exactly one use of
+// the binding, as the direct receiver of a clone resolved without
+// autoderef, never inside a closure. Everything else in the arm evaluates
+// live against the original subject, so no other restriction is needed.
+struct ReadthroughUseScan<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     check: &'a Checked<'tcx>,
     key: hir::HirId,
-    saw_use: bool,
+    uses: u32,
+    clone_use: bool,
     violation: bool,
+    closure_depth: u32,
 }
 
-impl<'a, 'tcx> CloneOnlyUseScan<'a, 'tcx> {
-    fn is_key_path(&self, expr: &Expr<'tcx>) -> bool {
-        let mut inner = expr;
-        while let E::DropTemps(next) | E::Use(next, _) = inner.kind {
-            inner = next;
-        }
-        matches!(&inner.kind, E::Path(path) if matches!(self.check.qpath_res(path, inner.hir_id), Res::Local(key) if key == self.key))
-    }
-
-    fn is_clone_method(&self, expr: &Expr<'tcx>) -> bool {
-        self.check
-            .type_dependent_def_id(expr.hir_id)
-            .is_some_and(|id| self.tcx.trait_of_assoc(id) == self.tcx.lang_items().clone_trait())
-    }
-}
-
-impl<'a, 'tcx> intravisit::Visitor<'tcx> for CloneOnlyUseScan<'a, 'tcx> {
+impl<'a, 'tcx> intravisit::Visitor<'tcx> for ReadthroughUseScan<'a, 'tcx> {
     fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
-        match &expr.kind {
-            E::MethodCall(_, receiver, args, _) if self.is_clone_method(expr) => {
-                if self.is_key_path(receiver) {
-                    self.saw_use = true;
-                    for arg in *args {
-                        self.visit_expr(arg);
-                    }
-                    return;
+        if let E::Closure(_) = expr.kind {
+            self.closure_depth += 1;
+            intravisit::walk_expr(self, expr);
+            self.closure_depth -= 1;
+            return;
+        }
+        if let E::Path(ref path) = expr.kind
+            && matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(key) if key == self.key)
+        {
+            self.uses += 1;
+            if self.closure_depth > 0 {
+                self.violation = true;
+                return;
+            }
+            // The use must be the receiver of a clone with no adjustments:
+            // autoderef through user types would execute custom code against
+            // a copy-shaped receiver rather than the live projection.
+            let valid = match self.tcx.hir_parent_iter(expr.hir_id).next() {
+                Some((_, hir::Node::Expr(parent_expr))) => {
+                    matches!(&parent_expr.kind, E::MethodCall(_, recv, ..) if recv.hir_id == expr.hir_id)
+                        && self
+                            .check
+                            .type_dependent_def_id(parent_expr.hir_id)
+                            .is_some_and(|id| {
+                                self.tcx.trait_of_assoc(id) == self.tcx.lang_items().clone_trait()
+                                    && self.tcx.item_name(id).as_str() == "clone"
+                            })
+                        && self
+                            .check
+                            .expr_adjustments(expr)
+                            .iter()
+                            .all(|adj| matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)))
                 }
-                // Clones of other match bindings or values cannot mutate the
-                // shared original, so they remain allowed.
-            }
-            E::Call(callee, args) if matches!(&callee.kind, E::Path(path) if matches!(self.check.qpath_res(path, callee.hir_id), Res::Def(hir::def::DefKind::Ctor(..), _))) => {
-                // A struct or enum variant constructor only moves its inputs
-                // into the new value. It cannot mutate shared interior state.
-                for arg in *args {
-                    self.visit_expr(arg);
-                }
-                return;
-            }
-            E::MethodCall(..) | E::Call(..) => {
+                _ => false,
+            };
+            if valid {
+                self.clone_use = true;
+            } else {
                 self.violation = true;
-                return;
             }
-            E::Assign(..) | E::AssignOp(..) | E::Closure(_) => {
-                self.violation = true;
-                return;
-            }
-            E::AddrOf(_, hir::Mutability::Mut, _) => {
-                self.violation = true;
-                return;
-            }
-            E::Path(path) if matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(key) if key == self.key) => {
-                self.violation = true;
-                return;
-            }
-            _ => {}
+            return;
         }
         intravisit::walk_expr(self, expr);
     }
