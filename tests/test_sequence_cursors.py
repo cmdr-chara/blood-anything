@@ -24,6 +24,69 @@ def installed():
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class SequenceCursors(unittest.TestCase):
+    def test_exact_chunk_observers_exclude_remainder(self):
+        source = """
+use std::slice::ChunksExact;
+pub fn observe<T>(c: &ChunksExact<T>) -> (usize, (usize, Option<usize>)) {
+    (c.len(), c.size_hint())
+}
+pub fn caller(c: &ChunksExact<u8>) -> (usize, (usize, Option<usize>)) {
+    observe(c)
+}
+"""
+        oracle = """
+fn main() {
+    let data = [2u8, 8, 7, 5, 3];
+    let mut chunks = data.chunks_exact(2);
+    for _ in 0..3 {
+        let (n, (lo, hi)) = caller(&chunks);
+        println!("{n} {lo} {}", hi.unwrap());
+        assert_eq!(chunks.remainder(), &[3]);
+        chunks.next_back();
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rust = root / "chunks.rs"
+            rust.write_text(source)
+            port = root / "port"
+            subprocess.run([*CLI, rust, port], check=True, stdout=subprocess.DEVNULL)
+            rust.write_text(source + oracle)
+            subprocess.run(["rustc", "+" + TOOLCHAIN, rust, "-o", root / "oracle"], check=True)
+            rows = subprocess.check_output([root / "oracle"], text=True).splitlines()
+            self.assertEqual(len(rows), 3)
+            cases = ["namespace baport"]
+            for step, line in enumerate(rows):
+                n, low, high = line.split()
+                cases.append(f"""
+test "chunks after {step} backward steps" {{
+    let values = [2u8, 8u8, 7u8, 5u8, 3u8]
+    let c = Ext_std__slice__ChunksExact<u8> {{
+        v: values[..{4 - 2 * step}], rem: values[4..], chunk_size: 2u64
+    }}
+    let expected = ({n}u64, ({low}u64, Option<u64>.Some({high}u64)))
+    assert observe<u8>(c) == expected
+    assert observe__u8(c) == expected
+    assert caller(c) == expected
+}}
+""")
+            (port / "chunks_test.blood").write_text("\n".join(cases))
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            report = subprocess.check_output(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
+                cwd=port, env=env, text=True,
+            )
+            checked = json.loads(report)
+            self.assertTrue(checked["ok"])
+            self.assertEqual(checked["diagnostics"], [])
+            run = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "native.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0", run.stdout + run.stderr)
+
     def test_vec_and_slice_cursors_move_remaining_sequence(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

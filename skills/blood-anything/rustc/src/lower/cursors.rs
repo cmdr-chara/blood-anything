@@ -508,6 +508,29 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if !expected {
             return Ok(None);
         }
+        // ChunksExact keeps the incomplete tail in rem. Only v contributes
+        // to the remaining length after advancing from either end.
+        if matches!(name, "len" | "size_hint")
+            && let ty::Adt(def, _) = cursor_ty.kind()
+            && self.tcx.crate_name(def.did().krate).as_str() == "core"
+            && matches!(
+                self.tcx.def_path_str(def.did()).as_str(),
+                "std::slice::ChunksExact" | "core::slice::ChunksExact"
+            )
+            && self.check.node_args(e.hir_id).type_at(0) == cursor_ty
+        {
+            let serial = e.hir_id.local_id.as_u32();
+            let chunks = self.unique_local(format!("baChunks{serial}"));
+            let mut lines = vec![format!("let {chunks} = {}", self.expr(receiver)?)];
+            let len = format!("({chunks}.v.len() / {chunks}.chunk_size)");
+            if name == "len" {
+                return Ok(Some(with_setup(lines, len)));
+            }
+            let count = self.unique_local(format!("baChunkCount{serial}"));
+            lines.push(format!("let {count}: u64 = {len}"));
+            let hint = format!("({count}, Option<u64>.Some({count}))");
+            return Ok(Some(with_setup(lines, hint)));
+        }
         let (item, direct_vec) = if let Some(item) = self.program.types.sequence_cursor_item(cursor_ty) {
             (item, false)
         } else if let Some(item) = self.program.types.vec_into_iter_item(cursor_ty)
