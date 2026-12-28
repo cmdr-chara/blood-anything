@@ -3322,6 +3322,227 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // evaluated once each in tuple order, matching the macro. A non-
     // primitive operand could use a diverging user PartialEq, and any other
     // deviation from the shape is not an assertion.
+    // A match on a place behind an exclusive mutable reference cannot
+    // project mutably into enum payloads in Blood. Since the reference is
+    // exclusive the intermediate states are unobservable in safe Rust, and
+    // a panic traps before any write-back: moving the state out, matching
+    // it by value and writing the reconstructed state back per arm is the
+    // exact observable behavior. Only the shapes whose reconstruction is
+    // static are rewritable: a `take` on a nested Option payload, or arms
+    // whose pattern binds nothing.
+    fn move_out_match(
+        &mut self,
+        head: &'tcx Expr<'tcx>,
+        arms: &'tcx [hir::Arm<'tcx>],
+    ) -> Result<Option<String>, String> {
+        let miss = Ok(None);
+        let tcx = self.tcx;
+        let ty::Ref(_, state_ty, hir::Mutability::Mut) = self.check.expr_ty(head).kind() else {
+            return miss;
+        };
+        let state_ty = *state_ty;
+        if !matches!(state_ty.kind(), ty::Adt(def, _) if def.is_enum()) {
+            return miss;
+        }
+        // The trigger: at least one arm mutates through a payload binding
+        // (`binding.take()`), which no other lowering can represent.
+        let has_take = arms.iter().any(|arm| {
+            matches!(arm.body.kind, E::MethodCall(segment, receiver, [], _)
+                if segment.ident.name.as_str() == "take"
+                    && matches!(receiver.kind, E::Path(..))
+                    && matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, _, hir::Mutability::Mut)))
+        });
+        if !has_take {
+            return miss;
+        }
+        let scrutinee_place = match head.kind {
+            E::AddrOf(_, hir::Mutability::Mut, inner_place) => inner_place,
+            _ => head,
+        };
+        let Some(place) = self
+            .exclusive_place(scrutinee_place, &mut Vec::new())
+            .ok()
+            .flatten()
+        else {
+            return miss;
+        };
+        // Guards, early returns and non-take payload bindings are out of
+        // the rewritable slice.
+        for arm in arms {
+            if arm.guard.is_some() {
+                return miss;
+            }
+            struct ReturnScan {
+                found: bool,
+            }
+            impl<'tcx> intravisit::Visitor<'tcx> for ReturnScan {
+                fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                    if matches!(e.kind, E::Ret(..)) {
+                        self.found = true;
+                        return;
+                    }
+                    intravisit::walk_expr(self, e);
+                }
+            }
+            let mut scan = ReturnScan { found: false };
+            intravisit::Visitor::visit_expr(&mut scan, arm.body);
+            if scan.found {
+                return miss;
+            }
+        }
+        let state_text = self.ty(state_ty)?;
+        let serial = head.hir_id.local_id.as_u32();
+        let state = format!("baMoState{serial}");
+        let mut lowered = Vec::new();
+        for arm in arms {
+            let is_take = matches!(arm.body.kind, E::MethodCall(segment, receiver, [], _)
+                if segment.ident.name.as_str() == "take"
+                    && matches!(receiver.kind, E::Path(..))
+                    && matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, _, hir::Mutability::Mut)));
+            if is_take {
+                // `Variant(binding @ Variant2(inner_pat))` — rewrite as the
+                // two-level owned constructor pattern; the slot becomes the
+                // None hole and the payload wraps back into Some.
+                let Some((pattern, payload, hole)) = self.move_out_take_pattern(arm.pat)? else {
+                    return miss;
+                };
+                let body = block(&[
+                    format!("{place} = {hole}"),
+                    format!(".Some({payload})"),
+                ]);
+                lowered.push(format!("{pattern} => {body}"));
+                continue;
+            }
+            // Other arms must bind nothing and carry no payload wildcards:
+            // the reconstruction is the constant form of the pattern, which
+            // doubles as the exact state value.
+            if self.pattern_binds(arm.pat) || self.pattern_has_payload_wildcard(arm.pat) {
+                return miss;
+            }
+            let pattern = self.pattern(arm.pat)?;
+            let reconstruction = self.pattern(arm.pat)?;
+            // Determine whether the arm writes the place wholesale as its
+            // first statement; pure arms get an explicit reconstruction.
+            let writes_place = matches!(arm.body.kind, E::Block(block, _)
+                if block.stmts.first().is_some_and(|first| {
+                    let e = match first.kind {
+                        StmtKind::Expr(e) | StmtKind::Semi(e) => e,
+                        _ => return false,
+                    };
+                    matches!(e.kind, E::Assign(..))
+                }));
+            let body = self.expr(arm.body)?;
+            let body = if writes_place {
+                body
+            } else {
+                block(&[format!("{place} = {reconstruction}"), body])
+            };
+            lowered.push(format!("{pattern} => {body}"));
+        }
+        let arms_text = block(&lowered.iter().map(|arm| format!("{arm},")).collect::<Vec<_>>());
+        Ok(Some(block(&[
+            format!("let {state}: {state_text} = move {place}"),
+            format!("match move {state} {arms_text}"),
+        ])))
+    }
+
+    // `Variant(binding @ Variant2(inner))` as an owned nested constructor
+    // pattern: the blood pattern with the innermost payload freshly bound,
+    // that payload name, and the hole reconstruction with the None slot in
+    // place of the taken value. Only single-field constructor chains are in
+    // the rewritable slice; the innermost pattern must be a wildcard (the
+    // taken payload) since anything else would not be a plain take.
+    fn move_out_take_pattern(
+        &mut self,
+        pat: &'tcx Pat<'tcx>,
+    ) -> Result<Option<(String, String, String)>, String> {
+        let miss = Ok(None);
+        let PatKind::TupleStruct(ref outer_path, outer_parts, _) = pat.kind else {
+            return miss;
+        };
+        let [part] = outer_parts else {
+            return miss;
+        };
+        let PatKind::Binding(_, _, _, Some(sub)) = part.kind else {
+            return miss;
+        };
+        let PatKind::TupleStruct(_, inner_parts, _) = sub.kind else {
+            return miss;
+        };
+        let [innermost] = inner_parts else {
+            return miss;
+        };
+        if !matches!(innermost.kind, PatKind::Wild) {
+            return miss;
+        }
+        let Some(outer_variant) = self
+            .check
+            .qpath_res(outer_path, pat.hir_id)
+            .opt_def_id()
+            .map(|id| ident(self.tcx.item_name(id)))
+        else {
+            return miss;
+        };
+        let sub_path = match sub.kind {
+            PatKind::TupleStruct(ref path, _, _) => path,
+            _ => return miss,
+        };
+        let Some(inner_variant) = self
+            .check
+            .qpath_res(sub_path, sub.hir_id)
+            .opt_def_id()
+            .map(|id| ident(self.tcx.item_name(id)))
+        else {
+            return miss;
+        };
+        // The hole holds None in the take slot inside the outer constructor:
+        // the inner enum must be Option for the hole and the take result
+        // wrapping to be exact.
+        let inner_ty = self.check.pat_ty(sub);
+        if !matches!(inner_ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)) {
+            return miss;
+        }
+        let payload = self.unique_local(format!("baMoItem{}", pat.hir_id.local_id.as_u32()));
+        let pattern = format!(".{outer_variant}(.{inner_variant}({payload}))");
+        let hole = format!(".{outer_variant}(.{inner_none})", inner_none = "None");
+        Ok(Some((pattern, payload, hole)))
+    }
+
+    // A wildcard inside a constructor payload drops the matched value in an
+    // owned match, so the state cannot be reconstructed; a wildcard for the
+    // whole pattern is fine since the unit-like reconstruction is exact.
+    fn pattern_has_payload_wildcard(&self, pat: &'tcx Pat<'tcx>) -> bool {
+        match pat.kind {
+            PatKind::TupleStruct(_, parts, _) => parts
+                .iter()
+                .any(|part| matches!(part.kind, PatKind::Wild) || self.pattern_has_payload_wildcard(part)),
+            PatKind::Struct(_, fields, _) => fields
+                .iter()
+                .any(|field| matches!(field.pat.kind, PatKind::Wild) || self.pattern_has_payload_wildcard(field.pat)),
+            PatKind::Ref(inner, ..) => self.pattern_has_payload_wildcard(inner),
+            PatKind::Binding(_, _, _, Some(sub)) => self.pattern_has_payload_wildcard(sub),
+            _ => false,
+        }
+    }
+
+    fn pattern_binds(&self, pat: &'tcx Pat<'tcx>) -> bool {
+        struct Scan {
+            found: bool,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for Scan {
+            fn visit_pat(&mut self, p: &'tcx Pat<'tcx>) {
+                if matches!(p.kind, PatKind::Binding(..)) {
+                    self.found = true;
+                    return;
+                }
+                intravisit::walk_pat(self, p);
+            }
+        }
+        let mut scan = Scan { found: false };
+        intravisit::Visitor::visit_pat(&mut scan, pat);
+        scan.found
+    }
+
     // A cross-type equality on a projection (`next == expected` where the
     // peeled sides differ in type) selects PartialEq with distinct Self and
     // Rhs. Blood admits a single PartialEq instance per self type, so the
@@ -8330,6 +8551,34 @@ let {pair} = {value}[{at}].clone()
                 && (mode == hir::BindingMode::NONE || subject_is_ref)
             {
                 let name = self.local_name(key);
+                // An owned subject is moved into the match: binding it whole
+                // afterwards is a use-after-move. A single-field constructor
+                // sub-pattern instead destructures the payload and rebuilds
+                // the value inside the arm, which is exactly the by-value
+                // binding Rust performs.
+                if !subject_is_ref
+                    && let PatKind::TupleStruct(ref path, [part], _) = sub.kind
+                    && matches!(part.kind, PatKind::Wild | PatKind::Binding(..))
+                {
+                    let Some(variant) = self
+                        .check
+                        .qpath_res(path, sub.hir_id)
+                        .opt_def_id()
+                        .map(|id| ident(self.tcx.item_name(id)))
+                    else {
+                        return Err("at-binding constructor".into());
+                    };
+                    let payload =
+                        self.unique_local(format!("baAtPayload{}", sub.hir_id.local_id.as_u32()));
+                    let binding_ty = self.ty(self.check.pat_ty(pat))?;
+                    self.at_prologues
+                        .borrow_mut()
+                        .push(format!("let {name}: {binding_ty} = .{variant}({payload})"));
+                    return Ok(format!(".{variant}({payload})"));
+                }
+                if !subject_is_ref {
+                    return Err("at-binding in owned match".into());
+                }
                 self.at_prologues
                     .borrow_mut()
                     .push(format!("let {name} = {subject}"));
@@ -14176,6 +14425,11 @@ let {pair} = {value}[{at}].clone()
                 // converted error unchanged, which is exactly map_err in a
                 // propagation position.
                 self.map_err_block(head, receiver, conversion)
+            }
+            E::Match(head, arms, MatchSource::Normal)
+                if let Some(code) = self.move_out_match(head, arms)? =>
+            {
+                return Ok(code);
             }
             E::Match(head, arms, MatchSource::Normal) => {
                 // A unit pattern covers every possible value. Blood rejects
