@@ -12232,6 +12232,62 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        // Methods on an entry binding of a proven `match map.entry(k)` write
+        // through the probed coordinates. Only the mutations whose semantics
+        // are exactly array edits are accepted, and only when the result —
+        // a borrow into the map — is dropped unused, which Rust makes a
+        // no-op: any real use of the borrow fails to lower downstream.
+        if let hir::ExprKind::Path(hir::QPath::Resolved(None, path)) = receiver.kind
+            && let hir::def::Res::Local(binding) = path.res
+            && let Some((place, key, at, occupied)) = self.entry_bindings.get(&binding).cloned()
+        {
+            let Some(method_id) = self.check.type_dependent_def_id(e.hir_id) else {
+                return Err("entry method resolution".into());
+            };
+            let name = self.tcx.item_name(method_id);
+            if !matches!(self.tcx.crate_name(method_id.krate).as_str(), "std" | "alloc") {
+                return Err("entry method owner".into());
+            }
+            let suffix = e.hir_id.local_id.as_u32();
+            match (name.as_str(), occupied) {
+                ("insert", false) => {
+                    // Vacant: the probed position is exactly where the key
+                    // belongs; the key copy clones because Blood moves are
+                    // not path-sensitive across the two arms.
+                    let [value] = args else {
+                        return Err("entry insert arguments".into());
+                    };
+                    let vty = self.check.expr_ty(value);
+                    let vlocal = self.unique_local(format!("baEntryValue{suffix}"));
+                    let vblood = self.ty(vty)?;
+                    let inner = self.expr(value)?;
+                    return Ok(block(&[
+                        format!("let {vlocal}: {vblood} = {inner}"),
+                        format!(
+                            "match (try {place}.insert({at}, (({key}).clone(), move {vlocal}))) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}"
+                        ),
+                        "()".into(),
+                    ]));
+                }
+                ("insert", true) => {
+                    // Occupied: replacing the pair keeps the key ordering
+                    // invariant, and the dropped old-value borrow is a no-op.
+                    let [value] = args else {
+                        return Err("entry insert arguments".into());
+                    };
+                    let vty = self.check.expr_ty(value);
+                    let vlocal = self.unique_local(format!("baEntryValue{suffix}"));
+                    let vblood = self.ty(vty)?;
+                    let inner = self.expr(value)?;
+                    return Ok(block(&[
+                        format!("let {vlocal}: {vblood} = {inner}"),
+                        format!("{place}[{at}] = (({key}).clone(), move {vlocal})"),
+                        "()".into(),
+                    ]));
+                }
+                _ => return Err("unsupported entry method".into()),
+            }
+        }
         if !self.chunk_origins.is_empty()
             && let [base] = args
             && let Some(offset) = self.chunk_offset(e, receiver, base)

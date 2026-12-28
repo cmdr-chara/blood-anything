@@ -340,6 +340,13 @@ pub struct Lower<'a, 'tcx> {
     raw_byte_slices: HashMap<hir::HirId, RawByteSlice<'tcx>>,
     chunk_starts: HashMap<hir::HirId, String>,
     chunk_origins: HashMap<hir::HirId, slice_origin::ChunkOrigin<'tcx>>,
+    // Bindings of a `match map.entry(k)` arm to the provenance needed for
+    // write-through: the exclusive map place, the evaluated key copy and
+    // the probed position. rustc's own borrow checker has already certified
+    // that no other use of the map overlaps the entry's lifetime, so arm
+    // bodies may mutate through these coordinates exactly where the std
+    // entry methods would.
+    entry_bindings: HashMap<hir::HirId, (String, String, String, bool)>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     chars_snapshots: HashSet<hir::HirId>,
     char_cursors: HashMap<hir::HirId, text::CharCursor>,
@@ -709,6 +716,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             raw_byte_slices: HashMap::new(),
             chunk_starts: HashMap::new(),
             chunk_origins: HashMap::new(),
+            entry_bindings: HashMap::new(),
             lazy_iterators: HashMap::new(),
             chars_snapshots: HashSet::new(),
             char_cursors: HashMap::new(),
@@ -824,6 +832,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             raw_byte_slices: HashMap::new(),
             chunk_starts: HashMap::new(),
             chunk_origins: HashMap::new(),
+            entry_bindings: HashMap::new(),
             lazy_iterators: HashMap::new(),
             chars_snapshots: HashSet::new(),
             char_cursors: HashMap::new(),
@@ -13538,7 +13547,178 @@ let {pair} = {value}[{at}].clone()
 
     // Keep the match lowering temporaries off the recursive expression
     // stack for long operator chains in unoptimized compiler builds.
+    // Immediate observation of a `BTreeMap::entry` probe: the scrutinee is
+    // the entry call itself and each arm consumes its binding before the
+    // match completes, so the std entry value never needs a representation.
+    // The probe scans the sorted array once; arm bodies write through the
+    // probed coordinates, which is exactly what the std methods would do —
+    // rustc's borrow checker has already proven the map is not otherwise
+    // aliased for the duration. Any shape outside the proven carve falls
+    // back to the ordinary path, which blocks the entry type as before.
+    fn entry_match(
+        &mut self,
+        head: &'tcx Expr<'tcx>,
+        arms: &'tcx [hir::Arm<'tcx>],
+    ) -> Result<Option<String>, String> {
+        let mut scrutinee = head;
+        loop {
+            match scrutinee.kind {
+                E::DropTemps(inner) | E::Use(inner, _) => scrutinee = inner,
+                _ => break,
+            }
+        }
+        let E::MethodCall(entry_seg, map_receiver, [key_expr], _) = scrutinee.kind else {
+            return Ok(None);
+        };
+        if entry_seg.ident.as_str() != "entry" {
+            return Ok(None);
+        }
+        let Some(entry_id) = self.check.type_dependent_def_id(scrutinee.hir_id) else {
+            return Ok(None);
+        };
+        if !matches!(self.tcx.crate_name(entry_id.krate).as_str(), "std" | "alloc")
+            || self.tcx.trait_of_assoc(entry_id).is_some()
+        {
+            return Ok(None);
+        }
+        let map_ty = self.check.expr_ty(map_receiver).peel_refs();
+        let Some((key_ty, value_ty)) = self.program.types.tree_map_parts(map_ty) else {
+            return Ok(None);
+        };
+        if arms.len() != 2
+            || !self.blood_ordered(key_ty)
+            || wide_int(key_ty)
+            || !self.program.types.snapshot_cloneable_data(key_ty)
+        {
+            return Ok(None);
+        }
+        // Classify each arm: a direct enum-variant pattern binding at most
+        // one entry payload, nothing nested. The variant identity comes
+        // from typeck, and a guard disqualifies the arm outright.
+        let mut occupied_arm = None;
+        let mut vacant_arm = None;
+        for arm in arms {
+            if arm.guard.is_some() {
+                return Ok(None);
+            }
+            // The variant identity comes from the constructor resolution in
+            // the pattern itself: constructor's parent is the variant, the
+            // variant's parent the enum. Only the two real variants of the
+            // standard btree entry enum qualify.
+            let hir::PatKind::TupleStruct(hir::QPath::Resolved(_, path), _, _) = arm.pat.kind
+            else {
+                return Ok(None);
+            };
+            let hir::def::Res::Def(hir::def::DefKind::Ctor(hir::def::CtorOf::Variant, _), ctor) =
+                path.res
+            else {
+                return Ok(None);
+            };
+            let variant_id = self.tcx.parent(ctor);
+            let variant_name = self.tcx.item_name(variant_id);
+            let enum_id = self.tcx.parent(variant_id);
+            let parent_name = self.tcx.item_name(enum_id);
+            let in_btree_entry = parent_name.as_str() == "Entry"
+                && matches!(self.tcx.crate_name(enum_id.krate).as_str(), "std" | "alloc");
+            if !in_btree_entry {
+                return Ok(None);
+            }
+            // At most one simple binding inside the variant payload.
+            let mut binding = None;
+            let mut nested = false;
+            struct PatScan<'x> {
+                binding: Option<hir::HirId>,
+                nested: bool,
+                _life: std::marker::PhantomData<&'x ()>,
+            }
+            impl<'tcx> intravisit::Visitor<'tcx> for PatScan<'_> {
+                fn visit_pat(&mut self, pat: &'tcx hir::Pat<'tcx>) {
+                    match pat.kind {
+                        hir::PatKind::Binding(_, hir_id, _, _) => {
+                            if self.binding.is_some() {
+                                self.nested = true;
+                            } else {
+                                self.binding = Some(hir_id);
+                            }
+                        }
+                        hir::PatKind::Wild | hir::PatKind::Struct(_, [], _) => {}
+                        _ => intravisit::walk_pat(self, pat),
+                    }
+                }
+            }
+            let mut scan = PatScan { binding: None, nested: false, _life: std::marker::PhantomData };
+            intravisit::walk_pat(&mut scan, arm.pat);
+            binding = scan.binding;
+            nested = nested || scan.nested;
+            if nested {
+                return Ok(None);
+            }
+            let slot = if variant_name.as_str() == "Occupied" {
+                &mut occupied_arm
+            } else if variant_name.as_str() == "Vacant" {
+                &mut vacant_arm
+            } else {
+                return Ok(None);
+            };
+            if slot.is_some() {
+                return Ok(None);
+            }
+            *slot = Some((arm, binding));
+        }
+        let (Some((occupied, occupied_binding)), Some((vacant, vacant_binding))) =
+            (occupied_arm, vacant_arm)
+        else {
+            return Ok(None);
+        };
+        // Probe once, in Rust's evaluation order: the key first, then the scan.
+        let mut lines = Vec::new();
+        let Some(place) = self.exclusive_place(map_receiver, &mut lines)? else {
+            return Err("entry probe receiver".into());
+        };
+        let suffix = scrutinee.hir_id.local_id.as_u32();
+        let key_local = self.unique_local(format!("baEntryKey{suffix}"));
+        let at = self.unique_local(format!("baEntryAt{suffix}"));
+        let key_blood = self.ty(key_ty)?;
+        lines.push(format!("let {key_local}: {key_blood} = {}", self.expr(key_expr)?));
+        lines.push(format!("let {at}: u64 = 0"));
+        lines.push(format!(
+            "while {at} < {place}.len() && {place}[{at}].0 < {key_local} {{ {at} = {at} + 1 }}"
+        ));
+        let hit = format!("{at} < {place}.len() && {place}[{at}].0 == {key_local}");
+        let saved = std::mem::take(&mut self.entry_bindings);
+        let occupied_body = (|lower: &mut Self| -> Code {
+            if let Some(binding) = occupied_binding {
+                lower.entry_bindings.insert(
+                    binding,
+                    (place.clone(), key_local.clone(), at.clone(), true),
+                );
+            }
+            lower.expr(occupied.body)
+        })(self);
+        let vacant_body = (|lower: &mut Self| -> Code {
+            if let Some(binding) = vacant_binding {
+                lower.entry_bindings.insert(
+                    binding,
+                    (place.clone(), key_local.clone(), at.clone(), false),
+                );
+            }
+            lower.expr(vacant.body)
+        })(self);
+        self.entry_bindings = saved;
+        lines.push(format!(
+            "if {hit} {{ {} }} else {{ {} }}",
+            occupied_body?, vacant_body?
+        ));
+        let _ = value_ty;
+        Ok(Some(block(&lines)))
+    }
+
     fn match_expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        if let E::Match(head, arms, MatchSource::Normal) = e.kind
+            && let Some(result) = self.entry_match(head, arms)?
+        {
+            return Ok(result);
+        }
         match e.kind {
             E::Match(head, arms, MatchSource::ForLoopDesugar) => self.for_loop(head, arms),
             E::Match(head, _, MatchSource::TryDesugar(_)) => {
