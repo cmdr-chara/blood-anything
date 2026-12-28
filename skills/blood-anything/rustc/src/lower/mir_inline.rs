@@ -6890,10 +6890,25 @@ if (match {out} {{ .None => (0i64), .Some(_) => (1i64) }}) == (0i64) {{
                 !Self::shape_has_address(&input.shape)
                     || matches!(input.shape, MirShape::MutSliceAddress { .. })
             });
+        let view_inputs_only = inputs.iter().any(|input| matches!(input.shape, MirShape::MutSliceAddress { .. }))
+            && inputs.iter().all(|input| {
+                !Self::shape_has_address(&input.shape)
+                    || matches!(input.shape, MirShape::MutSliceAddress { .. })
+            });
+        let plain_callee = self.tcx().intrinsic(id).is_none()
+            && !self.tcx().is_lang_item(id, LangItem::TryTraitBranch)
+            && !self.tcx().is_lang_item(id, LangItem::TryTraitFromResidual)
+            && matches!(
+                self.tcx().def_kind(id),
+                hir::def::DefKind::Fn | hir::def::DefKind::AssocFn
+            )
+            && self.tcx().is_mir_available(id)
+            && !self.tcx().is_diagnostic_item(sym::Vec, id);
         if inputs
             .iter()
             .any(|input| Self::shape_has_address(&input.shape))
             && !mutable_view_return
+            && !(view_inputs_only && plain_callee)
         {
             return Err("machine observable address call".into());
         }
