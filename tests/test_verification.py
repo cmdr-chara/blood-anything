@@ -98,6 +98,36 @@ fn main() {
         self.assertIn("unknown or blocked", self.cli(
             "body-coverage", self.port, "--probe", "absent", ok=False))
 
+        repro = self.root / "failures" / "repro"
+        self.assertIn("requires --rust-tests", self.cli(
+            "body-coverage", self.port, "--repro", repro, ok=False))
+        args = ("body-coverage", self.port, "--rust-tests", binary, "--repro", repro)
+        self.assertIn("outside the port", self.cli(
+            *args[:-1], self.port / "example", ok=False))
+        self.cli(*args)
+        self.assertFalse(repro.exists())
+        module = self.port / "module.blood"
+        before = module.read_text()
+        faulty = before.replace("fn identity__u32(x: u32) -> u32 {\n    x\n",
+                                "fn identity__u32(x: u32) -> u32 {\n    42u32\n")
+        self.assertNotEqual(before, faulty)
+        module.write_text(faulty)
+        self.assertIn("reproducer saved", self.cli(*args, ok=False))
+        case = json.loads((repro / "case.json").read_text())
+        self.assertEqual(case["observation"]["symbol"], "identity__u32")
+        self.assertEqual(case["test"], "baport.ba_observation_2")
+        self.assertEqual(case["environment"]["BLOOD_NO_VERDICT_CACHE"], "1")
+        self.assertNotIn("fn relay", (repro / "module.blood").read_text())
+        replay = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", ".replay-db",
+             "ba_observations_baport.blood"], cwd=repro, capture_output=True, text=True,
+        )
+        self.assertNotEqual(replay.returncode, 0)
+        self.assertIn("picked=1 executed=1 passed=0 failed=1", replay.stdout + replay.stderr)
+        self.assertIn(case["failure"].strip(), replay.stdout + replay.stderr)
+        self.assertIn("directory exists", self.cli(*args, ok=False))
+        self.assertEqual(module.read_text(), faulty)
+
     def test_replay(self):
         self.translate("pub fn twice(x:i32)->i32 { x + x }")
         path = self.port / "port.blood"

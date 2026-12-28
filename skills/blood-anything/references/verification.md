@@ -49,6 +49,16 @@ For a standalone port translated with `--rustc --verify`, supply `--source INPUT
 
 Use generated symbols from the inventory, including the namespace for workspace functions. Each body must call that symbol. The oracle supplies the expected value and labels each observation as `value`, `bytes`, `state`, `effects`, `error` or `panic`. Supply explicit assertions except for expected traps. The verifier checks the native outcome and entry into the claimed symbol. Review oracle expressions for the intended comparison. Calling another function transitively only contributes to reachability.
 
+### Reproduce a failed comparison
+
+```sh
+python3 "$BA" body-coverage PORT --rust-tests ./oracle --repro failures/first
+cd failures/first
+cat case.json
+```
+
+Choose a new directory outside the port. The first failed observation other than an expected panic triggers an isolated native replay. The verifier tries to remove unrelated declarations and files, then rechecks the same diagnostic with just that observation selected. A successful reduction still exits with a verification error. Run the command in `case.json` from the saved directory with `BLOOD_NO_VERDICT_CACHE=1`. The file records the observation, failure, Rust toolchain and Blood version. Passing comparisons leave the destination absent.
+
 ## Additional inputs
 
 ```sh

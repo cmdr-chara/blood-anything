@@ -132,7 +132,7 @@ def run_cli(root, compiler, rows, corrupt):
     return dict(executed=len(tests), tests=tests, failures=failures)
 
 
-def execute(files, compiler, cli=None, corrupt=False):
+def execute(files, compiler, cli=None, corrupt=False, *, test_file=None):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "package"
         for path, code in files.items():
@@ -142,8 +142,11 @@ def execute(files, compiler, cli=None, corrupt=False):
         try:
             if cli:
                 return run_cli(root, compiler, cli, corrupt)
+            command = [compiler, "test", "--engine", "native", "--json", "--db", Path(tmp) / "db"]
+            if test_file is not None:
+                command.append(test_file)
             run = subprocess.run(
-                [compiler, "test", "--engine", "native", "--json", "--db", Path(tmp) / "db"],
+                command,
                 cwd=root,
                 capture_output=True,
                 timeout=120,

@@ -1747,7 +1747,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let (result, empty) = if method_name.as_str() == "len" {
                     ("u64", "0u64")
                 } else {
-                    ("(u64, Option<u64>)", "(0u64, .Some(0u64))")
+                    ("(u64, Option<u64>)", "(0u64, Option<u64>.Some(0u64))")
                 };
                 let call = if let Some((key, name, mutable)) = &concrete {
                     if *mutable {
@@ -2578,7 +2578,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
-    fn lower_operation(
+    pub(super) fn lower_operation(
         &mut self,
         e: &'tcx Expr<'tcx>,
         tr: DefId,
@@ -2738,11 +2738,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.propagated_refs.borrow_mut().push(bound);
         }
         let direct_bound = self.projected_conversion_bound(tr, method, site);
+        let mut direct_projection_implementor = None;
+        let projection_receiver = args
+            .first()
+            .map(|receiver| self.check.expr_ty(receiver).peel_refs())
+            .or_else(|| payload.is_some().then(|| site.type_at(0).peel_refs()));
         if method_has_receiver
             && direct_bound.is_none()
             && projected_bound.is_none()
-            && let Some(receiver) = args.first()
-            && let ty::Alias(_, alias) = self.check.expr_ty(receiver).peel_refs().kind()
+            && let Some(receiver_ty) = projection_receiver
+            && let ty::Alias(_, alias) = receiver_ty.kind()
             && let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
             && let ty::Param(param) = alias.args.type_at(0).kind()
         {
@@ -2756,12 +2761,64 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let name =
                     projection_name(tcx, projection_owner_name(param.name, param.index), assoc);
                 if function.projections.contains(&name) {
-                    projection_type = Some(self.check.expr_ty(receiver).peel_refs());
-                    projection_outer_type = Some(alias.args.type_at(0));
-                    owner = outer;
-                    projection = Some(assoc);
-                    projection_parameter = Some(projection_name(tcx, "Self", assoc));
-                    projection_implementor = Some(type_param_name(param.name, param.index));
+                    let implementor_ty = Ty::new_param(tcx, param.index, param.name);
+                    let projection_args = tcx.mk_args(&[implementor_ty.into()]);
+                    let rigid_alias_eq = |left: Ty<'tcx>, right: Ty<'tcx>| {
+                        match (left.kind(), right.kind()) {
+                            (ty::Alias(_, left), ty::Alias(_, right)) => {
+                                left.kind == right.kind && left.args == right.args
+                            }
+                            _ => left == right,
+                        }
+                    };
+                    let direct_projection_bound = payload.is_some()
+                        && ty::GenericArgs::identity_for_item(tcx, assoc).len() == 1
+                        && tcx.explicit_item_bounds(assoc).iter_instantiated_copied(
+                            tcx,
+                            projection_args,
+                        ).any(|clause| {
+                            let Some(bound) = clause.skip_norm_wip().0.as_trait_clause() else {
+                                return false;
+                            };
+                            let bound = bound.skip_binder();
+                            let args = bound.trait_ref.args;
+                            bound.def_id() == tr
+                                && args.len() == tcx.generics_of(tr).count()
+                                && args.iter().zip(site.iter()).all(|(bound, actual)| {
+                                    match (bound.as_type(), actual.as_type()) {
+                                        (Some(bound), Some(actual)) => {
+                                            rigid_alias_eq(bound, actual)
+                                        }
+                                        _ => bound == actual,
+                                    }
+                                })
+                        })
+                        && {
+                            let witness = crate::types::trait_name(tcx, tr);
+                            function.generics.iter().any(|generic| {
+                                let Some((generic_name, bounds)) = generic.split_once(':') else {
+                                    return false;
+                                };
+                                generic_name.trim() == name
+                                    && bounds.split('+').any(|bound| {
+                                        let bound = bound.trim();
+                                        bound == witness
+                                            || bound.strip_prefix(&witness).is_some_and(|rest| {
+                                                rest.trim_start().starts_with('<')
+                                            })
+                                    })
+                            })
+                        };
+                    if direct_projection_bound {
+                        direct_projection_implementor = Some(name);
+                    } else {
+                        projection_type = Some(receiver_ty);
+                        projection_outer_type = Some(alias.args.type_at(0));
+                        owner = outer;
+                        projection = Some(assoc);
+                        projection_parameter = Some(projection_name(tcx, "Self", assoc));
+                        projection_implementor = Some(type_param_name(param.name, param.index));
+                    }
                 }
             }
         }
@@ -3109,14 +3166,38 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut input_self = false;
         if let Some(payload) = payload {
             let input = declaration_sig.inputs()[0];
-            if crate::types::shared_slice(input) {
-                let mapped = self.program.types.in_trait(tr, |types| types.signature_type(input))?;
+            if crate::types::shared_slice(input)
+                || matches!(input.kind(), ty::Ref(_, _, hir::Mutability::Not))
+            {
+                let mapped = if input.peel_refs() == this {
+                    projection_parameter.clone().unwrap_or_else(|| "Self".into())
+                } else {
+                    self.program.types.in_trait(tr, |types| types.signature_type(input))?
+                };
                 params.push(format!("arg0: {mapped}"));
                 values.push(payload.to_owned());
             } else {
                 let mapped = self.program.types.signature_type(input)?;
                 params.push(format!("move arg0: {mapped}"));
-                values.push(format!("move {payload}"));
+                let instantiated = tcx.instantiate_bound_regions_with_erased(
+                    tcx.fn_sig(method).instantiate(tcx, site).skip_normalization(),
+                );
+                let input_ty = instantiated.inputs()[0];
+                if matches!(input_ty.kind(), ty::Param(_))
+                    && tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(tcx, self.id),
+                        input_ty,
+                    )
+                {
+                    let copy = tcx.lang_items().copy_trait().ok_or("Copy trait")?;
+                    self.propagated_refs
+                        .borrow_mut()
+                        .push(ty::TraitRef::new(tcx, copy, [input_ty]));
+                    let witness = crate::types::trait_name(tcx, copy);
+                    values.push(format!("move {witness}.copy_value({payload})"));
+                } else {
+                    values.push(format!("move {payload}"));
+                }
             }
         }
         if self.overwritten_argument(args) {
@@ -3783,6 +3864,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("uninferable static trait operation".into());
         }
         let explicit_static_implementor = implementor.and_then(|implementor| {
+            if let Some(name) = direct_projection_implementor {
+                return Some(name);
+            }
             if let Some((name, bound)) = direct_bound {
                 self.propagated_refs.borrow_mut().push(bound);
                 return Some(name);

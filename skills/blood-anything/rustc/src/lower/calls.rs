@@ -1087,6 +1087,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             // preserves equality without calling user code.
             let recv = self.expr(receiver)?;
             let needle = self.expr(value)?;
+            // A shared slice returned by a call may be an owned Vec snapshot.
+            // Coerce either representation to a view before copying it.
+            if self.check.expr_ty(receiver).peel_refs().is_slice()
+                && matches!(receiver.kind, E::Call(..) | E::MethodCall(..))
+            {
+                let view = self.unique_local(format!("baSlice{}", e.hir_id.local_id.as_u32()));
+                return Ok(block(&[
+                    format!("let {view}: [{}] = {recv}", self.ty(elem)?),
+                    format!("{view}.to_vec().contains({needle})"),
+                ]));
+            }
             let copy = if vector { "" } else { ".to_vec()" };
             return Ok(format!("{recv}{copy}.contains({needle})"));
         }
@@ -5759,17 +5770,27 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(iterator) = self.tcx.lang_items().iterator_trait() else {
             return Ok(None);
         };
-        let iterator_input = match input_ty.kind() {
-            ty::Param(param) => self.program.functions[&self.key]
-                .traits
-                .contains(&(iterator, param.index)),
-            ty::Alias(_, alias) if let ty::AliasTyKind::Projection { def_id } = alias.kind => {
-                self.tcx.item_name(def_id).as_str() == "IntoIter"
-                    && self
-                        .tcx
-                        .is_diagnostic_item(sym::IntoIterator, self.tcx.parent(def_id))
+        // Fuse is itself an iterator exactly when its inner iterator is, so
+        // the blanket identity remains the instance selected through adapters.
+        let mut iterator_ty = input_ty;
+        let iterator_input = loop {
+            match iterator_ty.kind() {
+                ty::Param(param) => {
+                    break self.program.functions[&self.key]
+                        .traits
+                        .contains(&(iterator, param.index));
+                }
+                ty::Alias(_, alias) if let ty::AliasTyKind::Projection { def_id } = alias.kind => {
+                    break self.tcx.item_name(def_id).as_str() == "IntoIter"
+                        && self
+                            .tcx
+                            .is_diagnostic_item(sym::IntoIterator, self.tcx.parent(def_id));
+                }
+                ty::Adt(_, args) if crate::types::is_std_iter_fuse(self.tcx, iterator_ty) => {
+                    iterator_ty = args.type_at(0).peel_refs();
+                }
+                _ => break false,
             }
-            _ => false,
         };
         if !iterator_input {
             return Ok(None);
@@ -8953,9 +8974,14 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // The external type emitted for alloc's BinaryHeap retains its data
     // vector. Admit only ordering built from rustc's structural primitive,
-    // tuple, and Reverse implementations: no user comparator or effect can
-    // be hidden inside the heap ordering.
+    // tuple, and Reverse implementations. A top-level user ordering is
+    // admitted only when rustc resolves every relational operator used by
+    // alloc to the default methods forwarding to the translated partial_cmp.
     fn structural_heap_order(&self, ty: Ty<'tcx>) -> bool {
+        self.structural_heap_order_at(ty, true)
+    }
+
+    fn structural_heap_order_at(&self, ty: Ty<'tcx>, top: bool) -> bool {
         match ty.kind() {
             ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char => !wide_int(ty),
             ty::Param(param) => {
@@ -8965,13 +8991,65 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Ref(_, inner, hir::Mutability::Not)
                 if self.program.types.snapshot_cloneable_data(*inner) =>
             {
-                self.structural_heap_order(*inner)
+                self.structural_heap_order_at(*inner, top)
             }
-            ty::Tuple(fields) => fields.iter().all(|field| self.structural_heap_order(field)),
-            ty::Adt(..) => self.heap_reverse_element(ty)
-                .is_some_and(|inner| self.structural_heap_order(inner)),
+            ty::Tuple(fields) => fields
+                .iter()
+                .all(|field| self.structural_heap_order_at(field, false)),
+            ty::Adt(..) => {
+                if let Some(inner) = self.heap_reverse_element(ty) {
+                    // Reverse swaps the operands of every ordering method.
+                    // That remains exact for the structural primitive/tuple
+                    // orderings above, but a user implementation can observe
+                    // the operand positions even when it satisfies Ord.
+                    self.heap_custom_order(inner).is_none()
+                        && self.structural_heap_order_at(inner, top)
+                } else {
+                    top && self.heap_custom_order(ty).is_some()
+                }
+            }
             _ => false,
         }
+    }
+
+    // A user-defined ordering is exact at the top level of a heap element:
+    // alloc's hole algorithm evaluates each `<=`, `>=` or `<` once at the
+    // comparison points reproduced below. Trait methods overridden beyond
+    // `partial_cmp` would change those operators, so they remain outside
+    // this structural representation. Tuple composition is also excluded:
+    // its single lexicographic partial_cmp cannot be decomposed into the
+    // independent equality/greater tests used for primitive leaves without
+    // changing effect and failure ordering.
+    fn heap_custom_order(&self, element: Ty<'tcx>) -> Option<(DefId, ty::GenericArgsRef<'tcx>)> {
+        let ty::Adt(def, _) = element.kind() else { return None };
+        if !def.did().is_local()
+            || self.heap_reverse_element(element).is_some()
+            || !self.program.types.snapshot_cloneable_data(element)
+        {
+            return None;
+        }
+        let tcx = self.tcx;
+        let tr = tcx.get_diagnostic_item(sym::PartialOrd)?;
+        let items = tcx.associated_items(tr);
+        let partial = items
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "partial_cmp")?;
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let site = tcx.mk_args(&[element.into(), element.into()]);
+        let instance = ty::Instance::try_resolve(tcx, env, partial.def_id, site).ok()??;
+        if !instance.def_id().is_local() {
+            return None;
+        }
+        for name in ["lt", "le", "gt", "ge"] {
+            let item = items
+                .in_definition_order()
+                .find(|assoc| assoc.name().as_str() == name)?;
+            let resolved = ty::Instance::try_resolve(tcx, env, item.def_id, site).ok()??;
+            if resolved.def_id() != item.def_id {
+                return None;
+            }
+        }
+        Some((instance.def_id(), instance.args))
     }
 
     fn structural_heap(&self, ty: Ty<'tcx>) -> bool {
@@ -8981,6 +9059,79 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && self.tcx.def_path_str(def.did()) == "std::collections::BinaryHeap"
                 && self.program.types.global_allocator(args)
                 && self.structural_heap_order(args.type_at(0)))
+    }
+
+    // Invoke the resolved `partial_cmp` implementation once and turn its
+    // optional ordering into the boolean operators used by alloc's heap.
+    // `None` is false for every relational operator in Rust's default
+    // PartialOrd methods; the sentinel below preserves that exactly.
+    fn heap_custom_relation(
+        &mut self,
+        left: &str,
+        element: Ty<'tcx>,
+        right: &str,
+        inverted: bool,
+        relation: &str,
+    ) -> Option<String> {
+        if inverted {
+            return None;
+        }
+        let (target, args) = self.heap_custom_order(element)?;
+        let key = Key::original(target);
+        let function = self.program.functions.get(&key)?;
+        if function.todo.is_some()
+            || function.params.len() != 2
+            || !function.owned.is_empty()
+            || !function.effects.mutable.is_empty()
+            || !function.effects.needs.is_empty()
+            || !function.effects.fails.is_empty()
+            || function.loan_projection.is_some()
+            || function.state_input
+            || function.state_mut
+            || function.state_output
+            || function.error.is_some()
+            || function.caller_context.is_some()
+            || function.byte_cursor_input.is_some()
+            || function.static_object.is_some()
+            || !function.output.starts_with("Option<Ext_std__cmp__Ordering")
+        {
+            return None;
+        }
+        let count = self.tcx.generics_of(target).count();
+        if args.len() != count || args.iter().any(|arg| arg.as_type().is_none()) {
+            return None;
+        }
+        let mut rendered = Vec::new();
+        for arg in args {
+            rendered.push(self.ty(arg.as_type()?).ok()?);
+        }
+        if rendered.len() != function.generics.len() {
+            return None;
+        }
+        let suffix = if rendered.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", rendered.join(", "))
+        };
+        let name = function.name.clone();
+        self.calls.push(Call {
+            target: key,
+            handles_error: false,
+            origins: vec![None, None],
+        });
+        let call = format!("{name}{suffix}({left}, {right})");
+        let ordering = format!(
+            "(match {call} {{ .Some(baHeapOrdering) => (match baHeapOrdering {{ .Less => (-1i8), .Equal => (0i8), .Greater => (1i8) }}), _ => (2i8) }})"
+        );
+        let operator = match relation {
+            "eq" => "==",
+            "lt" => "<",
+            "le" => "<=",
+            "gt" => ">",
+            "ge" => ">=",
+            _ => return None,
+        };
+        Some(format!("({ordering}) {operator} 0i8"))
     }
 
     fn heap_reverse_element<'a>(&self, ty: Ty<'a>) -> Option<Ty<'a>> {
@@ -9016,7 +9167,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    fn heap_eq(&self, left: &str, ty: Ty<'tcx>, right: &str, inverted: bool) -> Option<String> {
+    fn heap_eq(&mut self, left: &str, ty: Ty<'tcx>, right: &str, inverted: bool) -> Option<String> {
         let original = ty;
         let (left, ty, inverted) = self.heap_order_access(left, original, inverted);
         let (right, _, _) = self.heap_order_access(right, original, inverted);
@@ -9029,6 +9180,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if self.program.types.snapshot_cloneable_data(*inner) =>
             {
                 self.heap_eq(&left, *inner, &right, inverted)
+            }
+            _ if self.heap_custom_order(ty).is_some() => {
+                self.heap_custom_relation(&left, ty, &right, inverted, "eq")
             }
             ty::Tuple(fields) => {
                 let mut tests = Vec::new();
@@ -9046,7 +9200,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    fn heap_gt(&self, left: &str, ty: Ty<'tcx>, right: &str, inverted: bool) -> Option<String> {
+    fn heap_gt(&mut self, left: &str, ty: Ty<'tcx>, right: &str, inverted: bool) -> Option<String> {
         let original = ty;
         let (left, ty, inverted) = self.heap_order_access(left, original, inverted);
         let (right, _, _) = self.heap_order_access(right, original, inverted);
@@ -9059,6 +9213,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if self.program.types.snapshot_cloneable_data(*inner) =>
             {
                 self.heap_gt(&left, *inner, &right, inverted)
+            }
+            _ if self.heap_custom_order(ty).is_some() => {
+                self.heap_custom_relation(&left, ty, &right, inverted, "gt")
             }
             ty::Tuple(fields) => {
                 let mut choices = Vec::new();
@@ -9086,10 +9243,56 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    fn heap_ge(&self, left: &str, ty: Ty<'tcx>, right: &str) -> Option<String> {
+    fn heap_ge(&mut self, left: &str, ty: Ty<'tcx>, right: &str) -> Option<String> {
+        let original = ty;
+        let (stripped_left, stripped, inverted) = self.heap_order_access(left, original, false);
+        let (stripped_right, _, _) = self.heap_order_access(right, original, false);
+        if self.heap_custom_order(stripped).is_some() {
+            return self.heap_custom_relation(
+                &stripped_left,
+                stripped,
+                &stripped_right,
+                inverted,
+                "ge",
+            );
+        }
         let greater = self.heap_gt(left, ty, right, false)?;
         let equal = self.heap_eq(left, ty, right, false)?;
         Some(format!("(({greater}) || ({equal}))"))
+    }
+
+    fn heap_le(&mut self, left: &str, ty: Ty<'tcx>, right: &str) -> Option<String> {
+        let original = ty;
+        let (stripped_left, stripped, inverted) = self.heap_order_access(left, original, false);
+        let (stripped_right, _, _) = self.heap_order_access(right, original, false);
+        if self.heap_custom_order(stripped).is_some() {
+            return self.heap_custom_relation(
+                &stripped_left,
+                stripped,
+                &stripped_right,
+                inverted,
+                "le",
+            );
+        }
+        let greater = self.heap_gt(right, ty, left, false)?;
+        let equal = self.heap_eq(left, ty, right, false)?;
+        Some(format!("(({greater}) || ({equal}))"))
+    }
+
+    fn heap_lt(&mut self, left: &str, ty: Ty<'tcx>, right: &str) -> Option<String> {
+        let original = ty;
+        let (stripped_left, stripped, inverted) = self.heap_order_access(left, original, false);
+        let (stripped_right, _, _) = self.heap_order_access(right, original, false);
+        if self.heap_custom_order(stripped).is_some() {
+            return self.heap_custom_relation(
+                &stripped_left,
+                stripped,
+                &stripped_right,
+                inverted,
+                "lt",
+            );
+        }
+        self.heap_gt(right, ty, left, false)
     }
 
     // The admitted heap ordering is built only from Rust Copy leaves. Rebuild
@@ -9125,6 +9328,24 @@ impl<'tcx> Lower<'_, 'tcx> {
                     )?);
                 }
                 Some(format!("({})", parts.join(", ")))
+            }
+            ty::Adt(def, args)
+                if def.is_struct()
+                    && self.heap_custom_order(ty).is_some()
+                    && !def.non_enum_variant().fields.is_empty() =>
+            {
+                let mut parts = Vec::new();
+                for field in &def.non_enum_variant().fields {
+                    let name = ident(field.name);
+                    let field_ty = field.ty(self.tcx, args).skip_normalization();
+                    let copied = self.heap_copy(&format!("({value}).{name}"), field_ty)?;
+                    parts.push(format!("{name}: {copied}"));
+                }
+                Some(format!(
+                    "{} {{ {} }}",
+                    self.ty(ty).ok()?,
+                    parts.join(", ")
+                ))
             }
             ty::Adt(..) if self.heap_reverse_element(ty).is_some() => {
                 let inner = self.heap_reverse_element(ty)?;
@@ -9169,21 +9390,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         let sift = block(&[
             format!("let {child} = {current} * 2u64 + 1u64"),
             format!(
-                "if {child} + 1u64 < {len} && {} {{ {child} += 1u64 }}",
-                self.heap_ge(
-                    &format!("{data}[{child} + 1u64]"),
-                    element,
+                "if {child} + 1u64 < {len} {{\n        if {} {{ {child} += 1u64 }}\n        if {} {{ break }}\n        {data}.swap({current}, {child})\n        {current} = {child}\n    }} else {{\n        if {child} == {len} - 1u64 && {} {{ {data}.swap({current}, {child}) }}\n        break\n    }}",
+                self.heap_le(
                     &format!("{data}[{child}]"),
+                    element,
+                    &format!("{data}[{child} + 1u64]"),
                 )
-                .ok_or("heap ordering")?
-            ),
-            format!(
-                "if {} {{ break }}",
+                .ok_or("heap ordering")?,
                 self.heap_ge(&format!("{data}[{current}]"), element, &format!("{data}[{child}]"))
+                    .ok_or("heap ordering")?,
+                self.heap_lt(&format!("{data}[{current}]"), element, &format!("{data}[{child}]"))
                     .ok_or("heap ordering")?
             ),
-            format!("{data}.swap({current}, {child})"),
-            format!("{current} = {child}"),
         ]);
         Ok(block(&[
             format!("let {value}: {input_ty} = {input}"),
@@ -9238,7 +9456,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.push(format!("{data}.push({value})"));
                 let sift = block(&[
                     format!("let {parent} = ({at} - 1u64) / 2u64"),
-                    format!("if {} {{ break }}", self.heap_ge(&format!("{data}[{parent}]"), element, &shadow).ok_or("heap ordering")?),
+                    format!("if {} {{ break }}", self.heap_le(&shadow, element, &format!("{data}[{parent}]")).ok_or("heap ordering")?),
                     format!("{data}.swap({parent}, {at})"),
                     format!("{at} = {parent}"),
                 ]);
@@ -9249,35 +9467,41 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let top = self.unique_local(format!("baHeapTop{n}"));
                 let child = self.unique_local(format!("baHeapChild{n}"));
                 let len = self.unique_local(format!("baHeapRemaining{n}"));
-                let sift = block(&[
+                // pop uses sift_down_to_bottom rather than sift_down: the
+                // former tail element first descends behind the larger child
+                // without being compared, then sifts back up from the bottom.
+                // Comparison-equal but distinguishable elements depend on
+                // exactly this two-phase arrangement.
+                let descend = block(&[
                     format!("let {child} = {at} * 2u64 + 1u64"),
                     format!(
-                        "if {child} + 1u64 < {len} && {} {{ {child} += 1u64 }}",
-                        self.heap_ge(
-                            &format!("{data}[{child} + 1u64]"),
-                            element,
+                        "if {child} + 1u64 < {len} {{\n        if {} {{ {child} += 1u64 }}\n        {data}.swap({at}, {child})\n        {at} = {child}\n    }} else {{\n        if {child} == {len} - 1u64 {{ {data}.swap({at}, {child})\n            {at} = {child}\n        }}\n        break\n    }}",
+                        self.heap_le(
                             &format!("{data}[{child}]"),
+                            element,
+                            &format!("{data}[{child} + 1u64]"),
                         )
-                        .ok_or("heap ordering")?
+                        .ok_or("heap ordering")?,
                     ),
+                ]);
+                let parent = self.unique_local(format!("baHeapParent{n}"));
+                let ascend = block(&[
+                    format!("let {parent} = ({at} - 1u64) / 2u64"),
                     format!(
                         "if {} {{ break }}",
-                        self.heap_ge(
-                            &format!("{data}[{at}]"),
-                            element,
-                            &format!("{data}[{child}]"),
-                        )
-                        .ok_or("heap ordering")?
+                        self.heap_le(&format!("{data}[{at}]"), element, &format!("{data}[{parent}]"))
+                            .ok_or("heap ordering")?
                     ),
-                    format!("{data}.swap({at}, {child})"),
-                    format!("{at} = {child}"),
+                    format!("{data}.swap({parent}, {at})"),
+                    format!("{at} = {parent}"),
                 ]);
+                let sift = format!("while {at} < {len} / 2u64 {descend}\nwhile {at} > 0 {ascend}");
                 let pop = block(&[
                     format!("let {len} = {data}.len() - 1u64"),
                     format!("if {len} > 0 {{ {data}.swap(0u64, {len}) }}"),
                     format!("let {top} = {}", Self::pop_nonempty(&data)),
                     format!("let {at} = 0u64"),
-                    format!("while {at} < {len} / 2u64 {sift}"),
+                    sift,
                     format!("{output}.Some({top})"),
                 ]);
                 lines.push(format!("if {data}.len() == 0 {{ {output}.None }} else {pop}"));
@@ -10938,6 +11162,40 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.map_initialized_option(e, slot, init, arg);
         }
+        // Option::as_ref only lends its payload. When map immediately turns
+        // that loan into plain Copy data, read the owner directly instead of
+        // materializing an owned snapshot of the payload.
+        if name == "map"
+            && let E::MethodCall(_, source, [], _) = receiver.kind
+            && let Some(method) = self.check.type_dependent_def_id(receiver.hir_id)
+            && self.is_option_method(method)
+            && self.tcx.item_name(method).as_str() == "as_ref"
+            && self.plain_copy_data(output)
+            && !self.program.types.borrowed(output)
+            && let ty::Adt(source_option, source_args) =
+                self.check.expr_ty(source).peel_refs().kind()
+            && self.tcx.is_lang_item(source_option.did(), LangItem::Option)
+            && let ty::Adt(view_option, view_args) = self.check.expr_ty(receiver).kind()
+            && self.tcx.is_lang_item(view_option.did(), LangItem::Option)
+            && let ty::Ref(_, view_payload, hir::Mutability::Not) =
+                view_args.type_at(0).kind()
+            && !self.program.types.cloneable_data(source_args.type_at(0))
+            && self.tcx.erase_and_anonymize_regions(*view_payload)
+                == self
+                    .tcx
+                    .erase_and_anonymize_regions(source_args.type_at(0))
+        {
+            let n = e.hir_id.local_id.as_u32();
+            let payload = self.unique_local(format!("baPayload{n}"));
+            let mut lines = Vec::new();
+            let body = self.iterator_callback(arg, &[&payload], &mut lines)?;
+            let source = self.expr(source)?;
+            let output = self.ty(output)?;
+            lines.push(format!(
+                "match {source} {{ .Some({payload}) => {output}.Some({body}), .None => {output}.None }}"
+            ));
+            return Ok(block(&lines));
+        }
         let input_snapshot = self.composite_option_snapshot(ty)?;
         let output_snapshot = self.composite_option_snapshot(output)?;
         self.with_option_snapshot(input_snapshot || output_snapshot, |lower| {
@@ -11864,6 +12122,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             "match {cap} {{ .Ok({payload}) => {payload}, .Err({failed}) => {failure} }}"
         ));
         Ok(crate::lower::block(&lines))
+    }
+
+    fn mutable_slice_chunk_copy_target(
+        &self,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> Option<(crate::lower::MutableSliceChunk, Option<&'tcx Expr<'tcx>>)> {
+        let mut target = receiver;
+        while let E::Use(inner, _) | E::DropTemps(inner) | E::AddrOf(_, _, inner) = target.kind {
+            target = inner;
+        }
+        if let E::Index(base, index, _) = target.kind {
+            return self
+                .mutable_slice_chunk(base)
+                .map(|chunk| (chunk, Some(index)));
+        }
+        self.mutable_slice_chunk(target).map(|chunk| (chunk, None))
     }
 
     // `TrivialClone` is rustc's internal unsafe proof that cloning is a
@@ -13488,28 +13762,43 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if name == "copy_from_slice"
             && let [source_arg] = args
-            && let Some(chunk) = self.mutable_slice_chunk(receiver)
+            && let Some((chunk, range)) = self.mutable_slice_chunk_copy_target(receiver)
         {
             let n = e.hir_id.local_id.as_u32();
             let copied = self.unique_local(format!("baCopySliceSrc{n}"));
             let at = self.unique_local(format!("baCopySliceAt{n}"));
-            return Ok(block(&[
-                format!("let {copied} = {}", self.expr(source_arg)?),
-                format!("assert {copied}.len() == {}", chunk.width),
-                format!("let {at}: u64 = 0"),
-                format!(
-                    "while {at} < {} {}",
-                    chunk.width,
-                    block(&[
-                        format!(
-                            "{}[{} * {} + {at}] = {copied}[{at}]",
-                            chunk.source, chunk.at, chunk.width
-                        ),
-                        format!("{at} += 1"),
-                    ])
-                ),
-                "()".into(),
-            ]));
+            let mut lines = Vec::new();
+            let (start, end) = if let Some(index) = range {
+                if !self.partial_range(index) {
+                    return Err("copy_from_slice chunk range".into());
+                }
+                self.checked_edit_range_with_len(index, &mut lines, &chunk.width)?
+                    .ok_or("copy_from_slice chunk range")?
+            } else {
+                ("0u64".into(), chunk.width.clone())
+            };
+            let count = if start == "0u64" {
+                end.clone()
+            } else {
+                format!("({end} - {start})")
+            };
+            let offset = if start == "0u64" {
+                format!("{} * {} + {at}", chunk.at, chunk.width)
+            } else {
+                format!("{} * {} + ({start}) + {at}", chunk.at, chunk.width)
+            };
+            lines.push(format!("let {copied} = {}", self.expr(source_arg)?));
+            lines.push(format!("assert {copied}.len() == {count}"));
+            lines.push(format!("let {at}: u64 = 0"));
+            lines.push(format!(
+                "while {at} < {count} {}",
+                block(&[
+                    format!("{}[{offset}] = {copied}[{at}]", chunk.source),
+                    format!("{at} += 1"),
+                ])
+            ));
+            lines.push("()".into());
+            return Ok(block(&lines));
         }
         if matches!(name, "push" | "push_back" | "push_front" | "insert")
             && !id.is_local()
@@ -14182,6 +14471,77 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mut item = binder.clone();
             let mut steps = Vec::new();
             let mut setup = pre;
+            // Extend consumes the whole flattened iterator. When every callback
+            // result is an owned fixed array, indexed eager traversal preserves
+            // the exact order: callback once per outer item, then its elements
+            // before the next outer item is polled.
+            if let E::MethodCall(_, outer, [f], _) = source_arg.kind
+                && self.iterator_method(source_arg, "flat_map")
+            {
+                let inner_output = match *self.check.expr_ty(f).kind() {
+                    ty::Closure(_, parts) => parts.as_closure().sig().skip_binder().output(),
+                    ty::FnDef(id, _)
+                        if matches!(f.kind, E::Path(_))
+                            && (id.is_local()
+                                || self.program.types.imported_functions.contains(&id)) =>
+                    {
+                        normalized_signature(self.tcx, Key::original(id))?.output()
+                    }
+                    _ => return Err("flat_map extend callback".into()),
+                };
+                let ty::Array(inner_element, inner_len) = inner_output.kind() else {
+                    return Err("flat_map extend output".into());
+                };
+                let Some(width) = crate::types::array_len(tcx, *inner_len) else {
+                    return Err("flat_map extend width".into());
+                };
+                let env = ty::TypingEnv::post_analysis(tcx, self.id);
+                let erased = |ty| tcx.erase_and_anonymize_regions(ty);
+                let borrowed = inner_element.walk().any(|arg| {
+                    arg.as_region().is_some()
+                        || arg.as_type().is_some_and(|ty| ty.is_ref())
+                });
+                if width == 0
+                    || width > 64
+                    || erased(*inner_element) != erased(element)
+                    || borrowed
+                    || !tcx.type_is_copy_modulo_regions(env, *inner_element)
+                {
+                    return Err("flat_map extend item".into());
+                }
+                let n = e.hir_id.local_id.as_u32();
+                let binder = self.unique_local(format!("baItem{n}"));
+                let mut item = binder.clone();
+                let mut steps = Vec::new();
+                let (source, _) =
+                    self.pipeline(outer, false, &mut setup, &mut steps, &mut item)?;
+                self.seal_positions(&source, &mut steps);
+                let element_blood = self.ty(element)?;
+                let inner = self.unique_local(format!("baFlatArray{n}"));
+                let inner_at = self.unique_local(format!("baFlatArrayAt{n}"));
+                let inner_item = self.unique_local(format!("baFlatArrayItem{n}"));
+                let produced = self.iterator_callback(f, &[&item], &mut setup)?;
+                steps.push(format!("let {inner}: [{element_blood}; {width}] = {produced}"));
+                let copied_item = if matches!(inner_element.kind(), ty::Param(_)) {
+                    let copy = tcx.lang_items().copy_trait().ok_or("Copy trait")?;
+                    self.propagated_refs
+                        .borrow_mut()
+                        .push(ty::TraitRef::new(tcx, copy, [*inner_element]));
+                    let witness = crate::types::trait_name(tcx, copy);
+                    format!("{witness}.copy_value({inner_item})")
+                } else {
+                    inner_item.clone()
+                };
+                steps.push(format!(
+                    "for {inner_at} in 0..{width} {}",
+                    block(&[
+                        format!("let {inner_item} = {inner}[{inner_at}]"),
+                        format!("{place}.push({copied_item})"),
+                    ])
+                ));
+                setup.push(format!("for {binder} in {source} {}", block(&steps)));
+                return Ok(block(&setup));
+            }
             // The opaque witness only admits iterators with the standard
             // adapter and size_hint behavior. Push each owned mapper result
             // before polling again, including when the mapper has effects.

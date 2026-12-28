@@ -191,10 +191,53 @@ fn main() {
 '''
 
 
+ESCAPE_ORACLE = r'''
+use serde_json::{OracleRead, OracleStrRead};
+
+fn main() {
+    let mut rows = Vec::new();
+    for (input, steps) in [
+        ("0041", 1), ("00e9", 1), ("4e2d", 1), ("0000", 1), ("ffff", 1), ("abcd", 1),
+        ("12", 1), ("zzzz", 1), ("004g", 1), ("", 1), ("000", 1),
+        ("00410042", 2), ("0041zzzz", 2), ("é041", 1), ("0041é041", 2), ("éééé", 1),
+    ] {
+        let mut reader = OracleStrRead::new(input);
+        let mut body = format!("let reader = read__StrRead__a__new({input:?})\n");
+        for i in 0..steps {
+            let result = reader.decode_hex_escape();
+            let position = reader.peek_position();
+            let arms = match result {
+                Ok(value) => format!(
+                    ".Ok(v) => {{ assert v == {value}u16 }}, .Err(e) => {{ assert false }}"
+                ),
+                Err(error) => format!(
+                    ".Ok(v) => {{ assert false }}, .Err(e) => {{\n\
+                    assert error__Error_line(e.value) == {}u64\n\
+                    assert error__Error_column(e.value) == {}u64\n}}",
+                    error.line(), error.column()
+                ),
+            };
+            body.push_str(&format!(
+                "match (try read__StrRead__a__decode_hex_escape(mut reader)) {{ {arms} }}\n\
+                 assert read__StrRead__a__byte_offset(reader) == {}u64\n\
+                 let pos{i} = read__StrRead__a__peek_position(reader)\n\
+                 assert pos{i}.line == {}u64\nassert pos{i}.column == {}u64\n",
+                reader.byte_offset(), position.line, position.column
+            ));
+        }
+        rows.push(serde_json::json!({
+            "symbol": "read__StrRead__a__decode_hex_escape", "kind": "state", "body": body
+        }));
+    }
+    println!("{}", serde_json::to_string(&rows).unwrap());
+}
+'''
+
+
 @unittest.skipUnless((JSON / "Cargo.toml").is_file() and shutil.which("blood"),
                      "requires pinned serde_json and native Blood")
 class JsonNumberCoverage(unittest.TestCase):
-    def coverage(self, root, source, probe):
+    def coverage(self, root, source, probe, *, expose_reader=False):
         port = root / "port"
         env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
         subprocess.run(
@@ -202,11 +245,18 @@ class JsonNumberCoverage(unittest.TestCase):
              JSON / "Cargo.toml", port], check=True, stdout=subprocess.PIPE,
         )
         # Trusted oracle crate linked against the pinned serde_json.
+        dependency = JSON.resolve()
+        if expose_reader:
+            dependency = root / "json"
+            shutil.copytree(JSON, dependency, ignore=shutil.ignore_patterns(".git", "target"))
+            with (dependency / "src/lib.rs").open("a") as lib:
+                lib.write("\n#[doc(hidden)]\npub use crate::read::{Read as OracleRead, "
+                          "StrRead as OracleStrRead};\n")
         oracle = root / "oracle"
         (oracle / "src").mkdir(parents=True)
         (oracle / "Cargo.toml").write_text(
             "[package]\nname = \"oracle\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
-            f"[dependencies]\nserde_json = {{ path = {json.dumps(str(JSON))} }}\n"
+            f"[dependencies]\nserde_json = {{ path = {json.dumps(str(dependency))} }}\n"
             "[workspace]\n"
         )
         (oracle / "src/main.rs").write_text(source)
@@ -234,6 +284,15 @@ class JsonNumberCoverage(unittest.TestCase):
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("unknown or blocked", bad.stderr + bad.stdout)
         return rows, report
+
+    def test_unicode_escape_coverage(self):
+        symbol = "read__StrRead__a__decode_hex_escape"
+        with tempfile.TemporaryDirectory() as tmp:
+            rows, report = self.coverage(Path(tmp), ESCAPE_ORACLE, symbol, expose_reader=True)
+        self.assertEqual(len(rows), 16)
+        body = report["bodies"][symbol]
+        self.assertEqual(len(body["comparisons"]), 16)
+        self.assertEqual(set(body["reached_by"]), set(body["comparisons"]))
 
     def test_parse_number_coverage(self):
         with tempfile.TemporaryDirectory() as tmp:

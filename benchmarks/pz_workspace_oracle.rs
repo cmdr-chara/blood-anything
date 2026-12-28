@@ -267,9 +267,17 @@ fn table_sizes(error_wrapper: &str) -> String {
 fn presets() -> String {
     let presets = DevicePresetsRef::default();
     let alias = presets.clone();
-    let mut test = String::from("namespace ba_pz_inventory\ntest \"preset read\" {\n");
+    let list = presets.list();
+    let mut test = format!(
+        "namespace ba_pz_inventory\ntest \"preset alias\" {{\n    let slot: Option<DevicePresetsView> = .Some(DevicePresetsView {{ max_presets: {} }})\n",
+        presets.max_presets()
+    );
     for (i, n) in [-155, -1, 0, 1, 10, 42, i32::MAX].into_iter().enumerate() {
         alias.set_max_presets(n);
+        assert!(Rc::ptr_eq(alias.owner(), presets.owner()));
+        assert!(Rc::ptr_eq(&list, &presets.list()));
+        writeln!(test, "    device__DevicePresetsRef_set_max_presets(mut slot, {n}i32)").unwrap();
+        writeln!(test, "    assert device__DevicePresetsRef_max_presets(slot) == {}", presets.max_presets()).unwrap();
         let value = alias.owner().try_borrow().unwrap().max_presets;
         writeln!(
             test,
@@ -285,6 +293,76 @@ fn presets() -> String {
         .unwrap();
     }
     test + "}\n"
+}
+
+fn grapple_loans(output: &Path) -> std::io::Result<String> {
+    use pz_characters::{CharacterKind, GameCharacter};
+    use pz_scripts::ScriptManager;
+
+    fn option(text: Option<&str>) -> String {
+        text.map_or_else(|| ".None".into(), |s| format!(".Some({s:?})"))
+    }
+
+    let modules = pz_fall_proof::workspace_modules(output)?;
+    let view = pz_fall_proof::initial_value(&modules, "ba_pz_characters", "GameCharacterView");
+    let scripts = ScriptManager::new();
+    let target = GameCharacter::<u32>::new(&scripts, CharacterKind::Zombie);
+    let mut tests = String::from("namespace ba_pz_characters\n");
+    let api = "character__GameCharacter_I__";
+    for (i, (active, text)) in [(false, None), (false, Some("ok")), (true, None), (true, Some("水è"))]
+        .into_iter()
+        .enumerate()
+    {
+        let player = GameCharacter::new(&scripts, CharacterKind::Player);
+        if active {
+            player.set_grappling_target(Some(&target), text);
+        } else {
+            player.reset_grapple_state_to_default(text);
+        }
+        let link = if active { ".Some(())" } else { ".None" };
+        let shared = option(player.shared_grapple_type().as_deref());
+        let result = option(player.grapple_result().as_deref());
+        writeln!(tests, "test \"local grapple guard {i}\" {{
+    let c = {view}
+    c.kind = CharacterKind.Player
+    c.grapple = .Some(GrappleStateView {{
+        kind: .Player, do_grapple: false, picking_up: false, putting_down: false,
+        continuing: {active}, being_grappled: false, grappling: {active},
+        grappled_by: .None, target: {link}, shared_type: {shared}, anim_node: \"\",
+        time: 0.0, fraction: 0.0, result: {result}, offset_forward: 0.0,
+        offset_behaviour: \"NONE\", deferred_offset: (0.0f32, 0.0f32, 0.0f32)
+    }})").unwrap();
+        for (start, keep) in [(true, false), (false, true), (true, true), (false, false)] {
+            player.set_do_grapple(start);
+            player.set_do_continue_grapple(keep);
+            assert_eq!(player.is_grappling_target(Some(&target)), active);
+            writeln!(tests, "    {api}set_do_grapple<u32>(mut c.grapple, {start})").unwrap();
+            writeln!(tests, "    {api}set_do_continue_grapple<u32>(mut c.grapple, {keep})").unwrap();
+            for (name, expected) in [
+                ("is_do_grapple", player.is_do_grapple()),
+                ("is_do_hand_to_hand_attack", player.is_do_hand_to_hand_attack()),
+                ("is_do_continue_grapple", player.is_do_continue_grapple()),
+                ("is_putting_down_body", player.is_putting_down_body()),
+                ("is_grappling", player.is_grappling()),
+            ] {
+                writeln!(tests, "    assert {api}{name}<u32>(c) == {expected}").unwrap();
+            }
+            writeln!(tests, "    assert match c.grapple {{ .Some(s) => s.target.is_some() == {active}, .None => false }}").unwrap();
+        }
+        tests.push_str("    let slot = c.grapple\n");
+        for (name, value) in [("shared_grapple_type", player.shared_grapple_type()),
+                              ("grapple_result", player.grapple_result())] {
+            let check = match value {
+                Some(s) => format!(".Some(t) => t == {s:?}, .None => false"),
+                None => ".None => true, .Some(_) => false".into(),
+            };
+            writeln!(tests, "    assert match {api}{name}<u32>(slot) {{ {check} }}").unwrap();
+        }
+        writeln!(tests, "    assert {api}shared_grapple_anim_node<u32>(slot) == {:?}", player.shared_grapple_anim_node()).unwrap();
+        writeln!(tests, "    assert {api}grapple_offset_behaviour<u32>(slot) == {:?}", player.grapple_offset_behaviour()).unwrap();
+        tests.push_str("}\n");
+    }
+    Ok(tests)
 }
 
 fn camera() -> String {
@@ -4878,6 +4956,7 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("summaries_test.blood"), summaries)?;
     std::fs::write(output.join("retired_test.blood"), retired_states())?;
     std::fs::write(output.join("presets_test.blood"), presets())?;
+    std::fs::write(output.join("grapple_loans_test.blood"), grapple_loans(output)?)?;
     std::fs::write(output.join("wire_test.blood"), writers())?;
     std::fs::write(output.join("hud_test.blood"), camera())
 }

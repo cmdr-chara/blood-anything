@@ -179,6 +179,18 @@ impl<'tcx> Types<'tcx> {
         if !local_path(receiver, binding) {
             return None;
         }
+        let payload = self.rc_guard_payload(check, guard, rc, method)?;
+        Some((receiver, payload))
+    }
+
+    pub(super) fn rc_guard_payload(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        guard: &'tcx hir::Expr<'tcx>,
+        rc: ty::Ty<'tcx>,
+        method: &str,
+    ) -> Option<ty::Ty<'tcx>> {
+        let tcx = self.tcx;
         let ty::Adt(cell, args) = *self.rc_target(rc)?.kind() else {
             return None;
         };
@@ -197,6 +209,6 @@ impl<'tcx> Types<'tcx> {
         {
             return None;
         }
-        Some((receiver, args.type_at(0)))
+        Some(args.type_at(0))
     }
 }

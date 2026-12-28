@@ -189,6 +189,142 @@ test "right operand conflict" {
         self.assertIn("passed=0 failed=5", output, output)
         self.assertIn("assertion_failed", output, output)
 
+    def test_local_guard_and_alias_writeback(self):
+        source = """
+#![allow(dead_code)]
+use std::{cell::RefCell, rc::Rc};
+struct State { ready: bool, prior: bool, value: i32, hidden: Rc<u8> }
+type Shared = Rc<RefCell<State>>;
+struct Control<T> { state: Shared, marker: T }
+impl<T> Control<T> {
+    fn update(&self, value: i32, ready: bool) {
+        let mut row = self.state.borrow_mut();
+        let old = row.ready;
+        row.ready = ready;
+        if old && !ready {
+            row.prior = true;
+        }
+        row.value = value;
+    }
+}
+fn read(s: &Shared) -> bool {
+    let row = s.borrow();
+    row.prior || row.ready
+}
+fn mark(s: &Shared) { s.borrow_mut().ready = true; }
+fn caller(s: &Control<u8>) { s.update(9, true); }
+"""
+        todos = self.translate(source)
+        for name in ("Control_T__update", "read", "mark"):
+            self.assertIsNone(todos[name], name)
+        # A call inside Blood has no host guard to supply.
+        self.assertIn("unrepresented borrowed call argument", todos["caller"])
+        oracle = self.root / "loan.rs"
+        oracle.write_text(source + r"""
+fn main() {
+    let hidden = Rc::new(7);
+    let s = Rc::new(RefCell::new(State {
+        ready: false, prior: false, value: 5, hidden: hidden.clone()
+    }));
+    let alias = Control { state: s.clone(), marker: 0u8 };
+    println!("namespace baport\ntest \"one live allocation\" {{");
+    println!("    let s: Option<StateView> = .Some(StateView {{ ready: false, prior: false, value: 5 }})");
+    println!("    let concrete = s.clone()");
+    for (value, ready) in [(4, false), (-7, true), (11, false), (0, true)] {
+        alias.update(value, ready);
+        let guard = s.try_borrow().unwrap();
+        assert!(Rc::ptr_eq(&hidden, &guard.hidden));
+        assert!(Rc::ptr_eq(&s, &alias.state));
+        println!("    Control_T__update<u8>(mut s, {value}, {ready})");
+        println!("    Control_T__update__u8(mut concrete, {value}, {ready})");
+        for slot in ["s", "concrete"] {
+            println!("    assert match {slot} {{ .Some(t) => t.value == {} && t.ready == {} && t.prior == {}, .None => false }}",
+                     guard.value, guard.ready, guard.prior);
+        }
+        println!("    assert read(s) == {}", read(&s));
+    }
+    mark(&s);
+    println!("    mark(mut s)\n    assert read(s) == {}\n}}", read(&s));
+    std::panic::set_hook(Box::new(|_| {}));
+    let reader = alias.state.borrow();
+    assert!(s.try_borrow_mut().is_err());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| alias.update(9, false))).is_err());
+    assert_eq!(reader.value, 0);
+    drop(reader);
+    let writer = s.borrow_mut();
+    assert!(alias.state.try_borrow().is_err());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&alias.state))).is_err());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mark(&s))).is_err());
+    drop(writer);
+    assert_eq!(Rc::strong_count(&s), 2);
+}
+""")
+        binary = self.root / ("oracle.exe" if sys.platform == "win32" else "oracle")
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", binary], check=True)
+        path = self.port / "loan_test.blood"
+        path.write_text(subprocess.check_output([binary], text=True))
+        native = ["blood", "test", "--engine", "native", "--db"]
+        subprocess.run([*native, self.root / "loan.db"], cwd=self.port, check=True)
+        path.write_text("""namespace baport
+test "reader blocks update" {
+    let s: Option<StateView> = .None
+    Control_T__update<u8>(mut s, 9, false)
+}
+test "writer blocks read" {
+    let s: Option<StateView> = .None
+    let ignored = read(s)
+}
+test "writer blocks write" {
+    let s: Option<StateView> = .None
+    mark(mut s)
+}
+""")
+        result = subprocess.run([*native, self.root / "conflicts.db"], cwd=self.port,
+                                capture_output=True, text=True)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("passed=0 failed=3", output, output)
+        self.assertIn("assertion_failed", output, output)
+
+    def test_reject_unproven_local_guards(self):
+        todos = self.translate("""
+#![allow(dead_code)]
+use std::{cell::RefCell, rc::Rc};
+struct State { ready: bool, name: String }
+type Slot = Rc<RefCell<State>>;
+fn observe(_: bool) -> bool { panic!("side effect") }
+fn before(s: &Slot) { s.borrow_mut().ready = observe(true); }
+fn after(s: &Slot) { let mut g = s.borrow_mut(); g.ready = false; observe(true); }
+fn early(s: &Slot) { let mut g = s.borrow_mut(); if g.ready { return; } g.ready = true; }
+fn reenter(s: &Slot) { let mut g = s.borrow_mut(); g.ready = s.borrow().ready; }
+fn leak(s: &Slot) { let mut g = s.borrow_mut(); g.ready = true; std::mem::forget(g); }
+fn retry(s: &Slot) { let mut g = s.try_borrow_mut().unwrap(); g.ready = true; }
+fn other(s: &Slot, t: &Slot) { let mut g = s.borrow_mut(); g.ready = t.borrow().ready; }
+fn twice(s: &Slot) { s.borrow_mut().ready = true; s.borrow_mut().ready = false; }
+struct Two { a: Slot, b: Slot }
+fn ambiguous(s: &Two) { s.a.borrow_mut().ready = true; }
+struct Indirect(State);
+impl std::ops::Deref for Indirect {
+    type Target = State;
+    fn deref(&self) -> &State { panic!("custom") }
+}
+fn indirect(s: &Rc<RefCell<Indirect>>) -> bool { let g = s.borrow(); g.ready }
+mod fake {
+    use super::{Slot, State};
+    trait Fake { fn borrow_mut(&self) -> State; }
+    impl Fake for Slot { fn borrow_mut(&self) -> State { panic!("custom") } }
+    fn impostor(s: &Slot) { s.borrow_mut().ready = true; }
+}
+struct Custom;
+impl Clone for Custom { fn clone(&self) -> Self { panic!("clone") } }
+struct Data { val: Option<Custom> }
+struct Owner { inner: Rc<RefCell<Data>>, n: i32 }
+fn custom_clone(s: &Owner) -> Option<Custom> { s.inner.borrow().val.clone() }
+""")
+        for name in ("before", "after", "early", "reenter", "leak", "retry", "other", "twice",
+                     "ambiguous", "indirect", "impostor", "custom_clone"):
+            self.assertTrue(todos[name], name)
+
     def test_reject_overflowing_snapshot_literals(self):
         todos = self.translate(SOURCE + """
 #[allow(overflowing_literals, unused_comparisons)]

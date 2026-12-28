@@ -27,9 +27,9 @@ Blood 0.0.25 passed 52 tooling tests and matched 0.0.23 on 32 recorded inputs an
 
 ## Cargo workspace translation
 
-Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.23, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 13,381 checked bodies out of 29,796 (44.91%) across 49 libraries and one binary. The remaining 16,415 bodies have TODOs. The checked subset includes 1,144 of 1,560 bodies in `pz-core` (73.21%) and 798 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
+Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.23, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 13,414 checked bodies out of 29,796 (45.02%) across 49 libraries and one binary. The remaining 16,382 bodies have TODOs. The checked subset includes 1,144 of 1,560 bodies in `pz-core` (73.21%) and 818 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
 
-The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. In the current run, all 1,358 native Blood tests passed. The fixtures contain 24,231 assertions, including direct calls to generic `GameCharacter<I>` getters, chat settings, table operations, radial menu angles and serialization. In a separate run, all 22 infallible getters tested with conflicting borrows trapped as expected.
+The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. In the current run, all 1,362 native Blood tests passed. The fixtures contain 24,350 assertions, including direct calls to generic `GameCharacter<I>` getters, chat settings, table operations, radial menu angles and serialization. In a separate run, all 22 infallible getters tested with conflicting borrows trapped as expected.
 
 ~~~sh
 git clone https://github.com/H4ZM47/pz-rs.git ../pz-rs
@@ -77,7 +77,7 @@ The [cone-twist tests](../benchmarks/pz_bullet_cone.rs) compare rotation, twist 
 
 Local closures accept the standard shared coercions from `String` to `str` and from `Vec<T>` to `[T]` for elements that can be copied without observable clone effects. The [closure tests](../tests/test_closure_snapshot_args.py) check argument order, repeated borrows and mutations between calls. The [byte tests](../tests/test_string_into_bytes.py) compare the UTF-8 bytes returned by `String::into_bytes` and subsequent edits with Rust. These changes enable the erosion formatter, four crafting input methods and `synch_with_outfit`.
 
-The [workspace oracle](../benchmarks/pz_workspace_oracle.rs) generates 1,244 of the 1,358 native tests for the linked package, with 23,345 assertions. The [geometry tests](../benchmarks/pz_clipper_proof.rs) compare the order of equal keys in both generic sort implementations, seven triangle scans and all eight vertices of a polygon intersection. The fixture calls the translated sweep steps and `build_path64` directly because `execute_internal` is still blocked.
+The [workspace oracle](../benchmarks/pz_workspace_oracle.rs) generates 1,248 of the 1,362 native tests for the linked package, with 23,464 assertions. The [geometry tests](../benchmarks/pz_clipper_proof.rs) compare the order of equal keys in both generic sort implementations, seven triangle scans and all eight vertices of a polygon intersection. The fixture calls the translated sweep steps and `build_path64` directly because `execute_internal` is still blocked.
 
 The shared `Option` iterator fixtures compare 35 cases with Rust. The [hearing tests](../benchmarks/pz_hearing.rs) exercise both simulation wrappers and the distance check. The [lighting tests](../benchmarks/pz_lighting_levels.rs) check all 64 cells per level, the order of released IDs and eight player configurations. The [zone and contact tests](../benchmarks/pz_zone_contacts.rs) check traversal order with prefilled outputs. The [vehicle tests](../benchmarks/pz_vehicle_chunks.rs) cover server and player maps, missing chunks and negative coordinates.
 
@@ -237,11 +237,40 @@ For a checked getter, supply a fresh snapshot from Rust for each call. A collect
 
 The driver translates three JHashMap constructors and four record defaults. Direct Rust comparisons cover the generic constructors, four specializations, the stored hash functions and the initial state of Sounds, Container, Fitness and PlayerFields in 281 assertions. The generic `with_hasher` requires `V: Copy` in Blood.
 
-Workspace translation took 197.83 seconds and native testing took 8.60 seconds. Compared with `ae78f72`, the workspace retained all 13,038 earlier bodies and added 343. The workspace emits 406 implementation declarations, including a Clone implementation for Fuse in `pz-popman`. The unused auxiliary type `Fuse<I>` and its empty `Clone` implementation disappeared from `pz-bullet` when the driver began lowering shared option iterators directly. The 64 changed receiver types now use complete records because the translator represents their ordered sets. They affect 27 methods on `LightingSession`, 18 on `LightingState`, 18 on `WorldLighting` and one on `PendingRender`. The translator added 343 bodies, including Clipper polygon operations, floating-point formatting, quaternion operations, vehicle suspension updates, collision manifold traversal, hearing range checks, lighting updates, zone selection, digit escape replacement, controller input, camera offsets, font measurements, file paths, pathfinder chunk initialization, XML entity decoding, script exception messages, control message decoding, action events, controller mapping reads, mod source detection and save names, audio GUID parsing, map header creation, spawn coordinate parsing, case-insensitive language lookup, font parsing, placeholder extraction, JSON object and array parsing, debug log configuration, animation events, zone construction and native request decoding. It emitted 265 of 278 requested instances. `GameItemEnv::new` passed separate Rust comparisons with and without item assets. Separate Rust comparisons cover 23 packet encodings and 28 cases for mannequin properties and skin names. Separate fixtures call the generic `channel_bits` directly with 11 sequences and compare `set_body_parts_last_state` with Rust for seven destination lengths. Rust fixtures check request map membership after additions, replacement and cancellation, and Java timestamps at second, millisecond, microsecond and nanosecond precision. Eighteen separate tests call both private map priority methods twice, checking duplicate names, missing directories and cyclic dependencies. Rust fixtures compare both square lookups, projected building lists through dynamic dispatch, spawn point reuse after clearing and cloned names after writes through an alias. Separate module tests compare 56 SQLite partitions, three direct calls to `merge_by<str>`, nine triangulations and seven mesh remapping cases with Rust. Four alarm scenarios compare the state and seven effect flags after each update. Log timestamps cover nine years including both `i64` extremes. Account timestamps cover a missing login, year 1, year 42, a leap day and the last second of year 9999. Other tests drain and reuse thread-local queues, distinguish the three states of `Option<Option<T>>` and compare float bits for water splashes, depth buffers and layered noise. The MT19937 test checks the output, cursor and four array entries after 1, 623, 624, 625 and 10,000 draws. It restores the 624-element array into a second generator with `copy_from_slice` and compares the next three draws across the wrap boundary. The translator requires matching fixed array lengths and scalar elements.
+Workspace translation took 285.18 seconds and native testing took 20.80 seconds. Compared with `ae78f72`, the workspace retained all 13,038 earlier bodies and added 376. The workspace emits 406 implementation declarations, including a Clone implementation for Fuse in `pz-popman`. The unused auxiliary type `Fuse<I>` and its empty `Clone` implementation disappeared from `pz-bullet` when the driver began lowering shared option iterators directly. The 64 changed receiver types now use complete records because the translator represents their ordered sets. They affect 27 methods on `LightingSession`, 18 on `LightingState`, 18 on `WorldLighting` and one on `PendingRender`. The translator added 376 bodies, including Clipper polygon operations, floating-point formatting, quaternion operations, vehicle suspension updates, collision manifold traversal, hearing range checks, lighting updates, zone selection, digit escape replacement, controller input, camera offsets, font measurements, file paths, pathfinder chunk initialization, XML entity decoding, script exception messages, control message decoding, action events, controller mapping reads, mod source detection and save names, audio GUID parsing, map header creation, spawn coordinate parsing, case-insensitive language lookup, font parsing, placeholder extraction, JSON object and array parsing, debug log configuration, animation events, zone construction and native request decoding. It emitted 265 of 278 requested instances. `GameItemEnv::new` passed separate Rust comparisons with and without item assets. Separate Rust comparisons cover 23 packet encodings and 28 cases for mannequin properties and skin names. Separate fixtures call the generic `channel_bits` directly with 11 sequences and compare `set_body_parts_last_state` with Rust for seven destination lengths. Rust fixtures check request map membership after additions, replacement and cancellation, and Java timestamps at second, millisecond, microsecond and nanosecond precision. Eighteen separate tests call both private map priority methods twice, checking duplicate names, missing directories and cyclic dependencies. Rust fixtures compare both square lookups, projected building lists through dynamic dispatch, spawn point reuse after clearing and cloned names after writes through an alias. Separate module tests compare 56 SQLite partitions, three direct calls to `merge_by<str>`, nine triangulations and seven mesh remapping cases with Rust. Four alarm scenarios compare the state and seven effect flags after each update. Log timestamps cover nine years including both `i64` extremes. Account timestamps cover a missing login, year 1, year 42, a leap day and the last second of year 9999. Other tests drain and reuse thread-local queues, distinguish the three states of `Option<Option<T>>` and compare float bits for water splashes, depth buffers and layered noise. The MT19937 test checks the output, cursor and four array entries after 1, 623, 624, 625 and 10,000 draws. It restores the 624-element array into a second generator with `copy_from_slice` and compares the next three draws across the wrap boundary. The translator requires matching fixed array lengths and scalar elements.
 
 The registry tests exercise thread-local maps cleared after loading Lua data. The service for each key delegates the borrow and collection operation to the host. A separate test updates one pose while two poses share an immutable skeleton.
 
 The local graph tests construct `Rc<RefCell<T>>` inside the translated function. They check shared writes, conflicting borrows, weak upgrades, guard lifetimes and slot reuse for scalar and simple `Copy` payloads. Run `python3 -m unittest discover -s tests -p 'test_rc*.py'` for those cases and the input boundary tests.
+
+### Additional Rust comparisons
+
+For the six grapple methods and the preset setter, the Rust host holds one `RefCell` guard for the full call. It passes `None` on a borrow conflict and writes changed fields back through the same guard before releasing it. The [preset bridge](../benchmarks/pz_presets_host.sh) checks eight writes, object identity, two conflicts and recovery. Run `BLOOD_NO_VERDICT_CACHE=1 sh benchmarks/pz_presets_host.sh ../pz-rs pz-port`. Multiple guards, reentrant calls and early exits remain TODOs.
+
+The [array oracle](../benchmarks/pz_array_patterns.rs) checks polygon vertices, camera occlusion and map tiles in 22 tests with 124 assertions. Build it as a Rust binary with path dependencies on `pz-iso-render`, `pz-render`, `pz-world3d` and `pz-worldmap` from the pinned workspace. Pass the port directory and a ZIP containing a single `pyramid.txt` with these two lines.
+
+~~~text
+bounds=-300 -128 540 650
+imageSize=840 778
+~~~
+
+The [BooleanGrid oracle](../benchmarks/pz_boolean_grid.rs) runs as a Rust binary with the pinned `pz-render` dependency. Write stdout to `pz-port/grid_test.blood`. It compares 1,512 results across 27 tests, including widths around 32 and 64, invalid coordinates, fill and clear operations.
+
+The following packages use separate checkouts and inventories. Translate each unmodified checkout before adding the Rust oracle to a scratch copy. Use `translate --rustc --workspace` on the root manifest for Chess TUI and ripgrep, and `translate --rustc` on the engine manifest for OpenFoot Manager.
+
+| Source | Checked bodies | Native tests | Rust comparisons |
+| --- | ---: | ---: | ---: |
+| [Chess TUI](https://github.com/thomas-mauran/chess-tui/tree/cf5da9050939de8a52e944492b8cf9c239a3a392) | 144/511 | 66 | 4,126 |
+| [ripgrep](https://github.com/BurntSushi/ripgrep/tree/af60c2de9d85e7f3d81c78601669468cf02dabab) | 1,193/2,095 | 3 | 12 |
+| [OpenFoot Manager engine](https://github.com/openfootmanager/openfootmanager/tree/5ad9039343f7256bc44d160cffece45d920927c1/src-tauri/crates/engine) | 134/210 | 6 | 72 |
+| [OpenFoot Manager domain](https://github.com/openfootmanager/openfootmanager/tree/5ad9039343f7256bc44d160cffece45d920927c1/src-tauri/crates/domain) | 118/168 | 4 | 84 |
+
+- Copy the [Chess TUI example](../benchmarks/chess_tui_observations.rs) into `examples/` and redirect `cargo run --quiet --example chess_tui_observations` to `chess_test.blood` in the translated package. It checks all 4,096 pairs of squares and 30 character and notation cases.
+- Append the [ripgrep oracle](../benchmarks/ripgrep_observations.rs) to `crates/ignore/src/dir.rs` and run `cargo test -p ignore --lib compare_matches`. Set `BA_OBSERVATIONS` to the absolute path of `selection_test.blood` in the port. Each variant exercises three generic predicates and the specialized `is_ignore`.
+- Append the [engine oracle](../benchmarks/openfoot_observations.rs) to `src/live_match/observation.rs` in the engine crate and run `cargo test --lib compare_touchline` there. Set `BA_OBSERVATIONS` to the absolute path of `stock_test.blood` in the port. It checks the coach's decisions at six experience levels and twelve match minutes.
+- Run `BA_OPENFOOTMANAGER_CHECKOUT=/path/to/openfootmanager python3 -m unittest discover -s tests -p test_openfootmanager_domain.py` to translate the domain crate and check dates, competitions, enum equality and the generic player movement constructor.
+
+From each port, run `blood check --json --all-errors --db .check-db` followed by `BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --db .native-db` with the generated test filename. Use fresh databases and verify that picked, executed and passed counts match the table.
 
 ### pz-joml
 
@@ -260,23 +289,23 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 75.40% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,646 bodies (24.60%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 75.58% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,634 bodies (24.42%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
 All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,600 native Blood tests with Clang 19. Separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
 | Library | Active bodies | Generated | Blocked | Generated share | Native tests passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 1,104 | 233 | 82.57% | 486 |
+| Rust | 1,337 | 1,105 | 232 | 82.65% | 486 |
 | imageproc | 504 | 299 | 205 | 59.33% | 93 |
-| itertools | 914 | 604 | 310 | 66.08% | 61 |
+| itertools | 914 | 611 | 303 | 66.85% | 61 |
 | itoa | 26 | 26 | 0 | 100% | 304 |
 | ryu | 40 | 40 | 0 | 100% | 66 |
 | regex | 311 | 208 | 103 | 66.88% | 73 |
 | log | 81 | 81 | 0 | 100% | 26 |
 | json | 1,009 | 875 | 134 | 86.72% | 621 |
-| image | 1,441 | 780 | 661 | 54.13% | 228 |
+| image | 1,441 | 784 | 657 | 54.41% | 228 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **5,046** | **1,646** | **75.40%** | **2,600** |
+| **Total** | **6,692** | **5,058** | **1,634** | **75.58%** | **2,600** |
 
 The [polyline test](../tests/test_noncopy_slice_views.py) checks recursive calls with temporary slices of non-Copy points. [String extension](../tests/test_string_extend_chars.py) appends Unicode scalars from owned and shared iterators.
 
@@ -370,7 +399,7 @@ Compared with `d647d19`, the earlier change added 21 library bodies and 18 works
 
 The earlier array change added 13 bodies in `itertools`, `BasicBloomFilter::default` in TheAlgorithms and three byte readers in the workspace. All previous signatures and 1,419 implementation declarations are preserved. Direct Rust comparisons cover 14 filter capacities, 252 array operations and 168 calls to byte readers, including truncated inputs and the final cursor position. The `next` methods of `array_windows` and `circular_array_windows` remain TODOs.
 
-The ten translations took 146.93 seconds in sequence. Native tests took 37.42 seconds with fresh databases. The Python suite ran concurrently and translation times include waits for Cargo locks. Compared with `ae78f72`, the driver added 349 library bodies. It retained all 4,697 previous bodies with six signature changes listed above, 1,016 implementation declarations and 521 specializations.
+The ten translations took 124.75 seconds in sequence during the Python suite. Native tests took 68.84 seconds with fresh databases. Compared with `ae78f72`, the driver added 361 library bodies. It retained all 4,697 previous bodies with six signature changes listed above, 1,016 implementation declarations and 521 specializations.
 
 The driver translates integer durations in seconds, milliseconds, microseconds and nanoseconds. The [duration tests](../tests/test_duration_constructors.py) compare the generic body, its concrete specialization, a caller and a side effect with Rust. Eight inputs exercise the conversion from `image::Delay` to `Duration` and the driver now emits `Into<BaDuration>` for `Delay`.
 
@@ -631,6 +660,18 @@ EOF
 for name in itertools imageproc image regex Rust libm log json itoa ryu; do
     cargo +nightly-2026-10-01 run --quiet --manifest-path "$probe/Cargo.toml" -- "$name" > "port-$name/generic_test.blood"
     (cd "port-$name" && blood test --engine native --db "$probe/$name.db")
+done
+~~~
+
+The [direct oracle](../benchmarks/direct_observations.rs) uses the same manifest. It provides 89 comparisons across 13 bodies, including the generic `ceil`, its `f32` specialization and the `ceilf` caller. Each report records which tests entered each probed function and which compared its result with Rust.
+
+~~~sh
+mkdir -p "$probe/src/bin"
+cp benchmarks/direct_observations.rs "$probe/src/bin/"
+cargo +nightly-2026-10-01 build --manifest-path "$probe/Cargo.toml" --bin direct_observations
+for name in itertools imageproc image regex Rust libm log json itoa ryu; do
+    BA_CRATE="$name" python3 skills/blood-anything/scripts/ba.py body-coverage "port-$name" \
+        --rust-tests "$probe/target/debug/direct_observations" > "$probe/$name.json"
 done
 ~~~
 

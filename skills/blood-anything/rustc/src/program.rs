@@ -161,6 +161,7 @@ pub struct Function<'tcx> {
     pub getter_transforms: HashMap<hir::HirId, GetterTransform<'tcx>>,
     pub forwarded_getter: Option<(DefId, hir::HirId)>,
     pub cell_setter: Option<crate::types::views::CellSetter<'tcx>>,
+    pub rc_loan: Option<crate::types::views::RcLoan>,
     pub any_type_id: Option<u128>,
     pub static_object: Option<String>,
     // Rust input index of the sole trailing *mut u8 writer parameter.
@@ -3708,6 +3709,18 @@ impl<'tcx> Function<'tcx> {
                 continue;
             }
             if index == 0
+                && let Some((mapped, loan)) = types.rc_loan(body)
+            {
+                self.params.push((name, mapped));
+                if loan.exclusive {
+                    self.effects.mutable.insert(index);
+                }
+                // Only a host entry point can acquire and return the guard.
+                self.erased_borrows = true;
+                self.rc_loan = Some(loan);
+                continue;
+            }
+            if index == 0
                 && sig.output().is_unit()
                 && let Some((mapped, setter)) = types.cell_setter(body)
             {
@@ -5876,6 +5889,8 @@ impl<'tcx> Program<'tcx> {
                 tag as u64,
                 tag >> 64
             ))
+        } else if let Some(loan) = &self.functions[&key].rc_loan {
+            lower.rc_loan_body(body, loan)
         } else if let Some(setter) = &self.functions[&key].cell_setter {
             let params = &self.functions[&key].params;
             let owner = &params[0].0;

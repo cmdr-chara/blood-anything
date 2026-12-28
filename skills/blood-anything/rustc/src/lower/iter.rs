@@ -613,6 +613,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Ok(())
             }
             PatKind::Wild => Ok(()),
+            PatKind::Slice(parts, None, []) => {
+                let ty::Array(element, len) = ty.peel_refs().kind() else {
+                    return Err("iterator array pattern type".into());
+                };
+                let Some(width) = crate::types::array_len(self.tcx, *len) else {
+                    return Err("iterator array pattern width".into());
+                };
+                if width as usize != parts.len() || !self.closed_copy(*element) {
+                    return Err("iterator array pattern payload".into());
+                }
+                for (position, part) in parts.iter().enumerate() {
+                    self.bind_pattern(part, &format!("{base}[{position}]"), locals)?;
+                }
+                Ok(())
+            }
             PatKind::Tuple(parts, dots) => {
                 let ty::Tuple(fields) = ty.peel_refs().kind() else {
                     return Err("iterator tuple pattern type".into());
@@ -885,6 +900,42 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if id.is_local() || self.program.types.imported_functions.contains(&id) {
             return self.callback(id, args.skip_binder(), names, true);
+        }
+        // A shared-receiver trait method used as a function item (for
+        // example the method reference in Option::map) is the same virtual
+        // operation as a direct call. The payload binding already denotes
+        // the shared receiver inside the enclosing combinator.
+        if let [item] = names
+            && matches!(expr.kind, E::Path(_))
+            && let Some(tr) = self.tcx.trait_of_assoc(id)
+        {
+            let declaration_sig = self.tcx
+                .fn_sig(id)
+                .instantiate_identity()
+                .skip_normalization()
+                .skip_binder();
+            let method_own_generics = self.tcx.generics_of(id).own_params.iter().any(|param| {
+                matches!(
+                    param.kind,
+                    ty::GenericParamDefKind::Type { .. } | ty::GenericParamDefKind::Const { .. }
+                )
+            });
+            if declaration_sig.inputs().len() == 1
+                && matches!(declaration_sig.inputs()[0].kind(),
+                    ty::Ref(_, inner, hir::Mutability::Not) if *inner == self.tcx.types.self_param)
+                && !method_own_generics
+                && matches!(args.skip_binder().type_at(0).kind(), ty::Param(_) | ty::Alias(..))
+            {
+                return self.lower_operation(
+                    expr,
+                    tr,
+                    id,
+                    &[],
+                    false,
+                    Some(args.skip_binder()),
+                    Some(item),
+                );
+            }
         }
         if let [item] = names
             && let Some(test) = self.variant_predicate(expr)
@@ -8571,6 +8622,116 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     self.unique_local(format!("baZipChunksLen{}", source.hir_id.local_id.as_u32()));
                 setup.push(format!(
                     "let {chunk_len}: u64 = {source_place}.len() / {width}"
+                ));
+                let other_len = positional_other
+                    .map(|positional| positional.len)
+                    .unwrap_or_else(|| format!("{other_source}.len()"));
+                let len = self.zip_length(
+                    source, &chunk_len, &other_len, zip_take, &mut setup,
+                )?;
+                setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
+                return Ok(block(&setup));
+            }
+        }
+        if let E::MethodCall(zip, left, [right], _) = zip_source.kind
+            && zip.ident.name.as_str() == "zip"
+            && self.iterator_method(zip_source, "zip")
+            && let PatKind::Tuple([first, second], dots) = field.pat.kind
+            && dots.as_opt_usize().is_none()
+        {
+            let lazy = |expr: &'tcx Expr<'tcx>| {
+                if let E::Path(ref path) = expr.kind
+                    && let Res::Local(key) = self.check.qpath_res(path, expr.hir_id)
+                {
+                    return self
+                        .lazy_iterators
+                        .get(&key)
+                        .copied()
+                        .map(|init| (key, init));
+                }
+                None
+            };
+            let left_lazy = lazy(left);
+            let right_lazy = lazy(right);
+            let left_expr = left_lazy.map_or(left, |(_, init)| init);
+            let right_expr = right_lazy.map_or(right, |(_, init)| init);
+            let left_chunks = self.direct_mutable_exact_chunks_parts(left_expr);
+            let right_chunks = self.direct_mutable_exact_chunks_parts(right_expr);
+            if left_chunks.is_some() != right_chunks.is_some() {
+                let mutable_left = left_chunks.is_some();
+                if let Some((lazy_key, _)) = if mutable_left { left_lazy } else { right_lazy } {
+                    self.lazy_iterators.remove(&lazy_key);
+                }
+                let (base, width, _element) = left_chunks.or(right_chunks).unwrap();
+                let mutable_pat = if mutable_left { first } else { second };
+                let other_pat = if mutable_left { second } else { first };
+                let other = if mutable_left { right } else { left };
+                let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = mutable_pat.kind
+                else {
+                    return Err("mutable exact chunk zip pattern".into());
+                };
+                if !matches!(
+                    self.check.instantiate(self.check.node_type(key)).kind(),
+                    ty::Ref(_, _, hir::Mutability::Mut)
+                ) {
+                    return Err("mutable exact chunk zip pattern".into());
+                }
+                let mut receiver_setup = Vec::new();
+                let source_place = if self.contains_partial_slice(base) {
+                    self.mutable_subslice_view(base, &mut receiver_setup)?
+                } else {
+                    self.exclusive_place(base, &mut receiver_setup)?
+                }
+                .ok_or("mutable exact chunks place")?;
+                let width_name = self.unique_local(format!(
+                    "baZipChunkWidth{}",
+                    source.hir_id.local_id.as_u32()
+                ));
+                receiver_setup.push(format!("let {width_name}: u64 = {}", self.expr(width)?));
+                receiver_setup.push(format!("assert {width_name} > 0"));
+                let mut other_steps = Vec::new();
+                // Method-call order evaluates the zip receiver before its
+                // argument. Keep the chunk receiver and width on that side of
+                // the other iterable's construction.
+                let (other_source, indexable) = if mutable_left {
+                    setup.extend(receiver_setup);
+                    self.pipeline(other, true, &mut setup, &mut other_steps, &mut item)?
+                } else {
+                    let pipelined =
+                        self.pipeline(other, true, &mut setup, &mut other_steps, &mut item)?;
+                    setup.extend(receiver_setup);
+                    pipelined
+                };
+                let positional_other = self.active_positional(&other_source, &mut other_steps);
+                if !(indexable || positional_other.is_some())
+                    || (!other_steps.is_empty() && positional_other.is_none())
+                {
+                    return Err("zip iterable".into());
+                }
+                steps.extend(other_steps);
+                let other_value = if positional_other.is_some() {
+                    item.clone()
+                } else {
+                    format!("{other_source}[{binder}]")
+                };
+                self.mutable_slice_chunks.insert(
+                    key,
+                    crate::lower::MutableSliceChunk {
+                        source: source_place.clone(),
+                        width: width_name.clone(),
+                        at: binder.clone(),
+                    },
+                );
+                self.bind_pattern(other_pat, &other_value, &mut steps)?;
+                let lowered = self.labeled(head.hir_id, false, |this| this.expr(some.body));
+                self.mutable_slice_chunks.remove(&key);
+                steps.push(lowered?);
+                let chunk_len = self.unique_local(format!(
+                    "baZipExactChunksLen{}",
+                    source.hir_id.local_id.as_u32()
+                ));
+                setup.push(format!(
+                    "let {chunk_len}: u64 = {source_place}.len() / {width_name}"
                 ));
                 let other_len = positional_other
                     .map(|positional| positional.len)

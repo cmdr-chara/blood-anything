@@ -203,6 +203,25 @@ class SliceContains(unittest.TestCase):
         (self.port / "contains_test.blood").write_text(BLOOD)
         subprocess.run(["blood", "test", "--engine", "native"], cwd=self.port, check=True)
 
+    def test_returned_slice_contains(self):
+        report = self.translate(r"""
+fn levels(x: u8) -> &'static [u8] {
+    match x {
+        0..=39 => &[80],
+        40..=69 => &[70, 80],
+        _ => &[60, 70, 80],
+    }
+}
+pub fn lookup(x: u8) -> u32 {
+    levels(x).contains(&60) as u32
+        + 2 * levels(x).contains(&70) as u32
+        + 4 * levels(x).contains(&x) as u32
+}
+""", "--verify", "--edges", "--count", "256")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["lookup"])
+        self.assertEqual(report["verified_samples"], 256)
+
     def test_wrapped_manual_equality_and_unsupported_elements(self):
         report = self.translate(NEGATIVE, "--verify", "--edges", "--count", "128")
         self.assertEqual(report["verified_symbols"], ["wrapped_probe"])

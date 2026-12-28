@@ -1588,8 +1588,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         index: &'tcx Expr<'tcx>,
         lines: &mut Vec<String>,
     ) -> Result<Option<(String, String)>, String> {
+        self.checked_edit_range_with_len(index, lines, &format!("{base_place}.len()"))
+    }
+
+    fn checked_edit_range_with_len(
+        &mut self,
+        index: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+        len: &str,
+    ) -> Result<Option<(String, String)>, String> {
         if self.range_full(index) {
-            return Ok(Some(("0u64".into(), format!("{base_place}.len()"))));
+            return Ok(Some(("0u64".into(), len.to_owned())));
         }
         let n = index.hir_id.local_id.as_u32();
         let start = self.unique_local(format!("baDsStart{n}"));
@@ -1607,7 +1616,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             lines.push(format!("let {start}: u64 = {start_value}"));
             let end_value = self.expr(end_bound)?;
             lines.push(format!("let {end}: u64 = {end_value}"));
-            lines.push(format!("assert {end} < {base_place}.len()"));
+            lines.push(format!("assert {end} < {len}"));
             let exclusive_end = self.unique_local(format!("baDsEndExclusive{n}"));
             lines.push(format!("let {exclusive_end}: u64 = {end} + 1"));
             lines.push(format!("assert {start} <= {exclusive_end}"));
@@ -1666,12 +1675,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let end_expr = if have_end {
             end.clone()
         } else {
-            format!("{base_place}.len()")
+            len.to_owned()
         };
         if have_start {
             lines.push(format!("assert {start} <= {end_expr}"));
         }
-        lines.push(format!("assert {end_expr} <= {base_place}.len()"));
+        lines.push(format!("assert {end_expr} <= {len}"));
         Ok(Some((start_expr, end_expr)))
     }
 
@@ -1683,6 +1692,36 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         pat: &'tcx Pat<'tcx>,
         init: &'tcx Expr<'tcx>,
     ) -> Result<bool, String> {
+        // Binding only the chunk half discards the disjoint tail. Keeping the
+        // chunk part as a symbolic write-through window is the same aliasing
+        // fact proved for the destructured pair.
+        if let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = pat.kind
+            && matches!(
+                self.check.instantiate(self.check.node_type(key)).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            )
+            && let Some((receiver, width, _)) = self.direct_mutable_array_chunks_parts(init)
+        {
+            let mut setup = Vec::new();
+            let Some(source) = self.exclusive_place(receiver, &mut setup)? else {
+                return Err("mutable array chunks owner".into());
+            };
+            if !setup.is_empty() || self.contains_partial_slice(receiver) {
+                return Err("computed mutable array chunks owner".into());
+            }
+            self.mutable_array_views.insert(
+                key,
+                MutableChunkedView {
+                    source,
+                    width,
+                },
+            );
+            // The projection is effect-free for the stable owner proved above.
+            // Reusing it in the single consuming iteration preserves the exact
+            // iterator shape while ordinary len/is_empty uses stay symbolic.
+            self.lazy_iterators.insert(key, init);
+            return Ok(true);
+        }
         let E::MethodCall(_, receiver, [], _) = init.kind else {
             return Ok(false);
         };
@@ -1865,6 +1904,31 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         init: &'tcx Expr<'tcx>,
         lines: &mut Vec<String>,
     ) -> Result<bool, String> {
+        // Binding only the chunk half of the returned tuple is the same
+        // immutable grouped view; the discarded remainder has no effect.
+        if let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = pat.kind
+            && let Some((receiver, size, element, chunk)) = self.direct_array_chunks_parts(init)
+        {
+            let n = init.hir_id.local_id.as_u32();
+            let source = self.unique_local(format!("baBytes{n}"));
+            let len = self.unique_local(format!("baChunksLen{n}"));
+            lines.push(format!(
+                "let {source}: [{}] = {}",
+                self.ty(element)?,
+                self.expr(receiver)?
+            ));
+            lines.push(format!("let {len}: u64 = {source}.len() / {size}"));
+            self.array_chunks.insert(
+                key,
+                ArrayChunks {
+                    source,
+                    len,
+                    width: size,
+                    array_ty: self.ty(chunk)?,
+                },
+            );
+            return Ok(true);
+        }
         let E::MethodCall(_, receiver, [], _) = init.kind else {
             return Ok(false);
         };
@@ -2172,6 +2236,35 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         let root = self.place_root(expr)?;
         self.mutable_range_aliases.get(&root).cloned()
+    }
+
+    // `slice.chunks_exact_mut(width)` used directly as an iterator. The
+    // dynamic width is evaluated once by the caller; every yielded chunk then
+    // has exactly that width, so indexing can remain arithmetic on the
+    // original write-through storage.
+    pub(super) fn direct_mutable_exact_chunks_parts(
+        &self,
+        expr: &Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>, Ty<'tcx>)> {
+        let E::MethodCall(_, base, [width], _) = expr.kind else {
+            return None;
+        };
+        let id = self.check.type_dependent_def_id(expr.hir_id)?;
+        if !self.inherent_slice_method(id, &["chunks_exact_mut"]) {
+            return None;
+        }
+        let receiver_ty = self.check.expr_ty(base).peel_refs();
+        let element = match receiver_ty.kind() {
+            ty::Slice(element) | ty::Array(element, _) => *element,
+            ty::Adt(def, args) if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
+                args.type_at(0)
+            }
+            _ => return None,
+        };
+        if wide_int(element) || !(element.is_numeric() || element.is_bool() || element.is_char()) {
+            return None;
+        }
+        Some((base, width, element))
     }
 
     pub(super) fn direct_mutable_array_chunks_parts(
@@ -3383,7 +3476,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     unreachable!()
                 };
                 (
-                    self.check.qpath_res(path, pat.hir_id).opt_def_id()?,
+                    self.check.qpath_res(path, value.hir_id).opt_def_id()?,
                     true,
                 )
             }
@@ -3415,6 +3508,45 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 };
             Some((index, covered))
         })
+    }
+
+    // Rust permits unreachable trailing arms (including the wildcard in
+    // matches!), but Blood rejects them. Count only unguarded constructors
+    // whose payload is irrefutable. Descend through alternatives, never
+    // through fields that might themselves contain the same enum.
+    fn reachable_enum_arms(
+        &self,
+        head: &Expr<'tcx>,
+        arms: &'tcx [hir::Arm<'tcx>],
+    ) -> &'tcx [hir::Arm<'tcx>] {
+        let ty::Adt(def, _) = self.check.expr_ty(head).peel_refs().kind() else {
+            return arms;
+        };
+        if !def.is_enum()
+            || def.variants().is_empty()
+            || (!def.did().is_local() && def.is_variant_list_non_exhaustive())
+        {
+            return arms;
+        }
+        let mut covered = HashSet::new();
+        for (index, arm) in arms.iter().enumerate() {
+            if index + 1 == arms.len() {
+                break;
+            }
+            if arm.guard.is_some() {
+                continue;
+            }
+            arm.pat.walk(|pat| {
+                if let Some((variant, true)) = self.enum_pattern_variant(pat, *def) {
+                    covered.insert(variant);
+                }
+                matches!(pat.kind, PatKind::Or(_))
+            });
+            if covered.len() == def.variants().len() {
+                return &arms[..=index];
+            }
+        }
+        arms
     }
 
     // In an append-only fmt match, an unconditional whole-value fallback
@@ -7176,7 +7308,13 @@ let {pair} = {value}[{at}].clone()
                 };
                 arms.push(format!("({}, {}) => {equal}", pattern(lhs), pattern(rhs)));
             }
-            arms.push("_ => false".into());
+            if arms.is_empty() {
+                return Err("structural equality of an empty enum".into());
+            }
+            // Only distinct variants can miss every diagonal pair.
+            if def.variants().len() > 1 {
+                arms.push("_ => false".into());
+            }
             return Ok(vec![format!(
                 "(match ({left}, {right}) {{ {} }})",
                 arms.join(", ")
@@ -8832,6 +8970,37 @@ let {pair} = {value}[{at}].clone()
         Ok(Some(result))
     }
 
+    pub fn rc_loan_body(
+        &mut self,
+        body: &'tcx hir::Body<'tcx>,
+        loan: &crate::types::views::RcLoan,
+    ) -> Code {
+        let owner = &self.program.functions[&self.key].params[0].0;
+        let state = self.unique_local("baState".to_owned());
+        for (site, projection) in &loan.projections {
+            self.expr_substitutions
+                .insert(*site, format!("{state}.{projection}"));
+        }
+        let E::Block(root, _) = body.value.kind else {
+            return Err("expected a scoped Rc loan".into());
+        };
+        let mut lines = self.statement_lines(root)?;
+        if let Some(tail) = root.expr {
+            lines.push(self.expr(tail)?);
+        }
+        let mode = if loan.exclusive {
+            lines.push(format!("{owner} = .Some(move {state})"));
+            "move "
+        } else {
+            ""
+        };
+        let arms = block(&[
+            format!(".Some({state}) => {},", block(&lines)),
+            ".None => { assert false },".into(),
+        ]);
+        Ok(block(&[format!("match {mode}{owner} {arms}")]))
+    }
+
     fn statement_lines(&mut self, b: &'tcx hir::Block<'tcx>) -> Result<Vec<String>, String> {
         // The unsafe keyword itself does not change evaluation. Operations that
         // require unsafe proof still have to lower through an exact or safely
@@ -8883,6 +9052,15 @@ let {pair} = {value}[{at}].clone()
             }
             match stmt.kind {
                 StmtKind::Let(local) => {
+                    // The entry match already acquired this guard.
+                    if self.program.functions[&self.key]
+                        .rc_loan
+                        .as_ref()
+                        .and_then(|loan| loan.guard_stmt)
+                        == Some(stmt.hir_id)
+                    {
+                        continue;
+                    }
                     if let PatKind::Binding(hir::BindingMode::MUT, key, _, None) = local.pat.kind
                         && let Some(init) = local.init
                         && local.els.is_none()
@@ -9122,6 +9300,42 @@ let {pair} = {value}[{at}].clone()
                         && local.els.is_none()
                     {
                         self.local_closures.insert(key, init);
+                        continue;
+                    }
+                    // A function item is zero-sized and copyable. Only materialize
+                    // it here if the binding still has the item type. Coercions
+                    // to function pointers go through the callback checks below.
+                    if let Some(init) = local.init
+                        && local.els.is_none()
+                        && matches!(ty.kind(), ty::FnDef(..))
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = local.pat.kind
+                        && let ty::FnDef(function, function_args) = *self.check.expr_ty(init).kind()
+                    {
+                        let fn_args = function_args.skip_binder();
+                        let sig = self.tcx.instantiate_bound_regions_with_erased(
+                            self.tcx
+                                .fn_sig(function)
+                                .instantiate(self.tcx, fn_args)
+                                .skip_normalization(),
+                        );
+                        if sig.safety().is_unsafe()
+                            || sig.inputs().len() != 1
+                            || sig.inputs()[0].is_ref()
+                            || sig.output().is_ref()
+                            || !self.tcx.type_is_copy_modulo_regions(
+                                ty::TypingEnv::post_analysis(self.tcx, self.id),
+                                sig.inputs()[0],
+                            )
+                        {
+                            return Err("unsupported function item binding".into());
+                        }
+                        let input = self.ty(sig.inputs()[0])?;
+                        let output = self.ty(sig.output())?;
+                        let value = self.function_value(init, None)?;
+                        lines.push(format!(
+                            "let {}: fn({input}) -> {output} = {value}",
+                            self.local_name(key)
+                        ));
                         continue;
                     }
                     if let Some(init) = local.init
@@ -13745,6 +13959,7 @@ let {pair} = {value}[{at}].clone()
                 self.map_err_block(head, receiver, conversion)
             }
             E::Match(head, arms, MatchSource::Normal) => {
+                let arms = self.reachable_enum_arms(head, arms);
                 if let Some(code) = self.finite_partition(head, arms) {
                     return code;
                 }
