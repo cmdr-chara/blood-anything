@@ -124,6 +124,32 @@ pub fn use_dropper() -> u32 {
 }
 """
 
+ARGS_LIB = """pub trait ExpectA {
+    fn describe(&self, x: u32, y: u32) -> u32;
+}
+#[derive(Clone)]
+pub struct Alpha9 { pub base: u32 }
+#[derive(Clone)]
+pub struct Beta9 { pub base: u32 }
+impl ExpectA for Alpha9 {
+    fn describe(&self, x: u32, y: u32) -> u32 { self.base + x * y }
+}
+impl ExpectA for Beta9 {
+    fn describe(&self, x: u32, y: u32) -> u32 { self.base + x + y }
+}
+fn dispatch_a(exp: &dyn ExpectA, x: u32) -> u32 {
+    exp.describe(x, x + 1)
+}
+pub fn use_a() -> u32 {
+    let a = Alpha9 { base: 100 };
+    dispatch_a(&a, 3)
+}
+pub fn use_b() -> u32 {
+    let b = Beta9 { base: 100 };
+    dispatch_a(&b, 3)
+}
+"""
+
 
 def crate_toml(name):
     return f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n'
@@ -194,6 +220,31 @@ class DynStaticDispatch(unittest.TestCase):
             self.assertIn("passed=1", output)
             self.assertIn("failed=0", output)
 
+
+
+    def test_multi_arg_dispatch_executes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            port = self.translate(root, "darg", ARGS_LIB)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["rust"]: item for item in report["functions"]}
+            self.assertIsNone(functions["use_a"]["todo"])
+            self.assertIsNone(functions["use_b"]["todo"])
+            test = (
+                "namespace baport\n\ntest \"dyn args\" {\n"
+                "    assert use_a() == 112u32\n"
+                "    assert use_b() == 107u32\n"
+                "}\n"
+            )
+            (port / "a_test.blood").write_text(test)
+            env = dict(**os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            run = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", str(root / "db-test")],
+                cwd=port, capture_output=True, text=True, env=env,
+            )
+            output = run.stdout + run.stderr
+            self.assertIn("passed=1", output)
+            self.assertIn("failed=0", output)
 
     def test_effectful_clone_and_drop_stay_blocked(self):
         with tempfile.TemporaryDirectory() as tmp:
