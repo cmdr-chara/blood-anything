@@ -43,15 +43,14 @@ fn mir_input_drop_free<'tcx>(
                     continue;
                 };
                 let (dest, rvalue) = &**assign;
-                if !dest.projection.is_empty() {
-                    continue;
-                }
+                // Follow local roots conservatively through projections:
+                // moving a chain value into a field transfers it to the
+                // destination's root local, and moving out of a projection
+                // of a chain local carries the value into the destination.
                 let moves_source = match rvalue {
-                    mir::Rvalue::Use(mir::Operand::Move(place), _) => {
-                        place.projection.is_empty() && place.local == source
-                    }
+                    mir::Rvalue::Use(mir::Operand::Move(place), _) => place.local == source,
                     mir::Rvalue::Aggregate(_, operands) => operands.iter().any(|operand| {
-                        matches!(operand, mir::Operand::Move(place) if place.projection.is_empty() && place.local == source)
+                        matches!(operand, mir::Operand::Move(place) if place.local == source)
                     }),
                     _ => false,
                 };
@@ -673,9 +672,13 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     // sound rejection there rather than a silent clone of
                     // the wrong value. Duplication is reserved for values
                     // with a faithful clone.
-                    let affine = matches!(value.ty.kind(), ty::Param(_))
-                        || (!self.lower.program.types.cloneable_data(copy_ty)
-                            && !self.lower.mir_partial_view_mirror(copy_ty));
+                    // Type parameters are excluded: a Move operand of a
+                    // type that instantiates Copy does not kill its source
+                    // in MIR, so passing the text through would diverge on
+                    // any later read. Only concrete affine values move.
+                    let affine = !matches!(copy_ty.kind(), ty::Param(_) | ty::Alias(..) | ty::Infer(_))
+                        && !self.lower.program.types.cloneable_data(copy_ty)
+                        && !self.lower.mir_partial_view_mirror(copy_ty);
                     if affine {
                         return Ok(value);
                     }
