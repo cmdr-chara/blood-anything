@@ -8648,7 +8648,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 !matches!(size.kind(), ty::ConstKind::Param(_))
                     && self.machine_affine_data_impl(*inner, depth + 1)
             }
+            // A union field is not proven active by all_fields: reading the
+            // wrong arm observes raw storage, so unions never qualify.
             ty::Adt(def, args) => !def.is_box()
+                && !def.is_union()
                 && def
                     .all_fields()
                     .all(|field| {

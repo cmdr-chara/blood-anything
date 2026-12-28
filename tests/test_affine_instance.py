@@ -121,6 +121,90 @@ pub fn probe_cell(x: u32) -> u32 {
 '''
 
 
+
+APP_MANUAL_CLONE = '''
+pub struct NumError;
+
+#[derive(PartialEq)]
+pub struct CloneVisitor {
+    pub tag: u32,
+}
+// A handwritten Clone can observe or diverge: never affine-transportable.
+impl Clone for CloneVisitor {
+    fn clone(&self) -> Self {
+        CloneVisitor { tag: self.tag + 1000 }
+    }
+}
+impl afdep::NumVisitorT for CloneVisitor {
+    type Err = NumError;
+    fn visit_num(self, x: i128) -> Result<i128, NumError> {
+        let _ = self.tag;
+        if x == 5 { Err(NumError) } else { Ok(x) }
+    }
+}
+
+pub fn probe_mc(x: u32) -> u32 {
+    let de = afdep::De { visitor: CloneVisitor { tag: x }, rounds: x % 4 };
+    match afdep::DeserializerT::deserialize_any(de, (x % 200) as i128, 3) {
+        Ok(v) => (v % 1000) as u32,
+        Err(_) => 777,
+    }
+}
+'''
+
+APP_NESTED_REF = '''
+pub struct NumError;
+pub struct Inner<'a> {
+    pub data: u32,
+    pub link: &'a mut u32,
+}
+pub struct RefVisitor<'a> {
+    pub inner: Inner<'a>,
+}
+impl<'a> afdep::NumVisitorT for RefVisitor<'a> {
+    type Err = NumError;
+    fn visit_num(self, x: i128) -> Result<i128, NumError> {
+        let _ = self.inner.data;
+        if x == 5 { Err(NumError) } else { Ok(x) }
+    }
+}
+
+pub fn probe_ref(x: u32) -> u32 {
+    let host = Box::new(x);
+    let de = afdep::De { visitor: RefVisitor { inner: Inner { data: x, link: Box::leak(host) } }, rounds: x % 4 };
+    match afdep::DeserializerT::deserialize_any(de, (x % 200) as i128, 3) {
+        Ok(v) => (v % 1000) as u32,
+        Err(_) => 777,
+    }
+}
+'''
+
+APP_NESTED_PTR = '''
+pub struct NumError;
+pub struct PtrBox {
+    pub raw: *const u32,
+}
+pub struct PtrVisitor {
+    pub nested: PtrBox,
+}
+impl afdep::NumVisitorT for PtrVisitor {
+    type Err = NumError;
+    fn visit_num(self, x: i128) -> Result<i128, NumError> {
+        let _ = self.nested.raw.is_null();
+        if x == 5 { Err(NumError) } else { Ok(x) }
+    }
+}
+
+pub fn probe_ptr(x: u32) -> u32 {
+    let de = afdep::De { visitor: PtrVisitor { nested: PtrBox { raw: std::ptr::null() } }, rounds: x % 4 };
+    match afdep::DeserializerT::deserialize_any(de, (x % 200) as i128, 3) {
+        Ok(v) => (v % 1000) as u32,
+        Err(_) => 777,
+    }
+}
+'''
+
+
 def build_crates(root: Path, app_source: str) -> Path:
     dep = root / "dep"
     app = root / "app"
@@ -209,6 +293,77 @@ class AffineInstance(unittest.TestCase):
                      "BLOOD_NO_VERDICT_CACHE": "1"},
             )
             self.assertEqual(check.returncode, 0, check.stderr.decode()[:300])
+
+
+    def test_manual_clone_visitor_stays_todo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data, _ = self.translate(Path(tmp), APP_MANUAL_CLONE)
+            probe = next(f for f in data["functions"] if f["name"] == "probe_mc")
+            self.assertIsNotNone(probe.get("todo"), "handwritten Clone must stay rejected")
+
+    def test_nested_reference_stays_todo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data, _ = self.translate(Path(tmp), APP_NESTED_REF)
+            probe = next(f for f in data["functions"] if f["name"] == "probe_ref")
+            self.assertIsNotNone(probe.get("todo"), "nested reference must stay rejected")
+
+    def test_nested_pointer_stays_todo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data, _ = self.translate(Path(tmp), APP_NESTED_PTR)
+            probe = next(f for f in data["functions"] if f["name"] == "probe_ptr")
+            self.assertIsNotNone(probe.get("todo"), "nested raw pointer must stay rejected")
+
+    def test_rust_oracle_matches_blood(self):
+        # Compile and run the same logic in Rust, then compare every sample.
+        with tempfile.TemporaryDirectory() as tmp:
+            data, out = self.translate(Path(tmp), APP)
+            probe = next(f for f in data["functions"] if f["name"] == "probe")
+            self.assertIsNone(probe.get("todo"), probe.get("todo"))
+            mirror = Path(tmp) / "oracle.rs"
+            mirror.write_text(
+                "fn visit_num(x: i128) -> Result<i128, ()> {\n"
+                "    if x == 5 { Err(()) } else { Ok(x) }\n"
+                "}\n"
+                "fn probe(x: u32) -> u32 {\n"
+                "    let rounds = x % 4;\n"
+                "    let scale = 3i128;\n"
+                "    let base = (scale.max(0) as u64) + rounds as u64;\n"
+                "    let wide = base as i128;\n"
+                "    match visit_num(wide) {\n"
+                "        Ok(v) => (v % 1000) as u32,\n"
+                "        Err(_) => 777,\n"
+                "    }\n"
+                "}\n"
+                "fn main() {\n"
+                "    for x in [0u32, 3, 7, 50, 99, 100, 150, 199, 255, 1000] {\n"
+                '        println!("{} {}", x, probe(x));\n'
+                "    }\n"
+                "}\n"
+            )
+            build = subprocess.run(
+                ["rustc", "-O", str(mirror), "-o", str(Path(tmp) / "oracle")],
+                capture_output=True, timeout=120,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr.decode()[:200])
+            oracle = subprocess.run(
+                [str(Path(tmp) / "oracle")], capture_output=True, timeout=30
+            )
+            cases = []
+            for line in oracle.stdout.decode().strip().splitlines():
+                x, y = line.split()
+                cases.append((int(x), int(y)))
+            test = out / "oracle_test.blood"
+            lines = "\n".join(f"    assert probe({x}u32) == {y}u32" for x, y in cases)
+            test.write_text("namespace baport\n\n" + f'test "oracle" {{\n{lines}\n}}\n')
+            run = subprocess.run(
+                ["blood", "test", "--engine", "native", "--json", "--db", str(out / "dbo"), str(test)],
+                capture_output=True, timeout=240, cwd=out,
+                env={"PATH": "/home/ubuntu/.local/ba-tools:/usr/bin:/bin",
+                     "BLOOD_NO_VERDICT_CACHE": "1"},
+            )
+            report = json.loads(run.stdout)
+            self.assertEqual(report.get("passed"), 1, run.stdout[:400])
+            self.assertEqual(report.get("failed"), 0)
 
 
 if __name__ == "__main__":
