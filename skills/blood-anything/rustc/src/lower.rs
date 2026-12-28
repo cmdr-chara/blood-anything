@@ -6199,7 +6199,7 @@ let {pair} = {value}[{at}].clone()
         false
     }
 
-    fn some_binding(&self, pat: &'tcx Pat<'tcx>) -> Option<hir::HirId> {
+    fn some_payload(&self, pat: &'tcx Pat<'tcx>) -> Option<&'tcx Pat<'tcx>> {
         let PatKind::TupleStruct(ref path, [inner], dots) = pat.kind else {
             return None;
         };
@@ -6209,10 +6209,80 @@ let {pair} = {value}[{at}].clone()
         {
             return None;
         }
+        Some(inner)
+    }
+
+    fn some_binding(&self, pat: &'tcx Pat<'tcx>) -> Option<hir::HirId> {
+        let inner = self.some_payload(pat)?;
         let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = inner.kind else {
             return None;
         };
         Some(key)
+    }
+
+    // Move the nested Option only when every arm can restore the entire
+    // place before executing any user code. An exclusive, stable place
+    // prevents the transient move from being observed through an alias.
+    fn nested_option_take(
+        &mut self,
+        head: &'tcx Expr<'tcx>,
+        arms: &'tcx [hir::Arm<'tcx>],
+    ) -> Result<Option<String>, String> {
+        let ty::Ref(_, state, hir::Mutability::Mut) = *self.check.expr_ty(head).kind() else {
+            return Ok(None);
+        };
+        let types = &self.program.types;
+        if types.option_payload(state).and_then(|ty| types.option_payload(ty)).is_none()
+            || arms.iter().any(|arm| arm.guard.is_some())
+        {
+            return Ok(None);
+        }
+        let Some((take, binding, inner)) = arms.iter().find_map(|arm| {
+            let slot = self.some_payload(arm.pat)?;
+            let PatKind::Binding(_, binding, _, Some(inner)) = slot.kind else {
+                return None;
+            };
+            Some((arm, binding, inner))
+        }) else {
+            return Ok(None);
+        };
+        if !self.some_payload(inner).is_some_and(|part| matches!(part.kind, PatKind::Wild))
+            || !matches!(take.body.kind, E::MethodCall(_, receiver, [], _)
+                if self.check.type_dependent_def_id(take.body.hir_id).is_some_and(|id|
+                    self.is_option_method(id) && self.tcx.item_name(id).as_str() == "take")
+                && matches!(receiver.kind, E::Path(ref path)
+                    if self.check.qpath_res(path, receiver.hir_id) == Res::Local(binding)))
+        {
+            return Ok(None);
+        }
+        let mut lines = Vec::new();
+        let Some(place) = self.exclusive_place(head, &mut lines)? else { return Ok(None) };
+        if !lines.is_empty() {
+            return Ok(None);
+        }
+        let item = self.unique_local(format!("baTaken{}", head.hir_id.local_id.as_u32()));
+        let mut branches = Vec::new();
+        for arm in arms {
+            if arm.hir_id == take.hir_id {
+                let body = block(&[format!("{place} = .Some(.None)"), format!(".Some({item})")]);
+                branches.push(format!(".Some(.Some({item})) => {body},"));
+                continue;
+            }
+            let pattern = if self.none_pattern(arm.pat) {
+                ".None"
+            } else if self.some_payload(arm.pat).is_some_and(|part| self.none_pattern(part)) {
+                ".Some(.None)"
+            } else {
+                return Err("unproven nested option reconstruction".into());
+            };
+            let body = block(&[format!("{place} = {pattern}"), self.expr(arm.body)?]);
+            branches.push(format!("{pattern} => {body},"));
+        }
+        let held = self.unique_local(format!("baState{}", head.hir_id.local_id.as_u32()));
+        Ok(Some(block(&[
+            format!("let {held}: {} = move {place}", self.ty(state)?),
+            format!("match move {held} {}", block(&branches)),
+        ])))
     }
 
     // Two adjacent arms sometimes repeat the same one-payload constructor:
@@ -14505,6 +14575,9 @@ let {pair} = {value}[{at}].clone()
                     return Err("unreachable unit match fallback".into());
                 }
                 let arms = self.reachable_enum_arms(head, arms);
+                if let Some(code) = self.nested_option_take(head, arms)? {
+                    return Ok(code);
+                }
                 if let Some(code) = self.finite_partition(head, arms) {
                     return code;
                 }
@@ -14775,7 +14848,8 @@ let {pair} = {value}[{at}].clone()
                 let owned_some = match arms {
                     [first, fallback] if first.guard.is_none()
                         && fallback.guard.is_none()
-                        && matches!(fallback.pat.kind, PatKind::Wild) =>
+                        && (matches!(fallback.pat.kind, PatKind::Wild)
+                            || self.none_pattern(fallback.pat)) =>
                     {
                         self.owned_some_binding(first.pat, head)
                     }
@@ -15064,6 +15138,9 @@ let {pair} = {value}[{at}].clone()
                             let name = self.local_name(owned_some.unwrap());
                             format!("{name} if {name}.is_some()")
                         }
+                        // The first arm owns the whole Option and tests is_some().
+                        // Its only possible fallthrough is None.
+                        None if owned_some.is_some() => "_".into(),
                         None => match slice_plan.as_ref() {
                             Some((pattern, _)) => pattern.clone(),
                             None => {
