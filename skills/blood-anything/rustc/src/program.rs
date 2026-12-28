@@ -1537,12 +1537,16 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     && self.tcx.trait_of_assoc(method).is_some_and(|tr| {
                         self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
                     })
-                    && matches!(
-                        self.check.expr_ty(receiver).peel_refs().kind(),
-                        ty::Param(_)
-                    )
                 {
-                    if let ty::Param(param) = self.check.expr_ty(receiver).peel_refs().kind() {
+                    // The scan source may be the parameter directly or its
+                    // enumerate composition: either way the machine stores
+                    // the opaque value, so the ultimate parameter inside is
+                    // an opaque cursor.
+                    let mut scan_source = self.check.expr_ty(receiver).peel_refs();
+                    while let Some(inner) = crate::types::enumerate_cursor_inner(self.tcx, scan_source) {
+                        scan_source = inner;
+                    }
+                    if let ty::Param(param) = scan_source.kind() {
                         self.iterator_cursors.insert(param.index);
                     }
                 }

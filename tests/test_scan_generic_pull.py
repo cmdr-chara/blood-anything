@@ -44,6 +44,21 @@ pub fn scan_pull_captured<I: Iterator<Item = u32>>(input: I, factor: u32) -> u32
     machine.next().unwrap_or(0)
 }
 
+pub fn scan_pull_enumerated<I: Iterator<Item = u32>>(input: I) -> u32 {
+    let machine = input.enumerate().scan(0u32, |state, (i, x)| {
+        *state += x + i as u32;
+        Some(*state)
+    });
+    let mut machine = machine;
+    let first = machine.next().unwrap_or(0);
+    let second = machine.next().unwrap_or(0);
+    first * 1000 + second
+}
+
+pub fn scan_pull_enumerated_caller() -> u32 {
+    scan_pull_enumerated(vec![5u32, 7, 9].into_iter())
+}
+
 pub fn scan_pull_caller() -> u32 {
     scan_pull_internal(vec![5u32, 7, 9].into_iter())
 }
@@ -62,6 +77,7 @@ fn main() {
     println!("{}", scan_pull_caller());
     println!("{}", scan_pull_nonfused_caller());
     println!("{}", scan_pull_captured_caller());
+    println!("{}", scan_pull_enumerated_caller());
 }
 """
 
@@ -92,7 +108,7 @@ def blood_env():
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc nightly")
 class ScanGenericPull(unittest.TestCase):
     def test_generic_pulls(self):
-        plain, nonfused, captured = oracle()
+        plain, nonfused, captured, enumerated = oracle()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "src").mkdir()
@@ -109,7 +125,8 @@ class ScanGenericPull(unittest.TestCase):
             data = json.loads((target / "translation.json").read_text())
             blocked = {f["rust"]: f["todo"] for f in data["functions"] if f["todo"]}
             for wanted in ["scan_pull_internal", "scan_pull_nonfused", "scan_pull_captured",
-                           "scan_pull_caller", "scan_pull_nonfused_caller", "scan_pull_captured_caller"]:
+                           "scan_pull_caller", "scan_pull_nonfused_caller", "scan_pull_captured_caller",
+                           "scan_pull_enumerated", "scan_pull_enumerated_caller"]:
                 self.assertNotIn(wanted, blocked, blocked.get(wanted))
             test = target / "sp_test.blood"
             test.write_text(
@@ -135,6 +152,13 @@ class ScanGenericPull(unittest.TestCase):
                 "    let r: u32 = scan_pull_captured<Vec<u32>>(move input, 3u32)\n"
                 f"    assert r == {captured}u32\n"
                 "}\n"
+                'test "scan pull enumerated" { let r: u32 = scan_pull_enumerated_caller()\n'
+                f"    assert r == {enumerated}u32 }}\n"
+                'test "scan pull enumerated generic direct" {\n'
+                "    let input: Vec<u32> = [5u32, 7u32, 9u32]\n"
+                "    let r: u32 = scan_pull_enumerated<Vec<u32>>(move input)\n"
+                f"    assert r == {enumerated}u32\n"
+                "}\n"
             )
             out = subprocess.run(
                 ["blood", "test", "--engine", "native", "--db", str(root / "db"),
@@ -142,7 +166,7 @@ class ScanGenericPull(unittest.TestCase):
                 cwd=target, capture_output=True, text=True, timeout=240,
                 env=blood_env(),
             )
-            self.assertIn("listed=0 picked=6 executed=6 passed=6 failed=0 skipped=0 refused=0", out.stdout + out.stderr)
+            self.assertIn("listed=0 picked=8 executed=8 passed=8 failed=0 skipped=0 refused=0", out.stdout + out.stderr)
 
 
 if __name__ == "__main__":
