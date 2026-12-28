@@ -1277,6 +1277,90 @@ class ProjectedMoves(unittest.TestCase):
         self.assertRegex(generated, r"// TODO opaque .*propagated trait requirement")
         self.assertRegex(generated, r"// TODO drops .*Guard")
 
+    def test_option_and_once_extensions_dispatch_separately(self):
+        rust = """
+use std::option::Option::Some as single;
+pub fn send<A, C: Default + Extend<A>>(item: A) -> C {
+    let mut out = C::default();
+    out.extend(single(item));
+    out
+}
+pub fn via<A, C: Default + Extend<A>>(item: A) -> C { send(item) }
+pub fn direct(n: u32) -> Vec<u32> { via(n) }
+pub fn relay(n: u32) -> Vec<u32> { direct(n) }
+pub fn both<A, C: Default + Extend<A>>(x: A, y: A) -> C {
+    let mut out = C::default();
+    out.extend(single(x));
+    out.extend(std::iter::once(y));
+    out
+}
+#[allow(non_snake_case)]
+fn Some<A>(_: A) -> Option<A> { panic!() }
+pub fn trap<A, C: Default + Extend<A>>(item: A) -> C {
+    let mut out = C::default();
+    out.extend(Some(item));
+    out
+}
+pub fn missing<A, C: Default + Extend<A>>() -> C {
+    let mut out = C::default();
+    out.extend(None::<A>);
+    out
+}
+"""
+        oracle = """
+struct Token(u32);
+#[derive(Default)]
+struct Bag(u32);
+impl Extend<Token> for Bag {
+    fn extend<I: IntoIterator<Item = Token>>(&mut self, items: I) {
+        let tag = if std::any::type_name::<I>() == std::any::type_name::<Option<Token>>() {
+            10
+        } else {
+            assert_eq!(std::any::type_name::<I>(), std::any::type_name::<std::iter::Once<Token>>());
+            20
+        };
+        for token in items { self.0 = self.0 * 100 + tag + token.0; }
+    }
+}
+fn main() {
+    assert_eq!(both::<_, Bag>(Token(3), Token(4)).0, 1324);
+    assert_eq!(relay(u32::MAX), vec![u32::MAX]);
+    assert!(std::panic::catch_unwind(|| trap::<_, Vec<_>>(1u32)).is_err());
+    assert!(missing::<u32, Vec<_>>().is_empty());
+}
+"""
+        direct = """
+namespace baport
+pub struct Token { n: u32 }
+pub struct Bag { trace: u32 }
+impl BaTrait_std_default_Default for Bag { fn default() -> Bag { Bag { trace: 0 } } }
+impl BaExtendSome<Token> for Bag {
+    fn extend(mut out: Bag, move item: Token) { out.trace = out.trace * 100 + 10 + item.n }
+}
+impl BaExtendOnce<Token> for Bag {
+    fn extend(mut out: Bag, move item: Token) { out.trace = out.trace * 100 + 20 + item.n }
+}
+impl BaTrait_std_default_Default for Vec<u32> { fn default() -> Vec<u32> { [] } }
+impl BaExtendSome<u32> for Vec<u32> {
+    fn extend(mut out: Vec<u32>, move item: u32) { out.push(item) }
+}
+test "singleton dispatch and forwarding" {
+    let bag = both<Token, Bag>(move Token { n: 3 }, move Token { n: 4 })
+    assert bag.trace == 1324
+    let n = 4294967295u32
+    assert send<u32, Vec<u32>>(move n)[0] == n
+    assert via<u32, Vec<u32>>(move n)[0] == n
+    assert send__u32_std__vec__Vec_u32_(n)[0] == n
+    assert via__u32_std__vec__Vec_u32_(n)[0] == n
+    assert direct(n)[0] == n
+    let result = relay(n)
+    assert result.len() == 1 && result[0] == n
+}
+"""
+        generated = self.compare(rust, oracle, direct, 1)
+        self.assertIn("// TODO trap ", generated)
+        self.assertIn("// TODO missing ", generated)
+
     def test_tuple_fold_moves_fields_and_dispatches_singleton_extensions(self):
         generated = self.compare(TUPLE_FOLD, TUPLE_FOLD_ORACLE, TUPLE_FOLD_DIRECT, 3)
         for name in ("fake", "discarded", "moved", "overridden", "resource"):

@@ -2893,7 +2893,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("fold operation".into());
             };
             let method = self.check.type_dependent_def_id(call.hir_id).ok_or("fold method")?;
-            let field = crate::types::extend_once_argument(self.tcx, &self.check, method, args)
+            let (field, _) = crate::types::extend_singleton(self.tcx, &self.check, method, args)
                 .ok_or("unproven fold extension")?;
             if !targets.contains(&self.expr_local(receiver).ok_or("fold receiver")?)
                 || !pending.remove(&self.expr_local(field).ok_or("fold field")?)
@@ -15287,7 +15287,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && self.program.types.global_allocator(params)
                 && element.is_primitive() && !wide_int(element)
                 && self.check.node_args(e.hir_id).type_at(1) == element
-                && let Some(item) = crate::types::extend_once_argument(tcx, &self.check, id, args)
+                && let Some((item, _)) = crate::types::extend_singleton(tcx, &self.check, id, args)
                 && self.expr_local(item).is_some()
                 && self.check.expr_ty(item) == element
             {

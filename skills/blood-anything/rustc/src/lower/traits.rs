@@ -2123,13 +2123,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    // Extend::extend::<Once<A>> is a distinct operation from extend_one:
-    // even a collection that ignores its source must receive the call.
-    fn extend_once(
+    // An Extend implementation may observe the source type or ignore its
+    // items. Dispatch once per call, with a witness for that constructor.
+    fn extend_singleton(
         &mut self,
         expr: &'tcx Expr<'tcx>,
         receiver: &'tcx Expr<'tcx>,
         item: &'tcx Expr<'tcx>,
+        operation: &str,
     ) -> Code {
         let site = self.check.node_args(expr.hir_id);
         let owner = site.type_at(0);
@@ -2148,12 +2149,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             .ok_or("extension place")?;
         let value = self.value(item)?;
         let witness = self.tcx.mk_args(&[owner.into(), element.into()]);
-        self.method_witnesses.push((rustc_span::Symbol::intern("BaExtendOnce"), witness));
+        self.method_witnesses.push((rustc_span::Symbol::intern(operation), witness));
         self.program.types.witness_declarations.borrow_mut().insert(
-            "BaExtendOnce".into(),
-            "pub trait BaExtendOnce<A> {\n    fn extend(mut collection: Self, move item: A)\n}".into(),
+            operation.into(),
+            format!("pub trait {operation}<A> {{\n    fn extend(mut collection: Self, move item: A)\n}}"),
         );
-        Ok(format!("BaExtendOnce.extend<{}>(mut {place}, move {value})", self.ty(owner)?))
+        Ok(format!("{operation}.extend<{}>(mut {place}, move {value})", self.ty(owner)?))
     }
 
     // The iterator may override fold, even when next is also available.
@@ -2282,9 +2283,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let receiver_ty = self.check.expr_ty(receiver);
         if matches!(receiver_ty.peel_refs().kind(), ty::Param(_))
-            && let Some(item) = crate::types::extend_once_argument(self.tcx, &self.check, method, args)
+            && let Some((item, operation)) = crate::types::extend_singleton(self.tcx, &self.check, method, args)
         {
-            return Some(self.extend_once(e, receiver, item));
+            return Some(self.extend_singleton(e, receiver, item, operation));
         }
         if let [init, callback] = args
             && self.iterator_method(e, "fold")

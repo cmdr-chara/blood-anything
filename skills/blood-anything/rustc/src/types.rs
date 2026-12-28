@@ -678,22 +678,29 @@ pub(crate) fn exact_size_iterator(tcx: TyCtxt<'_>) -> Option<DefId> {
     iter_export(tcx, "ExactSizeIterator")
 }
 
-// A wrapper returning Once<T> may still run arbitrary code before returning.
-pub(crate) fn extend_once_argument<'tcx>(
+// A wrapper returning Once<T> or Option<T> can have effects. Only erase
+// direct constructors and keep the two source types distinct for dispatch.
+pub(crate) fn extend_singleton<'tcx>(
     tcx: TyCtxt<'tcx>,
     check: &ty::TypeckResults<'tcx>,
     method: DefId,
     args: &'tcx [hir::Expr<'tcx>],
-) -> Option<&'tcx hir::Expr<'tcx>> {
+) -> Option<(&'tcx hir::Expr<'tcx>, &'static str)> {
     let [source] = args else { return None };
     let hir::ExprKind::Call(fun, [item]) = source.kind else { return None };
     let ty::FnDef(ctor, _) = *check.expr_ty(fun).kind() else { return None };
-    (matches!(fun.kind, hir::ExprKind::Path(_))
-        && check.expr_adjustments(source).is_empty()
-        && check.expr_adjustments(item).is_empty()
-        && extend_method(tcx, method)
-        && iter_export(tcx, "once")? == ctor)
-        .then_some(item)
+    if !matches!(fun.kind, hir::ExprKind::Path(_))
+        || !check.expr_adjustments(source).is_empty()
+        || !check.expr_adjustments(item).is_empty()
+        || !extend_method(tcx, method)
+    {
+        return None;
+    }
+    if tcx.is_lang_item(tcx.parent(ctor), crate::LangItem::OptionSome) {
+        Some((item, "BaExtendSome"))
+    } else {
+        (iter_export(tcx, "once")? == ctor).then_some((item, "BaExtendOnce"))
+    }
 }
 
 // The standard Enumerate adapter exposes the inner iterator as its first

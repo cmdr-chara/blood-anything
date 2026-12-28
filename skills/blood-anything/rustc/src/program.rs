@@ -1722,7 +1722,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         if let ty::Param(param) = ty.peel_refs().kind() {
                             self.comparisons.insert(param.index);
                         }
-                    } else if crate::types::extend_once_argument(self.tcx, self.check, method, args)
+                    } else if crate::types::extend_singleton(self.tcx, self.check, method, args)
                         .is_none()
                     {
                         self.record(ty, tr);
