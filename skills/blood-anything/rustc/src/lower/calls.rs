@@ -2321,6 +2321,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err(format!("missing dispatch variant for {receiver} in {name}"));
         }
         let concrete = self.ty(receiver)?;
+        // The enum payload owns its contents while the coercion only
+        // borrowed the source. Moving out of a still-live borrow is not
+        // representable, but copying it is exact when the contents cannot
+        // mutate during the loan: no interior mutability (Freeze) and a
+        // proven Clone. Copy types are read out by Blood directly.
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let copy = self.tcx.type_is_copy_modulo_regions(env, receiver);
+        let cloneable = !copy
+            && receiver.is_freeze(self.tcx, env)
+            && self
+                .tcx
+                .lang_items()
+                .clone_trait()
+                .is_some_and(|clone| self.trait_bound_proven(clone, receiver));
+        let value = if cloneable {
+            format!("({value}).clone()")
+        } else {
+            value.to_string()
+        };
         Ok(format!("{name}.As{concrete}({value})"))
     }
 
