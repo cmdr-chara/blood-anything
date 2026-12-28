@@ -10805,6 +10805,16 @@ let {pair} = {value}[{at}].clone()
                 Err("mutable array chunk value".into())
             }
             Res::Local(id) if self.mutable_slice_chunks.contains_key(&id) => {
+                let chunk = &self.mutable_slice_chunks[&id];
+                if let ty::Ref(_, inner, hir::Mutability::Mut) = self.check.expr_ty(e).kind()
+                    && inner.is_slice()
+                {
+                    let start = format!("({} * {})", chunk.at, chunk.width);
+                    return Ok(format!(
+                        "{}[{start}..{start} + {}]",
+                        chunk.source, chunk.width
+                    ));
+                }
                 Err("mutable slice chunk value".into())
             }
             Res::Local(id) if self.byte_const_sources.contains_key(&id) => {

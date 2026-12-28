@@ -13738,6 +13738,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "()".into(),
             ]));
         }
+        // Vec::as_slice is an immutable view of the vector backing. The
+        // annotated binding performs Blood's Vec-to-slice coercion once.
+        if name == "as_slice" && self.inherent_vec_method(id, &["as_slice"]) {
+            let recv = self.expr(receiver)?;
+            let view = self.ty(self.check.expr_ty(e).peel_refs())?;
+            return Ok(format!("{{ let baVecAsSlice: {view} = {recv}; baVecAsSlice }}"));
+        }
         // <[T; N]>::as_slice views the array as a slice: the annotated
         // binding performs blood's array-to-slice coercion once.
         if name == "as_slice"
