@@ -3275,6 +3275,19 @@ impl<'tcx> Types<'tcx> {
                     return !self.global_allocator(args)
                         || self.observable_drop_seen(args.type_at(0), env, &nested_seen);
                 }
+                // The vector draining iterators release only the backing
+                // allocation: their drop glue is inert deallocation with the
+                // global allocator, exactly like Vec itself. Blood has no
+                // allocation model, so the release is unobservable.
+                let standard_vec_iter = matches!(tcx.crate_name(def.did().krate).as_str(), "alloc" | "std")
+                    && matches!(
+                        tcx.def_path_str(def.did()).as_str(),
+                        "alloc::vec::into_iter::IntoIter" | "alloc::vec::drain::Drain" | "std::vec::IntoIter" | "std::vec::Drain"
+                    );
+                if standard_vec_iter {
+                    return !self.global_allocator(args)
+                        || self.observable_drop_seen(args.type_at(0), env, &nested_seen);
+                }
                 let standard_owned_map = matches!(tcx.crate_name(def.did().krate).as_str(), "alloc" | "std")
                     && matches!(
                         tcx.def_path_str(def.did()).as_str(),
@@ -3294,13 +3307,17 @@ impl<'tcx> Types<'tcx> {
                         .any(|element| self.observable_drop_seen(element, env, &nested_seen));
                 }
                 // A non-generic struct can have drop-bearing fields too.
-                def.has_dtor(tcx) || def.all_fields().any(|field| {
+                let hit = def.has_dtor(tcx) || def.all_fields().any(|field| {
                     self.observable_drop_seen(
                         field.ty(tcx, args).skip_normalization(),
                         env,
                         &nested_seen,
                     )
-                })
+                });
+                if hit && std::env::var("BA_TRACE_INLINE").is_ok() {
+                    eprintln!("trace-drop-adt {} dtor={}", tcx.def_path_str(def.did()), def.has_dtor(tcx));
+                }
+                hit
             }
             ty::Tuple(elems) => elems
                 .iter()
@@ -3308,7 +3325,12 @@ impl<'tcx> Types<'tcx> {
             ty::Array(elem, _) | ty::Slice(elem) => {
                 self.observable_drop_seen(*elem, env, &nested_seen)
             }
-            _ => true,
+            _ => {
+                if std::env::var("BA_TRACE_INLINE").is_ok() {
+                    eprintln!("trace-drop-catchall {ty}");
+                }
+                true
+            }
         }
     }
 

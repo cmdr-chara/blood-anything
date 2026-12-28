@@ -762,32 +762,30 @@ impl<'tcx> Lower<'_, 'tcx> {
     // blanket over `I: Iterator` with no method overrides beyond what the
     // resolver can see. Anything more specific (a second impl or an
     // overriding blanket member) disqualifies the consumer.
-    pub(super) fn itertools_blanket_default(&self, method: DefId) -> bool {
+    // A trait method call executes the default body only when rustc trait
+    // selection proves exactly that instance. Selection cannot always resolve
+    // calls on type-parameter receivers, but when it does, the instance is
+    // authoritative: `instance.def_id()` is the trait method itself precisely
+    // when no overriding impl body exists for that receiver. Overrides are
+    // detected structurally — an overriding impl method is a different DefId
+    // whose `trait_item_def_id` points back at the trait method, so comparing
+    // the resolved DefId with the trait method is exact in both directions.
+    pub(super) fn resolved_default_instance(
+        &self,
+        call: &Expr<'tcx>,
+        method: DefId,
+    ) -> Option<ty::Instance<'tcx>> {
         let tcx = self.tcx;
-        let Some(owner) = tcx.trait_of_assoc(method) else {
-            return false;
-        };
-        if tcx.def_path_str(owner) != "itertools::Itertools" {
-            return false;
-        }
-        // exactly one implementor: the blanket
-        let mut count = 0usize;
-        for impl_id in tcx.all_impls(owner) {
-            count += 1;
-            if count > 1 {
-                return false;
-            }
-        }
-        if count != 1 {
-            return false;
-        }
-        // the method must be the trait's own default body: it is not
-        // reimplemented inside the blanket impl
-        let impl_id = tcx.all_impls(owner).next().unwrap();
-        !tcx.associated_items(impl_id)
-            .in_definition_order()
-            .any(|item| item.def_id == method)
-            && tcx.is_mir_available(method)
+        tcx.trait_of_assoc(method)?;
+        let instance = ty::Instance::try_resolve(
+            tcx,
+            ty::TypingEnv::post_analysis(tcx, self.id),
+            method,
+            self.check.node_args(call.hir_id),
+        )
+        .ok()
+        .flatten()?;
+        (instance.def_id() == method && tcx.is_mir_available(method)).then_some(instance)
     }
 
     // Require the default method itself, not an implementation override,
@@ -15201,27 +15199,35 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(value) = self.split_terminal(e, id, receiver, args)? {
             return Ok(value);
         }
-        // Itertools position consumers on adapter chains have no Blood
-        // witness: the composite iterator cannot store its closure. Their
-        // consumption is exact only when lowered directly from the real
-        // consumer MIR, so attempt full inlining before the trait operation
-        // dispatch raises a witness requirement that can never be satisfied.
-        if self.itertools_blanket_default(id)
-            && matches!(
-                tcx.item_name(id).as_str(),
-                "position_minmax" | "position_max" | "position_min"
-                    | "position_minmax_by_key" | "position_max_by_key" | "position_min_by_key"
-                    | "position_minmax_by" | "position_max_by" | "position_min_by"
-            )
-        {
-            let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
-            let mut all: Vec<&Expr<'tcx>> = vec![receiver];
-            all.extend(args.iter());
-            if let Some(code) = self.inline_mir_call(target, types, e, &all)? {
-                return Ok(code);
+        // A trait method proven by rustc selection to execute its default
+        // body can be lowered from that body's real MIR: the instance is
+        // authoritative for this call site, including overrides. Inlining is
+        // the exact consumer IR — no witness synthesis and no name matching.
+        // It is strictly a fallback: the witness dispatch is the correct
+        // translation whenever it applies, and inlining only rescues calls
+        // the witness path cannot express (adapter chains whose composite
+        // iterator has no Blood witness).
+        let operation_result = self.trait_operation(e, false);
+        let inline_rescue = match &operation_result {
+            Some(Err(_)) => {
+                let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
+                if self.resolved_default_instance(e, target).is_some() {
+                    let mut all: Vec<&Expr<'tcx>> = vec![receiver];
+                    all.extend(args.iter());
+                    match self.inline_mir_call(target, types, e, &all) {
+                        Ok(Some(code)) => Some(code),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
             }
+            _ => None,
+        };
+        if let Some(code) = inline_rescue {
+            return Ok(code);
         }
-        if let Some(code) = self.trait_operation(e, false) {
+        if let Some(code) = operation_result {
             return code;
         }
         if let Some(code) = self.str_get(e, receiver, args, id)? {
