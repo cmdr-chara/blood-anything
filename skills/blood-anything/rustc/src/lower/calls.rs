@@ -3137,21 +3137,30 @@ impl<'tcx> Lower<'_, 'tcx> {
                     "{{ (baCallback0: {left}, baCallback1: {right}) -> {output} => if baCallback0 < baCallback1 {{ {output}.Less }} else if baCallback0 > baCallback1 {{ {output}.Greater }} else {{ {output}.Equal }} }}"
                 ));
             }
-            let key = Key::original(id);
-            let function = self
-                .program
-                .functions
-                .get(&key)
-                .ok_or("unsupported function callback")?;
+            let key = if fn_args.iter().all(|arg| arg.as_region().is_some()) {
+                Key::original(id)
+            } else {
+                if !id.is_local() || fn_args.has_non_region_param() || fn_args.has_escaping_bound_vars() {
+                    return Err("unsupported function callback".into());
+                }
+                let key = self.call_key(id, fn_args)?;
+                if key.is_original() || key.is_partial() {
+                    return Err("unsupported function callback".into());
+                }
+                key
+            };
+            let Some(function) = self.program.functions.get(&key) else {
+                if !key.is_original() && self.program.functions.contains_key(&Key::original(id)) {
+                    self.request = Some(key);
+                }
+                return Err("unsupported function callback".into());
+            };
             // A fallible target is not a rejection on its own: the wrapper
             // below captures the channel into the std.Result value ABI. Any
             // other effect — mutation, foreign needs — still cannot cross a
             // function value.
             if !id.is_local()
                 || function.todo.is_some()
-                || fn_args
-                    .iter()
-                    .any(|arg| arg.as_region().is_none())
                 || !function.effects.mutable.is_empty()
                 || !function.effects.needs.is_empty()
                 || (!function.effects.fails.is_empty() && function.error.is_none())
@@ -3159,8 +3168,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("unsupported function callback".into());
             }
-            let sig = self.tcx.fn_sig(id).instantiate_identity().skip_binder();
+            let sig = normalized_signature(self.tcx, key)?;
             let inputs = sig.inputs();
+            self.calls.push(Call {
+                target: key,
+                handles_error: true,
+                origins: vec![None; inputs.len()],
+            });
             let mismatch = expected_moves.is_some_and(|moves| {
                 moves
                     .iter()
@@ -3981,6 +3995,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                 })
             {
                 return Err("aliased mutable argument".into());
+            }
+        }
+        for index in function.callables.values().filter_map(|cb| cb.snapshot_param) {
+            let data = instantiation
+                .and_then(|args| args.get(index as usize))
+                .and_then(|arg| arg.as_type())
+                .ok_or("unresolved callback snapshot")?;
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            if data.has_non_region_param() || self.program.types.borrowed(data)
+                || !data.is_freeze(self.tcx, env)
+                || !self.program.types.snapshot_cloneable_data(data)
+            {
+                return Err("unsupported callback snapshot".into());
             }
         }
         // Only the parameters marked Copy in the generated signature need

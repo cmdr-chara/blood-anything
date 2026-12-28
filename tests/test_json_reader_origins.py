@@ -39,6 +39,12 @@ PARSES = [
     for scratch in ([], [65, 66])
     for validate in (True, False)
 ]
+TEXT = [
+    (reader, data, prefix)
+    for reader in ("SliceRead", "StrRead")
+    for data, prefix, validate in PARSES
+    if validate and (reader == "SliceRead" or b"\xff" not in data)
+]
 
 
 def reader_oracle(root):
@@ -63,6 +69,15 @@ pub fn probe() {
         let value = r.decode_hex_escape().map(u32::from).unwrap_or(65536);
         println!("{} {}", value, r.byte_offset());
     }
+    fn text<'a>(mut reader: impl Read<'a>, prefix: &[u8]) {
+        let mut scratch = prefix.to_vec();
+        let (tag, bytes, message) = match reader.parse_str(&mut scratch) {
+            Ok(Reference::Borrowed(s)) => (0, s.as_bytes().to_vec(), std::string::String::new()),
+            Ok(Reference::Copied(s)) => (1, s.as_bytes().to_vec(), std::string::String::new()),
+            Err(e) => (2, Vec::new(), std::format!("{}", e)),
+        };
+        println!("{} {}|{}|{:?}|{:?}", tag, reader.byte_offset(), message, scratch, bytes);
+    }
     fn parse(data: &[u8], prefix: &[u8], validate: bool) {
         let mut r = SliceRead::new(data);
         let mut scratch = prefix.to_vec();
@@ -84,6 +99,11 @@ pub fn probe() {
 """)
         for data, scratch, validate in PARSES:
             read.write(f"    parse(&{list(data)}, &{scratch}, {str(validate).lower()});\n")
+        for reader, data, prefix in TEXT:
+            value = f"&{list(data)}"
+            if reader == "StrRead":
+                value = f"core::str::from_utf8({value}).unwrap()"
+            read.write(f"    text({reader}::new({value}), &{prefix});\n")
         for data, start, control in SKIPS:
             read.write(f"""
     let mut r = SliceRead::new(&{list(data)});
@@ -124,12 +144,12 @@ class JsonReaders(unittest.TestCase):
             todos = {f["name"]: f["todo"] for f in report["functions"]}
             self.assertIsNone(todos["read__SliceRead__a__skip_to_escape"])
             for reader in ("SliceRead", "StrRead"):
-                for method in ("ignore_str", "decode_hex_escape"):
+                for method in ("ignore_str", "decode_hex_escape", "parse_str"):
                     self.assertIsNone(todos[f"read__{reader}__a__{method}"])
 
             lines = reader_oracle(root)
             self.assertIsNone(todos["read__SliceRead__a__parse_str_bytes"])
-            self.assertEqual(len(lines), 38 + len(PARSES))
+            self.assertEqual(len(lines), 38 + len(PARSES) + len(TEXT))
             results = iter(lines)
             tests = ["namespace baport"]
             for i, (data, prefix, validate) in enumerate(PARSES):
@@ -164,6 +184,39 @@ test "parse {i}" {{
     assert scratch.len() == {len(expected)}
     {"".join(f"assert scratch[{j}] == {byte}; " for j, byte in enumerate(expected))}
 }}
+""")
+            for i, (reader, data, prefix) in enumerate(TEXT):
+                status, message, buffer, content = next(results).split("|")
+                tag, index = status.split()
+                expected = json.loads(buffer)
+                text = json.loads(content)
+                initial = f"SliceRead {{ slice: {list(data)}, index: 0 }}"
+                cursor = "r.index"
+                if reader == "StrRead":
+                    initial = f"StrRead {{ delegate: {initial} }}"
+                    cursor = "r.delegate.index"
+                tests.append(f"""
+test "text {i}" {{
+    let r = {initial}
+    let scratch: Vec<u8> = {prefix}
+    let result = try read__{reader}__a__parse_str(mut r, mut scratch)
+    let tag: u32 = match result {{
+        .Ok(.Borrowed {{ field0: s }}) => {{ checkText(s, {text}); 0 }},
+        .Ok(.Copied {{ field0: s }}) => {{ checkText(s, {text}); 1 }},
+        .Err(e) => {{ assert error__Error_fmt(e.value) == {json.dumps(message)}; 2 }}
+    }}
+    assert tag == {tag}
+    assert {cursor} == {index}
+    assert scratch.len() == {len(expected)}
+    {"".join(f"assert scratch[{j}] == {byte}; " for j, byte in enumerate(expected))}
+}}
+""")
+            tests.append("""
+priv fn checkText(s: str, expected: [u8]) {
+    let actual: [u8] = s
+    assert actual.len() == expected.len()
+    for i in 0u64..expected.len() { assert actual[i] == expected[i] }
+}
 """)
             for i, (data, start, control) in enumerate(SKIPS):
                 tests.append(f"""

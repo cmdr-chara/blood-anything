@@ -98,6 +98,9 @@ pub struct Call<'tcx> {
 #[derive(Clone, Default)]
 pub struct Callable {
     pub text: String,
+    // A shared success payload can move through the callback without Copy.
+    // Its concrete representation must be proved when binding the callback.
+    pub snapshot_param: Option<u32>,
     // Bare non-Copy inputs are consumed by the callback. Shared reference
     // inputs and Copy inputs keep Blood's default read convention.
     pub moves: Vec<bool>,
@@ -574,6 +577,7 @@ fn callable<'tcx>(
     // as a value, and only its success payload can be a tied snapshot.
     let result = result_parts(tcx, output);
     let success = result.map_or(output, |(ok, _)| ok);
+    let mut snapshot_param = None;
     if let ty::Ref(region, inner, hir::Mutability::Not) = *success.kind()
         && !static_factory
     {
@@ -582,7 +586,12 @@ fn callable<'tcx>(
             && parameters.iter().any(|input| matches!(*input.kind(),
                 ty::Ref(source, _, hir::Mutability::Not) if source == region));
         let data = tcx.erase_and_anonymize_regions(inner);
-        if !tied || types.borrowed(data) || !types.snapshot_cloneable_data(data) {
+        if !tied || types.borrowed(data) {
+            return Err("unsupported callback snapshot".into());
+        }
+        if let ty::Param(param) = data.kind() {
+            snapshot_param = Some(param.index);
+        } else if !types.snapshot_cloneable_data(data) {
             return Err("unsupported callback snapshot".into());
         }
     } else if !static_factory && types.borrowed(success) {
@@ -700,6 +709,7 @@ fn callable<'tcx>(
     };
     Ok(Some(Callable {
         text: format!("({inputs}) -> {output}"),
+        snapshot_param,
         moves,
     }))
 }
