@@ -72,6 +72,19 @@ pub fn flatten_copy<T: Copy>(values: Vec<[T; 2]>) -> Vec<T> {
 pub fn flatten_copy_odd(values: Vec<[OddCopy; 2]>) -> Vec<OddCopy> {
     flatten_copy(values)
 }
+pub static CLONE_INCREMENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[derive(Debug, PartialEq, Eq)]
+pub struct CountCopy(pub u8);
+impl Copy for CountCopy {}
+impl Clone for CountCopy {
+    fn clone(&self) -> Self {
+        CLONE_INCREMENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self
+    }
+}
+pub fn flatten_copy_count(values: Vec<[CountCopy; 2]>) -> Vec<CountCopy> {
+    flatten_copy(values)
+}
 fn takes_fixed(view: &mut [[u8; 2]; 2]) {
     view[1][0] = 8;
 }
@@ -118,6 +131,18 @@ fn main() {
         app::flatten_copy_odd(vec![[app::OddCopy(3), app::OddCopy(4)]]),
         vec![app::OddCopy(3), app::OddCopy(4)]
     );
+    use std::sync::atomic::Ordering;
+    app::CLONE_INCREMENTS.store(0, Ordering::SeqCst);
+    assert_eq!(
+        app::flatten_copy::<app::CountCopy>(vec![[app::CountCopy(1), app::CountCopy(2)]]),
+        vec![app::CountCopy(1), app::CountCopy(2)]
+    );
+    assert_eq!(app::CLONE_INCREMENTS.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        app::flatten_copy_count(vec![[app::CountCopy(3), app::CountCopy(4)]]),
+        vec![app::CountCopy(3), app::CountCopy(4)]
+    );
+    assert_eq!(app::CLONE_INCREMENTS.load(Ordering::SeqCst), 0);
     let mut log = Vec::new();
     assert_eq!(app::flatten_effect(vec![[5, 6]], &mut log), vec![5, 6]);
     assert_eq!(log, vec![1]);
@@ -145,19 +170,30 @@ class MutArrayViewFlatten(unittest.TestCase):
             for name in [
                 "palette", "view_len", "owner_after", "flatten_scalar", "flatten_effect",
                 "flatten_n", "flatten_n2", "flatten_u16", "flatten_bool", "flatten_zero",
-                "flatten_copy", "flatten_copy_odd",
+                "flatten_copy", "flatten_copy_odd", "flatten_copy_count",
             ]:
                 self.assertIsNone(functions[name]["todo"], name)
             instances = {item["name"]: item for item in report["instances"]}
             self.assertIsNone(instances["flatten_n__2"]["todo"])
             for name in ["flatten_nonscalar", "pass_fixed", "partial_view"]:
                 self.assertIsNotNone(functions[name]["todo"], name)
+            blood = (port / "port.blood").read_text()
+            generic_start = blood.index("pub fn flatten_copy<T")
+            generic_body = blood[generic_start:blood.index("\n}\n", generic_start)]
+            self.assertIn("copy_value", generic_body)
+            self.assertNotIn("clone_op", generic_body)
+            caller_start = blood.index("pub fn flatten_copy_count")
+            caller_body = blood[caller_start:blood.index("\n}\n", caller_start)]
+            self.assertNotIn("clone_op", caller_body)
 
             (port / "array_view_test.blood").write_text(r'''namespace baport
 struct K2 {}
 impl BaConst_usize for K2 { fn value() -> u64 { 2u64 } }
 impl BaTrait_std_marker_Copy for OddCopy {
     fn copy_value(value: OddCopy) -> OddCopy { value }
+}
+impl BaTrait_std_marker_Copy for CountCopy {
+    fn copy_value(value: CountCopy) -> CountCopy { value }
 }
 test "mutable array view and flatten" {
     let out = palette([0u8, 1u8, 2u8], [(10u8, 20u8, 30u8), (40u8, 50u8, 60u8)], .Some(1u8))
@@ -184,6 +220,12 @@ test "mutable array view and flatten" {
     let copied_odd = flatten_copy_odd([[OddCopy { field0: 5u8 }, OddCopy { field0: 6u8 }]])
     assert copied_odd[0].field0 == 5u8
     assert copied_odd[1].field0 == 6u8
+    let counted_generic = flatten_copy<CountCopy>([[CountCopy { field0: 1u8 }, CountCopy { field0: 2u8 }]])
+    assert counted_generic[0].field0 == 1u8
+    assert counted_generic[1].field0 == 2u8
+    let counted_caller = flatten_copy_count([[CountCopy { field0: 3u8 }, CountCopy { field0: 4u8 }]])
+    assert counted_caller[0].field0 == 3u8
+    assert counted_caller[1].field0 == 4u8
     let log: Vec<u8> = []
     assert flatten_effect([[5u8, 6u8]], mut log) == [5u8, 6u8]
     assert log == [1u8]

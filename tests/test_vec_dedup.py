@@ -60,6 +60,22 @@ fn main() {
     assert!(floats[0].is_nan());
     assert!(floats[1].is_nan());
     assert_eq!(floats[2..], [1.0, 2.0, 1.0]);
+    let neg_zero = f64::from_bits(1u64 << 63);
+    let pos_zero = f64::from_bits(0);
+    let neg_first = app::dedup_f64(vec![neg_zero, pos_zero]);
+    assert_eq!(neg_first.len(), 1);
+    assert_eq!(neg_first[0].to_bits(), 1u64 << 63);
+    let pos_first = app::dedup_f64(vec![pos_zero, neg_zero]);
+    assert_eq!(pos_first.len(), 1);
+    assert_eq!(pos_first[0].to_bits(), 0);
+    let nan1 = f64::from_bits(0x7ff8000000000001);
+    let nan2 = f64::from_bits(0x7ff8000000000002);
+    let nans = app::dedup_f64(vec![nan1, nan1, nan2, nan1]);
+    assert_eq!(nans.len(), 4);
+    assert_eq!(
+        nans.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        vec![nan1.to_bits(), nan1.to_bits(), nan2.to_bits(), nan1.to_bits()]
+    );
     let (reused, len) = app::dedup_reused(vec![7, 7, 8]);
     assert_eq!(len, 2);
     assert_eq!(reused, vec![7, 8]);
@@ -104,6 +120,20 @@ test "primitive vec dedup" {
     assert floats[2] == 1.0f64
     assert floats[3] == 2.0f64
     assert floats[4] == 1.0f64
+    let neg_first = dedup_f64([f64.from_bits(9223372036854775808u64), f64.from_bits(0u64)])
+    assert neg_first.len() == 1u64
+    assert neg_first[0].to_bits() == 9223372036854775808u64
+    let pos_first = dedup_f64([f64.from_bits(0u64), f64.from_bits(9223372036854775808u64)])
+    assert pos_first.len() == 1u64
+    assert pos_first[0].to_bits() == 0u64
+    let nan1 = f64.from_bits(9221120237041090561u64)
+    let nan2 = f64.from_bits(9221120237041090562u64)
+    let nans = dedup_f64([nan1, nan1, nan2, nan1])
+    assert nans.len() == 4u64
+    assert nans[0].to_bits() == 9221120237041090561u64
+    assert nans[1].to_bits() == 9221120237041090561u64
+    assert nans[2].to_bits() == 9221120237041090562u64
+    assert nans[3].to_bits() == 9221120237041090561u64
     let (reused, len) = dedup_reused([7u8, 7u8, 8u8])
     assert len == 2u64
     assert reused == [7u8, 8u8]
