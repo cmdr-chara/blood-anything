@@ -2,6 +2,7 @@ mod atomic;
 mod byte_cursor;
 mod byte_search;
 pub(crate) use atomic::atomic_store_wrapper;
+pub(crate) use traits::merge_lifted_slots;
 mod calls;
 mod component;
 pub(crate) use component::{ComponentKind, ComponentOp};

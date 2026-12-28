@@ -498,6 +498,88 @@ class LiftedCollision(unittest.TestCase):
             self.assertEqual(result["failed"], 0)
             self.assertEqual(result["refused"], 0)
 
+CONFLICT = """
+pub trait DuoG {
+    type Out;
+    fn ma<E>(&self, v: u64) -> Result<u64, E>;
+    fn mb<E>(&self, v: u64) -> Result<u64, E>;
+}
+pub struct G;
+impl DuoG for G {
+    type Out = u64;
+    fn ma<E>(&self, v: u64) -> Result<u64, E> { Ok(v % 11) }
+    fn mb<E>(&self, v: u64) -> Result<u64, E> { Ok(v % 13) }
+}
+
+// Both methods use a method parameter named E, but the caller feeds two
+// DIFFERENT type parameters into them: the same name would land at two
+// different positional slots, so no positional rule may apply. Variant 1:
+// ma first.
+pub fn conflict_ab<V: DuoG<Out = u64>, X, Y>(c: V, x: u64) -> u64 {
+    let a = match c.ma::<X>(x) { Ok(v) => v, Err(_) => 0 };
+    let b = match c.mb::<Y>(x) { Ok(v) => v, Err(_) => 0 };
+    a + b
+}
+
+// Variant 2: the same three-way shape in reversed call order must refuse
+// identically; the absorbing conflict cannot depend on operation order.
+pub fn conflict_ba<V: DuoG<Out = u64>, X, Y>(c: V, x: u64) -> u64 {
+    let b = match c.mb::<Y>(x) { Ok(v) => v, Err(_) => 0 };
+    let a = match c.ma::<X>(x) { Ok(v) => v, Err(_) => 0 };
+    a + b
+}
+
+// A monomorphic caller feeding one single error type to both methods is
+// fine: same name, same slot.
+pub fn fine<V: DuoG<Out = u64>, X>(c: V, x: u64) -> u64 {
+    let a = match c.ma::<X>(x) { Ok(v) => v, Err(_) => 0 };
+    let b = match c.mb::<X>(x) { Ok(v) => v, Err(_) => 0 };
+    a + b
+}
+
+pub struct ErrA;
+pub fn use_fine(x: u32) -> u32 {
+    fine::<G, ErrA>(G, (x % 100) as u64) as u32
+}
+"""
+
+CONFLICT_MAIN = """
+fn main() {
+    for x in [0u32, 1, 3, 7, 50, 99, 255, 4294967295] {
+        println!("uf {} {}", x, rsapp::use_fine(x));
+    }
+}
+"""
+
+
+class LiftedAbsorbingConflict(unittest.TestCase):
+    def test_absorbing_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "app"
+            (app / "src").mkdir(parents=True)
+            (app / "Cargo.toml").write_text(
+                '[package]\nname = "rsapp"\nversion = "0.1.0"\nedition = "2021"\n'
+            )
+            (app / "src" / "lib.rs").write_text(CONFLICT)
+            (app / "src" / "main.rs").write_text(CONFLICT_MAIN)
+            cargo = subprocess.run(
+                ["cargo", "run", "--release", "--quiet"],
+                cwd=app, capture_output=True,
+            )
+            self.assertEqual(cargo.returncode, 0, cargo.stderr.decode()[-300:])
+            out = Path(tmp) / "out"
+            translate = subprocess.run(
+                CLI + [str(app / "Cargo.toml"), str(out)],
+                capture_output=True,
+            )
+            self.assertEqual(translate.returncode, 0, translate.stderr.decode()[-300:])
+            port = (out / "port.blood").read_text()
+            # Both orderings refuse the conflicting generic body the same
+            # way; the consistent single-slot shape keeps translating.
+            self.assertNotIn("pub fn conflict_ab(", port)
+            self.assertNotIn("pub fn conflict_ba(", port)
+            self.assertIn("pub fn use_fine", port)
+
 
 if __name__ == "__main__":
     unittest.main()

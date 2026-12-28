@@ -279,6 +279,29 @@ pub struct Operation<'tcx> {
     pub nested_witness: Option<crate::program::NestedWitness>,
 }
 
+// Merge one operation's lifted slots into the per-owner collection.
+// `None` is absorbing: once two operations disagree on the position of
+// one name no positional rule can ever apply to that owner, however many
+// later operations happen to agree with either side.
+pub(crate) fn merge_lifted_slots(
+    entry: &mut Option<Vec<(String, u32)>>,
+    lifted: Vec<(String, u32)>,
+) {
+    let Some(slots) = entry.as_mut() else {
+        return;
+    };
+    for (name, index) in lifted {
+        if let Some((_, existing)) = slots.iter().find(|(n, _)| *n == name) {
+            if *existing != index {
+                *entry = None;
+                return;
+            }
+        } else {
+            slots.push((name, index));
+        }
+    }
+}
+
 fn self_type_token(ty: &str) -> bool {
     let mut start = 0;
     let bytes = ty.as_bytes();

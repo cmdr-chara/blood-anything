@@ -5481,7 +5481,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     // trait bound this instantiation exercises: the rows can
                     // only ever be needed where a concrete use exists, and
                     // rustc has already proven each of these instantiations.
-                    let mut lifted_traits: HashMap<DefId, Vec<(String, u32)>> = HashMap::new();
+                    let mut lifted_traits: HashMap<DefId, Option<Vec<(String, u32)>>> = HashMap::new();
                     for operation in &function.operations {
                         // Identity, not names: a lifted entry carries the
                         // caller-scoped type parameter itself, so the callee
@@ -5499,35 +5499,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                             })
                             .collect();
                         if !lifted.is_empty() {
-                            // Union, never first-wins: two operations of the
-                            // same trait can lift different slots, and losing
-                            // one would drop its rows and its bound argument.
-                            // The same name at two different positions is a
-                            // genuine ambiguity no positional rule resolves.
                             let entry = lifted_traits
                                 .entry(operation.owner)
-                                .or_insert_with(Vec::new);
-                            for (name, index) in lifted {
-                                if let Some((_, existing)) =
-                                    entry.iter().find(|(n, _)| *n == name)
-                                {
-                                    if *existing != index {
-                                        entry.clear();
-                                        break;
-                                    }
-                                } else {
-                                    entry.push((name, index));
-                                }
-                            }
+                                .or_insert_with(|| Some(Vec::new()));
+                            crate::lower::merge_lifted_slots(entry, lifted);
                         }
                     }
                     for (witness_trait, lifted) in lifted_traits {
-                        if lifted.is_empty() {
-                            // A same-name position conflict cleared the
-                            // entry: no positional rule applies, so nothing
-                            // is collected and validation refuses the use.
+                        let Some(lifted) = lifted else {
+                            // An absorbing positional conflict: no rule
+                            // applies, nothing is collected, and validation
+                            // refuses any use that needed these slots.
                             continue;
-                        }
+                        };
                         let mut implementor_index = None;
                         let mut ambiguous = false;
                         for clause in self.tcx.param_env(key.id).caller_bounds() {

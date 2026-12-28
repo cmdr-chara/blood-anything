@@ -11243,7 +11243,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 if callee.todo.is_some() {
                     continue;
                 }
-                let mut lifted_traits: HashMap<DefId, Vec<(String, u32)>> = HashMap::new();
+                let mut lifted_traits: HashMap<DefId, Option<Vec<(String, u32)>>> = HashMap::new();
                 for operation in &callee.operations {
                     let lifted: Vec<(String, u32)> = operation
                         .method_types
@@ -11257,33 +11257,18 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         })
                         .collect();
                     if !lifted.is_empty() {
-                        // Union across operations, exactly like the
-                        // in-lowering hook: different operations of one
-                        // trait can lift different slots.
                         let entry = lifted_traits
                             .entry(operation.owner)
-                            .or_insert_with(Vec::new);
-                        for (name, index) in lifted {
-                            if let Some((_, existing)) =
-                                entry.iter().find(|(n, _)| *n == name)
-                            {
-                                if *existing != index {
-                                    entry.clear();
-                                    break;
-                                }
-                            } else {
-                                entry.push((name, index));
-                            }
-                        }
+                            .or_insert_with(|| Some(Vec::new()));
+                        crate::lower::merge_lifted_slots(entry, lifted);
                     }
                 }
                 for (witness_trait, lifted) in lifted_traits {
-                        if lifted.is_empty() {
-                            // A same-name position conflict cleared the
-                            // entry: no positional rule applies, so nothing
-                            // is collected and validation refuses the use.
-                            continue;
-                        }
+                    let Some(lifted) = lifted else {
+                        // An absorbing positional conflict: nothing is
+                        // collected and validation refuses the use.
+                        continue;
+                    };
                     let mut implementor_index = None;
                     let mut ambiguous = false;
                     for clause in tcx.param_env(call.target.id).caller_bounds() {
