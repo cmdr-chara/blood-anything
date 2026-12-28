@@ -96,6 +96,26 @@ pub fn enum_scan() -> f64 {
     total
 }
 
+trait Bump {
+    fn bump(&mut self);
+}
+impl Bump for usize {
+    fn bump(&mut self) {
+        *self += 1;
+    }
+}
+
+pub fn capture_autoborrow_negative() -> f64 {
+    let data = [1.0f64, 2.0];
+    let mut count = 0usize;
+    let mut it = data.iter().scan(0.0f64, move |acc, x| {
+        count.bump();
+        *acc += *x;
+        Some(*acc)
+    });
+    it.next().unwrap_or(0.0)
+}
+
 pub fn collision_two_closures() -> f64 {
     let data = [1.0f64, 2.0, 3.0];
     let mut add = data.iter().scan(0.0f64, |acc, x| {
@@ -156,6 +176,8 @@ class ScanValue(unittest.TestCase):
             )
             data = json.loads((target / "translation.json").read_text())
             blocked = {f["rust"]: f["todo"] for f in data["functions"] if f["todo"]}
+            self.assertIn("capture_autoborrow_negative", blocked)
+            self.assertIn("captures", blocked["capture_autoborrow_negative"])
             for wanted in ["make_scan", "consume_scan_while", "scan_resume_after_none",
                            "scan_first_only", "collision_two_closures",
                            "make_weighted", "consume_weighted", "capture_relay", "enum_scan"]:

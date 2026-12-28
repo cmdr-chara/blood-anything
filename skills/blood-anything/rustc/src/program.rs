@@ -4745,7 +4745,18 @@ impl<'tcx> Function<'tcx> {
             // state machine erases its cursor into owned snapshot data, so
             // a successful owned rendering admits it and nothing else.
             let revealed = crate::types::reveal_local_iterators_deep(tcx, output, 0);
-            if types.scan_parts(revealed).is_none() || types.blood(revealed).is_err() {
+            // A scan machine may escape either bare or as the success
+            // payload of a Result: the representation is owned either way,
+            // so the borrow exists only in the type algebra.
+            let scan = if types.scan_parts(revealed).is_some() {
+                true
+            } else if let Some((ok, _)) = crate::types::result_parts(tcx, revealed) {
+                let inner = crate::types::reveal_local_iterators_deep(tcx, ok, 0);
+                types.scan_parts(inner).is_some()
+            } else {
+                false
+            };
+            if !scan || types.blood(revealed).is_err() {
                 return Err("escaping borrow".into());
             }
         }

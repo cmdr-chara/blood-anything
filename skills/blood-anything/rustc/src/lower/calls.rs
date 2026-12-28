@@ -3944,7 +3944,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !(element.is_numeric() || element.is_bool()) {
             return false;
         }
-        !matches!(arg.kind, E::Path(_))
+        // Only a construction is a temporary rustc moves exactly once.
+        // Paths, field projections, indexing, dereferences and borrows all
+        // observe storage that outlives the call, so none of them can
+        // prove linearity.
+        matches!(arg.kind, E::Call(..) | E::MethodCall(..))
+            && self.check.expr_ty_adjusted(arg) == actual
     }
 
     pub(super) fn invoke_instantiated(
@@ -4076,7 +4081,35 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Only the parameters marked Copy in the generated signature need
         // copyable substitutions. In particular, Self::Item: Copy says
         // nothing about Self. Use rustc's indices, which include lifetimes.
-        let hir_args = args;
+        // Linearity is proven per parameter through the exact zip of the
+        // declared inputs with the argument expressions, never by type
+        // shape: a second argument of the same type can never serve as the
+        // proof for the first parameter. rustc moves a temporary into the
+        // callee exactly once, and inside the callee every move is linear
+        // by MIR construction, so the erased bitwise copies always
+        // duplicate dead storage.
+        let mut linear_params = std::collections::BTreeSet::new();
+        if key.args.is_none() {
+            let declared_inputs = self.tcx.fn_sig(key.id).skip_binder().inputs().skip_binder();
+            for (input, &arg) in declared_inputs.iter().zip(args.iter()) {
+                let whole_actual = self.check.expr_ty_adjusted(arg).peel_refs();
+                for param in input
+                    .peel_refs()
+                    .walk()
+                    .filter_map(|part| part.as_type())
+                    .filter_map(|ty| match ty.kind() {
+                        ty::Param(param) => Some(param),
+                        _ => None,
+                    })
+                {
+                    let actual = param_substitution(input.peel_refs(), whole_actual, param.index)
+                        .unwrap_or(whole_actual);
+                    if self.linear_vec_cursor_argument(actual, arg) {
+                        linear_params.insert(param.index);
+                    }
+                }
+            }
+        }
         if key.args.is_none()
             && let Some(args) = instantiation
         {
@@ -4090,18 +4123,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 } else {
                     self.program.types.is_copy(actual)
                 };
-                // The rustc generic indices do not map directly onto the
-                // argument expressions, so the temporary linearity proof
-                // looks the argument up by its exact type: vector cursor
-                // types are distinct per element, and a second argument of
-                // the same type passed through a path is still rejected
-                // because that path fails its own check.
-                let linear = hir_args.iter().any(|arg| {
-                    !matches!(arg.kind, E::Path(_))
-                        && self.check.expr_ty_adjusted(arg).peel_refs() == actual
-                        && self.linear_vec_cursor_argument(actual, arg)
-                });
-                if !copy && !linear {
+                if !copy && !linear_params.contains(&index) {
                     return Err("generic argument that moves".into());
                 }
             }
@@ -4142,7 +4164,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     } else {
                         self.program.types.is_copy(actual)
                     })
-                    && !self.linear_vec_cursor_argument(actual, arg)
+                    && !linear_params.contains(&param.index)
                 {
                     return Err("generic argument that moves".into());
                 }
