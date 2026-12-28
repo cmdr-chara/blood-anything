@@ -2016,10 +2016,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         let method = self.check.type_dependent_def_id(e.hir_id)?;
         // Reduce closure terminals on an iterator temporary or a generic
         // cursor. Rust inserts a mutable borrow for owned cursors too.
-        if matches!(self.tcx.item_name(method).as_str(), "all" | "any" | "find" | "find_map" | "rfind")
+        let terminal_name = self.tcx.item_name(method).as_str().to_string();
+        if matches!(terminal_name.as_str(), "all" | "any" | "find" | "find_map" | "rfind" | "try_fold")
             && (self.direct_opaque_into_receiver(receiver)
                 || (self.iterator_cursor_place(method, receiver)
-                    && matches!(args, [arg] if matches!(arg.kind, E::Closure(_)))
+                    && (matches!(args, [arg] if matches!(arg.kind, E::Closure(_)))
+                        || (terminal_name.as_str() == "try_fold"
+                            && matches!(args, [_, f] if matches!(f.kind, E::Closure(_)))))
                     && matches!(
                         self.check.expr_ty_adjusted(receiver).kind(),
                         ty::Ref(_, inner, hir::Mutability::Mut)

@@ -1,0 +1,415 @@
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills/blood-anything"
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+CHECKOUT = Path(os.environ.get("BA_ITERTOOLS_CHECKOUT", ROOT.parent / "clones" / "itertools"))
+
+
+def installed():
+    return shutil.which("blood") and shutil.which("rustup")
+
+
+def blood_env():
+    return {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"}
+
+
+def run_native_and_check(port, test):
+    env = blood_env()
+    native = subprocess.run(
+        ["blood", "test", "--engine", "native", "--db", port / "native-db", test],
+        cwd=port,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    return native, subprocess.run(
+        ["blood", "check", "--json", "--all-errors", "--db", port / "check-db"],
+        cwd=port,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+STANDALONE = r"""
+pub struct WS<I> { pub iter: I }
+pub fn ws<I>(iter: I) -> WS<I> { WS { iter } }
+impl<I, A> Iterator for WS<I>
+where I: Iterator<Item = Option<A>> {
+    type Item = A;
+    fn next(&mut self) -> Option<A> {
+        match self.iter.next() { None | Some(None) => None, Some(elt) => elt }
+    }
+    fn fold<B, F>(mut self, acc: B, mut f: F) -> B
+    where F: FnMut(B, A) -> B {
+        let res = self.iter.try_fold(acc, |acc, item| match item {
+            Some(item) => Ok(f(acc, item)),
+            None => Err(acc),
+        });
+        match res { Ok(val) => val, Err(val) => val }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct OptWheel { pub index: u64, pub end: u64, pub none_at: u64 }
+impl Iterator for OptWheel {
+    type Item = Option<u64>;
+    fn next(&mut self) -> Option<Option<u64>> {
+        if self.index >= self.end { None } else {
+            let at = self.index;
+            self.index += 1;
+            if at == self.none_at { Some(None) } else { Some(Some(at + 1)) }
+        }
+    }
+}
+
+pub fn fold_direct<I, A, B, F>(iter: I, acc: B, f: F) -> B
+where I: Iterator<Item = Option<A>>, F: FnMut(B, A) -> B {
+    ws(iter).fold(acc, f)
+}
+
+pub fn hit() -> u64 {
+    fold_direct(OptWheel { index: 0, end: 4, none_at: 2 }, 0u64, |a, x| a * 100 + x)
+}
+pub fn full() -> u64 {
+    fold_direct(OptWheel { index: 0, end: 3, none_at: 9 }, 0u64, |a, x| a * 100 + x)
+}
+pub fn empty() -> u64 {
+    fold_direct(OptWheel { index: 0, end: 0, none_at: 9 }, 7u64, |a, x| a * 100 + x)
+}
+pub fn first() -> u64 {
+    fold_direct(OptWheel { index: 0, end: 3, none_at: 0 }, 9u64, |a, x| a * 100 + x)
+}
+"""
+
+ORACLE_TAIL = r"""
+fn main() {
+    println!("hit:{}", hit());
+    println!("full:{}", full());
+    println!("empty:{}", empty());
+    println!("first:{}", first());
+}
+"""
+
+OVERRIDE = r"""
+#![feature(try_trait_v2)]
+use std::ops::Try;
+
+pub struct WS<I> { pub iter: I }
+pub fn ws<I>(iter: I) -> WS<I> { WS { iter } }
+impl<I, A> Iterator for WS<I>
+where I: Iterator<Item = Option<A>> {
+    type Item = A;
+    fn next(&mut self) -> Option<A> {
+        match self.iter.next() { None | Some(None) => None, Some(elt) => elt }
+    }
+    fn fold<B, F>(mut self, acc: B, mut f: F) -> B
+    where F: FnMut(B, A) -> B {
+        let res = self.iter.try_fold(acc, |acc, item| match item {
+            Some(item) => Ok(f(acc, item)),
+            None => Err(acc),
+        });
+        match res { Ok(val) => val, Err(val) => val }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Jump(pub u32);
+impl Iterator for Jump {
+    type Item = Option<u32>;
+    fn next(&mut self) -> Option<Option<u32>> {
+        self.0 += 1;
+        if self.0 > 4 { None } else { Some(Some(self.0)) }
+    }
+    fn try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+    where
+        F: FnMut(B, Option<u32>) -> R,
+        R: Try<Output = B>,
+    {
+        self.0 += 42;
+        f(init, Some(self.0))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Step(pub u32, pub u32);
+impl Iterator for Step {
+    type Item = Option<u32>;
+    fn next(&mut self) -> Option<Option<u32>> {
+        if self.0 >= self.1 { None } else { self.0 += 1; Some(Some(self.0)) }
+    }
+}
+
+pub fn fold_direct<I, A, B, F>(iter: I, acc: B, f: F) -> B
+where I: Iterator<Item = Option<A>>, F: FnMut(B, A) -> B {
+    ws(iter).fold(acc, f)
+}
+pub fn step_state() -> u32 {
+    ws(Step(0, 3)).fold(0u32, |a, x| a * 100 + x)
+}
+pub fn jump_fold_state() -> u32 {
+    ws(Jump(0)).fold(0u32, |a, x| a + x)
+}
+"""
+
+OVERRIDE_ORACLE = r"""
+fn main() {
+    println!("step:{}", step_state());
+    println!("jump:{}", jump_fold_state());
+}
+"""
+
+REAL_ORACLE = r"""
+use itertools::Itertools;
+
+struct Opts { index: u64, end: u64, none_at: u64 }
+impl Iterator for Opts {
+    type Item = Option<u64>;
+    fn next(&mut self) -> Option<Option<u64>> {
+        if self.index >= self.end { None } else {
+            let at = self.index;
+            self.index += 1;
+            if at == self.none_at { Some(None) } else { Some(Some(at + 1)) }
+        }
+    }
+}
+
+fn main() {
+    let r = (0..5).map(|x| if x == 2 { None } else { Some(x as u64 + 1) })
+        .while_some()
+        .fold(0u64, |a, x| a * 100 + x);
+    println!("hit:{r}");
+    let r = Opts { index: 0, end: 3, none_at: 9 }.while_some().fold(0u64, |a, x| a * 100 + x);
+    println!("full:{r}");
+    let r = Opts { index: 0, end: 0, none_at: 9 }.while_some().fold(7u64, |a, x| a * 100 + x);
+    println!("empty:{r}");
+    let r = Opts { index: 0, end: 4, none_at: 0 }.while_some().fold(9u64, |a, x| a * 100 + x);
+    println!("first:{r}");
+}
+"""
+
+BLOOD_TEST = r"""
+@derive(Copy)
+pub struct WOpts { pub index: u64, pub end: u64, pub none_at: u64 }
+
+impl BaTrait_std_iter_Iterator<Option<u64>> for WOpts {
+    fn next(mut arg0: Self) -> Option<Option<u64>> {
+        if arg0.index >= arg0.end { Option<Option<u64>>.None } else {
+            let at = arg0.index
+            arg0.index += 1
+            if at == arg0.none_at { Option<Option<u64>>.Some(Option<u64>.None) } else { Option<Option<u64>>.Some(Option<u64>.Some(at + 1)) }
+        }
+    }
+}
+
+fn direct_hit() -> u64 {
+    let input = WS<WOpts> { iter: WOpts { index: 0, end: 4, none_at: 2 } }
+    WS_I__fold<WOpts, u64, u64>(move input, move 0, { (a: u64, x: u64) -> u64 => a * 100 + x })
+}
+fn direct_full() -> u64 {
+    let input = WS<WOpts> { iter: WOpts { index: 0, end: 3, none_at: 9 } }
+    WS_I__fold<WOpts, u64, u64>(move input, move 0, { (a: u64, x: u64) -> u64 => a * 100 + x })
+}
+fn direct_empty() -> u64 {
+    let input = WS<WOpts> { iter: WOpts { index: 0, end: 0, none_at: 9 } }
+    WS_I__fold<WOpts, u64, u64>(move input, move 7, { (a: u64, x: u64) -> u64 => a * 100 + x })
+}
+fn direct_first() -> u64 {
+    let input = WS<WOpts> { iter: WOpts { index: 0, end: 3, none_at: 0 } }
+    WS_I__fold<WOpts, u64, u64>(move input, move 9, { (a: u64, x: u64) -> u64 => a * 100 + x })
+}
+
+test "opaque try_fold result direct generic" {
+    assert hit() == 102u64
+    assert full() == 10203u64
+    assert empty() == 7u64
+    assert first() == 9u64
+    assert direct_hit() == 102u64
+    assert direct_full() == 10203u64
+    assert direct_empty() == 7u64
+    assert direct_first() == 9u64
+}
+"""
+
+
+@unittest.skipUnless(installed(), "blood/rustup missing")
+class OpaqueTryFold(unittest.TestCase):
+    def translate(self, source, name="probe"):
+        tmp = Path(tempfile.mkdtemp(prefix="ba-tryfold-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = tmp / f"{name}.rs"
+        src.write_text(source)
+        out = tmp / "port"
+        result = subprocess.run(
+            CLI + [str(src), str(out)],
+            capture_output=True,
+            text=True,
+            env=blood_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        return out
+
+    def rust_oracle(self, source, tail):
+        tmp = Path(tempfile.mkdtemp(prefix="ba-tryfold-oracle-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = tmp / "oracle.rs"
+        src.write_text(source + tail)
+        binary = tmp / "oracle"
+        build = subprocess.run(
+            ["rustup", "run", TOOLCHAIN, "rustc", "--edition", "2024", str(src), "-o", str(binary)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(build.returncode, 0, build.stderr[-1500:])
+        run = subprocess.run([str(binary)], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout
+
+    def test_standalone(self):
+        oracle = self.rust_oracle(STANDALONE, ORACLE_TAIL)
+        self.assertEqual(
+            oracle,
+            "hit:102\nfull:10203\nempty:7\nfirst:9\n",
+        )
+
+    def test_standalone_translation(self):
+        out = self.translate(STANDALONE)
+        report = json.loads((out / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        for key in ["<WS<I> as std::iter::Iterator>::fold", "hit", "full", "empty", "first"]:
+            self.assertIsNone(items[key]["todo"], key)
+        test = out / "tryfold_test.blood"
+        test.write_text("namespace baport\n" + BLOOD_TEST)
+        native, check = run_native_and_check(out, test)
+        self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+        self.assertIn("executed=1 passed=1 failed=0", native.stdout)
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+
+    def test_override_rejected(self):
+        oracle = self.rust_oracle(OVERRIDE, OVERRIDE_ORACLE)
+        self.assertIn("jump:42", oracle)
+        out = self.translate(OVERRIDE)
+        report = json.loads((out / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIn(
+            items["jump_fold_state"]["todo"],
+            {"concrete trait witness", "iterator try_fold witness"},
+        )
+        self.assertIsNone(items["step_state"]["todo"])
+        self.assertIn("step:10203", oracle)
+
+    @unittest.skipUnless((CHECKOUT / "Cargo.toml").is_file(), "requires the pinned itertools checkout")
+    def test_itertools_while_some_fold_direct_generic(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "oracle/src").mkdir(parents=True)
+            (root / "oracle/Cargo.toml").write_text(
+                '[package]\nname="wsfold-oracle"\nversion="0.1.0"\nedition="2021"\n'
+                '[dependencies]\n'
+                f'itertools={{ path={json.dumps(str(CHECKOUT.resolve()))} }}\n'
+            )
+            (root / "oracle/src/main.rs").write_text(REAL_ORACLE)
+            oracle_run = subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet", "--offline"],
+                cwd=root / "oracle",
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(oracle_run.returncode, 0, oracle_run.stdout + oracle_run.stderr)
+            rows = dict(line.split(":", 1) for line in oracle_run.stdout.splitlines())
+            self.assertEqual(rows, {
+                "hit": "102",
+                "full": "10203",
+                "empty": "7",
+                "first": "9",
+            })
+
+            port = root / "port"
+            translated = subprocess.run(
+                [*CLI, CHECKOUT / "Cargo.toml", port], capture_output=True, text=True
+            )
+            self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["rust"]: item for item in report["functions"]}
+            self.assertIsNone(items["<adaptors::WhileSome<I> as std::iter::Iterator>::fold"]["todo"])
+
+            test = port / "wsfold_test.blood"
+            test.write_text("namespace baport\n" + REAL_WITNESS)
+            native, check = run_native_and_check(port, test)
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("executed=1 passed=1 failed=0", native.stdout)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+
+
+REAL_WITNESS = r"""
+@derive(Copy)
+pub struct Opts { pub index: u64, pub end: u64, pub none_at: u64 }
+
+impl BaTrait_std_iter_Iterator<Option<u64>> for Opts {
+    fn count(move arg0: Self) -> u64 { arg0.end - arg0.index }
+    fn item_clone(arg0: Option<u64>) -> Option<u64> { arg0 }
+    fn item_cmp(arg0: Option<u64>, arg1: Option<u64>) -> Ext_std__cmp__Ordering { Ext_std__cmp__Ordering.Equal }
+    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<Option<u64>> { [] }
+    fn item_eq(arg0: Option<u64>, arg1: Option<u64>) -> bool { arg0 == arg1 }
+    fn item_lt(arg0: Option<u64>, arg1: Option<u64>) -> bool { false }
+    fn item_ne(arg0: Option<u64>, arg1: Option<u64>) -> bool { arg0 != arg1 }
+    fn last(move arg0: Self) -> Option<Option<u64>> { Option<Option<u64>>.None }
+    fn next(mut arg0: Self) -> Option<Option<u64>> {
+        if arg0.index >= arg0.end { Option<Option<u64>>.None } else {
+            let at = arg0.index
+            arg0.index += 1
+            if at == arg0.none_at { Option<Option<u64>>.Some(Option<u64>.None) } else { Option<Option<u64>>.Some(Option<u64>.Some(at + 1)) }
+        }
+    }
+    fn nth(mut arg0: Self, move arg1: u64) -> Option<Option<u64>> {
+        let advanced = arg0.index + arg1
+        if advanced < arg0.end { arg0.index = advanced } else { arg0.index = arg0.end }
+        BaTrait_std_iter_Iterator.next(mut arg0)
+    }
+    fn size_hint(arg0: Self) -> (u64, Option<u64>) {
+        let n = arg0.end - arg0.index
+        (n, Option<u64>.Some(n))
+    }
+}
+
+fn real_hit() -> u64 {
+    let input = WhileSome<Opts> { iter: Opts { index: 0, end: 4, none_at: 2 } }
+    adaptors__WhileSome_I__fold<Opts, u64, u64>(move input, move 0, { (a: u64, x: u64) -> u64 => a * 100 + x })
+}
+fn real_full() -> u64 {
+    let input = WhileSome<Opts> { iter: Opts { index: 0, end: 3, none_at: 9 } }
+    adaptors__WhileSome_I__fold<Opts, u64, u64>(move input, move 0, { (a: u64, x: u64) -> u64 => a * 100 + x })
+}
+fn real_empty() -> u64 {
+    let input = WhileSome<Opts> { iter: Opts { index: 0, end: 0, none_at: 9 } }
+    adaptors__WhileSome_I__fold<Opts, u64, u64>(move input, move 7, { (a: u64, x: u64) -> u64 => a * 100 + x })
+}
+fn real_first() -> u64 {
+    let input = WhileSome<Opts> { iter: Opts { index: 0, end: 4, none_at: 0 } }
+    adaptors__WhileSome_I__fold<Opts, u64, u64>(move input, move 9, { (a: u64, x: u64) -> u64 => a * 100 + x })
+}
+
+test "while some fold direct generic" {
+    assert real_hit() == 102u64
+    assert real_full() == 10203u64
+    assert real_empty() == 7u64
+    assert real_first() == 9u64
+}
+"""
+
+if __name__ == "__main__":
+    unittest.main()

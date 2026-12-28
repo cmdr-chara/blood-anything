@@ -4452,7 +4452,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         match recv.kind {
             E::Path(_) => true,
             E::Field(base, _) => {
-                matches!(self.tcx.item_name(terminal).as_str(), "find" | "find_map" | "rfind")
+                matches!(self.tcx.item_name(terminal).as_str(), "find" | "find_map" | "rfind" | "try_fold")
                     && self.expr_local(base).is_some()
                     && self.check.expr_ty(base).peel_refs() == self.check.expr_ty_adjusted(base).peel_refs()
                     && self.check.expr_ty(base).peel_refs().ty_adt_def().is_some_and(|def| def.is_struct())
@@ -6567,10 +6567,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // Keep callable parameters on the trait dispatch path so custom
         // terminals receive the callback unchanged.
-        let direct_opaque = if matches!(name, "all" | "any" | "find" | "find_map" | "rfind")
+        let direct_opaque = if matches!(name, "all" | "any" | "find" | "find_map" | "rfind" | "try_fold")
             && let Some(id) = self.check.type_dependent_def_id(e.hir_id)
             && (!self.iterator_cursor_place(id, recv)
-                || matches!(args, [arg] if matches!(arg.kind, E::Closure(_))))
+                || matches!(args, [arg] if matches!(arg.kind, E::Closure(_)))
+                || (name == "try_fold"
+                    && matches!(args, [_, f] if matches!(f.kind, E::Closure(_)))))
             && self.resolved(id, self.check.node_args(e.hir_id)).0 == id
         {
             self.direct_opaque_iterator_pipeline(id, recv, &mut setup)
@@ -6667,10 +6669,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             let ty::Adt(def, output_args) = output.kind() else {
                 return Err("try_fold output".into());
             };
-            if !self.tcx.is_lang_item(def.did(), crate::LangItem::Option) {
+            let result_output = if self.tcx.is_lang_item(def.did(), crate::LangItem::Option) {
+                false
+            } else if self.tcx.is_diagnostic_item(rustc_span::sym::Result, def.did()) {
+                true
+            } else {
                 return Err("try_fold output".into());
-            }
+            };
             let acc_ty = output_args.type_at(0);
+            if result_output {
+                // The loop accumulator can carry the early residual only when
+                // both variants use the same value type. This is the control-flow
+                // shape used by iterator adapters that resume the opposite side.
+                if output_args.len() != 2
+                    || self.tcx.erase_and_anonymize_regions(acc_ty)
+                        != self.tcx.erase_and_anonymize_regions(output_args.type_at(1))
+                {
+                    return Err("try_fold residual".into());
+                }
+            }
             let borrowed_acc = self.program.types.borrowed(acc_ty);
             let borrowed_snapshot = match acc_ty.kind() {
                 ty::Ref(_, inner, hir::Mutability::Not) if borrowed_acc => {
@@ -6727,6 +6744,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             // when the whole try_fold is the function result. On that path
             // closure None and function None are the same observable result.
             let body = self.tcx.hir_body_owned_by(self.id.expect_local());
+            if uses_try && result_output {
+                return Err("try_fold result question mark".into());
+            }
             if uses_try && !tail_contains(body.value, e.hir_id) {
                 return Err("try_fold is not the function result".into());
             }
@@ -6737,15 +6757,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mut captures = Vec::new();
             let previous = self.tail_option_closure;
             self.tail_option_closure = uses_try;
+            let previous_cr = self.closure_result_value;
+            self.closure_result_value = result_output;
             let lowered = self.iterator_callback(f, &[&acc, &item], &mut captures);
+            self.closure_result_value = previous_cr;
             self.tail_option_closure = previous;
             let lowered = lowered?;
             let acc_blood = self.ty(acc_ty)?;
             let output_blood = self.ty(output)?;
             steps.push(format!("let {step}: {output_blood} = {lowered}"));
-            steps.push(format!(
-                "match {step} {{ .Some({value}) => {acc} = {value}, .None => {{\n    {failed} = true\n    break\n}} }}"
-            ));
+            let step_match = if result_output {
+                format!(
+                    "match {step} {{ .Ok({value}) => {acc} = {value}, .Err({value}) => {{\n    {acc} = {value}\n    {failed} = true\n    break\n}} }}"
+                )
+            } else {
+                format!(
+                    "match {step} {{ .Some({value}) => {acc} = {value}, .None => {{\n    {failed} = true\n    break\n}} }}"
+                )
+            };
+            steps.push(step_match);
             let initial = self.expr(init)?;
             if borrowed_snapshot {
                 // Shared accumulators are only navigation cursors in Rust. The
@@ -6759,10 +6789,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             setup.push(format!("let {failed}: bool = false"));
             setup.extend(captures);
-            setup.push(format!("for {binder} in {source} {}", block(&steps)));
-            setup.push(format!(
-                "if {failed} {{ {output_blood}.None }} else {{ {output_blood}.Some({acc}) }}"
-            ));
+            if let Some(next_call) = &opaque_loop {
+                setup.push(Self::opaque_loop(next_call, &binder, &steps));
+            } else {
+                setup.push(format!("for {binder} in {source} {}", block(&steps)));
+            }
+            let final_line = if result_output {
+                format!("if {failed} {{ {output_blood}.Err({acc}) }} else {{ {output_blood}.Ok({acc}) }}")
+            } else {
+                format!("if {failed} {{ {output_blood}.None }} else {{ {output_blood}.Some({acc}) }}")
+            };
+            setup.push(final_line);
             return Ok(block(&setup));
         }
         // Polling an opaque cursor yields an owned item. Only this path
