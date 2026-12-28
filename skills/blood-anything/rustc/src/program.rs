@@ -7420,13 +7420,16 @@ fn synthesized_into_implementations<'tcx>(
 
 // Blood copies generic parameters implicitly, so a body moving a non-Copy
 // affine value is exact only when nothing can observe a duplicate. The
-// demonstrated shape is strict: every function argument whose type is a
-// type parameter without a Rust Copy bound must be a plain binding used
-// exactly once in the whole body — never inside a loop (the use could
-// repeat), never inside a closure (a capture), never through a field or
-// tuple projection (a partial move), and never borrowed either way more
-// than that single time. Anything outside this shape keeps the legacy
-// Copy fallback.
+// demonstrated shape is strict: every function input whose type mentions a
+// type parameter without a Rust Copy bound must be exactly that bare
+// parameter, bound by a plain pattern — composite shapes (tuples,
+// Option<T>, destructured patterns) are refused outright — and the binding
+// must have exactly one use in the whole body, where the use is a consuming
+// move: never borrowed, never autoref'd as a method receiver, never the
+// base of a projection, never inside a loop (the use could repeat) and
+// never inside a closure (a capture; closure bodies are not walked by the
+// default nested filter, so they are entered explicitly). Anything outside
+// this shape keeps the legacy Copy fallback.
 fn affine_params_single_use(tcx: TyCtxt<'_>, id: DefId) -> bool {
     if !id.is_local() {
         return false;
@@ -7435,47 +7438,76 @@ fn affine_params_single_use(tcx: TyCtxt<'_>, id: DefId) -> bool {
     let body = tcx.hir_body_owned_by(local);
     let check = tcx.typeck(local);
     let copy_trait = tcx.lang_items().copy_trait();
-    let mut tracked: HashMap<hir::HirId, u32> = HashMap::new();
-    let mut uncopyable_params = HashSet::new();
-    for param in body.params {
-        let hir::PatKind::Binding(_, pat_hir_id, _, _) = param.pat.kind else {
-            continue;
-        };
-        let ty = check.node_type(pat_hir_id);
-        let ty::Param(param_ty) = ty.kind() else {
-            continue;
-        };
-        uncopyable_params.insert(param_ty.index);
-        let has_copy = copy_trait.is_some_and(|copy| {
+    let copy_free = |index: u32| -> bool {
+        !copy_trait.is_some_and(|copy| {
             tcx.param_env(id).caller_bounds().any(|clause| {
                 let Some(bound) = clause.as_trait_clause() else {
                     return false;
                 };
                 let tr = bound.skip_binder();
-                matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param_ty.index)
+                matches!(tr.self_ty().kind(), ty::Param(p) if p.index == index)
                     && tr.def_id() == copy
             })
-        });
-        if !has_copy {
-            tracked.insert(pat_hir_id, param_ty.index);
+        })
+    };
+    let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
+    let mut tracked: HashMap<hir::HirId, u32> = HashMap::new();
+    let mut sensitive = HashSet::new();
+    for (param, input_ty) in body.params.iter().zip(sig.inputs().iter()) {
+        let mut indices = vec![];
+        for arg in input_ty.walk() {
+            if let Some(inner) = arg.as_type() {
+                if let ty::Param(p) = inner.kind() {
+                    if copy_free(p.index) && !indices.contains(&p.index) {
+                        indices.push(p.index);
+                    }
+                }
+            }
+        }
+        if indices.is_empty() {
+            continue;
+        }
+        for &index in &indices {
+            sensitive.insert(index);
+        }
+        let bare = matches!(input_ty.kind(), ty::Param(p) if p.index == indices[0])
+            && indices.len() == 1;
+        let plain = matches!(param.pat.kind, hir::PatKind::Binding(..));
+        if !bare || !plain {
+            // The sensitive parameter reaches the body through a shape the
+            // use scan cannot prove: no proof is possible.
+            return false;
+        }
+        if let hir::PatKind::Binding(_, pat_hir_id, _, _) = param.pat.kind {
+            tracked.insert(pat_hir_id, indices[0]);
         }
     }
     if tracked.is_empty() {
         return false;
     }
-    struct UseScan<'a> {
+    struct UseScan<'a, 'tcx> {
+        tcx: TyCtxt<'tcx>,
         tracked: HashMap<hir::HirId, u32>,
-        check: &'a TypeckResults<'a>,
+        check: &'a TypeckResults<'tcx>,
         uses: HashMap<hir::HirId, usize>,
         bad: bool,
         depth: usize,
     }
-    impl<'tcx> hir::intravisit::Visitor<'tcx> for UseScan<'_> {
+    impl<'tcx> hir::intravisit::Visitor<'tcx> for UseScan<'_, 'tcx> {
         fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
             match expr.kind {
-                ExprKind::Loop(_, _, _, _) | ExprKind::Closure(_) => {
+                ExprKind::Loop(_, _, _, _) => {
                     self.depth += 1;
                     hir::intravisit::walk_expr(self, expr);
+                    self.depth -= 1;
+                    return;
+                }
+                ExprKind::Closure(closure) => {
+                    // intravisit does not enter closure bodies by default;
+                    // uses inside are captures and must still be accounted.
+                    let closure_body = self.tcx.hir_body(closure.body);
+                    self.depth += 1;
+                    hir::intravisit::Visitor::visit_body(self, closure_body);
                     self.depth -= 1;
                     return;
                 }
@@ -7497,6 +7529,28 @@ fn affine_params_single_use(tcx: TyCtxt<'_>, id: DefId) -> bool {
                             if self.depth != 0 {
                                 self.bad = true;
                             }
+                            // The one use must be a consuming move: refuse
+                            // autoref receivers, explicit borrows, derefs and
+                            // projection bases.
+                            if self.check.expr_adjustments(expr).iter().any(|adjustment| {
+                                matches!(adjustment.kind, ty::adjustment::Adjust::Borrow(_))
+                            }) {
+                                self.bad = true;
+                            }
+                            if let hir::Node::Expr(parent) = self.tcx.parent_hir_node(expr.hir_id) {
+                                match parent.kind {
+                                    ExprKind::AddrOf(..) => self.bad = true,
+                                    ExprKind::Index(base, ..) if base.hir_id == expr.hir_id => {
+                                        self.bad = true;
+                                    }
+                                    ExprKind::Unary(hir::UnOp::Deref, inner)
+                                        if inner.hir_id == expr.hir_id =>
+                                    {
+                                        self.bad = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     }
                 }
@@ -7507,6 +7561,7 @@ fn affine_params_single_use(tcx: TyCtxt<'_>, id: DefId) -> bool {
     }
     let all_tracked = tracked.clone();
     let mut scan = UseScan {
+        tcx,
         tracked: tracked.clone(),
         check,
         uses: HashMap::new(),
@@ -7517,14 +7572,14 @@ fn affine_params_single_use(tcx: TyCtxt<'_>, id: DefId) -> bool {
     if scan.bad {
         return false;
     }
-    // Every tracked binding must be used exactly once, and every type
-    // parameter of the function that lacks a Rust Copy bound must be
-    // covered by one such binding: an untracked generic could still be
-    // copied through containers or other arguments.
+    // Every tracked binding must be used exactly once, and every sensitive
+    // type parameter of the function must be covered by one such binding:
+    // an untracked sensitive parameter could still be copied through
+    // containers or other arguments.
     let generics = tcx.generics_of(id);
     let all_covered = generics.own_params.iter().filter(|param| {
         matches!(param.kind, ty::GenericParamDefKind::Type { .. })
-    }).all(|param| !uncopyable_params.contains(&param.index) || tracked.values().any(|&index| index == param.index));
+    }).all(|param| !sensitive.contains(&param.index) || tracked.values().any(|&index| index == param.index));
     all_covered
         && all_tracked.keys().all(|local| scan.uses.get(local).copied().unwrap_or(0) == 1)
 }
