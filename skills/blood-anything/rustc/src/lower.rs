@@ -4962,6 +4962,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 ));
                 Ok(())
             }
+            ty::Param(_) | ty::Alias(..) if ctor == FmtCtor::Display => {
+                let display = self.tcx.get_diagnostic_item(sym::Display).ok_or("no Display")?;
+                if !self.trait_bound_proven(display, ty) {
+                    return Err("missing Display bound".into());
+                }
+                self.method_witnesses.push((
+                    rustc_span::Symbol::intern("BaDisplayText"),
+                    self.tcx.mk_args(&[ty.into()]),
+                ));
+                lines.push(format!("{buf}.push(BaDisplayText.render({value}))"));
+                Ok(())
+            }
             ty::Adt(..) if !debug => {
                 // A local type with a translated Display: the format hole
                 // produces exactly its Display text.

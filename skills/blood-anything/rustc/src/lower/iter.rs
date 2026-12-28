@@ -7526,6 +7526,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.mutable_zip_for_each(recv, target, right, callback);
         }
         if let ("for_each", [callback]) = (name, args)
+            && self.iterator_method(e, "for_each")
             && matches!(recv.kind, E::Path(_))
             && let ty::Param(param) = self.check.expr_ty(recv).peel_refs().kind()
             && let Some(iterator) = self.tcx.lang_items().iterator_trait()
@@ -7533,6 +7534,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .traits
                 .contains(&(iterator, param.index))
         {
+            // The blanket &mut I fold forwards to I::try_fold. An owned
+            // iterator can override for_each itself or its default fold.
+            let site_ty = self.check.node_args(e.hir_id).type_at(0);
+            let required: &[&str] = match *site_ty.kind() {
+                ty::Ref(_, inner, hir::Mutability::Mut)
+                    if inner == self.check.expr_ty(recv).peel_refs() => &["try_fold"],
+                ty::Param(p) if p.index == param.index => &["for_each", "fold"],
+                _ => return Err("unsupported for_each receiver".into()),
+            };
+            for name in required {
+                let method = self.tcx.associated_items(iterator).in_definition_order()
+                    .find(|item| item.name().as_str() == *name)
+                    .ok_or("iterator reduction method")?;
+                self.default_reductions.insert((method.def_id, param.index));
+            }
             let Some(next) = self
                 .tcx
                 .associated_items(iterator)

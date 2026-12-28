@@ -7744,6 +7744,26 @@ fn iterator_find_trait_default<'tcx>(
     ))
 }
 
+fn scalar_text_witnesses(definitions: &mut Vec<String>, name: &str, method: &str) {
+    definitions.push(format!(
+        "pub trait {name} {{ fn {method}(value: Self) -> str from {{}} }}"
+    ));
+    definitions.push(format!(
+        "impl {name} for bool {{ fn {method}(value: Self) -> str {{ if value {{ \"true\" }} else {{ \"false\" }} }} }}"
+    ));
+    for scalar in ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"] {
+        let target = if scalar.starts_with('i') { "i64" } else { "u64" };
+        let value = if scalar == target { "value".into() } else { format!("value.to_{target}()") };
+        definitions.push(format!(
+            "impl {name} for {scalar} {{ fn {method}(value: Self) -> str {{
+    let text = \"\".clone()
+    std.text.push_{target}(mut text, {value})
+    text
+}} }}"
+        ));
+    }
+}
+
 fn primitive_trait_implementor_valid(trait_path: &str, implementor: &str) -> bool {
     let float = matches!(implementor, "f32" | "f64");
     let unsigned = implementor.starts_with('u');
@@ -8536,7 +8556,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         };
         // Reserve the prefixes used by generated declarations.
         let base = if is_builtin_service(&base)
-            || matches!(base.as_str(), "BaDuration" | "BaDurationError")
+            || matches!(base.as_str(), "BaDuration" | "BaDurationError" | "BaDisplayText")
             || ["BaError", "BaOpaque", "BaTrait_", "BaConst_", "BaMarker_", "BaVariant_"]
             .iter()
             .any(|prefix| base.starts_with(prefix))
@@ -8903,6 +8923,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 let instantiated = ty::EarlyBinder::bind(tcx, requirement)
                     .instantiate(tcx, args)
                     .skip_normalization();
+                // The integer witness is selected on the actual Item, not
+                // the syntactic <ConcreteCursor as Iterator>::Item alias.
+                let instantiated = if matches!(kind, Witness::Method(name) if name.as_str() == "BaDisplayText") {
+                    tcx.try_normalize_erasing_regions(
+                        ty::TypingEnv::post_analysis(tcx, caller.id),
+                        ty::Unnormalized::new_wip(instantiated),
+                    ).unwrap_or(instantiated)
+                } else {
+                    instantiated
+                };
                 if let Witness::Trait(tr) = kind
                     && !instantiated.type_at(0).has_non_region_param()
                 {
@@ -9029,6 +9059,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             // A concrete self type needs no propagation: the witness is
             // resolved against the concrete implementations of the program.
             if !self_ty.has_non_region_param() {
+                if matches!(kind, Witness::Method(name) if name.as_str() == "BaDisplayText")
+                    && (self_ty.is_bool() || (self_ty.is_integral() && !crate::types::wide_int(self_ty)))
+                {
+                    continue;
+                }
                 // Rust String is an owned Blood str. Its standard text
                 // witnesses are available even without a specialized body.
                 if matches!(kind, Witness::Method(name) if matches!(name.as_str(), "std.Hash" | "std.Eq"))
@@ -9881,6 +9916,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
         }
     }
+    let display_text = requirements.iter().any(|(key, refs)| {
+        program.functions[key].todo.is_none() && refs.iter().any(|(kind, _)| {
+            matches!(kind, Witness::Method(name) if name.as_str() == "BaDisplayText")
+        })
+    });
     let mut traits = BTreeMap::<String, (DefId, BTreeMap<String, Operation>)>::new();
     let mut users: Vec<_> = program
         .functions
@@ -10040,6 +10080,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         };
         // Projected integers can carry a formatting bound even when the
         // actual conversion lives on the projection owner's witness.
+        let display_marker = display_text && operations.is_empty()
+            && tcx.is_diagnostic_item(rustc_span::sym::Display, id);
         let radix_trait = matches!(
             tcx.def_path_str(id).as_str(),
             "core::fmt::LowerHex"
@@ -10114,7 +10156,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 | "core::ops::BitXorAssign"
                 | "std::ops::BitXorAssign"
         );
-        if (radix_trait
+        if (radix_trait || display_marker
             || primitive_trait
                 && (local_impls.is_empty()
                     || partial_eq
@@ -10126,11 +10168,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             ];
             let clone_scalars = if tcx.is_lang_item(id, crate::LangItem::Clone) {
                 &["bool", "str"][..]
+            } else if display_marker {
+                &["bool"][..]
             } else {
                 &[][..]
             };
             'implementors: for implementor in primitive_impls.iter().chain(clone_scalars).copied() {
-                if radix_trait && matches!(implementor, "f32" | "f64") {
+                if (radix_trait || display_marker) && matches!(implementor, "f32" | "f64") {
                     continue;
                 }
                 if !primitive_trait_implementor_valid(tcx.def_path_str(id).as_str(), implementor) {
@@ -11116,25 +11160,14 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
     }
     let scalars = ["bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"];
+    if display_text {
+        scalar_text_witnesses(&mut definitions, "BaDisplayText", "render");
+    }
     if let Some(debug) = tcx.get_diagnostic_item(rustc_span::sym::Debug)
         && used_external.contains(&format!("{}.debug_text(", trait_name(tcx, debug)))
     {
         let name = trait_name(tcx, debug);
-        definitions.push(format!("pub trait {name} {{ fn debug_text(value: Self) -> str from {{}} }}"));
-        definitions.push(format!(
-            "impl {name} for bool {{ fn debug_text(value: Self) -> str {{ if value {{ \"true\" }} else {{ \"false\" }} }} }}"
-        ));
-        for scalar in ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"] {
-            let target = if scalar.starts_with('i') { "i64" } else { "u64" };
-            let value = if scalar == target { "value".into() } else { format!("value.to_{target}()") };
-            definitions.push(format!(
-                "impl {name} for {scalar} {{ fn debug_text(value: Self) -> str {{
-    let text = \"\".clone()
-    std.text.push_{target}(mut text, {value})
-    text
-}} }}"
-            ));
-        }
+        scalar_text_witnesses(&mut definitions, &name, "debug_text");
         for vector in debug_vectors {
             let item = format!("text.push({name}.debug_text(value[at]))");
             let sequence = crate::lower::debug_sequence("text", "value", "at", &item);

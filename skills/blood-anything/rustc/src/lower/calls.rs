@@ -16075,7 +16075,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some((tokens, ctors, values)) = self.fmt_parse_write(template)
             && values.values.iter().all(|v| {
                 let ty = self.check.expr_ty(v).peel_refs();
-                ty.is_integral() || self.join_text_type(ty)
+                ty.is_integral() || ty.is_bool() || self.join_text_type(ty)
+                    || matches!(ty.kind(), ty::Param(_) | ty::Alias(..))
             })
         {
             let buf = self.expr(buffer_place)?;
