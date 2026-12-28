@@ -13,15 +13,6 @@ impl BaTrait_std_iter_Iterator<str> for Tail {
         acc
     }
     fn count(move arg0: Self) -> u64 { arg0.items.len() }
-    fn find__Self_Item_____bool(mut arg0: Self, arg1: (str) -> bool) -> Option<str> {
-        let found: Option<str> = .None
-        while arg0.items.len() > 0 {
-            let item = match (try arg0.items.pop()) { .Ok(v) => v, .Err(_) => { assert false } }
-            if arg1(item.clone()) { found = .Some(item)
-            break }
-        }
-        found
-    }
     fn item_clone(arg0: str) -> str { arg0.clone() }
     fn item_eq(a: str, b: str) -> bool { a == b }
     fn item_ne(a: str, b: str) -> bool { a != b }

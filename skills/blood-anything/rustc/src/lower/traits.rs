@@ -1921,19 +1921,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         };
         let method = self.check.type_dependent_def_id(e.hir_id)?;
-        // `all` and `any` mutably borrow the iterator temporary produced by
-        // `into_iter`. The borrow is opaque to the generic witness ABI, but
-        // reduction can own that temporary state directly and preserve the
-        // same short-circuiting semantics. A direct reborrowed generic
-        // receiver has the same problem and is reduced below with explicit
-        // try_fold validation.
-        if matches!(self.tcx.item_name(method).as_str(), "all" | "any" | "find")
+        // Reduce closure terminals on an iterator temporary or a generic
+        // cursor. Rust inserts a mutable borrow for owned cursors too.
+        if matches!(self.tcx.item_name(method).as_str(), "all" | "any" | "find" | "find_map")
             && (self.direct_opaque_into_receiver(receiver)
-                || (matches!(args, [arg] if matches!(arg.kind, E::Closure(_))) && matches!(
-                    self.check.expr_ty(receiver).kind(),
-                    ty::Ref(_, inner, hir::Mutability::Mut)
-                        if matches!(inner.kind(), ty::Param(_))
-                )))
+                || (matches!(receiver.kind, E::Path(_))
+                    && matches!(args, [arg] if matches!(arg.kind, E::Closure(_)))
+                    && matches!(
+                        self.check.expr_ty_adjusted(receiver).kind(),
+                        ty::Ref(_, inner, hir::Mutability::Mut)
+                            if matches!(inner.kind(), ty::Param(_))
+                    )))
         {
             return None;
         }

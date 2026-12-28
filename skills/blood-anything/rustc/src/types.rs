@@ -3078,6 +3078,15 @@ impl<'tcx> Types<'tcx> {
     // crate and canonical path; user types with the same path in another
     // crate do not match. Interior mutability or non-cloneable elements are
     // rejected by the representation gate at use sites.
+    pub fn vec_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        match ty.kind() {
+            ty::Adt(def, args) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                Some(args.type_at(0))
+            }
+            _ => None,
+        }
+    }
+
     pub fn slice_iter_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         let ty::Adt(def, args) = ty.kind() else {
             return None;
@@ -3090,6 +3099,30 @@ impl<'tcx> Types<'tcx> {
         } else {
             None
         }
+    }
+
+    // Keep the standard adapter's structural representation. MIR for
+    // other iterators (e.g. str::Bytes) can project its inner field.
+    pub fn copied_slice_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if self.tcx.crate_name(def.did().krate).as_str() != "core"
+            || !matches!(
+                self.tcx.def_path_str(def.did()).as_str(),
+                "std::iter::Copied" | "core::iter::Copied"
+            )
+        {
+            return None;
+        }
+        let [field] = def.non_enum_variant().fields.raw.as_slice() else {
+            return None;
+        };
+        if field.name.as_str() != "it" || field.ty(self.tcx, args).skip_normalization() != args.type_at(0) {
+            return None;
+        }
+        let element = self.slice_iter_element(args.type_at(0))?;
+        (!element.has_non_region_param() && self.is_copy(element)).then_some(element)
     }
 
     // The standard Enumerate adapter exposes the inner iterator as its first

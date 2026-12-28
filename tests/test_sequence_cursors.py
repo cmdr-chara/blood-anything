@@ -89,6 +89,29 @@ pub fn shared_slice_into_iter(n: u32) -> u32 {
     first + last + it.len() as u32
 }
 
+pub fn copied_tail(xs: &[u32]) -> std::iter::Copied<slice::Iter<'_, u32>> {
+    let mut it = xs.iter();
+    it.next();
+    it.copied()
+}
+
+pub fn opaque_tail(xs: &[u32]) -> impl Iterator<Item = u32> + '_ {
+    copied_tail(xs)
+}
+
+pub fn copied_values(n: u32) -> u32 {
+    let values = [0, n, 3, 7];
+    let mut it = copied_tail(&values);
+    let last = it.next_back().unwrap();
+    let first = it.next().unwrap();
+    let len = it.len() as u32;
+    let middle = it.next().unwrap();
+    let mut opaque = opaque_tail(&values);
+    let head = opaque.next().unwrap();
+    let left = opaque.size_hint().0 as u32;
+    first ^ last ^ middle ^ len ^ it.next().unwrap_or(9) ^ head.rotate_left(1) ^ left
+}
+
 pub fn generic_owned<T>(values: Vec<T>, marker: u32) -> u32 {
     let mut effects = 0u32;
     let mut it = {
@@ -133,13 +156,13 @@ pub fn drop_slice(values: &[Dropper]) -> u32 {
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((port / "translation.json").read_text())
-            self.assertEqual(report["verified_samples"], 160)
+            self.assertEqual(report["verified_samples"], 192)
             items = {item["name"]: item for item in report["functions"]}
             for name in [
                 "OwnedSeq_T__new", "OwnedSeq_T__next_value", "OwnedSeq_T__hint",
                 "RefSeq__a__new", "RefSeq__a__next_value", "RefSeq__a__hint",
                 "owned", "owned_back", "shared", "shared_slice_into_iter", "generic_owned",
-                "front", "remaining",
+                "front", "remaining", "copied_tail", "opaque_tail", "copied_values",
             ]:
                 self.assertIsNone(items[name]["todo"], name)
             for name in ["manual_clone_slice", "cell_slice", "drop_slice"]:
@@ -152,6 +175,9 @@ test "direct generic sequence cursor" {
     assert front__u32(cursor) == Option<u32>.Some(5u32)
     assert cursor.len() == 2
     assert remaining(3u32) == 28u32
+    let empty: Vec<u32> = []
+    assert copied_tail(empty).it.1 == (0u64, 0u64)
+    assert copied_tail([1u32, 2u32, 3u32]).it.1 == (1u64, 3u64)
     assert generic_owned<Vec<u32>>([[1u32], [2u32, 3u32]], 0) == 14
     assert generic_owned<u32>([4u32, 5u32], 1) == 15
 }
@@ -170,8 +196,10 @@ test "direct generic sequence cursor" {
                 cwd=port, capture_output=True, text=True, env=env,
             )
             self.assertEqual(runtime.returncode, 0, runtime.stdout + runtime.stderr)
-            self.assertIn("executed=1", runtime.stdout + runtime.stderr)
-            self.assertIn("passed=1", runtime.stdout + runtime.stderr)
+            self.assertIn(
+                "picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0",
+                runtime.stdout + runtime.stderr,
+            )
 
     def test_indexed_cursor_loans(self):
         source = r"""

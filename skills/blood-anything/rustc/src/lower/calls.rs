@@ -4071,7 +4071,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         operation.owner == owner
                             && matches!(
                                 self.tcx.item_name(operation.method).as_str(),
-                                "all" | "any" | "find"
+                                "all" | "any" | "find" | "find_map"
                             )
                     })
                 {
@@ -6845,7 +6845,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let ty = self.check.expr_ty_adjusted(arg).peel_refs();
                 if matches!(ty.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) {
                     return ctors.iter().zip(&values.field_by_ctor).any(|(ctor, &field)| {
-                        field == index && !matches!(ctor, FmtCtor::Debug | FmtCtor::LowerExp | FmtCtor::UpperExp)
+                        field == index && !matches!(
+                            ctor,
+                            FmtCtor::Display | FmtCtor::Debug | FmtCtor::LowerExp | FmtCtor::UpperExp
+                        )
                     });
                 }
                 !(ty.is_integral() || ty.is_bool() || ty.is_char() || ty.is_str()
@@ -8584,7 +8587,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             return Ok(Some(block(&lines)));
         }
-        let some = |index: String| format!("{option}.Some((({source_name}[{index}])).clone())");
+        let witness = if let ty::Slice(element) = self.check.expr_ty_adjusted(receiver).peel_refs().kind()
+            && matches!(element.kind(), ty::Param(_))
+            && self.storable.contains(&self.ty(*element)?)
+            && self.tcx.type_is_copy_modulo_regions(
+                ty::TypingEnv::post_analysis(self.tcx, self.id), *element)
+        {
+            Some(self.copy_witness(*element)?)
+        } else {
+            None
+        };
+        let some = |index: String| match &witness {
+            Some(copy) => format!("{option}.Some({copy}.copy_value({source_name}[{index}]))"),
+            None => format!("{option}.Some((({source_name}[{index}])).clone())"),
+        };
         let result = match (name, args) {
             ("get", [index]) if self.check.expr_ty(index) == self.tcx.types.usize => {
                 let index_name = self.unique_local(format!("baAccessIndex{n}"));
@@ -14388,6 +14404,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(code);
         }
         if args.is_empty()
+            && name == "copied"
+            && tcx.trait_of_assoc(id).is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Iterator))
+            && let Some(element) = self.program.types.copied_slice_element(self.check.expr_ty(e))
+            && self.program.types.slice_iter_element(self.check.expr_ty(receiver)) == Some(element)
+            && self.program.types.slice_snapshot_element(element)
+            && !wide_int(element)
+        {
+            let output = self.ty(self.check.expr_ty(e))?;
+            let iter = self.expr(receiver)?;
+            return Ok(format!("{output} {{ it: {iter} }}"));
+        }
+        if args.is_empty()
             && name == "enumerate"
             && tcx
                 .trait_of_assoc(id)
@@ -14649,6 +14677,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && tcx.item_name(tr).as_str() == "DoubleEndedIterator")
                 || (name == "len"
                     && (self.program.types.slice_iter_element(ty).is_some()
+                        || self.program.types.copied_slice_element(ty).is_some()
                         || self.program.types.enumerate_slice_iter_element(ty).is_some())
                     && tcx.crate_name(tr.krate).as_str() == "core"
                     && tcx.item_name(tr).as_str() == "ExactSizeIterator")

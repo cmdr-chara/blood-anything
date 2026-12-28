@@ -49,6 +49,9 @@ fn encode_png_fast_adaptive() -> Vec<u8> {
 }
 
 fn main() {
+    for format in ImageFormat::all() {
+        println!("format={format:?}");
+    }
     let bmp = BmpDecoder::new_resumable(Cursor::new(vec![0u8; 4]));
     drop(bmp);
     println!("bmp_resumable_constructed=true");
@@ -168,6 +171,12 @@ class ImageDerivedDefaultProbes(unittest.TestCase):
             )
             self.assertEqual(oracle_build.returncode, 0, oracle_build.stdout + oracle_build.stderr)
             oracle = oracle_build.stdout
+            formats = re.findall(r"^format=(\w+)$", oracle, re.M)
+            self.assertTrue(formats)
+            format_checks = "\n    ".join(
+                f"assert match formats.0[{i}] {{ .{variant} => true, _ => false }}"
+                for i, variant in enumerate(formats)
+            )
             self.assertIn("bmp_resumable_constructed=true", oracle)
             self.assertIn("reader_new_format=None", oracle)
             self.assertIn("reader_new_inner=[1, 2, 3, 4],2", oracle)
@@ -183,6 +192,7 @@ class ImageDerivedDefaultProbes(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
             for name in [
+                "io__format__ImageFormat_all",
                 "codecs__bmp__decoder__DecoderState_default",
                 "codecs__bmp__decoder__BmpDecoder_R__new_decoder",
                 "codecs__bmp__decoder__BmpDecoder_R__new_resumable",
@@ -243,6 +253,11 @@ fn probe_limits() -> Limits {{
 }}
 
 test "image real constructors enum defaults and format attributes" {{
+    let formats = io__format__ImageFormat_all().it
+    assert formats.1 == (0u64, {len(formats)}u64)
+    assert formats.0.len() == {len(formats)}u64
+    {format_checks}
+
     let state = codecs__bmp__decoder__DecoderState_default()
     assert bmp_state_is_default(state)
 

@@ -43,7 +43,7 @@ fn main() {
 }
 '''
 
-PANCAKE_CASES = [
+SORT_CASES = [
     [],
     [3],
     [1, 2, 3],
@@ -135,6 +135,94 @@ class ReferenceKeyExtrema(unittest.TestCase):
             test.write_text("namespace baport\n\ntest \"reference keys\" {\n    " + "\n    ".join(assertions) + "\n}\n")
             self.check_and_native(root, port, test)
 
+    def test_rebound_shared_scalar_matches_rust(self):
+        real = CHECKOUT / "src/searching/moore_voting.rs"
+        if not real.exists():
+            self.skipTest("TheAlgorithms checkout unavailable")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "ballots.rs"
+            source.write_text(real.read_text() + r"""
+pub fn majority(xs: &[u32]) -> Option<u32> {
+    moore_voting_2pass(xs).copied()
+}
+pub fn saved(a: &u32, b: &u32) -> (u32, u32) {
+    let mut candidate = a;
+    let prior = candidate;
+    candidate = b;
+    (*prior, *candidate)
+}
+""")
+            oracle = root / "oracle.rs"
+            oracle.write_text(source.read_text() + r"""
+fn main() {
+    assert_eq!(saved(&4, &9), (4, 9));
+    for len in 0..=6 {
+        for bits in 0..1 << len {
+            let xs: Vec<u32> = (0..len).map(|i| (bits >> i) & 1u32).collect();
+            println!("{xs:?} {}", majority(&xs).unwrap_or(2));
+        }
+    }
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", binary], check=True)
+            rows = subprocess.check_output([binary], text=True).splitlines()
+            self.assertEqual(len(rows), 127)
+            port = root / "port"
+            self.translate(source, port)
+            assertions = ["assert saved(4u32, 9u32) == (4u32, 9u32)"]
+            for row in rows:
+                values, vote = row.rsplit(" ", 1)
+                expected = ".None" if vote == "2" else f".Some({vote}u32)"
+                for fn in ("moore_voting_2pass<u32>", "moore_voting_2pass__u32", "majority"):
+                    assertions.append(f"assert {fn}({values}) == Option<u32>{expected}")
+            test = port / "votes_test.blood"
+            test.write_text('namespace baport\n\ntest "rebound references" {\n    '
+                            + "\n    ".join(assertions) + "\n}\n")
+            self.check_and_native(root, port, test)
+
+    def test_real_patience_sort_matches_rust(self):
+        real = CHECKOUT / "src/sorting/patience_sort.rs"
+        if not real.exists():
+            self.skipTest("TheAlgorithms checkout unavailable")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "sort.rs"
+            source.write_text(real.read_text() + """
+pub fn ints(xs: &mut [i32]) { patience_sort(xs) }
+""")
+            cases = SORT_CASES + [[-2147483647, 0, 2147483647, -1, 0], [4] * 12]
+            oracle = root / "oracle.rs"
+            inputs = ", ".join(f"vec!{case}" for case in cases)
+            oracle.write_text(source.read_text() + f"""
+fn main() {{
+    for mut values in [{inputs}] {{
+        ints(&mut values);
+        println!("{{values:?}}");
+    }}
+}}
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", binary], check=True)
+            rows = subprocess.check_output([binary], text=True).splitlines()
+            port = root / "port"
+            self.translate(source, port)
+            assertions = []
+            for index, (case, row) in enumerate(zip(cases, rows, strict=True)):
+                expected = blood_i32_list(json.loads(row))
+                for variant, fn in enumerate(("patience_sort<i32>", "patience_sort__i32", "ints")):
+                    local = f"case{index}_{variant}"
+                    assertions.extend([
+                        f"let {local}: Vec<i32> = {blood_i32_list(case)}",
+                        f"{fn}(mut {local})",
+                        f"assert {local} == {expected}",
+                    ])
+            test = port / "sort_test.blood"
+            test.write_text('namespace baport\n\ntest "real patience sort" {\n    '
+                            + "\n    ".join(assertions) + "\n}\n")
+            self.check_and_native(root, port, test)
+
     def test_real_pancake_sort_matches_rust(self):
         real = CHECKOUT / "src/sorting/pancake_sort.rs"
         if not real.exists():
@@ -153,7 +241,7 @@ fn emit(name: &str, input: &mut [i32]) {
 }
 fn main() {
 '''
-            for index, case in enumerate(PANCAKE_CASES):
+            for index, case in enumerate(SORT_CASES):
                 emitter += f"    let mut case{index}: [i32; {len(case)}] = {case!r};\n".replace("'", "")
                 emitter += f"    emit(\"case{index}\", &mut case{index});\n"
             emitter += "}\n"
@@ -179,7 +267,7 @@ fn main() {
             self.assertIsNone(report["functions"][0]["todo"])
 
             assertions = []
-            for index, case in enumerate(PANCAKE_CASES):
+            for index, case in enumerate(SORT_CASES):
                 row = rows[f"case{index}"]
                 split = row.index("out")
                 arr = [int(x) for x in row[1:split]]

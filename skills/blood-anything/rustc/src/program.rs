@@ -1514,6 +1514,24 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     {
                         self.iterator_cursors.insert(param.index);
                     }
+                    // Terminal defaults reduced to polling next consume the
+                    // iterator cursor even when Item is concrete. Treating the
+                    // owned input as a plain sequence would erase its actual
+                    // iterator state and drop the witness requirement.
+                    if Some(tr) == self.tcx.lang_items().iterator_trait()
+                        && matches!(
+                            self.tcx.item_name(method).as_str(),
+                            "all" | "any" | "find" | "find_map"
+                        )
+                        && matches!(receiver.kind, hir::ExprKind::Path(_))
+                        && let ty::Param(param) = self
+                            .check
+                            .expr_ty_adjusted(receiver)
+                            .peel_refs()
+                            .kind()
+                    {
+                        self.iterator_cursors.insert(param.index);
+                    }
                     // A short-circuiting reduction over an opaque IntoIter
                     // needs the original cursor even through forwarders.
                     // The implicit into_iter of a for loop can still stream.
@@ -8737,7 +8755,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     operation.owner == owner
                         && matches!(
                             tcx.item_name(operation.method).as_str(),
-                            "all" | "any" | "find"
+                            "all" | "any" | "find" | "find_map"
                         )
                 });
             if composite_into || reduction {

@@ -143,16 +143,6 @@ impl BaTrait_std_iter_Iterator<u64> for Nums {
         acc
     }
     fn count(move arg0: Self) -> u64 { arg0.end - arg0.index }
-    fn find__Self_Item_____bool(mut arg0: Self, arg1: (u64) -> bool) -> Option<u64> {
-        let found: Option<u64> = .None
-        while arg0.index < arg0.end {
-            let item = arg0.index
-            arg0.index += 1
-            if arg1(item) { found = .Some(item)
-            break }
-        }
-        found
-    }
     fn item_clone(arg0: u64) -> u64 { arg0 }
     fn item_eq(a: u64, b: u64) -> bool { a == b }
     fn item_ne(a: u64, b: u64) -> bool { a != b }

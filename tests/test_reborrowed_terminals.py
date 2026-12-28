@@ -145,6 +145,29 @@ pub fn affine_hit() -> u64 {
     }
 }
 
+pub fn or_last<I, P>(mut this: I, mut pred: P) -> Option<I::Item>
+where
+    I: Iterator,
+    P: FnMut(&I::Item) -> bool,
+{
+    let mut prev = None;
+    this.find_map(|x| if pred(&x) { Some(x) } else { prev = Some(x); None }).or(prev)
+}
+pub fn key_or_last(descending: bool, hit: bool) -> u64 {
+    let mut stream = KeyStream { index: 0, end: 3, descending };
+    match or_last(&mut stream, |key| if hit { key.0 > 0 } else { key.0 > 9 }) {
+        Some(key) => key.0,
+        None => 99,
+    }
+}
+pub fn vec_or_last(hit: bool) -> u64 {
+    let mut stream = VecStream { index: 0 };
+    match or_last(&mut stream, |item| hit && item.len() == 2) {
+        Some(item) => item[0] as u64,
+        None => 99,
+    }
+}
+
 pub struct DropErr<T>(pub Option<T>);
 impl<T> Drop for DropErr<T> {
     fn drop(&mut self) {}
@@ -165,6 +188,7 @@ fn main() {
     let reverse = keys(true);
     println!("{}:{}:{}:{}:{}:{}", forward.0 as u64, forward.1, reverse.0 as u64, reverse.1, value(false), value(true));
     println!("{}:{}", empty_value(), affine_hit());
+    println!("{}:{}:{}:{}", key_or_last(false, true), key_or_last(false, false), vec_or_last(true), vec_or_last(false));
 }
 """
 
@@ -197,11 +221,38 @@ impl Iterator for Step {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct Shortcut(u32);
+impl Iterator for Shortcut {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.0 < 3 {
+            self.0 += 1;
+            Some(self.0)
+        } else {
+            None
+        }
+    }
+    fn find_map<B, F>(&mut self, _f: F) -> Option<B>
+    where
+        F: FnMut(u32) -> Option<B>,
+    {
+        self.0 = 99;
+        None
+    }
+}
+
 pub fn direct_all<I: Iterator<Item = u32>>(it: &mut I) -> bool {
     it.all(|x| x > 0)
 }
 pub fn direct_find<I: Iterator<Item = u32>>(it: &mut I) -> Option<u32> {
     it.find(|x| *x > 0)
+}
+pub fn direct_find_map<I: Iterator<Item = u32>>(it: &mut I) -> Option<u32> {
+    it.find_map(|x| if x > 0 { Some(x + 10) } else { None })
+}
+pub fn direct_owned_find_map<I: Iterator<Item = u32>>(mut it: I) -> Option<u32> {
+    it.find_map(|x| if x > 0 { Some(x + 10) } else { None })
 }
 pub fn use_step() -> (bool, Option<u32>) {
     let mut all = Step(0, 3);
@@ -215,6 +266,16 @@ pub fn jump_all_state() -> (bool, u32) {
 pub fn jump_find_state() -> (Option<u32>, u32) {
     let mut it = Jump(0);
     (direct_find(&mut it), it.0)
+}
+pub fn jump_find_map_state() -> (Option<u32>, u32) {
+    let mut it = Jump(0);
+    (direct_find_map(&mut it), it.0)
+}
+pub fn jump_owned_find_map_state() -> Option<u32> {
+    direct_owned_find_map(Jump(0))
+}
+pub fn use_shortcut_owned() -> Option<u32> {
+    direct_owned_find_map(Shortcut(0))
 }
 pub struct Override;
 impl Iterator for Override {
@@ -238,7 +299,7 @@ TRYFOLD_ORACLE_TAIL = r"""
 fn main() {
     assert_eq!(use_override(), (false, Some(9)));
     assert!(!forwarded_override());
-    println!("{:?}:{:?}:{:?}", use_step(), jump_all_state(), jump_find_state());
+    println!("{:?}:{:?}:{:?}:{:?}:{:?}", use_step(), jump_all_state(), jump_find_state(), jump_find_map_state(), use_shortcut_owned());
 }
 """
 
@@ -293,7 +354,9 @@ fn main() {
     let rv_next = reverse_value.next().map(|k| k.0).unwrap_or(99);
     let mut empty = KeyStream { index: 0, end: 0, descending: false };
     let ev = encode(empty.all_equal_value());
-    println!("{}:{}:{}:{}:{}:{}:{}:{}:{}", fa as u64, fa_next, ra as u64, ra_next, fv, fv_next, rv, rv_next, ev);
+    let hit = KeyStream { index: 0, end: 3, descending: false }.find_or_last(|k| k.0 > 0).map(|k| k.0).unwrap_or(99);
+    let miss = KeyStream { index: 0, end: 3, descending: false }.find_or_last(|k| k.0 > 9).map(|k| k.0).unwrap_or(99);
+    println!("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}", fa as u64, fa_next, ra as u64, ra_next, fv, fv_next, rv, rv_next, ev, hit, miss);
 }
 """
 
@@ -379,13 +442,14 @@ class ReborrowedTerminals(unittest.TestCase):
             self.assertEqual(oracle.stdout.strip().splitlines(), [
                 "1:99:0:1:1:103",
                 "7:23",
+                "1:2:2:3",
             ])
 
             port, report = self.translate(root, STANDALONE)
             items = {item["name"]: item for item in report["functions"]}
             for name in (
                 "all_same", "first_value", "keys", "value", "empty_value",
-                "find_owned", "affine_hit",
+                "find_owned", "affine_hit", "or_last", "key_or_last", "vec_or_last",
             ):
                 self.assertIsNone(items[name]["todo"], name)
             self.assertEqual(items["dropping_error"]["todo"], "unsupported item DropErr")
@@ -419,6 +483,14 @@ test "reborrowed all and find terminals" {
     let reverse = keys(true)
     assert reverse.0 == false
     assert reverse.1 == 1u64
+    assert match or_last<Key, KeyStream>(move KeyStream { index: 0u64, end: 3u64, descending: false }, { (x: Key) -> bool => x.field0 > 0u64 }) { .Some(key) => key.field0, .None => 99u64 } == 1u64
+    assert match or_last<Key, KeyStream>(move KeyStream { index: 0u64, end: 3u64, descending: false }, { (x: Key) -> bool => x.field0 > 9u64 }) { .Some(key) => key.field0, .None => 99u64 } == 2u64
+    assert match or_last<Vec<u8>, VecStream>(move VecStream { index: 0u64 }, { (x: Vec<u8>) -> bool => x.len() == 2u64 }) { .Some(item) => item[0].to_u64(), .None => 99u64 } == 2u64
+    assert match or_last<Vec<u8>, VecStream>(move VecStream { index: 0u64 }, { (x: Vec<u8>) -> bool => x.len() == 9u64 }) { .Some(item) => item[0].to_u64(), .None => 99u64 } == 3u64
+    assert key_or_last(false, true) == 1u64
+    assert key_or_last(false, false) == 2u64
+    assert vec_or_last(true) == 2u64
+    assert vec_or_last(false) == 3u64
 }
 ''')
             native, check = run_native_and_check(port, test)
@@ -443,17 +515,20 @@ test "reborrowed all and find terminals" {
             self.assertEqual(oracle.returncode, 0, oracle.stdout + oracle.stderr)
             self.assertEqual(
                 oracle.stdout.strip(),
-                "(true, Some(1)):(true, 42):(Some(42), 42)",
+                "(true, Some(1)):(true, 42):(Some(42), 42):(Some(52), 42):None",
             )
 
             port, report = self.translate(root, TRYFOLD_OVERRIDE)
             items = {item["name"]: item for item in report["functions"]}
-            for name in ("direct_all", "direct_find", "use_step"):
+            for name in ("direct_all", "direct_find", "direct_find_map", "direct_owned_find_map", "use_step"):
                 self.assertIsNone(items[name]["todo"], name)
             self.assertIn(items["jump_all_state"]["todo"], {"concrete trait witness", "iterator try_fold witness"})
             self.assertIn(items["jump_find_state"]["todo"], {"concrete trait witness", "iterator try_fold witness"})
             self.assertIsNone(items["use_override"]["todo"])
             self.assertIsNone(items["forwarded_override"]["todo"])
+            self.assertIn(items["jump_find_map_state"]["todo"], {"concrete trait witness", "iterator try_fold witness"})
+            self.assertIn(items["jump_owned_find_map_state"]["todo"], {"concrete trait witness", "iterator try_fold witness"})
+            self.assertIsNone(items["use_shortcut_owned"]["todo"])
 
             test = port / "tryfold_direct_test.blood"
             test.write_text(r"""namespace baport
@@ -461,6 +536,10 @@ test "reborrowed all and find terminals" {
 test "direct reborrowed terminals keep default try_fold witnesses" {
     assert direct_all<Step>(mut Step { field0: 0u32, field1: 3u32 }) == true
     assert direct_find<Step>(mut Step { field0: 0u32, field1: 3u32 }) == Option<u32>.Some(1u32)
+    assert direct_find_map<Step>(mut Step { field0: 0u32, field1: 3u32 }) == Option<u32>.Some(11u32)
+    assert direct_owned_find_map<Step>(move Step { field0: 0u32, field1: 3u32 }) == Option<u32>.Some(11u32)
+    assert direct_owned_find_map__Shortcut(Shortcut { field0: 0u32 }) == Option<u32>.None
+    assert use_shortcut_owned() == Option<u32>.None
     assert use_step().0 == true
     assert use_step().1 == Option<u32>.Some(1u32)
     assert direct_all__Override(mut Override {}) == false
@@ -496,7 +575,7 @@ test "direct reborrowed terminals keep default try_fold witnesses" {
                 text=True,
             )
             self.assertEqual(oracle_run.returncode, 0, oracle_run.stdout + oracle_run.stderr)
-            self.assertEqual(oracle_run.stdout.strip(), "1:99:0:1:1:2:103:99:0")
+            self.assertEqual(oracle_run.stdout.strip(), "1:99:0:1:1:2:103:99:0:1:2")
 
             port = root / "port"
             translated = subprocess.run(
@@ -537,6 +616,8 @@ test "real itertools all_equal and all_equal_value" {
     let stream = KeyStream { index: 0u64, end: 3u64, descending: false }
     assert all_equal<Key, KeyStream>(mut stream) == true
     assert match key_step(mut stream) { .Some(key) => key.field0, .None => 99u64 } == 99u64
+    assert match find_or_last<Key, KeyStream>(move KeyStream { index: 0u64, end: 3u64, descending: false }, { (x: Key) -> bool => x.field0 > 0u64 }) { .Some(key) => key.field0, .None => 99u64 } == 1u64
+    assert match find_or_last<Key, KeyStream>(move KeyStream { index: 0u64, end: 3u64, descending: false }, { (x: Key) -> bool => x.field0 > 9u64 }) { .Some(key) => key.field0, .None => 99u64 } == 2u64
 }
 '''
             )

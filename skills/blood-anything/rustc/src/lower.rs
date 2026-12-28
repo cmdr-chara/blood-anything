@@ -1198,6 +1198,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         false
     }
 
+    fn reads_rebindable_ref(&self, init: &Expr<'tcx>) -> bool {
+        matches!(self.check.expr_ty(init).kind(), ty::Ref(_, _, hir::Mutability::Not))
+            && self.expr_local(init).is_some()
+            && !self.fixed_local(init)
+    }
+
     // Allow one fixed reference at the root, then only owned fields.
     // Borrowing through a shared reference does not pin its storage slot:
     // after r = &p.rooms[i], Rust may still allow p.rooms = other.
@@ -6557,6 +6563,16 @@ let {pair} = {value}[{at}].clone()
         )))
     }
 
+    // A shared Blood view can survive a generic clone. The Copy witness
+    // returns detached data and never dispatches a Rust Clone method.
+    fn copy_witness(&self, ty: Ty<'tcx>) -> Code {
+        let owner = self.tcx.lang_items().copy_trait().ok_or("Copy trait")?;
+        self.propagated_refs
+            .borrow_mut()
+            .push(ty::TraitRef::new(self.tcx, owner, [ty]));
+        Ok(crate::types::trait_name(self.tcx, owner))
+    }
+
     fn plain_copy_data(&self, ty: Ty<'tcx>) -> bool {
         self.plain_copy_data_at(ty, 0)
     }
@@ -8294,11 +8310,7 @@ let {pair} = {value}[{at}].clone()
                     return Err("pattern".into());
                 }
                 let copy_witness = if generic_copy {
-                    let owner = self.tcx.lang_items().copy_trait().ok_or("Copy trait")?;
-                    self.propagated_refs
-                        .borrow_mut()
-                        .push(ty::TraitRef::new(self.tcx, owner, [*element]));
-                    Some(crate::types::trait_name(self.tcx, owner))
+                    Some(self.copy_witness(*element)?)
                 } else {
                     None
                 };
@@ -9116,6 +9128,16 @@ let {pair} = {value}[{at}].clone()
                         continue;
                     }
                     let ty = self.check.pat_ty(local.pat);
+                    // A nested vector stores rows independently of the
+                    // borrowed inputs whose elements populate them.
+                    if let Some(row) = self.program.types.vec_element(ty)
+                        && let Some(element) = self.program.types.vec_element(row)
+                        && matches!(element.kind(), ty::Param(_))
+                        && self.tcx.type_is_copy_modulo_regions(
+                            ty::TypingEnv::post_analysis(self.tcx, self.id), element)
+                    {
+                        self.storable.insert(self.ty(element)?);
+                    }
                     if !self.byte_cursors.is_empty()
                         && local.els.is_none()
                         && let Some(init) = local.init
@@ -9792,11 +9814,35 @@ let {pair} = {value}[{at}].clone()
                         continue;
                     }
                     if ty.is_ref()
-                        && matches!(local.pat.kind, PatKind::Binding(hir::BindingMode::MUT, ..))
+                        && let PatKind::Binding(mode, key, _, subpattern) = local.pat.kind
                         && !crate::types::nested_shared_str(ty)
                         && !crate::types::shared_slice(ty)
+                        && (mode == hir::BindingMode::MUT
+                            || mode == hir::BindingMode::NONE
+                                && local.init.is_some_and(|init| self.reads_rebindable_ref(init)))
                     {
-                        return Err("reassignable reference".into());
+                        // Rebinding a shared scalar changes which value we read,
+                        // never the lender. A copy of the reference must also
+                        // retain its old value across subsequent rebindings.
+                        let (ty::Ref(_, inner, hir::Mutability::Not), None, Some(init)) =
+                            (*ty.kind(), subpattern, local.init)
+                        else {
+                            return Err("reassignable reference".into());
+                        };
+                        if matches!(inner.kind(), ty::Param(_)) {
+                            // Concrete callers must supply a scalar Freeze witness.
+                            let freeze = self.tcx.lang_items().freeze_trait().ok_or("Freeze trait")?;
+                            self.propagated_refs
+                                .borrow_mut()
+                                .push(ty::TraitRef::new(self.tcx, freeze, [inner]));
+                        } else if scalar_default(inner).is_none() || wide_int(inner) {
+                            return Err("reassignable reference".into());
+                        }
+                        let value = self.expr(init)?;
+                        lines.push(format!(
+                            "let {}: {} = {value}", self.local_name(key), self.ty(inner)?
+                        ));
+                        continue;
                     }
                     if local.init.is_none()
                         && let PatKind::Tuple(parts, _) = local.pat.kind

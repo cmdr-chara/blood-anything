@@ -599,7 +599,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let local = self.local_name(key);
                 // A Blood loop lends its element. A Rust Copy binding can
                 // escape the loop, so take an owned snapshot of that value.
-                let value = if copied_item {
+                let value = if copied_item && self.storable.contains(&self.ty(ty)?) {
+                    format!("{}.copy_value({base})", self.copy_witness(ty)?)
+                } else if copied_item {
                     format!("({base}).clone()")
                 } else {
                     base.to_owned()
@@ -4433,7 +4435,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Method lookup on &mut I can select I's own implementation. A
         // next loop needs both the terminal and try_fold to be defaults.
         if matches!(recv.kind, E::Path(_))
-            && let ty::Ref(_, inner, hir::Mutability::Mut) = self.check.expr_ty(recv).kind()
+            && let ty::Ref(_, inner, hir::Mutability::Mut) = self.check.expr_ty_adjusted(recv).kind()
             && (matches!(inner.kind(), ty::Param(_)) || !inner.has_non_region_param())
         {
             let iterator = self.tcx.lang_items().iterator_trait().ok_or("Iterator")?;
@@ -4446,7 +4448,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             else {
                 return Err("Iterator::next".into());
             };
-            let receiver_ty = self.check.expr_ty(recv);
+            let receiver_ty = self.check.expr_ty_adjusted(recv);
             let site = self.tcx.mk_args(&[receiver_ty.into()]);
             let next = self.call_operation_with_site(
                 recv,
@@ -5203,8 +5205,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !matches!(name, "next" | "next_back" | "size_hint" | "len") {
             return Ok(None);
         }
-        let recv_ty = self.check.expr_ty(recv).peel_refs();
-        let Some(element) = self.program.types.slice_iter_element(recv_ty) else {
+        let recv_ty = crate::types::reveal_local_iterator(
+            self.tcx, self.check.expr_ty(recv).peel_refs(),
+        );
+        let (element, field) = if let Some(element) = self.program.types.slice_iter_element(recv_ty) {
+            (element, "")
+        } else if let Some(element) = self.program.types.copied_slice_element(recv_ty) {
+            (element, ".it")
+        } else {
             return Ok(None);
         };
         if wide_int(element) || !self.program.types.slice_snapshot_element(element) {
@@ -5226,7 +5234,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("({remaining}, Option<u64>.Some({remaining}))")
             };
             return Ok(Some(block(&[
-                format!("let {cursor} = ({base}).1"),
+                format!("let {cursor} = ({base}){field}.1"),
                 format!("let {start}: u64 = {cursor}.0"),
                 format!("let {end}: u64 = {cursor}.1"),
                 format!(
@@ -5258,6 +5266,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             temporary
         };
+        let place = format!("{place}{field}");
         let start = format!("{place}.1.0");
         let end = format!("{place}.1.1");
         let data = format!("{place}.0");
@@ -6261,7 +6270,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // Keep callable parameters on the trait dispatch path so custom
         // terminals receive the callback unchanged.
-        let direct_opaque = if matches!(name, "all" | "any" | "find")
+        let direct_opaque = if matches!(name, "all" | "any" | "find" | "find_map")
             && (!matches!(recv.kind, E::Path(_))
                 || matches!(args, [arg] if matches!(arg.kind, E::Closure(_))))
             && let Some(id) = self.check.type_dependent_def_id(e.hir_id)
@@ -6456,7 +6465,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             return Ok(block(&setup));
         }
-        let ty = self.ty(self.check.expr_ty(e))?;
+        // Polling an opaque cursor yields an owned item. Only this path
+        // can move a non-Copy search result out of the loop. Other sources
+        // can bind the item through a view into the underlying collection.
+        let found = self.check.expr_ty(e);
+        let movable_owned = matches!(name, "find" | "find_map")
+            && opaque_loop.is_some()
+            && matches!(found.kind(), ty::Adt(def, args)
+                if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                    && !self.program.types.borrowed(args.type_at(0))
+                    && self.ty(args.type_at(0)).is_ok());
+        let ty = self.ty(found)?;
         let mut acc_ty = ty.clone();
         let mut collect_wrap = None;
         let mut collect_string_result = None;
@@ -6610,7 +6629,27 @@ impl<'tcx> Lower<'_, 'tcx> {
                             self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
                         })
                     });
-                    if !self.plain_copy_data(payload) || nested_vec {
+                    // Enumerate over a slice yields (usize, &Vec<T>). The
+                    // pipeline already owns a snapshot of the borrowed row.
+                    if nested_vec {
+                        let element = self.program.types
+                            .enumerate_slice_iter_element(self.check.expr_ty(recv))
+                            .and_then(|row| self.program.types.vec_element(row))
+                            .ok_or("iterator comparison item")?;
+                        if !name.ends_with("_key") || wide_int(element) {
+                            return Err("iterator comparison item".into());
+                        }
+                        if matches!(element.kind(), ty::Param(_))
+                            && self.storable.contains(&self.ty(element)?)
+                            && self.tcx.type_is_copy_modulo_regions(
+                                ty::TypingEnv::post_analysis(self.tcx, self.id), element)
+                        {
+                            self.copy_witness(element)?;
+                        } else if !element.is_primitive() {
+                            return Err("iterator comparison item".into());
+                        }
+                    }
+                    if !self.plain_copy_data(payload) {
                         return Err("iterator comparison item".into());
                     }
                 }
@@ -6704,10 +6743,11 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 )
             }
             ("find_map", [f]) => {
-                let found = self.check.expr_ty(e);
                 let text = matches!(found.kind(), ty::Adt(_, args)
                     if crate::types::shared_str(args.type_at(0)));
-                if !text && (!self.plain_copy_data(found) || self.program.types.borrowed(found)) {
+                if !text && !movable_owned
+                    && (!self.plain_copy_data(found) || self.program.types.borrowed(found))
+                {
                     return Err("find_map item".into());
                 }
                 // Test the stored option: invoking the mapper a second time
@@ -6725,17 +6765,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 (".None".into(), update)
             }
             ("find", [f]) => {
-                let found = self.check.expr_ty(e);
                 let snapshot = self.program.types.snapshot_output(found);
-                // The opaque state-machine binder owns each yielded item.
-                // Moving it into the result after the shared predicate borrow
-                // ends is the exact ownership transfer. Other iteration forms
-                // can yield view binders, so they keep the stricter data check.
-                let movable_owned = opaque_loop.is_some()
-                    && matches!(found.kind(), ty::Adt(def, args)
-                        if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
-                            && !self.program.types.borrowed(args.type_at(0))
-                            && self.ty(args.type_at(0)).is_ok());
                 if !snapshot
                     && (!self.plain_copy_data(found) || self.program.types.borrowed(found))
                     && !movable_owned

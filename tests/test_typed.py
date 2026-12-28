@@ -3716,9 +3716,23 @@ pub fn then(b: i64, n: &mut i64) -> Option<i64> { (b > 2).then(|| { *n += 1; 10 
         _, items = self.translate(source, port)
         self.assertEqual({name: item["todo"] for name, item in items.items() if item["todo"]}, {
             "early": "lazy iterator argument",
-            "some": "borrowed iterator parameter",
             "alt": "pattern",
         })
+        oracle = self.root / "oracle"
+        source.write_text(source.read_text() + """
+fn main() {
+    for start in [0, 2, 3, 4, 5] {
+        println!("{start} {}", some(start..5));
+    }
+}
+""")
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2024", source, "-o", oracle], check=True)
+        rows = subprocess.check_output([oracle], text=True).splitlines()
+        self.assertEqual(len(rows), 5)
+        comparisons = "\n".join(
+            f"    assert some<Cursor>(Cursor {{ pos: {start} }}) == {expected}"
+            for start, expected in (row.split() for row in rows)
+        )
         generated = (port / "port.blood").read_text()
         self.assertIn("baChunksLen", generated)
         self.assertNotIn("while baBytes", generated)
@@ -3743,6 +3757,7 @@ impl BaTrait_std_iter_Iterator<u32> for Cursor {
     }
 }
 test "iterator parameters" {
+""" + comparisons + """
     assert sum_range() == 9u32
     assert twice<Cursor>(Cursor { pos: 2 }) == 9u32
     assert twice<Cursor>(Cursor { pos: 4 }) == 4u32
@@ -3764,8 +3779,13 @@ test "iterator parameters" {
     assert then(4, mut n).unwrap_or(-1) == 5 && n == 1
 }
 """)
-        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        result = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", str(self.root / "stream-db")],
+            cwd=port, capture_output=True, text=True,
+        )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0",
+                      result.stdout + result.stderr)
 
     def test_utf16_loop_code_units(self):
         source = self.root / "utf16.rs"
