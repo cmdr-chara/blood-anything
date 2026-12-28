@@ -8419,11 +8419,12 @@ fn enumerate_iterator_implementation<'tcx>(
 ) -> Option<String> {
     let mut methods = Vec::<String>::new();
     for operation in operations.values() {
-        if iterator_reduction_trait_default(tcx, operation, operations).is_some()
-            || iterator_find_trait_default(tcx, operation, operations).is_some()
-        {
-            continue;
-        }
+        // Only next and size_hint. Reductions reached through the blood
+        // trait default would loop over next, but Rust dispatches them
+        // through try_fold, which both Enumerate and the inner iterator
+        // may override with observably different consumption. Since the
+        // impl is generic over the inner type, no instantiation-specific
+        // override check is possible: refuse every other operation.
         let method = match operation.name.as_str() {
             "next" => format!(
                 "fn next(mut arg0: Self) -> Option<(u64, I_Item)> {{
