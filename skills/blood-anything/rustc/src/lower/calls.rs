@@ -12476,7 +12476,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             _ => None,
         };
         let caller_index = if let crate::program::LoanProjectionKind::EnumVariantIndexed(_, _, param)
-            | crate::program::LoanProjectionKind::EnumVariantKeyed(_, _, param, _) =
+            | crate::program::LoanProjectionKind::EnumVariantKeyed(_, _, param, _)
+            | crate::program::LoanProjectionKind::EnumVariantKeyedInsert(_, _, param, _, _) =
             &loan.kind
         {
             self.loan_caller_index_text(extraction, *param)?

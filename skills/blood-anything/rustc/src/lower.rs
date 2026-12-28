@@ -5724,7 +5724,8 @@ let {pair} = {value}[{at}].clone()
                     "{{ match {loan_name}[1] {{ .{variant} {{ field0: baWbVec }} => {{ let baWbCopy = (baWbVec).clone(); baWbCopy[{index}] = ({loan_name}[0]).clone(); {owner_place} = .{variant}(baWbCopy) }}, _ => () }} }}"
                 )
             }
-            crate::program::LoanProjectionKind::EnumVariantKeyed(variant, _, _, field) => {
+            crate::program::LoanProjectionKind::EnumVariantKeyed(variant, _, _, field)
+            | crate::program::LoanProjectionKind::EnumVariantKeyedInsert(variant, _, _, field, _) => {
                 let Some(key) = caller_index else {
                     return String::new();
                 };
@@ -5797,8 +5798,14 @@ let {pair} = {value}[{at}].clone()
         lines: &mut Vec<String>,
     ) -> Result<bool, String> {
         let (owner, direct) = if let Some((loan, owner)) = self.loan_source(init) {
-            if !matches!(loan.kind, crate::program::LoanProjectionKind::OptionalField(_))
-                || self.check.expr_ty_adjusted(owner).peel_refs() != self.check.expr_ty(owner).peel_refs()
+            // The non-optional insertion loan binds exactly like the optional
+            // field: the two-slot vector is the reference representation and
+            // the writeback defer is owed before the owner is observable.
+            if !matches!(
+                loan.kind,
+                crate::program::LoanProjectionKind::OptionalField(_)
+                    | crate::program::LoanProjectionKind::EnumVariantKeyedInsert(..)
+            ) || self.check.expr_ty_adjusted(owner).peel_refs() != self.check.expr_ty(owner).peel_refs()
             {
                 return Ok(false);
             }
@@ -10419,6 +10426,58 @@ let {pair} = {value}[{at}].clone()
                 Ok(block(&[format!(
                     "match {owner} {{ .{variant} {{ field0: baLoanMap }} => {{ let {key_local} = {key}; let {at_local}: u64 = 0; while {at_local} < {pairs}.len() && {pairs}[{at_local}].0 < {key_local} {{ {at_local} = {at_local} + 1 }}; if {at_local} < {pairs}.len() && {pairs}[{at_local}].0 == {key_local} {{ {option}.Some([({pairs}[{at_local}].1).clone(), ({owner}).clone()]) }} else {{ {option}.None }} }}, _ => {option}.None }}"
                 )]))
+            }
+            crate::program::LoanProjectionKind::EnumVariantKeyedInsert(variant, key_id, _, field, default_id) => {
+                let payload_ty = self.ty(loan.payload)?;
+                let key_expr = match self.tcx.hir_node(*key_id) {
+                    hir::Node::Expr(expr) => expr,
+                    _ => return Err("loan key expression".into()),
+                };
+                let default_expr = match self.tcx.hir_node(*default_id) {
+                    hir::Node::Expr(expr) => expr,
+                    _ => return Err("loan default expression".into()),
+                };
+                // Rust evaluates the probe key inside the entry call before
+                // the or_insert argument, so the key is bound first. The
+                // probe itself is inert, making the default's own position
+                // exact as well.
+                let key = self.expr(key_expr)?;
+                let default = self.expr(default_expr)?;
+                let key_local = self.unique_local(format!("baLoanKey{}", key_id.local_id.as_u32()));
+                let at_local = self.unique_local(format!("baLoanAt{}", key_id.local_id.as_u32()));
+                let default_local = self.unique_local(format!("baLoanDefault{}", default_id.local_id.as_u32()));
+                let pairs = match field {
+                    Some(field) => format!("baLoanMap.{field}"),
+                    None => "baLoanMap".to_string(),
+                };
+                // On a miss the pair vector of the owner copy is extended at
+                // the sorted position: push a duplicate at the end, shift the
+                // tail down one slot cloning as it goes, then place the new
+                // pair. The loaned element is the inserted default itself.
+                let ins_local = self.unique_local(format!("baLoanIns{}", key_id.local_id.as_u32()));
+                let shift_local = self.unique_local(format!("baLoanShift{}", key_id.local_id.as_u32()));
+                let rebuild = match field {
+                    Some(field) => format!(
+                        "{{ let baLoanMapCopy = (baLoanMap).clone(); baLoanMapCopy.{field} = move {ins_local}; .{variant}(baLoanMapCopy) }}"
+                    ),
+                    None => format!(".{variant}(move {ins_local})"),
+                };
+                let mut lines = Vec::new();
+                if let Some((pre_variant, replacement_id)) = &loan.premutation {
+                    let hir::Node::Expr(replacement) = self.tcx.hir_node(*replacement_id) else {
+                        return Err("loan premutation replacement".into());
+                    };
+                    let replacement = self.expr(replacement)?;
+                    // The replacement runs on the owned copy exactly where
+                    // Rust runs it on the borrowed owner: before the probe.
+                    lines.push(format!(
+                        "match {owner} {{ .{pre_variant} => {{ {owner} = {replacement} }}, _ => () }}"
+                    ));
+                }
+                lines.push(format!(
+                    "match {owner} {{ .{variant} {{ field0: baLoanMap }} => {{ let {key_local} = {key}; let {default_local}: {payload_ty} = {default}; let {at_local}: u64 = 0; while {at_local} < {pairs}.len() && {pairs}[{at_local}].0 < {key_local} {{ {at_local} = {at_local} + 1 }}; if {at_local} < {pairs}.len() && {pairs}[{at_local}].0 == {key_local} {{ [({pairs}[{at_local}].1).clone(), ({owner}).clone()] }} else {{ let {ins_local} = ({pairs}).clone(); {ins_local}.push((({key_local}).clone(), ({default_local}).clone())); let {shift_local}: u64 = {ins_local}.len() - 1; while {shift_local} > {at_local} {{ {ins_local}[{shift_local}] = ({ins_local}[{shift_local} - 1]).clone(); {shift_local} = {shift_local} - 1 }}; {ins_local}[{at_local}] = (({key_local}).clone(), ({default_local}).clone()); [({default_local}).clone(), {rebuild}] }} }}, _ => {{ assert false }} }}"
+                ));
+                Ok(block(&lines))
             }
             crate::program::LoanProjectionKind::OptionalField(field) => {
                 Ok(block(&[format!(
