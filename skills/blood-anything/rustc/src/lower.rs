@@ -5393,6 +5393,15 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 return Ok(());
             }
             ty::Adt(..) => {
+                if self.expr_local(arg).is_some_and(|key| self.debug_tuple_binding(key))
+                    && let Some((target, args)) = self.local_derived_debug(ty)
+                {
+                    let key = self.call_key(target, args)?;
+                    let value = self.expr(arg)?;
+                    let text = self.fmt_debug_call(key, value)?;
+                    lines.push(format!("{buf}.push({text})"));
+                    return Ok(());
+                }
                 let text = self.fmt_debug_text(arg)?;
                 lines.push(format!("{buf}.push({text})"));
                 return Ok(());
@@ -5617,11 +5626,15 @@ let {pair} = {value}[{at}].clone()
             return Err("fmt debug nonlocal".into());
         }
         let key = self.call_key(instance.def_id(), instance.args)?;
+        self.fmt_debug_call(key, value)
+    }
+
+    fn fmt_debug_call(&mut self, key: Key<'tcx>, value: String) -> Code {
         let Some(function) = self.program.functions.get(&key) else {
             if key.args.is_some() && self.program.functions.contains_key(&Key::original(key.id)) {
                 self.request = Some(key);
             }
-            return Err(format!("call to {}", tcx.def_path_str(key.id)));
+            return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
         };
         if !function.effects.mutable.is_empty() {
             return Err("fmt debug effect".into());
@@ -5713,59 +5726,68 @@ let {pair} = {value}[{at}].clone()
         }
         // Longer chains nest field() over debug_struct/debug_tuple and end
         // in finish(). Peel them back to the formatter.
-        if name == "finish" {
-            let mut fields: Vec<(Option<String>, &'tcx Expr<'tcx>)> = Vec::new();
-            let mut at = receiver;
-            loop {
-                let E::MethodCall(segment, inner, margs, _) = at.kind else {
-                    return Err("fmt debug chain".into());
-                };
-                let Some(mid) = self.check.type_dependent_def_id(at.hir_id) else {
-                    return Err("fmt debug chain resolve".into());
-                };
-                let mname = self.tcx.item_name(mid);
-                match mname.as_str() {
-                    "field" => {
-                        let (field_name, value) = if margs.len() == 2 {
-                            match margs[0].kind {
-                                E::Lit(lit) if let LitKind::Str(sym, ..) = lit.node => {
-                                    (Some(sym.as_str().to_string()), &margs[1])
-                                }
-                                _ => return Err("fmt debug field name".into()),
+        if name != "finish" {
+            return Err("fmt debug method".into());
+        }
+        let (type_name, tuple, fields) = self.fmt_debug_chain(receiver)?;
+        self.fmt_debug_record(buf, &type_name, tuple, &fields, lines)
+    }
+
+    fn standard_debug_method(&self, id: DefId) -> bool {
+        self.tcx.trait_of_assoc(id).is_none()
+            && self.tcx.get_diagnostic_item(sym::Debug).is_some_and(|tr| id.krate == tr.krate)
+    }
+
+    fn fmt_debug_chain(
+        &self,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> Result<(String, bool, Vec<(Option<String>, &'tcx Expr<'tcx>)>), String> {
+        let mut fields: Vec<(Option<String>, &'tcx Expr<'tcx>)> = Vec::new();
+        let mut at = receiver;
+        loop {
+            let E::MethodCall(_, inner, margs, _) = at.kind else {
+                return Err("fmt debug chain".into());
+            };
+            let Some(mid) = self.check.type_dependent_def_id(at.hir_id) else {
+                return Err("fmt debug chain resolve".into());
+            };
+            if !self.standard_debug_method(mid) {
+                return Err("custom fmt debug builder".into());
+            }
+            let mname = self.tcx.item_name(mid);
+            match mname.as_str() {
+                "field" => {
+                    let (field_name, value) = if margs.len() == 2 {
+                        match margs[0].kind {
+                            E::Lit(lit) if let LitKind::Str(sym, ..) = lit.node => {
+                                (Some(sym.as_str().to_string()), &margs[1])
                             }
-                        } else if margs.len() == 1 {
-                            (None, &margs[0])
-                        } else {
-                            return Err("fmt debug field argc".into());
-                        };
-                        fields.push((field_name, value));
-                        at = inner;
-                    }
-                    "debug_struct" | "debug_tuple" => {
-                        if !self.fmt_param_use(inner) {
-                            return Err("fmt debug base".into());
+                            _ => return Err("fmt debug field name".into()),
                         }
-                        let type_name = match margs.first().map(|a| a.kind) {
-                            Some(E::Lit(lit)) if let LitKind::Str(sym, ..) = lit.node => {
-                                sym.as_str().to_string()
-                            }
-                            _ => return Err("fmt debug type name".into()),
-                        };
-                        fields.reverse();
-                        return self.fmt_debug_record(
-                            buf,
-                            &type_name,
-                            mname.as_str() == "debug_tuple",
-                            &fields,
-                            lines,
-                        );
-                    }
-                    _ => return Err("fmt debug chain method".into()),
+                    } else if margs.len() == 1 {
+                        (None, &margs[0])
+                    } else {
+                        return Err("fmt debug field argc".into());
+                    };
+                    fields.push((field_name, value));
+                    at = inner;
                 }
-                let _ = segment;
+                "debug_struct" | "debug_tuple" => {
+                    if !self.fmt_param_use(inner) {
+                        return Err("fmt debug base".into());
+                    }
+                    let type_name = match margs.first().map(|a| a.kind) {
+                        Some(E::Lit(lit)) if let LitKind::Str(sym, ..) = lit.node => {
+                            sym.as_str().to_string()
+                        }
+                        _ => return Err("fmt debug type name".into()),
+                    };
+                    fields.reverse();
+                    return Ok((type_name, mname.as_str() == "debug_tuple", fields));
+                }
+                _ => return Err("fmt debug chain method".into()),
             }
         }
-        Err("fmt debug method".into())
     }
 
     fn fmt_debug_record(
@@ -8930,6 +8952,40 @@ let {pair} = {value}[{at}].clone()
         !bindings.contains(&key)
     }
 
+    // Each field is read directly from the arm. Reject any other use,
+    // including guards or expressions that could retain a reference.
+    fn debug_tuple_binding(&self, key: hir::HirId) -> bool {
+        if self.fmt_target.is_none() {
+            return false;
+        }
+        let mut parents = self.tcx.hir_parent_iter(key);
+        let Some((_, hir::Node::Pat(pattern))) = parents.next() else { return false };
+        let PatKind::TupleStruct(_, fields, _) = pattern.kind else { return false };
+        let Some((_, hir::Node::Arm(arm))) = parents.next() else { return false };
+        let Some((_, hir::Node::Expr(owner))) = parents.next() else { return false };
+        let E::Match(head, _, hir::MatchSource::Normal) = owner.kind else { return false };
+        if arm.guard.is_some() || !self.fixed_local(head)
+            || !matches!(self.check.expr_ty(head).kind(), ty::Ref(_, _, hir::Mutability::Not))
+        {
+            return false;
+        }
+        let mut bindings = HashSet::new();
+        for field in fields {
+            let PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::REF, id, _, None) = field.kind
+                else { return false };
+            bindings.insert(id);
+        }
+        let E::MethodCall(_, receiver, [], _) = arm.body.kind else { return false };
+        let Some(id) = self.check.type_dependent_def_id(arm.body.hir_id) else { return false };
+        if !self.standard_debug_method(id) || self.tcx.item_name(id).as_str() != "finish" {
+            return false;
+        }
+        let Ok((_, true, values)) = self.fmt_debug_chain(receiver) else { return false };
+        values.iter().all(|(label, value)| {
+            label.is_none() && self.expr_local(value).is_some_and(|id| bindings.remove(&id))
+        }) && bindings.is_empty()
+    }
+
     // A borrowed payload used only as the value of a DebugStruct::field
     // call can be read directly from the match arm. A generic snapshot
     // still needs the same Copy and Freeze witnesses as indexed reads.
@@ -8989,6 +9045,7 @@ let {pair} = {value}[{at}].clone()
                             .is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
                             && !self.program.types.cloneable_data(*inner)
                             && !self.immediate_field_clone(key)
+                            && !(self.debug_tuple_binding(key) && self.local_derived_debug(*inner).is_some())
                             && !self.debug_field_binding(key, *inner)))
                 {
                     return Err("mutable pattern alias".into());

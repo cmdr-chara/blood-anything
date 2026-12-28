@@ -13877,6 +13877,49 @@ impl<'tcx> Lower<'_, 'tcx> {
         ])))
     }
 
+    pub(super) fn bound_struct_method(
+        &self,
+        ty: Ty<'tcx>,
+        method: DefId,
+    ) -> Option<(DefId, ty::GenericArgsRef<'tcx>)> {
+        let tcx = self.tcx;
+        let ty::Adt(def, _) = ty.kind() else { return None };
+        if !def.did().is_local() || !def.is_struct() || self.program.types.is_partial_view(ty) {
+            return None;
+        }
+        let owner = tcx.trait_of_assoc(method)?;
+        // A caller bound can hide the instance. Only recover a unique
+        // local impl matching the complete receiver and all arguments.
+        if !self.trait_bound_proven(owner, ty) {
+            return None;
+        }
+        let candidates = tcx.all_local_trait_impls(());
+        let mut matching = candidates.get(&owner).into_iter().flatten()
+            .map(|local| local.to_def_id())
+            .filter(|&imp| tcx.type_of(imp).instantiate_identity()
+                .skip_normalization().ty_adt_def() == Some(*def));
+        let Some(imp) = matching.next() else { return None };
+        let pattern = tcx.type_of(imp).instantiate_identity().skip_normalization();
+        let mut substitutions = HashMap::new();
+        if matching.next().is_some()
+            || tcx.impl_polarity(imp) != ty::ImplPolarity::Positive
+            || !tcx.defaultness(imp).is_final()
+            || !Self::match_impl_type(pattern, ty, &mut substitutions)
+        {
+            return None;
+        }
+        let Some(args) = tcx.generics_of(imp).own_params.iter()
+            .map(|param| substitutions.get(&param.index).copied().map(ty::GenericArg::from))
+            .collect::<Option<Vec<_>>>() else { return None };
+        if tcx.type_of(imp).instantiate(tcx, tcx.mk_args(&args)).skip_normalization() != ty {
+            return None;
+        }
+        let Some(&item) = tcx.impl_item_implementor_ids(imp).get(&method) else {
+            return None;
+        };
+        Some((item, tcx.mk_args(&args)))
+    }
+
     pub(super) fn structural_clone_struct(&self, ty: Ty<'tcx>) -> bool {
         let ty::Adt(def, _) = ty.kind() else {
             return false;
@@ -13891,37 +13934,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         let env = ty::TypingEnv::post_analysis(tcx, self.id);
         let target = match ty::Instance::try_resolve(tcx, env, method, tcx.mk_args(&[ty.into()])) {
             Ok(Some(instance)) => instance.def_id(),
-            Ok(None) if def.did().is_local() => {
-                // A caller bound can hide the instance. Only recover a unique
-                // local impl matching the complete receiver and all arguments.
-                let Some(owner) = tcx.lang_items().clone_trait() else { return false };
-                if !self.trait_bound_proven(owner, ty) {
-                    return false;
-                }
-                let candidates = tcx.all_local_trait_impls(());
-                let mut matching = candidates.get(&owner).into_iter().flatten()
-                    .map(|local| local.to_def_id())
-                    .filter(|&imp| tcx.type_of(imp).instantiate_identity()
-                        .skip_normalization().ty_adt_def() == Some(*def));
-                let Some(imp) = matching.next() else { return false };
-                let pattern = tcx.type_of(imp).instantiate_identity().skip_normalization();
-                let mut substitutions = HashMap::new();
-                if matching.next().is_some()
-                    || tcx.impl_polarity(imp) != ty::ImplPolarity::Positive
-                    || !tcx.defaultness(imp).is_final()
-                    || !Self::match_impl_type(pattern, ty, &mut substitutions)
-                {
-                    return false;
-                }
-                let Some(args) = tcx.generics_of(imp).own_params.iter()
-                    .map(|param| substitutions.get(&param.index).copied().map(ty::GenericArg::from))
-                    .collect::<Option<Vec<_>>>() else { return false };
-                if tcx.type_of(imp).instantiate(tcx, tcx.mk_args(&args)).skip_normalization() != ty {
-                    return false;
-                }
-                let Some(&item) = tcx.impl_item_implementor_ids(imp).get(&method) else {
-                    return false;
-                };
+            Ok(None) => {
+                let Some((item, _)) = self.bound_struct_method(ty, method) else { return false };
                 item
             }
             _ => return false,

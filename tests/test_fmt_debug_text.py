@@ -263,6 +263,90 @@ def installed():
 
 @unittest.skipUnless(installed(), "requires rustc and Blood")
 class FormatDebugText(unittest.TestCase):
+    def test_borrowed_tuple_fields_with_struct_debug_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            port = root / "port"
+            source = root / "lib.rs"
+            source.write_text(r'''
+use std::fmt::{self, Debug};
+#[derive(Debug)]
+pub struct Record<T> { pub id: u32, pub inner: Option<T> }
+pub enum Status<T> { One(usize, Record<T>), Two(Record<T>, Record<T>) }
+impl<T> Debug for Status<T> where Record<T>: Debug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::One(k, p) => f.debug_tuple("One").field(k).field(p).finish(),
+            Self::Two(p, q) => f.debug_tuple("Two").field(p).field(q).finish(),
+        }
+    }
+}
+pub fn show<T: Debug>(value: &Status<T>) -> String { format!("{value:?}") }
+pub fn direct(value: &Status<u32>) -> String { show(value) }
+pub fn indirect(value: &Status<u32>) -> String { direct(value) }
+
+pub enum Reused<T> { Both(Record<T>) }
+impl<T> Debug for Reused<T> where Record<T>: Debug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Both(p) => f.debug_tuple("Both").field(p).field(p).finish(),
+        }
+    }
+}
+pub struct Manual<T>(pub T);
+#[automatically_derived]
+impl<T> Debug for Manual<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("custom") }
+}
+pub enum Hidden<T> { Item(Manual<T>) }
+impl<T> Debug for Hidden<T> where Manual<T>: Debug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Item(p) => f.debug_tuple("Item").field(p).finish(),
+        }
+    }
+}
+''')
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            blocked = {f["name"] for f in report["functions"] if f["todo"]}
+            self.assertEqual(blocked, {"Reused_T__fmt_debug", "Hidden_T__fmt_debug"})
+            runner = root / "main.rs"
+            runner.write_text(source.read_text() + r'''
+fn main() {
+    for n in [0, 1, 127, u32::MAX] {
+        let a = || Record { id: n, inner: Some(u32::MAX - n) };
+        let b = Record { id: 7, inner: None };
+        for value in [Status::One(n as usize, a()), Status::Two(b, a())] {
+            println!("{}", indirect(&value));
+        }
+    }
+}
+''')
+            subprocess.run(["rustc", runner, "-o", root / "runner"], check=True)
+            expected = subprocess.check_output([root / "runner"], text=True).splitlines()
+            self.assertEqual(len(expected), 8)
+            tests = ["namespace baport"]
+            for i, n in enumerate([0, 1, 127, 2**32 - 1]):
+                a = f"Record<u32> {{ id: {n}u32, inner: .Some({2**32 - 1 - n}u32) }}"
+                b = "Record<u32> { id: 7u32, inner: .None }"
+                for j, (variant, first) in enumerate([("One", f"{n}u64"), ("Two", b)]):
+                    text = blood_string(expected[2 * i + j])
+                    tests.append(f'test "debug {variant} {i}" {{')
+                    tests.append(f"    let v = Status<u32>.{variant} {{ field0: {first}, field1: {a} }}")
+                    for name in ("Status_T__fmt_debug<u32>", "Status_T__fmt_debug__u32",
+                                 "show<u32>", "show__u32", "direct", "indirect"):
+                        tests.append(f"    assert {name}(v) == {text}")
+                    tests.append("}")
+            (port / "behavior.blood").write_text("\n".join(tests) + "\n")
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            subprocess.run(["blood", "check", "--db", root / "check.db"], cwd=port, env=env, check=True)
+            output = subprocess.check_output(
+                ["blood", "test", "--engine", "native", "--db", root / "native.db"],
+                cwd=port, env=env, text=True,
+            )
+            self.assertIn("listed=0 picked=8 executed=8 passed=8 failed=0 skipped=0 refused=0", output)
+
     def test_local_debug_struct_across_match_arms(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

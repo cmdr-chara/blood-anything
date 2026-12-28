@@ -1,6 +1,28 @@
 use super::*;
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // A bound such as Wrapper<I>: Debug can hide the implementation from
+    // instance selection. Only the built-in derive makes every field read
+    // through a shared reference with no user-defined builder operations.
+    pub(super) fn local_derived_debug(&self, ty: Ty<'tcx>) -> Option<(DefId, ty::GenericArgsRef<'tcx>)> {
+        let tcx = self.tcx;
+        let tr = tcx.get_diagnostic_item(sym::Debug)?;
+        let fmt = tcx.associated_items(tr).in_definition_order()
+            .find(|item| item.name().as_str() == "fmt")?;
+        let (method, args) = self.bound_struct_method(ty, fmt.def_id)?;
+        let implementation = tcx.impl_of_assoc(method)?;
+        self.builtin_debug_derive(implementation, tr).then_some((method, args))
+    }
+
+    fn builtin_debug_derive(&self, implementation: DefId, tr: DefId) -> bool {
+        let tcx = self.tcx;
+        let expansion = tcx.def_span(implementation).ctxt().outer_expn_data();
+        tcx.is_automatically_derived(implementation)
+            && matches!(expansion.kind, rustc_span::hygiene::ExpnKind::Macro(
+                rustc_span::hygiene::MacroKind::Derive, sym::Debug))
+            && expansion.macro_def_id.is_some_and(|id| id.krate == tr.krate)
+    }
+
     // Debug for slice::Iter uses the remaining slice. The snapshot stores
     // both cursors, so neither consumed prefix nor suffix is visible.
     pub(super) fn fmt_debug_slice_iter(
@@ -55,20 +77,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         }
         let implementation = tcx.impl_of_assoc(instance.def_id())?;
-        if !tcx.is_automatically_derived(implementation) {
-            return None;
-        }
-        let expansion = tcx.def_span(implementation).ctxt().outer_expn_data();
-        // #[automatically_derived] can also annotate handwritten code. Require
-        // the Debug derive from the same crate as the resolved standard trait.
-        if !matches!(
-            expansion.kind,
-            rustc_span::hygiene::ExpnKind::Macro(
-                rustc_span::hygiene::MacroKind::Derive,
-                sym::Debug
-            )
-        ) || expansion.macro_def_id?.krate != tr.krate
-        {
+        if !self.builtin_debug_derive(implementation, tr) {
             return None;
         }
         // The adapter representation exposes its fields in place, including
