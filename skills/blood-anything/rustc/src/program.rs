@@ -6857,6 +6857,28 @@ impl<'tcx> Program<'tcx> {
         associated: &[DefId],
         operations: &BTreeMap<String, Operation<'tcx>>,
     ) -> Option<String> {
+        self.parametric_witness_definition_gated(tr, imp, name, associated, operations, false)
+    }
+
+    // The shared builder for validation and emission. Validation answers
+    // whether the witness can be satisfied at concrete instantiations -
+    // which the inlining machinery needs - while emission additionally
+    // requires the row itself to be coherent Blood: a forwarding target
+    // whose instantiated bounds couple a use-site-concrete implementor with
+    // the impl parameters can never typecheck, because Blood cannot express
+    // a witness parametric in a variable the implementor does not carry.
+    // Such rows are refused by the Blood checker and would poison every
+    // dependent, so emission skips them; validation still passes because
+    // concrete instances inline the selected bodies without any row.
+    pub(crate) fn parametric_witness_definition_gated(
+        &self,
+        tr: DefId,
+        imp: DefId,
+        name: &str,
+        associated: &[DefId],
+        operations: &BTreeMap<String, Operation<'tcx>>,
+        for_emission: bool,
+    ) -> Option<String> {
         let tcx = self.types.tcx;
         if tcx.impl_polarity(imp) != ty::ImplPolarity::Positive {
             return None;
@@ -7008,13 +7030,145 @@ impl<'tcx> Program<'tcx> {
             if !function.supports_operation(operation) {
                 return None;
             }
-            if function.generics.len() != own_params.len() {
-                return None;
+            // Method-level type parameters of the target cannot be
+            // parametric in the row - Blood trait methods are not generic -
+            // but they are fixed by the use site that exercised the
+            // operation, so the forwarding instantiates them concretely.
+            // The impl parameters must each appear in the method generics
+            // under their canonical name; every other position must resolve
+            // to a renderable type: a method parameter fixed by the use
+            // site, or a synthetic projection normalizable through rustc
+            // once its owner parameter is substituted. Positions mentioning
+            // the impl parameters stay symbolic, which is exactly what the
+            // row is for.
+            let impl_names: Vec<String> = own_params
+                .iter()
+                .map(|param| crate::types::type_param_name(param.name, param.index))
+                .collect();
+            let mut instantiation_args: Vec<String> = Vec::new();
+            for declaration in &function.generics {
+                let head = declaration
+                    .split_once(':')
+                    .map_or(declaration.as_str(), |(head, _)| head)
+                    .trim()
+                    .to_string();
+                if impl_names.contains(&head) {
+                    instantiation_args.push(head);
+                    continue;
+                }
+                if let Some((_, ty)) = operation
+                    .method_types
+                    .iter()
+                    .find(|(name, _)| *name == head)
+                {
+                    match ty.kind() {
+                        ty::Param(param) => {
+                            let name = crate::types::type_param_name(param.name, param.index);
+                            if !impl_names.contains(&name) {
+                                return None;
+                            }
+                            instantiation_args.push(name);
+                        }
+                        _ => {
+                            let Ok(rendered) = self.types.blood(*ty) else {
+                                return None;
+                            };
+                            instantiation_args.push(rendered);
+                        }
+                    }
+                    continue;
+                }
+                let Some(&(projection_owner, owner_index, item)) =
+                    function.projection_sources.get(&head)
+                else {
+                    return None;
+                };
+                // The projection is synthetic in the Blood signature: its
+                // concrete term follows once the owner parameter is
+                // substituted with the type fixed at the use site.
+                let method_generics = tcx.generics_of(method);
+                let Some(owner_param) = method_generics
+                    .own_params
+                    .iter()
+                    .find(|param| param.index == owner_index)
+                else {
+                    return None;
+                };
+                let owner_name =
+                    crate::types::type_param_name(owner_param.name, owner_param.index);
+                let Some((_, implementor_ty)) = operation
+                    .method_types
+                    .iter()
+                    .find(|(name, _)| *name == owner_name)
+                else {
+                    return None;
+                };
+                let mut projection_args: Vec<ty::GenericArg<'tcx>> = Vec::new();
+                let mut projection_shape = true;
+                for (position, trait_param) in tcx
+                    .generics_of(projection_owner)
+                    .own_params
+                    .iter()
+                    .enumerate()
+                {
+                    match trait_param.kind {
+                        ty::GenericParamDefKind::Lifetime => projection_args
+                            .push(tcx.lifetimes.re_erased.into()),
+                        ty::GenericParamDefKind::Type { .. } if position == 0 => {
+                            projection_args.push((*implementor_ty).into())
+                        }
+                        _ => {
+                            projection_shape = false;
+                            break;
+                        }
+                    }
+                }
+                if !projection_shape {
+                    return None;
+                }
+                let args = tcx.mk_args(&projection_args);
+                let alias =
+                    ty::Ty::new_projection_from_args(tcx, ty::IsRigid::No, item, args);
+                let Ok(normalized) = tcx.try_normalize_erasing_regions(
+                    ty::TypingEnv::post_analysis(tcx, method),
+                    ty::Unnormalized::new_wip(alias),
+                ) else {
+                    return None;
+                };
+                let Ok(rendered) = self.types.blood(normalized) else {
+                    return None;
+                };
+                instantiation_args.push(rendered);
+            }
+            if for_emission {
+                for declaration in &function.generics {
+                    let Some((head, rest)) = declaration.split_once(':') else {
+                        continue;
+                    };
+                    let head = head.trim();
+                    if impl_names.iter().any(|name| name == head) {
+                        continue;
+                    }
+                    // A method-level parameter instantiated concretely at
+                    // the use site: bounds coupling it with an impl
+                    // parameter have no expressible witness in the row.
+                    // Blood cannot express a witness parametric in a
+                    // variable the implementor does not carry: any trait
+                    // bound on a use-site-concrete parameter may need
+                    // exactly such a witness inside the row, because the
+                    // synthetic traits carry the impl parameters as type
+                    // arguments even when the rendered bound does not show
+                    // them. Only the built-in Copy bound needs no witness.
+                    let needs_witness = rest
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .any(|token| !token.is_empty() && token != "Copy" && token != head);
+                    if needs_witness {
+                        return None;
+                    }
+                }
             }
             if generic_names.is_empty() {
-                generic_names = function.generics.clone();
-            } else if function.generics != generic_names {
-                return None;
+                generic_names = impl_names.clone();
             }
             // Every where-clause obligation of the impl must be preserved by
             // exactly the same fully-rendered bound - name and every type
@@ -7086,14 +7240,20 @@ impl<'tcx> Program<'tcx> {
             // try-conversion the concrete method witnesses use: the trait
             // operation carries its Result as a value, so the raised error
             // payload is rewrapped exactly.
+            let instantiation = if instantiation_args.is_empty() {
+                String::new()
+            } else {
+                format!("<{}>", instantiation_args.join(", "))
+            };
             let body = if !function.effects.fails.is_empty() {
                 format!(
-                    "match (try {}({})) {{ .Ok(baWitnessOk) => .Ok(baWitnessOk), .Err(baWitnessErr) => .Err(baWitnessErr.value) }}",
+                    "match (try {}{}({})) {{ .Ok(baWitnessOk) => .Ok(baWitnessOk), .Err(baWitnessErr) => .Err(baWitnessErr.value) }}",
                     function.name,
+                    instantiation,
                     forward.join(", ")
                 )
             } else {
-                format!("{}({})", function.name, forward.join(", "))
+                format!("{}{}({})", function.name, instantiation, forward.join(", "))
             };
             methods.push(format!(
                 "fn {}({}) -> {} {{ {} }}",
@@ -12600,6 +12760,50 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         )
                     })
                     .collect();
+                // Row-level coherence: Blood cannot express a witness
+                // parametric in a variable the implementor does not carry.
+                // When a method-level parameter instantiates concretely but
+                // its bounds mention a parameter the row keeps formal, the
+                // forwarding body would need exactly such a witness and the
+                // Blood checker would refuse the row, poisoning every
+                // dependent. The validation side is unaffected: concrete
+                // instances inline the selected bodies without any row.
+                let row_formal: Vec<String> = function
+                    .generics
+                    .iter()
+                    .zip(&explicit)
+                    .filter_map(|(generic, value)| {
+                        let head = generic.split(':').next().unwrap_or("").trim();
+                        (head == value.as_str()).then(|| head.to_owned())
+                    })
+                    .collect();
+                let mut incoherent = false;
+                for (generic, value) in function.generics.iter().zip(&explicit) {
+                    let Some((head, rest)) = generic.split_once(':') else {
+                        continue;
+                    };
+                    let head = head.trim();
+                    if row_formal.iter().any(|name| name == head) {
+                        continue;
+                    }
+                    let value_is_formal = value
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .any(|token| row_formal.iter().any(|name| name == token));
+                    if value_is_formal {
+                        continue;
+                    }
+                    let needs_witness = rest
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .any(|token| !token.is_empty() && token != "Copy" && token != head);
+                    if needs_witness {
+                        incoherent = true;
+                        break;
+                    }
+                }
+                if incoherent {
+                    supported = false;
+                    break;
+                }
                 let mut params = Vec::new();
                 let mut forward = Vec::new();
                 let mut byte_prologues = Vec::new();
@@ -12865,8 +13069,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     if !emitted_impls.insert((imp, None)) {
                         continue;
                     }
-                    if let Some(definition) = program.parametric_witness_definition(
-                        id, imp, &name, &associated, &operations,
+                    if let Some(definition) = program.parametric_witness_definition_gated(
+                        id, imp, &name, &associated, &operations, true,
                     ) {
                         if !definitions.contains(&definition) {
                             definitions.push(definition);
