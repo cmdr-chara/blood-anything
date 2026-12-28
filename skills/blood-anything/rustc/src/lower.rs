@@ -6364,9 +6364,6 @@ let {pair} = {value}[{at}].clone()
             crate::program::LoanProjectionKind::OptionalField(field) => {
                 format!("{owner_place}.{field} = .Some({payload})")
             }
-            crate::program::LoanProjectionKind::BranchChoice(_) => {
-                unreachable!("branch choice loans lower through tree writebacks")
-            }
         })
     }
 
@@ -11528,9 +11525,6 @@ let {pair} = {value}[{at}].clone()
                 Ok(block(&[format!(
                     "match {owner}.{field} {{ .Some(value) => [(value).clone()], .None => {{ assert false }} }}"
                 )]))
-            }
-            crate::program::LoanProjectionKind::BranchChoice(_) => {
-                Err("branch choice loan extraction".into())
             }
         }
     }
