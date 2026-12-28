@@ -340,6 +340,11 @@ pub struct Lower<'a, 'tcx> {
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     local_fn_closures: HashSet<hir::HirId>,
     pub default_reductions: HashSet<(DefId, u32)>,
+    // The exact-length read of a reverse Enumerate reduction happens once
+    // inside the terminal call, after every argument is evaluated and
+    // before the first poll. The pipeline records the seeding here and the
+    // terminal assembly emits it in exactly that position.
+    pub enumerate_len_seed: Option<String>,
     byte_buffer_casts: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     byte_cursors: HashMap<hir::HirId, ByteCursor>,
     byte_const_sources: HashMap<hir::HirId, (String, String)>,
@@ -708,6 +713,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             local_closures: HashMap::new(),
             local_fn_closures: HashSet::new(),
             default_reductions: HashSet::new(),
+            enumerate_len_seed: None,
             byte_buffer_casts: HashMap::new(),
             byte_cursors,
             byte_const_sources: HashMap::new(),

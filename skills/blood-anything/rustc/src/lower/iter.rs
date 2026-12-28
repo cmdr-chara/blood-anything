@@ -4758,20 +4758,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let n = recv.hir_id.local_id.as_u32();
                 let pair = self.unique_local(format!("baEnumerated{n}"));
                 let len_witness = crate::types::trait_name(self.tcx, exact_size);
-                if rfold_terminal {
-                    let total = self.unique_local(format!("baEnumerateTotal{n}"));
-                    setup.push(format!(
-                        "let {total}: u64 = {place}.count + {len_witness}.len({place}.iter)",
-                    ));
-                    steps.push(format!("{total} -= 1"));
-                    steps.push(format!("let {pair} = ({total}, {item})"));
-                } else {
-                    let length = self.unique_local(format!("baEnumerateLen{n}"));
-                    steps.push(format!(
-                        "let {length}: u64 = {len_witness}.len({place}.iter)"
-                    ));
-                    steps.push(format!("let {pair} = ({place}.count + {length}, {item})"));
-                }
+                // Both reverse shapes reduce through the standard
+                // count-wrapping try_rfold: the length is read exactly once
+                // inside the call, after every argument is evaluated and
+                // before the first poll, even when the iterator is empty.
+                // The terminal assembly emits the seeding in that position;
+                // the per-item steps only decrement and pair.
+                let total = self.unique_local(format!("baEnumerateTotal{n}"));
+                self.enumerate_len_seed = Some(format!(
+                    "let {total}: u64 = {place}.count + {len_witness}.len({place}.iter)",
+                ));
+                steps.push(format!("{total} -= 1"));
+                steps.push(format!("let {pair} = ({total}, {item})"));
                 *item = pair;
                 return Ok(Some(call));
             }
@@ -7862,6 +7860,12 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         steps.push(update);
         setup.push(format!("let {acc}: {acc_ty} = {init}"));
         setup.extend(captures);
+        // The exact-length read of a reverse Enumerate reduction belongs
+        // to the terminal call itself: every argument has been evaluated
+        // at this point and the polling loop has not started yet.
+        if let Some(seed) = self.enumerate_len_seed.take() {
+            setup.push(seed);
+        }
         let result = if let Some((outer, field)) = collect_wrap {
             format!("{outer} {{ {field}: {acc} }}")
         } else if let Some(error_blood) = collect_string_result.as_ref() {

@@ -121,6 +121,75 @@ impl BaFnMutV<u64, bool> for Even {
 }
 """
 
+OVERRIDE_BACK = r"""
+#![feature(try_trait_v2)]
+use std::ops::Try;
+
+pub struct Pos<I, F> {
+    pub iter: std::iter::Enumerate<I>,
+    pub f: F,
+}
+impl<I, F> Pos<I, F>
+where
+    I: DoubleEndedIterator + ExactSizeIterator,
+    F: FnMut(I::Item) -> bool,
+{
+    pub fn next_back_pos(&mut self) -> Option<usize> {
+        let f = &mut self.f;
+        self.iter
+            .by_ref()
+            .rev()
+            .find_map(|(count, val)| if f(val) { Some(count) } else { None })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct JumpBack(pub u32, pub u32);
+impl Iterator for JumpBack {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.0 >= self.1 { None } else { self.0 += 1; Some(self.0) }
+    }
+}
+impl DoubleEndedIterator for JumpBack {
+    fn next_back(&mut self) -> Option<u32> {
+        if self.0 >= self.1 { None } else { self.1 -= 1; Some(self.1 + 1) }
+    }
+    fn try_rfold<B, F, R>(&mut self, init: B, mut f: F) -> R
+    where
+        F: FnMut(B, u32) -> R,
+        R: Try<Output = B>,
+    {
+        self.1 -= 2;
+        f(init, 1)
+    }
+}
+impl ExactSizeIterator for JumpBack {
+    fn len(&self) -> usize { (self.1 - self.0) as usize }
+}
+
+pub fn gt2(x: u32) -> bool { x > 2 }
+
+pub fn drive_back<I, F>(iter: I, f: F) -> u64
+where
+    I: DoubleEndedIterator + ExactSizeIterator,
+    F: FnMut(I::Item) -> bool,
+{
+    let mut p = Pos { iter: iter.enumerate(), f };
+    p.next_back_pos().map(|i| i as u64).unwrap_or(99)
+}
+
+pub fn jump_back() -> u64 {
+    drive_back(JumpBack(0, 4), gt2)
+}
+"""
+
+OVERRIDE_BACK_ORACLE = r"""
+fn main() {
+    println!("jump:{}", jump_back());
+}
+"""
+
 
 @unittest.skipUnless(installed(), "blood/rustup missing")
 class PositionsEnumerateNextBack(unittest.TestCase):
@@ -231,6 +300,69 @@ test "rfold empty unchanged" {
 """,
             3,
         )
+
+    def test_len_timing_panics_if_read_after_poll(self):
+        out = self.translate(STANDALONE)
+        # The exact-size witness panics unless the length is read while the
+        # iterator is still untouched: any implementation reading it after
+        # the first poll would see a smaller remainder and panic. Correct
+        # reduction semantics read it exactly once up front, before the
+        # first next_back, so both the hit-at-once and the miss-then-hit
+        # single-call scenarios complete without panicking.
+        panicking = WITNESS.replace(
+            "fn len(arg0: Self) -> u64 { arg0.end - arg0.index }",
+            "fn len(arg0: Self) -> u64 { assert arg0.end - arg0.index == 6u64\n        arg0.end - arg0.index }",
+        )
+        self.compare(
+            out,
+            panicking
+            + """
+test "len read before polls hit at once" {
+    let p = Pos<Wheel, Even> {
+        iter: Ext_std__iter__Enumerate<Wheel> { iter: Wheel { index: 0, end: 6 }, count: 0 },
+        f: Even {}
+    }
+    let r = Pos_I__F__next_back_pos<u64, Wheel, Even>(mut p)
+    assert match r { .Some(v) => v, .None => 99u64 } == 5u64
+}
+
+test "len read before polls miss then hit" {
+    let p = Pos<Wheel, Even> {
+        iter: Ext_std__iter__Enumerate<Wheel> { iter: Wheel { index: 0, end: 6 }, count: 0 },
+        f: Even {}
+    }
+    let q = Pos<Wheel, Even> {
+        iter: Ext_std__iter__Enumerate<Wheel> { iter: Wheel { index: 0, end: 6 }, count: 0 },
+        f: Even {}
+    }
+    let r = Pos_I__F__rfold_pos<u64, Wheel, Even, u64>(move q, 7u64, { (move acc: u64, count: u64) -> u64 => acc * 100u64 + count })
+    assert r == 7050301u64
+}
+""",
+            2,
+        )
+
+    def test_override_try_rfold_not_emulated(self):
+        # The rustc oracle proves the override is observable: the custom
+        # try_rfold jumps the back cursor by 42, so the reverse reduction
+        # sees a completely different item sequence than a plain next_back
+        # loop. Concrete callers stay rejected by the orthogonal callback
+        # witness limitation before the obligation is even reached, and the
+        # generic body keeps its exact witness signature: the overriding
+        # reduction is never silently emulated.
+        oracle = self.rust_oracle(OVERRIDE_BACK, OVERRIDE_BACK_ORACLE)
+        self.assertIn("jump:99", oracle)
+        out = self.translate(OVERRIDE_BACK)
+        report = json.loads((out / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNone(items["Pos::<I, F>::next_back_pos"]["todo"])
+        self.assertIsNotNone(items["jump_back"]["todo"])
+        port = (out / "port.blood").read_text()
+        signature = next(
+            line for line in port.splitlines() if "fn Pos_I__F__next_back_pos" in line
+        )
+        self.assertIn("BaTrait_std_iter_DoubleEndedIterator<I_Item>", signature)
+        self.assertIn("BaTrait_std_iter_ExactSizeIterator", signature)
 
 
 if __name__ == "__main__":
