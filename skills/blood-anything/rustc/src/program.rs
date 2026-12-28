@@ -6331,6 +6331,22 @@ impl<'tcx> Program<'tcx> {
                 || collect_size_hint_exact(self, owner, actual, 0);
             return generatable && rec && collect_exact;
         }
+        if tcx.lang_items().iterator_trait() == Some(owner)
+            && let Some((inner, _callback)) = crate::types::map_cursor_parts(tcx, actual)
+        {
+            let operations: BTreeMap<String, Operation> = self.functions.values()
+                .filter(|f| f.todo.is_none())
+                .flat_map(|f| &f.operations)
+                .filter(|op| op.owner == owner)
+                .map(|op| (op.name.clone(), op.clone()))
+                .collect();
+            let ty::Adt(def, _) = actual.kind() else {
+                return false;
+            };
+            let map = self.types.external_name(def.did());
+            return map_iterator_implementation(tcx, &trait_name(tcx, owner), &map, &operations).is_some()
+                && self.concrete_local_witness_supported(owner, inner);
+        }
         if (tcx.is_diagnostic_item(rustc_span::sym::Borrow, owner)
             || tcx.is_diagnostic_item(rustc_span::sym::BorrowMut, owner))
             && let ty::Adt(def, args) = actual.kind()
@@ -9357,6 +9373,101 @@ fn enumerate_iterator_implementation<'tcx>(
     ))
 }
 
+// The generated Map witness applies the callback inside `next`. Within the
+// blood universe every representable inner iterator is a next-machine, so the
+// consuming methods implemented as loops over Map's own next are
+// consumption-identical to the Rust dispatch chain for every representable
+// inner — the same argument as the Enumerate synthesis. Item comparisons and
+// equality delegate to the BaTrait_std_cmp rows of the output item, which
+// rustc proves at the instantiation site from the caller bounds; clone of an
+// item is the implicit blood copy, sound because blood item values are plain
+// data — a Rust type whose clone observably diverges is rejected when the
+// concrete instantiation is checked, exactly like the user-iterator rows.
+fn map_iterator_implementation<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    name: &str,
+    map: &str,
+    operations: &BTreeMap<String, Operation<'tcx>>,
+) -> Option<String> {
+    let mut methods = Vec::<String>::new();
+    for operation in operations.values() {
+        if iterator_find_trait_default(tcx, operation, operations).is_some() {
+            continue;
+        }
+        let method = match operation.name.as_str() {
+            "next" => "fn next(mut arg0: Self) -> Option<B> {
+    let baMapCur = move arg0.iter
+    let baMapOut = BaTrait_std_iter_Iterator.next<I>(mut baMapCur)
+    arg0.iter = baMapCur
+    match baMapOut {
+        .Some(baMapItem) => {
+            let baMapF = move arg0.f
+            let baMapR = BaFnMutV.invoke(mut baMapF, move baMapItem)
+            arg0.f = baMapF
+            .Some(baMapR)
+        },
+        .None => .None,
+    }
+}"
+            .into(),
+            "size_hint" => "fn size_hint(arg0: Self) -> (u64, Option<u64>) {
+    BaTrait_std_iter_Iterator.size_hint<I>(arg0.iter)
+}"
+            .into(),
+            "count" => format!(
+                "fn count(move arg0: Self) -> u64 {{
+    BaTrait_std_iter_Iterator.count<I>(move arg0.iter)
+}}"
+            ),
+            "item_clone" => "fn item_clone(arg0: B) -> B { arg0 }".into(),
+            "item_cmp" => format!(
+                "fn item_cmp(arg0: B, arg1: B) -> Ext_std__cmp__Ordering {{
+    if BaTrait_std_cmp_PartialOrd.lt(arg0, arg1) {{
+        Ext_std__cmp__Ordering.Less
+    }} else if BaTrait_std_cmp_PartialOrd.lt(arg1, arg0) {{
+        Ext_std__cmp__Ordering.Greater
+    }} else {{
+        Ext_std__cmp__Ordering.Equal
+    }}
+}}"
+            ),
+            "item_eq" => "fn item_eq(arg0: B, arg1: B) -> bool {
+    BaTrait_std_cmp_PartialEq.eq(arg0, arg1)
+}"
+            .into(),
+            "item_ne" => "fn item_ne(arg0: B, arg1: B) -> bool {
+    BaTrait_std_cmp_PartialEq.ne(arg0, arg1)
+}"
+            .into(),
+            "item_lt" => "fn item_lt(arg0: B, arg1: B) -> bool {
+    BaTrait_std_cmp_PartialOrd.lt(arg0, arg1)
+}"
+            .into(),
+            _ if iterator_collect_row(tcx, operation) => format!(
+                "fn {}(move arg0: Self) -> Vec<B> {{
+    let out: Vec<B> = []
+    while true {{
+        match Self.next(mut arg0) {{
+            .Some(v) => out.push(v),
+            .None => break,
+        }}
+    }}
+    out
+}}",
+                operation.name
+            ),
+            _ => return None,
+        };
+        methods.push(method);
+    }
+    Some(format!(
+        "impl<I_Item, B: BaTrait_std_cmp_PartialOrd + BaTrait_std_cmp_PartialEq, I: {name}<I_Item>, F: BaFnMutV<I_Item, B>> {name}<B> for {map}<I, F> {{
+    {}
+}}",
+        methods.join("\n    ")
+    ))
+}
+
 fn fuse_iterator_implementation<'tcx>(
     tcx: TyCtxt<'tcx>,
     name: &str,
@@ -11233,6 +11344,20 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 )
         })
         .map(|id| program.types.external_name(id));
+    let map_type = program
+        .types
+        .external_definitions
+        .borrow()
+        .keys()
+        .copied()
+        .find(|id| {
+            matches!(tcx.crate_name(id.krate).as_str(), "core" | "std")
+                && matches!(
+                    tcx.def_path_str(*id).as_str(),
+                    "core::iter::Map" | "std::iter::Map"
+                )
+        })
+        .map(|id| program.types.external_name(id));
     for (name, (id, operations)) in traits {
         let associated = associated_types(tcx, id);
         let mut params: Vec<_> = tcx
@@ -11618,6 +11743,24 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             && tcx.is_lang_item(id, crate::LangItem::Iterator)
             && let Some(enumerate) = &enumerate_type
             && let Some(implementation) = enumerate_iterator_implementation(tcx, &name, enumerate, &operations)
+        {
+            definitions.push(implementation);
+        }
+        // The structural Map witness is emitted only when a translated body
+        // actually requires the Iterator witness for a Map type: the impl
+        // references the BaFnMutV callback trait, which the closure machinery
+        // declares only when a real callback witness exists.
+        let map_witness_required = program.functions.values()
+            .filter(|f| f.todo.is_none())
+            .flat_map(|f| &f.concrete_witnesses)
+            .any(|(owner, actual)| {
+                *owner == id && crate::types::map_cursor_parts(tcx, *actual).is_some()
+            });
+        if tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.is_lang_item(id, crate::LangItem::Iterator)
+            && map_witness_required
+            && let Some(map) = &map_type
+            && let Some(implementation) = map_iterator_implementation(tcx, &name, map, &operations)
         {
             definitions.push(implementation);
         }
