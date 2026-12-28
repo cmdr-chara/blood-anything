@@ -70,6 +70,7 @@ WITNESS = """
 namespace baport
 struct Input { bytes: Vec<u8>, index: u64 }
 impl BaTrait_read_Read for Input {
+    fn parse_str_raw(mut r: Input, mut scratch: Vec<u8>) -> std.Result<Reference<Vec<u8>>, Error> { assert false }
     fn position(r: Input) -> Position {
         read__SliceRead__a__position(SliceRead { slice: r.bytes, index: r.index })
     }

@@ -2897,10 +2897,20 @@ impl<'tcx> Types<'tcx> {
                             params.push(self.snapshot_type(arg)?);
                             continue;
                         }
-                        // Blood `str` denotes immutable text data rather than
-                        // a loan. Copying it is therefore the same snapshot
-                        // semantics used for a shared reference. Slices are
-                        // views in Blood and remain rejected here.
+                        // A view cannot escape into an enum. Materialize a vector
+                        // only if every payload is a shared borrow of this slice.
+                        if let ty::Slice(element) = arg.kind()
+                            && id.is_local() && def.is_enum()
+                            && !arg.has_non_region_param()
+                            && self.inert_snapshot_element(*element)
+                            && def.all_fields().all(|field| {
+                                let field_ty = tcx.type_of(field.did).instantiate(tcx, args).skip_normalization();
+                                matches!(field_ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if *inner == arg)
+                            })
+                        {
+                            params.push(self.snapshot_type(arg)?);
+                            continue;
+                        }
                         let unsized_snapshot = arg.is_str() && self.cloneable_data(arg);
                         if (regionful || unsized_borrow)
                             && !unsized_snapshot

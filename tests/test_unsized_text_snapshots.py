@@ -84,7 +84,8 @@ pub fn bad_cells<'a>(input: &'a [std::cell::Cell<u32>]) -> Reference<'a, 'a, [st
             items = {item["name"]: item for item in report["functions"]}
             for name in ["copied_text", "borrowed_text", "choose", "text_len", "root"]:
                 self.assertIsNone(items[name]["todo"], name)
-            self.assertEqual(items["bytes_len"]["todo"], "borrowed generic argument [u8]")
+            for name in ["copied_bytes", "bytes_len"]:
+                self.assertIsNone(items[name]["todo"], name)
             self.assertEqual(
                 items["bad_cells"]["todo"],
                 "borrowed generic argument [std::cell::Cell<u32>]",
@@ -94,6 +95,7 @@ pub fn bad_cells<'a>(input: &'a [std::cell::Cell<u32>]) -> Reference<'a, 'a, [st
 test "unsized text generic snapshots" {
     assert root(0) == 101
     assert root(4) == 108
+    assert bytes_len(choose<Vec<u8>>(copied_bytes([0, 128, 255]))) == 103
     assert text_len(choose<str>(copied_text("xy"))) == 102
     assert text_len(choose<str>(borrowed_text("xy"))) == 2
     assert text_len(choose<str>(choose<str>(copied_text("abcd")))) == 104

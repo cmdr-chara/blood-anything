@@ -39,9 +39,10 @@ PARSES = [
     for scratch in ([], [65, 66])
     for validate in (True, False)
 ]
-TEXT = [
-    (reader, data, prefix)
+READS = [
+    (reader, method, data, prefix)
     for reader in ("SliceRead", "StrRead")
+    for method in ("parse_str", "parse_str_raw")
     for data, prefix, validate in PARSES
     if validate and (reader == "SliceRead" or b"\xff" not in data)
 ]
@@ -69,11 +70,19 @@ pub fn probe() {
         let value = r.decode_hex_escape().map(u32::from).unwrap_or(65536);
         println!("{} {}", value, r.byte_offset());
     }
-    fn text<'a>(mut reader: impl Read<'a>, prefix: &[u8]) {
+    fn read_bytes<'a>(mut reader: impl Read<'a>, prefix: &[u8], raw: bool) {
         let mut scratch = prefix.to_vec();
-        let (tag, bytes, message) = match reader.parse_str(&mut scratch) {
-            Ok(Reference::Borrowed(s)) => (0, s.as_bytes().to_vec(), std::string::String::new()),
-            Ok(Reference::Copied(s)) => (1, s.as_bytes().to_vec(), std::string::String::new()),
+        let result = if raw {
+            reader.parse_str_raw(&mut scratch)
+        } else {
+            reader.parse_str(&mut scratch).map(|s| match s {
+                Reference::Borrowed(s) => Reference::Borrowed(s.as_bytes()),
+                Reference::Copied(s) => Reference::Copied(s.as_bytes()),
+            })
+        };
+        let (tag, bytes, message) = match result {
+            Ok(Reference::Borrowed(s)) => (0, s.to_vec(), std::string::String::new()),
+            Ok(Reference::Copied(s)) => (1, s.to_vec(), std::string::String::new()),
             Err(e) => (2, Vec::new(), std::format!("{}", e)),
         };
         println!("{} {}|{}|{:?}|{:?}", tag, reader.byte_offset(), message, scratch, bytes);
@@ -99,11 +108,12 @@ pub fn probe() {
 """)
         for data, scratch, validate in PARSES:
             read.write(f"    parse(&{list(data)}, &{scratch}, {str(validate).lower()});\n")
-        for reader, data, prefix in TEXT:
+        for reader, method, data, prefix in READS:
             value = f"&{list(data)}"
             if reader == "StrRead":
                 value = f"core::str::from_utf8({value}).unwrap()"
-            read.write(f"    text({reader}::new({value}), &{prefix});\n")
+            raw = str(method == "parse_str_raw").lower()
+            read.write(f"    read_bytes({reader}::new({value}), &{prefix}, {raw});\n")
         for data, start, control in SKIPS:
             read.write(f"""
     let mut r = SliceRead::new(&{list(data)});
@@ -144,12 +154,13 @@ class JsonReaders(unittest.TestCase):
             todos = {f["name"]: f["todo"] for f in report["functions"]}
             self.assertIsNone(todos["read__SliceRead__a__skip_to_escape"])
             for reader in ("SliceRead", "StrRead"):
-                for method in ("ignore_str", "decode_hex_escape", "parse_str"):
+                for method in ("ignore_str", "decode_hex_escape", "parse_str", "parse_str_raw"):
                     self.assertIsNone(todos[f"read__{reader}__a__{method}"])
 
             lines = reader_oracle(root)
             self.assertIsNone(todos["read__SliceRead__a__parse_str_bytes"])
-            self.assertEqual(len(lines), 38 + len(PARSES) + len(TEXT))
+            self.assertIsNone(todos["_mut_R_parse_str_raw"])
+            self.assertEqual(len(lines), 38 + len(PARSES) + len(READS))
             results = iter(lines)
             tests = ["namespace baport"]
             for i, (data, prefix, validate) in enumerate(PARSES):
@@ -185,7 +196,47 @@ test "parse {i}" {{
     {"".join(f"assert scratch[{j}] == {byte}; " for j, byte in enumerate(expected))}
 }}
 """)
-            for i, (reader, data, prefix) in enumerate(TEXT):
+            # Generic mutable arguments must own their storage in Blood.
+            # Delegate both trait operations to the translated reader and
+            # copy its cursor back on both success and failure.
+            for reader in ("SliceRead", "StrRead"):
+                view = "SliceRead { slice: r.data, index: r.index }"
+                position = "view.index"
+                if reader == "StrRead":
+                    view = f"StrRead {{ delegate: {view} }}"
+                    position = "view.delegate.index"
+                tests.append(f"""
+priv struct Owned{reader} {{ priv data: Vec<u8>, priv index: u64 }}
+impl BaTrait_read_private_Sealed for Owned{reader} {{}}
+impl BaTrait_read_Read for Owned{reader} {{
+    fn byte_offset(r: Self) -> u64 {{ assert false }}
+    fn decode_hex_escape(mut r: Self) -> std.Result<u16, Error> {{ assert false }}
+    fn discard(mut r: Self) {{ assert false }}
+    fn ignore_str(mut r: Self) -> std.Result<(), Error> {{ assert false }}
+    fn next(mut r: Self) -> std.Result<Option<u8>, Error> {{ assert false }}
+    fn peek(mut r: Self) -> std.Result<Option<u8>, Error> {{ assert false }}
+    fn peek_position(r: Self) -> Position {{ assert false }}
+    fn position(r: Self) -> Position {{ assert false }}
+    fn set_failed(mut r: Self, mut failed: bool) {{ assert false }}
+    fn parse_str(mut r: Self, mut scratch: Vec<u8>) -> std.Result<Reference<str>, Error> {{
+        let view = {view}
+        let result = try read__{reader}__a__parse_str(mut view, mut scratch)
+        r.index = {position}
+        match result {{
+            .Ok(s) => .Ok(s), .Err(e) => .Err(e.value)
+        }}
+    }}
+    fn parse_str_raw(mut r: Self, mut scratch: Vec<u8>) -> std.Result<Reference<Vec<u8>>, Error> {{
+        let view = {view}
+        let result = try read__{reader}__a__parse_str_raw(mut view, mut scratch)
+        r.index = {position}
+        match result {{
+            .Ok(s) => .Ok(s), .Err(e) => .Err(e.value)
+        }}
+    }}
+}}
+""")
+            for i, (reader, method, data, prefix) in enumerate(READS):
                 status, message, buffer, content = next(results).split("|")
                 tag, index = status.split()
                 expected = json.loads(buffer)
@@ -195,11 +246,15 @@ test "parse {i}" {{
                 if reader == "StrRead":
                     initial = f"StrRead {{ delegate: {initial} }}"
                     cursor = "r.delegate.index"
-                tests.append(f"""
-test "text {i}" {{
+                for call in (f"read__{reader}__a__{method}", f"_mut_R_{method}<Owned{reader}>"):
+                    if call.startswith("_mut_R_"):
+                        initial = f"Owned{reader} {{ data: {list(data)}, index: 0 }}"
+                        cursor = "r.index"
+                    tests.append(f"""
+test "{call} {i}" {{
     let r = {initial}
     let scratch: Vec<u8> = {prefix}
-    let result = try read__{reader}__a__parse_str(mut r, mut scratch)
+    let result = try {call}(mut r, mut scratch)
     let tag: u32 = match result {{
         .Ok(.Borrowed {{ field0: s }}) => {{ checkText(s, {text}); 0 }},
         .Ok(.Copied {{ field0: s }}) => {{ checkText(s, {text}); 1 }},
@@ -212,8 +267,7 @@ test "text {i}" {{
 }}
 """)
             tests.append("""
-priv fn checkText(s: str, expected: [u8]) {
-    let actual: [u8] = s
+priv fn checkText(actual: [u8], expected: [u8]) {
     assert actual.len() == expected.len()
     for i in 0u64..expected.len() { assert actual[i] == expected[i] }
 }
@@ -261,5 +315,5 @@ test "{reader} {method} {i}" {{
             )
             output = native.stdout + native.stderr
             self.assertEqual(native.returncode, 0, output)
-            count = len(lines)
+            count = len(lines) + len(READS)
             self.assertIn(f"picked={count} executed={count} passed={count} failed=0 skipped=0 refused=0", output)

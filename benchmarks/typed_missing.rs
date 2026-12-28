@@ -4032,6 +4032,7 @@ fn json_slice_parse_str(mut reader: MissingSliceRead, mut scratch: Vec<u8>) -> s
     }
 }
 impl BaTrait_read_Read for MissingSliceRead {
+    fn parse_str_raw(mut arg0: Self, mut arg1: Vec<u8>) -> std.Result<Reference<Vec<u8>>, Error> { assert false }
     fn byte_offset(arg0: Self) -> u64 { arg0.index }
     fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, Error> { json_slice_decode_hex(mut arg0) }
     fn discard(mut arg0: Self) -> () { arg0.index = arg0.index + 1 }
@@ -4059,6 +4060,7 @@ impl BaTrait_read_Read for MissingSliceRead {
     }
 }
 impl BaTrait_read_Read for MissingStrRead {
+    fn parse_str_raw(mut arg0: Self, mut arg1: Vec<u8>) -> std.Result<Reference<Vec<u8>>, Error> { assert false }
     fn byte_offset(arg0: Self) -> u64 { arg0.delegate.index }
     fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, Error> {
         let result = json_slice_decode_hex(mut arg0.delegate)

@@ -5,6 +5,14 @@ use hir::def::DefKind;
 use rustc_middle::ty::TypeVisitableExt;
 use rustc_span::sym;
 
+#[derive(PartialEq)]
+enum ClosureForm {
+    Bare,
+    Typed,
+    TupleFold,
+    SliceSnapshot,
+}
+
 struct MutableArrayConversion<'tcx> {
     base: &'tcx Expr<'tcx>,
     start: Option<&'tcx Expr<'tcx>>,
@@ -2831,7 +2839,7 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     pub(super) fn tuple_fold_literal(&mut self, expr: &'tcx Expr<'tcx>, item: Ty<'tcx>) -> Code {
         let body = self.tuple_fold_body(expr, item)?;
-        self.closure_literal_body(expr, body, Some(&[true, true]), false, true)
+        self.closure_literal_body(expr, body, Some(&[true, true]), ClosureForm::TupleFold)
     }
 
     fn closure_literal_shape(&mut self, expr: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>, bare: bool) -> Code {
@@ -2901,7 +2909,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("unsupported closure capture".into());
             }
         }
-        self.closure_literal_body(expr, body, expected_moves, bare, false)
+        let form = if bare { ClosureForm::Bare } else { ClosureForm::Typed };
+        self.closure_literal_body(expr, body, expected_moves, form)
     }
 
     fn closure_literal_body(
@@ -2909,9 +2918,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         expr: &'tcx Expr<'tcx>,
         body: &'tcx hir::Body<'tcx>,
         expected_moves: Option<&[bool]>,
-        bare: bool,
-        tuple_fold: bool,
+        form: ClosureForm,
     ) -> Code {
+        let bare = form == ClosureForm::Bare;
         let ty::Closure(_, parts) = self.check.expr_ty(expr).kind() else {
             return Err("function value type".into());
         };
@@ -2958,7 +2967,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     param_index,
                     expr.hir_id.local_id.as_u32()
                 );
-                if tuple_fold && param_index == 1 {
+                if form == ClosureForm::TupleFold && param_index == 1 {
                     let pat = self.tuple_binding(param.pat, false)?;
                     prologue.push(format!("let {pat} = move {parameter}"));
                 } else if let Err(error) = self.bind_pattern(param.pat, &parameter, &mut prologue) {
@@ -2992,15 +3001,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             result = block(&prologue);
         }
         if bare {
-            Ok(format!("{{ {} => {} }}", parameters.join(", "), result))
-        } else {
-            Ok(format!(
-                "{{ ({}) -> {} => {} }}",
-                parameters.join(", "),
-                self.ty(output)?,
-                result
-            ))
+            return Ok(format!("{{ {} => {} }}", parameters.join(", "), result));
         }
+        let output = if form == ClosureForm::SliceSnapshot {
+            let (success, error) = result_parts(self.tcx, output)
+                .ok_or("expected fallible slice callback")?;
+            if !crate::types::shared_slice(success) {
+                return Err("unsupported slice callback".into());
+            }
+            let owned = self.program.types.snapshot_type(success)?;
+            let ty = format!("std.Result<{owned}, {}>", self.ty(error)?);
+            result = format!("match ({result}) {{ .Ok(baView) => {ty}.Ok(baView.to_vec()), .Err(baErr) => {ty}.Err(baErr) }}");
+            ty
+        } else {
+            self.ty(output)?
+        };
+        Ok(format!("{{ ({}) -> {output} => {result} }}", parameters.join(", ")))
     }
 
     pub(super) fn scalar_constructor(&self, id: DefId, sig: ty::FnSig<'tcx>, item: &str) -> Code {
@@ -4501,7 +4517,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // a direct parameter reborrow with matching Blood move modes.
                 let borrowed = matches!(declared[index].kind(),
                     ty::Ref(_, inner, hir::Mutability::Mut) if matches!(inner.kind(), ty::Param(_)));
-                if let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, local) = arg.kind
+                let slice_snapshot = callable_param
+                    .and_then(|param| function.callables.get(&param))
+                    .and_then(|cb| cb.snapshot_param)
+                    .and_then(|param| instantiation?.get(param as usize)?.as_type())
+                    .is_some_and(|ty| matches!(ty.kind(), ty::Slice(_)));
+                if slice_snapshot {
+                    let E::Closure(closure) = arg.kind else {
+                        return Err("unproven slice callback representation".into());
+                    };
+                    self.closure_literal_body(
+                        arg, self.tcx.hir_body(closure.body), moves.as_deref(), ClosureForm::SliceSnapshot,
+                    )?
+                } else if let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, local) = arg.kind
                     && self.check.expr_ty_adjusted(arg) == self.check.expr_ty(arg)
                     && let E::Path(ref path) = local.kind
                     && let Res::Local(binding) = self.check.qpath_res(path, local.hir_id)
@@ -4761,7 +4789,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if let Some(&value) = constants.get(name) {
                         mapped.push(self.program.types.const_argument(value)?);
                     } else if type_index < rust_names.len() && name == rust_names[type_index] {
-                        mapped.push(self.ty(types[type_index])?);
+                        let actual = types[type_index];
+                        if matches!(actual.kind(), ty::Slice(_)) {
+                            mapped.push(self.program.types.snapshot_type(actual)?);
+                        } else {
+                            mapped.push(self.ty(actual)?);
+                        }
                         type_index += 1;
                     } else if let Some((&term, _)) = function
                         .nested_projections
@@ -7420,7 +7453,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             for (i, arg) in args.iter().enumerate() {
                 // Static text fields own their bytes. A literal is already owned.
                 let field = signature.inputs()[i];
-                let value = if self.program.functions[&self.key].snapshot_borrows
+                let value = if matches!(field.kind(), ty::Ref(_, inner, hir::Mutability::Not)
+                        if matches!(inner.kind(), ty::Param(_)))
+                    && crate::types::shared_slice(self.check.expr_ty_adjusted(arg))
+                    && matches!(self.check.expr_ty(e).kind(), ty::Adt(_, params)
+                        if params.types().any(|ty| matches!(ty.kind(), ty::Slice(_))))
+                {
+                    format!("(({})[..]).to_vec()", self.expr(arg)?)
+                } else if self.program.functions[&self.key].snapshot_borrows
                     || (crate::types::shared_str(field)
                         && !self.program.types.borrowed(field)
                         && !matches!(arg.kind, E::Lit(_)))

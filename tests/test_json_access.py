@@ -118,6 +118,7 @@ fn at(r: Input, limit: u64) -> Position {
     pos
 }
 impl BaTrait_read_Read for Input {
+    fn parse_str_raw(mut r: Input, mut scratch: Vec<u8>) -> std.Result<Reference<Vec<u8>>, Error> { assert false }
     fn position(r: Input) -> Position { at(r, r.index) }
     fn peek_position(r: Input) -> Position { at(r, r.index + 1) }
     fn byte_offset(r: Input) -> u64 { r.index }
