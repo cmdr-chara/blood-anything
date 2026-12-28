@@ -1923,6 +1923,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         setup: &mut Vec<String>,
         index: &str,
     ) -> Result<Option<(String, String)>, String> {
+        if matches!(expr.kind, E::Path(_))
+            && let Some(view) = self.mutable_array_chunk_local(expr)
+        {
+            let chunk_start = format!("{} * {}", view.at, view.width);
+            let chunk_start = if let Some(offset) = &view.offset {
+                format!("({offset}) + ({chunk_start})")
+            } else {
+                chunk_start
+            };
+            let access = format!("{}[({chunk_start}) + {index}]", view.source);
+            return Ok(Some((access, view.width.to_string())));
+        }
         // Sibling windows share an owner. Use the checked offsets directly
         // to avoid borrowing the whole buffer twice in the generated loop.
         if matches!(expr.kind, E::Path(_))
@@ -8201,6 +8213,57 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         !scan.bad
     }
 
+    fn mutable_zip_leaf_place(&self, expr: &Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+        if self.direct_mutable_array_chunks_parts(expr).is_some() {
+            return None;
+        }
+        let E::MethodCall(_, place, [], _) = expr.kind else {
+            return None;
+        };
+        let id = self.check.type_dependent_def_id(expr.hir_id)?;
+        if !self.inherent_slice_method(id, &["iter_mut"]) {
+            return None;
+        }
+        let ty = self.check.expr_ty(place).peel_refs();
+        (ty.is_array()
+            || ty.is_slice()
+            || ty
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did())))
+        .then_some(place)
+    }
+
+    // Flatten a left-associative zip tree while keeping leaf order. Exactly
+    // one leaf may be a mutable slice/array iterator; the other leaves are
+    // validated later as indexed or positional sources.
+    fn nested_zip_leaves(
+        &self,
+        source: &'tcx Expr<'tcx>,
+        pat: &'tcx Pat<'tcx>,
+        leaves: &mut Vec<(bool, &'tcx Expr<'tcx>, &'tcx Pat<'tcx>, Option<hir::HirId>)>,
+    ) -> bool {
+        if let E::MethodCall(_, left, [right], _) = source.kind
+            && self.iterator_method(source, "zip")
+            && let PatKind::Tuple([first, second], dots) = pat.kind
+            && dots.as_opt_usize().is_none()
+        {
+            return self.nested_zip_leaves(left, first, leaves)
+                && self.nested_zip_leaves(right, second, leaves);
+        }
+        let mut expr = source;
+        let mut lazy_key = None;
+        if let E::Path(ref path) = source.kind
+            && let Res::Local(key) = self.check.qpath_res(path, source.hir_id)
+            && let Some(&init) = self.lazy_iterators.get(&key)
+        {
+            expr = init;
+            lazy_key = Some(key);
+        }
+        let mutable = self.mutable_zip_leaf_place(expr).is_some();
+        leaves.push((mutable, source, pat, lazy_key));
+        true
+    }
+
     // Flatten a left-associative zip tree whose leaves are fixed-size chunk
     // iterators. Exactly one leaf may be mutable; the others are shared. The
     // constructors are effect-free once their owners are proven stable, so the
@@ -8711,10 +8774,22 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 return Err("mutable exact chunks payload".into());
             }
             let mut place_setup = Vec::new();
-            let window = self.mutable_subslice_view(base, &mut setup)?;
+            let range_window = if matches!(base.kind, E::Path(_)) {
+                self.mutable_range_alias(base)
+            } else {
+                None
+            };
+            let window = if range_window.is_none() {
+                self.mutable_subslice_view(base, &mut setup)?
+            } else {
+                None
+            };
             let bounded = window.is_some();
-            let source_place = if let Some(window) = window {
-                window
+            let (source_place, len, chunk_offset) = if let Some(alias) = range_window {
+                { let len = alias.length(); (alias.base, len, Some(alias.start)) }
+            } else if let Some(window) = window {
+                let len = format!("{window}.len()");
+                (window, len, None)
             } else {
                 let Some(place) = self.exclusive_place(base, &mut place_setup)? else {
                     return Err("mutable exact chunks place".into());
@@ -8722,7 +8797,8 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 if !place_setup.is_empty() || self.contains_partial_slice(base) {
                     return Err("computed mutable exact chunks place".into());
                 }
-                place
+                let len = format!("{place}.len()");
+                (place, len, None)
             };
             let suffix = head.hir_id.local_id.as_u32();
             let width_name = self.unique_local(format!("baChunkWidth{suffix}"));
@@ -8731,7 +8807,6 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             let current = self.unique_local(format!("baExactChunkIndex{suffix}"));
             setup.push(format!("let {width_name}: u64 = {}", self.expr(width)?));
             setup.push(format!("assert {width_name} > 0"));
-            let len = format!("{source_place}.len()");
             let count = if partial {
                 format!("if {len} == 0 {{ 0 }} else {{ ({len} - 1) / {width_name} + 1 }}")
             } else {
@@ -8808,6 +8883,10 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     .insert("baChunkMut".to_owned());
                 steps.push(format!("let {start} = {current} * {width_name}"));
                 steps.push(format!("let {end} = if {width_name} > {len} - {start} {{ {len} }} else {{ {start} + {width_name} }}"));
+                if let Some(offset) = &chunk_offset {
+                    steps.push(format!("{start} = ({offset}) + {start}"));
+                    steps.push(format!("{end} = ({offset}) + {end}"));
+                }
                 steps.push(format!(
                     "let {binder} = baChunkMut(mut {source_place}[{start}..{end}])"
                 ));
@@ -8822,6 +8901,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         source: source_place,
                         width: width_name,
                         at: current,
+                        offset: chunk_offset,
                     },
                 );
                 let body = self.labeled(head.hir_id, false, |this| this.expr(some.body));
@@ -9286,6 +9366,94 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             let len = length.ok_or("empty zip")?;
             steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
             setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
+            return Ok(block(&setup));
+        }
+        let mut zip_leaves = Vec::new();
+        if self.nested_zip_leaves(zip_source, field.pat, &mut zip_leaves)
+            && zip_leaves.len() > 2
+            && zip_leaves.iter().filter(|(mutable, _, _, _)| *mutable).count() == 1
+        {
+            let mut length: Option<String> = None;
+            for (mutable, leaf_source, leaf_pat, lazy_key) in zip_leaves {
+                if mutable {
+                    let mut leaf_expr = leaf_source;
+                    if let Some(lazy_key) = lazy_key
+                        && let Some(&init) = self.lazy_iterators.get(&lazy_key)
+                    {
+                        leaf_expr = init;
+                        self.lazy_iterators.remove(&lazy_key);
+                    }
+                    let Some(place_expr) = self.mutable_zip_leaf_place(leaf_expr) else {
+                        return Err("zip mutable place".into());
+                    };
+                    let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = leaf_pat.kind
+                    else {
+                        return Err("mutable zip binding".into());
+                    };
+                    if !matches!(
+                        self.check.instantiate(self.check.node_type(leaf_pat.hir_id)).kind(),
+                        ty::Ref(_, _, hir::Mutability::Mut)
+                    ) {
+                        return Err("mutable zip binding".into());
+                    }
+                    let mut place_setup = Vec::new();
+                    let Some((access, len)) =
+                        self.mutable_iteration_place(place_expr, &mut place_setup, &binder)?
+                    else {
+                        return Err("mutable zip place".into());
+                    };
+                    setup.extend(place_setup);
+                    self.bindings.insert(key, access);
+                    length = Some(match length {
+                        Some(previous) => {
+                            self.zip_length(leaf_source, &previous, &len, None, &mut setup)?
+                        }
+                        None => len,
+                    });
+                } else {
+                    let mut leaf_steps = Vec::new();
+                    let mut leaf_item = item.clone();
+                    let (leaf_base, indexable) = self.pipeline_mode(
+                        leaf_source,
+                        true,
+                        &mut setup,
+                        &mut leaf_steps,
+                        &mut leaf_item,
+                        true,
+                    )?;
+                    let positional = self.active_positional(&leaf_base, &mut leaf_steps);
+                    if !(indexable || positional.is_some())
+                        || (!leaf_steps.is_empty() && positional.is_none())
+                    {
+                        return Err("zip iterable".into());
+                    }
+                    steps.extend(leaf_steps);
+                    let leaf_value = if positional.is_some() {
+                        leaf_item.clone()
+                    } else {
+                        format!("{leaf_base}[{binder}]")
+                    };
+                    self.bind_pattern(leaf_pat, &leaf_value, &mut steps)?;
+                    let leaf_len = positional
+                        .map(|positional| positional.len.to_string())
+                        .unwrap_or_else(|| format!("{leaf_base}.len()"));
+                    length = Some(match length {
+                        Some(previous) => {
+                            self.zip_length(leaf_source, &previous, &leaf_len, None, &mut setup)?
+                        }
+                        None => leaf_len,
+                    });
+                }
+            }
+            let Some(length) = length else {
+                return Err("empty zip".into());
+            };
+            if let Some(limit) = zip_take {
+                let limit_value = self.expr(limit)?;
+                setup.push(format!("if {limit_value} < {length} {{ {length} = {limit_value} }}"));
+            }
+            steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
+            setup.push(format!("for {binder} in 0..{length} {}", block(&steps)));
             return Ok(block(&setup));
         }
         let mut fixed_mutable = None;

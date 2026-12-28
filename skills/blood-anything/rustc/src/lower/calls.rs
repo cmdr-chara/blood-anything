@@ -13682,26 +13682,42 @@ impl<'tcx> Lower<'_, 'tcx> {
             let n = e.hir_id.local_id.as_u32();
             let copied = self.unique_local(format!("baCopySliceSrc{n}"));
             let at = self.unique_local(format!("baCopySliceAt{n}"));
-            return Ok(block(&[
-                format!("let {copied} = {}", self.expr(source_arg)?),
-                format!("assert {copied}.len() == {}", chunk.width),
-                format!("let {at}: u64 = 0"),
-                format!(
-                    "while {at} < {} {}",
-                    chunk.width,
-                    block(&[
-                        format!(
-                            "{}[{} * {} + {at}] = {}",
-                            chunk.source,
-                            chunk.at,
-                            chunk.width,
-                            copied_item(format!("{copied}[{at}]"))
-                        ),
-                        format!("{at} += 1"),
-                    ])
-                ),
-                "()".into(),
-            ]));
+            let range_source = if matches!(source_arg.kind, E::Path(_)) {
+                self.mutable_range_alias(source_arg)
+                    .map(|alias| (alias.base, alias.start, alias.end))
+            } else {
+                None
+            };
+            let mut lines = Vec::new();
+            if range_source.is_none() {
+                lines.push(format!("let {copied} = {}", self.expr(source_arg)?));
+            }
+            let source_len = range_source
+                .as_ref()
+                .map(|(_, start, end)| format!("({end} - {start})"))
+                .unwrap_or_else(|| format!("{copied}.len()"));
+            lines.push(format!("assert {source_len} == {}", chunk.width));
+            lines.push(format!("let {at}: u64 = 0"));
+            let source_item = if let Some((base, start, _)) = &range_source {
+                format!("{base}[{start} + {at}]")
+            } else {
+                format!("{copied}[{at}]")
+            };
+            lines.push(format!(
+                "while {at} < {} {}",
+                chunk.width,
+                block(&[
+                    format!(
+                        "{}[{}] = {}",
+                        chunk.source,
+                        chunk.position(&at),
+                        copied_item(source_item)
+                    ),
+                    format!("{at} += 1"),
+                ])
+            ));
+            lines.push("()".into());
+            return Ok(block(&lines));
         }
         if matches!(name, "push" | "push_back" | "push_front" | "insert")
             && !id.is_local()
@@ -16826,13 +16842,32 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 source_expr = base;
             }
-            lines.push(format!("let {src} = {}", self.expr(source_expr)?));
+            let range_source = if matches!(source_expr.kind, E::Path(_)) {
+                self.mutable_range_alias(source_expr)
+                    .map(|alias| (alias.base, alias.start, alias.end))
+            } else {
+                None
+            };
+            if range_source.is_none() {
+                lines.push(format!("let {src} = {}", self.expr(source_expr)?));
+            }
+            let source_len = range_source
+                .as_ref()
+                .map(|(_, start, end)| format!("({end} - {start})"))
+                .unwrap_or_else(|| format!("{src}.len()"));
+            let source_at = |at: &str| {
+                if let Some((base, start, _)) = &range_source {
+                    format!("{base}[{start} + {at}]")
+                } else {
+                    format!("{src}[{at}]")
+                }
+            };
             if let Some((base, start, end)) = &subslice {
-                lines.push(format!("assert {src}.len() == ({end} - {start})"));
+                lines.push(format!("assert {source_len} == ({end} - {start})"));
                 lines.push(format!("let {at}: u64 = 0"));
                 lines.push(format!(
-                    "while {at} < {src}.len() {{ {base}[{start} + {at}] = {}; {at} = {at} + 1 }}",
-                    copied(format!("{src}[{at}]")),
+                    "while {at} < {source_len} {{ {base}[{start} + {at}] = {}; {at} = {at} + 1 }}",
+                    copied(source_at(&at)),
                 ));
                 lines.push("()".into());
                 return Ok(block(&lines));
@@ -16840,11 +16875,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             let Some(place) = place else {
                 return Err("copy_from_slice of a non-place".into());
             };
-            lines.push(format!("assert {src}.len() == {place}.len()"));
+            lines.push(format!("assert {source_len} == {place}.len()"));
             lines.push(format!("let {at}: u64 = 0"));
             lines.push(format!(
-                "while {at} < {src}.len() {{ {place}[{at}] = {}; {at} = {at} + 1 }}",
-                copied(format!("{src}[{at}]")),
+                "while {at} < {source_len} {{ {place}[{at}] = {}; {at} = {at} + 1 }}",
+                copied(source_at(&at)),
             ));
             lines.push("()".into());
             return Ok(block(&lines));
