@@ -16008,7 +16008,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             let target = self.check.expr_ty(e);
             // A Vec<&str> stores owned copies of immutable text in Blood.
             // Popping transfers that copy into the Option.
-            if self.program.types.borrowed(target) && !self.shared_text_vec(ty) {
+            if self.program.types.borrowed(target)
+                && !self.program.types.snapshot_cloneable_root_data(target)
+                && !self.shared_text_vec(ty)
+            {
                 return Err("pop of a borrowed element".into());
             }
             lines.push(format!("(try {place}.pop()).ok()"));
