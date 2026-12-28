@@ -4088,9 +4088,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         // callee exactly once, and inside the callee every move is linear
         // by MIR construction, so the erased bitwise copies always
         // duplicate dead storage.
+        // A type parameter may occur in several argument positions, as in
+        // both<I>(a: I, b: I). The admission is universal: every occurrence
+        // must pass the temporary proof for its own argument, otherwise a
+        // linear temporary in one position would smuggle a re-readable
+        // binding through another. Occurrences whose substitution cannot be
+        // resolved exactly are never admitted.
         let mut linear_params = std::collections::BTreeSet::new();
         if key.args.is_none() {
             let declared_inputs = self.tcx.fn_sig(key.id).skip_binder().inputs().skip_binder();
+            let mut occurrences: std::collections::BTreeMap<u32, bool> =
+                std::collections::BTreeMap::new();
             for (input, &arg) in declared_inputs.iter().zip(args.iter()) {
                 let whole_actual = self.check.expr_ty_adjusted(arg).peel_refs();
                 for param in input
@@ -4102,11 +4110,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                         _ => None,
                     })
                 {
-                    let actual = param_substitution(input.peel_refs(), whole_actual, param.index)
-                        .unwrap_or(whole_actual);
-                    if self.linear_vec_cursor_argument(actual, arg) {
-                        linear_params.insert(param.index);
-                    }
+                    let eligible = param_substitution(input.peel_refs(), whole_actual, param.index)
+                        .is_some_and(|actual| self.linear_vec_cursor_argument(actual, arg));
+                    occurrences
+                        .entry(param.index)
+                        .and_modify(|all| *all = *all && eligible)
+                        .or_insert(eligible);
+                }
+            }
+            for (index, all_eligible) in occurrences {
+                if all_eligible {
+                    linear_params.insert(index);
                 }
             }
         }

@@ -159,6 +159,94 @@ def oracle():
 
 
 class ScanValue(unittest.TestCase):
+    def test_linear_witness_negatives(self):
+        lib = """
+pub fn exponential_moving_average(
+    stock_prices: impl Iterator<Item = f64>,
+    window_size: usize,
+) -> Result<impl Iterator<Item = f64>, &'static str> {
+    if window_size == 0 {
+        return Err("window_size must be > 0");
+    }
+    let alpha = 2.0 / (1.0 + window_size as f64);
+    let iter = stock_prices
+        .enumerate()
+        .scan(0.0_f64, move |moving_average, (i, stock_price)| {
+            *moving_average = if i <= window_size {
+                if i == 0 {
+                    stock_price
+                } else {
+                    f64::midpoint(*moving_average, stock_price)
+                }
+            } else {
+                alpha * stock_price + (1.0 - alpha) * *moving_average
+            };
+            Some(*moving_average)
+        });
+    Ok(iter)
+}
+
+pub fn path_negative() -> f64 {
+    let prices = vec![2.0f64, 5.0, 3.0];
+    let cursor = prices.into_iter();
+    let mut total = 0.0;
+    if let Ok(it) = exponential_moving_average(cursor, 3) {
+        for x in it {
+            total += x;
+        }
+    }
+    total
+}
+
+struct Holder {
+    cursor: std::vec::IntoIter<f64>,
+}
+
+pub fn field_negative() -> f64 {
+    let prices = vec![2.0f64, 5.0];
+    let holder = Holder { cursor: prices.into_iter() };
+    let mut total = 0.0;
+    if let Ok(it) = exponential_moving_average(holder.cursor, 3) {
+        for x in it {
+            total += x;
+        }
+    }
+    total
+}
+
+pub fn reborrow_negative() -> f64 {
+    let prices = vec![2.0f64, 5.0];
+    let mut cursor = prices.into_iter();
+    let borrowed = &mut cursor;
+    let _ = borrowed.next();
+    let mut total = 0.0;
+    if let Ok(it) = exponential_moving_average(cursor, 3) {
+        for x in it {
+            total += x;
+        }
+    }
+    total
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "linprobe"\nversion = "0.1.0"\nedition = "2021"\n'
+            )
+            (root / "src" / "lib.rs").write_text(lib)
+            target = root / "out"
+            subprocess.run(
+                ["python3", str(ROOT / "skills/blood-anything/scripts/ba.py"),
+                 "translate", str(root / "Cargo.toml"), str(target), "--rustc"],
+                capture_output=True, timeout=300, check=True,
+            )
+            data = json.loads((target / "translation.json").read_text())
+            blocked = {f["rust"]: f["todo"] for f in data["functions"] if f["todo"]}
+            for negative in ["path_negative", "field_negative", "reborrow_negative"]:
+                self.assertIn(negative, blocked)
+                self.assertIn("moves", blocked[negative])
+
     def test_scan_as_value(self):
         vals = oracle()
         with tempfile.TemporaryDirectory() as tmp:
