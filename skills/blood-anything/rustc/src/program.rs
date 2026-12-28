@@ -4737,7 +4737,17 @@ impl<'tcx> Function<'tcx> {
                 self.output = "Option<()>".into();
                 return Ok(());
             }
-            return Err("escaping borrow".into());
+            // An opaque iterator return borrows in the type algebra even
+            // when its hidden state machine owns every byte it carries.
+            // When the revealed representation is fully owned, no borrow
+            // escapes the boundary in either direction.
+            // Restricted to representations proven borrow-free: the scan
+            // state machine erases its cursor into owned snapshot data, so
+            // a successful owned rendering admits it and nothing else.
+            let revealed = crate::types::reveal_local_iterators_deep(tcx, output, 0);
+            if types.scan_parts(revealed).is_none() || types.blood(revealed).is_err() {
+                return Err("escaping borrow".into());
+            }
         }
         // Copy-out loans keep priority whenever their body projection really
         // applies: the element copy then reinserts exactly. When it does not,

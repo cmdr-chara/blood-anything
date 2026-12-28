@@ -14192,6 +14192,34 @@ impl<'tcx> Lower<'_, 'tcx> {
         // iterator. Reuse the same immutable half-open snapshot as `.iter()`;
         // owned arrays/vectors cannot reach this branch because their output
         // iterator type is not `slice::Iter`.
+        // A scan value is its source cursor paired with the scan state.
+        // Construction stores the initializer exactly once, just like
+        // core's Scan::new; every pull re-inlines the closure statically
+        // resolved from the type, so nothing about the closure is stored.
+        if name == "scan"
+            && let [init, _closure] = args
+            && self.program.types.scan_parts(self.check.expr_ty(e)).is_some()
+        {
+            let scan_ty = self.check.expr_ty(e);
+            let Some((source_ty, _state)) = self.program.types.scan_parts(scan_ty) else {
+                return Err("scan value".into());
+            };
+            // copied() on snapshot elements is the identity operation, so
+            // the adapter can be dropped from the representation exactly.
+            let iter_call = if self.program.types.copied_slice_element(source_ty).is_some()
+                && let E::MethodCall(_, inner_recv, [], _) = receiver.kind
+            {
+                inner_recv
+            } else {
+                receiver
+            };
+            if let E::MethodCall(_, data, [], _) = iter_call.kind
+                && let Some(code) = self.slice_iter_snapshot(iter_call, data)?
+            {
+                return Ok(format!("({code}, {})", self.expr(init)?));
+            }
+            return Err("scan value source".into());
+        }
         if args.is_empty()
             && name == "into_iter"
             && tcx

@@ -6048,6 +6048,171 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(block(&lines)))
     }
 
+    // A pull of a scan state machine. core's Scan::next is exactly
+    // `let a = self.iter.next()?; (self.f)(&mut self.state, a)`: the closure
+    // is never invoked when the source is exhausted, its result is yielded
+    // verbatim even when None (the machine is not fused), and the state
+    // update it performs is visible to the next pull either way. The closure
+    // is resolved statically from the scan type, so no environment needs to
+    // be stored in the representation.
+    fn scan_terminal(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+        method: Option<rustc_span::def_id::DefId>,
+    ) -> Result<Option<String>, String> {
+        if name != "next" || !args.is_empty() {
+            return Ok(None);
+        }
+        // The operation must really be core's Iterator::next resolved by
+        // rustc on this receiver, never a lookalike.
+        let Some(method) = method else {
+            return Ok(None);
+        };
+        if !self.tcx.is_lang_item(method, crate::LangItem::IteratorNext) {
+            return Ok(None);
+        }
+        let recv_ty = crate::types::reveal_local_iterators_deep(
+            self.tcx,
+            self.check.expr_ty(recv).peel_refs(),
+            0,
+        );
+        let Some((source_ty, state_ty)) = self.program.types.scan_parts(recv_ty) else {
+            return Ok(None);
+        };
+        if !self.program.types.is_copy(state_ty) {
+            return Ok(None);
+        }
+        let ty::Adt(_, scan_args) = recv_ty.kind() else {
+            return Ok(None);
+        };
+        let ty::Closure(closure_did, _) = *scan_args.type_at(2).kind() else {
+            return Ok(None);
+        };
+        let Some(closure_local) = closure_did.as_local() else {
+            return Ok(None);
+        };
+        if !self.tcx.closure_captures(closure_local).is_empty() {
+            return Ok(None);
+        }
+        if !matches!(
+            self.check.expr_ty_adjusted(recv).kind(),
+            ty::Ref(_, _, hir::Mutability::Mut)
+        ) {
+            return Ok(None);
+        }
+        let closure_hir = self.tcx.local_def_id_to_hir_id(closure_local);
+        let node = self.tcx.hir_node(closure_hir);
+        let hir::Node::Expr(closure_expr) = node else {
+            return Ok(None);
+        };
+        let E::Closure(closure) = closure_expr.kind else {
+            return Ok(None);
+        };
+        if self.program.types.slice_iter_element(source_ty).is_none() {
+            return Ok(None);
+        }
+        let n = recv.hir_id.local_id.as_u32();
+        let mut lines = Vec::new();
+        let Some(place) = self.exclusive_place(recv, &mut lines)? else {
+            return Ok(None);
+        };
+        // Pull the inner slice cursor exactly like slice_terminal: the
+        // snapshot is immutable and owned, so copying the front element is
+        // the shared read rustc performs.
+        let Some(element) = self.program.types.slice_iter_element(source_ty) else {
+            return Ok(None);
+        };
+        let item = self.ty(element)?;
+        let start = format!("{place}.0.1.0");
+        let end = format!("{place}.0.1.1");
+        let data = format!("{place}.0.0");
+        let pulled = self.unique_local(format!("baScanPulled{n}"));
+        let value = self.unique_local(format!("baScanElem{n}"));
+        lines.push(format!(
+            "let {pulled}: Option<{item}> = if {start} >= {end} {{ Option<{item}>.None }} else {{ let {value}: {item} = ({data})[{start}]
+    {start} += 1
+    Option<{item}>.Some({value}) }}"
+        ));
+        // The closure runs only inside the Some arm, never on exhaustion.
+        // Its state parameter is the scan tuple's owned state field, so the
+        // writeback through reference erasure updates the machine exactly,
+        // including pulls whose result is None.
+        // The yield type is the closure's Option payload, never the source
+        // element: scan maps through the state machine.
+        let closure_parts = scan_args.type_at(2);
+        let ty::Closure(_, parts) = *closure_parts.kind() else {
+            return Ok(None);
+        };
+        let output_ty = parts.as_closure().sig().skip_binder().output();
+        let ty::Adt(out_def, out_args) = output_ty.kind() else {
+            return Ok(None);
+        };
+        if !self.tcx.is_lang_item(out_def.did(), crate::LangItem::Option) {
+            return Ok(None);
+        }
+        let yield_ty = out_args.type_at(0);
+        if yield_ty.has_non_region_param() || self.program.types.borrowed(yield_ty) {
+            return Ok(None);
+        }
+        let yield_item = self.ty(yield_ty)?;
+        let output = self.unique_local(format!("baScanOut{n}"));
+        let state_place = format!("{place}.1");
+        let mut setup = Vec::new();
+        // The closure is typechecked inside its own body owner, which is the
+        // scan constructor's body, never the consumer's. Lower it with that
+        // owner's results; the swap is scoped to this one inline.
+        let closure_root = self
+            .tcx
+            .typeck_root_def_id(closure_did)
+            .expect_local();
+        if closure_root != self.id.expect_local() {
+            let saved = std::mem::replace(
+                &mut self.check,
+                Checked {
+                    raw: self.tcx.typeck(closure_root),
+                    tcx: self.tcx,
+                    args: None,
+                },
+            );
+            let lowered = self.closure(
+                closure_expr,
+                &[&state_place.clone(), &value.clone()],
+                &mut setup,
+            );
+            self.check = saved;
+            let inlined = lowered;
+            let Ok(inlined) = inlined else {
+                return Err(inlined.err().unwrap_or_else(|| "scan closure".into()));
+            };
+            for line in setup {
+                lines.push(line);
+            }
+            lines.push(format!(
+                "let {output}: Option<{yield_item}> = match {pulled} {{ .Some({value}) => {inlined}, .None => Option<{yield_item}>.None }}"
+            ));
+            lines.push(output);
+            return Ok(Some(block(&lines)));
+        }
+        let inlined = self.closure(
+            closure_expr,
+            &[&state_place.clone(), &value.clone()],
+            &mut setup,
+        );
+        let Ok(inlined) = inlined else {
+            return Err(inlined.err().unwrap_or_else(|| "scan closure".into()));
+        };
+        for line in setup {
+            lines.push(line);
+        }
+        lines.push(format!(
+            "let {output}: Option<{yield_item}> = match {pulled} {{ .Some({value}) => {inlined}, .None => Option<{yield_item}>.None }}"
+        ));
+        lines.push(output);
+        Ok(Some(block(&lines)))
+    }
+
     // State machine operations of the standard Enumerate adapter when its
     // inner iterator is an immutable slice snapshot. `count` is the number of
     // front advances and the inner cursor is half-open, which is exactly the
@@ -6806,6 +6971,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.reverse_find(e, recv, predicate);
         }
         if let Some(value) = self.chars_snapshot_terminal(recv, name, args)? {
+            return Ok(value);
+        }
+        if let Some(value) = self.scan_terminal(recv, name, args, self.check.type_dependent_def_id(e.hir_id))? {
             return Ok(value);
         }
         if let Some(value) = self.slice_terminal(recv, name, args)? {

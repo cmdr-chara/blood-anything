@@ -2746,6 +2746,37 @@ impl<'tcx> Types<'tcx> {
                 if Some(id) == str_chars_def(tcx) {
                     return Ok("(str, u64)".into());
                 }
+                if let Some((source, state)) = self.scan_parts(ty) {
+                    // The closure parameter is erased: every pull of a
+                    // representable scan re-inlines the closure statically
+                    // resolved from the type, so the environment must be
+                    // reconstructible. Capture-free closures over a
+                    // representable source and owned Copy state are exact;
+                    // captures and dropping state stay rejected.
+                    let ty::Adt(_, args) = ty.kind() else {
+                        return Err("scan representation".into());
+                    };
+                    let closure_ty = args.type_at(2);
+                    let ty::Closure(closure_id, _) = *closure_ty.kind() else {
+                        return Err("scan representation closure".into());
+                    };
+                    if !self
+                        .tcx
+                        .closure_captures(closure_id.expect_local())
+                        .is_empty()
+                    {
+                        return Err("scan representation captures".into());
+                    }
+                    if !state.is_numeric() && !state.is_bool() {
+                        return Err("scan representation state".into());
+                    }
+                    if self.slice_iter_element(source).is_none() {
+                        return Err("scan representation source".into());
+                    }
+                    let source = self.blood(source)?;
+                    let state = self.blood(state)?;
+                    return Ok(format!("({source}, {state})"));
+                }
                 if let Some(element) = self.slice_iter_element(ty) {
                     // An existing cursor can expose its indices without
                     // materializing or copying any of its elements.
@@ -3346,6 +3377,28 @@ impl<'tcx> Types<'tcx> {
             && matches!(path.as_str(), "std::slice::Iter" | "core::slice::Iter")
         {
             args.types().next()
+        } else {
+            None
+        }
+    }
+
+    // `Scan<I, St, F>` is a state machine whose only moving parts are the
+    // source cursor and the scan state. The closure itself is zero-sized or
+    // carries captures, but every consumption of a representable scan value
+    // re-enters the original construction expression lazily, so the closure
+    // environment is reconstructed at the pull site rather than stored. Uses
+    // that escape lazy resolution stay rejected with the value.
+    pub fn scan_parts(&self, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, Ty<'tcx>)> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if self.tcx.crate_name(def.did().krate).as_str() == "core"
+            && matches!(
+                self.tcx.def_path_str(def.did()).as_str(),
+                "std::iter::Scan" | "core::iter::Scan"
+            )
+        {
+            Some((args.type_at(0), args.type_at(1)))
         } else {
             None
         }
