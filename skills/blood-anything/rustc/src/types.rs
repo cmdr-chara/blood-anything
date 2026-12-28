@@ -629,6 +629,24 @@ pub(crate) fn extend_once_argument<'tcx>(
         .then_some(item)
 }
 
+// The standard Enumerate adapter exposes the inner iterator as its first
+// type argument, a concrete state representation rather than a
+// structurally guessed user type.
+pub fn enumerate_cursor_inner<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let ty::Adt(def, args) = ty.kind() else {
+        return None;
+    };
+    if tcx.crate_name(def.did().krate).as_str() != "core"
+        || !matches!(
+            tcx.def_path_str(def.did()).as_str(),
+            "std::iter::Enumerate" | "core::iter::Enumerate"
+        )
+    {
+        return None;
+    }
+    args.types().next()
+}
+
 // Definition paths keep traits that share a name distinct.
 pub fn trait_name(tcx: TyCtxt<'_>, id: DefId) -> String {
     let path = tcx.def_path_str(id).replace("::", "_");
@@ -3200,15 +3218,7 @@ impl<'tcx> Types<'tcx> {
     // type argument. Pairing it with the slice snapshot above is a concrete
     // state representation, not a structurally guessed user type.
     pub fn enumerate_inner(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
-        let ty::Adt(def, args) = ty.kind() else {
-            return None;
-        };
-        if self.tcx.crate_name(def.did().krate).as_str() != "core"
-            || !matches!(self.tcx.def_path_str(def.did()).as_str(), "std::iter::Enumerate" | "core::iter::Enumerate")
-        {
-            return None;
-        }
-        args.types().next()
+        enumerate_cursor_inner(self.tcx, ty)
     }
 
     pub fn enumerate_slice_iter_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {

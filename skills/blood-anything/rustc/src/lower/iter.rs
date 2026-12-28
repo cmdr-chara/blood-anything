@@ -573,8 +573,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && matches!(fields[1].kind(), ty::Alias(_, alias)
                 if matches!(alias.kind, ty::AliasTyKind::Projection { def_id }
                     if self.tcx.is_diagnostic_item(sym::IteratorItem, def_id))));
+        // A pair of a usize index and a projected iterator item can only
+        // arise as the owned product of enumeration: no sequence view can
+        // yield an opaque projected payload. Destructuring it by value is
+        // moving out of an owned temporary, exact in this representation.
+        let enumerated_pair = matches!(ty.peel_refs().kind(), ty::Tuple(fields)
+            if fields.len() == 2 && fields[0] == self.tcx.types.usize
+            && matches!(fields[1].kind(), ty::Alias(_, alias)
+                if matches!(alias.kind, ty::AliasTyKind::Projection { def_id }
+                    if self.tcx.is_diagnostic_item(sym::IteratorItem, def_id))));
         if matches!(ty.peel_refs().kind(), ty::Tuple(_))
             && !whole_pair
+            && !enumerated_pair
             && !matches!(pat.kind, PatKind::Tuple(parts, _) if parts.iter().all(|part| {
                 match part.kind {
                     PatKind::Wild => true,
@@ -4609,12 +4619,66 @@ impl<'tcx> Lower<'_, 'tcx> {
         terminal: DefId,
         recv: &'tcx Expr<'tcx>,
         setup: &mut Vec<String>,
+        steps: &mut Vec<String>,
+        item: &mut String,
     ) -> Result<Option<String>, String> {
         // Only reduce a default terminal and its default short-circuit
         // reduction. A reverse cursor must never enter a forward pipeline.
         let reborrow = crate::types::reversed_reborrow(self.tcx, &self.check, terminal, recv);
         let reverse = reborrow.is_some() || self.tcx.item_name(terminal).as_str() == "rfind";
         let recv = reborrow.map_or(recv, |(base, _, _)| base);
+        // Polling a standard Enumerate cursor is exactly the standard
+        // implementation: poll the inner iterator field, pair the item
+        // with the current count and only then increment it. The inner
+        // iterator is parametric, so the same default-reduction
+        // discipline as a bare parametric cursor applies: Enumerate's
+        // own try_fold delegates to it, and the loop simulated here is
+        // exact when that reduction is the default. The count lives in
+        // the cursor itself, so it persists across polls and terminals
+        // exactly like the standard state.
+        if !reverse
+            && self.iterator_cursor_place(terminal, recv)
+            && let ty::Ref(_, enum_ty, hir::Mutability::Mut) =
+                self.check.expr_ty_adjusted(recv).kind()
+            && let Some(inner) = self.program.types.enumerate_inner(*enum_ty)
+            && let ty::Param(param) = inner.kind()
+        {
+            let Some(next) = self.tcx.lang_items().get(crate::LangItem::IteratorNext) else {
+                return Err("Iterator::next".into());
+            };
+            let iterator = self.tcx.trait_of_assoc(next).ok_or("Iterator")?;
+            let reduction = self
+                .tcx
+                .associated_items(iterator)
+                .in_definition_order()
+                .find(|method| method.name().as_str() == "try_fold")
+                .map(|method| method.def_id)
+                .ok_or("iterator try_fold")?;
+            let reference = Ty::new_mut_ref(self.tcx, self.tcx.lifetimes.re_erased, inner);
+            let site = self.tcx.mk_args(&[reference.into()]);
+            let call = self.call_operation_with_site(
+                recv,
+                iterator,
+                next,
+                &[recv],
+                false,
+                Some(site),
+            )?;
+            let place = self.expr(recv)?;
+            let cursor = format!("mut {place}");
+            let inner_cursor = format!("mut {place}.iter");
+            if !call.contains(&cursor) {
+                return Err("enumerate cursor emission".into());
+            }
+            let call = call.replacen(&cursor, &inner_cursor, 1);
+            self.default_reductions.insert((reduction, param.index));
+            let n = recv.hir_id.local_id.as_u32();
+            let pair = self.unique_local(format!("baEnumerated{n}"));
+            steps.push(format!("let {pair} = ({place}.count, {item})"));
+            steps.push(format!("{place}.count += 1"));
+            *item = pair;
+            return Ok(Some(call));
+        }
         if self.iterator_cursor_place(terminal, recv)
             && let ty::Ref(_, inner, hir::Mutability::Mut) = self.check.expr_ty_adjusted(recv).kind()
             && (matches!(inner.kind(), ty::Param(_)) || !inner.has_non_region_param())
@@ -6734,7 +6798,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 || args.last().is_some_and(|arg| matches!(arg.kind, E::Closure(_))))
             && self.resolved(id, self.check.node_args(e.hir_id)).0 == id
         {
-            self.direct_opaque_iterator_pipeline(id, recv, &mut setup)
+            self.direct_opaque_iterator_pipeline(id, recv, &mut setup, &mut steps, &mut item)
         } else if matches!(name, "max_by" | "min_by") {
             self.opaque_enumerate_pipeline(recv, &mut setup, &mut steps, &mut item)
         } else {

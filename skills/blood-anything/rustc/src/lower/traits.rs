@@ -2025,6 +2025,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                         self.check.expr_ty_adjusted(receiver).kind(),
                         ty::Ref(_, inner, hir::Mutability::Mut)
                             if matches!(inner.kind(), ty::Param(_))
+                                || self
+                                    .program
+                                    .types
+                                    .enumerate_inner(*inner)
+                                    .is_some_and(|inner| matches!(inner.kind(), ty::Param(_)))
                     )))
         {
             return None;

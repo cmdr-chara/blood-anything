@@ -1549,6 +1549,21 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     {
                         self.iterator_cursors.insert(param.index);
                     }
+                    // A terminal on an Enumerate cursor polls the inner
+                    // parametric iterator through the same cursor
+                    // representation, so the inner parameter carries the
+                    // witness requirement even though the method resolves
+                    // on the standard adapter.
+                    if forward
+                        && matches!(receiver.kind, hir::ExprKind::Path(_) | hir::ExprKind::Field(..))
+                        && let ty::Ref(_, enum_ty, hir::Mutability::Mut) =
+                            self.check.expr_ty_adjusted(receiver).kind()
+                        && let Some(inner) = crate::types::enumerate_cursor_inner(self.tcx, *enum_ty)
+                        && let ty::Param(param) = inner.kind()
+                    {
+                        self.uses.insert((tr, param.index));
+                        self.iterator_cursors.insert(param.index);
+                    }
                     if Some(tr) == self.tcx.lang_items().iterator_trait()
                         && matches!(self.tcx.item_name(method).as_str(), "min_by" | "max_by")
                         && let hir::ExprKind::MethodCall(_, base, [], _) = receiver.kind
