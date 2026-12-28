@@ -2892,6 +2892,10 @@ impl<'tcx> Types<'tcx> {
             ty::Closure(_, args) if args.as_closure().upvar_tys().is_empty() => {
                 Ok("()".into())
             }
+            // A function item is zero-sized exactly like a captureless
+            // closure: inside an instance the dispatch is already static,
+            // so the value carries no behavior.
+            ty::FnDef(..) => Ok("()".into()),
             // Non-capturing function pointers map to blood `fn` values: shared
             // reference parameters become owned snapshot copies, which matches
             // the read-only use a non-capturing callee can make of them.

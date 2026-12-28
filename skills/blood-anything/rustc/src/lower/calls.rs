@@ -2042,6 +2042,101 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !target.is_local() || args.iter().all(|a| a.as_region().is_some()) {
             return Ok(Key::original(target));
         }
+        // A closure substitution gives the generic body a concrete callee:
+        // lowering the instance inlines the closure body at the call, which
+        // no closure value can represent once the data flow crosses a
+        // mutable owner. Non-capturing closures only; captures still travel
+        // as values where they can.
+        // Fn items are the non-capturing static case: inside the instance
+        // the callee dispatch is a direct call, with no wrapper value.
+        // Only captureless substitutions instance: capturing closures still
+        // travel through the callable transport, where captures are part of
+        // the closure value. Instancing one and failing the inline expansion
+        // would lose bodies the transport already covers.
+        // Instancing is the fallback for shapes the closure-value transport
+        // cannot express: a callback output holding borrowed data (the
+        // aliasing and custody shapes). Copy outputs already travel as
+        // closure values, and instancing them would only risk losing bodies
+        // to inline-expansion failures.
+        let output_borrows = |sig: &ty::FnSig<'tcx>| {
+            sig.output()
+                .walk()
+                .any(|part| part.as_type().is_some_and(|inner| matches!(inner.kind(), ty::Ref(..))))
+        };
+        let instancing_candidate = |ty: &ty::Ty<'tcx>| match ty.kind() {
+            ty::Closure(id, closure_args) => match id.as_local() {
+                Some(local) => {
+                    self.tcx.closure_captures(local).is_empty()
+                        && output_borrows(&closure_args.as_closure().sig().skip_binder())
+                }
+                None => false,
+            },
+            ty::FnDef(def, _) => {
+                let sig = self.tcx.instantiate_bound_regions_with_erased(
+                    self.tcx.fn_sig(*def).instantiate_identity().skip_normalization(),
+                );
+                output_borrows(&sig)
+            }
+            _ => false,
+        };
+        if args.iter().any(|arg| {
+            arg.as_type().is_some_and(|ty| {
+                matches!(ty.kind(), ty::Closure(..) | ty::FnDef(..))
+                    && instancing_candidate(&ty)
+            })
+        }) {
+            if args.has_escaping_bound_vars() {
+                return Err("unproven closure substitution".into());
+            }
+            // The callable transport applies Freeze guards so a snapshot
+            // copy cannot freeze observable interior mutability. Instanced
+            // inline expansion must carry the same protection on the
+            // concrete substitution: every input and the output of the
+            // closure or function item must be Freeze.
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            let freeze = |ty: ty::Ty<'tcx>| {
+                ty.peel_refs()
+                    .walk()
+                    .filter_map(|part| part.as_type())
+                    .filter(|inner| {
+                        !matches!(inner.kind(), ty::Ref(..) | ty::Param(_))
+                            && !inner.has_non_region_param()
+                            && !matches!(inner.kind(), ty::Dynamic(..))
+                    })
+                    .all(|inner| inner.is_freeze(self.tcx, env))
+            };
+            let mut guarded: Vec<ty::Ty<'tcx>> = Vec::new();
+            for arg in args.iter().filter_map(|arg| arg.as_type()) {
+                match arg.kind() {
+                    ty::Closure(_, closure_args) => {
+                        let sig = closure_args.as_closure().sig();
+                        let erased = self.tcx.instantiate_bound_regions_with_erased(sig);
+                        guarded.extend(erased.inputs().iter().copied());
+                        guarded.push(erased.output());
+                    }
+                    ty::FnDef(def, _) => {
+                        // Regions are irrelevant to the Freeze analysis
+                        // (references are peeled and filtered), so the
+                        // erased signature is sufficient and cannot ICE
+                        // on late-bound instantiations.
+                        let sig = self.tcx.instantiate_bound_regions_with_erased(
+                            self.tcx.fn_sig(*def).instantiate_identity().skip_normalization(),
+                        );
+                        guarded.extend(sig.inputs().iter().copied());
+                        guarded.push(sig.output());
+                    }
+                    _ => {}
+                }
+            }
+            if !guarded.into_iter().all(freeze) {
+                return Err("closure substitution interior mutability".into());
+            }
+            return Ok(Key {
+                id: target,
+                args: Some(self.tcx.erase_and_anonymize_regions(args)),
+                array_views: 0,
+            });
+        }
         if self.program.functions.get(&Key::original(target))
             .is_some_and(|f| f.entry_fold.is_some() || f.group_fold.is_some())
         {
@@ -2657,6 +2752,111 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         Ok(())
     }
+
+    // Inline the body of a concrete non-capturing closure at its call
+    // site. The instance substitution makes the callee type concrete; the
+    // direct data flow needs no closure value, so neither the custody
+    // contract nor the call-boundary aliasing rules apply. Arguments are
+    // evaluated exactly once, left to right, before the body.
+    fn inline_closure_call(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+        local: rustc_span::def_id::LocalDefId,
+    ) -> Code {
+        if !self.tcx.closure_captures(local).is_empty() {
+            return Err("capturing closure inline".into());
+        }
+        // Even a genuinely non-capturing closure can reference outer locals
+        // without moving them (`let _ = bonus` does not capture since Rust
+        // 2021). Inside the instance those bindings do not exist, so any
+        // reference to a local not defined within the closure itself must
+        // be rejected. HIR owners cannot distinguish closure-inner locals
+        // from outer ones, so collect the bindings instead.
+        struct FreeLocals {
+            defined: std::collections::HashSet<hir::HirId>,
+            found: bool,
+        }
+        impl<'tcx> hir::intravisit::Visitor<'tcx> for FreeLocals {
+            fn visit_pat(&mut self, pat: &'tcx hir::Pat<'tcx>) {
+                self.defined.insert(pat.hir_id);
+                hir::intravisit::walk_pat(self, pat);
+            }
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                if let E::Path(hir::QPath::Resolved(None, path)) = expr.kind
+                    && let hir::def::Res::Local(hir_id) = path.res
+                    && !self.defined.contains(&hir_id)
+                {
+                    self.found = true;
+                }
+                hir::intravisit::walk_expr(self, expr);
+            }
+        }
+        let body = self.tcx.hir_body_owned_by(local);
+        if body.params.len() != args.len() {
+            return Err("closure inline arity".into());
+        }
+        let mut free = FreeLocals {
+            defined: body
+                .params
+                .iter()
+                .map(|param| param.pat.hir_id)
+                .collect(),
+            found: false,
+        };
+        hir::intravisit::Visitor::visit_expr(&mut free, body.value);
+        if free.found {
+            return Err("inlined closure outer local".into());
+        }
+        // Arguments belong to the enclosing body's typeck: evaluate them
+        // first, then swap the checked view for the closure's own typeck.
+        // A captureless closure is self-contained, so no substitution is
+        // needed on top of its concrete types.
+        let closure_check = crate::lower::Checked {
+            raw: self.tcx.typeck(local),
+            tcx: self.tcx,
+            args: None,
+        };
+        let outer = self.bindings.clone();
+        let n = e.hir_id.local_id.as_u32();
+        let mut lines = Vec::new();
+        let mut bindings = Vec::new();
+        for (index, (param, arg)) in body.params.iter().zip(args).enumerate() {
+            let ty = closure_check.pat_ty(param.pat);
+            let mapped = self.ty(ty)?;
+            let name = format!("baInline{index}_{n}");
+            let value = match self.expr(arg) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.bindings = outer;
+                    return Err(error);
+                }
+            };
+            lines.push(format!("let {name}: {mapped} = {value}"));
+            bindings.push((param.pat, name));
+        }
+        let outer_check = std::mem::replace(&mut self.check, closure_check);
+        let previous = self.in_closure;
+        let writebacks = self.writebacks.len();
+        self.in_closure = true;
+        let mut body_result = Ok(());
+        for (pat, name) in bindings {
+            if let Err(error) = self.bind_pattern(pat, &name, &mut lines) {
+                body_result = Err(error);
+                break;
+            }
+        }
+        let result = body_result.and_then(|()| self.expr(body.value));
+        self.in_closure = previous;
+        self.check = outer_check;
+        self.bindings = outer;
+        if self.writebacks.len() != writebacks {
+            return Err("inlined closure writeback".into());
+        }
+        lines.push(result?);
+        Ok(block(&lines))
+    }
+
 
     pub(super) fn closure_literal(&mut self, expr: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>) -> Code {
         self.closure_literal_shape(expr, expected_moves, false)
@@ -4396,6 +4596,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 values.push(self.stream_argument(arg, key.id, index, item)?);
                 continue;
+            }
+            // A zero-sized callee substitution carries no behavior: the
+            // instance body already dispatches statically, so the argument
+            // is the unit value rather than any wrapper.
+            if let Some(site) = key.args
+                && let Some(input) = declared.get(index)
+            {
+                let concrete = ty::EarlyBinder::bind(self.tcx, *input).instantiate(self.tcx, site).skip_normalization();
+                if matches!(
+                    concrete.peel_refs().kind(),
+                    ty::Closure(..) | ty::FnDef(..)
+                ) {
+                    values.push("()".to_owned());
+                    continue;
+                }
             }
             let fn_pointer_param = matches!(
                 declared.get(index).map(|ty| ty.peel_refs().kind()),
@@ -6262,6 +6477,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if matches!(self.check.expr_ty(fun).kind(), ty::FnPtr(..)) {
             return self.fn_pointer_call(e, fun, args);
+        }
+        // Inside a closure-substituted instance the callee's type is the
+        // concrete closure. Inlining its body avoids the closure-value
+        // representation entirely: no custody or aliasing boundary exists
+        // in the direct data flow.
+        if let ty::Closure(closure_id, _) = self.check.expr_ty(fun).kind()
+            && let Some(local) = closure_id.as_local()
+        {
+            return self.inline_closure_call(e, args, local);
         }
         let ty::FnDef(id, generic_args) = *self.check.expr_ty(fun).kind() else {
             return Err("indirect call".into());
