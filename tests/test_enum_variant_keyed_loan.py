@@ -221,6 +221,174 @@ pub fn probe(x: u32) -> u32 { x }
 """)
         self.assertIsNotNone(todos.get("obj_get_mut"))
 
+    def test_nested_loan_composition(self):
+        """A loan extraction whose owner is the element of an enclosing loan
+        chains the copy-out: the inner writeback reinserts into the outer
+        element copy before the outer writeback reinserts it into the owner,
+        exactly the LIFO order Blood defers guarantee."""
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+
+pub fn obj_get_mut<'a>(v: &'a mut Val, key: &str) -> Option<&'a mut Val> {
+    match v {
+        Val::Obj(map) => map.get_mut(key),
+        _ => None,
+    }
+}
+
+pub fn probe(x: u32) -> u32 {
+    let mut leaf_map = BTreeMap::new();
+    leaf_map.insert("leaf".to_string(), Val::N(5));
+    let mut inner_val = leaf_map;
+    let mut outer_map = BTreeMap::new();
+    outer_map.insert("nested".to_string(), Val::Obj(inner_val));
+    let mut outer = Val::Obj(outer_map);
+    let nested = match obj_get_mut(&mut outer, "nested") {
+        Some(inner) => match obj_get_mut(inner, "leaf") {
+            Some(leaf) => { *leaf = Val::N(x % 11); 1 }
+            None => 0,
+        },
+        None => 0,
+    };
+    let total = match outer {
+        Val::Obj(map) => map.values().map(|it| match it {
+            Val::Obj(inner) => inner.values().map(|l| match l { Val::N(n) => *n, _ => 0 }).sum::<u32>(),
+            _ => 0,
+        }).sum(),
+        _ => 0,
+    };
+    nested * 100 + total
+}
+""")
+        self.assertIsNone(todos["obj_get_mut"])
+        self.assertIsNone(todos["probe"])
+
+    def test_nested_loan_return_and_error(self):
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+
+impl Val {
+    fn replace(&mut self, x: u32) -> Result<u32, u32> {
+        *self = Val::N(10 + x % 7);
+        if x % 2 == 0 { return Err(3); }
+        Ok(4)
+    }
+}
+
+fn lookup<'a>(v: &'a mut Val, key: &str) -> Option<&'a mut Val> {
+    match v {
+        Val::Obj(map) => map.get_mut(key),
+        _ => None,
+    }
+}
+
+fn update(v: &mut Val, key: &str, x: u32) -> Result<u32, u32> {
+    match lookup(v, "outer") {
+        Some(inner) => match lookup(inner, key) {
+            Some(leaf) => {
+                let n = leaf.replace(x)?;
+                return { *leaf = Val::N(20 + x % 9); Ok(n) };
+            }
+            None => Err(2),
+        },
+        None => Err(1),
+    }
+}
+
+pub fn probe(x: u32) -> u32 {
+    let mut inner = BTreeMap::new();
+    inner.insert("é".to_string(), Val::N(5));
+    let mut outer = BTreeMap::new();
+    outer.insert("outer".to_string(), Val::Obj(inner));
+    let mut owner = Val::Obj(outer);
+    let key = if x % 3 == 0 { "missing" } else { "é" };
+    let tag = match update(&mut owner, key, x) {
+        Ok(n) => n,
+        Err(code) => code,
+    };
+    let total = match owner {
+        Val::Obj(map) => map.values().map(|it| match it {
+            Val::Obj(m) => m.values().map(|v| match v { Val::N(n) => *n, _ => 0 }).sum::<u32>(),
+            _ => 0,
+        }).sum::<u32>(),
+        _ => 0,
+    };
+    tag * 100 + total
+}
+""")
+        self.assertIsNone(todos["update"])
+        self.assertIsNone(todos["probe"])
+
+    def test_forwarding_loan_composition(self):
+        """A whole-body forward to another loan-projected function is the
+        same loan one level up: callers consume it identically and the
+        writeback reaches the owner through both levels."""
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+
+pub fn obj_get_mut<'a>(v: &'a mut Val, key: &str) -> Option<&'a mut Val> {
+    match v {
+        Val::Obj(map) => map.get_mut(key),
+        _ => None,
+    }
+}
+
+pub fn string_get_mut<'a>(v: &'a mut Val, key: &String) -> Option<&'a mut Val> {
+    obj_get_mut(v, &key[..])
+}
+
+pub fn probe(x: u32) -> u32 {
+    let mut map = BTreeMap::new();
+    map.insert("k".to_string(), Val::N(1));
+    map.insert("z".to_string(), Val::N(2));
+    let mut v = Val::Obj(map);
+    let key = if x % 2 == 0 { "k".to_string() } else { "z".to_string() };
+    match string_get_mut(&mut v, &key) {
+        Some(found) => *found = Val::N(x % 13),
+        None => (),
+    }
+    // A second loan through the direct function observes the writeback.
+    let before = match obj_get_mut(&mut v, "absent") { Some(_) => 100, None => 0 };
+    match v {
+        Val::Obj(map) => before + map.values().map(|it| match it { Val::N(n) => *n, _ => 0 }).sum::<u32>(),
+        _ => 0,
+    }
+}
+""")
+        self.assertIsNone(todos["obj_get_mut"])
+        self.assertIsNone(todos["string_get_mut"])
+        self.assertIsNone(todos["probe"])
+
+    def test_negative_forwarding_effectful_body(self):
+        """A forwarder that does anything beyond the single forwarding call
+        is not a transparent loan."""
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+
+pub fn obj_get_mut<'a>(v: &'a mut Val, key: &str) -> Option<&'a mut Val> {
+    match v {
+        Val::Obj(map) => map.get_mut(key),
+        _ => None,
+    }
+}
+
+pub fn effectful_get_mut<'a>(v: &'a mut Val, key: &String) -> Option<&'a mut Val> {
+    let _watch = key.len();
+    obj_get_mut(v, &key[..])
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        self.assertIsNotNone(todos.get("effectful_get_mut"))
+
     def test_negative_guarded_arm(self):
         """A guarded match arm can run arbitrary effects and change which arm
         fires, so the whole loan shape is rejected."""

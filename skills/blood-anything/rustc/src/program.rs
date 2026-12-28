@@ -113,8 +113,9 @@ pub enum LoanProjectionKind {
     // together with the whole owner. Only sound when the element type is the
     // owner type itself, so the pair shares one homogeneous vector.
     EnumVariantIndexed(String, hir::HirId, usize),
-    // Optional field identifies a single-field wrapper around BTreeMap.
-    EnumVariantKeyed(String, hir::HirId, usize, Option<String>),
+    // A direct lookup has a key expression. A forwarder returns the
+    // callee's loan unchanged. The final field identifies a map wrapper.
+    EnumVariantKeyed(String, Option<hir::HirId>, usize, Option<String>),
     // A one-element slice into the owner's vector. The caller writes
     // through it directly, even when several vectors can supply the loan.
     Indexed(hir::HirId),
@@ -3028,7 +3029,11 @@ fn loan_projection<'tcx>(
         });
     }
     let hir::ExprKind::Match(scrutinee, arms, source) = tail.kind else {
-        return None;
+        if payload != owner || body.params.len() != 2 {
+            return None;
+        }
+        let kind = forwarded_keyed_loan(types, check, body, tail, input_index, owner)?;
+        return Some(LoanProjection { input: input_index, payload, kind });
     };
     if !matches!(source, hir::MatchSource::Normal | hir::MatchSource::Postfix) || arms.len() != 2 {
         return None;
@@ -3190,7 +3195,79 @@ fn loan_indexed_variant_binding<'tcx>(
         None => inherent_tree_lookup(tcx, method),
         Some(_) => forwarding_tree_lookup(tcx, types, method),
     };
-    verified.then_some(LoanProjectionKind::EnumVariantKeyed(variant, index.hir_id, param, field))
+    verified.then_some(LoanProjectionKind::EnumVariantKeyed(variant, Some(index.hir_id), param, field))
+}
+
+// Only a direct call with the same mutable owner and the entire borrowed
+// text can reuse the callee's writeback. Require a match in the callee
+// before inspecting its projection, so cycles cannot recurse here.
+fn forwarded_keyed_loan<'tcx>(
+    types: &Types<'tcx>,
+    check: &TypeckResults<'tcx>,
+    body: &hir::Body<'tcx>,
+    tail: &hir::Expr<'tcx>,
+    input: usize,
+    owner: Ty<'tcx>,
+) -> Option<LoanProjectionKind> {
+    let tcx = types.tcx;
+    let (id, args, actual) = match tail.kind {
+        hir::ExprKind::MethodCall(_, receiver, [arg], _) => (
+            check.type_dependent_def_id(tail.hir_id)?,
+            check.node_args(tail.hir_id),
+            [receiver, arg],
+        ),
+        hir::ExprKind::Call(fun, [first, second]) if matches!(fun.kind, hir::ExprKind::Path(_)) => {
+            let ty::FnDef(id, args) = *check.expr_ty(fun).kind() else {
+                return None;
+            };
+            (id, args.skip_binder(), [first, second])
+        }
+        _ => return None,
+    };
+    let env = ty::TypingEnv::post_analysis(tcx, body.value.hir_id.owner.def_id);
+    let instance = ty::Instance::try_resolve(tcx, env, id, args).ok()??;
+    let id = instance.def_id();
+    let callee = tcx.hir_maybe_body_owned_by(id.as_local()?)?;
+    if !matches!(direct_tail(callee.value)?.kind, hir::ExprKind::Match(..))
+        || !check.expr_adjustments(tail).is_empty()
+        || actual.iter().any(|arg| adjusted_deref(check, arg))
+    {
+        return None;
+    }
+    let sig = tcx.fn_sig(id).instantiate(tcx, instance.args).skip_binder();
+    let key = Key { id, args: None, array_views: 0 };
+    let loan = loan_projection(tcx, types, key, sig)?;
+    let LoanProjectionKind::EnumVariantKeyed(variant, Some(_), param, field) = loan.kind else {
+        return None;
+    };
+    let value = actual[loan.input];
+    if loan.payload != owner || loan_param_position(check, value, body)? != input {
+        return None;
+    }
+    let mut query = actual[param];
+    if let hir::ExprKind::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, inner) = query.kind {
+        query = inner;
+    }
+    if let hir::ExprKind::Index(base, range, _) = query.kind {
+        if !matches!(range.kind, hir::ExprKind::Struct(ref path, [], _)
+            if matches!(check.qpath_res(path, range.hir_id), Res::Def(_, id)
+                if Some(id) == tcx.lang_items().range_full_struct()))
+            || adjusted_deref(check, base)
+        {
+            return None;
+        }
+        query = base;
+    }
+    let ty::Ref(_, text, hir::Mutability::Not) = check.expr_ty(query).kind() else {
+        return None;
+    };
+    if !text.is_str() && !matches!(text.kind(), ty::Adt(def, _)
+        if tcx.is_lang_item(def.did(), crate::LangItem::String))
+    {
+        return None;
+    }
+    let position = loan_param_position(check, query, body)?;
+    Some(LoanProjectionKind::EnumVariantKeyed(variant, None, position, field))
 }
 
 fn adjusted_deref<'tcx>(check: &TypeckResults<'tcx>, expr: &hir::Expr<'tcx>) -> bool {

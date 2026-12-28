@@ -5668,7 +5668,12 @@ let {pair} = {value}[{at}].clone()
             argument = inner;
         }
         let ty = self.check.expr_ty(argument).peel_refs();
-        let expected = if string_key { ty.is_str() } else { ty.is_usize() };
+        let expected = if string_key {
+            ty.is_str() || matches!(ty.kind(), ty::Adt(def, _)
+                if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+        } else {
+            ty.is_usize()
+        };
         if !expected
             || !(matches!(argument.kind, E::Lit(_)) || self.expr_local(argument).is_some())
         {
@@ -5779,7 +5784,9 @@ let {pair} = {value}[{at}].clone()
         let key = self.call_key(target, types).ok()?;
         let loan = self.program.functions.get(&key)?.loan_projection.clone()?;
         let owner = match extraction.kind {
-            E::MethodCall(_, receiver, _, _) if loan.input == 0 => receiver,
+            E::MethodCall(_, receiver, args, _) => {
+                if loan.input == 0 { receiver } else { args.get(loan.input - 1)? }
+            }
             E::Call(_, args) => args.get(loan.input)?,
             _ => return None,
         };
@@ -6010,7 +6017,7 @@ let {pair} = {value}[{at}].clone()
             return Err("mutable loan escape".into());
         }
         let mut scan = LoanBindingScan {
-            check: &self.check,
+            lower: self,
             key,
             violation: false,
         };
@@ -6167,8 +6174,14 @@ let {pair} = {value}[{at}].clone()
         let Some((loan, owner)) = self.loan_source(extraction) else {
             return Ok(None);
         };
+        if self.check.expr_ty_adjusted(owner).peel_refs() != self.check.expr_ty(owner).peel_refs() {
+            return Err("adjusted mutable loan owner".into());
+        }
         self.loan_claimed = true;
         let subject = self.value(head)?;
+        if std::mem::take(&mut self.loan_claimed) {
+            return Err("unresolved mutable loan call".into());
+        }
         let mut setup = Vec::new();
         let Some(owner_place) = self.exclusive_place(owner, &mut setup)? else {
             return Err("mutable loan owner place".into());
@@ -10395,7 +10408,16 @@ let {pair} = {value}[{at}].clone()
                     "match {owner} {{ .{variant} {{ field0: baLoanVec }} => {{ let {idx_local}: u64 = {index}; if {idx_local} < baLoanVec.len() {{ {option}.Some([(baLoanVec[{idx_local}]).clone(), ({owner}).clone()]) }} else {{ {option}.None }} }}, _ => {option}.None }}"
                 )]))
             }
-            crate::program::LoanProjectionKind::EnumVariantKeyed(variant, key_id, _, field) => {
+            crate::program::LoanProjectionKind::EnumVariantKeyed(_, None, ..) => {
+                let body = self.tcx.hir_body_owned_by(self.key.id.expect_local());
+                self.loan_claimed = true;
+                let code = self.expr(body.value)?;
+                if std::mem::take(&mut self.loan_claimed) {
+                    return Err("unresolved mutable loan call".into());
+                }
+                Ok(code)
+            }
+            crate::program::LoanProjectionKind::EnumVariantKeyed(variant, Some(key_id), _, field) => {
                 let payload_ty = self.ty(loan.payload)?;
                 let option = format!("Option<Vec<{payload_ty}>>");
                 let hir::Node::Expr(expr) = self.tcx.hir_node(*key_id) else {
@@ -15445,20 +15467,20 @@ impl<'tcx> intravisit::Visitor<'tcx> for OptionRefMutAliasScan {
     }
 }
 
-struct LoanBindingScan<'a, 'tcx> {
-    check: &'a Checked<'tcx>,
+struct LoanBindingScan<'a, 'b, 'tcx> {
+    lower: &'a Lower<'b, 'tcx>,
     key: hir::HirId,
     violation: bool,
 }
 
-impl<'tcx> intravisit::Visitor<'tcx> for LoanBindingScan<'_, 'tcx> {
+impl<'tcx> intravisit::Visitor<'tcx> for LoanBindingScan<'_, '_, 'tcx> {
     fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
         // Replacing the pointee does not transfer the binding. Still check
         // the right-hand side for a move or a reborrow of the same loan.
         if let E::Assign(place, value, _) = e.kind
             && let E::Unary(hir::UnOp::Deref, binding) = place.kind
             && let E::Path(ref path) = binding.kind
-            && self.check.qpath_res(path, binding.hir_id) == Res::Local(self.key)
+            && self.lower.check.qpath_res(path, binding.hir_id) == Res::Local(self.key)
         {
             self.visit_expr(value);
             return;
@@ -15466,7 +15488,7 @@ impl<'tcx> intravisit::Visitor<'tcx> for LoanBindingScan<'_, 'tcx> {
         if let E::MethodCall(_, receiver, args, _) = e.kind
             && let E::Path(ref path) = receiver.kind
             && matches!(
-                self.check.qpath_res(path, receiver.hir_id),
+                self.lower.check.qpath_res(path, receiver.hir_id),
                 Res::Local(id) if id == self.key
             )
         {
@@ -15477,10 +15499,23 @@ impl<'tcx> intravisit::Visitor<'tcx> for LoanBindingScan<'_, 'tcx> {
         }
         if let E::Path(ref path) = e.kind
             && matches!(
-                self.check.qpath_res(path, e.hir_id),
+                self.lower.check.qpath_res(path, e.hir_id),
                 Res::Local(id) if id == self.key
             )
         {
+            // Only a direct owner of another matched loan is reborrowed
+            // here. Its inner defer writes back before this arm exits.
+            if let hir::Node::Expr(call) = self.lower.tcx.parent_hir_node(e.hir_id)
+                && let hir::Node::Expr(parent) = self.lower.tcx.parent_hir_node(call.hir_id)
+                && let E::Match(head, ..) = parent.kind
+                && head.hir_id == call.hir_id
+                && let Some((loan, owner)) = self.lower.loan_source(call)
+                && owner.hir_id == e.hir_id
+                && matches!(loan.kind, crate::program::LoanProjectionKind::EnumVariantKeyed(..)
+                    | crate::program::LoanProjectionKind::EnumVariantIndexed(..))
+            {
+                return;
+            }
             self.violation = true;
         }
         intravisit::walk_expr(self, e);

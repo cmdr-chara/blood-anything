@@ -392,9 +392,18 @@ class JsonNumberCoverage(unittest.TestCase):
         return rows, report
 
     def test_keyed_object_loan(self):
-        symbol = "str_index_into_mut"
+        for symbol, oracle in [
+            ("str_index_into_mut", KEY_ORACLE),
+            ("alloc__string__String_index_into_mut", KEY_ORACLE.replace(
+                "key.index_into_mut", "key.to_owned().index_into_mut"
+            ).replace("str_index_into_mut", "alloc__string__String_index_into_mut")),
+        ]:
+            with self.subTest(symbol=symbol):
+                self.check_keyed_loan(symbol, oracle)
+
+    def check_keyed_loan(self, symbol, oracle):
         with tempfile.TemporaryDirectory() as tmp:
-            rows, report = self.coverage(Path(tmp), KEY_ORACLE, symbol)
+            rows, report = self.coverage(Path(tmp), oracle, symbol)
         self.assertEqual(len(rows), 9)
         body = report["bodies"][symbol]
         self.assertEqual(len(body["comparisons"]), 9)
