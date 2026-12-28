@@ -53,11 +53,25 @@ class FilterInplaceLoanTest(unittest.TestCase):
         key = [k for k in body if "peeking" in k][0]
         self.assertIsNone(body[key], body[key])
 
-    def test_filter_loan_refused_without_copy_proof(self):
+    def test_filter_loan_bool_form_without_copy_proof(self):
+        # A discarded try on the filter never observes the payload, so the
+        # boolean loan test needs no Copy proof at all.
         report = translate(NO_COPY_SRC)
         body = {f["rust"].split("(")[0]: f["todo"] for f in report["functions"]}
         key = [k for k in body if "peeking" in k][0]
-        self.assertIsNotNone(body[key], "filter loan must require the Copy+Freeze proof")
+        self.assertIsNone(body[key], body[key])
+
+    def test_filter_loan_used_result_refused_without_copy_proof(self):
+        # When the filtered Option is actually used, the payload must be
+        # reconstructed: without the Copy+Freeze proof that is refused.
+        src = NO_COPY_SRC.replace(
+            "self.buf.as_ref().filter(|item| accept(item))?;",
+            "let kept = self.buf.as_ref().filter(|item| accept(item));\n        if kept.is_none() { return None; }",
+        )
+        report = translate(src)
+        body = {f["rust"].split("(")[0]: f["todo"] for f in report["functions"]}
+        key = [k for k in body if "peeking" in k][0]
+        self.assertIsNotNone(body[key], "used filter result must require the Copy+Freeze proof")
 
 
 if __name__ == "__main__":
