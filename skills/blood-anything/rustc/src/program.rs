@@ -1588,7 +1588,10 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     // on the standard adapter.
                     let enumerate_terminal = forward
                         || (Some(tr) == self.tcx.lang_items().iterator_trait()
-                            && terminal.as_str() == "fold");
+                            && terminal.as_str() == "fold")
+                        || (self.tcx.crate_name(tr.krate).as_str() == "core"
+                            && self.tcx.item_name(tr).as_str() == "DoubleEndedIterator"
+                            && terminal.as_str() == "rfold");
                     if enumerate_terminal
                         && matches!(receiver.kind, hir::ExprKind::Path(_) | hir::ExprKind::Field(..))
                     {
@@ -1605,6 +1608,21 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         {
                             self.uses.insert((tr, param.index));
                             self.iterator_cursors.insert(param.index);
+                            // The reverse reduction reads the exact length
+                            // once up front, so the inner parameter also
+                            // carries the exact-size witness requirement.
+                            if terminal.as_str() == "rfold" {
+                                for clause in self.tcx.param_env(self.owner).caller_bounds() {
+                                    let Some(bound) = clause.as_trait_clause() else { continue };
+                                    let bound = bound.skip_binder();
+                                    if self.tcx.crate_name(bound.def_id().krate).as_str() == "core"
+                                        && self.tcx.item_name(bound.def_id()).as_str() == "ExactSizeIterator"
+                                        && matches!(bound.self_ty().peel_refs().kind(), ty::Param(self_param) if self_param.index == param.index)
+                                    {
+                                        self.uses.insert((bound.def_id(), param.index));
+                                    }
+                                }
+                            }
                         }
                     }
                     if Some(tr) == self.tcx.lang_items().iterator_trait()

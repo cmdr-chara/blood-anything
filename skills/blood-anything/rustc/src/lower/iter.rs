@@ -4625,7 +4625,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Only reduce a default terminal and its default short-circuit
         // reduction. A reverse cursor must never enter a forward pipeline.
         let reborrow = crate::types::reversed_reborrow(self.tcx, &self.check, terminal, recv);
-        let reverse = reborrow.is_some() || self.tcx.item_name(terminal).as_str() == "rfind";
+        let reverse = reborrow.is_some()
+            || matches!(self.tcx.item_name(terminal).as_str(), "rfind" | "rfold");
         let recv = reborrow.map_or(recv, |(base, _, _)| base);
         // Polling a standard Enumerate cursor is exactly the standard
         // implementation: poll the inner iterator field, pair the item
@@ -4678,11 +4679,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // len implementation exact, so no reduction discipline
                 // applies to it; the count itself only tallies items
                 // consumed from the front and is never mutated here.
-                let Some((_, owner, _)) = reborrow else {
-                    return Ok(None);
+                // The consuming rfold instead reads the length once up
+                // front, seeds count + len into a local and decrements it
+                // before pairing each item, exactly like the standard
+                // count-wrapping closure. Both index rules agree item by
+                // item: the first back item carries count + len - 1.
+                let rfold_terminal = self.tcx.item_name(terminal).as_str() == "rfold";
+                let owner = match reborrow {
+                    Some((_, owner, _)) => owner,
+                    None if rfold_terminal => self.tcx.trait_of_assoc(terminal).ok_or("double-ended trait")?,
+                    _ => return Ok(None),
                 };
+                let tcx = self.tcx;
                 let method = |name: &str| {
-                    self.tcx.associated_items(owner).in_definition_order()
+                    tcx.associated_items(owner).in_definition_order()
                         .find(|item| item.name().as_str() == name)
                         .map(|item| item.def_id)
                         .ok_or("double-ended method")
@@ -4707,6 +4717,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 let call = call.replacen(&cursor, &inner_cursor, 1);
                 self.default_reductions.insert((try_rfold, param.index));
+                if rfold_terminal {
+                    // Enumerate overrides rfold itself, delegating to the
+                    // inner reduction with a count-wrapping closure. The
+                    // simulated loop is exact for it only when the inner
+                    // rfold is the default too.
+                    let rfold = method("rfold")?;
+                    self.default_reductions.insert((rfold, param.index));
+                }
                 let exact_size = self.tcx.param_env(self.id).caller_bounds().into_iter().find_map(|clause| {
                     let bound = clause.as_trait_clause()?.skip_binder();
                     (self.tcx.crate_name(bound.def_id().krate).as_str() == "core"
@@ -4738,13 +4756,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                     byte_buffer_args: Vec::new(),
                 });
                 let n = recv.hir_id.local_id.as_u32();
-                let length = self.unique_local(format!("baEnumerateLen{n}"));
                 let pair = self.unique_local(format!("baEnumerated{n}"));
                 let len_witness = crate::types::trait_name(self.tcx, exact_size);
-                steps.push(format!(
-                    "let {length}: u64 = {len_witness}.len({place}.iter)"
-                ));
-                steps.push(format!("let {pair} = ({place}.count + {length}, {item})"));
+                if rfold_terminal {
+                    let total = self.unique_local(format!("baEnumerateTotal{n}"));
+                    setup.push(format!(
+                        "let {total}: u64 = {place}.count + {len_witness}.len({place}.iter)",
+                    ));
+                    steps.push(format!("{total} -= 1"));
+                    steps.push(format!("let {pair} = ({total}, {item})"));
+                } else {
+                    let length = self.unique_local(format!("baEnumerateLen{n}"));
+                    steps.push(format!(
+                        "let {length}: u64 = {len_witness}.len({place}.iter)"
+                    ));
+                    steps.push(format!("let {pair} = ({place}.count + {length}, {item})"));
+                }
                 *item = pair;
                 return Ok(Some(call));
             }
@@ -6915,7 +6942,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // A consuming fold on an Enumerate cursor enters the same polling
         // pipeline as the borrowing terminals. Other shapes keep their
         // established paths, so bare parametric cursors are unaffected.
-        let enumerate_fold = name == "fold"
+        let enumerate_fold = matches!(name, "fold" | "rfold")
             && (matches!(recv.kind, E::Path(_) | E::Field(..)))
             && match self.check.expr_ty_adjusted(recv).kind() {
                 ty::Ref(_, inner, hir::Mutability::Mut) => Some(*inner),
@@ -7212,7 +7239,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ),
                 )
             }
-            ("fold", [init, f]) => (
+            // rfold threads the accumulator through the same per-item
+            // closure shape as fold; the reverse consumption order comes
+            // entirely from the polling loop, not from the step.
+            ("fold" | "rfold", [init, f]) => (
                 self.expr(init)?,
                 format!(
                     "{acc} = {}",

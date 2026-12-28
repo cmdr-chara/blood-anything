@@ -41,6 +41,19 @@ where
             .rev()
             .find_map(|(count, val)| if f(val) { Some(count) } else { None })
     }
+
+    pub fn rfold_pos<B, G>(self, init: B, mut func: G) -> B
+    where
+        G: FnMut(B, usize) -> B,
+    {
+        let mut f = self.f;
+        self.iter.rfold(init, |mut acc, (count, val)| {
+            if f(val) {
+                acc = func(acc, count);
+            }
+            acc
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -78,12 +91,20 @@ pub fn drive(end: u64) -> u64 {
     }
     s
 }
+
+pub fn drive_fold(end: u64) -> u64 {
+    let p = Pos { iter: Wheel { index: 0, end }.enumerate(), f: |x: u64| x % 2 == 0 };
+    p.rfold_pos(7u64, |acc: u64, count| acc * 100 + count as u64)
+}
 """
 
 ORACLE_TAIL = r"""
 fn main() {
     for end in [0u64, 1, 6] {
         println!("{end}:{}", drive(end));
+    }
+    for end in [0u64, 6] {
+        println!("fold{end}:{}", drive_fold(end));
     }
 }
 """
@@ -153,14 +174,17 @@ class PositionsEnumerateNextBack(unittest.TestCase):
 
     def test_reverse_oracle_and_generic_direct(self):
         lines = self.rust_oracle(STANDALONE, ORACLE_TAIL).splitlines()
-        oracle = dict(line.split(":", 1) for line in lines)
+        oracle = dict(line.split(":", 1) for line in lines[:3])
         # Absolute enumerate indices in reverse: hits at 5, 3, 1 for end=6,
         # then exhaustion repeats None. The empty and odd-only cases never hit.
         self.assertEqual(oracle, {"0": "9999999999", "1": "9999999999", "6": "503019999"})
+        folds = dict(line.split(":", 1) for line in lines[3:])
+        self.assertEqual(folds, {"fold0": "7", "fold6": "7050301"})
         out = self.translate(STANDALONE)
         report = json.loads((out / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
         self.assertIsNone(items["Pos::<I, F>::next_back_pos"]["todo"])
+        self.assertIsNone(items["Pos::<I, F>::rfold_pos"]["todo"])
         port = (out / "port.blood").read_text()
         self.assertIn("fn len(arg0: Self) -> u64", port)
         self.assertIn("BaTrait_std_iter_DoubleEndedIterator.next_back", port)
@@ -186,8 +210,26 @@ test "generic direct reverse hits then exhaust" {
     s = match r5 { .Some(v) => s * 100 + v, .None => s * 100 + 99 }
     assert s == 503019999u64
 }
+
+test "rfold generic direct reverse order" {
+    let p = Pos<Wheel, Even> {
+        iter: Ext_std__iter__Enumerate<Wheel> { iter: Wheel { index: 0, end: 6 }, count: 0 },
+        f: Even {}
+    }
+    let r = Pos_I__F__rfold_pos<u64, Wheel, Even, u64>(move p, 7u64, { (move acc: u64, count: u64) -> u64 => acc * 100u64 + count })
+    assert r == 7050301u64
+}
+
+test "rfold empty unchanged" {
+    let p = Pos<Wheel, Even> {
+        iter: Ext_std__iter__Enumerate<Wheel> { iter: Wheel { index: 0, end: 0 }, count: 0 },
+        f: Even {}
+    }
+    let r = Pos_I__F__rfold_pos<u64, Wheel, Even, u64>(move p, 7u64, { (move acc: u64, count: u64) -> u64 => acc * 100u64 + count })
+    assert r == 7u64
+}
 """,
-            1,
+            3,
         )
 
 
