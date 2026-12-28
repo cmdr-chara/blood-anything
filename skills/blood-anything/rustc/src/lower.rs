@@ -4889,6 +4889,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             lines.push(format!("{buf}.push(match ({value}).kind {{ {arms} }})"));
             return Ok(());
         }
+        // NonZero's default Display and Debug both delegate to the integer
+        // already used as its Blood representation.
+        let ty = crate::types::nonzero_primitive(self.tcx, ty).unwrap_or(ty);
         if ctor == FmtCtor::Display {
             if ty.ty_adt_def().is_some_and(|def| crate::types::is_io_error(self.tcx, def.did())) {
                 lines.push(format!("{buf}.push(({value}).message.clone())"));
@@ -5335,6 +5338,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         // type is the concrete one, whose implementation the dynamic
         // dispatch selects anyway.
         let ty = self.check.expr_ty(arg).peel_refs();
+        let ty = crate::types::nonzero_primitive(self.tcx, ty).unwrap_or(ty);
         if let ty::Adt(def, args) = *ty.kind()
             && (self.tcx.is_diagnostic_item(sym::Cell, def.did())
                 || self.tcx.is_diagnostic_item(sym::RefCell, def.did()))
@@ -5535,6 +5539,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     ) -> Result<(), String> {
         // Debug for every reference type forwards to its referent.
         let ty = ty.peel_refs();
+        let ty = crate::types::nonzero_primitive(self.tcx, ty).unwrap_or(ty);
         if self.unix_debug_path(ty) {
             self.helper("baFmtDebugUnixPath");
             lines.push(format!("{buf}.push(baFmtDebugUnixPath(({value}).encoded[..]))"));

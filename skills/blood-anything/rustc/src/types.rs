@@ -1071,9 +1071,9 @@ pub fn nonzero_primitive<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tc
     let ty::Adt(def, args) = ty.kind() else {
         return None;
     };
-    let path = tcx.def_path_str(def.did());
-    if (path == "std::num::NonZero" || path == "core::num::NonZero")
-        && args.type_at(0).is_primitive()
+    if def.did().krate == tcx.lang_items().clone_fn()?.krate
+        && matches!(tcx.def_path_str(def.did()).as_str(), "std::num::NonZero" | "core::num::NonZero")
+        && args.type_at(0).is_integral()
     {
         return Some(args.type_at(0));
     }

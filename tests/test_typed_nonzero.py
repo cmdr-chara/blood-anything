@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -85,6 +86,66 @@ pub fn run(n: u32) -> u32 {
         self.assertIn("let baNonZero", blood)
         self.assertIn("if baNonZero", blood)
         self.assertIn(".None => 1u32", blood)
+
+    def test_format_nonzero_fields_and_nested_options(self):
+        source = self.root / "frame.rs"
+        source.write_text("""
+use std::num::{NonZeroI32, NonZeroU64};
+
+#[derive(Debug)]
+pub struct Frame<T> {
+    pub tag: T,
+    pub delay: NonZeroI32,
+    pub count: Option<NonZeroU64>,
+}
+
+pub fn show<T: std::fmt::Debug>(f: &Frame<T>) -> String {
+    format!("{f:?} {} {:?}", f.delay, f.delay)
+}
+
+pub fn direct(f: &Frame<u32>) -> String { show(f) }
+pub fn outer(f: &Frame<u32>) -> String { direct(f) }
+
+pub struct NonZero(pub i32);
+impl std::fmt::Debug for NonZero {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("local")
+    }
+}
+pub fn local(n: NonZero) -> String { format!("{n:?}") }
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port)
+        self.assertEqual(report["blocked"], 0)
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source.read_text() + r'''
+fn main() {
+    println!("namespace baport");
+    for (i, delay) in [i32::MIN, -1, 1, i32::MAX].into_iter().enumerate() {
+        let count = NonZeroU64::new([u64::MAX, 0, 1, 1 << 63][i]);
+        let f = Frame { tag: 7u32, delay: NonZeroI32::new(delay).unwrap(), count };
+        let expected = outer(&f);
+        let option = count.map_or("Option<u64>.None".into(), |n| format!("Option<u64>.Some({n}u64)"));
+        println!("test \"nonzero fields {i}\" {{");
+        println!("    let f = Frame<u32> {{ tag: 7u32, delay: {delay}i32, count: {option} }}");
+        for call in ["show<u32>", "show__u32", "direct", "outer"] {
+            println!("    assert {call}(f) == {expected:?}");
+        }
+        println!("    assert local(move NonZero {{ field0: 7i32 }}) == {:?}", local(NonZero(7)));
+        println!("}}");
+    }
+}
+''')
+        binary = self.root / "oracle"
+        subprocess.run(["rustc", "+" + TOOLCHAIN, "--edition=2024", oracle, "-o", binary], check=True)
+        (port / "frame_test.blood").write_text(subprocess.check_output([binary], text=True))
+        result = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=port, env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("listed=0 picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0", result.stdout)
 
     def test_nonzero_unsupported_shapes_remain_todo(self):
         source = self.root / "nonzero_negative.rs"
