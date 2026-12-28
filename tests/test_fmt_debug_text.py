@@ -263,6 +263,167 @@ def installed():
 
 @unittest.skipUnless(installed(), "requires rustc and Blood")
 class FormatDebugText(unittest.TestCase):
+    def test_local_debug_struct_across_match_arms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "lib.rs"
+            port = root / "port"
+            source.write_text(r'''
+use core::fmt::{self, Debug};
+pub struct Sample<T> {
+    pub pair: Option<T>,
+    pub partial: bool,
+}
+impl<T: Debug> Debug for Sample<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut b = f.debug_struct("Sample");
+        match &self.pair {
+            Some(x) => {
+                b.field("value", x);
+            }
+            None => {}
+        }
+        if self.partial {
+            b.finish_non_exhaustive()
+        } else {
+            b.finish()
+        }
+    }
+}
+pub fn show<T: Debug>(x: &Sample<T>) -> String {
+    format!("{x:?}")
+}
+pub fn forward<T: Debug>(x: &Sample<T>) -> String {
+    show(x)
+}
+pub fn concrete(x: &Sample<i32>) -> String {
+    forward(x)
+}
+pub fn outer(x: &Sample<i32>) -> String {
+    concrete(x)
+}
+pub fn cell_case(x: &Sample<core::cell::Cell<u32>>) -> String {
+    forward(x)
+}
+pub struct Alias;
+impl Debug for Alias {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut b = f.debug_struct("Alias");
+        let a = &mut b;
+        a.field("x", &42);
+        b.finish()
+    }
+}
+pub struct Reb;
+impl Debug for Reb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut b = f.debug_struct("Reb");
+        b.field("x", &42);
+        b = f.debug_struct("Alt");
+        b.finish()
+    }
+}
+pub struct Count(pub u32);
+impl Debug for Count {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut n = self.0;
+        let mut b = f.debug_struct("Count");
+        b.field("first", &{
+            if n == 0 {
+                return Ok(());
+            }
+            n += 3;
+            n
+        })
+        .field("second", &{
+            n *= 5;
+            n
+        });
+        b.field("last", &n);
+        b.finish()
+    }
+}
+#[derive(Debug)]
+pub struct HasDrop(pub u32);
+impl Drop for HasDrop {
+    fn drop(&mut self) {
+        self.0 += 1;
+    }
+}
+pub fn drop_case(x: &Sample<HasDrop>) -> String {
+    forward(x)
+}
+#[derive(Copy, Debug)]
+pub struct Manual(pub u32);
+impl Clone for Manual {
+    fn clone(&self) -> Self {
+        Manual(self.0 + 1)
+    }
+}
+pub fn clone_case(x: &Sample<Manual>) -> String {
+    forward(x)
+}
+pub fn floats(x: &Sample<f64>) -> String {
+    forward(x)
+}
+''')
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            blocked = {item["name"] for item in report["functions"] if item["todo"]}
+            for name in ("cell_case", "Alias_fmt_debug", "Reb_fmt_debug", "drop_case"):
+                self.assertIn(name, blocked)
+
+            runner = root / "main.rs"
+            runner.write_text(source.read_text() + r'''
+fn main() {
+    for partial in [false, true] {
+        for pair in [None, Some(-7i32)] {
+            println!("{}", outer(&Sample { pair, partial }));
+        }
+    }
+    println!("{}", floats(&Sample { pair: Some(-0.0), partial: true }));
+    println!("{:?}", Count(4));
+    println!("{:?}", Count(0));
+    println!("{}", clone_case(&Sample { pair: Some(Manual(17)), partial: false }));
+}
+''')
+            subprocess.run(["rustc", "--edition=2024", runner, "-o", root / "oracle"], check=True)
+            expected = iter(map(blood_string, subprocess.check_output(
+                [root / "oracle"], text=True
+            ).splitlines()))
+            cases = ["namespace baport"]
+            for partial in ("false", "true"):
+                for pair in ("None", "Some(-7i32)"):
+                    text = next(expected)
+                    cases.append(f'test "local struct {partial} {pair}" {{')
+                    cases.append(f"    let x = Sample<i32> {{ pair: Option<i32>.{pair}, partial: {partial} }}")
+                    for fn in ("Sample_T__fmt_debug", "show", "forward"):
+                        cases.append(f"    assert {fn}<i32>(x) == {text}")
+                        cases.append(f"    assert {fn}__i32(x) == {text}")
+                    cases.append(f"    assert concrete(x) == {text}")
+                    cases.append(f"    assert outer(x) == {text}")
+                    cases.append("}")
+            floating, counter, early, manual = expected
+            cases.append(f'''test "debug float and ordered field expressions" {{
+    let x = Sample<f64> {{ pair: Option<f64>.Some(-0.0f64), partial: true }}
+    assert Sample_T__fmt_debug<f64>(x) == {floating}
+    assert Sample_T__fmt_debug__f64(x) == {floating}
+    assert floats(x) == {floating}
+    assert Count_fmt_debug(Count {{ field0: 4u32 }}) == {counter}
+    assert Count_fmt_debug(Count {{ field0: 0u32 }}) == {early}
+    let y = Sample<Manual> {{ pair: Option<Manual>.Some(Manual {{ field0: 17u32 }}), partial: false }}
+    assert Sample_T__fmt_debug__Manual(y) == {manual}
+    assert clone_case(y) == {manual}
+}}''')
+            (port / "builder_test.blood").write_text("\n".join(cases) + "\n")
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            subprocess.run(["blood", "check", "--db", root / "check.db"], cwd=port, check=True, env=env)
+            output = subprocess.check_output(
+                ["blood", "test", "--engine", "native", "--db", root / "native.db"],
+                cwd=port, env=env, text=True,
+            )
+            self.assertIn("listed=0 picked=5 executed=5 passed=5 failed=0 skipped=0 refused=0", output)
+
     def test_integer_range_debug_uses_current_bounds_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

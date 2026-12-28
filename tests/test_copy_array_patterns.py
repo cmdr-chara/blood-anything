@@ -282,6 +282,8 @@ fn main() {
                 'use itertools::Itertools;\n'
                 'fn main() {\n'
                 '    let mut err = vec![3u64, 4, 5, 6].into_iter().at_most_one().unwrap_err();\n'
+                '    let mut snapshot = err.clone();\n'
+                '    for _ in 0..3 { println!("{snapshot:?}"); snapshot.next(); }\n'
                 '    for _ in 0..5 { print!("{}:", err.next().map(|x| x.to_string()).unwrap_or("N".into())); }\n'
                 '    println!();\n'
                 '    let err = vec![3u64, 4, 5, 6].into_iter().at_most_one().unwrap_err();\n'
@@ -298,7 +300,7 @@ fn main() {
             )
             self.assertEqual(oracle_run.returncode, 0, oracle_run.stdout + oracle_run.stderr)
             lines = oracle_run.stdout.splitlines()
-            self.assertEqual(lines, ["3:4:5:6:N:", "fold:118", "empty:true:true"])
+            self.assertEqual(lines[3:], ["3:4:5:6:N:", "fold:118", "empty:true:true"])
 
             port = root / "port"
             translated = subprocess.run([*CLI, CHECKOUT / "Cargo.toml", port], capture_output=True, text=True)
@@ -307,6 +309,7 @@ fn main() {
             items = {item["rust"]: item for item in report["functions"]}
             self.assertIsNone(items["<exactly_one_err::ExactlyOneError<I> as std::iter::Iterator>::next"]["todo"])
             self.assertIsNone(items["<exactly_one_err::ExactlyOneError<I> as std::iter::Iterator>::fold"]["todo"])
+            self.assertIsNone(items["<exactly_one_err::ExactlyOneError<I> as std::fmt::Debug>::fmt"]["todo"])
 
             test = port / "exactly_one_error_test.blood"
             test.write_text(
@@ -318,8 +321,11 @@ test "exactly one error copy array state" {
         first_two: Option<Ext_either__Either<[u64; 2], u64>>.Some(Ext_either__Either<[u64; 2], u64>.Left { field0: [3, 4] }),
         inner: UpTo { next: 5, end: 7 },
     }
+    assert exactly_one_err__ExactlyOneError_I__fmt_debug<u64, UpTo>(err) == EXPECT_BOTH
     assert exactly_one_err__ExactlyOneError_I__next<u64, UpTo>(mut err) == Option<u64>.Some(3)
+    assert exactly_one_err__ExactlyOneError_I__fmt_debug<u64, UpTo>(err) == EXPECT_ONE
     assert exactly_one_err__ExactlyOneError_I__next<u64, UpTo>(mut err) == Option<u64>.Some(4)
+    assert exactly_one_err__ExactlyOneError_I__fmt_debug<u64, UpTo>(err) == EXPECT_NONE
     assert exactly_one_err__ExactlyOneError_I__next<u64, UpTo>(mut err) == Option<u64>.Some(5)
     assert exactly_one_err__ExactlyOneError_I__next<u64, UpTo>(mut err) == Option<u64>.Some(6)
     assert exactly_one_err__ExactlyOneError_I__next<u64, UpTo>(mut err) == Option<u64>.None
@@ -355,7 +361,9 @@ test "exactly one error copy array state" {
         .Ok(_) => assert false,
     }
 }
-'''
+'''.replace("EXPECT_BOTH", json.dumps(lines[0]))
+                .replace("EXPECT_ONE", json.dumps(lines[1]))
+                .replace("EXPECT_NONE", json.dumps(lines[2]))
             )
             native, check = run_native_and_check(port, test)
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)

@@ -14673,7 +14673,26 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         if let Some(buf) = self.fmt_buffer()
-            && let Some(builder) = self.fmt_debug_map_key(receiver)
+            && !id.is_local()
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            if name == "field" && let Some(fields) = self.fmt_struct_fields(&buf, e)? {
+                return Ok(fields);
+            }
+            if let Some(DebugBuilder::Struct(first)) = self.fmt_debug_builder(receiver)
+                && args.is_empty()
+            {
+                match name {
+                    "finish" => return Ok(format!("if !{first} {{ {buf}.push(\" }}\") }}")),
+                    "finish_non_exhaustive" => return Ok(format!(
+                        "if {first} {{ {buf}.push(\" {{ .. }}\") }} else {{ {buf}.push(\", .. }}\") }}"
+                    )),
+                    _ => return Err("fmt debug builder method".into()),
+                }
+            }
+        }
+        if let Some(buf) = self.fmt_buffer()
+            && let Some(DebugBuilder::Map(first)) = self.fmt_debug_builder(receiver)
             && !id.is_local()
             && tcx.trait_of_assoc(id).is_none()
         {
@@ -14681,21 +14700,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(format!("{buf}.push(\"}}\")"));
             }
             if name == "entry" && let [key, value] = args {
+                let first = first.clone();
                 // Evaluate both arguments before invoking either Debug impl.
                 let mut lines = Vec::new();
-                let mut bind = |mut arg: &'tcx Expr<'tcx>| -> Result<_, String> {
-                    while let E::AddrOf(_, _, inner) = arg.kind {
-                        arg = inner;
-                    }
-                    let ty = self.check.expr_ty(arg);
-                    let local = self.unique_local(format!("baFmtArg{}", arg.hir_id.local_id.as_u32()));
-                    let code = self.expr(arg)?;
-                    lines.push(format!("let {local}: {} = {code}", self.ty(ty)?));
-                    Ok((ty, local))
-                };
-                let (key_ty, key) = bind(key)?;
-                let (value_ty, value) = bind(value)?;
-                let first = &self.fmt_debug_maps[&builder];
+                let (key_ty, key) = self.bind_debug_argument(key, &mut lines)?;
+                let (value_ty, value) = self.bind_debug_argument(value, &mut lines)?;
                 lines.push(format!(
                     "if {first} {{ {first} = false }} else {{ {buf}.push(\", \") }}"
                 ));
