@@ -82,16 +82,47 @@ pub struct Mach {
 impl Mach {
     pub fn step(&mut self) -> Option<u64> {
         match &mut self.peek {
-            Some(item @ Some(_)) => {
-                let v = item.take();
-                if v == Some(5) {
-                    return Some(0);
+            Some(item @ Some(_)) => item.take(),
+            Some(None) => {
+                self.peek = Some(None);
+                if self.peek.is_some() {
+                    return Some(5);
                 }
-                v
+                None
             }
-            _ => None,
+            None => {
+                if self.peek.is_none() {
+                    return Some(3);
+                }
+                self.peek = Some(None);
+                None
+            }
         }
     }
+}
+
+pub fn drive() -> u64 {
+    let mut m = Mach { peek: Some(Some(7)) };
+    let mut s = 0u64;
+    for _ in 0..4 {
+        match m.step() {
+            Some(v) => s = s * 100 + v,
+            None => s = s * 100 + 99,
+        }
+    }
+    s
+}
+
+pub fn drive_none() -> u64 {
+    let mut m = Mach { peek: None };
+    let mut s = 0u64;
+    for _ in 0..4 {
+        match m.step() {
+            Some(v) => s = s * 100 + v,
+            None => s = s * 100 + 99,
+        }
+    }
+    s
 }
 """
 
@@ -195,13 +226,31 @@ test "moveout generic direct" {
             1,
         )
 
-    def test_early_return_refused(self):
-        # An early return inside the match would escape before the
-        # write-back, so the conservative refusal must hold.
+    def test_early_return_oracle_native(self):
+        # Early returns are exact because every arm restores the place
+        # before its body runs: the write-arm return fires with Some(5)
+        # and the pure-arm return in the None state observes the original
+        # state, never the hole. Rust oracle: 7050505 and 3030303.
+        tail = '\nfn main() { println!("{} {}", drive(), drive_none()); }\n'
+        oracle = self.rust_oracle(EARLY_RETURN, tail).strip()
+        self.assertEqual(oracle, "7050505 3030303")
         out = self.translate(EARLY_RETURN)
         report = json.loads((out / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
-        self.assertIsNotNone(items["Mach::step"]["todo"])
+        self.assertIsNone(items["Mach::step"]["todo"])
+        self.compare(
+            out,
+            """
+test "early return write arm" {
+    assert(drive() == 7050505)
+}
+
+test "early return pure arm" {
+    assert(drive_none() == 3030303)
+}
+""",
+            2,
+        )
 
 
 if __name__ == "__main__":

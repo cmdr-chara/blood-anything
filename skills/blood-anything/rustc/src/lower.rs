@@ -3366,27 +3366,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         else {
             return miss;
         };
-        // Guards, early returns and non-take payload bindings are out of
-        // the rewritable slice.
+        // Guards are out of the rewritable slice. Early returns need no
+        // scan: the take arm is only rewritten when its body is exactly
+        // the take call, and every other arm restores the place before
+        // its body runs, so any exit observes the state Rust would have.
         for arm in arms {
             if arm.guard.is_some() {
-                return miss;
-            }
-            struct ReturnScan {
-                found: bool,
-            }
-            impl<'tcx> intravisit::Visitor<'tcx> for ReturnScan {
-                fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
-                    if matches!(e.kind, E::Ret(..)) {
-                        self.found = true;
-                        return;
-                    }
-                    intravisit::walk_expr(self, e);
-                }
-            }
-            let mut scan = ReturnScan { found: false };
-            intravisit::Visitor::visit_expr(&mut scan, arm.body);
-            if scan.found {
                 return miss;
             }
         }
