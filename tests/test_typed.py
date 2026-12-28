@@ -93,8 +93,28 @@ pub fn lent<K: Hash + Eq + Borrow<u32>>(m: &HashMap<K, usize>, k: &u32) -> bool 
 pub fn idx<K: Hash + Eq + Borrow<u32>>(m: &HashMap<K, usize>, k: &u32) -> usize {
     m[k]
 }
-pub fn add<K: Hash + Eq>(m: &mut HashMap<K, usize>, k: K) {
-    *m.entry(k).or_insert(0) += 1;
+pub fn add<K: Hash + Eq>(m: &mut HashMap<K, usize>, k: K, events: &mut u32) {
+    *m.entry({ *events = *events * 10 + 1; k })
+        .or_insert({ *events = *events * 10 + 2; 40 }) += { *events = *events * 10 + 3; 2 };
+}
+pub fn bump<K: Hash + Eq>(m: &mut HashMap<K, usize>, k: K) {
+    *m.entry(k).or_default() += 3;
+}
+pub fn update(m: &mut HashMap<i32, usize>, k: i32, events: &mut u32) {
+    add(m, k, events);
+    bump(m, k);
+}
+pub fn update_outer(m: &mut HashMap<i32, usize>, k: i32, events: &mut u32) {
+    update(m, k, events);
+}
+pub fn bad_add(m: &mut HashMap<Hand, usize>, k: Hand, events: &mut u32) {
+    add(m, k, events);
+}
+pub fn bad_add_outer(m: &mut HashMap<Hand, usize>, k: Hand, events: &mut u32) {
+    bad_add(m, k, events);
+}
+pub fn escape<K: Hash + Eq>(m: &mut HashMap<K, usize>, k: K) -> &mut usize {
+    m.entry(k).or_insert(1)
 }
 pub fn equal<K: Hash + Eq>(a: &HashMap<K, usize>, b: &HashMap<K, usize>) -> bool {
     a == b
@@ -117,7 +137,7 @@ pub fn bad_field_outer(t: &mut Table<Hand>, k: Hand) -> Option<u32> {
         port = self.root / "port"
         report, functions = self.translate(source, port)
         for name in ("bad", "badouter", "bad_field", "bad_field_outer", "lent",
-                     "idx", "add", "equal", "recursive"):
+                     "idx", "bad_add", "bad_add_outer", "escape", "equal", "recursive"):
             self.assertTrue(functions[name]["todo"], name)
         for item in report["instances"]:
             if item["types"] == ["Hand"]:
@@ -129,8 +149,13 @@ fn main() {
         for b in [-2, 0, 4] {
             for c in [-2, 0, 4] {
                 let (old, found, removed, size) = outer(a, b, c);
-                println!("{a} {b} {c} {} {} {} {size}", old.unwrap_or(0),
-                         found.unwrap_or(0), removed.unwrap_or(0));
+                let mut m = HashMap::new();
+                let mut events = 0;
+                bump(&mut m, a);
+                update_outer(&mut m, b, &mut events);
+                update_outer(&mut m, c, &mut events);
+                println!("{a} {b} {c} {} {} {} {size} {events} {} {} {} {}", old.unwrap_or(0),
+                         found.unwrap_or(0), removed.unwrap_or(0), m.len(), m[&a], m[&b], m[&c]);
             }
         }
     }
@@ -142,7 +167,7 @@ fn main() {
         self.assertEqual(len(cases), 27)
         lines = ["namespace baport"]
         for index, case in enumerate(cases):
-            a, b, c, old, found, removed, size = case.split()
+            a, b, c, old, found, removed, size, events, length, va, vb, vc = case.split()
             lines.append(f'test "keys {index}" {{')
             for i, name in enumerate(("round<i32>", "round__i32", "relay<i32>",
                                       "relay__i32", "direct", "outer")):
@@ -150,6 +175,19 @@ fn main() {
                 for j, expected in enumerate((old, found, removed)):
                     lines.append(f"assert r{i}.{j}.unwrap_or(0) == {expected}")
                 lines.append(f"assert r{i}.3 == {size}")
+            for i, name in enumerate(("add<i32>", "add__i32", "update", "update_outer")):
+                bump = "bump__i32" if i == 1 else "bump<i32>"
+                lines.append(f"let m{i}: Map<i32, u64> = Map.new()")
+                lines.append(f"let events{i}: u32 = 0")
+                lines.append(f"{bump}(mut m{i}, {a})")
+                for key in (b, c):
+                    lines.append(f"{name}(mut m{i}, {key}, mut events{i})")
+                    if i < 2:
+                        lines.append(f"{bump}(mut m{i}, {key})")
+                lines.append(f"assert events{i} == {events}")
+                lines.append(f"assert m{i}.len() == {length}")
+                for key, value in ((a, va), (b, vb), (c, vc)):
+                    lines.append(f"assert m{i}.lookup({key}).unwrap_or(0) == {value}")
             lines.append("}")
         (port / "keys_test.blood").write_text("\n".join(lines) + "\n")
         result = subprocess.run(

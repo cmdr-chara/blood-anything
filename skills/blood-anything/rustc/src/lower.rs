@@ -2332,32 +2332,31 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         self.mutable_tail_views.get(&root).cloned()
     }
 
-    // `*map.entry(key).or_insert(default)` as a mutation place: blood never
-    // hands out references into its maps, but the entry temporary is
-    // statement-scoped and exclusively borrowed, so reinserting the mutated
-    // value is indistinguishable. Only the eager `or_insert` is exact here:
-    // its default is evaluated even when the key is present.
-    fn entry_or_insert_place(
+    // The entry borrow ends with this compound assignment. An explicit
+    // initializer runs even for an occupied key. For or_default we only
+    // synthesize a side-effect-free primitive zero.
+    fn entry_mutation_place(
         &mut self,
         expr: &'tcx Expr<'tcx>,
-    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>, &'tcx Expr<'tcx>)> {
+    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>, Option<&'tcx Expr<'tcx>>)> {
         let E::Unary(UnOp::Deref, call) = expr.kind else {
             return None;
         };
-        let E::MethodCall(or_seg, entry_call, [default], _) = call.kind else {
+        let E::MethodCall(or_seg, entry_call, args, _) = call.kind else {
             return None;
         };
-        if or_seg.ident.as_str() != "or_insert" {
-            return None;
-        }
+        let default = match (or_seg.ident.as_str(), args) {
+            ("or_insert", [value]) => Some(value),
+            ("or_default", []) => None,
+            _ => return None,
+        };
         let E::MethodCall(entry_seg, map_receiver, [key], _) = entry_call.kind else {
             return None;
         };
         if entry_seg.ident.as_str() != "entry" {
             return None;
         }
-        for (hir_id, segment) in [(call.hir_id, or_seg), (entry_call.hir_id, entry_seg)] {
-            let _ = segment;
+        for hir_id in [call.hir_id, entry_call.hir_id] {
             let Some(id) = self.check.type_dependent_def_id(hir_id) else {
                 return None;
             };
@@ -2368,7 +2367,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
         }
         let map_ty = self.check.expr_ty(map_receiver).peel_refs();
-        if !self.program.types.concrete_hash_map(map_ty) && !self.program.types.tree_map(map_ty) {
+        if !self.program.types.hash_map(map_ty) && !self.program.types.tree_map(map_ty) {
             return None;
         }
         Some((map_receiver, key, default))
@@ -13406,14 +13405,26 @@ let {pair} = {value}[{at}].clone()
                 if self.box_write_place(x) {
                     return Err("mutable Box dereference".into());
                 }
-                if let Some((map_receiver, key, default)) = self.entry_or_insert_place(x) {
+                if let Some((map_receiver, key, default)) = self.entry_mutation_place(x) {
                     let value_ty = self.check.expr_ty(x);
                     let key_ty = self.check.expr_ty(key).peel_refs();
+                    let map_ty = self.check.expr_ty(map_receiver).peel_refs();
+                    let hash_map = self.program.types.hash_map(map_ty);
+                    let abstract_key = hash_map && matches!(key_ty.kind(), ty::Param(_));
+                    if abstract_key {
+                        if self.check.expr_ty(key) != key_ty {
+                            return Err("entry mutation key".into());
+                        }
+                        self.require_hash_bounds(key_ty)?;
+                    } else if hash_map && !self.program.types.concrete_hash_map(map_ty) {
+                        return Err("entry mutation key".into());
+                    }
                     let overloaded = self.check.type_dependent_def_id(e.hir_id).is_some();
                     if overloaded
                         || !value_ty.is_numeric()
+                        || wide_int(value_ty)
                         || !self.program.types.is_copy(value_ty)
-                        || !self.program.types.is_copy(key_ty)
+                        || (!abstract_key && !self.program.types.is_copy(key_ty))
                     {
                         return Err("entry mutation shape".into());
                     }
@@ -13427,7 +13438,6 @@ let {pair} = {value}[{at}].clone()
                     let rhs = self.unique_local(format!("baEntryOperand{n}"));
                     let k = self.unique_local(format!("baEntryKey{n}"));
                     let d = self.unique_local(format!("baEntryDefault{n}"));
-                    let cur = self.unique_local(format!("baEntryCurrent{n}"));
                     let vt = self.ty(value_ty)?;
                     let kt = self.ty(key_ty)?;
                     // Rust evaluates the right side first, then the receiver
@@ -13436,11 +13446,27 @@ let {pair} = {value}[{at}].clone()
                     let Some(map) = self.exclusive_place(map_receiver, &mut lines)? else {
                         return Err("entry mutation receiver".into());
                     };
-                    lines.push(format!("let {k}: {kt} = {}", self.expr(key)?));
-                    lines.push(format!("let {d}: {vt} = {}", self.expr(default)?));
+                    let operand = if abstract_key {
+                        self.direct_value(key)?
+                    } else {
+                        self.expr(key)?
+                    };
+                    lines.push(format!("let {k}: {kt} = {operand}"));
+                    let init = match default {
+                        Some(value) => self.expr(value)?,
+                        None => scalar_default(value_ty).ok_or("entry scalar default")?.to_owned(),
+                    };
+                    lines.push(format!("let {d}: {vt} = {init}"));
                     let plain = &op.node.as_str()[..op.node.as_str().len() - 1];
-                    let map_ty = self.check.expr_ty(map_receiver).peel_refs();
-                    if self.program.types.tree_map(map_ty) {
+                    if hash_map {
+                        // ensure consumes the key once, preserves a resident key and
+                        // installs the default before the arithmetic can panic.
+                        let at = self.unique_local(format!("baEntryAt{n}"));
+                        let values = self.unique_local(format!("baEntryValues{n}"));
+                        lines.push(format!("let {at}: u64 = {map}.ensure(move {k}, {d})"));
+                        lines.push(format!("let {values}: [{vt}] = {map}.values_view_mut()"));
+                        lines.push(format!("{values}[{at}] = {values}[{at}] {plain} {rhs}"));
+                    } else {
                         if !self.blood_ordered(key_ty) || wide_int(key_ty) {
                             return Err("entry mutation key".into());
                         }
@@ -13455,11 +13481,9 @@ let {pair} = {value}[{at}].clone()
     match (try {map}.insert({at}, ({k}, {d}))) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}
 }}"
                         ));
+                        let cur = self.unique_local(format!("baEntryCurrent{n}"));
                         lines.push(format!("let {cur}: {vt} = {map}[{at}].1"));
                         lines.push(format!("{map}[{at}] = ({k}, {cur} {plain} {rhs})"));
-                    } else {
-                        lines.push(format!("let {cur}: {vt} = ({map}.lookup({k})).unwrap_or({d})"));
-                        lines.push(format!("{map}.insert({k}, {cur} {plain} {rhs})"));
                     }
                     lines.push("()".into());
                     return Ok(block(&lines));

@@ -18708,6 +18708,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some((map_receiver, key)))
     }
 
+    pub(super) fn require_hash_bounds(&mut self, key: Ty<'tcx>) -> Result<(), String> {
+        let args = self.tcx.mk_args(&[key.into()]);
+        for (trait_name, bound) in [(sym::Hash, "std.Hash"), (sym::Eq, "std.Eq")] {
+            let tr = self.tcx.get_diagnostic_item(trait_name).ok_or("hash key trait")?;
+            if !self.trait_bound_proven(tr, key) {
+                return Err("hash key bound".into());
+            }
+            self.method_witnesses.push((rustc_span::Symbol::intern(bound), args));
+        }
+        Ok(())
+    }
+
     fn hash_operation(
         &mut self,
         receiver: &'tcx Expr<'tcx>,
@@ -18731,14 +18743,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("hash lookup key".into());
             }
-            let storage = self.tcx.mk_args(&[key_type.into()]);
-            for (trait_name, bound) in [(sym::Hash, "std.Hash"), (sym::Eq, "std.Eq")] {
-                let tr = self.tcx.get_diagnostic_item(trait_name).ok_or("hash key trait")?;
-                if !self.trait_bound_proven(tr, key_type) {
-                    return Err("hash key bound".into());
-                }
-                self.method_witnesses.push((rustc_span::Symbol::intern(bound), storage));
-            }
+            self.require_hash_bounds(key_type)?;
         } else if !abstract_key && (!types.hash_key(key_type) || !types.cloneable_data(key_type)) {
             return Err("hash container key".into());
         }
