@@ -1995,6 +1995,23 @@ impl<'tcx> Types<'tcx> {
         })
     }
 
+    // A type whose references are all shared borrows of immutable
+    // snapshot-cloneable data is owned inside the value representation:
+    // the snapshot copy preserves every observable read, exactly as for
+    // text. Mutable references and non-cloneable pointees stay borrowed.
+    pub fn snapshot_owned(&self, ty: Ty<'tcx>) -> bool {
+        if self.owned_text(ty) {
+            return true;
+        }
+        ty.walk()
+            .filter_map(|arg| arg.as_type())
+            .all(|t| match t.kind() {
+                ty::Ref(_, inner, hir::Mutability::Not) => self.snapshot_cloneable_data(*inner),
+                ty::Ref(..) => false,
+                _ => true,
+            })
+    }
+
     // Values whose only references are text, which Blood stores as owned copies.
     pub fn owned_text(&self, ty: Ty<'tcx>) -> bool {
         if self.format_arguments(ty) || self.panic_location(ty) {
@@ -2796,9 +2813,13 @@ impl<'tcx> Types<'tcx> {
                         }
                         // Blood `str` denotes immutable text data rather than
                         // a loan. Copying it is therefore the same snapshot
-                        // semantics used for a shared reference. Slices are
-                        // views in Blood and remain rejected here.
-                        let unsized_snapshot = arg.is_str() && self.cloneable_data(arg);
+                        // semantics used for a shared reference. An unsized
+                        // slice of cloneable data can only exist behind a
+                        // reference in Rust, so its occurrences are always
+                        // snapshot copies as well; render it owned.
+                        let unsized_snapshot = (arg.is_str() && self.cloneable_data(arg))
+                            || (matches!(arg.kind(), ty::Slice(inner)
+                                    if self.snapshot_cloneable_data(*inner)));
                         if (regionful || unsized_borrow)
                             && !unsized_snapshot
                             && !(self.cloneable_data(arg)

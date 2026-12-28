@@ -10950,7 +10950,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("Result combinator receiver".into());
         };
         let types = &self.program.types;
-        if [ty, output].into_iter().any(|t| types.borrowed(t) && !types.owned_text(t)) {
+        if [ty, output]
+            .into_iter()
+            .any(|t| types.borrowed(t) && !types.snapshot_owned(t))
+        {
             return Err("borrowed Result combinator".into());
         }
         // The subject is consumed exactly once and every payload is moved into
