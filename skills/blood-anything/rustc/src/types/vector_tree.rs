@@ -45,7 +45,7 @@ impl<'tcx> Types<'tcx> {
         (!def.has_dtor(tcx) && def.non_enum_variant().ctor.is_none()).then_some(def)
     }
 
-    fn private_tree_node(&self, def: ty::AdtDef<'tcx>) -> bool {
+    pub(crate) fn private_tree_node(&self, def: ty::AdtDef<'tcx>) -> bool {
         !self.tcx.visibility(def.did()).is_public()
             && def
                 .non_enum_variant()

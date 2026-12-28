@@ -322,6 +322,60 @@ pub fn lookup<T: Ord>(index: &Index<T>, value: &T) -> bool {
 pub fn inner(t: &Index<i32>, x: i32) -> bool { lookup(t, &x) }
 pub fn outer(t: &Index<i32>, x: i32) -> bool { inner(t, x) }
 
+struct Walk<'a, T> { pending: Vec<&'a Node<T>> }
+
+fn start<T>(index: &Index<T>, cap: usize) -> Walk<'_, T> {
+    let mut path = Walk { pending: Vec::with_capacity(cap) };
+    let mut cursor = &index.top;
+    while let Some(node) = cursor {
+        path.pending.push(node.as_ref());
+        cursor = &node.after;
+    }
+    path
+}
+
+fn step<'a, T>(path: &mut Walk<'a, T>) -> Option<&'a Node<T>> {
+    if let Some(node) = path.pending.pop() {
+        let mut cursor = &node.before;
+        while let Some(branch) = cursor {
+            path.pending.push(branch.as_ref());
+            cursor = &branch.after;
+        }
+        Some(node)
+    } else {
+        None
+    }
+}
+
+fn advance<'a, T>(path: &mut Walk<'a, T>) -> Option<&'a T> {
+    match step(path) {
+        Some(node) => Some(&node.key),
+        None => None,
+    }
+}
+
+fn inner_step<'a>(path: &mut Walk<'a, i32>) -> Option<&'a i32> { advance(path) }
+fn outer_step<'a>(path: &mut Walk<'a, i32>) -> Option<&'a i32> { inner_step(path) }
+fn bad_alias<'a>(path: &mut Walk<'a, i32>) -> Option<&'a Node<i32>> {
+    if let Some(node) = path.pending.pop() {
+        let alias = node;
+        Some(alias)
+    } else { None }
+}
+fn bad_capture<'a>(path: &mut Walk<'a, i32>) -> Option<&'a Node<i32>> {
+    if let Some(node) = path.pending.pop() {
+        let capture = || Some(node);
+        capture()
+    } else { None }
+}
+fn bad_payload<'a>(path: &mut Walk<'a, i32>) -> Option<&'a i32> {
+    if let Some(node) = path.pending.pop() { Some(&node.key) } else { None }
+}
+fn bad_stack<'a>(stack: &mut Vec<&'a Node<i32>>) -> Option<&'a Node<i32>> {
+    if let Some(node) = stack.pop() { Some(node) } else { None }
+}
+fn bad_item(index: &Index<String>) -> Walk<'_, String> { start(index, 2) }
+
 pub fn other(tree: &Index<i32>, second: &Index<i32>) -> bool {
     let mut cursor = &tree.top;
     if let Some(node) = cursor {
@@ -378,8 +432,12 @@ pub fn noncopy(index: &Index<String>, x: &String) -> bool { lookup(index, x) }
             self.translate(source, port)
             report = json.loads((port / "translation.json").read_text())
             blocked = {f["name"] for f in report["functions"] if f["todo"]}
-            self.assertEqual(blocked, {"other", "borrow_key", "mutate", "alias", "capture", "noncopy"})
-            self.assertIn("lookup__i32", {i["name"] for i in report["instances"] if not i["todo"]})
+            self.assertEqual(blocked, {
+                "other", "borrow_key", "mutate", "alias", "capture", "noncopy",
+                "bad_alias", "bad_capture", "bad_payload", "bad_stack", "bad_item",
+            })
+            instances = {i["name"] for i in report["instances"] if not i["todo"]}
+            self.assertLessEqual({"lookup__i32", "advance__i32", "step__i32"}, instances)
 
             source.write_text(source.read_text() + """
 fn main() {
@@ -389,6 +447,11 @@ fn main() {
         before: Some(Box::new(Node { key: 1, id: 2, before: None, after: leaf(3, 5) })),
         after: leaf(8, 9),
     })) };
+    let mut path = start(&tree, 1);
+    while let Some(node) = step(&mut path) {
+        println!("step {} {} {}", node.key, node.id, path.pending.len());
+    }
+    assert!(outer_step(&mut path).is_none());
     for key in -1..10 {
         println!("{} {}", key, outer(&tree, key));
     }
@@ -405,11 +468,34 @@ test "search leaves both subtrees and metadata intact" {
     let saved = rows.clone()
     let tree = Index<i32> { top: baOpenBranch<i32>(mut rows) }
     let empty = Index<i32> { top: .None }
-    assert !lookup<i32>(empty, 0)"""]
+    assert !lookup<i32>(empty, 0)
+    let nil = start<i32>(empty, 0)
+    assert step<i32>(mut nil).is_none()"""]
+            steps = []
             for line in subprocess.check_output([oracle], text=True).splitlines():
+                if line.startswith("step "):
+                    steps.append(line.split()[1:])
+                    continue
                 key, found = line.split()
                 for function in ("lookup<i32>", "lookup__i32", "inner", "outer"):
                     lines.append(f"    assert {function}(tree, {key}i32) == {found}")
+            self.assertEqual(len(steps), 4)
+            for i, function in enumerate((
+                "step<i32>", "step__i32", "advance<i32>", "advance__i32", "inner_step", "outer_step"
+            )):
+                lines.append(f"    let path{i} = start<i32>(tree, 1)")
+                call = f"{function}(mut path{i})"
+                for key, metadata, size in steps:
+                    if function.startswith("step"):
+                        lines.extend([
+                            f"    if {call} is .Some(n) {{",
+                            f"        assert n.key == {key}i32 && n.id == {metadata}u64",
+                            "    } else { assert false }",
+                        ])
+                    else:
+                        lines.append(f"    assert {call} == Option<i32>.Some({key}i32)")
+                    lines.append(f"    assert path{i}.pending.len() == {size}u64")
+                lines.extend([f"    assert {call}.is_none()"] * 2)
             lines.extend(["    assert baPackBranch<i32>(move tree.top) == saved", "}"])
             test = port / "lookup_test.blood"
             test.write_text("\n".join(lines) + "\n")

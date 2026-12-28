@@ -8095,6 +8095,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let ty::Adt(def, types) = self.check.expr_ty(e).kind()
             && tcx.is_diagnostic_item(sym::Vec, def.did())
         {
+            if let Some(node) = self.branch_stack(e) {
+                self.require_tree_snapshot(node, true)?;
+                let element = self.ty(node)?;
+                // Rust reserves space for pointers, even though the Blood
+                // stack stores each snapshot by value.
+                let pointer = tcx.data_layout.pointer_size();
+                let max = ((1u64 << (pointer.bits() - 1)) - 1) / pointer.bytes();
+                let capacity = self.unique_local(format!("baCapacity{}", e.hir_id.local_id.as_u32()));
+                return Ok(block(&[
+                    format!("let {capacity}: u64 = {}", self.expr(count)?),
+                    format!("assert {capacity} <= {max}u64"),
+                    format!("Vec.with_capacity<{element}>({capacity})"),
+                ]));
+            }
             if self.program.types.recursive_generic(types.type_at(0)) {
                 return Err("recursive generic vector capacity".into());
             }
@@ -16706,6 +16720,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.trait_of_assoc(id).is_none()
             && let [item] = args
         {
+            if let Some(source) = self.branch_push_source(e) {
+                let mut setup = Vec::new();
+                let place = self.exclusive_place(receiver, &mut setup)?.ok_or("branch stack place")?;
+                let value = self.expr(source)?;
+                setup.push(format!("{place}.push(({value}).get().clone())"));
+                return Ok(block(&setup));
+            }
             if let Some((map, key)) = self.tree_entry_map_place(receiver)? {
                 return self.edit_tree_entry(receiver, map, key, args);
             }
@@ -17244,7 +17265,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             let target = self.check.expr_ty(e);
             // A Vec<&str> stores owned copies of immutable text in Blood.
             // Popping transfers that copy into the Option.
-            if self.program.types.borrowed(target) && !self.shared_text_vec(ty) {
+            if let Some(node) = self.branch_pop(e) {
+                self.require_tree_snapshot(node, true)?;
+            } else if self.program.types.borrowed(target) && !self.shared_text_vec(ty) {
                 return Err("pop of a borrowed element".into());
             }
             lines.push(format!("(try {place}.pop()).ok()"));
