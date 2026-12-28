@@ -7191,12 +7191,10 @@ fn synthesized_blanket_into_iterators<'tcx>(
     into_iterator: DefId,
     operations: &BTreeMap<String, Operation<'tcx>>,
 ) -> Vec<String> {
-    if operations.len() != 2
-        || !operations.values().any(|operation| {
-            tcx.trait_of_assoc(operation.method) == Some(into_iterator)
-                && tcx.item_name(operation.method).as_str() == "into_iter"
-        })
-        || !operations.values().any(|operation| operation.name == "into_iter_next")
+    if !operations.values().any(|operation| {
+        tcx.trait_of_assoc(operation.method) == Some(into_iterator)
+            && tcx.item_name(operation.method).as_str() == "into_iter"
+    }) || !operations.values().any(|operation| operation.name == "into_iter_next")
     {
         return Vec::new();
     }
@@ -7288,24 +7286,21 @@ fn synthesized_blanket_into_iterators<'tcx>(
         let mut methods = Vec::new();
         let mut supported = true;
         for operation in operations.values() {
-            let Some(inputs) = operation_input_parts(&operation.declaration) else {
-                supported = false;
-                break;
-            };
-            if inputs.len() != 1 {
-                supported = false;
-                break;
-            }
-            let input = replace_type_tokens(&inputs[0].1, &replacements);
             let result = replace_type_tokens(&operation.result, &replacements);
-            if input != implementor {
-                supported = false;
-                break;
-            }
-            let mode = inputs[0].0;
             if tcx.trait_of_assoc(operation.method) == Some(into_iterator)
                 && tcx.item_name(operation.method).as_str() == "into_iter"
             {
+                let Some(inputs) = operation_input_parts(&operation.declaration) else {
+                    supported = false;
+                    break;
+                };
+                if inputs.len() != 1
+                    || replace_type_tokens(&inputs[0].1, &replacements) != implementor
+                {
+                    supported = false;
+                    break;
+                }
+                let mode = inputs[0].0;
                 if result != implementor {
                     supported = false;
                     break;
@@ -7315,6 +7310,17 @@ fn synthesized_blanket_into_iterators<'tcx>(
                     operation.name
                 ));
             } else if operation.name == "into_iter_next" {
+                let Some(inputs) = operation_input_parts(&operation.declaration) else {
+                    supported = false;
+                    break;
+                };
+                if inputs.len() != 1
+                    || replace_type_tokens(&inputs[0].1, &replacements) != implementor
+                {
+                    supported = false;
+                    break;
+                }
+                let mode = inputs[0].0;
                 if result != format!("Option<{item}>") {
                     supported = false;
                     break;
@@ -7322,6 +7328,78 @@ fn synthesized_blanket_into_iterators<'tcx>(
                 methods.push(format!(
                     "fn {}({mode}arg0: {implementor}) -> {result} {{ {next_name}(mut arg0) }}",
                     operation.name
+                ));
+            } else if tcx.trait_of_assoc(operation.method) == Some(iterator_trait)
+                && tcx.item_name(operation.method).as_str() == "fold"
+                && operation.name.starts_with("into_iter_fold")
+            {
+                // The blanket IntoIterator drives the default Iterator::fold
+                // of the underlying iterator: a left-to-right next loop that
+                // applies the callback exactly once per remaining item.
+                let Some(named) = operation_input_parts_named(&operation.declaration) else {
+                    supported = false;
+                    break;
+                };
+                if named.len() != operation.arg_count || named.len() != 3 {
+                    supported = false;
+                    break;
+                }
+                let substituted: Vec<(&'static str, String, String)> = named
+                    .iter()
+                    .map(|(mode, name, ty)| {
+                        (*mode, name.clone(), replace_type_tokens(ty, &replacements))
+                    })
+                    .collect();
+                if substituted[0].2 != implementor || substituted[0].1 != "arg0" {
+                    supported = false;
+                    break;
+                }
+                let accumulator_ty = substituted[1].2.clone();
+                if result != accumulator_ty {
+                    supported = false;
+                    break;
+                }
+                let Some((callback_inputs, callback_result)) =
+                    function_type_parts(&substituted[2].2)
+                else {
+                    supported = false;
+                    break;
+                };
+                if callback_inputs.len() != 2
+                    || callback_result != accumulator_ty
+                    || callback_inputs[0].1 != accumulator_ty
+                    || callback_inputs[1].1 != item
+                {
+                    supported = false;
+                    break;
+                }
+                let acc_mode = &callback_inputs[0].0;
+                let item_mode = &callback_inputs[1].0;
+                let params = substituted
+                    .iter()
+                    .map(|(mode, name, ty)| format!("{mode}{name}: {ty}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let body = [
+                    "let baInput = arg0".to_owned(),
+                    format!("let baAcc: {accumulator_ty} = arg1"),
+                    format!(
+                        "loop {{
+    match {next_name}(mut baInput) {{
+        .Some(baItem) => {{ baAcc = arg2({acc_mode}baAcc, {item_mode}baItem) }},
+        .None => break
+    }}
+}}"
+                    ),
+                    "baAcc".into(),
+                ];
+                methods.push(format!(
+                    "fn {}({params}) -> {result} {{
+    {}
+}}",
+                    operation.name,
+                    body.join("
+    ")
                 ));
             } else {
                 supported = false;

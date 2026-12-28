@@ -385,8 +385,14 @@ fn representable_method_ty<'tcx>(
     trait_args: &[Ty<'tcx>],
     ty: Ty<'tcx>,
     nested: bool,
+    projection_param: &dyn Fn(ty::ParamTy) -> bool,
 ) -> bool {
     let ty = ty.peel_refs();
+    if let ty::Param(param) = ty.kind()
+        && projection_param(*param)
+    {
+        return true;
+    }
     if !ty.has_non_region_param()
         || (!nested && implementor.is_some_and(|implementor| ty == implementor))
         || projection_outer_type.is_some_and(|outer| ty == outer)
@@ -413,6 +419,7 @@ fn representable_method_ty<'tcx>(
             trait_args,
             inner,
             true,
+            projection_param,
         )
     };
     match ty.kind() {
@@ -890,8 +897,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                         ty::Param(param) if param.name == rustc_span::kw::SelfUpper
                     )
             });
+        let owner_is_into_iterator =
+            self.tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, owner);
         if symbolic_associations
-            && iterator_related_trait(self.tcx, owner)
+            && (iterator_related_trait(self.tcx, owner) || owner_is_into_iterator)
             && has_self_projection
             && let Ok(mapped) = self
                 .program
@@ -2814,6 +2823,60 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         let site = site_override.unwrap_or_else(|| self.check.node_args(e.hir_id));
         let tcx = self.tcx;
+        // Method-level type arguments instantiated with a caller parameter
+        // exactly equal to one of the implementor's associated projections
+        // are written through that projection, so the witness operation can
+        // name them in trait scope (e.g. a fold accumulator holding the
+        // iterator item). rustc normalization performs the equality proof.
+        let mut replacements: Vec<(u32, Ty<'tcx>)> = Vec::new();
+        if tr.is_local() || tcx.def_kind(tr) == hir::def::DefKind::Trait {
+            let receiver = site.iter().find_map(|arg| arg.as_type()).map(|ty| ty.peel_refs());
+            if let Some(receiver) = receiver
+                && matches!(receiver.kind(), ty::Param(_) | ty::Alias(..))
+            {
+                let env = ty::TypingEnv::post_analysis(tcx, self.id);
+                let mut candidates: Vec<Ty<'tcx>> = Vec::new();
+                // Prefer the shallow projection over the implementor's own
+                // projection base: for a receiver `<I as IntoIterator>::IntoIter`
+                // the item form `<I as IntoIterator>::Item` is what the witness
+                // scope names, while the nested Iterator::Item-of-IntoIter form
+                // cannot be rendered there.
+                if let ty::Alias(_, outer) = receiver.kind()
+                    && let ty::AliasTyKind::Projection { def_id: outer_assoc } = outer.kind
+                    && matches!(outer.args.type_at(0).kind(), ty::Param(_))
+                {
+                    let outer_owner = tcx.parent(outer_assoc);
+                    if tcx.def_kind(outer_owner) == hir::def::DefKind::Trait {
+                        for assoc in crate::types::associated_types(tcx, outer_owner) {
+                            candidates.push(Ty::new_projection(
+                                tcx,
+                                ty::IsRigid::No,
+                                assoc,
+                                tcx.mk_args(&[outer.args.type_at(0).into()]),
+                            ));
+                        }
+                    }
+                }
+                for assoc in crate::types::associated_types(tcx, tr) {
+                    candidates.push(Ty::new_projection(
+                        tcx,
+                        ty::IsRigid::No,
+                        assoc,
+                        tcx.mk_args(&[receiver.into()]),
+                    ));
+                }
+                for projected in candidates {
+                    if let Ok(normal) =
+                        tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(projected))
+                        && let ty::Param(param) = normal.kind()
+                        && !replacements.iter().any(|(index, _)| *index == param.index)
+                    {
+                        replacements.push((param.index, projected));
+                    }
+                }
+            }
+        }
+
         // The receiver itself can be an anonymous projection when calls
         // are chained. Check it before deriving witness parameter names.
         if site.types().any(|arg| crate::types::contains_opaque_trait_return(tcx, arg)) {
@@ -3207,6 +3270,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             Vec::new()
         };
+        // A caller type parameter exactly equal to an associated projection
+        // of the implementor is representable through that projection: rustc
+        // normalizes the projection to the parameter only when the caller's
+        // own bounds bind them equal, so the witness may name either form.
+        let caller_id = self.id;
+        let projection_param = move |param: ty::ParamTy| {
+            let Some(receiver) = implementor else {
+                return false;
+            };
+            if receiver.has_non_region_param() && !matches!(receiver.kind(), ty::Param(_) | ty::Alias(..)) {
+                return false;
+            }
+            let env = ty::TypingEnv::post_analysis(tcx, caller_id);
+            crate::types::associated_types(tcx, owner).iter().any(|assoc| {
+                let projected = Ty::new_projection(tcx, ty::IsRigid::No, *assoc, tcx.mk_args(&[receiver.into()]));
+                tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(projected))
+                    .is_ok_and(|normal| matches!(normal.kind(), ty::Param(p) if p.index == param.index))
+            })
+        };
         let representable_method_arg = |ty: Ty<'tcx>| {
             representable_method_ty(
                 tcx,
@@ -3217,7 +3299,44 @@ impl<'tcx> Lower<'_, 'tcx> {
                 &trait_args,
                 ty,
                 false,
+                &projection_param,
             )
+        };
+        // Render types through the rustc-proven projection form: a parameter
+        // exactly equal to one of the implementor's associated projections
+        // is written as that projection so the witness scope can name it.
+        let fold_projection_params = |ty: Ty<'tcx>| {
+            if replacements.is_empty() {
+                return ty;
+            }
+            let mut folder = ty::BottomUpFolder {
+                tcx,
+                ty_op: |inner: Ty<'tcx>| {
+                    if let ty::Param(param) = inner.kind()
+                        && let Some((_, projected)) =
+                            replacements.iter().find(|(index, _)| *index == param.index)
+                    {
+                        // The witness scope names the implementor Self: root
+                        // the projection there. This type is only used to
+                        // render the operation, where that is the same type.
+                        if let ty::Alias(_, alias) = projected.kind()
+                            && let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
+                        {
+                            let args = tcx.mk_args_from_iter(alias.args.iter().enumerate().map(
+                                |(index, arg)| {
+                                    if index == 0 { tcx.types.self_param.into() } else { arg }
+                                },
+                            ));
+                            return Ty::new_projection_from_args(tcx, ty::IsRigid::No, assoc, args);
+                        }
+                        return *projected;
+                    }
+                    inner
+                },
+                lt_op: |region| region,
+                ct_op: |constant| constant,
+            };
+            ty.fold_with(&mut folder)
         };
         let contains_projected_context = |ty: Ty<'tcx>| {
             ty.walk().filter_map(|arg| arg.as_type()).any(|part| {
@@ -3357,6 +3476,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Ok(call);
             }
+
             return Err("generic trait operation".into());
         }
         if sig.inputs().len() != args.len() + usize::from(payload.is_some()) {
@@ -3713,9 +3833,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && representable_method_arg(ty)
                 && !contains_projected_context(ty)
             {
+                let rendered = fold_projection_params(ty);
                 self.program
                     .types
-                    .in_trait(tr, |types| types.signature_type(ty))?
+                    .in_trait(tr, |types| types.signature_type(rendered))?
             } else if ty.has_non_region_param() {
                 self.projected_operation_type(owner, implementor, ty, true, &mut nested)
                     .map_err(|_| "generic trait operation argument".to_string())?
@@ -3929,9 +4050,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && representable_method_arg(ty)
                 && !contains_projected_context(ty)
             {
+                let rendered = fold_projection_params(ty);
                 self.program
                     .types
-                    .in_trait(tr, |types| types.signature_type(ty))
+                    .in_trait(tr, |types| types.signature_type(rendered))
             } else if ty.has_non_region_param() {
                 self.projected_operation_type(
                     owner,
