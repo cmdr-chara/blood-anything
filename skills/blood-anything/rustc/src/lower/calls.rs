@@ -16574,6 +16574,62 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.inherent_slice_method(id, &[name])
         {
             let mut lines = Vec::new();
+            let source_ty = self.check.expr_ty(source).peel_refs();
+            let elem = match source_ty.kind() {
+                ty::Slice(elem) => *elem,
+                ty::Array(elem, _) => *elem,
+                _ => return Err("copy_from_slice source".into()),
+            };
+            if name == "copy_from_slice"
+                && let Some((view, start, end)) =
+                    self.mutable_array_chunk_range(receiver, &mut lines)?
+            {
+                // A slice of fixed arrays is contiguous runs of their scalar
+                // elements. Copy each run explicitly through the flat backing;
+                // arrays are only accepted when their element copies bitwise.
+                let ty::Array(inner, width) = elem.kind() else {
+                    return Err("copy_from_slice array chunks".into());
+                };
+                if width.try_to_target_usize(tcx) != Some(view.width) {
+                    return Err("copy_from_slice array chunk width".into());
+                }
+                if !((inner.is_numeric() && !wide_int(*inner)) || inner.is_bool() || inner.is_char()) {
+                    return Err("copy_from_slice array chunk element".into());
+                }
+                let mut source_expr = source;
+                while let E::Use(inner, _) | E::DropTemps(inner) | E::AddrOf(_, _, inner) =
+                    source_expr.kind
+                {
+                    source_expr = inner;
+                }
+                if let E::Index(base, index, _) = source_expr.kind
+                    && self.range_full(index)
+                {
+                    source_expr = base;
+                }
+                let suffix = e.hir_id.local_id.as_u32();
+                let src = self.unique_local(format!("baCopyChunkSrc{suffix}"));
+                let at = self.unique_local(format!("baCopyChunkAt{suffix}"));
+                lines.push(format!("let {src} = {}", self.expr(source_expr)?));
+                lines.push(format!("assert {src}.len() == ({end} - {start})"));
+                lines.push(format!("let {at}: u64 = 0"));
+                let mut copies = Vec::new();
+                for part in 0..view.width {
+                    let position = if part == 0 {
+                        format!("({start} + {at}) * {}", view.width)
+                    } else {
+                        format!("({start} + {at}) * {} + {part}", view.width)
+                    };
+                    copies.push(format!(
+                        "{}[{position}] = {src}[{at}][{part}].clone()",
+                        view.source
+                    ));
+                }
+                copies.push(format!("{at} = {at} + 1"));
+                lines.push(format!("while {at} < {src}.len() {}", block(&copies)));
+                lines.push("()".into());
+                return Ok(block(&lines));
+            }
             // A subslice destination evaluates its bounds and panics before
             // the source argument, so the destination is resolved first.
             let alias_subslice = self
@@ -16595,12 +16651,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             let suffix = e.hir_id.local_id.as_u32();
             let src = self.unique_local(format!("baCopySrc{suffix}"));
             let at = self.unique_local(format!("baCopyAt{suffix}"));
-            let source_ty = self.check.expr_ty(source).peel_refs();
-            let elem = match source_ty.kind() {
-                ty::Slice(elem) => *elem,
-                ty::Array(elem, _) => *elem,
-                _ => return Err("copy_from_slice source".into()),
-            };
             let mut source_root = source;
             loop {
                 match source_root.kind {
@@ -16809,11 +16859,49 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 _ => return Err("fill receiver".into()),
             };
+            let mut lines = Vec::new();
+            if let Some((view, start, end)) =
+                self.mutable_array_chunk_range(receiver, &mut lines)?
+            {
+                let ty::Array(inner, width) = elem.kind() else {
+                    return Err("fill array chunks".into());
+                };
+                if width.try_to_target_usize(tcx) != Some(view.width) {
+                    return Err("fill array chunk width".into());
+                }
+                if !((inner.is_numeric() && !wide_int(*inner)) || inner.is_bool() || inner.is_char()) {
+                    return Err("fill array chunk element".into());
+                }
+                let suffix = e.hir_id.local_id.as_u32();
+                let held = self.unique_local(format!("baFillChunkValue{suffix}"));
+                let at = self.unique_local(format!("baFillChunkAt{suffix}"));
+                lines.push(format!(
+                    "let {held}: {} = {}",
+                    self.ty(elem)?,
+                    self.expr(value)?
+                ));
+                lines.push(format!("let {at}: u64 = 0"));
+                let mut stores = Vec::new();
+                for part in 0..view.width {
+                    let position = if part == 0 {
+                        format!("({start} + {at}) * {}", view.width)
+                    } else {
+                        format!("({start} + {at}) * {} + {part}", view.width)
+                    };
+                    stores.push(format!(
+                        "{}[{position}] = {held}[{part}].clone()",
+                        view.source
+                    ));
+                }
+                stores.push(format!("{at} = {at} + 1"));
+                lines.push(format!("while {start} + {at} < {end} {}", block(&stores)));
+                lines.push("()".into());
+                return Ok(block(&lines));
+            }
             let scalar = elem.is_numeric() && !wide_int(elem) || elem.is_bool() || elem.is_char();
             if !scalar && !(self.trivial_clone(elem) && self.closed_copy(elem)) {
                 return Err("fill of a non-scalar element".into());
             }
-            let mut lines = Vec::new();
             let subslice = self.subslice_dest(receiver, &mut lines)?;
             let place = if subslice.is_none() {
                 match self.exclusive_place(receiver, &mut lines)? {

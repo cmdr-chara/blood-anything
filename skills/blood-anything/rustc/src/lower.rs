@@ -347,6 +347,7 @@ pub struct Lower<'a, 'tcx> {
     chunk_starts: HashMap<hir::HirId, String>,
     chunk_origins: HashMap<hir::HirId, slice_origin::ChunkOrigin<'tcx>>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
+    used_lazy_array_chunk_views: HashSet<hir::HirId>,
     chars_snapshots: HashSet<hir::HirId>,
     char_cursors: HashMap<hir::HirId, text::CharCursor>,
     text_splits: HashSet<hir::HirId>,
@@ -715,6 +716,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             chunk_starts: HashMap::new(),
             chunk_origins: HashMap::new(),
             lazy_iterators: HashMap::new(),
+            used_lazy_array_chunk_views: HashSet::new(),
             chars_snapshots: HashSet::new(),
             char_cursors: HashMap::new(),
             text_splits: HashSet::new(),
@@ -1588,8 +1590,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         index: &'tcx Expr<'tcx>,
         lines: &mut Vec<String>,
     ) -> Result<Option<(String, String)>, String> {
+        let len = format!("{base_place}.len()");
+        self.checked_edit_range_len(&len, index, lines)
+    }
+
+    fn checked_edit_range_len(
+        &mut self,
+        len: &str,
+        index: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<Option<(String, String)>, String> {
         if self.range_full(index) {
-            return Ok(Some(("0u64".into(), format!("{base_place}.len()"))));
+            return Ok(Some(("0u64".into(), len.to_owned())));
         }
         let n = index.hir_id.local_id.as_u32();
         let start = self.unique_local(format!("baDsStart{n}"));
@@ -1607,7 +1619,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             lines.push(format!("let {start}: u64 = {start_value}"));
             let end_value = self.expr(end_bound)?;
             lines.push(format!("let {end}: u64 = {end_value}"));
-            lines.push(format!("assert {end} < {base_place}.len()"));
+            lines.push(format!("assert {end} < {len}"));
             let exclusive_end = self.unique_local(format!("baDsEndExclusive{n}"));
             lines.push(format!("let {exclusive_end}: u64 = {end} + 1"));
             lines.push(format!("assert {start} <= {exclusive_end}"));
@@ -1666,13 +1678,48 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let end_expr = if have_end {
             end.clone()
         } else {
-            format!("{base_place}.len()")
+            len.to_owned()
         };
         if have_start {
             lines.push(format!("assert {start} <= {end_expr}"));
         }
-        lines.push(format!("assert {end_expr} <= {base_place}.len()"));
+        lines.push(format!("assert {end_expr} <= {len}"));
         Ok(Some((start_expr, end_expr)))
+    }
+
+    // A range of a fixed-width mutable chunked view is checked in logical
+    // chunk units. The backing remains flat; callers map each logical index
+    // to its contiguous scalar run themselves.
+    pub(super) fn mutable_array_chunk_range(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<Option<(MutableChunkedView, String, String)>, String> {
+        let mut target = expr;
+        while let E::AddrOf(_, _, inner) | E::DropTemps(inner) = target.kind {
+            target = inner;
+        }
+        let E::Index(base, index, _) = target.kind else {
+            return Ok(None);
+        };
+        let direct_range = matches!(index.kind, E::Struct(_, _, hir::StructTailExpr::None))
+            || matches!(index.kind, E::Call(fun, [_, _])
+                if matches!(*self.check.expr_ty(fun).kind(), ty::FnDef(id, _)
+                    if self.tcx.is_lang_item(id, crate::LangItem::RangeInclusiveNew)));
+        if !self.partial_range(index) || !direct_range {
+            return Ok(None);
+        }
+        let Some(view) = self.mutable_array_view(base) else {
+            return Ok(None);
+        };
+        if let Some(root) = self.place_root(base) {
+            self.used_lazy_array_chunk_views.insert(root);
+        }
+        let len = format!("({}).len() / {}", view.source, view.width);
+        let Some((start, end)) = self.checked_edit_range_len(&len, index, lines)? else {
+            return Err("mutable array chunk range".into());
+        };
+        Ok(Some((view, start, end)))
     }
 
     // Destructuring `as_chunks_mut::<N>()` makes two disjoint symbolic
@@ -10186,7 +10233,11 @@ let {pair} = {value}[{at}].clone()
                 lines.push(self.direct_value(tail)?);
             }
         }
-        if !self.lazy_iterators.is_empty() {
+        if self
+            .lazy_iterators
+            .keys()
+            .any(|key| !self.used_lazy_array_chunk_views.contains(key))
+        {
             return Err("unused lazy iterator".into());
         }
         Ok(block(&lines))
