@@ -294,5 +294,22 @@ class ParametricWitness(unittest.TestCase):
         self.assertIn("for ConcreteDeserializer", blood)
 
 
+    def test_static_region_obligation_refused(self):
+        # A 'static requirement on an impl parameter is a region obligation
+        # Blood cannot preserve anywhere: no witness, dispatch blocked.
+        source = BASE.replace(
+            "impl<E> Deserializer for I128Deserializer<E> {",
+            "impl<E: 'static> Deserializer for I128Deserializer<E> {",
+        ).replace(
+            "pub fn visit_i128<E>(value: u64) -> Result<Value, E>\nwhere\n    E: std::fmt::Debug,",
+            "pub fn visit_i128<E>(value: u64) -> Result<Value, E>\nwhere\n    E: std::fmt::Debug + 'static,",
+        )
+        report, blood = self.translate(source)
+        self.assertNotIn("impl<E", blood.split("BaTrait_Deserializer")[0][-120:])
+        self.assertNotIn("impl<E> BaTrait_Deserializer<E> for I128Deserializer<E>", blood)
+        self.assertNotIn("impl<E: BaTrait", blood)
+
+
+
 if __name__ == "__main__":
     unittest.main()
