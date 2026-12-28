@@ -37,6 +37,49 @@ pub fn odd<T: Copy>(n: u32, tag: T) -> bool {
 }
 '''
 
+DEP_MUT = '''
+pub fn fill_first<T: Copy>(v: u8, tag: T) -> u8 {
+    let mut arr = [0u8; 58];
+    let buf: &mut [u8] = &mut arr;
+    buf[0] = v;
+    arr[0]
+}
+
+pub fn fill_len1<T: Copy>(v: u8, tag: T) -> u8 {
+    let mut arr = [0u8; 1];
+    let buf: &mut [u8] = &mut arr;
+    buf[0] = v;
+    arr[0]
+}
+
+pub fn fill_early<T: Copy>(v: u8, tag: T) -> u8 {
+    let mut arr = [0u8; 58];
+    if v == 0 {
+        return 255;
+    }
+    let buf: &mut [u8] = &mut arr;
+    buf[0] = v;
+    if v > 50 {
+        return arr[0];
+    }
+    arr[0]
+}
+'''
+
+APP_MUT = '''
+pub fn probe(x: u32) -> u32 {
+    gxdep::fill_first((x % 100) as u8, 0u8) as u32
+}
+
+pub fn probe_len1(x: u32) -> u32 {
+    gxdep::fill_len1((x % 100) as u8, 0u8) as u32
+}
+
+pub fn probe_early(x: u32) -> u32 {
+    gxdep::fill_early((x % 100) as u8, 0u8) as u32
+}
+'''
+
 APP_TWO_CALLERS = '''
 pub fn probe(x: u32) -> u32 {
     gxdep::generic_count(x % 8, 0u8)
@@ -72,7 +115,7 @@ pub fn probe<T: Copy>(x: u32, tag: T) -> u32 {
 '''
 
 
-def build_crates(root: Path, app_source: str) -> Path:
+def build_crates(root: Path, app_source: str, dep_source: str = DEP) -> Path:
     dep = root / "dep"
     app = root / "app"
     (dep / "src").mkdir(parents=True)
@@ -80,7 +123,7 @@ def build_crates(root: Path, app_source: str) -> Path:
     (dep / "Cargo.toml").write_text(
         '[package]\nname = "gxdep"\nversion = "0.1.0"\nedition = "2021"\n'
     )
-    (dep / "src/lib.rs").write_text(DEP)
+    (dep / "src/lib.rs").write_text(dep_source)
     (app / "Cargo.toml").write_text(
         '[package]\nname = "gxapp"\nversion = "0.1.0"\nedition = "2021"\n'
         "\n[dependencies]\ngxdep = { path = \"../dep\" }\n"
@@ -90,8 +133,8 @@ def build_crates(root: Path, app_source: str) -> Path:
 
 
 class ExternalInstance(unittest.TestCase):
-    def translate(self, root: Path, app_source: str):
-        manifest = build_crates(root, app_source)
+    def translate(self, root: Path, app_source: str, dep_source: str = DEP):
+        manifest = build_crates(root, app_source, dep_source)
         out = root / "out"
         subprocess.run(CLI + [str(manifest), str(out)], capture_output=True, timeout=280)
         data = json.loads((out / "translation.json").read_text())
@@ -159,6 +202,39 @@ class ExternalInstance(unittest.TestCase):
                 "    assert probe_parity(2u32) == 1u32\n"
                 "    assert probe_parity(7u32) == 0u32\n"
                 "    assert probe_parity(8u32) == 1u32\n"
+                "}\n"
+            )
+            run = subprocess.run(
+                ["blood", "test", "--engine", "native", "--json", "--db", str(out / "dbt"), str(test)],
+                capture_output=True,
+                timeout=240,
+                cwd=out,
+                env={"PATH": "/home/ubuntu/.local/ba-tools:/usr/bin:/bin", "BLOOD_NO_VERDICT_CACHE": "1"},
+            )
+            report = json.loads(run.stdout)
+            self.assertEqual(report.get("passed"), 1, run.stdout[:400])
+            self.assertEqual(report.get("failed"), 0)
+
+    def test_mutable_unsize_write_through_differential(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data, out = self.translate(Path(tmp), APP_MUT, DEP_MUT)
+            for f in data["functions"]:
+                self.assertIsNone(f.get("todo"), f.get("todo"))
+            port = (out / "port.blood").read_text()
+            # The write through the view decomposes to an indexed write on
+            # the owner array place.
+            self.assertIn("baMa0x3[baMa0x6] = baMa0x1", port)
+            test = out / "direct_test.blood"
+            test.write_text(
+                "namespace baport\n\n"
+                'test "mut_diff" {\n'
+                "    assert probe(42u32) == 42u32\n"
+                "    assert probe(123u32) == 23u32\n"
+                "    assert probe_len1(7u32) == 7u32\n"
+                "    assert probe_early(0u32) == 255u32\n"
+                "    assert probe_early(30u32) == 30u32\n"
+                "    assert probe_early(60u32) == 60u32\n"
+                "    assert probe_early(100u32) == 255u32\n"
                 "}\n"
             )
             run = subprocess.run(

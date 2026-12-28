@@ -1686,6 +1686,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 };
                 Ok(self.value(text, dest_ty))
             }
+            mir::Rvalue::Ref(_, mir::BorrowKind::Fake(..), place)
+            | mir::Rvalue::RawPtr(mir::RawPtrKind::FakeForPtrMetadata, place) => {
+                // Fake borrows exist only for the borrow checker around
+                // indexing and are never used in real computation. Keep the
+                // referent transparently so any accidental use degrades to
+                // a plain read instead of inventing data.
+                self.eval_place(*place, env)
+            }
             mir::Rvalue::Ref(_, mir::BorrowKind::Shared, place) => {
                 // Blood erases shared references. The erasure copies the
                 // referent in machine mode, where a variable can be read
@@ -2201,9 +2209,33 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         ty::adjustment::PointerCoercion::Unsize,
                         _,
                     ) => {
-                        let ty::Ref(_, target_inner, hir::Mutability::Not) = target.kind() else {
-                            return Err("mir mutable unsize".into());
-                        };
+        if let (
+            ty::Ref(_, target_slice, hir::Mutability::Mut),
+            ty::Ref(_, source_array, hir::Mutability::Mut),
+        ) = (target.kind(), operand.ty.kind())
+            && let (ty::Slice(element), ty::Array(source_element, len)) =
+                (target_slice.kind(), source_array.kind())
+            && element == source_element
+            && matches!(operand.shape, MirShape::MutablePlace)
+            && let Some(width) = crate::types::array_len(self.tcx(), *len)
+        {
+            // A mutable array-to-slice unsizing keeps the whole backing
+            // array as its provenance: writes decompose to indexed writes
+            // on the owner place, exactly like the view machinery.
+            let mut value = self.value(operand.text.clone(), target);
+            value.shape = MirShape::MutSliceAddress {
+                element: *element,
+                align: None,
+                projection: None,
+                start: "0u64".into(),
+                end: format!("{width}u64"),
+                setup: None,
+            };
+            return Ok(value);
+        }
+        let ty::Ref(_, target_inner, hir::Mutability::Not) = target.kind() else {
+            return Err("mir mutable unsize".into());
+        };
                         let ty::Ref(_, source_inner, hir::Mutability::Not) = operand.ty.kind() else {
                             return Err("mir unsize source".into());
                         };
