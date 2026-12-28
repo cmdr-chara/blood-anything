@@ -6828,17 +6828,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             let ty::Adt(def, output_args) = output.kind() else {
                 return Err("try_fold output".into());
             };
-            let result_output = if self.tcx.is_lang_item(def.did(), crate::LangItem::Option) {
-                false
-            } else if opaque_loop.is_some()
-                && self.tcx.is_diagnostic_item(sym::Result, def.did())
-            {
-                true
-            } else {
+            let option_output = self.tcx.is_lang_item(def.did(), crate::LangItem::Option);
+            let result_output = self.tcx.is_diagnostic_item(sym::Result, def.did());
+            let control_flow = def.is_enum() && def.variants().iter().any(|variant| {
+                self.tcx.is_lang_item(variant.def_id, crate::LangItem::ControlFlowContinue)
+            });
+            if !option_output && (opaque_loop.is_none() || !(result_output || control_flow)) {
                 return Err("try_fold output".into());
-            };
+            }
             let acc_ty = output_args.type_at(0);
-            if result_output {
+            if !option_output {
                 // The loop accumulator can carry the early residual only when
                 // both variants use the same value type.
                 if output_args.len() != 2
@@ -6904,7 +6903,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             // when the whole try_fold is the function result. On that path
             // closure None and function None are the same observable result.
             let body = self.tcx.hir_body_owned_by(self.id.expect_local());
-            if uses_try && result_output {
+            if uses_try && !option_output {
                 return Err("try_fold result question mark".into());
             }
             if uses_try && !tail_contains(body.value, e.hir_id) {
@@ -6926,16 +6925,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             let acc_blood = self.ty(acc_ty)?;
             let output_blood = self.ty(output)?;
             steps.push(format!("let {step}: {output_blood} = {lowered}"));
-            let step_match = if result_output {
-                format!(
-                    "match {step} {{ .Ok({value}) => {acc} = {value}, .Err({value}) => {{\n    {acc} = {value}\n    {failed} = true\n    break\n}} }}"
-                )
+            let (success, residual) = if control_flow {
+                (format!("Continue {{ field0: {value} }}"), format!("Break {{ field0: {value} }}"))
+            } else if result_output {
+                (format!("Ok({value})"), format!("Err({value})"))
             } else {
-                format!(
-                    "match {step} {{ .Some({value}) => {acc} = {value}, .None => {{\n    {failed} = true\n    break\n}} }}"
-                )
+                (format!("Some({value})"), "None".to_string())
             };
-            steps.push(step_match);
+            let mut stop = Vec::new();
+            if !option_output {
+                stop.push(format!("{acc} = {value}"));
+            }
+            stop.push(format!("{failed} = true"));
+            stop.push("break".into());
+            steps.push(format!(
+                "match {step} {{ .{success} => {acc} = {value}, .{residual} => {} }}",
+                block(&stop)
+            ));
             let initial = self.expr(init)?;
             if borrowed_snapshot {
                 // Shared accumulators are only navigation cursors in Rust. The
@@ -6954,7 +6960,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 setup.push(format!("for {binder} in {source} {}", block(&steps)));
             }
-            let final_line = if result_output {
+            let final_line = if control_flow {
+                format!("if {failed} {{ {output_blood}.Break {{ field0: {acc} }} }} else {{ {output_blood}.Continue {{ field0: {acc} }} }}")
+            } else if result_output {
                 format!("if {failed} {{ {output_blood}.Err({acc}) }} else {{ {output_blood}.Ok({acc}) }}")
             } else {
                 format!("if {failed} {{ {output_blood}.None }} else {{ {output_blood}.Some({acc}) }}")

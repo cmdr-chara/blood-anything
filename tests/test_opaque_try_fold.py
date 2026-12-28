@@ -83,6 +83,16 @@ pub fn drive<I: Iterator<Item=Option<u64>>>(it: &mut I) -> u64 {
     match value { Ok(n) => n, Err(n) => n + 200 }
 }
 pub fn drive_wheel(it: &mut OptWheel) -> u64 { drive(it) }
+
+pub fn flow<I: Iterator<Item=Option<u64>>>(it: &mut I) -> u64 {
+    use std::ops::ControlFlow::{Break, Continue};
+    let value = it.try_fold(7u64, |acc, x| match x {
+        Some(n) => Continue(acc + n),
+        None => Break(acc + 100),
+    });
+    match value { Continue(n) => n, Break(n) => n + 200 }
+}
+pub fn flow_wheel(it: &mut OptWheel) -> u64 { flow(it) }
 """
 
 ORACLE_TAIL = r"""
@@ -94,6 +104,9 @@ fn main() {
     for (end, none_at) in [(0, 0), (4, 0), (4, 2), (4, 4)] {
         let mut it = OptWheel { index: 0, end, none_at };
         let answer = drive_wheel(&mut it);
+        let mut other = OptWheel { index: 0, end, none_at };
+        assert_eq!(flow_wheel(&mut other), answer);
+        assert_eq!(other.index, it.index);
         println!("{end} {none_at} {answer} {}", it.index);
     }
 }
@@ -220,6 +233,18 @@ fn main() {
                 });
                 if consumed == 1 { it.next(); }
                 println!("take {end} {limit} {consumed} {}", it.fold(3, append));
+                let mut it = Opts { index: consumed, end, none_at: limit };
+                use itertools::FoldWhile::{Continue, Done};
+                #[allow(deprecated)]
+                let result = it.fold_while(3u64, |a, v| match v {
+                    Some(n) => Continue(a * 10 + n),
+                    None => Done(a + 100),
+                });
+                let (done, value) = match result {
+                    Continue(n) => (false, n),
+                    Done(n) => (true, n),
+                };
+                println!("flow {end} {limit} {consumed} {done} {value} {}", it.index);
             }
         }
     }
@@ -314,7 +339,10 @@ class OpaqueTryFold(unittest.TestCase):
         tests = [fold_cases("WS", "OptWheel", "WS_I__fold", results, callers=True)]
         for line in lines[4:]:
             end, stop, answer, position = line.split()
-            for method in ["drive<OptWheel>", "drive__OptWheel", "drive_wheel"]:
+            for method in [
+                "drive<OptWheel>", "drive__OptWheel", "drive_wheel",
+                "flow<OptWheel>", "flow__OptWheel", "flow_wheel",
+            ]:
                 tests.append(f"""
 test "{method} end {end} stop {stop}" {{
     let cursor = OptWheel {{ index: 0, end: {end}, none_at: {stop} }}
@@ -322,7 +350,7 @@ test "{method} end {end} stop {stop}" {{
     assert cursor.index == {position}u64
 }}
 """)
-        self.compare(self.translate(STANDALONE), "\n".join(tests), 16)
+        self.compare(self.translate(STANDALONE), "\n".join(tests), 28)
 
     def test_override_rejected(self):
         oracle = self.rust_oracle(OVERRIDE, OVERRIDE_ORACLE)
@@ -360,7 +388,7 @@ test "{method} end {end} stop {stop}" {{
             )
             self.assertEqual(oracle_run.returncode, 0, oracle_run.stdout + oracle_run.stderr)
             output = oracle_run.stdout.splitlines()
-            self.assertEqual(len(output), 94)
+            self.assertEqual(len(output), 139)
             rows = dict(line.split(":", 1) for line in output[:4])
             self.assertEqual(rows, {
                 "hit": "102",
@@ -377,6 +405,7 @@ test "{method} end {end} stop {stop}" {{
             report = json.loads((port / "translation.json").read_text())
             items = {item["rust"]: item for item in report["functions"]}
             self.assertIsNone(items["<adaptors::WhileSome<I> as std::iter::Iterator>::fold"]["todo"])
+            self.assertIsNone(items["Itertools::fold_while"]["todo"])
 
             cases = fold_cases("WhileSome", "Opts", "adaptors__WhileSome_I__fold", rows)
             for line in output[4:]:
@@ -385,6 +414,23 @@ test "{method} end {end} stop {stop}" {{
 
 
 def adapter_case(line):
+    if line.startswith("flow "):
+        _, length, stop, consumed, done, answer, index = line.split()
+        variant = "Done" if done == "true" else "Continue"
+        return f"""
+test "fold while {length} {stop} {consumed}" {{
+    let it = Opts {{ index: {consumed}, end: {length}, none_at: {stop} }}
+    let result = fold_while<Option<u64>, Opts, u64>(mut it, move 3u64,
+        {{ (a: u64, move x: Option<u64>) -> FoldWhile<u64> =>
+            match x {{
+                .Some(n) => FoldWhile<u64>.Continue {{ field0: a * 10 + n }},
+                .None => FoldWhile<u64>.Done {{ field0: a + 100 }}
+            }}
+        }})
+    assert match result {{ .{variant} {{ field0: n }} => n == {answer}u64, _ => false }}
+    assert it.index == {index}u64
+}}
+"""
     kind, length, bound, consumed, answer = line.split()
     if kind == "mix":
         flag = str(consumed == "1").lower()
@@ -418,6 +464,8 @@ test "{kind} {length} {bound} {consumed}" {{{setup}
 REAL_WITNESS = r"""
 @derive(Copy)
 pub struct Opts { pub index: u64, pub end: u64, pub none_at: u64 }
+
+impl BaTrait_Itertools<Option<u64>> for Opts { }
 
 @derive(Copy)
 pub struct Limit { pub seen: u64, pub limit: u64 }
