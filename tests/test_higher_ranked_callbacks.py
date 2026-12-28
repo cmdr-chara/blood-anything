@@ -41,6 +41,23 @@ class HigherRankedCallbacks(unittest.TestCase):
         self.assertEqual(report["verified_samples"], 32)
         return {f["name"]: f["todo"] for f in report["functions"]}
 
+    def verify_fallible(self, source_text):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        source = root / "hr.rs"
+        source.write_text(source_text)
+        port = root / "port"
+        result = subprocess.run(
+            [*CLI, source, port],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0 or not (port / "translation.json").exists():
+            return None
+        report = json.loads((port / "translation.json").read_text())
+        return {f["name"]: f["todo"] for f in report["functions"]}
+
     def test_shared_ref_output_is_owned_snapshot(self):
         # A higher-ranked callback returning a shared reference tied to its
         # input: non-capturing implementations can only name input data or
@@ -97,6 +114,71 @@ pub fn probe(x: u32) -> u32 {
 """)
         self.assertIsNone(todos["apply"])
         self.assertIsNone(todos["probe"])
+
+    def test_fallible_fn_item_callback_value_abi(self):
+        # The fail channel cannot cross a function value: the wrapper
+        # captures it into the std.Result value ABI.
+        todos = self.verify("""
+fn check(x: &u32) -> Result<&u32, ()> { if *x < 100 { Ok(x) } else { Err(()) } }
+
+pub fn apply<F>(f: F, x: &u32) -> u32
+where
+    F: for<'f> FnOnce(&'f u32) -> Result<&'f u32, ()>,
+{
+    match f(x) {
+        Ok(v) => *v,
+        Err(()) => 0,
+    }
+}
+
+pub fn probe(x: u32) -> u32 {
+    apply(check, &(x % 10))
+}
+""")
+        self.assertIsNone(todos["apply"])
+        self.assertIsNone(todos["probe"])
+
+    def test_fallible_closure_literal_callback(self):
+        todos = self.verify("""
+pub fn apply<F>(f: F, x: &u32) -> u32
+where
+    F: for<'f> FnOnce(&'f u32) -> Result<&'f u32, ()>,
+{
+    match f(x) {
+        Ok(v) => *v,
+        Err(()) => 0,
+    }
+}
+
+pub fn probe(x: u32) -> u32 {
+    apply(|v: &u32| if *v < 50 { Ok(v) } else { Err(()) }, &(x % 10))
+}
+""")
+        self.assertIsNone(todos["apply"])
+        self.assertIsNone(todos["probe"])
+
+    def test_effectful_callback_rejected(self):
+        # A callback whose implementation mutates state cannot travel as a
+        # function value; the caller must stay blocked.
+        todos = self.verify_fallible("""
+use std::sync::atomic::{AtomicU64, Ordering};
+pub static EFFECT: AtomicU64 = AtomicU64::new(0);
+
+fn evil(x: &u32) -> u32 {
+    EFFECT.fetch_add(1, Ordering::SeqCst);
+    *x
+}
+
+pub fn apply<F: FnOnce(&u32) -> u32>(f: F, x: &u32) -> u32 {
+    f(x)
+}
+
+pub fn probe(x: u32) -> u32 {
+    apply(evil, &(x % 10))
+}
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos.get("probe"))
 
 
 if __name__ == "__main__":

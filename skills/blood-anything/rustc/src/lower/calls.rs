@@ -3097,6 +3097,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .functions
                 .get(&key)
                 .ok_or("unsupported function callback")?;
+            // A fallible target is not a rejection on its own: the wrapper
+            // below captures the channel into the std.Result value ABI. Any
+            // other effect — mutation, foreign needs — still cannot cross a
+            // function value.
             if !id.is_local()
                 || function.todo.is_some()
                 || fn_args
@@ -3104,7 +3108,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .any(|arg| arg.as_region().is_none())
                 || !function.effects.mutable.is_empty()
                 || !function.effects.needs.is_empty()
-                || !function.effects.fails.is_empty()
+                || (!function.effects.fails.is_empty() && function.error.is_none())
                 || function.caller_context.is_some()
             {
                 return Err("unsupported function callback".into());
@@ -3120,7 +3124,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         *consume && self.program.types.is_copy(inputs[index].peel_refs())
                     })
             });
-            if !mismatch {
+            if !mismatch && function.error.is_none() {
                 return Ok(function.name.clone());
             }
             let mut parameters = Vec::new();
@@ -3142,6 +3146,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 } else {
                     name
                 });
+            }
+            if function.error.is_some() {
+                // The fail channel cannot cross a function value: capture it
+                // and convert the nominal error wrapper back into the Rust
+                // error payload the std.Result value ABI declares.
+                let output = self.ty(sig.output())?;
+                return Ok(format!(
+                    "{{ ({}) -> {output} => match (try {}({})) {{ .Ok(baCbOk) => {output}.Ok(baCbOk), .Err(baCbErr) => {output}.Err(baCbErr.value) }} }}",
+                    parameters.join(", "),
+                    function.name,
+                    forwarded.join(", ")
+                ));
             }
             return Ok(format!(
                 "{{ ({}) -> {} => {}({}) }}",

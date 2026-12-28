@@ -599,15 +599,12 @@ fn callable<'tcx>(
             && !inner.has_escaping_bound_vars()
             && !matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
     };
-    // A Result crosses calls on Blood's fail channel, which a function value
-    // cannot declare.
-    let fallible = output
-        .walk()
-        .filter_map(|arg| arg.as_type())
-        .any(|ty| result_parts(tcx, ty).is_some());
+    // A Result cannot cross Blood's fail channel inside a function value,
+    // so it travels as a std.Result value; the snapshot representation owns
+    // any shared references inside the success type.
+    let fallible = result_parts(tcx, output).is_some();
     if inputs.iter().any(|ty| !input_ok(*ty))
-        || (types.borrowed(output) && !static_factory)
-        || fallible
+        || (!fallible && types.borrowed(output) && !static_factory)
     {
         if kinds.contains(&ty::ClosureKind::Fn) {
             return Err("unsupported function parameter".into());
