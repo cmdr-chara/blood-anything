@@ -6257,28 +6257,80 @@ impl<'tcx> Program<'tcx> {
             })
     }
 
-    // An Iterator witness can require Ord::cmp on its associated Item.
-    // Resolve the projection before choosing the scalar comparison. A
-    // user-defined Ord must still dispatch to the actual Rust impl.
-    fn projected_integer_cmp(&self, op: &Operation, implementor: Ty<'tcx>) -> Option<String> {
+    // Resolve Iterator::Item before selecting a comparison. Primitive
+    // comparisons require matching operands, including a fixed RHS.
+    fn projected_comparison(&self, op: &Operation<'tcx>, implementor: Ty<'tcx>) -> Option<String> {
         let tcx = self.types.tcx;
-        let (assoc, _) = op.projection?;
-        if !tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, assoc)
-            || !tcx.is_diagnostic_item(rustc_span::sym::Ord, tcx.trait_of_assoc(op.method)?)
-            || tcx.item_name(op.method).as_str() != "cmp"
-        {
+        let (assoc, site) = op.projection?;
+        if !tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, assoc) {
             return None;
         }
+        let owner = tcx.trait_of_assoc(op.method)?;
         let item = implemented_type(tcx, implementor, assoc)?;
-        if !item.is_integral() || wide_int(item) {
+        let body = if tcx.is_diagnostic_item(rustc_span::sym::Ord, owner)
+            && tcx.item_name(op.method).as_str() == "cmp"
+            && item.is_integral() && !wide_int(item)
+        {
+            ordering_expression("arg0", "arg1", &op.result)
+        } else if (tcx.is_lang_item(owner, crate::LangItem::PartialEq)
+            || tcx.is_lang_item(owner, crate::LangItem::PartialOrd))
+            && item.is_integral() && !wide_int(item)
+            && site.len() == 2
+            && (site[0] == site[1] || site.type_at(1) == item)
+            && let Some(operator) = primitive_operation(tcx.item_name(op.method).as_str(), op.arg_count)
+        {
+            format!("(arg0 {operator} arg1)")
+        } else if tcx.is_lang_item(owner, crate::LangItem::PartialEq)
+            && site.len() == 2 && site[0] == site[1]
+            && matches!(site.type_at(0).peel_refs().kind(), ty::Alias(_, alias)
+                if matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if def_id == assoc)
+                    && matches!(alias.args.type_at(0).kind(), ty::Param(_)))
+        {
+            self.projected_equality(op, owner, item)?
+        } else {
             return None;
-        }
+        };
         let input = self.types.blood(item).ok()?;
-        let body = ordering_expression("arg0", "arg1", &op.result);
         Some(format!(
             "fn {}(arg0: {input}, arg1: {input}) -> {} {{ {body} }}",
             op.name, op.result
         ))
+    }
+
+    // Resolve PartialEq<Item> on the element, not on the iterator. Only
+    // the inherited ne may be implemented by negating the resolved eq.
+    fn projected_equality(&self, op: &Operation, owner: DefId, item: Ty<'tcx>) -> Option<String> {
+        let tcx = self.types.tcx;
+        let ne = tcx.item_name(op.method).as_str() == "ne";
+        if self.types.vec_element(item).is_some_and(|t| t.is_integral() && !wide_int(t)) {
+            let operator = if ne { "!=" } else { "==" };
+            return Some(format!("arg0 {operator} arg1"));
+        }
+        if !matches!(item.kind(), ty::Adt(def, args) if def.did().is_local() && args.is_empty())
+            || !self.types.is_copy(item)
+        {
+            return None;
+        }
+        let env = ty::TypingEnv::fully_monomorphized();
+        let args = tcx.mk_args(&[item.into(), item.into()]);
+        let resolve = |id| {
+            ty::Instance::try_resolve(tcx, env, id, args).ok().flatten().map(|i| i.def_id())
+        };
+        let mut method = resolve(op.method)?;
+        let inherited = ne && method == op.method;
+        if inherited {
+            let eq = tcx.associated_items(owner).in_definition_order()
+                .find(|item| item.name().as_str() == "eq")?;
+            method = resolve(eq.def_id)?;
+        }
+        let target = self.functions.get(&Key::original(method))?;
+        if !method.is_local() || !target.generics.is_empty() || !target.supports_operation(op)
+            || !target.owned.is_empty() || target.caller_context.is_some()
+        {
+            return None;
+        }
+        let prefix = if inherited { "!" } else { "" };
+        Some(format!("{prefix}{}(arg0, arg1)", target.name))
     }
 
     fn concrete_local_witness_supported(&self, owner: DefId, actual: Ty<'tcx>) -> bool {
@@ -6355,23 +6407,44 @@ impl<'tcx> Program<'tcx> {
             }
             return false;
         };
-        let mut seen = HashSet::new();
-        for operation in self
+        let operations: BTreeMap<_, _> = self
             .functions
             .values()
+            .filter(|function| function.todo.is_none())
             .flat_map(|function| function.operations.iter())
             .filter(|operation| operation.owner == owner)
-        {
-            if !seen.insert((operation.method, operation.projection.map(|(item, _)| item))) {
-                continue;
-            }
+            .map(|operation| (operation.name.clone(), operation.clone()))
+            .collect();
+        for operation in operations.values() {
             if operation.name == "into_iter_next" {
                 if !self.composite_into_iter_next_supported(operation, owner, implementor_ty) {
                     return false;
                 }
                 continue;
             }
-            if self.projected_integer_cmp(operation, implementor_ty).is_some() {
+            if self.projected_comparison(operation, implementor_ty).is_some() {
+                continue;
+            }
+            if !tcx.impl_item_implementor_ids(imp).contains_key(&operation.method)
+                && (iterator_reduction_trait_default(tcx, operation, &operations).is_some()
+                    || iterator_find_trait_default(tcx, operation, &operations).is_some())
+                && !crate::lower::iterator_try_fold_overridden(
+                    tcx, ty::TypingEnv::fully_monomorphized(), owner, implementor_ty,
+                )
+            {
+                continue;
+            }
+            // Without a trait-wide next row the emitter can still implement
+            // reductions using the translated local next or next_back.
+            if matches!(tcx.item_name(operation.method).as_str(), "fold" | "rfold" | "all" | "any")
+                && let Ok(implementor) = self.types.blood(implementor_ty)
+                && let Some(item) = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)
+                && let Some(element) = implemented_type(tcx, implementor_ty, item)
+                && let Ok(argument) = self.types.blood(element)
+                && synthesized_iterator_reduction(
+                    tcx, self, operation, imp, &implementor, &[item], &[argument], &[],
+                ).is_some()
+            {
                 continue;
             }
             let key = self.witness_key(operation, imp, implementor_ty);
@@ -10442,7 +10515,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
             let mut methods = Vec::new();
             for operation in operations.values() {
-                if let Some(method) = program.projected_integer_cmp(operation, implementor_ty) {
+                if let Some(method) = program.projected_comparison(operation, implementor_ty) {
                     methods.push(method);
                     continue;
                 }

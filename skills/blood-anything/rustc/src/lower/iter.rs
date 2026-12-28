@@ -4987,15 +4987,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             let next = method(if reverse { "next_back" } else { "next" })?;
             let reduction = method(if reverse { "try_rfold" } else { "try_fold" })?;
-            let site = self.tcx.mk_args(&[receiver_ty.into()]);
-            let next = self.call_operation_with_site(
-                recv,
-                iterator,
-                next,
-                &[recv],
-                false,
-                Some(site),
-            )?;
             if let ty::Param(param) = inner.kind() {
                 self.default_reductions.insert((reduction, param.index));
                 self.default_reductions.insert((required, param.index));
@@ -5004,8 +4995,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if traits::iterator_method_overridden(self.tcx, env, reduction, inner) {
                     return Err(format!("iterator {} witness", self.tcx.item_name(reduction)));
                 }
+                // Specializations can poll a local next directly. An unrelated
+                // projected method may make the full generic impl unavailable.
+                if inner.ty_adt_def().is_some_and(|def| def.did().is_local()) {
+                    let site = self.tcx.mk_args(&[inner.into()]);
+                    let (target, actual) = self.resolved(next, site);
+                    if target.is_local() {
+                        let key = self.call_key(target, actual)?;
+                        return self.invoke_instantiated(key, &[recv], None, Some(actual), None, None)
+                            .map(Some);
+                    }
+                }
             }
-            return Ok(Some(next));
+            let site = self.tcx.mk_args(&[receiver_ty.into()]);
+            return self.call_operation_with_site(recv, iterator, next, &[recv], false, Some(site))
+                .map(Some);
         }
         if reverse {
             return Ok(None);

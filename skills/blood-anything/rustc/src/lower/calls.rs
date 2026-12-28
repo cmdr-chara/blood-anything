@@ -3929,6 +3929,69 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.invoke_instantiated(key, args, payload, None, None, None)
     }
 
+    // Passing &mut I as the by-value iterator type consumes a snapshot in
+    // Blood. It can only stand for the original cursor when this is its sole
+    // use, even accounting for closure captures and repeated execution.
+    fn final_iterator_borrow(&self, arg: &'tcx Expr<'tcx>, inner: Ty<'tcx>) -> bool {
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = arg.kind else {
+            return false;
+        };
+        let Some(local) = self.expr_local(place) else {
+            return false;
+        };
+        let E::Block(block, _) = self.tcx.hir_body_owned_by(self.id.expect_local()).value.kind else {
+            return false;
+        };
+        self.check.expr_ty(place) == inner
+            && self.program.types.is_copy(inner)
+            && !self.program.types.borrowed(inner)
+            && !self.tcx.hir_parent_iter(place.hir_id).any(|(_, node)| {
+                matches!(node, hir::Node::Expr(Expr { kind: E::Loop(..) | E::Closure(..), .. }))
+            })
+            && self.single_local_use(block, local)
+    }
+
+    fn iterator_witness_type(
+        &self,
+        owner: DefId,
+        index: u32,
+        actual: Ty<'tcx>,
+        declared: &[Ty<'tcx>],
+        args: &[&'tcx Expr<'tcx>],
+    ) -> Result<Ty<'tcx>, String> {
+        let ty::Ref(_, inner, hir::Mutability::Mut) = *actual.kind() else {
+            return Ok(actual);
+        };
+        let tcx = self.tcx;
+        if tcx.lang_items().iterator_trait() != Some(owner) {
+            return Ok(actual);
+        }
+        let (imp, _) = self.program.concrete_local_witness(owner, inner)
+            .ok_or("concrete trait witness")?;
+        // The forwarding impl on &mut I can select a different default
+        // method from I. Restrict erasure to plain next implementations.
+        let overrides = tcx.impl_item_implementor_ids(imp);
+        if tcx.associated_items(owner).in_definition_order().any(|item| {
+            item.is_fn() && item.name().as_str() != "next" && overrides.contains_key(&item.def_id)
+        }) {
+            return Err("borrowed iterator override".into());
+        }
+        let mut inputs = declared.iter().enumerate().filter(|(_, input)| {
+            input.walk().filter_map(|part| part.as_type()).any(|t| {
+                matches!(t.kind(), ty::Param(p) if p.index == index)
+            })
+        });
+        if let Some((position, input)) = inputs.next()
+            && matches!(input.kind(), ty::Param(_))
+            && inputs.next().is_none()
+            && let Some(arg) = args.get(position)
+            && self.final_iterator_borrow(arg, inner)
+        {
+            return Ok(inner);
+        }
+        Err("borrowed iterator needs writeback".into())
+    }
+
     pub(super) fn invoke_instantiated(
         &mut self,
         key: Key<'tcx>,
@@ -4174,15 +4237,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .peel_refs()
                     .ty_adt_def()
                     .is_some_and(|def| def.did().is_local());
-                // Declared iterator bounds need the same complete witness
-                // as bounds discovered during projection propagation. A
-                // separate user of the trait may need an unavailable method.
-                if local && concrete_external
-                    && (self.tcx.lang_items().iterator_trait() == Some(owner)
-                        || self.double_ended_trait() == Some(owner))
-                {
-                    self.concrete_witnesses.push((owner, actual));
-                }
                 if owner.is_local() && !actual.has_non_region_param() {
                     // A blanket impl for a dependency type has no concrete
                     // witness. Specialize a proven shared read at this site.
@@ -4231,6 +4285,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 if !concrete_external {
                     continue;
+                }
+                // Declared iterator bounds need the same complete witness
+                // as bounds discovered during projection propagation. A
+                // separate user of the trait may need an unavailable method.
+                if local
+                    && (self.tcx.lang_items().iterator_trait() == Some(owner)
+                        || self.double_ended_trait() == Some(owner))
+                {
+                    let witness = self.iterator_witness_type(owner, index, actual, declared, args)?;
+                    self.concrete_witnesses.push((owner, witness));
                 }
                 if !owner.is_local() && (!local || self.tcx.is_lang_item(owner, LangItem::Clone)) {
                     if (self.tcx.is_diagnostic_item(sym::Borrow, owner)

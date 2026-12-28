@@ -424,8 +424,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     // Count paths before lowering. Some discarded expressions never reach
-    // expr(), and a raw pointer captured in a closure can outlive its use.
-    pub(super) fn single_pointer_use(&self, block: &'tcx hir::Block<'tcx>, key: hir::HirId) -> bool {
+    // expr(), and a capture in a closure is also a use of the local.
+    pub(super) fn single_local_use(&self, block: &'tcx hir::Block<'tcx>, key: hir::HirId) -> bool {
         struct Uses<'a, 'tcx> {
             tcx: TyCtxt<'tcx>,
             check: &'a ty::TypeckResults<'tcx>,

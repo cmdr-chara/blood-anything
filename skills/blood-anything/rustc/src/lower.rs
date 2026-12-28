@@ -10463,7 +10463,7 @@ let {pair} = {value}[{at}].clone()
                         && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
                             local.pat.kind
                         && let Some((source, len)) = self.raw_parts_byte_source(init)
-                        && self.single_pointer_use(b, key)
+                        && self.single_local_use(b, key)
                     {
                         let bound = self.unique_local(format!(
                             "baRawSliceLen{}",
@@ -10480,7 +10480,7 @@ let {pair} = {value}[{at}].clone()
                         && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
                             local.pat.kind
                         && let Some(source) = self.byte_buffer_cast_source(init)
-                        && self.single_pointer_use(b, key)
+                        && self.single_local_use(b, key)
                     {
                         // Constructing the raw pointer has no effect in Rust.
                         // Keep only its typed layout provenance for the unique

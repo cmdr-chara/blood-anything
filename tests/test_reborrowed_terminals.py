@@ -167,6 +167,19 @@ pub fn vec_or_last(hit: bool) -> u64 {
         None => 99,
     }
 }
+pub fn observed_cursor(hit: bool) -> u64 {
+    let mut stream = VecStream { index: 0 };
+    let _item = or_last(&mut stream, |item| hit && item.len() == 2);
+    stream.index
+}
+pub fn repeated_cursor() -> u64 {
+    let mut stream = KeyStream { index: 0, end: 3, descending: false };
+    let mut total = 0;
+    for _ in 0..2 {
+        total += or_last(&mut stream, |key| key.0 < 3).unwrap().0;
+    }
+    total
+}
 
 pub struct DropErr<T>(pub Option<T>);
 impl<T> Drop for DropErr<T> {
@@ -578,23 +591,15 @@ class ReborrowedTerminals(unittest.TestCase):
                 self.assertIsNone(items[name]["todo"], name)
             self.assertEqual(items["dropping_error"]["todo"], "unsupported item DropErr")
             self.assertEqual(items["payload_error"]["todo"], "non-cloneable or borrowed ok_or")
+            for name in ("observed_cursor", "repeated_cursor"):
+                self.assertEqual(items[name]["todo"], "borrowed iterator needs writeback", name)
 
             test = port / "reborrowed_test.blood"
             test.write_text(r'''namespace baport
 
-impl BaTrait_std_iter_Iterator<Key> for KeyStream {
-    fn item_eq(arg0: Key, arg1: Key) -> bool { Key_eq(arg0, arg1) }
-    fn item_ne(arg0: Key, arg1: Key) -> bool { !Key_eq(arg0, arg1) }
-    fn next(mut arg0: Self) -> Option<Key> { KeyStream_next(mut arg0) }
-}
-
-impl BaTrait_std_iter_Iterator<Vec<u8>> for VecStream {
-    fn item_eq(arg0: Vec<u8>, arg1: Vec<u8>) -> bool { arg0 == arg1 }
-    fn item_ne(arg0: Vec<u8>, arg1: Vec<u8>) -> bool { arg0 != arg1 }
-    fn next(mut arg0: Self) -> Option<Vec<u8>> { VecStream_next(mut arg0) }
-}
-
 test "reborrowed all and find terminals" {
+    assert all_same__KeyStream(mut KeyStream { index: 0u64, end: 3u64, descending: false }) == true
+    assert all_same__KeyStream(mut KeyStream { index: 0u64, end: 3u64, descending: true }) == false
     assert all_same<Key, KeyStream>(mut KeyStream { index: 0u64, end: 3u64, descending: false }) == true
     assert all_same<Key, KeyStream>(mut KeyStream { index: 0u64, end: 3u64, descending: true }) == false
     assert match first_value<Key, KeyStream>(mut KeyStream { index: 0u64, end: 3u64, descending: false }) { .Ok(key) => 100u64 + key.field0, .Err(err) => match err.field0 { .None => 0u64, .Some(pair) => (pair[0].field0 * 10u64) + pair[1].field0 } } == 1u64
@@ -620,6 +625,60 @@ test "reborrowed all and find terminals" {
             native, check = run_native_and_check(port, test)
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
             self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+
+    def test_projected_ne_override_and_blocked_witness(self):
+        source = STANDALONE.replace(
+            "self.0 <= other.0 }",
+            "self.0 <= other.0 }\n    fn ne(&self, other: &Self) -> bool { self.0 == other.0 }",
+        ) + "pub fn indirect() -> u64 { key_or_last(false, true) }"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            oracle = root / "oracle.rs"
+            oracle.write_text(source + """
+fn main() {
+    assert_eq!(value(false), 100);
+    assert_eq!(value(true), 103);
+    assert_eq!(indirect(), 1);
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle, "-o", binary], check=True)
+            subprocess.run([binary], check=True)
+            port, _ = self.translate(root, source)
+            test = port / "comparison_test.blood"
+            test.write_text(r'''namespace baport
+test "projected ne calls the override" {
+    assert match first_value<Key, KeyStream>(mut KeyStream { index: 0u64, end: 3u64, descending: false }) { .Ok(key) => 100u64 + key.field0, .Err(_) => 0u64 } == 100u64
+    assert match first_value__KeyStream(mut KeyStream { index: 0u64, end: 3u64, descending: true }) { .Ok(key) => 100u64 + key.field0, .Err(_) => 0u64 } == 103u64
+    assert value(false) == 100u64
+    assert value(true) == 103u64
+    assert indirect() == 1u64
+}
+''')
+            native, check = run_native_and_check(port, test)
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            effect = source.replace("self.0 == other.0", """
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static N: AtomicU64 = AtomicU64::new(0);
+                N.fetch_add(1, Ordering::SeqCst);
+                self.0 == other.0
+            """)
+            port, report = self.translate(Path(temporary), effect)
+            items = {row["name"]: row["todo"] for row in report["functions"]}
+            self.assertEqual(items["key_or_last"], "concrete trait witness")
+            self.assertEqual(items["indirect"], "blocked by key_or_last")
+            self.assertIsNone(items["vec_or_last"])
+            check = subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", port / "check-db"],
+                cwd=port, capture_output=True, text=True, env=blood_env(),
+            )
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
 
