@@ -50,13 +50,24 @@ pub fn debug_buf(dir: &PathBuf) -> String {
 #[cfg(unix)]
 pub fn debug_outer(dir: &PathBuf) -> String { debug_buf(dir) }
 #[cfg(unix)]
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
 pub fn parse<S: AsRef<OsStr>>(s: S) -> Option<String> {
     Some(s.as_ref().to_str()?.to_ascii_lowercase())
 }
 #[cfg(unix)]
 pub fn parse_text(s: &str) -> Option<String> { parse(s) }
+#[cfg(unix)]
+pub enum Source { Extension(OsString), Empty }
+#[cfg(unix)]
+pub fn read_source(source: &Source) -> Option<String> {
+    match source {
+        Source::Extension(ext) => parse(ext),
+        Source::Empty => None,
+    }
+}
+#[cfg(unix)]
+pub fn read_outer(source: &Source) -> Option<String> { read_source(source) }
 #[cfg(unix)]
 pub fn parse_file(p: &Path) -> Option<String> { p.extension().and_then(parse) }
 #[cfg(unix)]
@@ -160,6 +171,14 @@ fn main() {
                 println!("    let os = Ext_std__ffi__OsStr {{ encoded: {bytes:?} }}");
                 check("parse___std__ffi__OsStr(os)", parse(ext));
                 check("parse<Ext_std__ffi__OsStr>(move os)", parse(ext));
+                let owned = ext.to_os_string();
+                let source = Source::Extension(owned.clone());
+                println!("    let raw = Ext_std__ffi__OsString {{ encoded: {bytes:?} }}");
+                println!("    let source = Source.Extension {{ field0: raw.clone() }}");
+                check("read_source(source)", read_source(&source));
+                check("read_outer(source)", read_outer(&source));
+                check("parse___std__ffi__OsString(raw)", parse(&owned));
+                check("parse<Ext_std__ffi__OsString>(move raw)", parse(&owned));
                 if let Some(text) = ext.to_str() {
                     for f in ["parse_text", "parse___str"] {
                         check(&format!("{f}(\"{}\")", text.escape_unicode()), parse_text(text));
@@ -245,6 +264,11 @@ class PathSnapshots(unittest.TestCase):
             cases = subprocess.check_output([exe], text=True)
             witness = """
 impl BaTrait_std_convert_AsRef for Ext_std__ffi__OsStr {
+    fn as_ref_std__ffi__OsStr(arg0: Self) -> Ext_std__ffi__OsStr {
+        Ext_std__ffi__OsStr { encoded: arg0.encoded.clone() }
+    }
+}
+impl BaTrait_std_convert_AsRef for Ext_std__ffi__OsString {
     fn as_ref_std__ffi__OsStr(arg0: Self) -> Ext_std__ffi__OsStr {
         Ext_std__ffi__OsStr { encoded: arg0.encoded.clone() }
     }

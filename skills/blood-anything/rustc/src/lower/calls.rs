@@ -425,7 +425,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     // The standard AsRef<OsStr> for str and String preserves UTF-8 bytes.
     fn path_from_text(&mut self, call: &Expr<'tcx>, value: &'tcx Expr<'tcx>) -> Code {
         let source = self.check.expr_ty(value).peel_refs();
-        if source.ty_adt_def().is_some_and(|d| crate::types::is_unix_os_str(self.tcx, d.did())) {
+        if source.ty_adt_def().is_some_and(|d| crate::types::is_unix_os_str(self.tcx, d.did())
+            || crate::types::is_unix_os_string(self.tcx, d.did()))
+        {
             let dest = self.ty(self.check.expr_ty(call).peel_refs())?;
             let base = self.expr(value)?;
             return Ok(format!("{dest} {{ encoded: ({base}).encoded.clone() }}"));
@@ -2294,7 +2296,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if self.tcx.is_diagnostic_item(sym::AsRef, owner)
                         && let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
                         && (inner.is_str() || inner.ty_adt_def()
-                            .is_some_and(|def| crate::types::is_unix_os_str(self.tcx, def.did())))
+                            .is_some_and(|def| crate::types::is_unix_os_str(self.tcx, def.did())
+                                || crate::types::is_unix_os_string(self.tcx, def.did())))
                         && self.tcx.param_env(target).caller_bounds().any(|clause| {
                             let Some(bound) = clause.as_trait_clause() else { return false };
                             let bound = bound.skip_binder();
@@ -14938,7 +14941,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             if name == "as_ref" {
                 let output = self.check.expr_ty(e).peel_refs();
                 if output.ty_adt_def().is_some_and(|def| crate::types::is_unix_os_str(tcx, def.did()))
-                    && (ty.is_str() || ty == output)
+                    && (ty.is_str() || ty == output || ty.ty_adt_def()
+                        .is_some_and(|def| crate::types::is_unix_os_string(tcx, def.did())))
                 {
                     return self.path_from_text(e, receiver);
                 }

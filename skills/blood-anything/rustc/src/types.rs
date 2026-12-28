@@ -3157,8 +3157,8 @@ impl<'tcx> Types<'tcx> {
                         self.handwritten_clone_in_tree(arg, depth + 1, seen)
                     });
                 }
-                // PathBuf is represented by its owned platform bytes.
-                if is_std_path_buf(self.tcx, def.did()) {
+                // Both owners clone their platform bytes.
+                if is_std_path_buf(self.tcx, def.did()) || is_unix_os_string(self.tcx, def.did()) {
                     return false;
                 }
                 let library_container = def.is_box()
@@ -4053,8 +4053,10 @@ impl<'tcx> Types<'tcx> {
         let def = tcx.adt_def(id);
         // PathBuf owns its platform-encoded OsString bytes. A shared Path
         // snapshot owns a copy of those same bytes, including non-UTF-8 data.
-        // Keep the two nominal types distinct for generic trait selection.
-        if is_std_path(tcx, id) || is_std_path_buf(tcx, id) || is_unix_os_str(tcx, id) {
+        // Keep the nominal types distinct for generic trait selection.
+        if is_std_path(tcx, id) || is_std_path_buf(tcx, id)
+            || is_unix_os_str(tcx, id) || is_unix_os_string(tcx, id)
+        {
             return Ok(format!("pub struct {name} {{ encoded: Vec<u8> }}"));
         }
         if def.is_union() {
@@ -4255,6 +4257,13 @@ pub fn is_unix_os_str(tcx: TyCtxt<'_>, id: DefId) -> bool {
     !id.is_local()
         && tcx.item_name(id).as_str() == "OsStr"
         && tcx.def_path_str(id) == "std::ffi::OsStr"
+        && tcx.sess.target.options.families.iter().any(|family| family == "unix")
+}
+
+pub fn is_unix_os_string(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    !id.is_local()
+        && tcx.item_name(id).as_str() == "OsString"
+        && tcx.def_path_str(id) == "std::ffi::OsString"
         && tcx.sess.target.options.families.iter().any(|family| family == "unix")
 }
 
