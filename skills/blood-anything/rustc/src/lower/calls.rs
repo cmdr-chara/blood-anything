@@ -4240,6 +4240,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if !concrete_external {
                     continue;
                 }
+                // A local implementor of a core trait still needs its emitted
+                // witness validated against the live operation rows: the
+                // block below only covers external implementors and would
+                // otherwise skip registration entirely.
+                if local
+                    && !owner.is_local()
+                    && self.tcx.lang_items().iterator_trait() == Some(owner)
+                    && self.program.concrete_local_witness(owner, actual).is_some()
+                {
+                    self.concrete_witnesses.push((owner, actual));
+                    continue;
+                }
                 if !owner.is_local() && (!local || self.tcx.is_lang_item(owner, LangItem::Clone)) {
                     if (self.tcx.is_diagnostic_item(sym::Borrow, owner)
                         || self.tcx.is_diagnostic_item(sym::BorrowMut, owner))

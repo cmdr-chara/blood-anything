@@ -188,7 +188,11 @@ class EnumerateValueWitnessTest(unittest.TestCase):
         )
         self.assertIn("passed=1", result.stdout + result.stderr, result.stdout + result.stderr)
 
-    def test_unsupported_operation_refused(self):
+    def test_count_only_witness_refused(self):
+        # count is a terminal row whose trait default loops on next. When no
+        # body uses next directly the unified trait lacks the next row, the
+        # default cannot be written, and the local witness cannot complete:
+        # validation and emission agree on the refusal.
         data, _ = translate(NEGATIVE_COUNT)
         self.assertIsNone(entry(data, "count_rest")["todo"])
         self.assertEqual(entry(data, "drive")["todo"], "concrete trait witness")

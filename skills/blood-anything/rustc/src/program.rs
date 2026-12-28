@@ -6370,12 +6370,19 @@ impl<'tcx> Program<'tcx> {
             }
             return false;
         };
-        let mut seen = HashSet::new();
-        for operation in self
+        let collected: BTreeMap<String, Operation> = self
             .functions
             .values()
+            // Operations are demanded only by translatable bodies: emission
+            // builds the unified trait from todo-free functions, and the
+            // validation fixed point must require exactly that same row set.
+            .filter(|function| function.todo.is_none())
             .flat_map(|function| function.operations.iter())
             .filter(|operation| operation.owner == owner)
+            .map(|operation| (operation.name.clone(), operation.clone()))
+            .collect();
+        let mut seen = HashSet::new();
+        for operation in collected.values()
         {
             if !seen.insert((operation.method, operation.projection.map(|(item, _)| item))) {
                 continue;
@@ -6389,11 +6396,34 @@ impl<'tcx> Program<'tcx> {
             if self.projected_integer_cmp(operation, implementor_ty).is_some() {
                 continue;
             }
-            if iterator_size_hint_trait_default(tcx, operation).is_some()
+            let terminal_default = iterator_terminal_trait_default(tcx, operation, &collected).is_some();
+            let reduction_default = iterator_reduction_trait_default(tcx, operation, &collected).is_some();
+            let find_default = iterator_find_trait_default(tcx, operation, &collected).is_some();
+            if (iterator_size_hint_trait_default(tcx, operation).is_some() || terminal_default || reduction_default || find_default)
                 && !tcx
                     .impl_item_implementor_ids(imp)
                     .contains_key(&operation.method)
             {
+                let try_fold_overridden = matches!(
+                    tcx.item_name(operation.method).as_str(),
+                    "all" | "any" | "find"
+                ) && tcx
+                    .associated_items(operation.owner)
+                    .in_definition_order()
+                    .find(|item| item.name().as_str() == "try_fold")
+                    .is_some_and(|try_fold| {
+                        tcx.impl_item_implementor_ids(imp)
+                            .contains_key(&try_fold.def_id)
+                    });
+                if try_fold_overridden {
+                    return false;
+                }
+                if terminal_default && iterator_terminal_chain_overridden(tcx, imp, operation.owner) {
+                    return false;
+                }
+                continue;
+            }
+            if synthesized_iterator_item_row_supported(tcx, operation, implementor_ty) {
                 continue;
             }
             let key = self.witness_key(operation, imp, implementor_ty);
@@ -7549,6 +7579,7 @@ fn synthesized_blanket_into_iterators<'tcx>(
     definitions
 }
 
+
 fn iterator_size_hint_trait_default(
     tcx: TyCtxt<'_>,
     operation: &Operation<'_>,
@@ -7566,6 +7597,191 @@ fn iterator_size_hint_trait_default(
 }}",
         operation.declaration
     ))
+}
+
+// Witness rows cloning and comparing items are pure functions of the item
+// type. For primitive scalar items they are exactly the primitive
+// operations; the index-free rows carry no iteration state, so no dispatch
+// chain is involved. Non-primitive items stay unsupported here — user-type
+// comparisons need the type's own witness resolution.
+// Validation-side mirror of the item row synthesis: same applicability
+// without building the method text.
+fn synthesized_iterator_item_row_supported<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    operation: &Operation<'tcx>,
+    implementor_ty: Ty<'tcx>,
+) -> bool {
+    if !tcx.is_lang_item(operation.owner, crate::LangItem::Iterator)
+        || !matches!(
+            operation.name.as_str(),
+            "item_clone" | "item_cmp" | "item_eq" | "item_ne" | "item_lt"
+        )
+    {
+        return false;
+    }
+    let Some(item) = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem) else {
+        return false;
+    };
+    implemented_type(tcx, implementor_ty, item).is_some_and(|ty| ty.is_primitive())
+}
+
+fn synthesized_iterator_item_row<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    operation: &Operation<'tcx>,
+    implementor_ty: Ty<'tcx>,
+    associated: &[DefId],
+    arguments: &[String],
+) -> Option<String> {
+    if !tcx.is_lang_item(operation.owner, crate::LangItem::Iterator) {
+        return None;
+    }
+    if !matches!(
+        operation.name.as_str(),
+        "item_clone" | "item_cmp" | "item_eq" | "item_ne" | "item_lt"
+    ) {
+        return None;
+    }
+    let item = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)?;
+    let item_index = associated.iter().position(|&assoc| assoc == item)?;
+    let item_ty = implemented_type(tcx, implementor_ty, item)?;
+    if !item_ty.is_primitive() {
+        return None;
+    }
+    let item_blood = arguments.get(item_index)?.clone();
+    let body = match operation.name.as_str() {
+        "item_clone" => format!(
+            "fn item_clone(arg0: {item_blood}) -> {item_blood} {{ arg0 }}"
+        ),
+        "item_cmp" => format!(
+            "fn item_cmp(arg0: {item_blood}, arg1: {item_blood}) -> Ext_std__cmp__Ordering {{
+    if arg0 < arg1 {{
+        Ext_std__cmp__Ordering.Less
+    }} else if arg0 > arg1 {{
+        Ext_std__cmp__Ordering.Greater
+    }} else {{
+        Ext_std__cmp__Ordering.Equal
+    }}
+}}"
+        ),
+        "item_eq" => format!(
+            "fn item_eq(arg0: {item_blood}, arg1: {item_blood}) -> bool {{ arg0 == arg1 }}"
+        ),
+        "item_ne" => format!(
+            "fn item_ne(arg0: {item_blood}, arg1: {item_blood}) -> bool {{ arg0 != arg1 }}"
+        ),
+        _ => format!(
+            "fn item_lt(arg0: {item_blood}, arg1: {item_blood}) -> bool {{ arg0 < arg1 }}"
+        ),
+    };
+    Some(body)
+}
+
+// count/last/nth are the consuming Iterator terminals with next-loop
+// defaults; the collect witness row is the Vec-specialized collection.
+fn iterator_terminal_row(tcx: TyCtxt<'_>, operation: &Operation<'_>) -> bool {
+    if !tcx.is_lang_item(operation.owner, crate::LangItem::Iterator) {
+        return false;
+    }
+    let method_name = tcx.item_name(operation.method).as_str().to_owned();
+    let collect_row = operation.name.starts_with("item_collect_Vec")
+        || operation.name.starts_with("collect_Vec");
+    matches!(method_name.as_str(), "count" | "last" | "nth")
+        || (method_name.as_str() == "collect" && collect_row)
+}
+
+// Trait-default bodies for the consuming terminals count/last/nth and the
+// Vec collect witness row. On the pinned toolchain count and last dispatch
+// through fold and try_fold, nth through advance_by and try_fold; the
+// default implementations of those all reduce to a loop over next. The
+// defaults here are therefore exact for every implementor that overrides
+// none of the chain members. Implementors overriding try_fold, fold or
+// advance_by must not inherit them — the emission and validation gates
+// refuse those rows instead. collect drives the iterator through
+// FromIterator, which consumes strictly by next for every iterator.
+fn iterator_terminal_trait_default(
+    tcx: TyCtxt<'_>,
+    operation: &Operation<'_>,
+    operations: &BTreeMap<String, Operation<'_>>,
+) -> Option<String> {
+    if !tcx.is_lang_item(operation.owner, crate::LangItem::Iterator)
+        || !operations
+            .values()
+            .any(|operation| tcx.item_name(operation.method).as_str() == "next")
+    {
+        return None;
+    }
+    if !iterator_terminal_row(tcx, operation) {
+        return None;
+    }
+    let method_symbol = tcx.item_name(operation.method);
+    let method_name = method_symbol.as_str();
+    let body = if method_name == "count" {
+        "let baTermN: u64 = 0u64
+    loop {
+    match Self.next(mut arg0) {
+        .Some(baTermItem) => baTermN += 1u64,
+        .None => break
+    }
+}
+    baTermN"
+    } else if method_name == "last" {
+        "let baTermAcc: Option<Self_Item> = .None
+    loop {
+    match Self.next(mut arg0) {
+        .Some(baTermItem) => baTermAcc = .Some(baTermItem),
+        .None => break
+    }
+}
+    baTermAcc"
+    } else if method_name == "nth" {
+        "let baTermN = arg1
+    let baTermOut: Option<Self_Item> = .None
+    loop {
+    match Self.next(mut arg0) {
+        .Some(baTermItem) => {
+            if baTermN == 0u64 {
+                baTermOut = .Some(baTermItem)
+                break
+            }
+            baTermN -= 1u64
+        },
+        .None => break
+    }
+}
+    baTermOut"
+    } else {
+        "let baTermOut: Vec<Self_Item> = []
+    loop {
+    match Self.next(mut arg0) {
+        .Some(baTermItem) => baTermOut.push(baTermItem),
+        .None => break
+    }
+}
+    baTermOut"
+    };
+    Some(format!(
+        "{} {{
+    {}
+}}",
+        operation.declaration, body
+    ))
+}
+
+// The terminal trait defaults are exact only for implementors overriding
+// none of the dispatch-chain members. nth delegates through advance_by,
+// count and last through fold, and all three reach try_fold.
+fn iterator_terminal_chain_overridden(
+    tcx: TyCtxt<'_>,
+    imp: DefId,
+    owner: DefId,
+) -> bool {
+    let implemented = tcx.impl_item_implementor_ids(imp);
+    tcx.associated_items(owner)
+        .in_definition_order()
+        .any(|item| {
+            matches!(item.name().as_str(), "try_fold" | "fold" | "advance_by" | "rfold" | "try_rfold")
+                && implemented.contains_key(&item.def_id)
+        })
 }
 
 fn iterator_reduction_trait_default(
@@ -10122,6 +10338,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 iterator_reduction_trait_default(tcx, operation, &operations)
                     .or_else(|| iterator_find_trait_default(tcx, operation, &operations))
                     .or_else(|| iterator_size_hint_trait_default(tcx, operation))
+                    .or_else(|| iterator_terminal_trait_default(tcx, operation, &operations))
                     .unwrap_or_else(|| operation.declaration.clone())
             })
             .collect();
@@ -10738,6 +10955,33 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     methods.push(method);
                     continue;
                 }
+                if let Some(method) = synthesized_iterator_item_row(
+                    tcx,
+                    operation,
+                    implementor_ty,
+                    &associated,
+                    &arguments,
+                ) {
+                    methods.push(method);
+                    continue;
+                }
+                // Terminal rows with a trait default never depend on the
+                // projection machinery: the default body is the same loop
+                // for every non-overriding implementor. This skip must run
+                // before the projection branch, which would otherwise
+                // reject the row for carrying the Item projection.
+                if iterator_terminal_row(tcx, operation)
+                    && iterator_terminal_trait_default(tcx, operation, &operations).is_some()
+                    && !tcx
+                        .impl_item_implementor_ids(imp)
+                        .contains_key(&operation.method)
+                {
+                    if iterator_terminal_chain_overridden(tcx, imp, operation.owner) {
+                        supported = false;
+                        break;
+                    }
+                    continue;
+                }
                 if operation.constant {
                     let mut dispatch_ty = implementor_ty;
                     let mut dispatch_imp = imp;
@@ -10922,14 +11166,20 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     supported = false;
                     break;
                 }
+                let terminal_default = iterator_terminal_trait_default(tcx, operation, &operations).is_some();
                 if (iterator_reduction_trait_default(tcx, operation, &operations).is_some()
                     || iterator_find_trait_default(tcx, operation, &operations).is_some()
-                    || iterator_size_hint_trait_default(tcx, operation).is_some())
+                    || iterator_size_hint_trait_default(tcx, operation).is_some()
+                    || terminal_default)
                     && !tcx
                         .impl_item_implementor_ids(imp)
                         .contains_key(&operation.method)
                 {
                     if try_fold_overridden {
+                        supported = false;
+                        break;
+                    }
+                    if terminal_default && iterator_terminal_chain_overridden(tcx, imp, operation.owner) {
                         supported = false;
                         break;
                     }
