@@ -1,5 +1,38 @@
 use super::*;
 
+// Normalization annotates projection aliases with a rigidity flag: rigid in
+// the caller's own bounds, still normalizable in a use-site instantiation.
+// The flag does not change the type identity, so comparisons of the same
+// projection across the two spellings must ignore it, recursively through
+// the tuple arguments of the fn traits.
+fn rigid_blind_ty_eq<'tcx>(left: Ty<'tcx>, right: Ty<'tcx>) -> bool {
+    match (left.kind(), right.kind()) {
+        (ty::Alias(_, l), ty::Alias(_, r)) => {
+            l.kind == r.kind
+                && rigid_blind_args_eq(l.args, r.args)
+        }
+        (ty::Tuple(l), ty::Tuple(r)) => {
+            l.len() == r.len()
+                && l.iter().zip(r.iter()).all(|(l, r)| rigid_blind_ty_eq(l, r))
+        }
+        _ => left == right,
+    }
+}
+
+fn rigid_blind_args_eq<'tcx>(
+    left: ty::GenericArgsRef<'tcx>,
+    right: ty::GenericArgsRef<'tcx>,
+) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right.iter()).all(|(l, r)| {
+            match (l.as_type(), r.as_type()) {
+                (Some(lt), Some(rt)) => rigid_blind_ty_eq(lt, rt),
+                _ => l == r,
+            }
+        })
+}
+
+
 // Dispatch on F, borrowing its slot for FnMut and consuming it for FnOnce.
 // Input modes are part of the witness identity since references erase in Blood.
 pub(crate) fn witness<'tcx>(
@@ -38,8 +71,10 @@ pub(super) fn bound<'tcx>(
         let projection = tcx.instantiate_bound_regions_with_erased(clause.as_projection_clause()?);
         let term = projection.projection_term;
         (tcx.is_lang_item(tcx.parent(projection.def_id()), crate::LangItem::FnOnce)
-            && tcx.erase_and_anonymize_regions(term.args)
-                == tcx.erase_and_anonymize_regions(reference.args))
+            && rigid_blind_args_eq(
+                tcx.erase_and_anonymize_regions(term.args),
+                tcx.erase_and_anonymize_regions(reference.args),
+            ))
         .then(|| projection.term.as_type())?
     })?;
     if types.borrowed(output) {

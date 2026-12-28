@@ -121,6 +121,17 @@ impl BaFnMutV<u64, bool> for Even {
 }
 """
 
+STANDALONE_INDIRECT = STANDALONE + r"""
+pub fn drive_back<I, F>(iter: I, f: F) -> u64
+where
+    I: DoubleEndedIterator + ExactSizeIterator,
+    F: FnMut(I::Item) -> bool,
+{
+    let mut p = Pos { iter: iter.enumerate(), f };
+    p.next_back_pos().map(|i| i as u64).unwrap_or(99)
+}
+"""
+
 OVERRIDE_BACK = r"""
 #![feature(try_trait_v2)]
 use std::ops::Try;
@@ -187,6 +198,76 @@ pub fn jump_back() -> u64 {
 OVERRIDE_BACK_ORACLE = r"""
 fn main() {
     println!("jump:{}", jump_back());
+}
+"""
+
+OVERRIDE_RFOLD = r"""
+pub struct Pos<I, F> {
+    pub iter: std::iter::Enumerate<I>,
+    pub f: F,
+}
+impl<I, F> Pos<I, F>
+where
+    I: DoubleEndedIterator + ExactSizeIterator,
+    F: FnMut(I::Item) -> bool,
+{
+    pub fn rfold_pos<B, G>(mut self, init: B, mut g: G) -> B
+    where
+        G: FnMut(B, usize) -> B,
+    {
+        let f = &mut self.f;
+        self.iter.rfold(init, |acc, (count, val)| {
+            if f(val) { g(acc, count) } else { acc }
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct JumpRfold(pub u32, pub u32);
+impl Iterator for JumpRfold {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.0 >= self.1 { None } else { self.0 += 1; Some(self.0) }
+    }
+}
+impl DoubleEndedIterator for JumpRfold {
+    fn next_back(&mut self) -> Option<u32> {
+        if self.0 >= self.1 { None } else { self.1 -= 1; Some(self.1 + 1) }
+    }
+    // The standard library provides rfold independently of try_rfold: an
+    // implementor may override just this one entry point, so the reverse
+    // reduction must require both default shapes.
+    fn rfold<B, F>(mut self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, u32) -> B,
+    {
+        self.1 -= 2;
+        f(init, 1)
+    }
+}
+impl ExactSizeIterator for JumpRfold {
+    fn len(&self) -> usize { (self.1 - self.0) as usize }
+}
+
+pub fn gt2(x: u32) -> bool { x > 2 }
+
+pub fn drive_rfold<I, F>(iter: I, f: F) -> u64
+where
+    I: DoubleEndedIterator + ExactSizeIterator,
+    F: FnMut(I::Item) -> bool,
+{
+    let p = Pos { iter: iter.enumerate(), f };
+    p.rfold_pos(7u64, |acc, count| acc * 100 + count as u64)
+}
+
+pub fn jump_rfold() -> u64 {
+    drive_rfold(JumpRfold(0, 4), gt2)
+}
+"""
+
+OVERRIDE_RFOLD_ORACLE = r"""
+fn main() {
+    println!("jump:{}", jump_rfold());
 }
 """
 
@@ -363,6 +444,110 @@ test "len read before polls miss then hit" {
         )
         self.assertIn("BaTrait_std_iter_DoubleEndedIterator<I_Item>", signature)
         self.assertIn("BaTrait_std_iter_ExactSizeIterator", signature)
+
+    def test_override_rfold_independently_not_emulated(self):
+        # The standard library provides rfold independently of try_rfold:
+        # this fixture overrides only rfold, fabricating item 1 and jumping
+        # the back cursor. The rustc oracle (jump:7, the fabricated hit
+        # index never enters the accumulator because gt2(1) is false, so
+        # only the init survives) differs from any plain next_back polling,
+        # which would yield 7050301. The generic body keeps its exact
+        # witness signature and concrete instantiation stays rejected.
+        oracle = self.rust_oracle(OVERRIDE_RFOLD, OVERRIDE_RFOLD_ORACLE)
+        self.assertIn("jump:7", oracle)
+        out = self.translate(OVERRIDE_RFOLD)
+        report = json.loads((out / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNone(items["Pos::<I, F>::rfold_pos"]["todo"])
+        self.assertIsNotNone(items["jump_rfold"]["todo"])
+
+    def test_indirect_generic_caller_propagates_witnesses(self):
+        # The indirect caller: a generic function driving the generic body
+        # must itself translate and carry the exact witness requirements,
+        # so the default-reduction obligations propagate up the chain
+        # instead of being silently dropped.
+        out = self.translate(OVERRIDE_RFOLD)
+        report = json.loads((out / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNone(items["drive_rfold"]["todo"])
+        port = (out / "port.blood").read_text()
+        signature = next(
+            line for line in port.splitlines() if "fn drive_rfold" in line
+        )
+        self.assertIn("BaTrait_std_iter_DoubleEndedIterator<I_Item>", signature)
+        self.assertIn("BaTrait_std_iter_ExactSizeIterator", signature)
+        self.assertIn("F: BaFnMutV<I_Item, bool>", signature)
+
+    def test_indirect_generic_caller_executes(self):
+        # The indirect generic chain executed end to end: drive_back funnels
+        # through next_back_pos, so the hit index, the miss fallback and the
+        # residual state must match the direct call exactly.
+        out = self.translate(STANDALONE_INDIRECT)
+        report = json.loads((out / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNone(items["drive_back"]["todo"])
+        self.compare(
+            out,
+            WITNESS
+            + """
+@derive(Copy)
+pub struct EvenC { }
+impl BaFnMutV<u64, bool> for EvenC {
+    fn invoke(mut this: Self, move arg0: u64) -> bool { arg0 % 2u64 == 0u64 }
+}
+
+test "indirect hit matches direct" {
+    let w = Wheel { index: 0, end: 6 }
+    let r = drive_back<u64, Wheel, EvenC>(move w, EvenC {})
+    assert r == 5u64
+}
+
+test "indirect miss falls back" {
+    let w = Wheel { index: 0, end: 1 }
+    let r = drive_back<u64, Wheel, EvenC>(move w, EvenC {})
+    assert r == 99u64
+}
+""",
+            2,
+        )
+
+
+    def test_len_panics_on_empty_in_blood_too(self):
+        # The exact length is read once inside the call even when the
+        # iterator is empty. A witness len that panics whenever the
+        # remainder is zero must therefore trap in Rust (verified by the
+        # oracle side effect sequence) AND in Blood: if the translation
+        # skipped the read on empty, this native test would spuriously
+        # pass instead of trapping.
+        out = self.translate(STANDALONE)
+        panicking = WITNESS.replace(
+            "fn len(arg0: Self) -> u64 { arg0.end - arg0.index }",
+            "fn len(arg0: Self) -> u64 { assert arg0.end - arg0.index != 0u64\n        arg0.end - arg0.index }",
+        )
+        test = out / "positions_back_test.blood"
+        test.write_text("namespace baport\n" + panicking + """
+test "empty reverse read traps" {
+    let p = Pos<Wheel, Even> {
+        iter: Ext_std__iter__Enumerate<Wheel> { iter: Wheel { index: 0, end: 0 }, count: 0 },
+        f: Even {}
+    }
+    let r = Pos_I__F__next_back_pos<u64, Wheel, Even>(mut p)
+    assert match r { .Some(v) => v, .None => 99u64 } == 99u64
+}
+""")
+        env = blood_env()
+        checked = subprocess.check_output(
+            ["blood", "check", "--json", "--all-errors", "--db", out / "check-db"],
+            cwd=out, text=True, env=env,
+        )
+        self.assertTrue(json.loads(checked)["ok"])
+        native = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", out / "native-db2", test.name],
+            cwd=out, capture_output=True, text=True, env=env,
+        )
+        output = native.stdout + native.stderr
+        self.assertNotEqual(native.returncode, 0, output)
+        self.assertIn("empty reverse read traps", output)
 
 
 if __name__ == "__main__":

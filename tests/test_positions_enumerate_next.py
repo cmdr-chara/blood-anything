@@ -362,8 +362,14 @@ test "fold end {end}" {{
         report = json.loads((out / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
         self.assertIsNone(items["Pos::<I, F>::next_pos"]["todo"])
-        self.assertEqual(items["step_pos"]["todo"], "concrete callback witness")
-        self.assertEqual(items["jump_pos"]["todo"], "concrete callback witness")
+        # With indirect witness propagation the indirect generic driver now
+        # translates, so concrete callers are refused one step deeper: the
+        # function item type itself cannot be written in Blood. The refusal
+        # is still conservative and total, and the overriding-try_fold
+        # behavior is never emulated.
+        self.assertIsNone(items["drive_pos"]["todo"])
+        self.assertIsNotNone(items["step_pos"]["todo"])
+        self.assertIsNotNone(items["jump_pos"]["todo"])
         port = (out / "port.blood").read_text()
         signature = next(
             line for line in port.splitlines() if "fn Pos_I__F__next_pos" in line

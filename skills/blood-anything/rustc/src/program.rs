@@ -721,13 +721,41 @@ fn callback_uses<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> (bool
                     self.check.expr_ty(fun).kind(),
                     ty::FnDef(callee, _) if matches!(self.tcx.def_kind(*callee), DefKind::Ctor(..))
                 );
-                self.found |= !constructor
-                    && args.iter().any(|arg| {
-                        matches!(
-                            self.check.expr_ty_adjusted(arg).peel_refs().kind(),
-                            ty::Param(param) if param.index == self.index
-                        )
-                    });
+                let is_param = |expr: &'tcx hir::Expr<'tcx>| {
+                    matches!(
+                        self.check.expr_ty_adjusted(expr).peel_refs().kind(),
+                        ty::Param(param) if param.index == self.index
+                    )
+                };
+                self.found |= !constructor && args.iter().any(is_param);
+                // A tuple or enum constructor materializes an aggregate: the
+                // parameter value is stored inside it and keeps its own type.
+                self.stored |= constructor && args.iter().any(is_param);
+            }
+            // A struct literal, tuple or array materializes an aggregate
+            // around the parameter value: the closure is stored, so the
+            // parameter must keep its own generic type rather than the
+            // erased closure spelling, which Blood cannot store.
+            if matches!(
+                expr.kind,
+                hir::ExprKind::Struct(..) | hir::ExprKind::Tup(_) | hir::ExprKind::Array(_)
+            ) {
+                let mut values: Vec<&'tcx hir::Expr<'tcx>> = Vec::new();
+                match expr.kind {
+                    hir::ExprKind::Struct(_, fields, _) => {
+                        values.extend(fields.iter().map(|field| field.expr));
+                    }
+                    hir::ExprKind::Tup(exprs) | hir::ExprKind::Array(exprs) => {
+                        values.extend(exprs.iter());
+                    }
+                    _ => {}
+                }
+                self.stored |= values.iter().any(|value| {
+                    matches!(
+                        self.check.expr_ty_adjusted(value).peel_refs().kind(),
+                        ty::Param(param) if param.index == self.index
+                    )
+                });
             }
             if let hir::ExprKind::MethodCall(_, _, args, _) = expr.kind {
                 self.found |= args.iter().any(|arg| {
@@ -8457,9 +8485,26 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 }
                 _ => None,
             };
+            // The owner of a propagated requirement is derived from a type
+            // parameter of this very function: the propagation targets the
+            // caller's own generics. Such a parameter is always writable in
+            // the signature, even when nothing else referenced it yet (the
+            // declaration is created on demand). Projection owners and
+            // foreign names still require an existing declaration.
             let mut writable = owner
                 .as_ref()
                 .is_some_and(|name| heads.iter().any(|head| head == name));
+            if !writable
+                && let Some(name) = owner.as_ref()
+                && let ty::Param(param) = self_ty.kind()
+            {
+                writable = tcx
+                    .generics_of(key.id)
+                    .own_params
+                    .iter()
+                    .any(|p| matches!(p.kind, ty::GenericParamDefKind::Type { .. })
+                        && p.index == param.index);
+            }
             let (mut bound, parameterized) = match kind {
                 Witness::Trait(tr) => (trait_name(tcx, tr), program.types.encodes_trait_type_parameters(tr)),
                 Witness::Method(name) => (name.to_string(), true),
