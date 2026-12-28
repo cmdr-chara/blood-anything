@@ -24,6 +24,77 @@ def installed():
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class SequenceCursors(unittest.TestCase):
+    def test_generic_slice_cursor_reads_require_copy(self):
+        source = """
+use std::slice::Iter;
+pub fn read_back<T: Copy>(c: &mut Iter<'_, T>) -> Option<T> {
+    c.next_back().copied()
+}
+pub fn read_front<T: Copy>(c: &mut Iter<'_, T>) -> Option<T> {
+    c.next().map(|p| *p)
+}
+pub fn back_byte(c: &mut Iter<'_, u8>) -> Option<u8> { read_back(c) }
+pub fn front_byte(c: &mut Iter<'_, u8>) -> Option<u8> { read_front(c) }
+pub fn cloned_back<T: Clone>(c: &mut Iter<'_, T>) -> Option<T> {
+    c.next_back().cloned()
+}
+pub fn generic_snapshot<T: Copy>(c: &[T]) -> Iter<'_, T> { c.iter() }
+pub fn no_copy<'a, T>(c: &mut Iter<'a, T>) -> Option<&'a T> { c.next() }
+"""
+        oracle = """
+fn main() {
+    let mut c = [11u8, 3, 8, 7, 5].iter();
+    for _ in 0..4 {
+        for value in [front_byte(&mut c), back_byte(&mut c)] {
+            println!("{}", value.unwrap_or_default());
+        }
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rust = root / "cursor.rs"
+            rust.write_text(source)
+            port = root / "port"
+            subprocess.run([*CLI, rust, port], check=True, stdout=subprocess.DEVNULL)
+            report = json.loads((port / "translation.json").read_text())
+            blocked = {f["rust"] for f in report["functions"] if f["todo"]}
+            self.assertEqual(blocked, {"cloned_back", "generic_snapshot", "no_copy"})
+            rust.write_text(source + oracle)
+            subprocess.run(["rustc", "+" + TOOLCHAIN, rust, "-o", root / "oracle"], check=True)
+            expected = subprocess.check_output([root / "oracle"], text=True).splitlines()
+            self.assertEqual(len(expected), 8)
+            cases = ["namespace baport"]
+            for front, back in [
+                ("read_front<u8>", "read_back<u8>"),
+                ("read_front__u8", "read_back__u8"),
+                ("front_byte", "back_byte"),
+            ]:
+                cases.extend([
+                    f'test "alternating {front} and {back}" {{',
+                    "    let data: Vec<u8> = [11u8, 3u8, 8u8, 7u8, 5u8]",
+                    "    let c = (move data, (0u64, 5u64))",
+                ])
+                for index, value in enumerate(expected):
+                    method = (front, back)[index % 2]
+                    result = "None" if value == "0" else f"Some({value}u8)"
+                    cases.append(f"    assert {method}(mut c) == Option<u8>.{result}")
+                cases.append("    assert c.1.0 == 3u64 && c.1.1 == 3u64\n}")
+            (port / "cursor_test.blood").write_text("\n".join(cases))
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            check = subprocess.check_output(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
+                cwd=port, env=env, text=True,
+            )
+            checked = json.loads(check)
+            self.assertTrue(checked["ok"])
+            self.assertEqual(checked["diagnostics"], [])
+            run = subprocess.check_output(
+                ["blood", "test", "--engine", "native", "--db", root / "native.db"],
+                cwd=port, env=env, stderr=subprocess.STDOUT, text=True,
+            )
+            self.assertIn("picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0", run)
+
     def test_exact_chunk_observers_exclude_remainder(self):
         source = """
 use std::slice::ChunksExact;

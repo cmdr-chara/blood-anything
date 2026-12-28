@@ -2657,7 +2657,12 @@ impl<'tcx> Types<'tcx> {
                     return self.blood(args.type_at(0));
                 }
                 if let Some(element) = self.slice_iter_element(ty) {
-                    if wide_int(element) || !self.slice_snapshot_element(element) {
+                    // An existing cursor can expose its indices without
+                    // materializing or copying any of its elements.
+                    if wide_int(element)
+                        || (!matches!(element.kind(), ty::Param(_))
+                            && !self.slice_snapshot_element(element))
+                    {
                         return Err(format!("slice iterator element {element}"));
                     }
                     let element = self.blood(element)?;

@@ -50,6 +50,20 @@ fn main() {
             numbered.next();
         }
     }
+    for (width, height) in [(0, 3), (3, 0), (1, 1), (1, 4), (3, 2), (5, 3)] {
+        let image = GrayImage::from_fn(width, height, |x, y| image::Luma([(y * width + x + 7) as u8]));
+        let mut pixels = image.enumerate_pixels();
+        print!("{width} {height}");
+        for _ in 0..width * height + 2 {
+            let (low, high) = pixels.size_hint();
+            print!(" {} {low} {}", pixels.len(), high.unwrap());
+            match pixels.next() {
+                Some((x, y, p)) => print!(" {x} {y} {}", p.0[0]),
+                None => print!(" -1 -1 -1"),
+            }
+        }
+        println!();
+    }
 }
 """
 
@@ -120,6 +134,36 @@ test "remaining rows {width} by {height} after {step}" {{
 """
 
 
+def pixel_case(line):
+    width, height, *states = map(int, line.split())
+    data = ", ".join(f"Luma<u8> {{ field0: [{i + 7}u8] }}" for i in range(width * height))
+    prefix = "images__buffer__EnumeratePixels__a__P"
+    checks = []
+    for index in range(0, len(states), 6):
+        length, low, high, x, y, value = states[index:index + 6]
+        checks.extend([
+            f"    assert {prefix}__len<Luma<u8>>(it) == {length}u64",
+            f"    assert {prefix}__size_hint<Luma<u8>>(it) == ({low}u64, Option<u64>.Some({high}u64))",
+            f"    let item{index} = {prefix}__next<Luma<u8>>(mut it)",
+        ])
+        if value < 0:
+            checks.append(f"    assert match item{index} {{ .None => true, .Some(_) => false }}")
+        else:
+            checks.append(
+                f"    assert match item{index} {{ .None => false, .Some(p) => "
+                f"p.0 == {x}u32 && p.1 == {y}u32 && p.2.field0[0] == {value}u8 }}"
+            )
+    return f"""
+test "enumerate pixels {width} by {height}" {{
+    let data: Vec<Luma<u8>> = [{data}]
+    let it = EnumeratePixels<Luma<u8>> {{
+        pixels: (move data, (0u64, {width * height}u64)), x: 0u32, y: 0u32, width: {width}u32
+    }}
+{chr(10).join(checks)}
+}}
+"""
+
+
 @unittest.skipUnless(installed(), "requires Blood, pinned rustc and BA_IMAGE_CHECKOUT")
 class ImageRowCounts(unittest.TestCase):
     def test_remaining_rows(self):
@@ -140,7 +184,7 @@ image = {{ path = "{IMAGE.resolve().as_posix()}", default-features = false }}
             lines = subprocess.check_output(
                 ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"], cwd=root, text=True
             ).splitlines()
-            self.assertEqual(len(lines), 25)
+            self.assertEqual(len(lines), 31)
             port = root / "port"
             subprocess.run([*CLI, IMAGE / "Cargo.toml", port], check=True, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
@@ -150,8 +194,13 @@ image = {{ path = "{IMAGE.resolve().as_posix()}", default-features = false }}
             ]
             self.assertEqual(snapshots, ["borrowed aggregate from temporary slice snapshot"] * 4)
             fixture = port / "rows_test.blood"
-            fixture.write_text("namespace baport\n" + "".join(map(constructor_case, lines[:4]))
-                               + "".join(map(row_case, lines[4:])))
+            fixture.write_text("""namespace baport
+impl BaTrait_std_marker_Copy for Luma<u8> {
+    fn copy_value(value: Luma<u8>) -> Luma<u8> { value }
+}
+""" + "".join(map(constructor_case, lines[:4]))
+                + "".join(map(row_case, lines[4:25]))
+                + "".join(map(pixel_case, lines[25:])))
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             check = subprocess.run(
                 ["blood", "check", "--all-errors", "--json", "--db", root / "check.db"],
@@ -167,4 +216,4 @@ image = {{ path = "{IMAGE.resolve().as_posix()}", default-features = false }}
             )
             output = native.stdout + native.stderr
             self.assertEqual(native.returncode, 0, output)
-            self.assertIn("picked=29 executed=29 passed=29 failed=0 skipped=0 refused=0", output)
+            self.assertIn("picked=35 executed=35 passed=35 failed=0 skipped=0 refused=0", output)

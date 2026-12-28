@@ -5337,7 +5337,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             return Ok(None);
         };
-        if wide_int(element) || !self.program.types.slice_snapshot_element(element) {
+        let generic = matches!(element.kind(), ty::Param(_));
+        if wide_int(element) || (!generic && !self.program.types.slice_snapshot_element(element)) {
             return Ok(None);
         }
         let n = recv.hir_id.local_id.as_u32();
@@ -5365,6 +5366,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 result,
             ])));
         }
+        // The cursor already owns its snapshot. Reading a generic element
+        // needs the Rust Copy guarantee and must bypass handwritten Clone.
+        if generic {
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            if !self.tcx.type_is_copy_modulo_regions(env, element) {
+                return Ok(None);
+            }
+        }
         if !args.is_empty()
             || !matches!(
                 self.check.expr_ty_adjusted(recv).kind(),
@@ -5391,10 +5400,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         let place = format!("{place}{field}");
         let start = format!("{place}.1.0");
         let end = format!("{place}.1.1");
+        let witness = generic.then(|| self.copy_witness(element)).transpose()?;
         let data = format!("{place}.0");
         let read = |index: String| {
             let read = format!("({data})[{index}]");
-            if self.program.types.is_copy(element) {
+            if let Some(witness) = &witness {
+                format!("{witness}.copy_value({read})")
+            } else if self.program.types.is_copy(element) {
                 read
             } else {
                 format!("({read}).clone()")
