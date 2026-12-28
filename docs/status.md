@@ -289,7 +289,7 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 77.54% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,503 bodies (22.46%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 78.03% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,470 bodies (21.97%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
 All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,600 native Blood tests with Clang 19. Separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
@@ -302,10 +302,10 @@ All ten packages passed `blood check`. The checker ignores TODO comments. The ma
 | ryu | 40 | 40 | 0 | 100% | 66 |
 | regex | 311 | 208 | 103 | 66.88% | 73 |
 | log | 81 | 81 | 0 | 100% | 26 |
-| json | 1,009 | 878 | 131 | 87.02% | 621 |
+| json | 1,009 | 911 | 98 | 90.29% | 621 |
 | image | 1,441 | 824 | 617 | 57.18% | 228 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **5,189** | **1,503** | **77.54%** | **2,600** |
+| **Total** | **6,692** | **5,222** | **1,470** | **78.03%** | **2,600** |
 
 The [row tests](../tests/test_image_row_counts.py) compare the length and size hint of both row iterators with Rust at 21 positions, including empty images. The fixture consumes rows from both ends and compares the returned pixels with Rust. It also checks pixel coordinates, values and counts through exhaustion. The debug text matches Rust at 38 iterator positions. The histogram tests compare both equalization methods with Rust on six images. Rayon slice traversal runs sequentially when the callback uses only checked, independent scalar operations. The matrix formatter compares nested arrays against Rust for rectangular, square and empty shapes. Three generic folds match Rust in 94 cases, including early termination. The tests compare row coordinates and advance a cloned pixel iterator independently. The [chunk tests](../tests/test_sequence_cursors.py) check the incomplete tail and a zero-width panic. Row construction covers the generic body and four LumaA and Rgba specializations. The [reversed iterator tests](../tests/test_rev_peeking_next.py) check rejection, restoration through a custom clone, repeated calls and exhaustion.
 
