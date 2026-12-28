@@ -263,6 +263,82 @@ impl<'tcx> Lower<'_, 'tcx> {
             && !self.handwritten_clone(element_ty)
     }
 
+    fn simple_repeat_operand(&self, mut expr: &'tcx Expr<'tcx>) -> bool {
+        while let E::Use(inner, _) | E::DropTemps(inner) | E::AddrOf(_, _, inner) = expr.kind {
+            expr = inner;
+        }
+        matches!(expr.kind, E::Lit(_) | E::Path(_))
+    }
+
+    // A chain whose tail is `iter::repeat(value)` is infinite, but when it is
+    // the right operand of zip the finite left operand determines how many
+    // items are observed. Recognize only a direct immutable standard
+    // collection prefix: indexed reads of that prefix have no iterator
+    // effects, while a lazy/filtering prefix could observe pull counts.
+    fn chain_repeat_parts(
+        &self,
+        x: &'tcx Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)> {
+        let E::MethodCall(_, prefix, [tail], _) = x.kind else {
+            return None;
+        };
+        let chain = self.check.type_dependent_def_id(x.hir_id)?;
+        if self.tcx.item_name(chain).as_str() != "chain"
+            || !self
+                .tcx
+                .trait_of_assoc(chain)
+                .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Iterator))
+        {
+            return None;
+        }
+        let E::Call(fun, [value]) = tail.kind else {
+            return None;
+        };
+        let ty::FnDef(repeat, _) = *self.check.expr_ty(fun).kind() else {
+            return None;
+        };
+        if repeat.is_local()
+            || self.tcx.crate_name(repeat.krate).as_str() != "core"
+            || !matches!(
+                self.tcx.def_path_str(repeat).as_str(),
+                "core::iter::repeat" | "std::iter::repeat"
+            )
+        {
+            return None;
+        }
+        let E::MethodCall(_, collection, [], _) = prefix.kind else {
+            return None;
+        };
+        let iter = self.check.type_dependent_def_id(prefix.hir_id)?;
+        let op = self.tcx.item_name(iter);
+        if !matches!(op.as_str(), "iter" | "into_iter")
+            || !self.standard_collection_iter_method(iter, op.as_str())
+        {
+            return None;
+        }
+        let owner = self.check.expr_ty(collection).peel_refs();
+        let element = match owner.kind() {
+            ty::Slice(element) | ty::Array(element, _) => *element,
+            ty::Adt(def, args) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                args.type_at(0)
+            }
+            _ => return None,
+        };
+        if !(element.is_numeric() || element.is_bool() || element.is_char()) || wide_int(element) {
+            return None;
+        }
+        if matches!(
+            self.check.expr_ty_adjusted(collection).kind(),
+            ty::Ref(_, _, hir::Mutability::Mut)
+        ) || !self.repeatable_clone_element(self.check.expr_ty(value))
+            || !self.simple_repeat_operand(collection)
+            || !self.simple_repeat_operand(value)
+        {
+            return None;
+        }
+        Some((collection, value))
+    }
+
     // Text that keeps its storage while views into it are alive. A `&str`
     // local can be pointed elsewhere during the loop; Blood stores it by value.
     fn steady_text(&self, e: &'tcx Expr<'tcx>) -> bool {
@@ -647,6 +723,28 @@ impl<'tcx> Lower<'_, 'tcx> {
                     } else {
                         format!("{base}.{}", index(position))
                     };
+                    // Blood loops lend the tuple item. A simple Copy enum field
+                    // can escape that loan in Rust as a bitwise copy, so detach
+                    // it instead of keeping a view into the lent row.
+                    if let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = part.kind {
+                        let part_ty = self.check.pat_ty(part);
+                        if matches!(part_ty.kind(), ty::Adt(def, _) if def.is_enum())
+                            && self.program.types.is_copy(part_ty)
+                            && part_ty.walk().all(|arg| {
+                                arg.as_type().is_none_or(|part| {
+                                    !matches!(part.kind(), ty::Ref(..) | ty::Param(_) | ty::Dynamic(..) | ty::RawPtr(..))
+                                })
+                            })
+                        {
+                            let local = self.local_name(key);
+                            locals.push(format!(
+                                "let {local}: {} = ({access}).clone()",
+                                self.ty(part_ty)?
+                            ));
+                            self.bindings.insert(key, local);
+                            continue;
+                        }
+                    }
                     self.bind_pattern(part, &access, locals)?;
                 }
                 Ok(())
@@ -2345,7 +2443,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 construction_len: steps.len() + 1,
             },
         );
-        steps.insert(0, format!("let {}: u64 = {index}", positional.token));
+        if positional.token != positional.ordinal || !positional.ops.is_empty() {
+            steps.insert(0, format!("let {}: u64 = {index}", positional.token));
+        }
     }
 
     fn active_positional(
@@ -2927,8 +3027,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && self.inherent_slice_method(id, &["repeat"])
             {
                 let owner = self.check.expr_ty(recv).peel_refs();
-                let ty::Slice(element) = *owner.kind() else {
-                    return Err("repeat slice owner".into());
+                let element = match owner.kind() {
+                    ty::Slice(element) | ty::Array(element, _) => *element,
+                    ty::Adt(def, args)
+                        if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                            && self.program.types.global_allocator(args) =>
+                    {
+                        args.type_at(0)
+                    }
+                    _ => return Err("repeat slice owner".into()),
                 };
                 if !element.is_primitive() || wide_int(element) || element.is_str() {
                     return Err("repeat slice element".into());
@@ -2940,12 +3047,40 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let capacity = self.unique_local(format!("baRepeatCapacity{n}"));
                 let output = self.unique_local(format!("baRepeatSlice{n}"));
                 let outer = self.unique_local(format!("baRepeatOuter{n}"));
+                let outer_len = self.unique_local(format!("baRepeatOuterLen{n}"));
                 let value = self.unique_local(format!("baRepeatItem{n}"));
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                let layout = self
+                    .tcx
+                    .layout_of(env.as_query_input(element))
+                    .map_err(|_| "repeat slice layout")?;
+                let bits = self.tcx.data_layout.pointer_size().bits();
+                let usize_max = u64::MAX >> (64 - bits);
+                let element_size = layout.size.bytes();
+                let max_len = if element_size == 0 {
+                    usize_max
+                } else {
+                    (usize_max / 2) / element_size
+                };
                 setup.push(format!("let {times}: u64 = {count}"));
-                setup.push(format!("let {capacity}: u64 = {source}.len() * {times}"));
-                setup.push(format!("let {output}: Vec<{}> = []", self.ty(element)?));
+                // `<[T]>::repeat` first uses checked multiplication for the
+                // element count, then Vec rejects requests above isize::MAX
+                // bytes. Keep those traps even though Blood capacity itself is
+                // not observable.
                 setup.push(format!(
-                    "for {outer} in 0..{times} {{ for {value} in {source} {{ {output}.push({value}) }} }}"
+                    "if {times} != 0u64 {{ assert {source}.len() <= {usize_max}u64 / {times} }}"
+                ));
+                setup.push(format!("let {capacity}: u64 = {source}.len() * {times}"));
+                setup.push(format!("assert {capacity} <= {max_len}u64"));
+                setup.push(format!("let {output}: Vec<{}> = []", self.ty(element)?));
+                // An empty source has zero capacity for every positive count:
+                // Rust performs only its fixed-size bookkeeping, never one
+                // outer iteration per repetition.
+                setup.push(format!(
+                    "let {outer_len}: u64 = if {source}.len() == 0u64 {{ 0u64 }} else {{ {times} }}"
+                ));
+                setup.push(format!(
+                    "for {outer} in 0..{outer_len} {{ for {value} in {source} {{ {output}.push({value}) }} }}"
                 ));
                 return Ok((output, true));
             }
@@ -3975,11 +4110,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                             let pair = format!("baZipPair{n}");
                             let mut right_steps = Vec::new();
                             let mut right_value = ordinal.clone();
-                            let right_chars = left_positional
-                                .is_some()
-                                .then(|| self.direct_chars_receiver(other))
-                                .flatten();
-                            let (right, right_indexable) = if right_chars.is_some() {
+                            let chain_repeat = self.chain_repeat_parts(other);
+                            let right_chars = if chain_repeat.is_none() && left_positional.is_some() {
+                                self.direct_chars_receiver(other)
+                            } else {
+                                None
+                            };
+                            let (right, right_indexable) = if right_chars.is_some() || chain_repeat.is_some() {
                                 (String::new(), false)
                             } else {
                                 self.pipeline_mode(
@@ -4016,6 +4153,29 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 ));
                                 right_value = format!("{values}[{ordinal}]");
                                 (format!("{values}.len()"), Vec::new())
+                            } else if let Some((collection, repeated)) = chain_repeat {
+                                // The repeat tail never ends, so the zip length
+                                // is exactly the already finite left length.
+                                // Cloneable inert data can be snapshotted once:
+                                // its clone has no effects, therefore cloning it
+                                // once rather than once per pull is unobservable.
+                                let prefix = self.collection(collection, true, setup)?;
+                                let repeat_ty = self.check.expr_ty(repeated);
+                                let repeat_value = self.unique_local(format!("baZipRepeatValue{n}"));
+                                setup.push(format!(
+                                    "let {repeat_value}: {} = {}",
+                                    self.ty(repeat_ty)?,
+                                    self.expr(repeated)?
+                                ));
+                                let tail_value = if repeat_ty.is_primitive() && !wide_int(repeat_ty) {
+                                    repeat_value.clone()
+                                } else {
+                                    format!("({repeat_value}).clone()")
+                                };
+                                right_value = format!(
+                                    "if {ordinal} < {prefix}.len() {{ {prefix}[{ordinal}] }} else {{ {tail_value} }}"
+                                );
+                                (left_len.clone(), Vec::new())
                             } else if let Some(right_ordinal) = right_ordinal
                                 && right_ordinal == ordinal
                                 && let Some(right_len) = right.strip_prefix("0..")
@@ -4030,9 +4190,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                             } else {
                                 return Err("zip iterable".into());
                             };
-                            setup.push(format!(
-                                "let {len} = if {left_len} < {right_len} {{ {left_len} }} else {{ {right_len} }}"
-                            ));
+                            if right_len == left_len {
+                                setup.push(format!("let {len} = {left_len}"));
+                            } else {
+                                setup.push(format!(
+                                    "let {len} = if {left_len} < {right_len} {{ {left_len} }} else {{ {right_len} }}"
+                                ));
+                            }
                             steps.extend(left_lines);
                             steps.extend(right_lines);
                             let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
@@ -4058,7 +4222,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 part(1, right_value)
                             ));
                             *item = pair;
-                            return Ok((format!("0..{len}"), false));
+                            let indexed = format!("0..{len}");
+                            self.pipeline_positions.insert(
+                                indexed.clone(),
+                                PipelinePosition {
+                                    len: len.clone(),
+                                    ops: Vec::new(),
+                                    token: ordinal.clone(),
+                                    ordinal,
+                                },
+                            );
+                            return Ok((indexed, false));
                         }
                         if !indexable {
                             return Err("zip source".into());

@@ -518,7 +518,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         let fields = parts
             .fields
             .iter()
-            .map(|&(val, field_ty)| self.constant_value(field_ty, val, remaining))
+            .map(|&(val, field_ty)| {
+                let rendered = self.constant_value(field_ty, val, remaining)?;
+                if matches!(field_ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice())
+                {
+                    Ok::<String, String>(format!(
+                        "{{ let baConstSlice: {} = {rendered}; baConstSlice }}",
+                        self.ty(field_ty)?
+                    ))
+                } else {
+                    Ok::<String, String>(rendered)
+                }
+            })
             .collect::<Result<Vec<_>, _>>()?;
         match *ty.kind() {
             ty::Array(..) => Ok(format!("[{}]", fields.join(", "))),
