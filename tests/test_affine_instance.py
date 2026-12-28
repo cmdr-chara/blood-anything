@@ -1,8 +1,43 @@
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+
+
+APP_NESTED_UNION = '''
+pub struct NumError;
+pub union RawBits {
+    pub as_u32: u32,
+    pub as_i32: i32,
+}
+pub struct UnionVisitor {
+    pub bits: RawBits,
+}
+impl afdep::NumVisitorT for UnionVisitor {
+    type Err = NumError;
+    fn visit_num(self, x: i128) -> Result<i128, NumError> {
+        let _ = unsafe { self.bits.as_u32 };
+        if x == 5 { Err(NumError) } else { Ok(x) }
+    }
+}
+
+pub fn probe_union(x: u32) -> u32 {
+    let de = afdep::De { visitor: UnionVisitor { bits: RawBits { as_u32: x } }, rounds: x % 4 };
+    match afdep::DeserializerT::deserialize_any(de, (x % 200) as i128, 3) {
+        Ok(v) => (v % 1000) as u32,
+        Err(_) => 777,
+    }
+}
+'''
+
+
+def blood_env():
+    env = dict(os.environ)
+    env["BLOOD_NO_VERDICT_CACHE"] = "1"
+    return env
+
 
 CLI = [
     "python3",
@@ -170,8 +205,8 @@ impl<'a> afdep::NumVisitorT for RefVisitor<'a> {
 }
 
 pub fn probe_ref(x: u32) -> u32 {
-    let host = Box::new(x);
-    let de = afdep::De { visitor: RefVisitor { inner: Inner { data: x, link: Box::leak(host) } }, rounds: x % 4 };
+    let mut host = x;
+    let de = afdep::De { visitor: RefVisitor { inner: Inner { data: x, link: &mut host } }, rounds: x % 4 };
     match afdep::DeserializerT::deserialize_any(de, (x % 200) as i128, 3) {
         Ok(v) => (v % 1000) as u32,
         Err(_) => 777,
@@ -196,7 +231,8 @@ impl afdep::NumVisitorT for PtrVisitor {
 }
 
 pub fn probe_ptr(x: u32) -> u32 {
-    let de = afdep::De { visitor: PtrVisitor { nested: PtrBox { raw: std::ptr::null() } }, rounds: x % 4 };
+    let host = x;
+    let de = afdep::De { visitor: PtrVisitor { nested: PtrBox { raw: &host } }, rounds: x % 4 };
     match afdep::DeserializerT::deserialize_any(de, (x % 200) as i128, 3) {
         Ok(v) => (v % 1000) as u32,
         Err(_) => 777,
@@ -219,6 +255,20 @@ def build_crates(root: Path, app_source: str) -> Path:
         "\n[dependencies]\nafdep = { path = \"../dep\" }\n"
     )
     (app / "src/lib.rs").write_text(app_source)
+    probes = [
+        name.strip()
+        for line in app_source.splitlines()
+        if line.startswith("pub fn probe")
+        for name in [line.split("(")[0].replace("pub fn ", "")]
+    ]
+    if probes:
+        calls = "\n".join(
+            '    for x in [0u32, 3, 7, 50, 99, 100, 150, 199, 255, 1000] {\n'
+            f'        println!("{{}} {{}} {{}}", "{name}", x, afapp::{name}(x));\n'
+            '    }'
+            for name in probes[:1]
+        )
+        (app / "src/main.rs").write_text("fn main() {\n" + calls + "\n}\n")
     return app / "Cargo.toml"
 
 
@@ -248,8 +298,7 @@ class AffineInstance(unittest.TestCase):
             check = subprocess.run(
                 ["blood", "check", "port.blood"],
                 cwd=out, capture_output=True, timeout=120,
-                env={"PATH": "/home/ubuntu/.local/ba-tools:/usr/bin:/bin",
-                     "BLOOD_NO_VERDICT_CACHE": "1"},
+                env=blood_env(),
             )
             self.assertEqual(check.returncode, 0, check.stderr.decode()[:300])
             test = out / "direct_test.blood"
@@ -268,8 +317,7 @@ class AffineInstance(unittest.TestCase):
             run = subprocess.run(
                 ["blood", "test", "--engine", "native", "--json", "--db", str(out / "dbt"), str(test)],
                 capture_output=True, timeout=240, cwd=out,
-                env={"PATH": "/home/ubuntu/.local/ba-tools:/usr/bin:/bin",
-                     "BLOOD_NO_VERDICT_CACHE": "1"},
+                env=blood_env(),
             )
             report = json.loads(run.stdout)
             self.assertEqual(report.get("passed"), 1, run.stdout[:400])
@@ -289,8 +337,7 @@ class AffineInstance(unittest.TestCase):
             check = subprocess.run(
                 ["blood", "check", "port.blood"],
                 cwd=out, capture_output=True, timeout=120,
-                env={"PATH": "/home/ubuntu/.local/ba-tools:/usr/bin:/bin",
-                     "BLOOD_NO_VERDICT_CACHE": "1"},
+                env=blood_env(),
             )
             self.assertEqual(check.returncode, 0, check.stderr.decode()[:300])
 
@@ -314,56 +361,44 @@ class AffineInstance(unittest.TestCase):
             self.assertIsNotNone(probe.get("todo"), "nested raw pointer must stay rejected")
 
     def test_rust_oracle_matches_blood(self):
-        # Compile and run the same logic in Rust, then compare every sample.
+        # The oracle is the actual probe of the fixture crate with the real
+        # dependency, compiled and run by cargo - not a rewrite.
         with tempfile.TemporaryDirectory() as tmp:
             data, out = self.translate(Path(tmp), APP)
             probe = next(f for f in data["functions"] if f["name"] == "probe")
             self.assertIsNone(probe.get("todo"), probe.get("todo"))
-            mirror = Path(tmp) / "oracle.rs"
-            mirror.write_text(
-                "fn visit_num(x: i128) -> Result<i128, ()> {\n"
-                "    if x == 5 { Err(()) } else { Ok(x) }\n"
-                "}\n"
-                "fn probe(x: u32) -> u32 {\n"
-                "    let rounds = x % 4;\n"
-                "    let scale = 3i128;\n"
-                "    let base = (scale.max(0) as u64) + rounds as u64;\n"
-                "    let wide = base as i128;\n"
-                "    match visit_num(wide) {\n"
-                "        Ok(v) => (v % 1000) as u32,\n"
-                "        Err(_) => 777,\n"
-                "    }\n"
-                "}\n"
-                "fn main() {\n"
-                "    for x in [0u32, 3, 7, 50, 99, 100, 150, 199, 255, 1000] {\n"
-                '        println!("{} {}", x, probe(x));\n'
-                "    }\n"
-                "}\n"
-            )
             build = subprocess.run(
-                ["rustc", "-O", str(mirror), "-o", str(Path(tmp) / "oracle")],
-                capture_output=True, timeout=120,
+                ["cargo", "run", "--release", "--quiet", "--manifest-path",
+                 str(Path(tmp) / "app" / "Cargo.toml")],
+                capture_output=True, timeout=280,
             )
             self.assertEqual(build.returncode, 0, build.stderr.decode()[:200])
-            oracle = subprocess.run(
-                [str(Path(tmp) / "oracle")], capture_output=True, timeout=30
-            )
             cases = []
-            for line in oracle.stdout.decode().strip().splitlines():
-                x, y = line.split()
+            for line in build.stdout.decode().strip().splitlines():
+                name, x, y = line.split()
+                self.assertEqual(name, "probe")
                 cases.append((int(x), int(y)))
+            self.assertEqual(len(cases), 10)
             test = out / "oracle_test.blood"
             lines = "\n".join(f"    assert probe({x}u32) == {y}u32" for x, y in cases)
             test.write_text("namespace baport\n\n" + f'test "oracle" {{\n{lines}\n}}\n')
             run = subprocess.run(
                 ["blood", "test", "--engine", "native", "--json", "--db", str(out / "dbo"), str(test)],
                 capture_output=True, timeout=240, cwd=out,
-                env={"PATH": "/home/ubuntu/.local/ba-tools:/usr/bin:/bin",
-                     "BLOOD_NO_VERDICT_CACHE": "1"},
+                env=blood_env(),
             )
             report = json.loads(run.stdout)
             self.assertEqual(report.get("passed"), 1, run.stdout[:400])
             self.assertEqual(report.get("failed"), 0)
+            self.assertGreaterEqual(report.get("executed", 0), 1)
+
+
+    def test_nested_union_stays_todo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data, _ = self.translate(Path(tmp), APP_NESTED_UNION)
+            probe = next((f for f in data["functions"] if f["name"] == "probe_union"), None)
+            if probe is not None:
+                self.assertIsNotNone(probe.get("todo"), "nested union must stay rejected")
 
 
 if __name__ == "__main__":
