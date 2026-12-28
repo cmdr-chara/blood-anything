@@ -4143,10 +4143,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .functions
                 .get(&Key::original(key.id))
                 .is_some_and(|original| original.todo.is_some());
-        // A vec cursor passed into an unvalidated instance must still be a
-        // pure construction temporary: anything else observes storage that
-        // survives the call, which the erased machine cannot alias.
-        if unvalidated_instance {
+        // A vec cursor passed into any instance must be a pure construction
+        // temporary: anything else observes storage that survives the call,
+        // which the erased machine cannot alias. This stays required even
+        // when the generic body validates: the linearity proof is a caller
+        // side obligation the controller asked to keep on temporaries.
+        if key.args.is_some() {
             for &arg in args {
                 let actual = self.check.expr_ty_adjusted(arg).peel_refs();
                 if self
@@ -4258,6 +4260,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && let ty::Adt(def, args) = actual.kind()
                     && self.tcx.is_diagnostic_item(sym::Vec, def.did())
                     && self.borrows_slice(owner, key.id, instantiation, index, args.type_at(0))
+                {
+                    self.concrete_witnesses.push((owner, actual));
+                }
+                // Instance calls skip the original-key witness loop below,
+                // so the vec Iterator registration must happen here: the
+                // substitution of a vec backing for an Iterator-bound type
+                // parameter is what requires the impl in the package.
+                if self.register_std_vec_iterator_impl(owner, actual, &original.operations)?
                 {
                     self.concrete_witnesses.push((owner, actual));
                 }
@@ -4375,6 +4385,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                         continue;
                     }
                     if self.register_std_slice_cursor_iterator_impl(owner, actual, &function.operations)? {
+                        self.concrete_witnesses.push((owner, actual));
+                        continue;
+                    }
+                    if self.register_std_vec_iterator_impl(owner, actual, &function.operations)? {
                         self.concrete_witnesses.push((owner, actual));
                         continue;
                     }
@@ -13528,6 +13542,45 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(true)
     }
 
+    // A vec backing passed as an Iterator witness consumes the vector in
+    // place, pop-front like core's vec::IntoIter. Only scalar elements are
+    // admissible: vec::IntoIter drops its remaining elements on destruction,
+    // and for numerics and bools that destruction is inert beyond the
+    // deallocation Blood does not model.
+    fn register_std_vec_iterator_impl(
+        &mut self,
+        owner: rustc_span::def_id::DefId,
+        actual: rustc_middle::ty::Ty<'tcx>,
+        required_operations: &[crate::lower::Operation<'tcx>],
+    ) -> Result<bool, String> {
+        if self.tcx.lang_items().iterator_trait() != Some(owner) {
+            return Ok(false);
+        }
+        let Some(element) = self.program.types.vec_into_iter_item(actual) else {
+            return Ok(false);
+        };
+        if !(element.is_numeric() || element.is_bool()) {
+            return Ok(false);
+        }
+        let Ok(item) = self.program.types.blood(element) else {
+            return Ok(false);
+        };
+        let Ok(implementor) = self.program.types.blood(actual) else {
+            return Ok(false);
+        };
+        if required_operations.iter().filter(|op| op.owner == owner).any(|op| {
+            !self.tcx.is_lang_item(op.method, crate::LangItem::IteratorNext)
+        }) {
+            return Err("vec Iterator operation witness".into());
+        }
+        let entry = (owner, implementor, item);
+        let mut impls = self.program.std_vec_iterator_impls.borrow_mut();
+        if !impls.contains(&entry) {
+            impls.push(entry);
+        }
+        Ok(true)
+    }
+
     // The standard ToString witness for text is exact: String, str and their
     // shared references all erase to Blood text, whose clone is the same
     // sequence of scalars produced by Display.
@@ -14321,6 +14374,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             // snapshot, matching core's Enumerate machine state.
             let mut enumerated = false;
             let mut vec_backed = false;
+            let mut param_backed = false;
             let iter_call = if let E::MethodCall(segment, enum_recv, [], _) = iter_call.kind
                 && segment.ident.as_str() == "enumerate"
                 && self
@@ -14330,6 +14384,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .is_some_and(|inner| {
                         self.program.types.slice_iter_element(inner).is_some()
                             || self.program.types.vec_into_iter_item(inner).is_some()
+                            || matches!(inner.kind(), ty::Param(_))
                     })
             {
                 enumerated = true;
@@ -14338,10 +14393,44 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .types
                     .enumerate_inner(source_ty)
                     .is_some_and(|inner| self.program.types.vec_into_iter_item(inner).is_some());
+                param_backed = self
+                    .program
+                    .types
+                    .enumerate_inner(source_ty)
+                    .is_some_and(|inner| matches!(inner.kind(), ty::Param(_)));
                 enum_recv
             } else {
                 iter_call
             };
+            // A parametric scan source rides in the machine as the opaque
+            // iterator value itself; pulls dispatch through the witness.
+            if param_backed || (!enumerated && matches!(source_ty.kind(), ty::Param(_))) {
+                let ty::Adt(_, scan_args) = scan_ty.kind() else {
+                    return Err("scan value".into());
+                };
+                let source_value = self.expr(iter_call)?;
+                let init_value = self.expr(init)?;
+                let mut out = if enumerated {
+                    format!("(({source_value}, 0u64), {init_value}")
+                } else {
+                    format!("({source_value}, {init_value}")
+                };
+                if let ty::Closure(closure_did, _) = *scan_args.type_at(2).kind()
+                    && let Some(closure_local) = closure_did.as_local()
+                {
+                    for capture in self.tcx.closure_captures(closure_local).iter() {
+                        let key = capture.get_root_variable();
+                        let source = self
+                            .bindings
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_else(|| self.local_name(key));
+                        out.push_str(&format!(", {source}"));
+                    }
+                }
+                out.push(')');
+                return Ok(out);
+            }
             // A vec::IntoIter source is its backing Vec by representation:
             // the constructor value is the owned remainder and pulls consume
             // it in place from the front, exactly like core's cursor.

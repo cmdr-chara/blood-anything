@@ -150,7 +150,8 @@ class EmaChain(unittest.TestCase):
             blocked = {f["rust"]: f["todo"] for f in data["functions"] if f["todo"]}
             for wanted in ["ema_caller", "ema_error_path", "ema_collect", "ema_partial"]:
                 self.assertNotIn(wanted, blocked, blocked.get(wanted))
-            self.assertIn("exponential_moving_average", blocked)
+            # The real generic body must lower now, not only its instances.
+            self.assertNotIn("exponential_moving_average", blocked)
             instances = data.get("instances", [])
             ema_inst = [i for i in instances if "exponential_moving_average" in i.get("rust", "")]
             self.assertTrue(ema_inst)
@@ -166,6 +167,25 @@ class EmaChain(unittest.TestCase):
                 f"    assert r == {collect_total}f64 }}\n"
                 'test "ema partial advance" { let r: f64 = ema_partial()\n'
                 f"    assert r == {partial}f64 }}\n"
+                'test "ema generic direct" {\n'
+                "    let prices: Vec<f64> = [2.0f64, 5.0f64, 3.0f64]\n"
+                "    let outcome: std.Result<((Vec<f64>, u64), f64, u64, f64), baport.BaError0> = try exponential_moving_average<Vec<f64>>(move prices, 3)\n"
+                "    match outcome {\n"
+                "        .Ok(machine) => {\n"
+                "            assert machine.0.1 == 0u64\n"
+                "            assert machine.2 == 3u64\n"
+                "        },\n"
+                "        .Err(_) => assert false,\n"
+                "    }\n"
+                "}\n"
+                'test "ema generic error direct" {\n'
+                "    let prices: Vec<f64> = [2.0f64, 5.0f64, 3.0f64]\n"
+                "    let outcome: std.Result<((Vec<f64>, u64), f64, u64, f64), baport.BaError0> = try exponential_moving_average<Vec<f64>>(move prices, 0)\n"
+                "    match outcome {\n"
+                "        .Ok(_) => assert false,\n"
+                '        .Err(e) => assert e.value == "window_size must be > 0",\n'
+                "    }\n"
+                "}\n"
             )
             out = subprocess.run(
                 ["blood", "test", "--engine", "native", "--db", str(root / "db"),
@@ -173,7 +193,7 @@ class EmaChain(unittest.TestCase):
                 cwd=target, capture_output=True, text=True, timeout=240,
                 env=blood_env(),
             )
-            self.assertIn("listed=0 picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0", out.stdout + out.stderr)
+            self.assertIn("listed=0 picked=6 executed=6 passed=6 failed=0 skipped=0 refused=0", out.stdout + out.stderr)
 
 
 if __name__ == "__main__":

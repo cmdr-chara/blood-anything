@@ -6168,10 +6168,28 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             None
         };
+        // A type parameter source is the opaque iterator value itself,
+        // pulled through the Iterator witness. Enumerate over it stores the
+        // count beside the value, matching core, and rustc's enumeration
+        // order is the witness pull order.
+        let parametric_enumerate = self
+            .program
+            .types
+            .enumerate_inner(source_ty)
+            .filter(|inner| matches!(inner.kind(), ty::Param(_)));
+        let parametric_bare = if parametric_enumerate.is_none()
+            && matches!(source_ty.kind(), ty::Param(_))
+        {
+            Some(source_ty)
+        } else {
+            None
+        };
         if self.program.types.slice_iter_element(source_ty).is_none()
             && enumerated_inner.is_none()
             && enumerated_vec.is_none()
             && bare_vec.is_none()
+            && parametric_enumerate.is_none()
+            && parametric_bare.is_none()
         {
             return Ok(None);
         }
@@ -6194,6 +6212,34 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .and_then(|inner| self.program.types.slice_iter_element(inner))
         });
         let element = element.or(enumerated_vec).or(bare_vec);
+        // For a parametric source the element is the closure's second input
+        // (destructuring the enumerate pair when present), since Iterator::Item
+        // is a projection rustc cannot normalize in the generic body.
+        let element = if element.is_none() && (parametric_enumerate.is_some() || parametric_bare.is_some()) {
+            let ty::Adt(_, scan_args2) = recv_ty.kind() else {
+                return Ok(None);
+            };
+            let ty::Closure(_, closure_parts2) = *scan_args2.type_at(2).kind() else {
+                return Ok(None);
+            };
+            let inputs = closure_parts2.as_closure().sig().skip_binder().inputs();
+            let Some(item_input) = inputs.get(1) else {
+                return Ok(None);
+            };
+            if parametric_enumerate.is_some() {
+                let ty::Tuple(parts) = item_input.kind() else {
+                    return Ok(None);
+                };
+                if parts.len() != 2 {
+                    return Ok(None);
+                }
+                Some(parts[1])
+            } else {
+                Some(*item_input)
+            }
+        } else {
+            element
+        };
         let Some(element) = element else {
             return Ok(None);
         };
@@ -6208,7 +6254,80 @@ impl<'tcx> Lower<'_, 'tcx> {
         let data = format!("{cursor_root}.0");
         let pulled = self.unique_local(format!("baScanPulled{n}"));
         let value = self.unique_local(format!("baScanElem{n}"));
-        if enumerated_vec.is_some() {
+        if parametric_enumerate.is_some() || parametric_bare.is_some() {
+            let param_ty = parametric_enumerate.unwrap_or_else(|| parametric_bare.unwrap());
+            let ty::Param(param) = param_ty.kind() else {
+                return Ok(None);
+            };
+            let owner = self
+                .tcx
+                .get_diagnostic_item(sym::IntoIterator)
+                .ok_or("IntoIterator")?;
+            let into_iter_assoc = self
+                .tcx
+                .associated_items(owner)
+                .in_definition_order()
+                .find(|item| item.name().as_str() == "IntoIter")
+                .map(|item| item.def_id)
+                .ok_or("IntoIterator::IntoIter")?;
+            let args = self.tcx.mk_args(&[param_ty.into()]);
+            let iterator_trait = self.tcx.lang_items().iterator_trait().ok_or("Iterator")?;
+            let Some(next) = self
+                .tcx
+                .associated_items(iterator_trait)
+                .in_definition_order()
+                .find(|item| item.name().as_str() == "next")
+            else {
+                return Ok(None);
+            };
+            let projection = (into_iter_assoc, args);
+            if !self.operations.iter().any(|operation| {
+                operation.owner == owner
+                    && operation.method == next.def_id
+                    && operation.projection == Some(projection)
+            }) {
+                self.operations.push(Operation {
+                    owner,
+                    method: next.def_id,
+                    name: "into_iter_next".into(),
+                    declaration: "fn into_iter_next(mut arg0: Self_IntoIter) -> Option<Self_Item>"
+                        .into(),
+                    result: "Option<Self_Item>".into(),
+                    arg_count: 1,
+                    fallible: false,
+                    error_value: false,
+                    constant: false,
+                    projection: Some(projection),
+                    method_types: Vec::new(),
+                    concrete_witness: false,
+                    nested_witness: None,
+                    byte_buffer_args: Vec::new(),
+                });
+            }
+            let owner_name = crate::types::trait_name(self.tcx, owner);
+            let implementor = type_param_name(param.name, param.index);
+            let cursor = if parametric_enumerate.is_some() {
+                format!("{place}.0.0")
+            } else {
+                format!("{place}.0")
+            };
+            let witness_pull = format!("{owner_name}.into_iter_next<{implementor}>(mut {cursor})");
+            if parametric_enumerate.is_some() {
+                let count = format!("{place}.0.1");
+                let pair = self.unique_local(format!("baScanPair{n}"));
+                let index = self.unique_local(format!("baScanIndex{n}"));
+                lines.push(format!(
+                    "let {pulled}: Option<(u64, {item})> = match {witness_pull} {{ .Some({value}) => {{ let {index}: u64 = {count}
+    {count} += 1
+    let {pair}: (u64, {item}) = ({index}, {value})
+    Option<(u64, {item})>.Some({pair}) }}, .None => Option<(u64, {item})>.None }}"
+                ));
+            } else {
+                lines.push(format!(
+                    "let {pulled}: Option<{item}> = {witness_pull}"
+                ));
+            }
+        } else if enumerated_vec.is_some() {
             // The backing Vec is consumed in place from the front, exactly
             // like core's cursor advancing; the enumerate count advances
             // only when the inner iterator produced an element.

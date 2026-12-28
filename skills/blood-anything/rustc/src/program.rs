@@ -5706,6 +5706,8 @@ pub struct Program<'tcx> {
     // Concrete slice cursor implementors whose Iterator representation is the
     // immutable snapshot tuple (Vec<T>, (start, end)): pulling advances the
     // half-open window exactly like core's slice::Iter.
+    pub std_vec_iterator_impls:
+        std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String, String)>>,
     pub std_slice_cursor_iterator_impls:
         std::cell::RefCell<Vec<(DefId, String, String)>>,
     // Dependency-crate impls required by concrete instantiations:
@@ -6371,6 +6373,23 @@ impl<'tcx> Program<'tcx> {
             // Only next is synthesized for slice cursors: any other operation
             // would have to reproduce core's default exactly, which the
             // registration side rejects before reaching here.
+            return self.functions.values()
+                .filter(|f| f.todo.is_none())
+                .flat_map(|f| &f.operations)
+                .filter(|op| op.owner == owner)
+                .all(|op| self.types.tcx.is_lang_item(op.method, crate::LangItem::IteratorNext));
+        }
+        if self.types.tcx.lang_items().iterator_trait() == Some(owner)
+            && self.types.vec_into_iter_item(actual).is_some()
+        {
+            let Ok(implementor) = self.types.blood(actual) else {
+                return false;
+            };
+            let vecs = self.std_vec_iterator_impls.borrow();
+            if !vecs.iter().any(|(_, name, _)| *name == implementor) {
+                return false;
+            }
+            // Same restriction as slice cursors: only next is synthesized.
             return self.functions.values()
                 .filter(|f| f.todo.is_none())
                 .flat_map(|f| &f.operations)
@@ -8536,6 +8555,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         std_to_string_impls: std::cell::RefCell::new(Vec::new()),
         std_range_iterator_impls: std::cell::RefCell::new(Vec::new()),
         std_slice_cursor_iterator_impls: std::cell::RefCell::new(Vec::new()),
+        std_vec_iterator_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
         global_names: used,
     };
@@ -10339,6 +10359,43 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 } else {
                     definitions.push(format!(
                         "impl {name}<{item}> for {implementor} {{\n    {}\n}}",
+                        next
+                    ));
+                }
+            }
+            let mut seen_vecs = std::collections::HashSet::new();
+            for (owner, implementor, item) in program.std_vec_iterator_impls.borrow().iter() {
+                // Same skip-on-incomplete rule as the slice cursor impls.
+                if *owner != id
+                    || !seen_vecs.insert((implementor.clone(), item.clone()))
+                    || !operations.values().all(|op| {
+                        tcx.is_lang_item(op.method, crate::LangItem::IteratorNext)
+                    })
+                {
+                    continue;
+                }
+                // The vec cursor representation consumes the backing vector
+                // in place: pulling removes the front element exactly once,
+                // matching vec::IntoIter's pop-front order.
+                let next = format!(
+                    "fn next(mut arg0: Self) -> Option<{item}> {{
+        if arg0.len() == 0 {{
+            Option<{item}>.None
+        }} else {{
+            match (try arg0.remove(0)) {{
+                .Ok(baVecValue) => Option<{item}>.Some(baVecValue),
+                .Err(_) => Option<{item}>.None,
+            }}
+        }}
+    }}"
+                );
+                if operations.is_empty() {
+                    definitions.push(format!("impl {name}<{item}> for {implementor} {{}}"));
+                } else {
+                    definitions.push(format!(
+                        "impl {name}<{item}> for {implementor} {{
+    {}
+}}",
                         next
                     ));
                 }

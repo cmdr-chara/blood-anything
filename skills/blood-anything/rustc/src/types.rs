@@ -2774,16 +2774,27 @@ impl<'tcx> Types<'tcx> {
                         .enumerate_inner(source)
                         .and_then(|inner| self.vec_into_iter_item(inner))
                         .filter(|item| item.is_numeric() || item.is_bool());
+                    let enumerated_param = self
+                        .enumerate_inner(source)
+                        .filter(|inner| matches!(inner.kind(), ty::Param(_)));
                     let bare_vec = if enumerated.is_none() && enumerated_vec.is_none() {
                         self.vec_into_iter_item(source)
                             .filter(|item| item.is_numeric() || item.is_bool())
                     } else {
                         None
                     };
+                    // A type parameter source rides in the machine as the
+                    // opaque iterator value itself: pulls dispatch through
+                    // the Iterator witness exactly like the source's own
+                    // consumers, so no representation of the parametric
+                    // cursor is needed.
+                    let parametric = matches!(source.kind(), ty::Param(_));
                     if self.slice_iter_element(source).is_none()
                         && enumerated.is_none()
                         && enumerated_vec.is_none()
                         && bare_vec.is_none()
+                        && !parametric
+                        && enumerated_param.is_none()
                     {
                         return Err("scan representation source".into());
                     }
@@ -2792,7 +2803,7 @@ impl<'tcx> Types<'tcx> {
                     // state exactly. A vec-backed inner is its backing Vec.
                     let source = if let Some(inner) = enumerated {
                         format!("({}, u64)", self.blood(inner)?)
-                    } else if enumerated_vec.is_some() {
+                    } else if enumerated_vec.is_some() || enumerated_param.is_some() {
                         format!("({}, u64)", self.blood(self.enumerate_inner(source).unwrap())?)
                     } else {
                         self.blood(source)?
