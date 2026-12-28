@@ -6373,13 +6373,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let raw = self.check.expr_ty(arg);
                 let scalar = (ty.is_primitive() || self.program.types.is_copy(ty)) && ty == raw;
                 let snapshot = !scalar && self.closure_snapshot_argument(raw, ty);
+                if !scalar && !snapshot {
+                    return Err("non-scalar closure argument".into());
+                }
                 // A Copy reference can still write through to its owner. The
                 // temporary below would redirect those writes to a copy.
                 if self.has_interior_borrow(ty) {
                     return Err("local closure argument with interior borrow".into());
-                }
-                if !scalar && !snapshot {
-                    return Err("non-scalar closure argument".into());
                 }
                 let name =
                     self.unique_local(format!("baArg{}_{index}", e.hir_id.local_id.as_u32()));
