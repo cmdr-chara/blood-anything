@@ -3186,6 +3186,32 @@ impl<'tcx> Function<'tcx> {
         } else {
             self.params.len() == operation.arg_count
         };
+        // Same contract the row renderer proves: when the concrete body
+        // consumes a parameter the trait ABI only lends, the forward is a
+        // copy. That is exact solely for effect-free contents with a verified
+        // byte representation; every other shape has no witness at all.
+        let inputs = operation_input_parts(&operation.declaration);
+        let owned_compatible = self.owned.iter().all(|&index| {
+            let operation_move = inputs
+                .as_ref()
+                .and_then(|inputs| inputs.get(index))
+                .is_some_and(|(mode, _)| *mode == "move ");
+            let no_contract = inputs
+                .as_ref()
+                .is_none_or(|inputs| inputs.get(index).is_none());
+            // Copy contents leave no ownership question behind: reading the
+            // borrow already copies the value, so the consuming body receives
+            // exactly what rustc moves there. Non-Copy rows forward a clone,
+            // which is exact only for effect-free byte contents.
+            let copyable = self.params.get(index).is_some_and(|(_, ty)| {
+                matches!(
+                    ty.as_str(),
+                    "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "bool"
+                        | "f32" | "f64" | "u128" | "i128" | "char" | "str"
+                )
+            });
+            operation_move || no_contract || copyable
+        });
         self.todo.is_none()
             && !self.erased_borrows
             && self.output_constructor.is_none()
@@ -3198,6 +3224,7 @@ impl<'tcx> Function<'tcx> {
             && arity_matches
             && error_matches
             && mutable_compatible
+            && owned_compatible
     }
 
     // Same contract as supports_operation minus the arity comparison: an
@@ -11062,6 +11089,20 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         forward.push(format!("mut {storage}"));
                     } else if let Some(adapter) = adapted {
                         forward.push(adapter);
+                    } else if forward_mode == "move " && mode.is_empty() {
+                        // The row ABI lends this parameter while the concrete
+                        // body consumes it. Moving out of a read borrow is
+                        // not representable; forwarding a copy is exact only
+                        // for effect-free contents whose representation the
+                        // type system copies byte by byte. Everything else
+                        // keeps the witness blocked instead of emitting a row
+                        // Blood correctly refuses.
+                        if parameter_ty == "str" {
+                            forward.push(format!("{param}.clone()"));
+                        } else {
+                            supported = false;
+                            break;
+                        }
                     } else {
                         forward.push(format!("{forward_mode}{param}"));
                     }
