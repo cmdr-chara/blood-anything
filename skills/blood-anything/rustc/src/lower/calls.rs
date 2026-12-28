@@ -12475,10 +12475,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             crate::program::LoanProjectionKind::MapValue(_) => Some(loan.kind.slot(&loan_name)),
             _ => None,
         };
+        let caller_index = if let crate::program::LoanProjectionKind::EnumVariantIndexed(_, _, param) =
+            &loan.kind
+        {
+            self.loan_caller_index_text(extraction, *param)?
+        } else {
+            None
+        };
         let writeback = if direct_place.is_some() {
             String::new()
         } else {
-            self.loan_writeback_place(&owner_place, &loan, &loan_name)
+            self.loan_writeback_place(&owner_place, &loan, &loan_name, caller_index.as_deref())
         };
         Ok(Some((loan_name, extraction_code, writeback, direct_place)))
     }

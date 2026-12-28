@@ -5640,11 +5640,41 @@ let {pair} = {value}[{at}].clone()
         Ok(format!("{name}({value})"))
     }
 
+    // The caller-side expression feeding the parameter the callee indexed
+    // its chained loan with. Only literal or fixed-local expressions can be
+    // re-evaluated when the deferred writeback runs.
+    fn loan_caller_index_text(
+        &mut self,
+        extraction: &'tcx Expr<'tcx>,
+        param: usize,
+    ) -> Result<Option<String>, String> {
+        let argument = match extraction.kind {
+            E::MethodCall(_, receiver, args, _) => {
+                if param == 0 {
+                    Some(receiver)
+                } else {
+                    args.get(param - 1)
+                }
+            }
+            E::Call(_, args) => args.get(param),
+            _ => None,
+        };
+        let mut argument = argument;
+        while let Some(E::AddrOf(_, _, inner)) = argument.map(|arg| arg.kind) {
+            argument = Some(inner);
+        }
+        match argument {
+            Some(arg) if self.repeatable_index(arg) => Ok(Some(self.expr(arg)?)),
+            _ => Err("mutable loan index not repeatable".into()),
+        }
+    }
+
     fn loan_writeback_place(
         &self,
         owner_place: &str,
         loan: &crate::program::LoanProjection<'tcx>,
         loan_name: &str,
+        caller_index: Option<&str>,
     ) -> String {
         let payload = format!("({loan_name}[0]).clone()");
         match &loan.kind {
@@ -5663,6 +5693,18 @@ let {pair} = {value}[{at}].clone()
             }
             crate::program::LoanProjectionKind::EnumVariant(variant) => {
                 format!("{owner_place} = .{variant}({payload})")
+            }
+            crate::program::LoanProjectionKind::EnumVariantIndexed(variant, _, _) => {
+                let Some(index) = caller_index else {
+                    return String::new();
+                };
+                // The one-element loan vector carries the mutated element in
+                // its first slot and the untouched owner copy in the second.
+                // Reinserting the element into the copy rebuilds exactly the
+                // state the exclusive borrow guaranteed nobody else observed.
+                format!(
+                    "{{ match {loan_name}[1] {{ .{variant} {{ field0: baWbVec }} => {{ let baWbCopy = (baWbVec).clone(); baWbCopy[{index}] = ({loan_name}[0]).clone(); {owner_place} = .{variant}(baWbCopy) }}, _ => () }} }}"
+                )
             }
             crate::program::LoanProjectionKind::OptionalField(field) => {
                 format!("{owner_place}.{field} = .Some({payload})")
@@ -10296,6 +10338,19 @@ let {pair} = {value}[{at}].clone()
                     "match {owner} {{ .{variant} {{ field0: baLoanPayload }} => {option}.Some([(baLoanPayload).clone()]), _ => {option}.None }}"
                 )]))
             }
+            crate::program::LoanProjectionKind::EnumVariantIndexed(variant, index_id, _) => {
+                let payload_ty = self.ty(loan.payload)?;
+                let option = format!("Option<Vec<{payload_ty}>>");
+                let index_expr = match self.tcx.hir_node(*index_id) {
+                    hir::Node::Expr(expr) => expr,
+                    _ => return Err("loan index expression".into()),
+                };
+                let index = self.expr(index_expr)?;
+                let idx_local = self.unique_local(format!("baLoanIdx{}", index_id.local_id.as_u32()));
+                Ok(block(&[format!(
+                    "match {owner} {{ .{variant} {{ field0: baLoanVec }} => {{ let {idx_local}: u64 = {index}; if {idx_local} < baLoanVec.len() {{ {option}.Some([(baLoanVec[{idx_local}]).clone(), ({owner}).clone()]) }} else {{ {option}.None }} }}, _ => {option}.None }}"
+                )]))
+            }
             crate::program::LoanProjectionKind::OptionalField(field) => {
                 Ok(block(&[format!(
                     "match {owner}.{field} {{ .Some(value) => [(value).clone()], .None => {{ assert false }} }}"
@@ -14418,7 +14473,14 @@ let {pair} = {value}[{at}].clone()
                     {
                         let binding = self.local_name(key);
                         let body = self.loan_arm(&loan.kind, *owner_root, key, arm.body, self.check.expr_ty(e))?;
-                        let writeback = self.loan_writeback_place(owner_place, loan, &binding);
+                        let caller_index = if let crate::program::LoanProjectionKind::EnumVariantIndexed(_, _, param) =
+                            &loan.kind
+                        {
+                            self.loan_caller_index_text(head, *param)?
+                        } else {
+                            None
+                        };
+                        let writeback = self.loan_writeback_place(owner_place, loan, &binding, caller_index.as_deref());
                         let body = if writeback.is_empty() {
                             body
                         } else {

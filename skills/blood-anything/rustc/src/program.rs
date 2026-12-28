@@ -109,6 +109,10 @@ pub enum LoanProjectionKind {
     Field(Vec<String>),
     OptionalField(String),
     EnumVariant(String),
+    // The loan copies out one element of the owner enum's vector payload
+    // together with the whole owner. Only sound when the element type is the
+    // owner type itself, so the pair shares one homogeneous vector.
+    EnumVariantIndexed(String, hir::HirId, usize),
     // A one-element slice into the owner's vector. The caller writes
     // through it directly, even when several vectors can supply the loan.
     Indexed(hir::HirId),
@@ -2946,7 +2950,11 @@ fn loan_projection<'tcx>(
             kind: LoanProjectionKind::Indexed(root),
         });
     }
-    let tail = direct_tail(body.value)?;
+    let Some(tail) = direct_tail(body.value) else {
+        return None;
+    };
+    if !matches!(tail.kind, hir::ExprKind::Match(..)) {
+    }
     if !optional {
         if let Some((base, field)) = optional_loan_field(types, check, tail, payload)
             && loan_path_local(check, base) == Some(root)
@@ -2988,6 +2996,7 @@ fn loan_projection<'tcx>(
         return None;
     }
     let mut variant = None;
+    let mut indexed: Option<(String, hir::HirId, usize)> = None;
     let mut none = false;
     for arm in arms {
         if matches!(arm.pat.kind, PatKind::Wild) && loan_option_none(tcx, check, arm.body) {
@@ -2999,16 +3008,124 @@ fn loan_projection<'tcx>(
             if variant.replace(name).is_some() {
                 return None;
             }
+        } else if payload == owner
+            && let Some((name, index, param)) =
+                loan_indexed_variant_binding(tcx, types, check, arm, owner, body)
+        {
+            if none || variant.is_some() {
+                return None;
+            }
+            if indexed.replace((name, index, param)).is_some() {
+                return None;
+            }
         }
     }
     if !none {
         return None;
+    }
+    if indexed.is_none() && variant.is_none() {
+    }
+    if let Some((name, index, param)) = indexed {
+        return Some(LoanProjection {
+            input: input_index,
+            payload,
+            kind: LoanProjectionKind::EnumVariantIndexed(name, index, param),
+        });
     }
     Some(LoanProjection {
         input: input_index,
         payload,
         kind: LoanProjectionKind::EnumVariant(variant?),
     })
+}
+
+// An arm like `Value::Array(vec) => vec.get_mut(index)` chains the loan into
+// the vector payload of the matched variant. The copy-out carries the element
+// and the whole owner in one homogeneous vector, so the element type must be
+// the owner type itself and the variant field must be a standard vector of
+// the owner. The index is retained so the copy-out can evaluate it inside the
+// body exactly where Rust does.
+fn loan_indexed_variant_binding<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    check: &TypeckResults<'tcx>,
+    arm: &hir::Arm<'tcx>,
+    owner: Ty<'tcx>,
+    fn_body: &hir::Body<'tcx>,
+) -> Option<(String, hir::HirId, usize)> {
+    if arm.guard.is_some() {
+        return None;
+    }
+    let PatKind::TupleStruct(ref path, [inner], dots) = arm.pat.kind else {
+        return None;
+    };
+    if dots.as_opt_usize().is_some() {
+        return None;
+    }
+    let PatKind::Binding(_, key, _, None) = inner.kind else {
+        return None;
+    };
+    let binding_ty = check.node_type(key);
+    let ty::Ref(_, vec_ty, hir::Mutability::Mut) = binding_ty.kind() else {
+        return None;
+    };
+    let ty::Adt(vec_def, vec_args) = vec_ty.kind() else {
+        return None;
+    };
+    if !tcx.is_diagnostic_item(rustc_span::sym::Vec, vec_def.did())
+        || !types.global_allocator(vec_args)
+        || vec_args.type_at(0) != owner
+    {
+        return None;
+    }
+    let Res::Def(DefKind::Ctor(..), ctor) = check.qpath_res(path, arm.pat.hir_id) else {
+        return None;
+    };
+    let variant_did = tcx.parent(ctor);
+    if tcx.def_kind(variant_did) != DefKind::Variant {
+        return None;
+    }
+    let mut body = arm.body;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = body.kind {
+        body = inner;
+    }
+    let hir::ExprKind::MethodCall(_, receiver, [index], _) = body.kind else {
+        return None;
+    };
+    if !check.expr_ty(index).is_usize() {
+        return None;
+    }
+    let Some(method) = check.type_dependent_def_id(body.hir_id) else {
+        return None;
+    };
+    if !inherent_slice_method(tcx, method, &["get_mut"]) {
+        return None;
+    }
+    if loan_path_local(check, receiver) != Some(key) {
+        return None;
+    }
+    // The writeback re-evaluates the index at the caller through the matching
+    // argument, so the index must be exactly one parameter, possibly behind
+    // the reference dereference of a by-reference self.
+    let mut index_cursor = index;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = index_cursor.kind {
+        index_cursor = inner;
+    }
+    if let hir::ExprKind::Unary(hir::UnOp::Deref, inner) = index_cursor.kind {
+        index_cursor = inner;
+    }
+    let hir::ExprKind::Path(ref index_path) = index_cursor.kind else {
+        return None;
+    };
+    let Res::Local(index_local) = check.qpath_res(index_path, index_cursor.hir_id) else {
+        return None;
+    };
+    let Some(param) = fn_body.params.iter().position(|param| {
+        matches!(param.pat.kind, PatKind::Binding(_, binding, _, None) if binding == index_local)
+    }) else {
+        return None;
+    };
+    Some((ident(tcx.item_name(variant_did)), index.hir_id, param))
 }
 
 // The host owns a concrete object and lends a handle to Blood. Erasing
@@ -6065,6 +6182,7 @@ impl<'tcx> Program<'tcx> {
                 matches!(
                     loan.kind,
                     LoanProjectionKind::Field(_) | LoanProjectionKind::EnumVariant(_)
+                        | LoanProjectionKind::EnumVariantIndexed(..)
                         | LoanProjectionKind::OptionalField(_)
                 )
             })
