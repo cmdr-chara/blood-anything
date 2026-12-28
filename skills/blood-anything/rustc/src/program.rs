@@ -3044,11 +3044,20 @@ fn positive_inert_tree<'tcx>(
             // type's own formatting, so the check is limited to captures.
             if self.capturing {
                 let payload_ty = self.check.expr_ty(cursor).peel_refs();
-                if matches!(payload_ty.kind(), ty::Adt(def, _) if def.did().is_local())
-                    && !fmt_impl_positive(self.tcx, self.types, payload_ty, self.depth + 1, self.visiting)
-                {
-                    self.violation = true;
-                    return;
+                if let ty::Adt(def, _) = payload_ty.kind() {
+                    let scannable = if def.did().is_local() {
+                        fmt_impl_positive(self.tcx, self.types, payload_ty, self.depth + 1, self.visiting)
+                    } else {
+                        // A type from another dependency can implement the
+                        // formatting traits with arbitrary effects which the
+                        // trap cannot reproduce; only the standard library is
+                        // sealed by the orphan rules into content-only writes.
+                        matches!(self.tcx.crate_name(def.did().krate).as_str(), "core" | "alloc" | "std")
+                    };
+                    if !scannable {
+                        self.violation = true;
+                        return;
+                    }
                 }
             }
             let positive = match cursor.kind {
@@ -3057,7 +3066,13 @@ fn positive_inert_tree<'tcx>(
                 hir::ExprKind::AddrOf(_, hir::Mutability::Not, _)
                 | hir::ExprKind::Unary(hir::UnOp::Deref, _)
                 | hir::ExprKind::Field(..) => true,
-                hir::ExprKind::Tup(_) | hir::ExprKind::Array(_) => true,
+                hir::ExprKind::Tup(_) | hir::ExprKind::Array(_) => {
+                    !self.types.handwritten_drop_in_tree(
+                        self.check.expr_ty(cursor),
+                        0,
+                        &mut std::collections::HashSet::new(),
+                    )
+                }
                 hir::ExprKind::Repeat(elem, _) => {
                     // Repeating an inert element copies it; copies of a
                     // drop-carrying element would run in Rust during

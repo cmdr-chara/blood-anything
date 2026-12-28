@@ -724,6 +724,32 @@ pub fn probe(x: u32) -> u32 { x }
         assert todos is not None
         self.assertIsNone(todos["idx_insert"])
 
+    def test_negative_drop_tuple_in_panic_payload(self):
+        # A tuple temporary containing a drop type is dropped during
+        # unwinding in Rust; the trap representation drops nothing.
+        todos = self.verify("""
+pub enum Val { Null, Arr(Vec<Val>), N(u32) }
+
+pub struct Bomb;
+impl Drop for Bomb {
+    fn drop(&mut self) {}
+}
+impl std::fmt::Debug for Bomb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("bomb") }
+}
+
+pub fn idx_insert<'a>(v: &'a mut Val, at: usize) -> &'a mut Val {
+    match v {
+        Val::Arr(vec) => vec.get_mut(at).unwrap_or_else(|| panic!("missing")),
+        _ => panic!("wrong variant {:?}", (Bomb, 1u32)),
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos["idx_insert"])
+
 
 if __name__ == "__main__":
     unittest.main()
