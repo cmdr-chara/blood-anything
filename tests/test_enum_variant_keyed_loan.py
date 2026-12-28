@@ -221,6 +221,50 @@ pub fn probe(x: u32) -> u32 { x }
 """)
         self.assertIsNotNone(todos.get("obj_get_mut"))
 
+    def test_nested_loan_composition(self):
+        """A loan extraction whose owner is the element of an enclosing loan
+        chains the copy-out: the inner writeback reinserts into the outer
+        element copy before the outer writeback reinserts it into the owner,
+        exactly the LIFO order Blood defers guarantee."""
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+
+pub fn obj_get_mut<'a>(v: &'a mut Val, key: &str) -> Option<&'a mut Val> {
+    match v {
+        Val::Obj(map) => map.get_mut(key),
+        _ => None,
+    }
+}
+
+pub fn probe(x: u32) -> u32 {
+    let mut leaf_map = BTreeMap::new();
+    leaf_map.insert("leaf".to_string(), Val::N(5));
+    let mut inner_val = leaf_map;
+    let mut outer_map = BTreeMap::new();
+    outer_map.insert("nested".to_string(), Val::Obj(inner_val));
+    let mut outer = Val::Obj(outer_map);
+    let nested = match obj_get_mut(&mut outer, "nested") {
+        Some(inner) => match obj_get_mut(inner, "leaf") {
+            Some(leaf) => { *leaf = Val::N(x % 11); 1 }
+            None => 0,
+        },
+        None => 0,
+    };
+    let total = match outer {
+        Val::Obj(map) => map.values().map(|it| match it {
+            Val::Obj(inner) => inner.values().map(|l| match l { Val::N(n) => *n, _ => 0 }).sum::<u32>(),
+            _ => 0,
+        }).sum(),
+        _ => 0,
+    };
+    nested * 100 + total
+}
+""")
+        self.assertIsNone(todos["obj_get_mut"])
+        self.assertIsNone(todos["probe"])
+
     def test_forwarding_loan_composition(self):
         """A whole-body forward to another loan-projected function is the
         same loan one level up: callers consume it identically and the

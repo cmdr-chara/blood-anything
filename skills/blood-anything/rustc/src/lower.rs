@@ -6010,10 +6010,17 @@ let {pair} = {value}[{at}].clone()
         if self.program.types.borrowed(output) || region_escape {
             return Err("mutable loan escape".into());
         }
+        let mut nested = NestedLoanOwnerScan {
+            lower: self,
+            key,
+            owners: std::collections::HashSet::new(),
+        };
+        intravisit::Visitor::visit_expr(&mut nested, body);
         let mut scan = LoanBindingScan {
             check: &self.check,
             key,
             violation: false,
+            exempt: nested.owners,
         };
         intravisit::Visitor::visit_expr(&mut scan, body);
         if scan.violation {
@@ -15456,6 +15463,10 @@ struct LoanBindingScan<'a, 'tcx> {
     check: &'a Checked<'tcx>,
     key: hir::HirId,
     violation: bool,
+    // Owner positions of nested loan extractions: passing the loan element
+    // into another loan-projection extraction chains the copy-out, it does
+    // not escape the binding.
+    exempt: std::collections::HashSet<hir::HirId>,
 }
 
 impl<'tcx> intravisit::Visitor<'tcx> for LoanBindingScan<'_, 'tcx> {
@@ -15487,8 +15498,49 @@ impl<'tcx> intravisit::Visitor<'tcx> for LoanBindingScan<'_, 'tcx> {
                 self.check.qpath_res(path, e.hir_id),
                 Res::Local(id) if id == self.key
             )
+            && !self.exempt.contains(&e.hir_id)
         {
             self.violation = true;
+        }
+        intravisit::walk_expr(self, e);
+    }
+}
+
+// Collects the owner positions of nested loan extractions inside a loan arm.
+// The owner may sit behind the mutable reborrow of the call shape; anything
+// computed is not a plain chain and stays a violation.
+struct NestedLoanOwnerScan<'a, 'b, 'tcx> {
+    lower: &'a Lower<'b, 'tcx>,
+    key: hir::HirId,
+    owners: std::collections::HashSet<hir::HirId>,
+}
+
+impl<'tcx> intravisit::Visitor<'tcx> for NestedLoanOwnerScan<'_, '_, 'tcx> {
+    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        let mut cursor = e;
+        while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
+            cursor = inner;
+        }
+        if let Some((loan, owner)) = self.lower.loan_source(cursor) {
+            let mut place = owner;
+            while let E::DropTemps(inner) | E::Use(inner, _) = place.kind {
+                place = inner;
+            }
+            if let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, inner) = place.kind {
+                place = inner;
+                while let E::DropTemps(inner) | E::Use(inner, _) = place.kind {
+                    place = inner;
+                }
+            }
+            if let E::Path(ref path) = place.kind
+                && matches!(
+                    self.lower.check.qpath_res(path, place.hir_id),
+                    Res::Local(id) if id == self.key
+                )
+            {
+                self.owners.insert(place.hir_id);
+            }
+            let _ = loan;
         }
         intravisit::walk_expr(self, e);
     }
