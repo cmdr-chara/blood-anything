@@ -19,6 +19,42 @@ pub fn generic_count<T: Copy>(n: u32, tag: T) -> u32 {
         1 + generic_count(n - 1, tag)
     }
 }
+
+pub fn even<T: Copy>(n: u32, tag: T) -> bool {
+    if n == 0 {
+        true
+    } else {
+        odd(n - 1, tag)
+    }
+}
+
+pub fn odd<T: Copy>(n: u32, tag: T) -> bool {
+    if n == 0 {
+        false
+    } else {
+        even(n - 1, tag)
+    }
+}
+'''
+
+APP_TWO_CALLERS = '''
+pub fn probe(x: u32) -> u32 {
+    gxdep::generic_count(x % 8, 0u8)
+}
+
+pub fn probe_indirect(x: u32) -> u32 {
+    probe(x) + gxdep::generic_count(x % 4, 0u8)
+}
+'''
+
+APP_MUTUAL = '''
+pub fn probe_parity(x: u32) -> u32 {
+    if gxdep::even(x % 6, 0u8) {
+        1
+    } else {
+        0
+    }
+}
 '''
 
 APP = '''
@@ -85,6 +121,44 @@ class ExternalInstance(unittest.TestCase):
                 "    assert probe(8u32) == 0u32\n"
                 "    assert probe(23u32) == 7u32\n"
                 "    assert probe(100u32) == 4u32\n"
+                "}\n"
+            )
+            run = subprocess.run(
+                ["blood", "test", "--engine", "native", "--json", "--db", str(out / "dbt"), str(test)],
+                capture_output=True,
+                timeout=240,
+                cwd=out,
+                env={"PATH": "/home/ubuntu/.local/ba-tools:/usr/bin:/bin", "BLOOD_NO_VERDICT_CACHE": "1"},
+            )
+            report = json.loads(run.stdout)
+            self.assertEqual(report.get("passed"), 1, run.stdout[:400])
+            self.assertEqual(report.get("failed"), 0)
+
+    def test_two_callers_share_one_instance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data, _ = self.translate(Path(tmp), APP_TWO_CALLERS)
+            names = [i["name"] for i in data.get("instances", []) if "generic_count" in i["name"]]
+            self.assertEqual(len(names), 1, f"deduplication broken: {names}")
+            for f in data["functions"]:
+                self.assertIsNone(f.get("todo"), f.get("todo"))
+
+    def test_mutual_recursion_differential(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data, out = self.translate(Path(tmp), APP_MUTUAL)
+            inst = next(
+                (i for i in data.get("instances", []) if "even" in i["name"]), None
+            )
+            self.assertIsNotNone(inst, "mutual recursion instance missing")
+            self.assertIsNone(inst.get("todo"), inst.get("todo"))
+            test = out / "direct_test.blood"
+            test.write_text(
+                "namespace baport\n\n"
+                'test "parity_diff" {\n'
+                "    assert probe_parity(0u32) == 1u32\n"
+                "    assert probe_parity(1u32) == 0u32\n"
+                "    assert probe_parity(2u32) == 1u32\n"
+                "    assert probe_parity(7u32) == 0u32\n"
+                "    assert probe_parity(8u32) == 1u32\n"
                 "}\n"
             )
             run = subprocess.run(
