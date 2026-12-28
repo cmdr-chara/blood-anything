@@ -10188,114 +10188,90 @@ let {pair} = {value}[{at}].clone()
         Ok(block(&[format!("match {mode}{owner} {arms}")]))
     }
 
-    // A view used only by the following call can own the local for the
-    // duration of the reborrow. Return the field to the same binding before
-    // any subsequent statement. Rust excludes access to the owner during
-    // the loan and the view has no destructor or other non-scalar fields.
-    fn scoped_view_call(
-        &mut self,
-        block: &'tcx hir::Block<'tcx>,
-        index: usize,
-        local: &'tcx hir::LetStmt<'tcx>,
-    ) -> Result<Option<Vec<String>>, String> {
-        let Some(init) = local.init else { return Ok(None) };
-        let E::Struct(_, fields, hir::StructTailExpr::None) = init.kind else {
+    // A discarded `x?` statement whose value is `source.as_ref().filter(cb)`
+    // never observes the loan payload: the borrow checker confines the loan
+    // to the predicate, and Blood reads the owner in place. Emitting only the
+    // boolean test avoids reconstructing any Option around the payload, so
+    // no copy, clone or move is needed for any payload type and no view of
+    // the owner survives the expression.
+    fn discarded_try_filter_loan(&mut self, x: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let E::Match(head, _, MatchSource::TryDesugar(_)) = x.kind else {
             return Ok(None);
         };
-        let ty = self.check.expr_ty(init);
-        let types = &self.program.types;
-        let Some(loan) = types.exclusive_loan(ty) else {
+        let E::Call(_, [value]) = head.kind else {
             return Ok(None);
         };
-        let PatKind::Binding(hir::BindingMode::MUT, key, _, None) = local.pat.kind else {
+        if !self.check.expr_ty(value).ty_adt_def().is_some_and(|d| {
+            self.tcx.is_lang_item(d.did(), crate::LangItem::Option)
+        }) {
             return Ok(None);
+        }
+        let ret = match self.closure_output {
+            Some(output) => output,
+            None => normalized_signature(self.tcx, self.key)?.output(),
         };
-        let Some(hir::Stmt { kind: StmtKind::Semi(call), .. }) = block.stmts.get(index + 1) else {
-            return Ok(None);
-        };
-        let E::Call(fun, args) = call.kind else { return Ok(None) };
-        if local.els.is_some() || !self.check.expr_ty(call).is_unit()
-            || !matches!(self.check.expr_ty(fun).kind(), ty::FnDef(id, _) if id.is_local())
+        if !ret
+            .ty_adt_def()
+            .is_some_and(|d| self.tcx.is_lang_item(d.did(), crate::LangItem::Option))
         {
             return Ok(None);
         }
-        let check = &self.check;
-        let plain_borrow = |arg: &Expr<'tcx>| {
-            check.expr_ty(arg) == check.expr_ty_adjusted(arg)
-                && check.expr_adjustments(arg).iter().all(|adj| {
-                    matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_))
-                })
-        };
-        // Other arguments cannot provide another loan that could be
-        // exchanged with this one or retain it after the call.
-        let mut borrowed = false;
-        for arg in args {
-            let E::AddrOf(hir::BorrowKind::Ref, mode, place) = arg.kind else {
-                return Ok(None);
-            };
-            let Some(binding) = self.expr_local(place) else { return Ok(None) };
-            if !plain_borrow(arg) {
-                return Ok(None);
-            }
-            if binding == key {
-                if borrowed || mode != hir::Mutability::Mut {
-                    return Ok(None);
-                }
-                borrowed = true;
-            } else if mode == hir::Mutability::Mut && types.borrowed(check.expr_ty(place)) {
-                return Ok(None);
-            }
-        }
-        let mut scan = KeyUseScan { check: &self.check, key, found: false };
-        for stmt in &block.stmts[index + 2..] {
-            intravisit::Visitor::visit_stmt(&mut scan, stmt);
-        }
-        if let Some(tail) = block.expr {
-            intravisit::Visitor::visit_expr(&mut scan, tail);
-        }
-        if !borrowed || scan.found {
-            return Ok(None);
-        }
-        let Some(field) = fields.iter().find(|field| field.ident.name == loan) else {
+        let E::MethodCall(_, receiver, [arg], _) = value.kind else {
             return Ok(None);
         };
-        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, owner) = field.expr.kind else {
+        let Some(filter_method) = self.check.type_dependent_def_id(value.hir_id) else {
             return Ok(None);
         };
-        let Some(source) = self.expr_local(owner) else { return Ok(None) };
-        let target = check.expr_ty(owner);
-        if !matches!(self.tcx.parent_hir_node(source), hir::Node::LetStmt(_))
-            || target.is_ref()
-            || types.is_partial_view(target)
-            || !types.snapshot_cloneable_data(target)
-            || !plain_borrow(field.expr)
-            || !check.expr_adjustments(owner).is_empty()
+        if !self.is_option_method(filter_method)
+            || self.tcx.item_name(filter_method).as_str() != "filter"
         {
             return Ok(None);
         }
-        let slot = self.expr(owner)?;
-        let name = self.local_name(key);
-        let restore = format!("{slot} = move {name}.{}", ident(field.ident));
-        let mut entries = Vec::new();
-        for field in fields {
-            let label = ident(field.ident);
-            let value = if field.ident.name == loan {
-                format!("move {slot}")
-            } else {
-                if !matches!(field.expr.kind, E::Path(_) | E::Lit(_)) {
-                    return Ok(None);
-                }
-                self.expr(field.expr)?
-            };
-            entries.push(format!("{label}: {value}"));
+        let E::MethodCall(_, source, [], _) = receiver.kind else {
+            return Ok(None);
+        };
+        let Some(as_ref_method) = self.check.type_dependent_def_id(receiver.hir_id) else {
+            return Ok(None);
+        };
+        if !self.is_option_method(as_ref_method)
+            || self.tcx.item_name(as_ref_method).as_str() != "as_ref"
+        {
+            return Ok(None);
         }
-        let view = types.partial_view_type(ty)?;
-        self.bindings.insert(key, name.clone());
-        Ok(Some(vec![
-            format!("let {name}: {view} = {view} {{ {} }}", entries.join(", ")),
-            self.expr(call)?,
-            restore,
-        ]))
+        let ty::Adt(source_option, source_args) = self.check.expr_ty(source).peel_refs().kind()
+        else {
+            return Ok(None);
+        };
+        if !self.tcx.is_lang_item(source_option.did(), crate::LangItem::Option) {
+            return Ok(None);
+        }
+        let ty::Adt(view_option, view_args) = self.check.expr_ty(receiver).kind() else {
+            return Ok(None);
+        };
+        if !self.tcx.is_lang_item(view_option.did(), crate::LangItem::Option) {
+            return Ok(None);
+        }
+        let ty::Ref(_, view_payload, hir::Mutability::Not) = view_args.type_at(0).kind() else {
+            return Ok(None);
+        };
+        if self.tcx.erase_and_anonymize_regions(*view_payload)
+            != self
+                .tcx
+                .erase_and_anonymize_regions(source_args.type_at(0))
+        {
+            return Ok(None);
+        }
+        let n = x.hir_id.local_id.as_u32();
+        let payload = self.unique_local(format!("baPayload{n}"));
+        let test = self.unique_local(format!("baLoanTest{n}"));
+        let mut lines = Vec::new();
+        let body = self.iterator_callback(arg, &[&payload], &mut lines)?;
+        let source = self.expr(source)?;
+        lines.push(format!(
+            "let {test}: bool = match {source} {{ .Some({payload}) => {body}, .None => false }}"
+        ));
+        lines.push(format!("if !{test} {{ return .None }}"));
+        Ok(Some(block(&lines)))
     }
 
     fn statement_lines(&mut self, b: &'tcx hir::Block<'tcx>) -> Result<Vec<String>, String> {
@@ -11531,6 +11507,18 @@ let {pair} = {value}[{at}].clone()
                 StmtKind::Expr(x) | StmtKind::Semi(x) => {
                     if let Some(write) = self.discarded_byte_write(x)? {
                         lines.push(write);
+                        continue;
+                    }
+                    // A discarded try on an Option filter over as_ref never
+                    // observes the payload: the loan only feeds the
+                    // predicate. Test it in place and return early on
+                    // rejection, without reconstructing any Option around
+                    // the borrowed payload. Nothing is copied or moved, no
+                    // view of the owner survives the expression, and the
+                    // predicate runs exactly once inside Some, in the
+                    // original order.
+                    if let Some(test) = self.discarded_try_filter_loan(x)? {
+                        lines.push(test);
                         continue;
                     }
                     // A discarded loan needs no writeback: the callee has
