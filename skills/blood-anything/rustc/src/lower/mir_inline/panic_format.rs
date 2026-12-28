@@ -36,7 +36,30 @@ impl<'tcx> MirInline<'_, '_, 'tcx> {
             && self.pure_format_path(self.body, bb, true).is_some()
     }
 
+    pub(super) fn inert_debug_data(&self, ty: Ty<'tcx>, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match ty.kind() {
+            _ if ty.is_numeric() || ty.is_bool() || ty.is_char() => true,
+            ty::Tuple(fields) if fields.is_empty() => true,
+            ty::Tuple(fields) => fields
+                .iter()
+                .all(|field| self.inert_debug_data(field, depth + 1)),
+            ty::Ref(_, inner, hir::Mutability::Not) => self.inert_debug_data(*inner, depth + 1),
+            _ => false,
+        }
+    }
+
     fn inert_debug(&self, ty: Ty<'tcx>) -> Option<()> {
+        // The core Debug implementations for scalars and tuples only write
+        // their representation to the formatter. They cannot mutate outside
+        // state, so replacing the unreachable panic payload by a trap cannot
+        // drop an observable effect. User implementations are still inspected
+        // through MIR below.
+        if self.inert_debug_data(ty, 0) {
+            return Some(());
+        }
         let tcx = self.tcx();
         let debug = tcx.get_diagnostic_item(sym::Debug)?;
         let method = tcx

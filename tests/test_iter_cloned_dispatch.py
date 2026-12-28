@@ -53,7 +53,7 @@ NEGATIVE = r"""
 pub struct Bad { pub n: u64 }
 impl Clone for Bad {
     fn clone(&self) -> Self {
-        std::hint::black_box(());
+        let _ = std::process::id();
         Bad { n: self.n + 1 }
     }
 }
@@ -215,7 +215,7 @@ fn main() {
             root = Path(temporary)
             _, report = self.translate(root, NEGATIVE)
             items = {item["name"]: item for item in report["functions"]}
-            self.assertEqual(items["Bad_clone"]["todo"], "call to std::hint::black_box")
+            self.assertEqual(items["Bad_clone"]["todo"], "call to std::process::id")
             self.assertIsNone(items["cloned_values"]["todo"])
             self.assertEqual(items["use_bad"]["todo"], "concrete trait witness")
             self.assertEqual(items["concrete_bad"]["todo"], "Clone witness implementation")

@@ -114,7 +114,7 @@ pub unsafe fn nested_unsafe(xs: &[u32], at: *const usize) -> u32 {
     unsafe { *xs.get_unchecked(*at) }
 }
 
-pub unsafe fn unchecked_and_unproven(xs: &[u32], at: usize) -> u32 {
+pub unsafe fn composed_read(xs: &[u32], at: usize) -> u32 {
     unsafe { *xs.get_unchecked(at) + unsafe_unchecked_read(xs, at) }
 }
 
@@ -133,6 +133,7 @@ pub unsafe fn unsafe_custom_deref_read(xs: &CustomSlice) -> u32 {
         items = {item["name"]: item for item in report["functions"]}
         for name in [
             "unsafe_unchecked_read",
+            "composed_read",
             "unsafe_tail_len",
             "unsafe_window_len",
             "unsafe_chained_array_read",
@@ -155,7 +156,7 @@ pub unsafe fn unsafe_custom_deref_read(xs: &CustomSlice) -> u32 {
             items["unsafe_custom_deref_read"]["todo"],
             "method core::slice::<impl [T]>::get_unchecked",
         )
-        for name in ["unsafe_raw_read", "nested_unsafe", "unchecked_and_unproven"]:
+        for name in ["unsafe_raw_read", "nested_unsafe"]:
             self.assertEqual(items[name]["todo"], "unsafe or variadic function", name)
         self.assertEqual(items["unsafe_store_ref"]["todo"], "mutable unit view source")
 
@@ -165,7 +166,7 @@ fn main() {
     for x in [0u64, 1, 2, 7, u64::MAX] {
         let xs = [10u32, 20, 30];
         println!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             unsafe { unsafe_unchecked_read(&xs, x as usize) },
             unsafe { unsafe_tail_len::<u32>(&xs, x as usize) },
             unsafe {
@@ -186,6 +187,7 @@ fn main() {
             unsafe_write_caller(x, (x % 251) as u32),
             nested_caller(x, x),
             delayed_caller(x, (x % 251) as u32),
+            unsafe { composed_read(&xs, (x % 3) as usize) },
         );
     }
 }
@@ -201,8 +203,9 @@ fn main() {
             'test "proven unsafe function bodies" {',
         ]
         for x, row in zip(samples, rows):
-            read, tail, window, chained, casts, read_caller, tail_caller, window_caller, plain, generic, generic_caller, write, nested, delayed = row.split(",")
+            read, tail, window, chained, casts, read_caller, tail_caller, window_caller, plain, generic, generic_caller, write, nested, delayed, composed = row.split(",")
             checks.extend([
+                f"    assert composed_read([10u32, 20u32, 30u32], {x % 3}u64) == {composed}u32",
                 f"    assert unsafe_unchecked_read([10u32, 20u32, 30u32], {x}u64) == {read}u32",
                 f"    assert unsafe_tail_len<u32>([10u32, 20u32, 30u32], {x}u64) == {tail}u64",
                 f"    assert unsafe_tail_len__u32([10u32, 20u32, 30u32], {x}u64) == {tail}u64",

@@ -685,7 +685,14 @@ fn callable_parameter<'tcx>(
         return false;
     }
     let (invoked, stored) = callback_uses(tcx, body, index);
-    !stored && (whole_parameter(sig, index) || invoked)
+    // Invocation can erase a callback object received as `self` or `&mut
+    // self`, but not one nested inside an ADT input: that parameter is still
+    // needed to name the containing type even when a BaFn* witness calls it.
+    let is = |t: Ty<'_>| matches!(t.kind(), ty::Param(p) if p.index == index);
+    let within = |t: Ty<'_>| t.walk().filter_map(|arg| arg.as_type()).any(is);
+    let receiver_parameter = sig.inputs().iter().any(|&t| is(t.peel_refs()))
+        && sig.inputs().iter().all(|&t| is(t.peel_refs()) || !within(t));
+    !stored && (whole_parameter(sig, index) || (invoked && receiver_parameter))
 }
 
 fn callback_uses<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> (bool, bool) {
@@ -1518,12 +1525,22 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     // iterator cursor even when Item is concrete. Treating the
                     // owned input as a plain sequence would erase its actual
                     // iterator state and drop the witness requirement.
-                    if Some(tr) == self.tcx.lang_items().iterator_trait()
-                        && matches!(
-                            self.tcx.item_name(method).as_str(),
-                            "all" | "any" | "find" | "find_map"
-                        )
-                        && matches!(receiver.kind, hir::ExprKind::Path(_))
+                    let terminal = self.tcx.item_name(method);
+                    let forward = Some(tr) == self.tcx.lang_items().iterator_trait()
+                        && matches!(terminal.as_str(), "all" | "any" | "find" | "find_map");
+                    let reverse = terminal.as_str() == "rfind"
+                        && self.tcx.crate_name(tr.krate).as_str() == "core"
+                        && self.tcx.item_name(tr).as_str() == "DoubleEndedIterator";
+                    if forward && terminal.as_str() == "find_map"
+                        && let Some((base, owner, _)) =
+                            crate::types::reversed_reborrow(self.tcx, self.check, method, receiver)
+                        && let ty::Param(param) = self.check.expr_ty(base).peel_refs().kind()
+                    {
+                        self.uses.insert((owner, param.index));
+                        self.iterator_cursors.insert(param.index);
+                    }
+                    if (forward || reverse)
+                        && matches!(receiver.kind, hir::ExprKind::Path(_) | hir::ExprKind::Field(..))
                         && let ty::Param(param) = self
                             .check
                             .expr_ty_adjusted(receiver)

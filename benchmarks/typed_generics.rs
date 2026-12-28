@@ -142,6 +142,7 @@ fn print_canvas_probe() {
         println!("    }}");
     }
     println!("    fn pixel_black() -> u8 {{ 0 }}");
+    println!("    fn pixel_eq(arg0: u8, arg1: u8) -> bool {{ arg0 == arg1 }}");
     println!("    fn pixel_white() -> u8 {{ 255 }}");
     println!("    fn pixel_blend(mut arg0: u8, arg1: u8) -> () {{ arg0 = arg1 }}");
     println!("}}");
@@ -290,6 +291,7 @@ fn canvas_projection_snapshots() {
         println!("    fn {method}(arg0: Self, move x: u32, move y: u32) -> Ext_image__Luma<u8> {{ let at: u64 = ((y * 4) + x).to_u64()\n        Ext_image__Luma<u8> {{ field0: [arg0.data[at]] }} }}");
     }
     println!("    fn pixel_black() -> Ext_image__Luma<u8> {{ Ext_image__Luma<u8> {{ field0: [0u8] }} }}");
+    println!("    fn pixel_eq(arg0: Ext_image__Luma<u8>, arg1: Ext_image__Luma<u8>) -> bool {{ arg0.field0[0] == arg1.field0[0] }}");
     println!("    fn pixel_white() -> Ext_image__Luma<u8> {{ Ext_image__Luma<u8> {{ field0: [255u8] }} }}");
     println!("    fn pixel_blend(mut arg0: Ext_image__Luma<u8>, other: Ext_image__Luma<u8>) -> () {{ arg0 = other }}");
     println!("}}");

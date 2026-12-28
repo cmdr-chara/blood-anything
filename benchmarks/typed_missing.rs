@@ -1911,6 +1911,7 @@ pub fn imageproc() {
         println!("    fn {method}(arg0: Self, move x: u32, move y: u32) -> u8 {{ arg0.data[((y * arg0.width) + x).to_u64()] }}");
     }
     println!("    fn pixel_black() -> u8 {{ 0 }}");
+    println!("    fn pixel_eq(arg0: u8, arg1: u8) -> bool {{ arg0 == arg1 }}");
     println!("    fn pixel_white() -> u8 {{ 255 }}");
     println!("    fn pixel_blend(mut arg0: u8, arg1: u8) -> () {{ arg0 = arg1 }}");
     println!("}}");

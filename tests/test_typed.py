@@ -2278,7 +2278,7 @@ pub fn lengths(n: u32) -> u32 {
 pub fn flags(n: u32) -> u32 {
     choose::<true, {-7}>(n) ^ choose::<false, 1>(n)
 }
-fn blocked<const N: usize>(a: [u32; N]) -> u32 { std::hint::black_box(a[0]) }
+fn blocked<const N: usize>(a: [u32; N]) -> u32 { a[0] ^ std::process::id() }
 fn relay<const N: usize>(a: [u32; N]) -> u32 { blocked(a) }
 pub fn caller(n: u32) -> u32 { relay([n, 2, 3]) }
 """)
@@ -2449,7 +2449,7 @@ pub fn recover(x: i32) -> i32 {
     def test_blocked_specializations_and_growing_types(self):
         source = self.root / "blocked.rs"
         source.write_text("""
-fn unsupported(n: u32) -> u32 { std::hint::black_box(n) }
+fn unsupported(n: u32) -> u32 { n ^ std::process::id() }
 fn inner<T: Copy>(x: T) -> u32 { unsupported(5) }
 fn outer<T: Copy>(x: T) -> u32 { inner(x) }
 pub fn caller(n: u32) -> u32 { outer(n) }

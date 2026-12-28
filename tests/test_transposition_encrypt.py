@@ -213,7 +213,7 @@ fn main() {
             report = json.loads((port / "translation.json").read_text())
             items = {item["rust"]: item for item in report["functions"]}
             self.assertIsNone(items["encrypt"]["todo"])
-            self.assertIsNotNone(items["transposition"]["todo"])
+            self.assertIsNone(items["transposition"]["todo"])
             self.assertIsNone(items["decrypt"]["todo"])
 
             cases = [

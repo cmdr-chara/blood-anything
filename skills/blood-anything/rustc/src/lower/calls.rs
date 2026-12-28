@@ -777,9 +777,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    pub(super) fn scalar_sequence_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
-        let ty = ty.peel_refs();
-        let element = match ty.kind() {
+    fn sequence_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let element = match ty.peel_refs().kind() {
             ty::Slice(element) | ty::Array(element, _) => *element,
             ty::Adt(def, args)
                 if self.tcx.is_diagnostic_item(sym::Vec, def.did())
@@ -789,6 +788,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             _ => return None,
         };
+        Some(element)
+    }
+
+    pub(super) fn scalar_sequence_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let element = self.sequence_element(ty)?;
         (element.is_numeric() && !wide_int(element) || element.is_bool() || element.is_char())
             .then_some(element)
     }
@@ -6146,16 +6150,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             let callee = explicit_deref_path.unwrap_or(fun);
             return Ok(format!("{}({})", self.expr(callee)?, args.join(", ")));
         }
-        // Fallible callbacks require a value-returning witness. The concrete
-        // function pointer specialization uses the same std.Result value ABI.
+        // A fixed mutable binding to a callback parameter names the same
+        // slot as the BaFnMut witness receiver. Fallible callbacks use the
+        // value-returning witness too; the concrete function pointer
+        // specialization uses the same std.Result value ABI.
         if self.fixed_local(fun)
             && let ty::Ref(_, inner, hir::Mutability::Mut) = self.check.expr_ty(fun).kind()
-            && result_parts(self.tcx, self.check.expr_ty(e)).is_some()
         {
             match inner.kind() {
                 ty::Param(_) => return self.stored_callback(e, fun, args),
                 ty::FnPtr(..)
-                    if !self.program.types.borrowed(self.check.expr_ty(e))
+                    if result_parts(self.tcx, self.check.expr_ty(e)).is_some()
+                        && !self.program.types.borrowed(self.check.expr_ty(e))
                         && args.iter().all(|arg| {
                             let ty = self.check.expr_ty(arg);
                             ty == self.check.expr_ty_adjusted(arg)
@@ -12241,6 +12247,34 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(crate::lower::block(&lines))
     }
 
+    pub(super) fn copy_sequence_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        if let Some(element) = self.scalar_sequence_element(ty) {
+            return Some(element);
+        }
+        let element = self.sequence_element(ty)?;
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let generic = matches!(element.kind(), ty::Param(_) | ty::Alias(..));
+        (self.tcx.type_is_copy_modulo_regions(env, element)
+            && self.plain_copy_data(element)
+            && !self.handwritten_clone(element)
+            && (generic || (!element.has_non_region_param() && !self.program.types.borrowed(element))))
+            .then_some(element)
+    }
+
+    // copy_from_slice never invokes Clone. A generic read must detach the
+    // value through its Copy witness, including reads from an exact chunk.
+    fn slice_copy_value(&self, source: Ty<'tcx>, access: String) -> Code {
+        let element = self.copy_sequence_element(source).ok_or("copy_from_slice element")?;
+        if matches!(element.kind(), ty::Param(_) | ty::Alias(..)) {
+            let witness = self.copy_witness(element)?;
+            return Ok(format!("{witness}.copy_value({access})"));
+        }
+        if element.is_primitive() && !wide_int(element) {
+            return Ok(access);
+        }
+        Ok(format!("{access}.clone()"))
+    }
+
     fn mutable_slice_chunk_copy_target(
         &self,
         receiver: &'tcx Expr<'tcx>,
@@ -13878,6 +13912,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("{owner}[{}]", self.expr(index)?));
         }
         if name == "copy_from_slice"
+            && self.inherent_slice_method(id, &[name])
             && let [source_arg] = args
             && let Some((chunk, range)) = self.mutable_slice_chunk_copy_target(receiver)
         {
@@ -13904,13 +13939,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 format!("{} * {} + ({start}) + {at}", chunk.at, chunk.width)
             };
+            let value = self.slice_copy_value(self.check.expr_ty(receiver), format!("{copied}[{at}]"))?;
             lines.push(format!("let {copied} = {}", self.expr(source_arg)?));
             lines.push(format!("assert {copied}.len() == {count}"));
             lines.push(format!("let {at}: u64 = 0"));
             lines.push(format!(
                 "while {at} < {count} {}",
                 block(&[
-                    format!("{}[{offset}] = {copied}[{at}]", chunk.source),
+                    format!("{}[{offset}] = {value}", chunk.source),
                     format!("{at} += 1"),
                 ])
             ));
@@ -16806,9 +16842,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.push("()".into());
                 return Ok(block(&lines));
             }
-            if !elem.is_numeric() && !elem.is_bool() && !elem.is_char() || wide_int(elem) {
+            let value = if name == "copy_from_slice" {
+                self.slice_copy_value(source_ty, format!("{src}[{at}]"))?
+            } else if self.scalar_sequence_element(source_ty).is_some() {
+                format!("{src}[{at}].clone()")
+            } else {
                 return Err("copy_from_slice element".into());
-            }
+            };
             let mut source_expr = source;
             while let E::Use(inner, _) | E::DropTemps(inner) | E::AddrOf(_, _, inner) =
                 source_expr.kind
@@ -16825,7 +16865,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.push(format!("assert {src}.len() == ({end} - {start})"));
                 lines.push(format!("let {at}: u64 = 0"));
                 lines.push(format!(
-                    "while {at} < {src}.len() {{ {base}[{start} + {at}] = {src}[{at}].clone(); {at} = {at} + 1 }}"
+                    "while {at} < {src}.len() {{ {base}[{start} + {at}] = {value}; {at} = {at} + 1 }}"
                 ));
                 lines.push("()".into());
                 return Ok(block(&lines));
@@ -16836,7 +16876,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push(format!("assert {src}.len() == {place}.len()"));
             lines.push(format!("let {at}: u64 = 0"));
             lines.push(format!(
-                "while {at} < {src}.len() {{ {place}[{at}] = {src}[{at}].clone(); {at} = {at} + 1 }}"
+                "while {at} < {src}.len() {{ {place}[{at}] = {value}; {at} = {at} + 1 }}"
             ));
             lines.push("()".into());
             return Ok(block(&lines));
@@ -17078,6 +17118,55 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if name == "as_bytes" && args.is_empty() && text && tcx.trait_of_assoc(id).is_none() {
             return self.expr(receiver);
+        }
+        if name == "repeat"
+            && let [count] = args
+            && self.inherent_slice_method(id, &["repeat"])
+            && let ty::Slice(element) = self.check.expr_ty(receiver).peel_refs().kind()
+        {
+            // alloc::slice::repeat copies Copy elements bitwise. The length
+            // multiplication is checked before allocation; the source and
+            // repetition count are each evaluated once, in argument order.
+            if !element.is_primitive() || wide_int(*element) {
+                return Err("slice repeat element".into());
+            }
+            let element_ty = self.ty(*element)?;
+            let suffix = e.hir_id.local_id.as_u32();
+            let source = self.unique_local(format!("baRepeatSource{suffix}"));
+            let repetitions = self.unique_local(format!("baRepeatCount{suffix}"));
+            let capacity = self.unique_local(format!("baRepeatCapacity{suffix}"));
+            let owned = self.unique_local(format!("baRepeatOwned{suffix}"));
+            let sequence = self.unique_local(format!("baRepeatSequence{suffix}"));
+            let out = self.unique_local(format!("baRepeatOut{suffix}"));
+            let round = self.unique_local(format!("baRepeatRound{suffix}"));
+            let at = self.unique_local(format!("baRepeatAt{suffix}"));
+            let bits = tcx.data_layout.pointer_size().bits();
+            let max_usize = (1u128 << bits) - 1;
+            let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            let size = tcx.layout_of(env.as_query_input(*element))
+                .map_err(|_| "slice repeat layout")?.size.bytes();
+            let max_items = (max_usize / 2) / u128::from(size.max(1));
+            return Ok(block(&[
+                format!("let {source} = {}", self.expr(receiver)?),
+                format!(
+                    "let {owned}: Vec<{element_ty}> = {{ let {sequence}: [{element_ty}] = {source}\n    {sequence}.to_vec() }}"
+                ),
+                format!("let {repetitions}: u64 = {}", self.expr(count)?),
+                format!(
+                    "assert {owned}.len() == 0 || {repetitions} <= {max_usize}u64 / {owned}.len()"
+                ),
+                format!("let {capacity}: u64 = {owned}.len() * {repetitions}"),
+                format!("assert {capacity} <= {max_items}u64"),
+                format!("let {out}: Vec<{element_ty}> = Vec.with_capacity<{element_ty}>({capacity})"),
+                format!(
+                    "if {capacity} > 0 {{ for {round} in 0..{repetitions} {} }}",
+                    block(&[format!(
+                        "for {at} in 0..{owned}.len() {}",
+                        block(&[format!("{out}.push({owned}[{at}])")])
+                    )])
+                ),
+                out,
+            ]));
         }
         if text
             && name == "repeat"

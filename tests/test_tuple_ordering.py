@@ -239,6 +239,7 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
                 "    fn height(arg0: TinyContains) -> u32 { arg0.height }",
                 "    fn pixel_black() -> Ext_image__Luma<u32> { Ext_image__Luma<u32> { field0: [0u32] } }",
                 "    fn pixel_blend(mut arg0: Ext_image__Luma<u32>, arg1: Ext_image__Luma<u32>) -> () { () }",
+                "    fn pixel_eq(arg0: Ext_image__Luma<u32>, arg1: Ext_image__Luma<u32>) -> bool { arg0.field0[0] == arg1.field0[0] }",
                 "    fn pixel_white() -> Ext_image__Luma<u32> { Ext_image__Luma<u32> { field0: [255u32] } }",
                 "    fn unsafe_get_pixel(arg0: TinyContains, move arg1: u32, move arg2: u32) -> Ext_image__Luma<u32> {",
                 "        BaTrait_image_GenericImageView.get_pixel(arg0, move arg1, move arg2)",

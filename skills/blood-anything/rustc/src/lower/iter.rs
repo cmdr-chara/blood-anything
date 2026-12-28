@@ -579,7 +579,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 match part.kind {
                     PatKind::Wild => true,
                     PatKind::Binding(_, key, _, None) =>
-                        self.check.pat_binding_modes().get(key) == Some(&hir::BindingMode::REF),
+                        matches!(self.check.pat_binding_modes().get(key),
+                            Some(&hir::BindingMode::REF) | Some(&hir::BindingMode::REF_MUT)),
                     _ => false,
                 }
             }))
@@ -4431,6 +4432,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.direct_opaque_into_call(recv).is_some()
     }
 
+    pub(super) fn iterator_cursor_place(&self, terminal: DefId, recv: &Expr<'tcx>) -> bool {
+        // Polling next reuses the same place on every iteration. A field
+        // on a local struct is stable, unlike an indexed or computed base.
+        match recv.kind {
+            E::Path(_) => true,
+            E::Field(base, _) => {
+                matches!(self.tcx.item_name(terminal).as_str(), "find" | "find_map" | "rfind")
+                    && self.expr_local(base).is_some()
+                    && self.check.expr_ty(base).peel_refs() == self.check.expr_ty_adjusted(base).peel_refs()
+                    && self.check.expr_ty(base).peel_refs().ty_adt_def().is_some_and(|def| def.is_struct())
+            }
+            _ => false,
+        }
+    }
+
     // A direct `into_iter` on a generic IntoIterator input has no Blood
     // collection representation. Materialize only the opaque iterator state;
     // terminals then poll `next` in a while loop with their usual per-item
@@ -4441,22 +4457,27 @@ impl<'tcx> Lower<'_, 'tcx> {
         recv: &'tcx Expr<'tcx>,
         setup: &mut Vec<String>,
     ) -> Result<Option<String>, String> {
-        // Method lookup on &mut I can select I's own implementation. A
-        // next loop needs both the terminal and try_fold to be defaults.
-        if matches!(recv.kind, E::Path(_))
+        // Only reduce a default terminal and its default short-circuit
+        // reduction. A reverse cursor must never enter a forward pipeline.
+        let reborrow = crate::types::reversed_reborrow(self.tcx, &self.check, terminal, recv);
+        let reverse = reborrow.is_some() || self.tcx.item_name(terminal).as_str() == "rfind";
+        let recv = reborrow.map_or(recv, |(base, _, _)| base);
+        if self.iterator_cursor_place(terminal, recv)
             && let ty::Ref(_, inner, hir::Mutability::Mut) = self.check.expr_ty_adjusted(recv).kind()
             && (matches!(inner.kind(), ty::Param(_)) || !inner.has_non_region_param())
         {
-            let iterator = self.tcx.lang_items().iterator_trait().ok_or("Iterator")?;
-            let Some(next) = self
-                .tcx
-                .associated_items(iterator)
-                .in_definition_order()
-                .find(|item| item.name().as_str() == "next")
-                .map(|item| item.def_id)
-            else {
-                return Err("Iterator::next".into());
+            let (iterator, required) = match reborrow {
+                Some((_, owner, by_ref)) => (owner, by_ref),
+                None => (self.tcx.trait_of_assoc(terminal).ok_or("iterator trait")?, terminal),
             };
+            let method = |name: &str| {
+                self.tcx.associated_items(iterator).in_definition_order()
+                    .find(|item| item.name().as_str() == name)
+                    .map(|item| item.def_id)
+                    .ok_or("iterator method")
+            };
+            let next = method(if reverse { "next_back" } else { "next" })?;
+            let reduction = method(if reverse { "try_rfold" } else { "try_fold" })?;
             let receiver_ty = self.check.expr_ty_adjusted(recv);
             let site = self.tcx.mk_args(&[receiver_ty.into()]);
             let next = self.call_operation_with_site(
@@ -4468,15 +4489,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Some(site),
             )?;
             if let ty::Param(param) = inner.kind() {
-                self.default_reductions.insert((iterator, param.index));
-                self.default_reductions.insert((terminal, param.index));
+                self.default_reductions.insert((reduction, param.index));
+                self.default_reductions.insert((required, param.index));
             } else {
                 let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-                if traits::iterator_try_fold_overridden(self.tcx, env, iterator, *inner) {
-                    return Err("iterator try_fold witness".into());
+                if traits::iterator_method_overridden(self.tcx, env, reduction, *inner) {
+                    return Err(format!("iterator {} witness", self.tcx.item_name(reduction)));
                 }
             }
             return Ok(Some(next));
+        }
+        if reverse {
+            return Ok(None);
         }
         let Some(into_call) = self.direct_opaque_into_call(recv) else {
             return Ok(None);
@@ -5499,7 +5523,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         suffix: u32,
         setup: &mut Vec<String>,
     ) -> Result<Option<(MutableSliceChunk, String, bool)>, String> {
-        if self.scalar_sequence_element(self.check.expr_ty(base)).is_none() {
+        let ty = self.check.expr_ty(base);
+        if self.scalar_sequence_element(ty).is_none()
+            && (partial || self.copy_sequence_element(ty).is_none())
+        {
             return Ok(None);
         }
         let mut place_setup = Vec::new();
@@ -5964,12 +5991,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("mutable zip binding".into());
         };
         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-        let ty::Slice(element) = *self.check.expr_ty(source).peel_refs().kind() else {
+        let source_ty = self.check.expr_ty(source);
+        let (element, owned_vec) = if let ty::Slice(element) = *source_ty.peel_refs().kind() {
+            (element, false)
+        } else if let Some(element) = self.scalar_sequence_element(source_ty)
+            && self.program.types.vec_element(source_ty).is_some()
+        {
+            (element, true)
+        } else {
             return Err("mutable zip shared slice".into());
         };
-        if dots.as_opt_usize().is_some()
-            || !matches!(right.kind, PatKind::Ref(inner, ..)
+        let right_binding = if owned_vec {
+            matches!(right.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None))
+        } else {
+            matches!(right.kind, PatKind::Ref(inner, ..)
                 if matches!(inner.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None)))
+        };
+        if dots.as_opt_usize().is_some()
+            || !right_binding
             || !matches!(self.check.pat_ty(left).kind(), ty::Ref(_, item, hir::Mutability::Mut)
                 if self.tcx.type_is_copy_modulo_regions(env, *item))
             || !self.tcx.type_is_copy_modulo_regions(env, element)
@@ -6115,7 +6154,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(value);
         }
-        if let ("rfind", [predicate]) = (name, args) {
+        if let ("rfind", [predicate]) = (name, args)
+            && self.program.types.integer_range(self.check.expr_ty(recv))
+        {
             return self.reverse_find(e, recv, predicate);
         }
         if let Some(value) = self.chars_snapshot_terminal(recv, name, args)? {
@@ -6168,18 +6209,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             let place_ty = self.check.expr_ty(place);
             if matches!(place_ty.kind(), ty::Param(_) | ty::Alias(..))
-                && let Some(rev_method) = self.check.type_dependent_def_id(recv.hir_id)
-                && let Some(owner) = self
-                    .tcx
-                    .explicit_clauses_of(rev_method)
-                    .clauses
-                    .iter()
-                    .filter_map(|(clause, _)| clause.as_trait_clause())
-                    .map(|bound| bound.skip_binder().def_id())
-                    .find(|tr| {
-                        self.tcx.crate_name(tr.krate).as_str() == "core"
-                            && self.tcx.item_name(*tr).as_str() == "DoubleEndedIterator"
-                    })
+                && let Some(rev) = self.check.type_dependent_def_id(recv.hir_id)
+                && let Some(owner) = crate::types::reverse_iterator_trait(self.tcx, rev)
                 && let Some(nth_back) = self
                     .tcx
                     .associated_items(owner)
@@ -6380,7 +6411,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.iterator_method(e, "for_each")
             && let E::MethodCall(_, left, [right], _) = recv.kind
             && self.iterator_method(recv, "zip")
-            && crate::types::shared_slice(self.check.expr_ty(right))
+            && (crate::types::shared_slice(self.check.expr_ty(right))
+                || self.program.types.vec_element(self.check.expr_ty(right)).is_some())
             && let E::MethodCall(_, target, [], _) = left.kind
             && matches!(self.check.expr_ty(target).peel_refs().kind(), ty::Slice(_) | ty::Array(..))
             && crate::types::mutable_slice(self.check.expr_ty_adjusted(target))
@@ -6521,10 +6553,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // Keep callable parameters on the trait dispatch path so custom
         // terminals receive the callback unchanged.
-        let direct_opaque = if matches!(name, "all" | "any" | "find" | "find_map")
-            && (!matches!(recv.kind, E::Path(_))
-                || matches!(args, [arg] if matches!(arg.kind, E::Closure(_))))
+        let direct_opaque = if matches!(name, "all" | "any" | "find" | "find_map" | "rfind")
             && let Some(id) = self.check.type_dependent_def_id(e.hir_id)
+            && (!self.iterator_cursor_place(id, recv)
+                || matches!(args, [arg] if matches!(arg.kind, E::Closure(_))))
             && self.resolved(id, self.check.node_args(e.hir_id)).0 == id
         {
             self.direct_opaque_iterator_pipeline(id, recv, &mut setup)
@@ -6538,6 +6570,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 opaque_loop = Some(loopinfo);
                 Ok(("baOpaque".into(), false))
             }
+            Ok(None) if name == "rfind" => Err("rfind source".into()),
             Ok(None) if name == "collect" => {
                 match self.opaque_map_pipeline(recv, &mut setup, &mut steps, &mut item) {
                     Ok(Some(loopinfo)) => {
@@ -6722,7 +6755,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // can move a non-Copy search result out of the loop. Other sources
         // can bind the item through a view into the underlying collection.
         let found = self.check.expr_ty(e);
-        let movable_owned = matches!(name, "find" | "find_map")
+        let movable_owned = matches!(name, "find" | "find_map" | "rfind")
             && opaque_loop.is_some()
             && matches!(found.kind(), ty::Adt(def, args)
                 if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
@@ -7017,7 +7050,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 };
                 (".None".into(), update)
             }
-            ("find", [f]) => {
+            ("find" | "rfind", [f]) => {
                 let snapshot = self.program.types.snapshot_output(found);
                 if !snapshot
                     && (!self.plain_copy_data(found) || self.program.types.borrowed(found))
@@ -8848,8 +8881,8 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did())))
             && let PatKind::Tuple([index_pat, value], dots) = field.pat.kind
             && dots.as_opt_usize().is_none()
-            && let PatKind::Binding(hir::BindingMode::NONE, index_key, _, None) = index_pat.kind
-            && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = value.kind
+            && (matches!(index_pat.kind, PatKind::Wild)
+                || matches!(index_pat.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None)))
             && let Some(place) = self.exclusive_place(place, &mut setup)?
         {
             let len = self.unique_local(format!("baEnumLen{}", source.hir_id.local_id.as_u32()));
@@ -8874,8 +8907,10 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     ));
                 }
             }
-            self.bindings.insert(index_key, binder.clone());
-            self.bindings.insert(key, format!("{place}[{binder}]"));
+            if let PatKind::Binding(_, index_key, _, None) = index_pat.kind {
+                self.bindings.insert(index_key, binder.clone());
+            }
+            self.bind_pattern(value, &format!("{place}[{binder}]"), &mut steps)?;
             steps.push(self.expr(some.body)?);
             setup.push(format!("for {binder} in {start}..{len} {}", block(&steps)));
             return Ok(block(&setup));

@@ -557,6 +557,52 @@ pub(crate) fn extend_method(tcx: TyCtxt<'_>, method: DefId) -> bool {
         && Some(owner) == iter_export(tcx, "Extend")
 }
 
+// Resolve the trait from Iterator::rev's own bound. The call site may
+// use a blanket implementation on a reborrow rather than on the cursor.
+pub(crate) fn reverse_iterator_trait(tcx: TyCtxt<'_>, method: DefId) -> Option<DefId> {
+    tcx.explicit_clauses_of(method).clauses.iter()
+        .filter_map(|(clause, _)| clause.as_trait_clause())
+        .map(|bound| bound.skip_binder().def_id())
+        .find(|tr| {
+            tcx.crate_name(tr.krate).as_str() == "core"
+                && tcx.item_name(*tr).as_str() == "DoubleEndedIterator"
+        })
+}
+
+// Rev<&mut I>::try_fold forwards to I::try_rfold for a sized I.
+// Both the reborrow and the reduction must be the inherited defaults.
+pub(crate) fn reversed_reborrow<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &ty::TypeckResults<'tcx>,
+    terminal: DefId,
+    rev: &'tcx hir::Expr<'tcx>,
+) -> Option<(&'tcx hir::Expr<'tcx>, DefId, DefId)> {
+    let hir::ExprKind::MethodCall(_, borrow, [], _) = rev.kind else { return None };
+    let hir::ExprKind::MethodCall(_, base, [], _) = borrow.kind else { return None };
+    let rev_method = check.type_dependent_def_id(rev.hir_id)?;
+    let by_ref = check.type_dependent_def_id(borrow.hir_id)?;
+    let iterator = tcx.lang_items().iterator_trait()?;
+    if tcx.trait_of_assoc(by_ref) != Some(iterator) || tcx.item_name(by_ref).as_str() != "by_ref" {
+        return None;
+    }
+    let cursor = check.node_args(borrow.hir_id).type_at(0);
+    let mutable_cursor = |value: Ty<'tcx>| {
+        matches!(value.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if *inner == cursor)
+    };
+    if [terminal, rev_method].iter().any(|&m| tcx.trait_of_assoc(m) != Some(iterator))
+        || tcx.item_name(terminal).as_str() != "find_map"
+        || tcx.item_name(rev_method).as_str() != "rev"
+        || !matches!(cursor.kind(), ty::Param(_))
+        || !(check.expr_ty(base) == cursor || mutable_cursor(check.expr_ty(base)))
+        || !mutable_cursor(check.expr_ty_adjusted(base))
+        || !mutable_cursor(check.expr_ty(borrow))
+        || check.node_args(rev.hir_id).type_at(0) != check.expr_ty(borrow)
+    {
+        return None;
+    }
+    Some((base, reverse_iterator_trait(tcx, rev_method)?, by_ref))
+}
+
 // A wrapper returning Once<T> may still run arbitrary code before returning.
 pub(crate) fn extend_once_argument<'tcx>(
     tcx: TyCtxt<'tcx>,

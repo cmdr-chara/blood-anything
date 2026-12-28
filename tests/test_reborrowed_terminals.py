@@ -274,6 +274,120 @@ pub fn jump_find_map_state() -> (Option<u32>, u32) {
 pub fn jump_owned_find_map_state() -> Option<u32> {
     direct_owned_find_map(Jump(0))
 }
+pub struct BackJump(pub u32);
+impl Iterator for BackJump {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        self.0 += 1;
+        Some(self.0)
+    }
+}
+impl DoubleEndedIterator for BackJump {
+    fn next_back(&mut self) -> Option<u32> {
+        self.0 += 1;
+        Some(self.0)
+    }
+    fn try_rfold<B, F, R>(&mut self, init: B, mut f: F) -> R
+    where
+        F: FnMut(B, u32) -> R,
+        R: Try<Output = B>,
+    {
+        self.0 += 42;
+        f(init, self.0)
+    }
+}
+
+pub struct BackStep(pub u32, pub u32);
+impl Iterator for BackStep {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.0 >= self.1 { None } else { self.0 += 1; Some(self.0) }
+    }
+}
+impl DoubleEndedIterator for BackStep {
+    fn next_back(&mut self) -> Option<u32> {
+        if self.0 >= self.1 { None } else { self.1 -= 1; Some(self.1) }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct BackShortcut(u32);
+impl Iterator for BackShortcut {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.0 < 3 { self.0 += 1; Some(self.0) } else { None }
+    }
+}
+impl DoubleEndedIterator for BackShortcut {
+    fn next_back(&mut self) -> Option<u32> {
+        if self.0 < 3 { self.0 += 1; Some(self.0) } else { None }
+    }
+    fn rfind<P>(&mut self, _predicate: P) -> Option<u32>
+    where
+        P: FnMut(&u32) -> bool,
+    {
+        self.0 = 99;
+        None
+    }
+}
+
+pub struct ChangedBorrow(pub u32);
+impl Iterator for ChangedBorrow {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> { None }
+    fn by_ref(&mut self) -> &mut Self {
+        self.0 += 7;
+        self
+    }
+}
+impl DoubleEndedIterator for ChangedBorrow {
+    fn next_back(&mut self) -> Option<u32> { Some(self.0) }
+}
+
+pub fn reverse_map<I: DoubleEndedIterator<Item = u32>>(it: &mut I) -> Option<u32> {
+    it.by_ref().rev().find_map(|value| if value > 0 { Some(value) } else { None })
+}
+pub fn pass_reverse_map<I: DoubleEndedIterator<Item = u32>>(it: &mut I) -> Option<u32> {
+    reverse_map(it)
+}
+pub fn reverse_jump() -> Option<u32> { pass_reverse_map(&mut BackJump(0)) }
+pub fn reverse_jump_caller() -> Option<u32> { reverse_jump() }
+pub fn reverse_borrow() -> Option<u32> { pass_reverse_map(&mut ChangedBorrow(1)) }
+pub fn reverse_borrow_caller() -> Option<u32> { reverse_borrow() }
+pub fn reverse_step() -> Option<u32> { pass_reverse_map(&mut BackStep(0, 3)) }
+
+pub fn direct_rfind<I: DoubleEndedIterator<Item = u32>>(it: &mut I) -> Option<u32> {
+    it.rfind(|x| *x > 0)
+}
+pub fn direct_owned_rfind<I: DoubleEndedIterator<Item = u32>>(mut it: I) -> Option<u32> {
+    it.rfind(|x| *x > 0)
+}
+pub fn forward_back<I: DoubleEndedIterator<Item = u32>>(it: &mut I) -> Option<u32> {
+    direct_rfind(it)
+}
+pub fn indirect_jump() -> Option<u32> {
+    forward_back(&mut BackJump(0))
+}
+pub fn indirect_caller() -> Option<u32> { indirect_jump() }
+pub fn indirect_shortcut() -> (Option<u32>, u32) {
+    let mut it = BackShortcut(0);
+    (forward_back(&mut it), it.0)
+}
+pub fn use_back_step() -> Option<u32> {
+    let mut it = BackStep(0, 3);
+    direct_rfind(&mut it)
+}
+pub fn backjump_rfind_state() -> (Option<u32>, u32) {
+    let mut it = BackJump(0);
+    (direct_rfind(&mut it), it.0)
+}
+pub fn backjump_owned_rfind_state() -> Option<u32> {
+    direct_owned_rfind(BackJump(0))
+}
+pub fn use_backshortcut_owned() -> Option<u32> {
+    direct_owned_rfind(BackShortcut(0))
+}
+
 pub fn use_shortcut_owned() -> Option<u32> {
     direct_owned_find_map(Shortcut(0))
 }
@@ -299,7 +413,17 @@ TRYFOLD_ORACLE_TAIL = r"""
 fn main() {
     assert_eq!(use_override(), (false, Some(9)));
     assert!(!forwarded_override());
+    assert_eq!(reverse_jump_caller(), Some(42));
+    assert_eq!(reverse_borrow_caller(), Some(8));
+    assert_eq!(reverse_step(), Some(2));
+    assert_eq!(indirect_caller(), Some(42));
+    assert_eq!(indirect_shortcut(), (None, 99));
+    let mut step = BackStep(0, 3);
+    assert_eq!(forward_back(&mut step), Some(2));
+    assert_eq!(step.1, 2);
+    assert_eq!(forward_back(&mut BackStep(0, 0)), None);
     println!("{:?}:{:?}:{:?}:{:?}:{:?}", use_step(), jump_all_state(), jump_find_state(), jump_find_map_state(), use_shortcut_owned());
+    println!("{:?}:{:?}:{:?}:{:?}", use_back_step(), backjump_rfind_state(), backjump_owned_rfind_state(), use_backshortcut_owned());
 }
 """
 
@@ -514,8 +638,11 @@ test "reborrowed all and find terminals" {
             oracle = subprocess.run([oracle_bin], capture_output=True, text=True)
             self.assertEqual(oracle.returncode, 0, oracle.stdout + oracle.stderr)
             self.assertEqual(
-                oracle.stdout.strip(),
-                "(true, Some(1)):(true, 42):(Some(42), 42):(Some(52), 42):None",
+                oracle.stdout.strip().splitlines(),
+                [
+                    "(true, Some(1)):(true, 42):(Some(42), 42):(Some(52), 42):None",
+                    "Some(2):(Some(42), 42):Some(42):None",
+                ],
             )
 
             port, report = self.translate(root, TRYFOLD_OVERRIDE)
@@ -528,6 +655,17 @@ test "reborrowed all and find terminals" {
             self.assertIsNone(items["forwarded_override"]["todo"])
             self.assertIn(items["jump_find_map_state"]["todo"], {"concrete trait witness", "iterator try_fold witness"})
             self.assertIn(items["jump_owned_find_map_state"]["todo"], {"concrete trait witness", "iterator try_fold witness"})
+            for name in ("direct_rfind", "direct_owned_rfind", "use_back_step", "use_backshortcut_owned"):
+                self.assertIsNone(items[name]["todo"], name)
+            for name in ("reverse_map", "pass_reverse_map", "reverse_step"):
+                self.assertIsNone(items[name]["todo"], name)
+            for name in ("reverse_borrow", "reverse_jump"):
+                self.assertEqual(items[name]["todo"], "concrete trait witness", name)
+                self.assertEqual(items[name + "_caller"]["todo"], "blocked by " + name)
+            self.assertIsNone(items["indirect_shortcut"]["todo"])
+            self.assertEqual(items["indirect_caller"]["todo"], "blocked by indirect_jump")
+            for name in ("backjump_rfind_state", "backjump_owned_rfind_state", "indirect_jump"):
+                self.assertIn(items[name]["todo"], {"concrete trait witness", "iterator try_rfold witness"})
             self.assertIsNone(items["use_shortcut_owned"]["todo"])
 
             test = port / "tryfold_direct_test.blood"
@@ -540,6 +678,25 @@ test "direct reborrowed terminals keep default try_fold witnesses" {
     assert direct_owned_find_map<Step>(move Step { field0: 0u32, field1: 3u32 }) == Option<u32>.Some(11u32)
     assert direct_owned_find_map__Shortcut(Shortcut { field0: 0u32 }) == Option<u32>.None
     assert use_shortcut_owned() == Option<u32>.None
+    assert reverse_map<BackStep>(mut BackStep { field0: 0u32, field1: 3u32 }) == Option<u32>.Some(2u32)
+    assert pass_reverse_map<BackStep>(mut BackStep { field0: 0u32, field1: 0u32 }) == Option<u32>.None
+    assert reverse_step() == Option<u32>.Some(2u32)
+    assert direct_rfind<BackStep>(mut BackStep { field0: 0u32, field1: 3u32 }) == Option<u32>.Some(2u32)
+    assert direct_owned_rfind<BackStep>(move BackStep { field0: 0u32, field1: 3u32 }) == Option<u32>.Some(2u32)
+    let step = BackStep { field0: 0u32, field1: 3u32 }
+    assert forward_back<BackStep>(mut step) == Option<u32>.Some(2u32)
+    assert step.field1 == 2u32
+    assert forward_back<BackStep>(mut BackStep { field0: 0u32, field1: 0u32 }) == Option<u32>.None
+    let shortcut = BackShortcut { field0: 0u32 }
+    assert direct_rfind__BackShortcut(mut shortcut) == Option<u32>.None
+    assert shortcut.field0 == 99u32
+    assert direct_owned_rfind__BackShortcut(BackShortcut { field0: 0u32 }) == Option<u32>.None
+    assert forward_back__BackShortcut(mut BackShortcut { field0: 0u32 }) == Option<u32>.None
+    let indirect = indirect_shortcut()
+    assert indirect.0 == Option<u32>.None
+    assert indirect.1 == 99u32
+    assert use_back_step() == Option<u32>.Some(2u32)
+    assert use_backshortcut_owned() == Option<u32>.None
     assert use_step().0 == true
     assert use_step().1 == Option<u32>.Some(1u32)
     assert direct_all__Override(mut Override {}) == false

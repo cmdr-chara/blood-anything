@@ -1,4 +1,4 @@
-"""Direct Rust/Blood comparison for imageproc row and column sums."""
+"""Direct Rust/Blood comparison for imageproc integral sums and box_filter."""
 
 import json
 import os
@@ -27,7 +27,7 @@ class ImageprocIntegral(unittest.TestCase):
             self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["row_running_sum", "column_running_sum"]:
+            for name in ["row_running_sum", "column_running_sum", "box_filter"]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
 
             (root / "src").mkdir()
@@ -43,6 +43,7 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
             (root / "src/main.rs").write_text(r'''
 use imageproc::definitions::Image;
 use imageproc::image::Luma;
+use imageproc::filter::box_filter;
 use imageproc::integral_image::{column_running_sum, row_running_sum};
 
 fn blood_u8s(values: &[u8]) -> String {
@@ -54,7 +55,7 @@ fn main() {
         Luma([((x * 47 + y * 29 + x * y * 11 + 5) % 251) as u8])
     });
     println!("namespace baport");
-    println!("test \u{22}row and column sums\u{22} {{");
+    println!("test \u{22}integral sums and box filter\u{22} {{");
     println!(
         "    let image: Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> = Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> {{ width: 4u32, height: 3u32, _phantom: (), color: Ext_image__metadata__cicp__CicpRgb {{ primaries: .SRgb, transfer: .Bt709, luminance: .Constant }}, data: [{}] }}",
         blood_u8s(image.as_raw())
@@ -85,6 +86,20 @@ fn main() {
         println!("    column_running_sum(image, {column}u32, mut colbuffer{case}[..], {padding}u32)");
         for (index, value) in buffer.iter().enumerate() {
             println!("    assert colbuffer{case}[{index}] == {value}u32");
+        }
+    }
+    for (case, x_radius, y_radius) in [
+        (0usize, 0u32, 0u32),
+        (1, 1, 1),
+        (2, 2, 1),
+        (3, 1, 2),
+    ] {
+        let filtered = box_filter(&image, x_radius, y_radius);
+        println!("    let filtered{case} = box_filter(image, {x_radius}u32, {y_radius}u32)");
+        println!("    assert filtered{case}.width == {}u32", filtered.width());
+        println!("    assert filtered{case}.height == {}u32", filtered.height());
+        for (index, value) in filtered.as_raw().iter().enumerate() {
+            println!("    assert filtered{case}.data[{index}] == {value}u8");
         }
     }
     println!("}}");

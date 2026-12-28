@@ -104,15 +104,33 @@ pub(crate) fn unchecked_element<'tcx>(
 // ranges or elements. Inspect the source of each conversion recursively,
 // skipping only the casts and dereference that byte_source has already proved.
 pub(super) fn proven(types: &Types<'_>, id: DefId) -> bool {
+    proven_inner(types, id, &mut Vec::new())
+}
+
+fn proven_inner<'a, 'tcx>(
+    types: &'a Types<'tcx>,
+    id: DefId,
+    visiting: &'a mut Vec<DefId>,
+) -> bool {
     let tcx = types.tcx;
+    if visiting.contains(&id) {
+        return false;
+    }
     let Some(local) = id.as_local() else {
         return false;
     };
+    // An unsafe associated function can name a required trait method.
+    // Its declaration has no HIR body and cannot establish local safety.
+    let Some(body) = tcx.hir_maybe_body_owned_by(local) else {
+        return false;
+    };
+    visiting.push(id);
     struct Scan<'a, 'tcx> {
         types: &'a Types<'tcx>,
         env: ty::TypingEnv<'tcx>,
         check: &'tcx TypeckResults<'tcx>,
         shared_inputs: bool,
+        visiting: &'a mut Vec<DefId>,
         valid: bool,
     }
     impl<'tcx> Visitor<'tcx> for Scan<'_, 'tcx> {
@@ -132,6 +150,12 @@ pub(super) fn proven(types: &Types<'_>, id: DefId) -> bool {
                                 && let Some(source) = byte_source(tcx, self.check, bytes)
                             {
                                 self.visit_expr(source);
+                            } else if callee.is_local()
+                                && proven_inner(self.types, callee, self.visiting)
+                            {
+                                for arg in args {
+                                    self.visit_expr(arg);
+                                }
                             } else {
                                 self.valid = false;
                             }
@@ -156,7 +180,21 @@ pub(super) fn proven(types: &Types<'_>, id: DefId) -> bool {
                             || matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, _, Not)))
                             && crate::lower::shared_read_call(self.types, self.check, self.env, expr))
                     {
-                        self.valid = false;
+                        // A trait declaration alone cannot prove an unsafe
+                        // wrapper. Check the selected local body or require
+                        // the external trait body for the MIR lowerer.
+                        let Ok(Some(instance)) = ty::Instance::try_resolve(
+                            tcx, self.env, method, self.check.node_args(expr.hir_id),
+                        ) else {
+                            self.valid = false;
+                            return;
+                        };
+                        let target = instance.def_id();
+                        self.valid = if target.is_local() {
+                            proven_inner(self.types, target, self.visiting)
+                        } else {
+                            tcx.trait_of_assoc(method).is_some() && tcx.is_mir_available(target)
+                        };
                     }
                 }
                 E::Cast(source, _)
@@ -199,8 +237,12 @@ pub(super) fn proven(types: &Types<'_>, id: DefId) -> bool {
         types,
         env: ty::TypingEnv::post_analysis(tcx, id),
         check: tcx.typeck(local),
+        visiting,
         valid: true,
     };
-    scan.visit_expr(tcx.hir_body_owned_by(local).value);
-    scan.valid
+    scan.visit_expr(body.value);
+    let valid = scan.valid;
+    drop(scan);
+    visiting.pop();
+    valid
 }

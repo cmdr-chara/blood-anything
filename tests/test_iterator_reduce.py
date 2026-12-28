@@ -58,7 +58,8 @@ impl Iterator for Stream {
     }
     fn reduce<F>(self, _f: F) -> Option<u64>
     where F: FnMut(u64, u64) -> u64 {
-        Some(std::hint::black_box(73))
+        let _ = std::process::id();
+        Some(73)
     }
 }
 pub fn overridden() -> u64 {
