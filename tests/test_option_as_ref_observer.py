@@ -109,6 +109,8 @@ impl BaTrait_std_iter_Iterator<u64> for HintInner {
     fn item_cmp(arg0: u64, arg1: u64) -> Ext_std__cmp__Ordering {
         if arg0 < arg1 { Ext_std__cmp__Ordering.Less } else if arg0 > arg1 { Ext_std__cmp__Ordering.Greater } else { Ext_std__cmp__Ordering.Equal }
     }
+    fn item_eq(arg0: u64, arg1: u64) -> bool { arg0 == arg1 }
+    fn item_ne(arg0: u64, arg1: u64) -> bool { arg0 != arg1 }
     fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<u64> {
         let state = arg0
         let out: Vec<u64> = []
@@ -163,6 +165,8 @@ impl BaTrait_std_iter_Iterator<std.Result<HintOuter, u64>> for HintOuterResults 
     fn count(move arg0: Self) -> u64 { arg0.remaining }
     fn item_clone(arg0: std.Result<HintOuter, u64>) -> std.Result<HintOuter, u64> { assert false }
     fn item_cmp(arg0: std.Result<HintOuter, u64>, arg1: std.Result<HintOuter, u64>) -> Ext_std__cmp__Ordering { assert false }
+    fn item_eq(arg0: std.Result<HintOuter, u64>, arg1: std.Result<HintOuter, u64>) -> bool { assert false }
+    fn item_ne(arg0: std.Result<HintOuter, u64>, arg1: std.Result<HintOuter, u64>) -> bool { assert false }
     fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<std.Result<HintOuter, u64>> { assert false }
     fn item_lt(arg0: std.Result<HintOuter, u64>, arg1: std.Result<HintOuter, u64>) -> bool { assert false }
     fn last(move arg0: Self) -> Option<std.Result<HintOuter, u64>> { assert false }

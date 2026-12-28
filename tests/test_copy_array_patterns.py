@@ -65,6 +65,8 @@ impl BaTrait_std_iter_Iterator<u64> for UpTo {
         if arg0.next >= arg0.end { 0 } else { arg0.end - arg0.next }
     }
     fn item_clone(arg0: u64) -> u64 { arg0 }
+    fn item_eq(a: u64, b: u64) -> bool { a == b }
+    fn item_ne(a: u64, b: u64) -> bool { a != b }
     fn item_cmp(arg0: u64, arg1: u64) -> Ext_std__cmp__Ordering {
         if arg0 < arg1 { .Less } else if arg0 > arg1 { .Greater } else { .Equal }
     }

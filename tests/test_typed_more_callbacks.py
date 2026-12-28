@@ -157,14 +157,23 @@ pub fn digits(n: i32, m: u64) -> u32 {
 
     def test_custom_to_string(self):
         report = self.translate(r"""
-struct Other(u32);
+pub struct Other(pub u32);
 impl ToString for Other {
-    fn to_string(&self) -> String { "other".to_owned() }
+    fn to_string(&self) -> String {
+        if self.0 == 0 { "zero".to_owned() } else { "other".to_owned() }
+    }
 }
 pub fn custom(xs: &[Other]) -> usize { xs.iter().map(ToString::to_string).count() }
-""")
+pub fn observed(n: u32) -> u32 {
+    let xs = [Other(n), Other(0)];
+    let size: usize = xs.iter().map(ToString::to_string).map(|s| s.len()).sum();
+    (100 * custom(&xs) + size) as u32
+}
+""", "--verify", "--edges", "--count", "40")
         items = {f["name"]: f for f in report["functions"]}
-        self.assertEqual(items["custom"]["todo"], "iterator callback is not a closure")
+        self.assertIsNone(items["custom"]["todo"])
+        self.assertIsNone(items["observed"]["todo"])
+        self.assertEqual(report["verified_samples"], 40)
 
     def test_chunk_copy(self):
         report = self.translate(r"""
@@ -484,7 +493,7 @@ pub fn effects(n: f32) -> u32 {
 }
 """)
         items = {f["name"]: f for f in report["functions"]}
-        self.assertEqual(items["custom"]["todo"], "iterator callback is not a closure")
+        self.assertEqual(items["custom"]["todo"], "unsupported function callback")
         self.assertEqual(items["effects"]["todo"], "effectful array callback")
 
     def test_lengths_and_emptiness(self):

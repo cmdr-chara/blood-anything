@@ -44,6 +44,7 @@ impl BaTrait_image_Pixel<u32> for Ext_image__Luma<u32> {
 }
 
 impl BaTrait_std_clone_Clone for Ext_image__Luma<u32> {
+    fn clone_from(mut dst: Self, src: Self) -> () { dst = src }
     fn clone_op(arg0: Self) -> Self { arg0 }
 }
 

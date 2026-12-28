@@ -59,6 +59,8 @@ impl BaTrait_std_iter_Iterator<u64> for LeftIt {
     fn item_cmp(arg0: u64, arg1: u64) -> Ext_std__cmp__Ordering {
         if arg0 < arg1 { Ext_std__cmp__Ordering.Less } else if arg0 > arg1 { Ext_std__cmp__Ordering.Greater } else { Ext_std__cmp__Ordering.Equal }
     }
+    fn item_eq(arg0: u64, arg1: u64) -> bool { arg0 == arg1 }
+    fn item_ne(arg0: u64, arg1: u64) -> bool { arg0 != arg1 }
     fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<u64> { [arg0.tag] }
     fn item_lt(arg0: u64, arg1: u64) -> bool { arg0 < arg1 }
     fn last(move arg0: Self) -> Option<u64> { if arg0.done { Option<u64>.None } else { Option<u64>.Some(arg0.tag) } }
@@ -86,6 +88,8 @@ impl BaTrait_std_iter_Iterator<u64> for RightIt {
     fn item_cmp(arg0: u64, arg1: u64) -> Ext_std__cmp__Ordering {
         if arg0 < arg1 { Ext_std__cmp__Ordering.Less } else if arg0 > arg1 { Ext_std__cmp__Ordering.Greater } else { Ext_std__cmp__Ordering.Equal }
     }
+    fn item_eq(arg0: u64, arg1: u64) -> bool { arg0 == arg1 }
+    fn item_ne(arg0: u64, arg1: u64) -> bool { arg0 != arg1 }
     fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<u64> { [arg0.tag] }
     fn item_lt(arg0: u64, arg1: u64) -> bool { arg0 < arg1 }
     fn last(move arg0: Self) -> Option<u64> { if arg0.done { Option<u64>.None } else { Option<u64>.Some(arg0.tag) } }

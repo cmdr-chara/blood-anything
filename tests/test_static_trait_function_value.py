@@ -22,6 +22,15 @@ fn apply<S, F: FnMut(i32) -> S>(mut f: F) -> S { f(300) }
 pub fn pass<S: Clamp<i32>>() -> S { apply(S::clamp) }
 pub fn caller() -> u8 { pass::<u8>() }
 
+pub fn map_values<From: Copy, Into: Copy + Clamp<From>>(input: &[From]) -> Vec<Into> {
+    let f = <Into as Clamp<From>>::clamp;
+    input.iter().copied().map(f).collect()
+}
+pub fn map_direct<From: Copy, Into: Copy + Clamp<From>>(input: &[From]) -> Vec<Into> {
+    input.iter().copied().map(<Into as Clamp<From>>::clamp).collect()
+}
+pub fn caller_map() -> Vec<u8> { map_values::<i32, u8>(&[-1, 300, 7]) }
+
 pub trait Eat { fn eat(x: Owned) -> Self; }
 impl Eat for u8 {
     fn eat(x: Owned) -> Self { x.value }
@@ -60,6 +69,7 @@ class StaticTraitFunctionValue(unittest.TestCase):
 fn main() {
     println!("clamp:{}", caller());
     println!("owned:{}", caller_owned());
+    println!("map:{:?}", caller_map());
 }
 ''')
             subprocess.run(
@@ -69,6 +79,9 @@ fn main() {
             rows = dict(
                 line.split(":", 1)
                 for line in subprocess.check_output([root / "oracle"], text=True).splitlines()
+            )
+            mapped = ", ".join(
+                f"{value}u8" for value in rows["map"].strip("[]").split(", ")
             )
             # Clamp has an extra trait type parameter. Like other generic
             # traits, this package supplies that concrete witness manually;
@@ -87,6 +100,10 @@ test "static trait function values" {{
     assert pass_owned<u8>() == {rows['owned']}u8
     assert pass_owned__u8() == {rows['owned']}u8
     assert caller_owned() == {rows['owned']}u8
+    assert map_values<i32,u8>([-1i32,300i32,7i32]) == [{mapped}]
+    assert map_values__i32_u8([-1i32,300i32,7i32]) == [{mapped}]
+    assert map_direct<i32,u8>([-1i32,300i32,7i32]) == [{mapped}]
+    assert caller_map() == [{mapped}]
 }}
 """)
             env = dict(os.environ)

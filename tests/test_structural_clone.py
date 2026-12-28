@@ -154,6 +154,8 @@ impl BaTrait_std_iter_Iterator<u64> for Nums {
         found
     }
     fn item_clone(arg0: u64) -> u64 { arg0 }
+    fn item_eq(a: u64, b: u64) -> bool { a == b }
+    fn item_ne(a: u64, b: u64) -> bool { a != b }
     fn item_cmp(arg0: u64, arg1: u64) -> Ext_std__cmp__Ordering {
         if arg0 < arg1 { Ext_std__cmp__Ordering.Less } else if arg0 == arg1 { Ext_std__cmp__Ordering.Equal } else { Ext_std__cmp__Ordering.Greater }
     }

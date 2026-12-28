@@ -103,7 +103,8 @@ pub fn pointer(s: &str, f: fn(&str) -> &str) -> usize { s.split(';').map(f).coun
         items = {f["name"]: f for f in report["functions"]}
         self.assertEqual(items["fake"]["todo"], "unsupported function callback")
         self.assertEqual(items["pointer"]["todo"], "iterator fn pointer callback")
-        for name in ["manual", "from_char", "effects"]:
+        self.assertIsNone(items["manual"]["todo"])
+        for name in ["from_char", "effects"]:
             self.assertEqual(items[name]["todo"], "iterator callback is not a closure", name)
 
 

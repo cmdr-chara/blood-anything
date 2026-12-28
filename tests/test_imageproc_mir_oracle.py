@@ -382,6 +382,7 @@ impl BaTrait_definitions_Clamp<f32> for u8 {
 }
 
 impl BaTrait_std_clone_Clone for Ext_image__Rgb<u8> {
+    fn clone_from(mut dst: Self, src: Self) -> () { dst = src }
     fn clone_op(p: Self) -> Self {
         Ext_image__Rgb<u8> { field0: [p.field0[0], p.field0[1], p.field0[2]] }
     }

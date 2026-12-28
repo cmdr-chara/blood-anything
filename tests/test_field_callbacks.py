@@ -102,6 +102,10 @@ pub struct Built<T, F> {
     pub values: Vec<T>,
     pub merge: F,
 }
+pub fn prefix<T: Copy>(source: &[T], out: &mut [T]) {
+    out.clone_from_slice(&source[..out.len()]);
+}
+pub fn fill(source: &[i32], out: &mut [i32]) { prefix(source, out); }
 pub fn build<T: Copy, F: Fn(T, T) -> T>(src: &[T], initial: T, merge: F) -> Built<T, F> {
     let n = src.len() + 1;
     let mut values = vec![initial; n];
@@ -190,6 +194,21 @@ fn main() {
     let built = use_build(&[11, 5], |x, y| x-y);
     assert_eq!(built.values, vec![6, 11, 5]);
     assert_eq!((built.merge)(1, 4), -3);
+
+    let mut items = [Item(3), Item(7)];
+    prefix(&[Item(11), Item(5), Item(40)], &mut items);
+    assert_eq!((items[0].0, items[1].0), (14, 12));
+    let mut reused = vec![Item(3)];
+    reused.clone_from(&vec![Item(11), Item(5)]);
+    assert_eq!((reused[0].0, reused[1].0), (14, 105));
+    reused.clone_from(&vec![Item(4)]);
+    assert_eq!((reused.len(), reused[0].0), (1, 18));
+    reused.clone_from(&Vec::new());
+    assert!(reused.is_empty());
+    let mut out = [1, 2];
+    fill(&[8, 9, 10], &mut out);
+    assert_eq!(out, [8, 9]);
+    fill(&[], &mut []);
 
     let mut p = Pending { values: vec![Item(0), Item(21)], pending: Some(Item(4)),
                           merge: |x, y| Item(x.0 - y.0) };
@@ -304,6 +323,32 @@ test "invoke before storing and preserve custom Clone" {
     assert b.values[0] == 6 && b.values[1] == 11 && b.values[2] == 5
     let f = b.merge
     assert f(1, 4) == -3
+}
+test "clone a prefix into all destination slots" {
+    let items = [Item { n: 3 }, Item { n: 7 }].to_vec()
+    let src = [Item { n: 11 }, Item { n: 5 }, Item { n: 40 }].to_vec()
+    prefix<Item>(src, mut items)
+    assert items[0].n == 14 && items[1].n == 12
+    let reused = [Item { n: 3 }].to_vec()
+    let longer = [Item { n: 11 }, Item { n: 5 }].to_vec()
+    BaTrait_std_clone_Clone.clone_from(mut reused, longer)
+    assert reused[0].n == 14 && reused[1].n == 105
+    let shorter = [Item { n: 4 }].to_vec()
+    BaTrait_std_clone_Clone.clone_from(mut reused, shorter)
+    assert reused.len() == 1 && reused[0].n == 18
+    let none: Vec<Item> = []
+    BaTrait_std_clone_Clone.clone_from(mut reused, none)
+    assert reused.len() == 0
+    let numbers = [8i32, 9, 10].to_vec()
+    let direct = [1i32, 2].to_vec()
+    @PREFIX@(numbers, mut direct)
+    assert direct[0] == 8 && direct[1] == 9
+    let out = [1i32, 2].to_vec()
+    fill(numbers, mut out)
+    assert out[0] == 8 && out[1] == 9
+    let empty: Vec<i32> = []
+    fill(numbers, mut empty)
+    assert empty.len() == 0
 }
 impl BaTrait_std_default_Default for Item {
     fn default() -> Self { Item { n: 7 } }
@@ -1198,7 +1243,7 @@ class FieldCallbacks(unittest.TestCase):
     def test_native_witnesses_and_pointer_instances(self):
         self.compare(
             SOURCE, ORACLE, NATIVE, {"temporary", "drop_capture"},
-            ("run", "merge", "build", "apply", "choose"), 6,
+            ("run", "merge", "build", "apply", "choose", "prefix"), 7,
         )
 
     def test_temporary_owner_and_consuming_receiver(self):

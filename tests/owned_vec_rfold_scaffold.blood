@@ -23,6 +23,8 @@ impl BaTrait_std_iter_Iterator<str> for Tail {
         found
     }
     fn item_clone(arg0: str) -> str { arg0.clone() }
+    fn item_eq(a: str, b: str) -> bool { a == b }
+    fn item_ne(a: str, b: str) -> bool { a != b }
     fn item_cmp(arg0: str, arg1: str) -> Ext_std__cmp__Ordering {
         if arg0 < arg1 { Ext_std__cmp__Ordering.Less } else if arg0 == arg1 { Ext_std__cmp__Ordering.Equal } else { Ext_std__cmp__Ordering.Greater }
     }

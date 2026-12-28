@@ -250,6 +250,8 @@ impl BaTrait_std_iter_Iterator<u64> for Wheel {
     fn item_cmp(arg0: u64, arg1: u64) -> Ext_std__cmp__Ordering {
         if arg0 < arg1 { Ext_std__cmp__Ordering.Less } else if arg0 > arg1 { Ext_std__cmp__Ordering.Greater } else { Ext_std__cmp__Ordering.Equal }
     }
+    fn item_eq(arg0: u64, arg1: u64) -> bool { arg0 == arg1 }
+    fn item_ne(arg0: u64, arg1: u64) -> bool { arg0 != arg1 }
     fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<u64> {
         let out: Vec<u64> = []
         while arg0.next < arg0.end {

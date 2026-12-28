@@ -1507,6 +1507,8 @@ fn print_itertools_trait_operation_tests() {
     println!("pub struct TuplePairIter {{ values: [(i32, i32); 2], at: u64 }}");
     println!("impl BaTrait_Itertools<(i32, i32)> for TuplePairIter {{  }}");
     println!("impl BaTrait_std_iter_Iterator<(i32, i32)> for TuplePairIter {{");
+    println!("    fn item_eq(a: (i32, i32), b: (i32, i32)) -> bool {{ a.0 == b.0 && a.1 == b.1 }}");
+    println!("    fn item_ne(a: (i32, i32), b: (i32, i32)) -> bool {{ a.0 != b.0 || a.1 != b.1 }}");
     println!("    fn count(move arg0: Self) -> u64 {{ assert false }}");
     println!("    fn last(move arg0: Self) -> Option<(i32, i32)> {{ assert false }}");
     println!("    fn item_clone(arg0: (i32, i32)) -> (i32, i32) {{ arg0 }}");
@@ -1693,6 +1695,8 @@ pub fn itertools() {
     println!("{}", "    fn into_iter_sorted_unstable(move arg0: PairIter) -> Vec<u32> { if arg0.at >= 2 { [] } else if arg0.at == 1 { [arg0.values[1]] } else if arg0.values[0] <= arg0.values[1] { [arg0.values[0], arg0.values[1]] } else { [arg0.values[1], arg0.values[0]] } }");
     println!("}}");
     println!("impl BaTrait_std_iter_Iterator<u32> for PairIter {{");
+    println!("    fn item_eq(a: u32, b: u32) -> bool {{ a == b }}");
+    println!("    fn item_ne(a: u32, b: u32) -> bool {{ a != b }}");
     println!("    fn count(move arg0: Self) -> u64 {{ if arg0.at >= 2 {{ 0 }} else {{ 2 - arg0.at }} }}");
     println!("    fn item_clone(arg0: u32) -> u32 {{ arg0 }}");
     println!("    fn item_cmp(arg0: u32, arg1: u32) -> Ext_std__cmp__Ordering {{ if arg0 < arg1 {{ Ext_std__cmp__Ordering.Less }} else if arg0 > arg1 {{ Ext_std__cmp__Ordering.Greater }} else {{ Ext_std__cmp__Ordering.Equal }} }}");

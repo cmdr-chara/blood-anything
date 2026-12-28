@@ -2489,7 +2489,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // The alternative trait shape requires a distinct operation for
         // each destination. Identity alone cannot implement those methods.
-        found && crate::types::encodes_trait_type_parameters(tcx, owner)
+        found && self.program.types.encodes_trait_type_parameters(owner)
     }
 
     pub(crate) fn caller_param_has_trait(&self, index: u32, tr: DefId) -> bool {
@@ -2537,6 +2537,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             return fields.len() >= 2
                 && fields.iter().all(|field| !wide_int(field) && self.blood_ordered(field));
         }
+        // Shared snapshots compare by the value of the referent.
+        if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
+            && !wide_int(*inner)
+            && self.program.types.snapshot_cloneable_data(*inner)
+        {
+            return self.blood_ordered(*inner);
+        }
         matches!(ty.kind(), ty::Param(p)
             if self.program.functions[&self.key].ordered.contains(&p.index))
             || ty.is_integral()
@@ -2553,6 +2560,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(function) = self.program.functions.get(&key) else {
             return Ok(());
         };
+        // An opaque result passed on to a generic function has no named
+        // projection for forwarding bounds (even when it implements Copy).
+        if args.types().any(|arg| crate::types::contains_opaque_trait_return(self.tcx, arg)) {
+            return Err("opaque trait method return".into());
+        }
         self.propagation_edges.borrow_mut().push((target, args));
         for &(tr, index) in &function.traits {
             let arg = args.get(index as usize).and_then(|a| a.as_type());
@@ -4653,10 +4665,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                     {
                         let projection = if let ty::Alias(_, alias) = implementor.kind()
                             && let ty::AliasTyKind::Projection { def_id: into_iter } = alias.kind
-                            && self.tcx.item_name(into_iter).as_str() == "IntoIter"
                             && self
                                 .tcx
                                 .is_diagnostic_item(sym::IntoIterator, self.tcx.parent(into_iter))
+                            && self.tcx.item_name(into_iter).as_str() == "IntoIter"
                             && let Some(item_assoc) = self
                                 .tcx
                                 .associated_items(self.tcx.parent(into_iter))
@@ -5781,10 +5793,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .contains(&(iterator, param.index));
                 }
                 ty::Alias(_, alias) if let ty::AliasTyKind::Projection { def_id } = alias.kind => {
-                    break self.tcx.item_name(def_id).as_str() == "IntoIter"
-                        && self
-                            .tcx
-                            .is_diagnostic_item(sym::IntoIterator, self.tcx.parent(def_id));
+                    break self.tcx.is_diagnostic_item(sym::IntoIterator, self.tcx.parent(def_id))
+                        && self.tcx.item_name(def_id).as_str() == "IntoIter";
                 }
                 ty::Adt(_, args) if crate::types::is_std_iter_fuse(self.tcx, iterator_ty) => {
                     iterator_ty = args.type_at(0).peel_refs();
@@ -10524,6 +10534,68 @@ impl<'tcx> Lower<'_, 'tcx> {
             && fields
                 .iter()
                 .all(|f| types.owned_text(self.check.expr_ty_adjusted(f)))
+    }
+
+    // Dropping an eagerly evaluated ok_or error in the Some arm must be
+    // unobservable. A freshly constructed value is inert when its actual
+    // leaves are scalar or statically empty, even if its type parameters
+    // could carry values in other instances. Evaluation still happens in
+    // the caller; this only proves the final value has no drop glue.
+    fn drop_inert_expr(&self, expr: &'tcx Expr<'tcx>, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let ty = self.check.expr_ty_adjusted(expr);
+        if ty.is_primitive() || ty.is_str() || ty.is_unit() {
+            return true;
+        }
+        let mut value = expr;
+        while let E::DropTemps(inner) | E::Use(inner, _) = value.kind {
+            value = inner;
+        }
+        if let E::Block(block, _) = value.kind
+            && let Some(tail) = block.expr
+        {
+            value = tail;
+        }
+        match value.kind {
+            E::Lit(_) => true,
+            E::Path(ref path) => {
+                let Some(id) = self.check.qpath_res(path, value.hir_id).opt_def_id() else {
+                    return false;
+                };
+                self.tcx
+                    .is_lang_item(self.tcx.parent(id), crate::LangItem::OptionNone)
+                    && matches!(self.check.expr_ty(value).kind(), ty::Adt(def, _)
+                        if self.tcx.is_lang_item(def.did(), crate::LangItem::Option))
+            }
+            E::Call(callee, fields) => {
+                let ty::FnDef(id, _) = *self.check.expr_ty(callee).kind() else {
+                    return false;
+                };
+                if !matches!(self.tcx.def_kind(id), DefKind::Ctor(..)) {
+                    return false;
+                }
+                let ty::Adt(def, _) = self.check.expr_ty(value).kind() else {
+                    return false;
+                };
+                !def.has_dtor(self.tcx)
+                    && fields.iter().all(|field| self.drop_inert_expr(field, depth + 1))
+            }
+            E::Tup(fields) | E::Array(fields) => {
+                fields.iter().all(|field| self.drop_inert_expr(field, depth + 1))
+            }
+            E::Struct(_, fields, hir::StructTailExpr::None) => {
+                let ty::Adt(def, _) = self.check.expr_ty(value).kind() else {
+                    return false;
+                };
+                !def.has_dtor(self.tcx)
+                    && fields
+                        .iter()
+                        .all(|field| self.drop_inert_expr(field.expr, depth + 1))
+            }
+            _ => false,
+        }
     }
 
     fn exact_option_snapshot(&self, value: Ty<'tcx>) -> Result<bool, String> {
@@ -15538,7 +15610,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let error_ok = if lazy_independent {
                 movable(err_out)
             } else {
-                droppable(err_out)
+                droppable(err_out) || self.drop_inert_expr(arg, 0)
             };
             if !movable(inner)
                 || !movable(ok_out)
@@ -16090,7 +16162,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if string
             && matches!(
                 name,
-                "push" | "push_str" | "insert" | "insert_str" | "replace_range"
+                "push" | "push_str" | "insert" | "insert_str" | "replace_range" | "remove"
             )
             && tcx.crate_name(id.krate).as_str() == "alloc"
             && tcx.trait_of_assoc(id).is_none()
@@ -16650,15 +16722,26 @@ impl<'tcx> Lower<'_, 'tcx> {
             if name == "clone_from_slice"
                 && matches!(elem.kind(), ty::Param(_))
                 && tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, self.id), elem)
-                && let Some((base, start, end)) = &subslice
-                && self.fixed_local(source)
                 && matches!(source_ty.kind(), ty::Slice(_))
+                && (self.fixed_local(source)
+                    || matches!(source.kind, E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, view)
+                        if matches!(view.kind, E::Index(base, _, _)
+                            if self.fixed_local(base) && self.check.expr_ty(base).peel_refs() == source_ty)))
             {
+                let (length, slot) = match (&subslice, &place) {
+                    (Some((base, start, end)), _) => {
+                        (format!("({end} - {start})"), format!("{base}[{start} + {at}]"))
+                    }
+                    (_, Some(base)) if self.fixed_local(receiver) => {
+                        (format!("{base}.len()"), format!("{base}[{at}]"))
+                    }
+                    _ => return Err("clone_from_slice destination".into()),
+                };
                 let witness = self.clone_from_witness(elem).ok_or("slice Clone witness")?;
                 lines.push(format!("let {src} = {}", self.expr(source)?));
-                lines.push(format!("assert {src}.len() == ({end} - {start})"));
+                lines.push(format!("assert {src}.len() == {length}"));
                 lines.push(format!(
-                    "for {at} in 0u64..{src}.len() {{ {witness}.clone_from(mut {base}[{start} + {at}], {src}[{at}]) }}"
+                    "for {at} in 0u64..{src}.len() {{ {witness}.clone_from(mut {slot}, {src}[{at}]) }}"
                 ));
                 lines.push("()".into());
                 return Ok(block(&lines));
@@ -18702,6 +18785,27 @@ let {mapped}: {output_text} = {value}
         } else {
             return Err("string edit requires a direct receiver".into());
         };
+        if name == "remove" {
+            let [at] = args else {
+                return Err("string remove arguments".into());
+            };
+            let index = self.unique_local(format!("baRemoveIndex{}", at.hir_id.local_id.as_u32()));
+            let width = self.unique_local(format!("baRemoveWidth{}", at.hir_id.local_id.as_u32()));
+            let scalar = self.unique_local(format!("baRemoveScalar{}", at.hir_id.local_id.as_u32()));
+            lines.push(format!("let {index}: u64 = {}", self.expr(at)?));
+            lines.push(format!(
+                "assert {index} < {recv}.len() && std.text.is_char_boundary({recv}, {index})"
+            ));
+            lines.push(format!("let {scalar}: u32 = std.text.scalar_at({recv}, {index})"));
+            lines.push(format!(
+                "let {width}: u64 = if {scalar} < 128u32 {{ 1u64 }} else if {scalar} < 2048u32 {{ 2u64 }} else if {scalar} < 65536u32 {{ 3u64 }} else {{ 4u64 }}"
+            ));
+            lines.push(format!(
+                "{recv} = std.text.concat({recv}[0..{index}], {recv}[{index} + {width}..{recv}.len()])"
+            ));
+            lines.push(format!("{scalar}"));
+            return Ok(block(&lines));
+        }
         let (bounds, item) = match args {
             [item] => (None, item),
             [range, item] if name == "replace_range" => {

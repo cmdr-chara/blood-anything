@@ -74,6 +74,8 @@ fn vec_cmp(arg0: Vec<u64>, arg1: Vec<u64>) -> Ext_std__cmp__Ordering {
 impl BaTrait_std_iter_Iterator<Vec<u64>> for VecWheel {
     fn count(move arg0: Self) -> u64 { arg0.end - arg0.next }
     fn item_clone(arg0: Vec<u64>) -> Vec<u64> { arg0.clone() }
+    fn item_eq(a: Vec<u64>, b: Vec<u64>) -> bool { a == b }
+    fn item_ne(a: Vec<u64>, b: Vec<u64>) -> bool { a != b }
     fn item_cmp(arg0: Vec<u64>, arg1: Vec<u64>) -> Ext_std__cmp__Ordering { vec_cmp(arg0, arg1) }
     fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<Vec<u64>> {
         let out: Vec<Vec<u64>> = []

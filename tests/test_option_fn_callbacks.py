@@ -237,7 +237,7 @@ test "option function callbacks" {
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
 
 
-    def test_effectful_blocks_and_trait_items_remain_untranslated(self):
+    def test_static_trait_callbacks_and_effectful_block_rejection(self):
         source = r'''
 pub struct Counter {
     value: u32,
@@ -321,8 +321,18 @@ fn main() {
             subprocess.run([*CLI, input_rs, port], check=True)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["none_block", "some_block", "trait_callback", "char_trait_callback"]:
+            for name in ["none_block", "some_block"]:
                 self.assertIsNotNone(items[name]["todo"], name)
+            for name in ["trait_callback", "char_trait_callback"]:
+                self.assertIsNone(items[name]["todo"], name)
+
+            (port / "trait_test.blood").write_text("""namespace baport
+test "static trait callbacks use the selected implementation" {
+    assert match trait_callback(5u32) { .Some(v) => v.field0 == 15u32, .None => false }
+    assert char_trait_callback(0u32) == Option<u32>.Some(120u32)
+    assert char_trait_callback(1114112u32) == Option<u32>.Some(120u32)
+}
+""")
 
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             check = subprocess.run(
@@ -334,6 +344,13 @@ fn main() {
             )
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+            native = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "native.db", "trait_test.blood"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0",
+                          native.stdout + native.stderr)
 
 
 if __name__ == "__main__":

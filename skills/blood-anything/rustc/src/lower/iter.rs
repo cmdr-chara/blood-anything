@@ -725,7 +725,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         };
         if !self.program.functions[&self.key].traits.contains(&(owner, param.index))
-            || !crate::types::encodes_trait_type_parameters(tcx, owner)
+            || !self.program.types.encodes_trait_type_parameters(owner)
         {
             return None;
         }
@@ -897,6 +897,67 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return self.tuple_constructor(id, sig.output(), &format!("({item}).clone()"));
             }
             return self.scalar_constructor(id, sig, item);
+        }
+        if self.tcx.trait_of_assoc(id).is_some() {
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            if let Ok(Some(instance)) =
+                ty::Instance::try_resolve(self.tcx, env, id, args.skip_binder())
+                && instance.def_id() != id
+                && self.tcx.generics_of(instance.def_id()).count() == 0
+                && !instance.args.has_non_region_param()
+                && !instance.args.has_escaping_bound_vars()
+                && (instance.def_id().is_local()
+                    || self.program.types.imported_functions.contains(&instance.def_id()))
+            {
+                return self.callback(instance.def_id(), instance.args, names, true);
+            }
+        }
+        if let Some(tr) = self.tcx.trait_of_assoc(id)
+            && let [item] = names
+        {
+            let site = args.skip_binder();
+            let implementor = site.first().and_then(|arg| arg.as_type());
+            let exact_bound = implementor.is_some_and(|implementor| {
+                matches!(implementor.kind(), ty::Param(param)
+                    if self.program.functions[&self.key]
+                        .traits
+                        .contains(&(tr, param.index)))
+            }) && self.tcx.param_env(self.id).caller_bounds().any(|clause| {
+                clause.as_trait_clause().is_some_and(|bound| {
+                    let no_vars = bound.no_bound_vars();
+                    no_vars.is_some_and(|bound| {
+                        bound.polarity == ty::ClausePolarity::Positive
+                            && bound.def_id() == tr
+                            && bound.trait_ref.args == site
+                    })
+                })
+            });
+            let method_shape = self
+                .tcx
+                .opt_associated_item(id)
+                .is_some_and(|item| !item.is_method())
+                && !self.tcx.generics_of(id).own_params.iter().any(|param| {
+                    matches!(
+                        param.kind,
+                        ty::GenericParamDefKind::Type { .. } | ty::GenericParamDefKind::Const { .. }
+                    )
+                })
+                && !track_caller(self.tcx, id);
+            if exact_bound && method_shape {
+                let sig = self.tcx.instantiate_bound_regions_with_erased(
+                    self.tcx
+                        .fn_sig(id)
+                        .instantiate(self.tcx, site)
+                        .skip_normalization(),
+                );
+                if sig.safety().is_safe()
+                    && sig.inputs().len() == 1
+                    && !sig.inputs()[0].is_ref()
+                    && !sig.output().is_ref()
+                {
+                    return self.lower_operation(expr, tr, id, &[], false, Some(site), Some(item));
+                }
+            }
         }
         if id.is_local() || self.program.types.imported_functions.contains(&id) {
             return self.callback(id, args.skip_binder(), names, true);
@@ -3666,10 +3727,27 @@ impl<'tcx> Lower<'_, 'tcx> {
                             E::MethodCall(method, _, [], _)
                                 if method.ident.name.as_str() == "chars"
                         );
+                        // Splitting immutable text into whitespace-separated
+                        // pieces is finite and has no per-item effects. Since
+                        // SplitWhitespace is double-ended, materializing those
+                        // pieces before reversing preserves the pull order.
+                        let direct_split_whitespace = matches!(
+                            recv.kind,
+                            E::MethodCall(method, _, [], _)
+                                if method.ident.name.as_str() == "split_whitespace"
+                        ) && self
+                            .check
+                            .type_dependent_def_id(recv.hir_id)
+                            .is_some_and(|split| {
+                                !split.is_local()
+                                    && self.tcx.crate_name(split.krate).as_str() == "core"
+                                    && self.tcx.trait_of_assoc(split).is_none()
+                            });
                         let reverse_source = self.order_local_source(reverse_input);
                         if (!indexable
                             && !reversible_range
                             && !direct_chars
+                            && !direct_split_whitespace
                             && reverse_source.is_none())
                             || source.starts_with("mut ")
                         {
@@ -4348,9 +4426,47 @@ impl<'tcx> Lower<'_, 'tcx> {
     // logic, preserving the same consumption order as Rust.
     pub(super) fn direct_opaque_iterator_pipeline(
         &mut self,
+        terminal: DefId,
         recv: &'tcx Expr<'tcx>,
         setup: &mut Vec<String>,
     ) -> Result<Option<String>, String> {
+        // Method lookup on &mut I can select I's own implementation. A
+        // next loop needs both the terminal and try_fold to be defaults.
+        if matches!(recv.kind, E::Path(_))
+            && let ty::Ref(_, inner, hir::Mutability::Mut) = self.check.expr_ty(recv).kind()
+            && (matches!(inner.kind(), ty::Param(_)) || !inner.has_non_region_param())
+        {
+            let iterator = self.tcx.lang_items().iterator_trait().ok_or("Iterator")?;
+            let Some(next) = self
+                .tcx
+                .associated_items(iterator)
+                .in_definition_order()
+                .find(|item| item.name().as_str() == "next")
+                .map(|item| item.def_id)
+            else {
+                return Err("Iterator::next".into());
+            };
+            let receiver_ty = self.check.expr_ty(recv);
+            let site = self.tcx.mk_args(&[receiver_ty.into()]);
+            let next = self.call_operation_with_site(
+                recv,
+                iterator,
+                next,
+                &[recv],
+                false,
+                Some(site),
+            )?;
+            if let ty::Param(param) = inner.kind() {
+                self.default_reductions.insert((iterator, param.index));
+                self.default_reductions.insert((terminal, param.index));
+            } else {
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                if traits::iterator_try_fold_overridden(self.tcx, env, iterator, *inner) {
+                    return Err("iterator try_fold witness".into());
+                }
+            }
+            return Ok(Some(next));
+        }
         let Some(into_call) = self.direct_opaque_into_call(recv) else {
             return Ok(None);
         };
@@ -6143,15 +6259,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         if result_collect {
             self.closure_result_value = true;
         }
-        let terminal_default = matches!(name, "all" | "any")
-            && self
-                .check
-                .type_dependent_def_id(e.hir_id)
-                .is_some_and(|id| {
-                    self.resolved(id, self.check.node_args(e.hir_id)).0 == id
-                });
-        let direct_opaque = if terminal_default {
-            self.direct_opaque_iterator_pipeline(recv, &mut setup)
+        // Keep callable parameters on the trait dispatch path so custom
+        // terminals receive the callback unchanged.
+        let direct_opaque = if matches!(name, "all" | "any" | "find")
+            && (!matches!(recv.kind, E::Path(_))
+                || matches!(args, [arg] if matches!(arg.kind, E::Closure(_))))
+            && let Some(id) = self.check.type_dependent_def_id(e.hir_id)
+            && self.resolved(id, self.check.node_args(e.hir_id)).0 == id
+        {
+            self.direct_opaque_iterator_pipeline(id, recv, &mut setup)
         } else {
             Ok(None)
         };
@@ -6611,7 +6727,18 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             ("find", [f]) => {
                 let found = self.check.expr_ty(e);
                 let snapshot = self.program.types.snapshot_output(found);
-                if !snapshot && (!self.plain_copy_data(found) || self.program.types.borrowed(found))
+                // The opaque state-machine binder owns each yielded item.
+                // Moving it into the result after the shared predicate borrow
+                // ends is the exact ownership transfer. Other iteration forms
+                // can yield view binders, so they keep the stricter data check.
+                let movable_owned = opaque_loop.is_some()
+                    && matches!(found.kind(), ty::Adt(def, args)
+                        if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                            && !self.program.types.borrowed(args.type_at(0))
+                            && self.ty(args.type_at(0)).is_ok());
+                if !snapshot
+                    && (!self.plain_copy_data(found) || self.program.types.borrowed(found))
+                    && !movable_owned
                 {
                     return Err("find item".into());
                 }

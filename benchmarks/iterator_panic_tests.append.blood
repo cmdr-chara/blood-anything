@@ -5,6 +5,8 @@ impl baport.BaTrait_std_clone_Clone for HugeCountProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for HugeCountProbe {
+    fn item_eq(a: i32, b: i32) -> bool { a == b }
+    fn item_ne(a: i32, b: i32) -> bool { a != b }
     fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
         if arg0 < arg1 { baport.Ext_std__cmp__Ordering.Less } else if arg0 == arg1 { baport.Ext_std__cmp__Ordering.Equal } else { baport.Ext_std__cmp__Ordering.Greater }
     }
