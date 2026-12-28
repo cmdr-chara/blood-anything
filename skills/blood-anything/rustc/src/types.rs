@@ -715,24 +715,6 @@ pub(crate) fn extend_singleton<'tcx>(
 // The standard Enumerate adapter exposes the inner iterator as its first
 // type argument, a concrete state representation rather than a
 // structurally guessed user type.
-pub fn map_cursor_parts<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, Ty<'tcx>)> {
-    let ty::Adt(def, args) = ty.kind() else {
-        return None;
-    };
-    if !matches!(tcx.crate_name(def.did().krate).as_str(), "core" | "std")
-        || !matches!(
-            tcx.def_path_str(def.did()).as_str(),
-            "core::iter::Map" | "std::iter::Map"
-        )
-    {
-        return None;
-    }
-    if args.len() != 2 {
-        return None;
-    }
-    Some((args.type_at(0), args.type_at(1)))
-}
-
 pub fn enumerate_cursor_inner<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     let ty::Adt(def, args) = ty.kind() else {
         return None;

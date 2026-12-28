@@ -886,7 +886,27 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         {
             return Ok("str".into());
         }
-        self.program.types.blood(ty)
+        let rendered = self.program.types.blood(ty)?;
+        // Callable type parameters are erased from the Blood generics and
+        // represented by their function type instead: any occurrence of the
+        // parameter token inside a rendered type is the rust parameter and
+        // must be substituted, or the port would reference an unbound name.
+        let callables = &self.program.functions[&self.key].callables;
+        if callables.is_empty() {
+            return Ok(rendered);
+        }
+        let mut out = rendered;
+        for param in self.tcx.generics_of(self.id).own_params.iter() {
+            if let Some(callable) = callables.get(&param.index) {
+                let token = crate::types::type_param_name(param.name, param.index);
+                out = crate::types::replace_type_token(
+                    &out,
+                    &token,
+                    &format!("fn{}", callable.text),
+                );
+            }
+        }
+        Ok(out)
     }
 
     fn constructor_param_slice(&self, ty: Ty<'tcx>, field: &hir::ExprField<'_>) -> bool {
