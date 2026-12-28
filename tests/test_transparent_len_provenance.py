@@ -102,6 +102,105 @@ impl<T: Copy> Pix for AddrBand<T> {
     }
 }
 
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct ForeignBand<T>(pub [T; 1]);
+
+pub fn foreignlen<T: Copy>(other: &[T], n: usize) -> ForeignBand<T> {
+    let same = n == 1;
+    assert!(same);
+    unsafe { *(&*(other.as_ptr() as *const ForeignBand<T>)) }
+}
+
+pub fn foreignouter<T: Copy>(source: &[T], other: &[T]) -> ForeignBand<T> {
+    foreignlen(other, source.len())
+}
+
+pub fn foreignlen8(other: &[u8], n: usize) -> ForeignBand<u8> {
+    let same = n == 1;
+    assert!(same);
+    unsafe { *(&*(other.as_ptr() as *const ForeignBand<u8>)) }
+}
+
+pub fn foreignouter8(source: &[u8], other: &[u8]) -> ForeignBand<u8> {
+    foreignlen8(other, source.len())
+}
+
+pub fn foreignouterdeep8(source: &[u8], other: &[u8]) -> ForeignBand<u8> {
+    let narrowed = if source.len() > 1 { &source[1..] } else { source };
+    foreignlen8(other, narrowed.len())
+}
+
+pub fn evidence_len8(slice: &[u8]) -> usize {
+    slice.len()
+}
+
+pub fn foreignroundtrip8(source: &[u8], other: &[u8]) -> ForeignBand<u8> {
+    let n = evidence_len8(source);
+    foreignlen8(other, n)
+}
+
+pub fn foreignroundtripdeep8(source: &[u8], other: &[u8]) -> ForeignBand<u8> {
+    let narrowed = if source.len() > 1 { &source[1..] } else { source };
+    let n = evidence_len8(narrowed);
+    foreignlen8(other, n)
+}
+
+pub fn pair_evidence<T>(slice: &[T]) -> (bool, usize) {
+    (slice.len() == 1, slice.len())
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct TupleEscapeBand<T>(pub [T; 1]);
+
+pub fn tupleescape<T: Copy>(slice: &[T]) -> TupleEscapeBand<T> {
+    let pair = pair_evidence(slice);
+    assert!(pair.0);
+    unsafe { *(&*(slice.as_ptr() as *const TupleEscapeBand<T>)) }
+}
+
+pub fn tupleescape8(slice: &[u8]) -> TupleEscapeBand<u8> {
+    let pair = pair_evidence(slice);
+    assert!(pair.0);
+    unsafe { *(&*(slice.as_ptr() as *const TupleEscapeBand<u8>)) }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct MutSlotBand<T>(pub [T; 1]);
+
+pub fn mutatedslot<T: Copy>(a: &[T], b: &[T]) -> MutSlotBand<T> {
+    let mut slice = a;
+    let same = slice.len() == 1;
+    let slot = &mut slice;
+    *slot = b;
+    assert!(same);
+    unsafe { *(&*(slice.as_ptr() as *const MutSlotBand<T>)) }
+}
+
+pub fn mutatedslot8(a: &[u8], b: &[u8]) -> MutSlotBand<u8> {
+    let mut slice = a;
+    let same = slice.len() == 1;
+    let slot = &mut slice;
+    *slot = b;
+    assert!(same);
+    unsafe { *(&*(slice.as_ptr() as *const MutSlotBand<u8>)) }
+}
+
+pub fn mutatedmatch8(a: &[u8], b: &[u8]) -> MutSlotBand<u8> {
+    let mut slice = a;
+    match slice.len() {
+        1 => {
+            let slot = &mut slice;
+            *slot = b;
+            unsafe { *(&*(slice.as_ptr() as *const MutSlotBand<u8>)) }
+        }
+        _ => panic!("length"),
+    }
+}
+
 pub struct Buffer<P, Container> {
     pub width: u32,
     pub height: u32,
@@ -218,6 +317,46 @@ pub fn mcgeneric<T: Copy>(image: &McBuffer<T, Vec<T>>, x: u32, y: u32) -> T {
 pub fn mcconcrete(image: &McBuffer<u8, Vec<u8>>, x: u32, y: u32) -> u8 {
     mcgeneric(image, x, y)
 }
+
+pub fn foreigngeneric<T: Copy>(source: &[T], other: &[T]) -> T {
+    dep::foreignouter(source, other).0[0]
+}
+
+pub fn foreignconcrete(source: &[u8], other: &[u8]) -> u8 {
+    dep::foreignouter8(source, other).0[0]
+}
+
+pub fn foreigndeepconcrete(source: &[u8], other: &[u8]) -> u8 {
+    dep::foreignouterdeep8(source, other).0[0]
+}
+
+pub fn foreignroundtripconcrete(source: &[u8], other: &[u8]) -> u8 {
+    dep::foreignroundtrip8(source, other).0[0]
+}
+
+pub fn foreignroundtripdeepconcrete(source: &[u8], other: &[u8]) -> u8 {
+    dep::foreignroundtripdeep8(source, other).0[0]
+}
+
+pub fn tupleescapegeneric<T: Copy>(slice: &[T]) -> T {
+    dep::tupleescape(slice).0[0]
+}
+
+pub fn tupleescapeconcrete(slice: &[u8]) -> u8 {
+    dep::tupleescape8(slice).0[0]
+}
+
+pub fn mutatedslotgeneric<T: Copy>(a: &[T], b: &[T]) -> T {
+    dep::mutatedslot(a, b).0[0]
+}
+
+pub fn mutatedslotconcrete(a: &[u8], b: &[u8]) -> u8 {
+    dep::mutatedslot8(a, b).0[0]
+}
+
+pub fn mutatedmatchconcrete(a: &[u8], b: &[u8]) -> u8 {
+    dep::mutatedmatch8(a, b).0[0]
+}
 '''
 
 MAIN = r'''
@@ -236,6 +375,7 @@ fn main() {
         let direct = stablepix::<StableBand<u8>, Vec<u8>>(&image, x, y);
         let through = stableconcrete(&image, x, y);
         println!("    assert stablepix<u8, Ext_dep__StableBand<u8>, Vec<u8>>(img, {x}, {y}).field0[0] == {}u8", direct.0[0]);
+        println!("    assert stablepix__dep__StableBand_u8__std__vec__Vec_u8_(img, {x}, {y}).field0[0] == {}u8", direct.0[0]);
         println!("    assert stableconcrete(img, {x}, {y}) == {through}u8");
     }
     let mcimage = McBuffer::<u8, Vec<u8>> {
@@ -249,6 +389,7 @@ fn main() {
         let direct = app::mcgeneric::<u8>(&mcimage, x, y);
         let through = app::mcconcrete(&mcimage, x, y);
         println!("    assert mcgeneric<u8>(mcimg, {x}, {y}) == {direct}u8");
+        println!("    assert mcgeneric__u8(mcimg, {x}, {y}) == {direct}u8");
         println!("    assert mcconcrete(mcimg, {x}, {y}) == {through}u8");
     }
     println!("}}");
@@ -292,6 +433,27 @@ class TransparentLenProvenance(unittest.TestCase):
             self.assertIsNotNone(functions["duplicateconcrete"]["todo"])
             self.assertIsNotNone(functions["addrgeneric"]["todo"])
             self.assertIsNotNone(functions["addrconcrete"]["todo"])
+            self.assertIsNotNone(functions["foreigngeneric"]["todo"])
+            self.assertIsNotNone(functions["foreignconcrete"]["todo"])
+            self.assertIsNotNone(functions["foreigndeepconcrete"]["todo"])
+            self.assertIsNotNone(functions["foreignroundtripconcrete"]["todo"])
+            self.assertIsNotNone(functions["foreignroundtripdeepconcrete"]["todo"])
+            self.assertIsNotNone(functions["tupleescapegeneric"]["todo"])
+            self.assertIsNotNone(functions["tupleescapeconcrete"]["todo"])
+            self.assertIsNotNone(functions["mutatedslotgeneric"]["todo"])
+            self.assertIsNotNone(functions["mutatedslotconcrete"]["todo"])
+            self.assertIsNotNone(functions["mutatedmatchconcrete"]["todo"])
+
+            env = os.environ.copy()
+            env["BLOOD_NO_VERDICT_CACHE"] = "1"
+            check = subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", str(root / "check.db"), "."],
+                cwd=port, env=env, capture_output=True, text=True, timeout=600,
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            verdict = json.loads(check.stdout)
+            self.assertTrue(verdict["ok"])
+            self.assertEqual(verdict["diagnostics"], [])
 
             blood = (port / "port.blood").read_text()
             oracle = subprocess.run(
@@ -299,8 +461,6 @@ class TransparentLenProvenance(unittest.TestCase):
                 cwd=root / "app", check=True, capture_output=True, text=True, timeout=300,
             ).stdout
             (port / "port.blood").write_text(blood + WITNESS + oracle)
-            env = os.environ.copy()
-            env["BLOOD_NO_VERDICT_CACHE"] = "1"
             result = subprocess.run(
                 ["blood", "test", "--engine", "native", "--db", str(root / "blood-db")],
                 cwd=port, env=env, capture_output=True, text=True, timeout=600,

@@ -56,11 +56,11 @@ enum MirShape<'tcx> {
     // Provenance of a slice length through the references and tuples that
     // rustc expands for `assert_eq!`. The local is the shared slice parameter
     // or temporary whose metadata produced this scalar.
-    SliceLen { source: mir::Local },
+    SliceLen { source: mir::Local, frame: usize },
     // Evidence captured when a boolean equality was evaluated: one operand
     // was the length of a stable shared slice and the other this width. The
     // boolean text remains the runtime comparison; this is only branchproof metadata.
-    SliceLenEq { source: mir::Local, width: u64 },
+    SliceLenEq { source: mir::Local, width: u64, frame: usize },
     // Symbolic compiler layout constants used only inside raw-pointer
     // validity proofs. They are not numeric Blood values; any observable use
     // is rejected as an address-like unrepresentable shape.
@@ -123,6 +123,10 @@ struct MirInline<'a, 'b, 'tcx> {
     body: &'tcx mir::Body<'tcx>,
     args: ty::GenericArgsRef<'tcx>,
     depth: usize,
+    // Unique producer frame for machine-local proof metadata. Depth alone is
+    // not enough: two calls to the same body at the same depth are distinct
+    // frames, as is every recursive activation.
+    frame: usize,
     // Machine mode only: mutable borrows recorded as aliases of their place,
     // so a mutation method through the borrow writes the original variable.
     aliases: std::cell::RefCell<HashMap<mir::Local, String>>,
@@ -318,9 +322,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 min: *min,
                 max: *max,
             },
-            MirShape::SliceLen { source } => MirShape::SliceLen { source: *source },
+            MirShape::SliceLen { source, frame } => MirShape::SliceLen {
+                source: *source,
+                frame: *frame,
+            },
             _ => MirShape::Plain,
         }
+    }
+
+    fn next_frame() -> usize {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     // Path-independent unsigned range of a machine operand. A local is used
@@ -1895,7 +1907,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     [(&left, &right), (&right, &left)]
                         .into_iter()
                         .find_map(|(length, width)| {
-                            if let MirShape::SliceLen { source } = length.shape
+                            if let MirShape::SliceLen { source, frame } = length.shape
+                                && frame == self.frame
                                 && self.shared_slice_source_local(source).is_some()
                                 && let Some(bits) = Self::scalar_const(&width.shape)
                             {
@@ -2192,7 +2205,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 if let Some((min, max)) = bitand_range {
                     result.shape = MirShape::ScalarRange { min, max };
                 } else if let Some((source, width)) = slice_len_eq {
-                    result.shape = MirShape::SliceLenEq { source, width };
+                    result.shape = MirShape::SliceLenEq {
+                        source,
+                        width,
+                        frame: self.frame,
+                    };
                 }
                 Ok(result)
             }
@@ -2218,7 +2235,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     text: format!("{}.len()", operand.text),
                     ty: self.tcx().types.usize,
                     shape: length_source
-                        .map(|source| MirShape::SliceLen { source })
+                        .map(|source| MirShape::SliceLen {
+                            source,
+                            frame: self.frame,
+                        })
                         .unwrap_or(MirShape::Plain),
                 });
             }
@@ -3317,10 +3337,28 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
     // for the whole body: exactly one whole write, with parameters counting as
     // their single initial write. Unknown constructions still prove the local
     // itself stable; reborrow/copy links are followed only when they are exact.
+    fn slice_slot_mutably_escaped(&self, local: mir::Local) -> bool {
+        self.body.basic_blocks.iter().any(|data| {
+            data.statements.iter().any(|statement| {
+                let mir::StatementKind::Assign(assign) = &statement.kind else {
+                    return false;
+                };
+                match &assign.1 {
+                    mir::Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place)
+                    | mir::Rvalue::RawPtr(_, place) => place.local == local,
+                    _ => false,
+                }
+            })
+        })
+    }
+
     fn shared_slice_source_local(&self, start: mir::Local) -> Option<mir::Local> {
         let mut current = start;
         for _ in 0..16 {
-            if self.assignments(current) != 1 || !crate::types::shared_slice(self.local_ty(current)) {
+            if self.assignments(current) != 1
+                || !crate::types::shared_slice(self.local_ty(current))
+                || self.slice_slot_mutably_escaped(current)
+            {
                 return None;
             }
             if current.as_usize() != 0 && current.as_usize() <= self.body.arg_count {
@@ -3424,7 +3462,10 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                 let ty::Ref(_, inner, hir::Mutability::Not) = self.local_ty(source).kind() else {
                     return None;
                 };
-                return (inner.is_slice() && self.assignments(source) == 1).then_some(source);
+                return (inner.is_slice()
+                    && self.assignments(source) == 1
+                    && !self.slice_slot_mutably_escaped(source))
+                .then_some(source);
             }
         }
         None
@@ -3460,7 +3501,9 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         let length_of = self.slice_length_source(discr);
         let discr_operand = discr;
         let discr = self.eval_operand(discr_operand, env)?;
-        let length_equality = if let MirShape::SliceLenEq { source, width } = &discr.shape {
+        let length_equality = if let MirShape::SliceLenEq { source, width, frame } = &discr.shape
+            && *frame == self.frame
+        {
             let stable_discr = discr_operand
                 .place()
                 .and_then(|place| place.as_local())
@@ -3705,6 +3748,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             body,
             args,
             depth: self.depth + 1,
+            frame: MirInline::next_frame(),
             aliases: Default::default(),
             alias_shapes: Default::default(),
             closures: Default::default(),
@@ -4623,7 +4667,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                 ) || self.tcx().is_lang_item(id, LangItem::TryTraitBranch)
                     || self.tcx().is_lang_item(id, LangItem::TryTraitFromResidual))
                 {
-                    let length_source = if self.tcx().item_name(id).as_str() == "len"
+                    let length_source = if self.lower.inherent_slice_method(id, &["len"])
                         && let [argument] = args.as_ref()
                     {
                         self.operand_shared_slice_source(&argument.node)
@@ -4632,7 +4676,10 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                     };
                     let mut value = self.machine_call(id, nested_args, inputs, self.local_ty(destination.local))?;
                     if let Some(source) = length_source {
-                        value.shape = MirShape::SliceLen { source };
+                        value.shape = MirShape::SliceLen {
+                            source,
+                            frame: self.frame,
+                        };
                     }
                     value
                 } else if let Some(value) = self.transparent_handle_deref(
@@ -4679,6 +4726,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                         body,
                         args: resolved_args,
                         depth: self.depth + 1,
+                        frame: MirInline::next_frame(),
                         aliases: std::cell::RefCell::new(HashMap::new()),
                         alias_shapes: std::cell::RefCell::new(HashMap::new()),
                         closures: std::cell::RefCell::new(HashMap::new()),
@@ -6458,6 +6506,7 @@ else "
             body,
             args: closure_args,
             depth: self.depth + 1,
+            frame: MirInline::next_frame(),
             aliases: std::cell::RefCell::new(HashMap::new()),
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
@@ -8008,6 +8057,7 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             body,
             args: resolved_args,
             depth: self.depth + 1,
+            frame: MirInline::next_frame(),
             aliases: std::cell::RefCell::new(HashMap::new()),
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
@@ -8038,6 +8088,7 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             body,
             args: resolved_args,
             depth: self.depth + 1,
+            frame: MirInline::next_frame(),
             aliases: std::cell::RefCell::new(HashMap::new()),
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
@@ -8197,6 +8248,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             body,
             args,
             depth: 0,
+            frame: MirInline::next_frame(),
             aliases: std::cell::RefCell::new(HashMap::new()),
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
@@ -8362,6 +8414,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 body,
                 args,
                 depth: 0,
+                frame: MirInline::next_frame(),
                 aliases: std::cell::RefCell::new(HashMap::new()),
                 alias_shapes: std::cell::RefCell::new(HashMap::new()),
                 closures: std::cell::RefCell::new(HashMap::new()),
@@ -8396,6 +8449,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 body,
                 args,
                 depth: 0,
+                frame: MirInline::next_frame(),
                 aliases: std::cell::RefCell::new(HashMap::new()),
                 alias_shapes: std::cell::RefCell::new(HashMap::new()),
                 closures: std::cell::RefCell::new(HashMap::new()),
@@ -8470,6 +8524,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             body,
             args,
             depth: 0,
+            frame: MirInline::next_frame(),
             aliases: std::cell::RefCell::new(HashMap::new()),
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
@@ -8525,6 +8580,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             body,
             args: ty::GenericArgs::empty(),
             depth: 0,
+            frame: MirInline::next_frame(),
             aliases: RefCell::default(),
             alias_shapes: RefCell::default(),
             closures: RefCell::default(),
@@ -8694,6 +8750,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             body,
             args,
             depth: 0,
+            frame: MirInline::next_frame(),
             aliases: std::cell::RefCell::new(HashMap::new()),
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
@@ -8942,6 +8999,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             body,
             args,
             depth: 0,
+            frame: MirInline::next_frame(),
             aliases: std::cell::RefCell::new(HashMap::new()),
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
@@ -8979,6 +9037,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         body,
                         args,
                         depth: 0,
+                        frame: MirInline::next_frame(),
                         aliases: std::cell::RefCell::new(HashMap::new()),
                         alias_shapes: std::cell::RefCell::new(HashMap::new()),
                         closures: std::cell::RefCell::new(HashMap::new()),

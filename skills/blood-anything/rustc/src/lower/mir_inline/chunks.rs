@@ -34,6 +34,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             body: tcx.optimized_mir(id),
             args,
             depth,
+            frame: MirInline::next_frame(),
             aliases: Default::default(),
             alias_shapes: Default::default(),
             closures: Default::default(),

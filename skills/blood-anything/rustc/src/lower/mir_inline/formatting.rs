@@ -409,6 +409,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             body,
             args,
             depth: self.depth + 1,
+            frame: MirInline::next_frame(),
             aliases: std::cell::RefCell::new(HashMap::new()),
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
