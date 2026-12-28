@@ -159,13 +159,13 @@ fn total(v: &Value) -> u32 {
 pub fn probe(x: u32) -> u32 {
     // vacant on Null owner: the pre-mutation replaces the owner first
     let mut owner = Value::Null;
-    insert_with(&mut owner, "first".to_string(), 100);
+    insert_with(&mut owner, "first", 100);
     let a = total(&owner);
     // occupied: mutate the existing element
-    insert_with(&mut owner, "first".to_string(), x % 13 + 1);
+    insert_with(&mut owner, "first", x % 13 + 1);
     let b = total(&owner);
     // second key: insertion ordering
-    insert_with(&mut owner, "zz".to_string(), 7);
+    insert_with(&mut owner, "zz", 7);
     let c = total(&owner);
     a * 1000000 + b * 1000 + c
 }
