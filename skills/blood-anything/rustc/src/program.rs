@@ -6555,10 +6555,11 @@ impl<'tcx> Program<'tcx> {
         {
             return None;
         }
-        // Region and const parameters of the impl cannot be preserved in the
-        // Blood witness.
+        // Region parameters of the impl erase in Blood exactly like they do
+        // in every translated signature, so they are simply absent from the
+        // witness. Const parameters have no Blood shape and refuse it.
         if tcx.generics_of(imp).own_params.iter().any(|param| {
-            !matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+            matches!(param.kind, ty::GenericParamDefKind::Const { .. })
         }) {
             return None;
         }
@@ -6599,15 +6600,28 @@ impl<'tcx> Program<'tcx> {
             }
             // Every where-clause obligation of the impl must be preserved by
             // exactly the same fully-rendered bound - name and every type
-            // argument - in the method translation generics.
+            // argument - in the method translation generics whenever the
+            // method itself relies on it. Bounds the method does not use are
+            // still declared on the impl block below.
             for (param_index, bound) in &required_bounds {
                 let Some(param) = own_params.iter().find(|param| param.index == *param_index)
                 else {
                     return None;
                 };
                 let owner = crate::types::type_param_name(param.name, param.index);
-                let carried = generic_names.iter().any(|declaration| {
-                    let (head, rest) = declaration.split_once(':').unwrap_or(("", ""));
+                let uses_bound = function.generics.iter().any(|declaration| {
+                    let (head, rest) = declaration
+                        .split_once(':')
+                        .map_or((declaration.as_str(), ""), |(head, rest)| (head, rest));
+                    head.trim() == owner && !rest.trim().is_empty()
+                });
+                if !uses_bound {
+                    continue;
+                }
+                let carried = function.generics.iter().any(|declaration| {
+                    let (head, rest) = declaration
+                        .split_once(':')
+                        .map_or((declaration.as_str(), ""), |(head, rest)| (head, rest));
                     head.trim() == owner
                         && rest
                             .split('+')
@@ -6650,22 +6664,77 @@ impl<'tcx> Program<'tcx> {
             if result.is_empty() {
                 return None;
             }
+            // A method body using the failure channel forwards through the
+            // try-conversion the concrete method witnesses use: the trait
+            // operation carries its Result as a value, so the raised error
+            // payload is rewrapped exactly.
+            let body = if !function.effects.fails.is_empty() {
+                format!(
+                    "match (try {}({})) {{ .Ok(baWitnessOk) => .Ok(baWitnessOk), .Err(baWitnessErr) => .Err(baWitnessErr.value) }}",
+                    function.name,
+                    forward.join(", ")
+                )
+            } else {
+                format!("{}({})", function.name, forward.join(", "))
+            };
             methods.push(format!(
-                "fn {}({}) -> {} {{ {}({}) }}",
+                "fn {}({}) -> {} {{ {} }}",
                 operation.name,
                 params.join(", "),
                 result,
-                function.name,
-                forward.join(", ")
+                body
             ));
         }
         if methods.len() != operations.len() || operations.is_empty() {
             return None;
         }
-        let generics = if generic_names.is_empty() {
+        // The impl block declares every bound the impl requires, even when
+        // no method body exercises it: the obligation belongs to the impl.
+        let mut declared_generics = generic_names.clone();
+        for (param_index, bound) in &required_bounds {
+            let Some(param) = own_params.iter().find(|param| param.index == *param_index)
+            else {
+                return None;
+            };
+            let owner = crate::types::type_param_name(param.name, param.index);
+            let mut declared = false;
+            for declaration in declared_generics.iter_mut() {
+                let head_matches = {
+                    let (head, _) = declaration
+                        .split_once(':')
+                        .map_or((declaration.as_str(), ""), |(head, rest)| (head, rest));
+                    head.trim() == owner
+                };
+                if !head_matches {
+                    continue;
+                }
+                let rest = declaration
+                    .split_once(':')
+                    .map(|(_, rest)| rest)
+                    .unwrap_or("")
+                    .to_owned();
+                let rest = rest.as_str();
+                declared = true;
+                if !rest
+                    .split('+')
+                    .map(str::trim)
+                    .any(|candidate| candidate == bound)
+                {
+                    if rest.trim().is_empty() {
+                        *declaration = format!("{}: {}", owner, bound);
+                    } else {
+                        *declaration = format!("{} + {}", declaration, bound);
+                    }
+                }
+            }
+            if !declared {
+                return None;
+            }
+        }
+        let generics = if declared_generics.is_empty() {
             String::new()
         } else {
-            format!("<{}>", generic_names.join(", "))
+            format!("<{}>", declared_generics.join(", "))
         };
         let witness_arguments = if arguments.is_empty() {
             String::new()
@@ -6750,6 +6819,7 @@ impl<'tcx> Program<'tcx> {
                             .iter()
                             .any(|&(owner, actual)| {
                                 !self.concrete_local_witness_supported(owner, actual)
+                                    && !self.parametric_witness_supported(owner, actual)
                             })
                             || transitive.get(&id).is_some_and(|required| {
                                 required.iter().any(|&(owner, actual)| {
@@ -11290,7 +11360,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 if f.todo.is_some() {
                     continue;
                 }
-                for &(owner, actual) in &f.solver_witnesses {
+                for &(owner, actual) in f
+                    .solver_witnesses
+                    .iter()
+                    .chain(f.concrete_witnesses.iter())
+                {
                     if owner != id {
                         continue;
                     }

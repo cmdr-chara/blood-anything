@@ -209,18 +209,27 @@ class ParametricWitness(unittest.TestCase):
         self.assertIn("impl<E> BaTrait_Deserializer<E> for I128Deserializer<E>", blood)
 
 
-    def test_where_clause_obligation_not_preservable(self):
-        # An impl whose parameters carry a real trait bound (E: Debug) is an
-        # obligation the unconditional Blood impl cannot preserve: no witness
-        # may be emitted and the dispatch must stay blocked.
+    def test_where_clause_bound_preserved_on_impl(self):
+        # An impl whose parameters carry a representable trait bound keeps
+        # the obligation on the emitted witness impl itself.
         source = BASE.replace(
             "impl<E> Deserializer for I128Deserializer<E> {",
             "impl<E: std::fmt::Debug> Deserializer for I128Deserializer<E> {",
         )
         report, blood = self.translate(source)
-        self.assertNotIn("impl<E> BaTrait_Deserializer<E> for I128Deserializer<E>", blood)
+        self.assertIn("impl<E: BaTrait", blood)
         functions = {f["name"]: f["todo"] for f in report["functions"]}
-        self.assertIsNotNone(functions["visit_i128"])
+        self.assertIsNone(functions["visit_i128"])
+
+    def test_nonparameter_clause_self_refused(self):
+        # A where-clause whose self type is not one of the impl parameters
+        # has no Blood shape on the impl block: the witness must stay out.
+        source = BASE.replace(
+            "impl<E> Deserializer for I128Deserializer<E> {",
+            "impl<E> Deserializer for I128Deserializer<E> where u8: std::fmt::Debug {",
+        )
+        report, blood = self.translate(source)
+        self.assertNotIn("impl<E> BaTrait_Deserializer<E> for I128Deserializer<E>", blood)
 
     def test_extra_type_param_trait_blocked(self):
         # A trait with type parameters beyond Self cannot even construct the
