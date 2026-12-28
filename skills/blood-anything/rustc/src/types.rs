@@ -3148,7 +3148,7 @@ impl<'tcx> Types<'tcx> {
             && expansion.macro_def_id.is_some_and(|id| id.krate == clone_fn.krate)
     }
 
-    fn handwritten_clone_in_tree(
+    pub(crate) fn handwritten_clone_in_tree(
         &self,
         value: Ty<'tcx>,
         depth: u32,
