@@ -30,6 +30,15 @@ STRINGS = [
     b'ab\\k"', b'a\\u0x00"', b"1234567890123456789\x01", b"\\u123",
 ]
 HEX = [b"00af", b"F00D", b"xx00", b"ff"]
+PARSES = [
+    (data, scratch, validate)
+    for data in STRINGS + [
+        'città"'.encode(), b'\xff"', b'\x01"', b'!\\""', b'\\uD83D\\uDE00"',
+        b'\\uD800"', b'\\uDC00"', b'\\t\\n\\\\\\/"', b'\\', b'long string here"tail',
+    ]
+    for scratch in ([], [65, 66])
+    for validate in (True, False)
+]
 
 
 def reader_oracle(root):
@@ -54,7 +63,27 @@ pub fn probe() {
         let value = r.decode_hex_escape().map(u32::from).unwrap_or(65536);
         println!("{} {}", value, r.byte_offset());
     }
+    fn parse(data: &[u8], prefix: &[u8], validate: bool) {
+        let mut r = SliceRead::new(data);
+        let mut scratch = prefix.to_vec();
+        let mut calls = 0;
+        let result = r.parse_str_bytes(&mut scratch, validate, |reader, bytes| {
+            calls += 1;
+            match bytes.first() {
+                Some(v) if *v != b'!' => Ok(v),
+                _ => error(reader, ErrorCode::InvalidNumber),
+            }
+        });
+        let (value, message) = match result {
+            Ok(Reference::Borrowed(v)) => (u32::from(*v), std::string::String::new()),
+            Ok(Reference::Copied(v)) => (256 + u32::from(*v), std::string::String::new()),
+            Err(e) => (512, std::format!("{}", e)),
+        };
+        println!("{} {} {}|{}|{:?}", value, calls, r.index, message, scratch);
+    }
 """)
+        for data, scratch, validate in PARSES:
+            read.write(f"    parse(&{list(data)}, &{scratch}, {str(validate).lower()});\n")
         for data, start, control in SKIPS:
             read.write(f"""
     let mut r = SliceRead::new(&{list(data)});
@@ -99,9 +128,43 @@ class JsonReaders(unittest.TestCase):
                     self.assertIsNone(todos[f"read__{reader}__a__{method}"])
 
             lines = reader_oracle(root)
-            self.assertEqual(len(lines), 38)
+            self.assertIsNone(todos["read__SliceRead__a__parse_str_bytes"])
+            self.assertEqual(len(lines), 38 + len(PARSES))
             results = iter(lines)
             tests = ["namespace baport"]
+            for i, (data, prefix, validate) in enumerate(PARSES):
+                status, message, buffer = next(results).split("|")
+                value, calls, index = status.split()
+                expected = json.loads(buffer)
+                tests.append(f"""
+test "parse {i}" {{
+    let r = SliceRead {{ slice: {list(data)}, index: 0 }}
+    let scratch: Vec<u8> = {prefix}
+    let calls = 0u32
+    let result = try read__SliceRead__a__parse_str_bytes<u8>(
+        mut r, mut scratch, {str(validate).lower()},
+        {{ (reader: SliceRead, bytes: [u8]) -> std.Result<u8, Error> => {{
+            calls += 1u32
+            if bytes.is_empty() || bytes[0] == 33 {{
+                let p = read__SliceRead__a__position(reader)
+                std.Result<u8, Error>.Err(Error {{ err: ErrorImpl {{
+                    code: .InvalidNumber, line: p.line, column: p.column
+                }} }})
+            }} else {{ std.Result<u8, Error>.Ok(bytes[0]) }}
+        }} }}
+    )
+    let value: u32 = match result {{
+        .Ok(.Borrowed {{ field0: v }}) => v.to_u32(),
+        .Ok(.Copied {{ field0: v }}) => v.to_u32() + 256,
+        .Err(e) => {{ assert error__Error_fmt(e.value) == {json.dumps(message)}; 512 }}
+    }}
+    assert value == {value}
+    assert calls == {calls}
+    assert r.index == {index}
+    assert scratch.len() == {len(expected)}
+    {"".join(f"assert scratch[{j}] == {byte}; " for j, byte in enumerate(expected))}
+}}
+""")
             for i, (data, start, control) in enumerate(SKIPS):
                 tests.append(f"""
 test "scan {i}" {{
@@ -134,15 +197,16 @@ test "{reader} {method} {i}" {{
             (port / "reader_test.blood").write_text("\n".join(tests))
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             check = subprocess.run(
-                ["blood", "check", "--json", "--all-errors"], cwd=port, env=env,
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"], cwd=port, env=env,
                 text=True, capture_output=True,
             )
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertTrue(json.loads(check.stdout)["ok"])
             native = subprocess.run(
-                ["blood", "test", "--engine", "native"], cwd=port, env=env,
+                ["blood", "test", "--engine", "native", "--db", root / "native.db"], cwd=port, env=env,
                 text=True, capture_output=True,
             )
             output = native.stdout + native.stderr
             self.assertEqual(native.returncode, 0, output)
-            self.assertIn("executed=38 passed=38 failed=0", output, output)
+            count = len(lines)
+            self.assertIn(f"picked={count} executed={count} passed={count} failed=0 skipped=0 refused=0", output)

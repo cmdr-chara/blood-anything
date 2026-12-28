@@ -2291,6 +2291,26 @@ impl<'tcx> Lower<'_, 'tcx> {
             arg.as_type().is_some_and(|ty| self.slice_witness(target, index, ty))
         };
         let has_slice_witness = args.iter().enumerate().any(slice_witness);
+        // A fallible helper may return an arbitrary success type supplied
+        // only by its caller. Keep that parameter in the callee's binder
+        // and resolve the reader's local operations on the concrete type.
+        if has_slice_witness && args.has_non_region_param()
+            && let Ok(sig) = normalized_signature(self.tcx, Key::original(target))
+            && let Some((success, _)) = result_parts(self.tcx, sig.output())
+            && let ty::Param(param) = success.kind()
+            && !sig.inputs().iter().any(|input| input.contains(success))
+            && args.iter().enumerate().all(|(i, arg)| {
+                arg.as_region().is_some() || i == param.index as usize || slice_witness((i, arg))
+            })
+        {
+            let mut mixed = args.to_vec();
+            mixed[param.index as usize] = success.into();
+            return Ok(Key {
+                id: target,
+                args: Some(self.tcx.erase_and_anonymize_regions(self.tcx.mk_args(&mixed))),
+                array_views: 0,
+            });
+        }
         if args.len() == self.tcx.generics_of(target).count()
             && args.iter().enumerate().all(|(index, a)| {
                 a.as_type().is_some_and(supported)
@@ -11097,8 +11117,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(code);
         }
         let types = &self.program.types;
-        if [ty, output].into_iter().any(|t| types.borrowed(t) && !types.owned_text(t)) {
-            return Err("borrowed Result combinator".into());
+        let borrowed = [ty, output].into_iter().any(|t| types.borrowed(t) && !types.owned_text(t));
+        if borrowed {
+            // A higher-ranked callback has already materialized the shared
+            // success payload. Only transfer it directly into a constructor.
+            let ("map", E::Call(fun, _), ty::Ref(_, _, hir::Mutability::Not)) =
+                (name, receiver.kind, ok.kind()) else {
+                return Err("borrowed Result combinator".into());
+            };
+            if !matches!(self.check.expr_ty(fun).kind(), ty::Param(param)
+                if self.program.functions[&self.key].callables.contains_key(&param.index))
+            {
+                return Err("borrowed Result combinator".into());
+            }
         }
         // The subject is consumed exactly once and every payload is moved into
         // the output arm. No cloneability restriction is needed for affine or
@@ -11121,6 +11152,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 };
                 let body = if let Some(body) = self.constructor_callback(arg, &payload)? {
                     Ok(body)
+                } else if borrowed {
+                    return Err("borrowed Result combinator".into());
                 } else if name == "map"
                     && !ok.is_ref()
                     && let Some(body) = self.mapped_callback(arg, ok, &payload)?
