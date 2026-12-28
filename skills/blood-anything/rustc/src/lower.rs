@@ -8740,6 +8740,109 @@ let {pair} = {value}[{at}].clone()
         Ok(target)
     }
 
+    // A field write inside an exclusively owned Box copies the payload out,
+    // updates the projection on the copy and stores it back. No intermediate
+    // state is observable: the box is unique, user code only runs while
+    // evaluating the RHS (which rustc orders before the write), and the copy
+    // is a plain local. Shared snapshots of immutable payload data taken
+    // earlier keep their frozen values, exactly as rustc's disjoint-field
+    // borrows observe only writes to their own field.
+    fn box_field_write(
+        &mut self,
+        place: &'tcx Expr<'tcx>,
+        value: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let mut fields = Vec::new();
+        let mut cursor = place;
+        let root = loop {
+            while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
+                cursor = inner;
+            }
+            match cursor.kind {
+                E::Field(base, name) => {
+                    fields.push(name.as_str().to_string());
+                    cursor = base;
+                }
+                E::Unary(UnOp::Deref, inner)
+                    if self
+                        .program
+                        .types
+                        .boxed_value(self.check.expr_ty(inner).peel_refs())
+                        .is_some() =>
+                {
+                    break Some(inner);
+                }
+                E::Path(_)
+                    if self
+                        .program
+                        .types
+                        .boxed_value(self.check.expr_ty(cursor).peel_refs())
+                        .is_some()
+                        && self.box_copy_adjustment(cursor) =>
+                {
+                    break Some(cursor);
+                }
+                _ => break None,
+            }
+        };
+        let Some(root) = root else {
+            return Ok(None);
+        };
+        if fields.is_empty() {
+            return Ok(None);
+        }
+        let payload = self
+            .program
+            .types
+            .boxed_value(self.check.expr_ty(root).peel_refs())
+            .unwrap();
+        let field_ty = self.check.expr_ty(place);
+        // Generic payloads cannot leave the box: copying a generic value
+        // out of Blood's box view is rejected, and even a concrete
+        // monomorphization of a user-defined generic type has no native
+        // link in Blood 0.0.23, so only plain concrete payloads are exact.
+        let user_generic = |ty: Ty<'tcx>| {
+            ty.walk().filter_map(|arg| arg.as_type()).any(|part| {
+                matches!(part.kind(), ty::Adt(def, args)
+                    if def.did().is_local() && args.types().next().is_some())
+            })
+        };
+        if !self.local_field_place(root)
+            || wide_int(field_ty)
+            || self.program.types.borrowed(field_ty)
+            || payload.has_non_region_param()
+            || user_generic(payload)
+            || user_generic(field_ty)
+        {
+            return Ok(None);
+        }
+        let previous = std::mem::replace(&mut self.suppress_box_copy, true);
+        let mut setup = Vec::new();
+        let target = self.exclusive_place(root, &mut setup);
+        self.suppress_box_copy = previous;
+        let Some(target) = target? else {
+            return Ok(None);
+        };
+        if !setup.is_empty() {
+            return Ok(None);
+        }
+        let n = place.hir_id.local_id.as_u32();
+        let rhs = self.unique_local(format!("baBoxRhs{n}"));
+        let copy = self.unique_local(format!("baBoxCopy{n}"));
+        fields.reverse();
+        let mut projection = copy.clone();
+        for field in &fields {
+            projection = format!("{projection}.{field}");
+        }
+        let payload_ty = self.ty(payload)?;
+        Ok(Some(block(&[
+            format!("let {rhs}: {} = {}", self.ty(field_ty)?, self.value(value)?),
+            format!("let {copy}: {payload_ty} = {target}.get()"),
+            format!("{projection} = {rhs}"),
+            format!("{target}.set(move {copy})"),
+        ])))
+    }
+
     // An indexed write to a boxed array evaluates the RHS, then the index.
     // Both can mutate the array, so only read the snapshot after both finish.
     fn box_array_write(&mut self, place: &'tcx Expr<'tcx>, value: &'tcx Expr<'tcx>) -> Code {
@@ -12616,6 +12719,9 @@ let {pair} = {value}[{at}].clone()
                 if self.box_write_place(x) {
                     if self.box_replacement_target(x).is_some() {
                         return self.box_replacement(x, y);
+                    }
+                    if let Some(code) = self.box_field_write(x, y)? {
+                        return Ok(code);
                     }
                     return self.box_array_write(x, y);
                 }

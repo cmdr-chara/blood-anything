@@ -197,7 +197,7 @@ pub fn pure_inert_iterator<'tcx>(types: &Types<'tcx>, ty: Ty<'tcx>, depth: usize
     if types.integer_range(ty) || types.chars_iterator(ty) {
         return true;
     }
-    if let ty::Adt(def, args) = ty.kind() {
+    if let ty::Adt(_, args) = ty.kind() {
         // RangeFrom is excluded even though it has no TRA impl: the default
         // Zip pulls the left side once more after the right side is empty,
         // and that extra increment of an unbounded cursor can overflow where
