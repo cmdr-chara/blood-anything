@@ -61,6 +61,30 @@ pub fn drive() -> u32 { drive_generic(Pln { pos: 0 }) }
 """
 
 
+
+EXTRA_ARG_METHOD = """
+pub trait Tools: Iterator {
+    fn total_with(mut self, extra: u32) -> u32
+    where
+        Self: Sized,
+    {
+        let mut s = extra;
+        while let Some(_) = self.next() { s += 1; }
+        s
+    }
+}
+impl<T: Iterator> Tools for T {}
+pub struct Pln { pub pos: u32 }
+impl Iterator for Pln {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.pos < 3 { self.pos += 1; Some(self.pos) } else { None }
+    }
+}
+pub fn drive_generic<I: Tools>(it: I) -> u32 { it.total_with(5) }
+pub fn drive() -> u32 { drive_generic(Pln { pos: 0 }) }
+"""
+
 def translate(source, out):
     subprocess.run(
         ["python3", "skills/blood-anything/scripts/ba.py", "translate", "--rustc", str(source), str(out)],
@@ -140,6 +164,17 @@ test "pmm direct six" {
             cwd=out, env=blood_env(), capture_output=True, text=True,
         )
         self.assertIn("passed=5", result.stdout + result.stderr, result.stdout + result.stderr)
+
+
+    def test_extra_argument_rows_not_forwarded(self):
+        # Rows with inputs beyond the receiver are outside the demonstrated
+        # forwarding shape: nothing may be emitted for them.
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="btfa"))
+        source = tmp / "input.rs"
+        source.write_text(EXTRA_ARG_METHOD)
+        out = translate(source, tmp / "out")
+        port = (out / "port.blood").read_text()
+        self.assertNotIn("impl BaTrait_Tools", port)
 
     def test_override_in_blanket_not_forwarded(self):
         # The blanket itself overrides the method: dispatch selects the

@@ -7812,10 +7812,20 @@ fn synthesized_into_implementations<'tcx>(
 // unique_blanket_dispatch) still need a witness implementation in blood
 // for generic callers to instantiate. Since coherence makes the trait
 // default body the only possible selection for every covered receiver,
-// forwarding to the monomorphic instance of that body is exact. The impl
-// is emitted only when every method of the trait has a typechecked
-// monomorphic instance for the concrete implementor: instance existence
-// is itself the rustc proof that the blanket predicates hold for it.
+// forwarding to the monomorphic instance of that body is exact. Every
+// requirement below is a demonstrated restriction; anything outside them
+// is skipped conservatively:
+// * rustc resolution on the concrete implementor must land on the trait
+//   method itself, confirming the default body is the selected target;
+// * the row must be the demonstrated one-argument shape `move arg0: Self`
+//   with no further inputs, and distinct methods must not share a row
+//   name;
+// * distinct Rust implementors erasing to the same blood type (for
+//   example sizedness or signedness pairs) would emit overlapping impls,
+//   so all colliding implementors are skipped;
+// * instance existence is the rustc proof that the blanket predicates
+//   hold for the implementor, and effects propagate unchanged because
+//   the forwarding body is a direct call to the typechecked instance.
 fn synthesized_blanket_trait_forwarding<'tcx>(
     tcx: TyCtxt<'tcx>,
     program: &Program<'tcx>,
@@ -7825,11 +7835,20 @@ fn synthesized_blanket_trait_forwarding<'tcx>(
 ) -> Vec<String> {
     let mut definitions = Vec::new();
     let mut implementors: BTreeMap<String, (Ty<'tcx>, Vec<(String, String)>)> = BTreeMap::new();
+    let mut colliding: Vec<String> = Vec::new();
     for (row, operation) in operations {
         if tcx.trait_of_assoc(operation.method) != Some(tr) {
             continue;
         }
         if !crate::types::unique_blanket_dispatch(tcx, tr, operation.method) {
+            return Vec::new();
+        }
+        // Demonstrated shape only: one receiver input moved in, nothing
+        // else. Anything with additional arguments, borrowed receivers or
+        // different conventions is outside the proven forwarding shape.
+        if operation.arg_count != 1
+            || !operation.declaration.contains("(move arg0: Self)")
+        {
             return Vec::new();
         }
         for (key, f) in &program.functions {
@@ -7840,11 +7859,37 @@ fn synthesized_blanket_trait_forwarding<'tcx>(
             if implementor_ty.has_non_region_param() {
                 continue;
             }
+            // rustc resolution on the concrete implementor must confirm
+            // that the selected body is the trait method itself — the
+            // default. Landing anywhere else means an override or a
+            // specialization the emission cannot see.
+            let Ok(Some(instance)) = ty::Instance::try_resolve(
+                tcx,
+                ty::TypingEnv::fully_monomorphized(),
+                operation.method,
+                key.args.unwrap(),
+            ) else {
+                continue;
+            };
+            if instance.def_id() != operation.method {
+                continue;
+            }
             let Ok(implementor) = program.types.blood(implementor_ty) else {
                 continue;
             };
-            let entry = implementors.entry(implementor).or_insert_with(|| (implementor_ty, Vec::new()));
-            entry.1.push((row.clone(), f.name.clone()));
+            match implementors.entry(implementor) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((implementor_ty, Vec::new()))
+                        .1
+                        .push((row.clone(), f.name.clone()));
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    if slot.get().0 != implementor_ty && !colliding.contains(slot.key()) {
+                        colliding.push(slot.key().clone());
+                    }
+                    slot.get_mut().1.push((row.clone(), f.name.clone()));
+                }
+            }
         }
     }
     if implementors.is_empty() {
@@ -7864,7 +7909,13 @@ fn synthesized_blanket_trait_forwarding<'tcx>(
     }
     let associated = crate::types::associated_types(tcx, tr);
     for (implementor, (implementor_ty, rows)) in implementors {
+        if colliding.contains(&implementor) {
+            continue;
+        }
         let row_map: BTreeMap<String, String> = rows.into_iter().collect();
+        // Duplicate row names from distinct methods collapse in the map:
+        // the count check below then fails and the impl is skipped, which
+        // is the conservative direction.
         if row_map.len() != operations.len()
             || operations.keys().any(|row| !row_map.contains_key(row))
         {
@@ -7872,10 +7923,20 @@ fn synthesized_blanket_trait_forwarding<'tcx>(
         }
         // Resolve every projection parameter through rustc normalization on
         // the concrete implementor: normalization succeeding is the proof
-        // that the implementor carries the projection uniquely.
+        // that the implementor carries the projection uniquely. Projections
+        // with arguments beyond the implementor itself cannot be written
+        // with one type argument and stay unprovable here.
         let mut trait_args: Vec<String> = Vec::new();
         let mut failed = false;
         for assoc in &associated {
+            if tcx.generics_of(tcx.parent(*assoc)).own_params.iter().filter(|param| {
+                matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                    && param.name != rustc_span::kw::SelfUpper
+            }).count() != 0
+            {
+                failed = true;
+                break;
+            }
             let projection = Ty::new_projection(tcx, ty::IsRigid::No, *assoc, [implementor_ty]);
             let item_ty = tcx.try_normalize_erasing_regions(
                 ty::TypingEnv::fully_monomorphized(),
