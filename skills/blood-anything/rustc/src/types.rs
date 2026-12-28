@@ -181,6 +181,47 @@ pub fn reveal_local_iterator<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> 
 // Rebuild the ordinary type constructors here while replacing every local
 // opaque iterator leaf by its single hidden state type. Region erasure is
 // irrelevant to this operation; non-type arguments are preserved unchanged.
+// Iterators whose next is pure arithmetic over their own cursor state:
+// no interior mutation, no user code, and once exhausted they stay
+// exhausted. For two such iterators the random-access Zip specialization
+// and the default Zip implementation yield the very same output sequence,
+// because the only difference between them is how many pulls reach the
+// (unobservable, zip-owned) source cursors.
+pub fn pure_inert_iterator<'tcx>(types: &Types<'tcx>, ty: Ty<'tcx>, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    if types.integer_range(ty) || types.chars_iterator(ty) {
+        return true;
+    }
+    if let ty::Adt(def, args) = ty.kind() {
+        if types
+            .tcx
+            .is_lang_item(def.did(), crate::LangItem::RangeFrom)
+            && args.type_at(0).is_numeric()
+        {
+            return true;
+        }
+        if types
+            .vec_into_iter_item(ty)
+            .is_some_and(|item| types.is_copy(item))
+        {
+            return true;
+        }
+        return match std_iter_adaptor(types.tcx, ty) {
+            Some("chain") | Some("zip") => {
+                pure_inert_iterator(types, args.type_at(0), depth + 1)
+                    && pure_inert_iterator(types, args.type_at(1), depth + 1)
+            }
+            Some("cycle") | Some("rev") | Some("take") => {
+                pure_inert_iterator(types, args.type_at(0), depth + 1)
+            }
+            _ => false,
+        };
+    }
+    false
+}
+
 pub fn reveal_local_iterators_deep<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: usize) -> Ty<'tcx> {
     if depth > 16 {
         return ty;

@@ -1293,7 +1293,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 output_args.type_at(0),
                 0,
             );
-            if !definite_default(left) && !definite_default(right) {
+            // When neither side forces the default implementation, rustc
+            // may select the random-access specialization. Its observable
+            // output still equals the default scan exactly when both sides
+            // are pure cursor machines: the specialization only changes how
+            // many pulls reach iterators that Zip owns outright.
+            let pure = |part: Ty<'tcx>| crate::types::pure_inert_iterator(&self.program.types, part, 0);
+            if !definite_default(left)
+                && !definite_default(right)
+                && !(pure(left) && pure(right))
+            {
                 return None;
             }
             let other_value = self.direct_value(other).ok()?;
