@@ -123,6 +123,38 @@ impl<P: Pix> Store<P> {
         EnWriteWidth { pixels: self.pixels(), x: 0, y: 0, width: self.width }
     }
 }
+
+pub struct En8<'a> {
+    pixels: Px<'a, u8>,
+    x: u8,
+    y: u8,
+    width: u8,
+}
+impl<'a> Iterator for En8<'a> {
+    type Item = (u8, u8, &'a u8);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.x >= self.width {
+            self.x = 0;
+            self.y += 1;
+        }
+        let (x, y) = (self.x, self.y);
+        self.x += 1;
+        self.pixels.next().map(|p| (x, y, p))
+    }
+}
+pub struct Store8 {
+    pub data: Vec<u8>,
+    pub width: u8,
+    pub y0: u8,
+}
+impl Store8 {
+    pub fn pixels(&self) -> Px<'_, u8> {
+        Px { chunks: self.data.chunks_exact(1) }
+    }
+    pub fn enumerate(&self) -> En8<'_> {
+        En8 { pixels: self.pixels(), x: 0, y: self.y0, width: self.width }
+    }
+}
 '''
 
 APP_RS = r'''
@@ -182,6 +214,23 @@ pub fn scan_double(store: &Store<u8>, out: &mut Vec<(u32, u32, u8)>) {
 pub fn scan_write_width(store: &Store<u8>, out: &mut Vec<(u32, u32, u8)>) {
     for (x, y, pixel) in store.enumerate_write_width() {
         out.push((x, y, pixel.first()));
+    }
+}
+
+pub fn scan8(store: &dep::Store8, out: &mut Vec<(u8, u8, u8)>) {
+    for (x, y, pixel) in store.enumerate() {
+        out.push((x, y, pixel.first()));
+    }
+}
+pub fn scan8_take(store: &dep::Store8, out: &mut Vec<(u8, u8, u8)>) {
+    for (x, y, pixel) in store.enumerate().take(1) {
+        out.push((x, y, pixel.first()));
+    }
+}
+pub fn scan8_break(store: &dep::Store8, out: &mut Vec<(u8, u8, u8)>) {
+    for (x, y, pixel) in store.enumerate() {
+        out.push((x, y, pixel.first()));
+        break;
     }
 }
 '''
@@ -302,6 +351,23 @@ fn main() {
         app::scan::<Pair>(&store, &mut out)
     })).is_err());
     assert_eq!(out, vec![(0, 0, 1)]);
+    for (len, y0) in [(1usize, 255u8), (256, 0)] {
+        let store = dep::Store8 { data: vec![7u8; len], width: 1, y0 };
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut out = Vec::new();
+            app::scan8(&store, &mut out);
+        })).is_err());
+    }
+    for len in [1usize, 256] {
+        let store = dep::Store8 { data: vec![7u8; len], width: 1, y0: 255 };
+        let mut out = Vec::new();
+        app::scan8_take(&store, &mut out);
+        assert_eq!(out.len(), 1);
+        let mut out = Vec::new();
+        app::scan8_break(&store, &mut out);
+        assert_eq!(out.len(), 1);
+    }
+
 }
 '''
 
@@ -378,6 +444,9 @@ dep = { path = "../dep" }
             self.assertIsNotNone(functions["scan_swap"]["todo"])
             self.assertIsNotNone(functions["scan_double"]["todo"])
             self.assertIsNotNone(functions["scan_write_width"]["todo"])
+            self.assertIsNone(functions["scan8"]["todo"])
+            self.assertIsNone(functions["scan8_take"]["todo"])
+            self.assertIsNone(functions["scan8_break"]["todo"])
             instances = {item["name"]: item for item in report["instances"]}
             self.assertIn("scan__u8", instances)
             self.assertIsNone(instances["scan__u8"]["todo"])
@@ -447,6 +516,51 @@ test "conversion panic before second body" {
                 callback_output = trapped.stdout + trapped.stderr
                 self.assertNotEqual(trapped.returncode, 0, (name, callback_output))
                 self.assertIn("blood trap:", callback_output)
+
+            data256 = "[" + ", ".join(["7u8"] * 256) + "]"
+            for name, data, y0 in [
+                ("final coordinate overflow after one item", "[7u8]", 255),
+                ("final coordinate overflow after 256 items", data256, 0),
+            ]:
+                body = (
+                    'namespace baport\n'
+                    + f'test "{name}" {{\n'
+                    + f'    let input = Ext_dep__Store8 {{ data: {data}, width: 1u8, y0: {y0}u8 }}\n'
+                    + '    let out: Vec<(u8, u8, u8)> = []\n'
+                    + '    scan8(input, mut out)\n'
+                    + '}\n'
+                )
+                (port / "coordinate_overflow_test.blood").write_text(body)
+                trapped = subprocess.run(
+                    ["blood", "test", "coordinate_overflow_test.blood", "--engine", "native", "--db", root / ("coord" + str(len(name)) + ".db")],
+                    cwd=port, env=env, capture_output=True, text=True,
+                )
+                coordinate_output = trapped.stdout + trapped.stderr
+                self.assertNotEqual(trapped.returncode, 0, (name, coordinate_output))
+                self.assertIn("blood trap:", coordinate_output)
+
+            early_body = (
+                'namespace baport\n'
+                'test "take and break stop before final coordinate overflow" {\n'
+                '    let input = Ext_dep__Store8 { data: [7u8], width: 1u8, y0: 255u8 }\n'
+                '    let taken: Vec<(u8, u8, u8)> = []\n'
+                '    scan8_take(input, mut taken)\n'
+                '    assert taken.len() == 1u64\n'
+                '    assert taken[0] == (0u8, 255u8, 7u8)\n'
+                '    let stopped: Vec<(u8, u8, u8)> = []\n'
+                '    scan8_break(input, mut stopped)\n'
+                '    assert stopped.len() == 1u64\n'
+                '    assert stopped[0] == (0u8, 255u8, 7u8)\n'
+                '}\n'
+            )
+            (port / "coordinate_early_test.blood").write_text(early_body)
+            early = subprocess.run(
+                ["blood", "test", "coordinate_early_test.blood", "--engine", "native", "--db", root / "early.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            early_output = early.stdout + early.stderr
+            self.assertEqual(early.returncode, 0, early_output[-2500:])
+            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", early_output)
 
 
 if __name__ == "__main__":

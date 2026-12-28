@@ -970,6 +970,13 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         if let E::MethodCall(_, left, [right], _) = source.kind
             && self.iterator_method(source, "zip")
         {
+            // Zip termination can be caused by either side. The phantom final
+            // coordinate pull is exact for a fully consumed row-major source,
+            // but a zip may stop after a partial pull caused by the other
+            // side; keep that composition conservative.
+            if self.enumerated_chunk_candidate(left) || self.enumerated_chunk_candidate(right) {
+                return Err("enumerate chunk zip".into());
+            }
             let id = self
                 .check
                 .type_dependent_def_id(source.hir_id)
@@ -1132,14 +1139,24 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let one = format!("1{coordinate_type}");
         let x_value = self.chunk_local("baGridXValue");
         let y_value = self.chunk_local("baGridYValue");
+        let base = &base.text;
+        let size = &cursor_value.text;
+        let len = self.chunk_local("baGridLen");
+        setup.push(format!("let {len}: u64 = (({base}).len() / {size})"));
+        // A consuming iterator performs the coordinate transition once more
+        // on the final `next` that observes the exhausted chunk cursor. Model
+        // that call as a phantom driver iteration. It runs only when the
+        // consumer did not break early, and it traps on coordinate overflow
+        // before the loop would otherwise end.
+        steps.push(format!(
+            "if {item} >= {len} {{\nif {x_state} >= {width_state} {{\n{x_state} = {zero}\n{y_state} = {y_state} + {one}\n}}\n{x_state} = {x_state} + {one}\nbreak\n}}"
+        ));
         steps.push(format!(
             "if {x_state} >= {width_state} {{\n{x_state} = {zero}\n{y_state} = {y_state} + {one}\n}}"
         ));
         steps.push(format!("let {x_value}: {coordinate_type} = {x_state}"));
         steps.push(format!("let {y_value}: {coordinate_type} = {y_state}"));
         steps.push(format!("{x_state} = {x_state} + {one}"));
-        let base = &base.text;
-        let size = &cursor_value.text;
         let start = format!("{item} * {size}");
         steps.push(format!("let {chunk} = ({base})[{start}..{start} + {size}]"));
         let mapped_name = self.chunk_local("baEnumeratedPixel");
@@ -1147,7 +1164,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let tuple = self.chunk_local("baEnumeratedItem");
         steps.push(format!("let {tuple} = ({x_value}, {y_value}, {mapped_name})"));
         *item = tuple;
-        Ok(format!("(({base}).len() / {size})"))
+        Ok(format!("({len} + 1)"))
     }
 
     pub(in crate::lower) fn chunk_loop(

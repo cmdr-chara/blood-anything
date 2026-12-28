@@ -10597,7 +10597,9 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                             let mut chunk_setup = Vec::new();
                             let mut chunk_steps = Vec::new();
                             let mut chunk_item = binder.clone();
-                            if let Ok(chunk_len) = self.chunk_loop(other, &mut chunk_setup, &mut chunk_steps, &mut chunk_item) {
+                            if !self.enumerated_chunk_candidate(other)
+                                && let Ok(chunk_len) = self.chunk_loop(other, &mut chunk_setup, &mut chunk_steps, &mut chunk_item)
+                            {
                                 setup.extend(chunk_setup);
                                 setup.extend(place_setup);
                                 steps.extend(chunk_steps);
