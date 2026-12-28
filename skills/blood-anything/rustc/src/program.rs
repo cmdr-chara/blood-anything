@@ -11257,10 +11257,33 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         })
                         .collect();
                     if !lifted.is_empty() {
-                        lifted_traits.entry(operation.owner).or_insert(lifted);
+                        // Union across operations, exactly like the
+                        // in-lowering hook: different operations of one
+                        // trait can lift different slots.
+                        let entry = lifted_traits
+                            .entry(operation.owner)
+                            .or_insert_with(Vec::new);
+                        for (name, index) in lifted {
+                            if let Some((_, existing)) =
+                                entry.iter().find(|(n, _)| *n == name)
+                            {
+                                if *existing != index {
+                                    entry.clear();
+                                    break;
+                                }
+                            } else {
+                                entry.push((name, index));
+                            }
+                        }
                     }
                 }
                 for (witness_trait, lifted) in lifted_traits {
+                        if lifted.is_empty() {
+                            // A same-name position conflict cleared the
+                            // entry: no positional rule applies, so nothing
+                            // is collected and validation refuses the use.
+                            continue;
+                        }
                     let mut implementor_index = None;
                     let mut ambiguous = false;
                     for clause in tcx.param_env(call.target.id).caller_bounds() {

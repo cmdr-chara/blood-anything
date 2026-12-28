@@ -5499,10 +5499,35 @@ impl<'tcx> Lower<'_, 'tcx> {
                             })
                             .collect();
                         if !lifted.is_empty() {
-                            lifted_traits.entry(operation.owner).or_insert(lifted);
+                            // Union, never first-wins: two operations of the
+                            // same trait can lift different slots, and losing
+                            // one would drop its rows and its bound argument.
+                            // The same name at two different positions is a
+                            // genuine ambiguity no positional rule resolves.
+                            let entry = lifted_traits
+                                .entry(operation.owner)
+                                .or_insert_with(Vec::new);
+                            for (name, index) in lifted {
+                                if let Some((_, existing)) =
+                                    entry.iter().find(|(n, _)| *n == name)
+                                {
+                                    if *existing != index {
+                                        entry.clear();
+                                        break;
+                                    }
+                                } else {
+                                    entry.push((name, index));
+                                }
+                            }
                         }
                     }
                     for (witness_trait, lifted) in lifted_traits {
+                        if lifted.is_empty() {
+                            // A same-name position conflict cleared the
+                            // entry: no positional rule applies, so nothing
+                            // is collected and validation refuses the use.
+                            continue;
+                        }
                         let mut implementor_index = None;
                         let mut ambiguous = false;
                         for clause in self.tcx.param_env(key.id).caller_bounds() {
