@@ -4223,6 +4223,12 @@ impl<'tcx> Function<'tcx> {
                     });
                     let mut bounds = String::new();
                     if copy_bound || self.legacy_copy {
+                        if std::env::var("BA_DEBUG_COPY").is_ok() {
+                            eprintln!(
+                                "copy insert: {} param {} copy_bound={} legacy={}",
+                                self.name, param.index, copy_bound, self.legacy_copy
+                            );
+                        }
                         self.copies.insert(param.index);
                         bounds.push_str("Copy");
                     } else {
@@ -9709,6 +9715,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         f.todo = f
             .signature(&program.types, key, &mut errors, required_traits(key.id))
             .err();
+        if std::env::var("BA_DEBUG_COPY").is_ok() && f.todo.is_some() && f.copy_relaxed {
+            eprintln!("copy_relaxed first failure: {} -> {:?}", f.name, f.todo);
+        }
         if f.todo.is_some() && f.copy_relaxed {
             let name = f.name.clone();
             f = Function {
@@ -9769,6 +9778,14 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             && lowered.1.request.is_none()
             && !lowered.1.fatal
         {
+            if std::env::var("BA_DEBUG_COPY").is_ok() {
+                eprintln!(
+                    "copy_relaxed body failure: {} -> err={:?} trait_risk={}",
+                    program.functions[&id].name,
+                    lowered.0.as_ref().err(),
+                    trait_risk
+                );
+            }
             drop(lowered.1);
             let name = program.functions[&id].name.clone();
             let mut retry = Function {
