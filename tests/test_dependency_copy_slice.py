@@ -95,6 +95,21 @@ impl Drop for DropErr {
     fn drop(&mut self) {}
 }
 
+pub struct PtrErr {
+    pub p: *const u8,
+}
+
+impl Buffer {
+    pub fn copy_ptr_err(&mut self, other: &Buffer) -> Result<(), PtrErr> {
+        if self.width == 0 {
+            return Err(PtrErr { p: 0 as *const u8 });
+        }
+        let n = other.data.len().min(self.data.len());
+        self.data[..n].copy_from_slice(&other.data[..n]);
+        Ok(())
+    }
+}
+
 pub struct PairBuffer {
     pub data: Vec<(u8, u8)>,
 }
@@ -148,6 +163,10 @@ pub fn copy_or_err_str(out: &mut Buffer, src: &Buffer, note: String) -> bool {
 
 pub fn copy_or_err_drop(out: &mut Buffer, src: &Buffer) -> bool {
     out.copy_drop(src).is_ok()
+}
+
+pub fn copy_or_err_ptr(out: &mut Buffer, src: &Buffer) -> bool {
+    out.copy_ptr_err(src).is_ok()
 }
 """
 
@@ -253,6 +272,9 @@ class DependencyCopySlice(unittest.TestCase):
         # A custom Drop implementation anywhere in the error tree makes
         # destruction observable, so linear copies stay rejected there.
         self.assertIsNotNone(items["copy_or_err_drop"]["todo"])
+        # Raw pointers have no live Blood representation of their pointee,
+        # so linear copies never admit them even in owned moves.
+        self.assertIsNotNone(items["copy_or_err_ptr"]["todo"])
         # Non-primitive elements cannot use the bitwise machine copy: the
         # Clone-free requirement is enforced conservatively.
         self.assertIsNotNone(items["pair_copy"]["todo"])

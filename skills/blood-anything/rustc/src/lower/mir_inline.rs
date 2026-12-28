@@ -580,8 +580,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     if matches!(value.ty.kind(), ty::Param(_)) {
                         return Err("machine move of type parameter".into());
                     }
+                    // Linear copies are restricted to genuinely owned moves:
+                    // a Copy operand or a shared reference leaves the original
+                    // observable, and Blood erasure duplicates the referent
+                    // where Rust would alias it.
+                    let owned_move = matches!(operand, mir::Operand::Move(_))
+                        && !matches!(value.ty.kind(), ty::Ref(..));
                     if !self.lower.program.types.cloneable_data(copy_ty)
-                        && !self.lower.program.types.linear_copy_data(copy_ty)
+                        && !(owned_move && self.lower.program.types.linear_copy_data(copy_ty))
                         && !self.lower.mir_partial_view_mirror(copy_ty)
                     {
                         return Err(format!("machine noncopy operand {copy_ty}"));
@@ -4953,10 +4959,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             if let Err(local) = self.machine_local_type(machine_return) {
                 return Err(format!("machine return local: {local}"));
             }
+            let owned_return = !matches!(machine_return.kind(), ty::Ref(..));
             if !self.lower.program.types.is_copy(machine_return_data)
                 && !machine_return_data.is_unit()
                 && !self.lower.program.types.cloneable_data(machine_return_data)
-                && !self.lower.program.types.linear_copy_data(machine_return_data)
+                && !(owned_return && self.lower.program.types.linear_copy_data(machine_return_data))
                 && !self.lower.mir_partial_view_mirror(machine_return_data)
             {
                 return Err("machine return type cloneable".into());

@@ -1919,6 +1919,12 @@ impl<'tcx> Types<'tcx> {
         if let Some(normal) = self.normalized_alias(ty) {
             return self.linear_copy_data_at(normal, depth, visiting);
         }
+        // A partial view omits fields from its Blood representation: copying
+        // it copies only the represented part, which is exactly the lossy
+        // duplication this discipline cannot correct after the fact.
+        if self.is_partial_view(ty) || self.is_partial_view(ty.peel_refs()) {
+            return false;
+        }
         let tcx = self.tcx;
         match ty.kind() {
             ty::Bool
@@ -1928,7 +1934,6 @@ impl<'tcx> Types<'tcx> {
             | ty::Float(_)
             | ty::Str
             | ty::Never
-            | ty::RawPtr(..)
             | ty::FnPtr(..)
             | ty::FnDef(..) => true,
             ty::Tuple(fields) => fields
@@ -1937,8 +1942,25 @@ impl<'tcx> Types<'tcx> {
             ty::Array(inner, _) | ty::Slice(inner) => {
                 self.linear_copy_data_at(*inner, depth + 1, visiting)
             }
-            ty::Ref(_, inner, _) => self.linear_copy_data_at(*inner, depth + 1, visiting),
+            // References never appear inside proven owned data: a reference
+            // field means the value aliases memory it does not own, and the
+            // Blood snapshot of the referent cannot track later mutation.
+            ty::Ref(..) => false,
             ty::Adt(def, args) => {
+                let id = def.did();
+                // Blood represents these standard containers by value rather
+                // than by their raw-pointer internals: copying one copies the
+                // elements, so the discipline recurses into the element type
+                // instead of the storage representation.
+                if tcx.is_lang_item(id, crate::LangItem::String) {
+                    return true;
+                }
+                if tcx.is_diagnostic_item(sym::Vec, id) && self.global_allocator(args) {
+                    return self.linear_copy_data_at(args.type_at(0), depth + 1, visiting);
+                }
+                if def.is_box() && self.global_allocator(args) {
+                    return self.linear_copy_data_at(args.type_at(0), depth + 1, visiting);
+                }
                 if def.is_union() || def.destructor(tcx).is_some() {
                     return false;
                 }
