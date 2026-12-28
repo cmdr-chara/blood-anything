@@ -10874,9 +10874,68 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     fn exact_option_snapshot(&self, value: Ty<'tcx>) -> Result<bool, String> {
         let types = &self.program.types;
+        // Copy+Freeze proven in the caller environment makes the borrowed
+        // payload indistinguishable from an owned copy: shared references
+        // erase to values in Blood and duplicating them is transparent. The
+        // Copy witness requirement is propagated through the same channel as
+        // every other witness, so the signature either carries it or the
+        // function is rejected when the requirement cannot be written.
+        if types.borrowed(value)
+            && self.solver_copy_freeze_data(value)
+            && types.snapshot_type(value)? == self.ty(value)?
+        {
+            return Ok(true);
+        }
         Ok(types.snapshot_borrowed_output(value)
             && types.cloneable_data(value)
             && types.snapshot_type(value)? == self.ty(value)?)
+    }
+
+    // A generic parameter carries no structure for the copyability scan, but
+    // an explicit Copy bound in the caller environment proves duplication is
+    // transparent and Freeze proves no interior mutability can be observed
+    // through the copy. rustc discharges both obligations for every valid
+    // instantiation of the caller, so snapshotting the data is sound. The
+    // blood side needs the Copy witness in the signature: propagate the
+    // requirement instead of silently relying on the proof.
+    fn solver_copy_freeze_data(&self, value: Ty<'tcx>) -> bool {
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+        let inner = match value.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) => *inner,
+            _ => value,
+        };
+        if !inner.has_non_region_param() {
+            return false;
+        }
+        let param_env = self.tcx.param_env(self.id);
+        let prove = |tr: DefId| {
+            let infcx = self.tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+            let obligation = Obligation::new(
+                self.tcx,
+                ObligationCause::dummy(),
+                param_env,
+                ty::TraitRef::new(self.tcx, tr, [inner]),
+            );
+            infcx.predicate_must_hold_modulo_regions(&obligation)
+        };
+        let Some(copy_trait) = self.tcx.lang_items().copy_trait() else {
+            return false;
+        };
+        let copy = prove(copy_trait);
+        let freeze = self.tcx.lang_items().freeze_trait().is_some_and(prove);
+        if copy && freeze {
+            // The referent must be copyable in Blood as well: the propagated
+            // reference carries the requirement into the caller signature and
+            // along the call graph, rejecting whatever cannot write it.
+            self.propagated_refs
+                .borrow_mut()
+                .push(ty::TraitRef::new(self.tcx, copy_trait, [inner]));
+        }
+        copy && freeze
     }
 
     fn unwrap_option_call(&self, value: Ty<'tcx>, receiver: &str, method_receiver: bool) -> Code {
