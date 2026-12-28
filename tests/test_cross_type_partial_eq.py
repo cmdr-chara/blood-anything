@@ -346,6 +346,58 @@ test "empty never probes" {
             )
             self.assertIn("impl target cannot be a function type", text)
 
+    def test_indirect_generic_chain_propagates(self):
+        # A generic caller two levels up the chain must carry the exact
+        # witness bound: the method-witness requirement propagates through
+        # the call edges with its instantiation intact.
+        source = CROSS[:CROSS.index("pub fn drive")] + """
+pub fn probe_indirect<I, T>(p: &mut Pk<I>, expected: &T) -> bool
+where
+    I: Iterator,
+    T: ?Sized,
+    I::Item: PartialEq<T>,
+{
+    p.next_if_eq(expected).is_some()
+}
+
+pub fn probe_indirect2<I, T>(p: &mut Pk<I>, expected: &T) -> bool
+where
+    I: Iterator,
+    T: ?Sized,
+    I::Item: PartialEq<T>,
+{
+    probe_indirect(p, expected)
+}
+"""
+        out = self.translate(source)
+        report = json.loads((out / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNone(items["probe_indirect"]["todo"])
+        self.assertIsNone(items["probe_indirect2"]["todo"])
+        port = (out / "port.blood").read_text()
+        for name in ("probe_indirect<", "probe_indirect2<"):
+            signature = next(line for line in port.splitlines() if f"fn {name}" in line)
+            self.assertIn("I_Item: BaCrossPartialEq<T>", signature)
+
+    def test_cross_ne_conservatively_refused(self):
+        # ne is independently overridable in Rust: rewriting it as !eq
+        # would silently drop a custom implementation, so the cross-type
+        # inequality stays refused until the witness carries both methods.
+        source = CROSS[:CROSS.index("pub fn drive")] + """
+pub fn neq_cross<I, T>(p: &mut Pk<I>, expected: &T) -> bool
+where
+    I: Iterator,
+    T: ?Sized,
+    I::Item: PartialEq<T>,
+{
+    p.next_if(|next| next != expected).is_some()
+}
+"""
+        out = self.translate(source)
+        report = json.loads((out / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNotNone(items["neq_cross"]["todo"])
+
     def test_adversarial_distinct_reference_impls_blocked(self):
         # rustc oracle: dispatching to PartialEq<&u64> (always false) means
         # nothing is ever consumed, so both polls miss.
