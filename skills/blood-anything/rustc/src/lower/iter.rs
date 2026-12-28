@@ -7582,6 +7582,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             let final_line = if control_flow {
                 format!("if {failed} {{ {output_blood}.Break {{ field0: {acc} }} }} else {{ {output_blood}.Continue {{ field0: {acc} }} }}")
             } else if result_output {
+                // The loop constructs its own Result. A direct call to next
+                // inside a specialization is not the enclosing fallible call.
+                self.std_results.insert(e.hir_id);
                 format!("if {failed} {{ {output_blood}.Err({acc}) }} else {{ {output_blood}.Ok({acc}) }}")
             } else {
                 format!("if {failed} {{ {output_blood}.None }} else {{ {output_blood}.Some({acc}) }}")
