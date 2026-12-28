@@ -11243,28 +11243,13 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         }
         // Same scoped reseed as the collect machine: never leak the owned
         // machine name into the caller's bindings past the pull construction.
-        let reseeded = if let E::Path(ref path) = recv.kind
-            && let Res::Local(key) = self.check.qpath_res(path, recv.hir_id)
-        {
-            Some((key, self.bindings.insert(key, iterator.clone())))
-        } else {
-            None
-        };
+        let reseeded = self.reseed_machine_binding(recv, &iterator);
         let next_id = self.tcx.lang_items().get(crate::LangItem::IteratorNext);
         let pull_result = match next_id {
             Some(next_id) => self.scan_terminal_place(recv, "next", &[], Some(next_id), Some(&iterator)),
             None => Ok(None),
         };
-        if let Some((key, saved)) = reseeded {
-            match saved {
-                Some(previous) => {
-                    self.bindings.insert(key, previous);
-                }
-                None => {
-                    self.bindings.remove(&key);
-                }
-            }
-        }
+        self.restore_reseed(reseeded);
         let pull = pull_result?;
         let Some(pull) = pull else {
             return Ok(None);
@@ -11296,6 +11281,37 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             acc,
         ];
         Ok(Some(block(&prelude)))
+    }
+
+    // Reseed a path receiver's binding to the owned machine name for the
+    // duration of a pull construction. The returned pair is handed to
+    // restore_reseed afterwards so no fallback path or mutually exclusive
+    // branch can observe the machine name out of scope.
+    fn reseed_machine_binding(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        machine: &str,
+    ) -> Option<(hir::HirId, Option<String>)> {
+        if let E::Path(ref path) = expr.kind
+            && let Res::Local(key) = self.check.qpath_res(path, expr.hir_id)
+        {
+            Some((key, self.bindings.insert(key, machine.to_owned())))
+        } else {
+            None
+        }
+    }
+
+    fn restore_reseed(&mut self, reseeded: Option<(hir::HirId, Option<String>)>) {
+        if let Some((key, saved)) = reseeded {
+            match saved {
+                Some(previous) => {
+                    self.bindings.insert(key, previous);
+                }
+                None => {
+                    self.bindings.remove(&key);
+                }
+            }
+        }
     }
 
     fn machine_collect(
@@ -11366,13 +11382,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             // for the pull construction, then restore: the binding must not
             // leak into fallback paths or mutually exclusive branches,
             // where the name would be out of scope.
-            let reseeded = if let E::Path(ref path) = source.kind
-                && let Res::Local(key) = self.check.qpath_res(path, source.hir_id)
-            {
-                Some((key, self.bindings.insert(key, iterator.clone())))
-            } else {
-                None
-            };
+            let reseeded = self.reseed_machine_binding(source, &iterator);
             let next_id = self.tcx.lang_items().get(crate::LangItem::IteratorNext);
             let pull_result = match next_id {
                 Some(next_id) => self.scan_terminal_place(
@@ -11384,16 +11394,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 ),
                 None => Ok(None),
             };
-            if let Some((key, saved)) = reseeded {
-                match saved {
-                    Some(previous) => {
-                        self.bindings.insert(key, previous);
-                    }
-                    None => {
-                        self.bindings.remove(&key);
-                    }
-                }
-            }
+            self.restore_reseed(reseeded);
             let pull = pull_result?;
             let Some(pull) = pull else {
                 return Ok(None);
