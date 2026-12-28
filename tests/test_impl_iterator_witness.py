@@ -39,9 +39,15 @@ pub fn caller_slice() -> f64 {
 
 pub fn caller_slice_offset() -> f64 {
     let data = [1.0f64, 2.0, 3.0, 4.0];
-    let mut it = data.iter();
-    it.next();
-    consume_refs(it)
+    consume_refs(data[1..].iter())
+}
+
+// A slice cursor stored in a local and then passed is not a construction
+// temporary rustc moves exactly once, so the linear proof rejects it.
+pub fn caller_slice_local_negative() -> f64 {
+    let data = [1.0f64, 2.0, 3.0, 4.0];
+    let cursor = data.iter();
+    consume_refs(cursor)
 }
 
 pub fn caller_indirect() -> f64 {
@@ -224,6 +230,7 @@ class ImplIteratorWitness(unittest.TestCase):
         for name in ["consume_refs", "consume_generic", "relay", "enumerate_sum", "ema_like", "scan_none_stops", "identity",
             "make_slice_iter_direct", "consume_for_opaque", "consume_for_opaque_offset"]:
             self.assertIsNone(items[name]["todo"], f"{name}: {items[name]['todo']}")
+        self.assertIn("moves", str(items["caller_slice_local_negative"]["todo"]))
 
         tests = []
         for name, label in CALLS:

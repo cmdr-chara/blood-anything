@@ -7206,6 +7206,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(value) = self.scan_terminal(recv, name, args, self.check.type_dependent_def_id(e.hir_id))? {
             return Ok(value);
         }
+        if name == "count"
+            && args.is_empty()
+            && self.iterator_method(e, "count")
+            && let Some(value) = self.scan_count_terminal(e, recv)?
+        {
+            return Ok(value);
+        }
         if let Some(value) = self.slice_terminal(recv, name, args)? {
             return Ok(value);
         }
@@ -11202,6 +11209,81 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
     // same state machine. A trailing core `map` is the lazy adapter's exact
     // terminal behavior: pull one inner item, run the callback once, and stop
     // without running it after the inner iterator is empty.
+    // Counting a scan machine is the same consuming pull loop as collect,
+    // only the per-item step differs: rustc's count pulls until exhaustion
+    // and yields the number of produced items as usize.
+    fn scan_count_terminal(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        recv: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let raw_receiver_ty = self.check.expr_ty(recv);
+        if raw_receiver_ty != self.check.expr_ty_adjusted(recv)
+            || !self.check.expr_adjustments(recv).is_empty()
+        {
+            return Ok(None);
+        }
+        let iterator_ty = crate::types::reveal_local_iterators_deep(self.tcx, raw_receiver_ty, 0);
+        if self.program.types.scan_parts(iterator_ty).is_none()
+            || self.program.types.blood(iterator_ty).is_err()
+        {
+            return Ok(None);
+        }
+        let suffix = e.hir_id.local_id.as_u32();
+        let iterator = self.unique_local(format!("baScanCountIter{suffix}"));
+        let next_name = self.unique_local(format!("baScanCountNext{suffix}"));
+        let item = self.unique_local(format!("baScanCountItem{suffix}"));
+        let acc = self.unique_local(format!("baScanCountAcc{suffix}"));
+        let iterator_type = self.ty(iterator_ty)?;
+        let mut value = self.direct_value(recv)?;
+        if matches!(recv.kind, E::Path(_) | E::Field(..))
+            && !self.program.types.is_copy(raw_receiver_ty)
+        {
+            value = format!("move {value}");
+        }
+        if let E::Path(ref path) = recv.kind
+            && let Res::Local(key) = self.check.qpath_res(path, recv.hir_id)
+        {
+            self.bindings.insert(key, iterator.clone());
+        }
+        let next_id = self.tcx.lang_items().get(crate::LangItem::IteratorNext);
+        let pull_result = match next_id {
+            Some(next_id) => self.scan_terminal_place(recv, "next", &[], Some(next_id), Some(&iterator)),
+            None => Ok(None),
+        };
+        let pull = pull_result?;
+        let Some(pull) = pull else {
+            return Ok(None);
+        };
+        let yield_ty = {
+            let ty::Adt(_, scan_args) = iterator_ty.kind() else {
+                return Ok(None);
+            };
+            let ty::Closure(_, parts) = *scan_args.type_at(2).kind() else {
+                return Ok(None);
+            };
+            let out = parts.as_closure().sig().skip_binder().output();
+            let ty::Adt(_, option_args) = out.kind() else {
+                return Ok(None);
+            };
+            option_args.type_at(0)
+        };
+        let item_type = self.ty(yield_ty)?;
+        let prelude = vec![
+            format!("let {iterator}: {iterator_type} = {value}"),
+            format!("let {acc}: u64 = 0"),
+            format!(
+                "while true {}",
+                block(&[
+                    format!("let {next_name}: Option<{item_type}> = {pull}"),
+                    format!("match {next_name} {{ .Some({item}) => {{ let _ = {item}; {acc} += 1 }}, .None => break }}"),
+                ])
+            ),
+            acc,
+        ];
+        Ok(Some(block(&prelude)))
+    }
+
     fn machine_collect(
         &mut self,
         e: &'tcx Expr<'tcx>,
