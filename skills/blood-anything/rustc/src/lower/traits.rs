@@ -1593,29 +1593,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         inner_raw_ty: Ty<'tcx>,
         serial: u32,
         result_ty: &str,
-    ) -> String {
+    ) -> Code {
         self.iterator_primitive(tr, method, "next");
         let inner_ty = inner_raw_ty.peel_refs();
-        if crate::types::is_std_iter_fuse(self.tcx, inner_ty) {
+        if let ty::Adt(_, args) = inner_ty.kind()
+            && crate::types::is_std_iter_fuse(self.tcx, inner_ty)
+        {
+            self.require_default_fuse(args.type_at(0))?;
             let inner = self.unique_local(format!("baPeekFuseInner{serial}"));
-            let cur = self.unique_local(format!("baPeekFuseCurrent{serial}"));
-            let out = self.unique_local(format!("baPeekFuseOut{serial}"));
-            return format!(
-                "match move {place}.iter.iter {{
-    .Some({inner}) => {{
-        let {cur} = {inner}
-        let {out} = {owner_name}.next(mut {cur})
-        {place}.iter.iter = if {out}.is_some() {{ .Some({cur}) }} else {{ .None }}
-        {out}
-    }},
-    .None => {{
-        {place}.iter.iter = .None
-        {result_ty}.None
-    }}
-}}"
-            );
+            return Ok(self.fuse_poll(
+                &format!("{place}.iter"),
+                result_ty,
+                serial,
+                &inner,
+                &format!("{owner_name}.next(mut {{value}})"),
+            ));
         }
-        format!("{owner_name}.next(mut {place}.iter)")
+        Ok(format!("{owner_name}.next(mut {place}.iter)"))
     }
 
     fn peekable_size_hint_call(
@@ -1670,7 +1664,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         match method_name.as_str() {
             "next" => {
                 let result_ty = self.ty(self.check.expr_ty(e)).ok()?;
-                let call = self.peekable_next_call(tr, method, &owner_name, &place, inner_raw_ty, serial, &result_ty);
+                let call = match self.peekable_next_call(tr, method, &owner_name, &place, inner_raw_ty, serial, &result_ty) {
+                    Ok(call) => call,
+                    Err(reason) => return Some(Err(reason)),
+                };
                 let stored = self.unique_local(format!("baPeekStored{serial}"));
                 Some(Ok(format!(
                     "match move {place}.peeked {{
@@ -1762,7 +1759,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             Ty::new_projection(tcx, ty::IsRigid::No, item, [inner_raw_ty]),
         );
         let result_ty = format!("Option<{}>", self.ty(projected).ok()?);
-        let call = self.peekable_next_call(iterator, next.def_id, &owner_name, &place, inner_raw_ty, serial, &result_ty);
+        let call = match self.peekable_next_call(iterator, next.def_id, &owner_name, &place, inner_raw_ty, serial, &result_ty) {
+            Ok(call) => call,
+            Err(reason) => return Some(Err(reason)),
+        };
         let stored = self.unique_local(format!("baPeekStored{serial}"));
         let out = self.unique_local(format!("baPeekOut{serial}"));
         let Some((_, observer)) = observer else {

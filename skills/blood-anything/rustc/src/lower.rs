@@ -5536,7 +5536,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 ty::Param(param) => self.caller_param_has_trait(param.index, debug),
                 _ => self.trait_bound_proven(debug, ty),
             };
-            if !proven {
+            if !proven && !self.adapter_debug_bound(ty, debug) {
                 return Err("missing Debug bound".into());
             }
             self.propagated_refs.borrow_mut().push(ty::TraitRef::new(self.tcx, debug, [ty]));

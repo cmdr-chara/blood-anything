@@ -47,10 +47,27 @@ pub fn some_direct<I: Iterator>(x: &mut std::iter::Peekable<std::iter::Fuse<I>>)
 pub fn next_bare<I: Iterator>(x: &mut std::iter::Peekable<I>) -> Option<I::Item> { x.next() }
 pub fn some_bare<I: Iterator>(x: &mut std::iter::Peekable<I>) -> bool { x.peek().is_some() }
 pub fn concrete_inner(x: &mut std::iter::Peekable<std::iter::Fuse<Wheel>>) -> Option<u64> { x.next() }
+pub fn marked_next<I: std::iter::FusedIterator>(x: &mut std::iter::Peekable<std::iter::Fuse<I>>) -> Option<I::Item> { x.next() }
+pub fn marked_peek<I: std::iter::FusedIterator>(x: &mut std::iter::Peekable<std::iter::Fuse<I>>) -> bool { x.peek().is_some() }
+pub struct Marked(pub bool);
+impl Iterator for Marked {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        assert!(!self.0);
+        self.0 = true;
+        None
+    }
+}
+impl std::iter::FusedIterator for Marked {}
+pub fn poll_twice<I: Iterator>(mut it: std::iter::Peekable<std::iter::Fuse<I>>) -> bool {
+    next_direct(&mut it).is_some() || some_direct(&mut it)
+}
+pub fn marked_caller() -> bool { poll_twice(make(Marked(false))) }
 '''
 
 ORACLE_TAIL = r'''
 fn main() {
+    assert!(std::panic::catch_unwind(marked_caller).is_err());
     let mut p = make(Wheel { next: 0, end: 3 });
     let h0 = p.size_hint().0;
     let s0 = p.peek().is_some() as u64;
@@ -85,6 +102,16 @@ impl BaTrait_std_iter_Iterator<Vec<u8>> for VecWheel {
 
 REAL_ORACLE = r'''
 use itertools::Itertools;
+#[derive(Debug)]
+struct Wheel { next: u64, end: u64 }
+impl Iterator for Wheel {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        if self.next == self.end { return None; }
+        self.next += 1;
+        Some(self.next - 1)
+    }
+}
 fn encode(x: Option<(itertools::Position, u64)>) -> u64 {
     match x {
         None => 0,
@@ -98,12 +125,27 @@ fn main() {
     println!("one:{}:{}", encode(one.next()), encode(one.next()));
     let mut three = (0..3).with_position();
     println!("three:{}:{}:{}:{}:{}:{}", three.size_hint().0, encode(three.next()), three.size_hint().0, encode(three.next()), encode(three.next()), encode(three.next()));
+    let mut cursor = Wheel { next: 0, end: 2 }.with_position();
+    for i in 0..5 {
+        println!("debug{i}:{cursor:?}");
+        println!("item{i}:{}", encode(cursor.next()));
+    }
 }
 '''
 
 REAL_WITNESS = r'''
 pub struct Wheel { next: u64, end: u64 }
 impl BaTrait_Itertools<u64> for Wheel { }
+impl BaTrait_std_fmt_Debug for Wheel {
+    fn debug_text(value: Self) -> str {
+        let buf = "Wheel { next: ".clone()
+        std.text.push_u64(mut buf, value.next)
+        buf.push(", end: ")
+        std.text.push_u64(mut buf, value.end)
+        buf.push(" }")
+        buf
+    }
+}
 
 fn wheel_step(mut arg0: Wheel) -> Option<u64> {
     if arg0.next >= arg0.end {
@@ -219,6 +261,9 @@ class Peekable(unittest.TestCase):
             ]:
                 self.assertIsNone(items[name]["todo"], name)
             self.assertIsNotNone(items["concrete_inner"]["todo"])
+            self.assertIsNone(items["poll_twice"]["todo"])
+            for name in ["marked_next", "marked_peek", "marked_caller"]:
+                self.assertIsNotNone(items[name]["todo"], name)
 
             test = port / "peekable_test.blood"
             test.write_text(
@@ -289,8 +334,17 @@ test "peekable bare affine item" {
             self.assertIsNone(items["<with_position::WithPosition<I> as std::iter::Iterator>::next"]["todo"])
             self.assertIsNone(items["<with_position::WithPosition<I> as std::iter::Iterator>::size_hint"]["todo"])
             self.assertIsNone(items["Itertools::with_position"]["todo"])
+            self.assertIsNone(items["<with_position::WithPosition<I> as std::fmt::Debug>::fmt"]["todo"])
 
             test = port / "with_position_test.blood"
+            observations = []
+            for i in range(5):
+                expected = json.dumps(rows[f"debug{i}"])
+                observations.append(f"""
+    assert with_position__WithPosition_I__fmt_debug<u64, Wheel>(cursor) == {expected}
+    assert with_position__WithPosition_I__fmt_debug<u64, Wheel>(cursor) == {expected}
+    assert encode_wp(with_position__WithPosition_I__next<u64, Wheel>(mut cursor)) == {rows[f'item{i}']}u64
+""")
             test.write_text(
                 "namespace baport\n"
                 + REAL_WITNESS
@@ -311,8 +365,9 @@ test "with position direct generic" {
     assert encode_wp(with_position__WithPosition_I__next<u64, Wheel>(mut three)) == 1
     assert encode_wp(with_position__WithPosition_I__next<u64, Wheel>(mut three)) == 12
     assert encode_wp(with_position__WithPosition_I__next<u64, Wheel>(mut three)) == 0
-}
+    let cursor = with_position<u64, Wheel>(move Wheel { next: 0, end: 2 })
 '''
+                + "".join(observations) + "}\n"
             )
             native, check = run_native_and_check(port, test)
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)

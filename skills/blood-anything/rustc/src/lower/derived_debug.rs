@@ -23,6 +23,77 @@ impl<'tcx> Lower<'_, 'tcx> {
             && expansion.macro_def_id.is_some_and(|id| id.krate == tr.krate)
     }
 
+    // A caller predicate on the whole adapter can hide its impl from
+    // instance resolution. Invert only a unique, final core derive over
+    // the adapter's own parameters, walking its actual Debug predicates.
+    fn adapter_debug_impl(&self, ty: Ty<'tcx>, tr: DefId) -> Option<DefId> {
+        let tcx = self.tcx;
+        crate::types::std_iter_adaptor(tcx, ty)?;
+        let def = ty.ty_adt_def()?;
+        if def.did().krate != tr.krate {
+            return None;
+        }
+        let mut candidates = tcx.all_impls(tr).filter(|&imp| {
+            let pattern = tcx.type_of(imp).instantiate_identity().skip_normalization();
+            pattern.ty_adt_def() == Some(def)
+        });
+        let imp = candidates.next()?;
+        if candidates.next().is_some()
+            || tcx.impl_polarity(imp) != ty::ImplPolarity::Positive
+            || !tcx.defaultness(imp).is_final()
+            || !self.builtin_debug_derive(imp, tr)
+        {
+            return None;
+        }
+        let pattern = tcx.type_of(imp).instantiate_identity().skip_normalization();
+        let ty::Adt(_, args) = pattern.kind() else { return None };
+        (args.len() == tcx.generics_of(imp).count()
+            && args.iter().enumerate().all(|(index, arg)| {
+                matches!(arg.as_type().map(|t| t.kind()), Some(ty::Param(p)) if p.index as usize == index)
+            })).then_some(imp)
+    }
+
+    pub(super) fn adapter_debug_bound(&self, target: Ty<'tcx>, debug: DefId) -> bool {
+        let tcx = self.tcx;
+        let mut pending = Vec::new();
+        for clause in tcx.param_env(self.id).caller_bounds() {
+            if let Some(bound) = clause.as_trait_clause().and_then(|b| b.no_bound_vars())
+                && bound.def_id() == debug
+                && bound.polarity == ty::ClausePolarity::Positive
+                && crate::types::std_iter_adaptor(tcx, bound.self_ty()).is_some()
+            {
+                pending.push(bound.self_ty());
+            }
+        }
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let mut seen = std::collections::HashSet::new();
+        while let Some(adapter) = pending.pop() {
+            if !seen.insert(adapter) {
+                continue;
+            }
+            let Some(imp) = self.adapter_debug_impl(adapter, debug) else { continue };
+            if adapter == target {
+                return true;
+            }
+            let ty::Adt(_, args) = *adapter.kind() else { continue };
+            for clause in tcx.param_env(imp).caller_bounds() {
+                let Some(bound) = clause.as_trait_clause().and_then(|b| b.no_bound_vars()) else { continue };
+                if bound.def_id() != debug || bound.polarity != ty::ClausePolarity::Positive {
+                    continue;
+                }
+                let raw = ty::EarlyBinder::bind(tcx, bound.self_ty()).instantiate(tcx, args);
+                let Ok(required) = tcx.try_normalize_erasing_regions(env, raw) else { continue };
+                if required == target {
+                    return true;
+                }
+                if args.iter().any(|arg| arg.as_type() == Some(required)) {
+                    pending.push(required);
+                }
+            }
+        }
+        false
+    }
+
     // Debug for slice::Iter uses the remaining slice. The snapshot stores
     // both cursors, so neither consumed prefix nor suffix is visible.
     pub(super) fn fmt_debug_slice_iter(
@@ -70,15 +141,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             .in_definition_order()
             .find(|item| item.name().as_str() == "fmt")?;
         let env = ty::TypingEnv::post_analysis(tcx, self.id);
-        let instance = ty::Instance::try_resolve(tcx, env, fmt.def_id, tcx.mk_args(&[ty.into()]))
-            .ok()
-            .flatten()?;
-        if instance.def_id().is_local() {
-            return None;
-        }
-        let implementation = tcx.impl_of_assoc(instance.def_id())?;
-        if !self.builtin_debug_derive(implementation, tr) {
-            return None;
+        match ty::Instance::try_resolve(tcx, env, fmt.def_id, tcx.mk_args(&[ty.into()])).ok()? {
+            Some(instance) => {
+                if instance.def_id().is_local()
+                    || !self.builtin_debug_derive(tcx.impl_of_assoc(instance.def_id())?, tr)
+                {
+                    return None;
+                }
+            }
+            None => {
+                self.adapter_debug_impl(ty, tr)?;
+                if !self.adapter_debug_bound(ty, tr) {
+                    return None;
+                }
+            }
         }
         // The adapter representation exposes its fields in place, including
         // the optional inner iterator of Fuse. Formatting must not invoke
@@ -101,10 +177,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         });
         let mut fields = Vec::new();
         for field in &variant.fields {
-            let field_ty = tcx
-                .type_of(field.did)
-                .instantiate(tcx, args)
-                .skip_normalization();
+            let raw = tcx.type_of(field.did).instantiate(tcx, args);
+            let field_ty = if by_view {
+                tcx.try_normalize_erasing_regions(env, raw).ok()?
+            } else {
+                raw.skip_normalization()
+            };
             if !by_view && observable_copy(field_ty) {
                 return None;
             }
