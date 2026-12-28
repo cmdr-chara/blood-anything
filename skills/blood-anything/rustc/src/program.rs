@@ -7080,27 +7080,62 @@ impl<'tcx> Program<'tcx> {
         operation: &Operation<'tcx>,
     ) -> Option<(DefId, ty::GenericArgsRef<'tcx>)> {
         let tcx = self.types.tcx;
-        let ty::Adt(_, actual_args) = actual.kind() else {
-            return None;
-        };
         let imp_trait = tcx
             .impl_trait_ref(imp)
             .instantiate_identity()
             .skip_normalization();
-        let ty::Adt(_, adt_args) = imp_trait.self_ty().kind() else {
+        let self_ty = imp_trait.self_ty();
+        // Unify the impl self type with the actual implementor: the type
+        // parameter binding comes from the exact positions rustc proves,
+        // so reordered, repeated or nested parameters are never confused.
+        let mut bindings: HashMap<u32, Ty<'tcx>> = HashMap::new();
+        fn unify<'tcx>(
+            pattern: Ty<'tcx>,
+            actual: Ty<'tcx>,
+            bindings: &mut HashMap<u32, Ty<'tcx>>,
+        ) -> bool {
+            match (pattern.kind(), actual.kind()) {
+                (ty::Param(param), _) => {
+                    if let Some(&bound) = bindings.get(&param.index) {
+                        bound == actual
+                    } else {
+                        bindings.insert(param.index, actual);
+                        true
+                    }
+                }
+                (ty::Adt(def, pattern_args), ty::Adt(actual_def, actual_args)) => {
+                    def.did() == actual_def.did()
+                        && pattern_args.len() == actual_args.len()
+                        && pattern_args.iter().zip(actual_args.iter()).all(|(p, a)| {
+                            match (p.as_type(), a.as_type()) {
+                                (Some(p), Some(a)) => unify(p, a, bindings),
+                                (None, None) => true,
+                                _ => false,
+                            }
+                        })
+                }
+                (ty::Tuple(patterns), ty::Tuple(actuals)) => {
+                    patterns.len() == actuals.len()
+                        && patterns
+                            .iter()
+                            .zip(actuals.iter())
+                            .all(|(p, a)| unify(p, a, bindings))
+                }
+                _ => pattern == actual,
+            }
+        }
+        if !unify(self_ty, actual, &mut bindings) {
             return None;
-        };
+        }
         let own_params: Vec<_> = tcx
             .generics_of(imp)
             .own_params
             .iter()
             .filter(|param| matches!(param.kind, ty::GenericParamDefKind::Type { .. }))
             .collect();
-        let subst_types: Vec<_> = actual_args.iter().filter_map(|arg| arg.as_type()).collect();
-        if subst_types.len() != own_params.len() || subst_types.len() != adt_args.len() {
+        if own_params.is_empty() {
             return None;
         }
-        let mut type_iter = subst_types.iter();
         let mut impl_args_vec = Vec::new();
         for param in &tcx.generics_of(imp).own_params {
             match param.kind {
@@ -7108,7 +7143,10 @@ impl<'tcx> Program<'tcx> {
                     impl_args_vec.push(tcx.lifetimes.re_erased.into());
                 }
                 ty::GenericParamDefKind::Type { .. } => {
-                    impl_args_vec.push((*type_iter.next()?).into());
+                    // Rustc rejects unconstrained impl parameters, so every
+                    // type parameter is bound by the unification.
+                    let bound = bindings.get(&param.index)?;
+                    impl_args_vec.push((*bound).into());
                 }
                 ty::GenericParamDefKind::Const { .. } => return None,
             }
@@ -7121,17 +7159,36 @@ impl<'tcx> Program<'tcx> {
             return None;
         }
         let mut method_args_vec: Vec<_> = impl_args.iter().collect();
-        for param in &tcx.generics_of(method).own_params {
+        // Trait and impl methods share the shape but not the absolute
+        // indices of their generics: the parents differ (Self plus the
+        // trait parameters against the impl parameters). Match the own
+        // type parameters by relative position, lifetime for lifetime and
+        // type for type.
+        let trait_own: Vec<_> = tcx
+            .generics_of(operation.method)
+            .own_params
+            .iter()
+            .collect();
+        let impl_own: Vec<_> = tcx.generics_of(method).own_params.iter().collect();
+        if trait_own.len() != impl_own.len() {
+            return None;
+        }
+        for (position, param) in impl_own.iter().enumerate() {
+            let trait_param = trait_own[position];
+            let same_kind = matches!(
+                (&param.kind, &trait_param.kind),
+                (ty::GenericParamDefKind::Type { .. }, ty::GenericParamDefKind::Type { .. })
+                    | (ty::GenericParamDefKind::Lifetime, ty::GenericParamDefKind::Lifetime)
+                    | (ty::GenericParamDefKind::Const { .. }, ty::GenericParamDefKind::Const { .. })
+            );
+            if !same_kind {
+                return None;
+            }
             match param.kind {
                 ty::GenericParamDefKind::Lifetime => {
                     method_args_vec.push(tcx.lifetimes.re_erased.into());
                 }
                 ty::GenericParamDefKind::Type { .. } => {
-                    let trait_param = tcx
-                        .generics_of(operation.method)
-                        .own_params
-                        .iter()
-                        .find(|candidate| candidate.index == param.index)?;
                     let rendered =
                         crate::types::type_param_name(trait_param.name, trait_param.index);
                     let Some((_, fixed)) = operation
