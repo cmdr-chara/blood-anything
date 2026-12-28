@@ -2539,6 +2539,36 @@ fn propagation_type_string<'tcx>(
     }
 }
 
+// Every leaf parameter inside a propagated type must be a head of the
+// signature: a composite like `std.Result<T, u64>` is writable because
+// `T` is a head, but `std.Result<T::IntoIter, u64>` would spell a
+// projection the signature may not carry. Nested projections are
+// refused outright: the rendering collapses the owner trait, so two
+// distinct projections can share one synthetic name (homonymous
+// projections) and a head hit would not prove the right one.
+fn propagation_leaves_writable<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    ty: Ty<'tcx>,
+    heads: &[String],
+) -> bool {
+    ty.walk().all(|arg| {
+        let Some(leaf) = arg.as_type() else {
+            return true;
+        };
+        match leaf.kind() {
+            ty::Param(_) => propagation_type_string(tcx, types, leaf)
+                .map(|value| heads.iter().any(|head| head == &value))
+                .unwrap_or(false),
+            ty::Alias(..) if leaf == ty => propagation_type_string(tcx, types, leaf)
+                .map(|value| heads.iter().any(|head| head == &value))
+                .unwrap_or(false),
+            ty::Alias(..) => false,
+            _ => true,
+        }
+    })
+}
+
 fn ensure_generic_bound(generics: &mut Vec<String>, name: &str, bound: &str) {
     for declaration in generics.iter_mut() {
         let head = declaration.split(':').next().unwrap_or("").trim();
@@ -8588,16 +8618,14 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     ty::Unnormalized::new_wip(projection),
                 );
                 let debug = std::env::var("BA_DEBUG_UNWRITABLE").is_ok();
-                // A leaf parameter or projection is meaningful only when
-                // the signature carries it; composite renderings like
-                // `std.Result<T, u64>` are writable whenever their
-                // rendering succeeds, exactly as the generic path treats
-                // non-leaf arguments.
+                // Composite renderings like `std.Result<T, u64>` are
+                // writable when every leaf parameter is a signature head;
+                // nested projections are refused conservatively since
+                // their rendering cannot prove the owner trait.
                 if let Ok(ty) = normalized
                     && let Ok(value) = propagation_type_string(tcx, &program.types, ty)
-                    && !(matches!(ty.kind(), ty::Param(_) | ty::Alias(..))
-                        && ty.has_non_region_param()
-                        && !heads.contains(&value))
+                    && (!ty.has_non_region_param()
+                        || propagation_leaves_writable(tcx, &program.types, ty, &heads))
                 {
                     bound = format!("{bound}<{value}>");
                 } else {
