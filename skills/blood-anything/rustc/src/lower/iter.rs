@@ -4524,18 +4524,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             *item = pair;
             return Ok((source, false));
         }
-        if !prefer_indexed
-            && let Some(element) = self
-                .program
-                .types
-                .slice_iter_element(ty)
-        {
-            // A slice cursor value is its immutable snapshot plus the
-            // half-open residual window. The tuple is owned, so consuming it
-            // iterates exactly the remaining elements in order: no shared
-            // borrow can have mutated the snapshot since it was taken. Only
-            // the fallback reaches here: every adapter and terminal with a
-            // syntactic decomposition has already claimed the pipeline.
+        if !prefer_indexed && let Some(element) = self.program.types.slice_iter_element(ty) {
+            // Only an owned cursor can be consumed as its remaining slice.
+            // Explicit and implicit reborrows must advance the original
+            // cursor even if the consumer stops at the first match.
+            if source_ty != ty || self.check.expr_ty_adjusted(x) != ty {
+                return Err("borrowed slice cursor needs writeback".into());
+            }
             if wide_int(element) || !self.program.types.slice_snapshot_element(element) {
                 return Err("slice cursor element".into());
             }

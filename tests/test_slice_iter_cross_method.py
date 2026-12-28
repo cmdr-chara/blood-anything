@@ -100,6 +100,41 @@ pub fn consume_effect_order(h: &Heap) -> u64 {
     let it = h.iter();
     pull_for(it) + consume_count(h) * 100
 }
+
+pub fn consume_middle(h: &Heap) -> u64 {
+    let mut it = h.iter();
+    it.next();
+    it.next_back();
+    let mut digits = 0;
+    for x in it {
+        digits = digits * 10 + *x as u64;
+    }
+    digits
+}
+
+pub fn drain(it: &mut std::slice::Iter<'_, u8>) {
+    for _ in it {}
+}
+
+pub fn after_drain(h: &Heap) -> usize {
+    let mut it = h.iter();
+    drain(&mut it);
+    it.len()
+}
+
+pub fn after_break(h: &Heap) -> usize {
+    let mut it = h.iter();
+    for x in &mut it {
+        if *x == 4 { break; }
+    }
+    it.len()
+}
+
+pub fn after_any(h: &Heap) -> usize {
+    let mut it = h.iter();
+    let found = it.any(|x| *x == 4);
+    if found { it.len() } else { 99 }
+}
 """
 
 ORACLE = r"""
@@ -112,6 +147,7 @@ fn main() {
     println!("fp {}", iterprobe::consume_for_param(&h));
     println!("tl {}", iterprobe::consume_third_level(&h));
     println!("eo {}", iterprobe::consume_effect_order(&h));
+    println!("middle {}", iterprobe::consume_middle(&h));
 }
 """
 
@@ -123,6 +159,7 @@ CALLS = [
     ("consume_for_param", "fp"),
     ("consume_third_level", "tl"),
     ("consume_effect_order", "eo"),
+    ("consume_middle", "middle"),
 ]
 
 
@@ -171,6 +208,9 @@ class SliceIterCrossMethod(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr[-1500:])
         report = json.loads((port / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
+        for name in ("drain", "after_break", "after_any"):
+            self.assertIn("borrowed slice cursor", items[name]["todo"], name)
+        self.assertEqual(items["after_drain"]["todo"], "blocked by drain")
         for name, _ in CALLS:
             self.assertIsNone(items[name]["todo"], f"{name}: {items[name]['todo']}")
         for name in ["Heap::iter", "pull_all", "pull_for", "relay", "make_heap"]:
