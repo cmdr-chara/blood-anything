@@ -796,9 +796,21 @@ fn trait_requirement_shapes(tcx: TyCtxt<'_>, tr: DefId) -> (bool, bool) {
 }
 
 pub fn encodes_trait_type_parameters(tcx: TyCtxt<'_>, tr: DefId) -> bool {
+    // An external conversion can return a trait parameter directly. Keep
+    // that parameter in the witness so distinct outputs stay distinct.
+    let returns_trait_parameter = || {
+        let generics = tcx.generics_of(tr);
+        generics.count() > 1 && tcx.associated_items(tr).in_definition_order().any(|item| {
+            item.is_fn() && matches!(
+                tcx.fn_sig(item.def_id).instantiate_identity().skip_binder().output().kind(),
+                ty::Param(param) if param.index != 0 && (param.index as usize) < generics.count()
+            )
+        })
+    };
     (tr.is_local()
         || tcx.is_diagnostic_item(rustc_span::sym::From, tr)
-        || tcx.is_diagnostic_item(rustc_span::sym::Into, tr))
+        || tcx.is_diagnostic_item(rustc_span::sym::Into, tr)
+        || returns_trait_parameter())
         // With only Self there is exactly one (empty) argument tuple.
         && (tcx.generics_of(tr).count() == 1 || {
             let (multi_instance, parametric) = trait_requirement_shapes(tcx, tr);

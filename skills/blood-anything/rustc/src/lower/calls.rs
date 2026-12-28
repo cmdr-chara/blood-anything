@@ -4468,6 +4468,24 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ty::FnPtr(..) | ty::FnDef(..)
                 )
             {
+                // An owned call can reassign an accumulator and reuse its
+                // other operands on the next iteration. Snapshot all local
+                // operands of that Copy type without calling a custom Clone.
+                if self.expr_local(arg).is_some()
+                    && matches!(actual.kind(), ty::Param(_))
+                    && args.iter().enumerate().any(|(i, operand)| {
+                        function.owned.contains(&i)
+                            && self.check.expr_ty(operand) == actual
+                            && self.expr_local(operand).is_some()
+                            && !self.fixed_local(operand)
+                    })
+                    && self.tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                        actual,
+                    )
+                {
+                    value = format!("{}.copy_value({value})", self.copy_witness(actual)?);
+                }
                 // A closure literal or a function value is already a fresh
                 // value: blood refuses a redundant move prefix on it.
                 if matches!(arg.kind, E::Path(_) | E::Field(..))

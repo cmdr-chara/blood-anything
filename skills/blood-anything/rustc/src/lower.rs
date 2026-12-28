@@ -1780,7 +1780,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             || width > 64
             || !(element.is_numeric() && !wide_int(*element)
                 || element.is_bool()
-                || element.is_char())
+                || element.is_char()
+                || self.closed_copy(*element))
         {
             return Err("mutable array chunks payload".into());
         }
