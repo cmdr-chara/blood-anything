@@ -9337,7 +9337,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     )
                     .is_some()
             });
-        if (lowered.0.is_err() || trait_risk)
+        if (lowered.0.is_err() || (trait_risk && std::env::var("BA_NO_TRAIT_RISK").is_err()))
             && program.functions[&id].copy_relaxed
             && lowered.1.request.is_none()
             && !lowered.1.fatal
