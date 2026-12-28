@@ -2697,18 +2697,12 @@ impl<'tcx> Types<'tcx> {
             // A chain iterator is its snapshot machine: an owned copy of the
             // flat payload buffer, consumed from the back in iteration order.
             ty::Adt(def, args) if self.chain_iter(def.did()).is_some() => {
-                let chain = self.chain_iter(def.did()).expect("chain iter");
-                // The chain payload is the owner's single type parameter;
-                // the iterator carries it at the same index, so the machine
-                // element comes straight from the iterator arguments.
-                let element = match chain.element.kind() {
-                    ty::Param(param) => args
-                        .iter()
-                        .filter_map(|arg| arg.as_type())
-                        .nth(param.index as usize)
-                        .unwrap_or(chain.element),
-                    _ => chain.element,
-                };
+                // The machine element is the node payload instantiated with
+                // the node arguments obtained from the cursor field at this
+                // use site; parameter positions in the cursor are irrelevant.
+                let element = self
+                    .chain_iter_element(def.did(), args)
+                    .ok_or("chain iterator element")?;
                 Ok(format!("Vec<{}>", self.blood(element)?))
             }
 

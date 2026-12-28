@@ -244,13 +244,96 @@ impl<'tcx> Types<'tcx> {
         let ty::Ref(_, node_ty, hir::Mutability::Not) = *option_args.type_at(0).kind() else {
             return None;
         };
-        let ty::Adt(node, _) = *node_ty.kind() else {
+        let ty::Adt(node, node_args) = *node_ty.kind() else {
             return None;
         };
+        // A destructor on the cursor could observe the shared chain or run
+        // arbitrary code when the snapshot machine is dropped.
+        if adt.has_dtor(tcx) {
+            return None;
+        }
         // The node type must be the link node of a proven owned chain.
-        self.owned_chains
+        let chain = self
+            .owned_chains
             .values()
             .find(|chain| tcx.parent(chain.next) == node.did())
-            .copied()
+            .copied()?;
+        // Iterator identity comes from rustc: a local impl of the lang-item
+        // Iterator trait whose self type is exactly this struct.
+        let iterator_trait = tcx.lang_items().iterator_trait()?;
+        let owner_impl = tcx.all_impls(iterator_trait).find(|impl_id| {
+            matches!(
+                tcx.type_of(*impl_id)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .kind(),
+                ty::Adt(def, _) if def.did() == id
+            )
+        })?;
+        // The element is the node payload instantiated with the node
+        // arguments as they appear in the cursor field. Guessing by type
+        // parameter index is wrong for reordered or nested payload types.
+        let payload = tcx
+            .type_of(chain.payload)
+            .instantiate(tcx, node_args)
+            .skip_normalization();
+        // The impl must yield exactly the shared reference to that payload.
+        let item = tcx
+            .associated_items(owner_impl)
+            .in_definition_order()
+            .find(|item| {
+                matches!(item.kind, ty::AssocKind::Type { .. })
+                    && item
+                        .trait_item_def_id()
+                        .is_some_and(|trait_item| {
+                            tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, trait_item)
+                        })
+            })?;
+        let item_ty = tcx
+            .type_of(item.def_id)
+            .instantiate_identity()
+            .skip_normalization();
+        let ty::Ref(_, item_payload, hir::Mutability::Not) = *item_ty.kind() else {
+            return None;
+        };
+        if item_payload != payload {
+            return None;
+        }
+        Some(chain)
+    }
+
+    // The concrete machine element for a cursor type instantiated at a use
+    // site: the node payload instantiated with the node arguments obtained
+    // by applying the cursor's own arguments to its field type.
+    pub(crate) fn chain_iter_element(
+        &self,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+    ) -> Option<Ty<'tcx>> {
+        let tcx = self.tcx;
+        let chain = self.chain_iter(id)?;
+        let adt = tcx.adt_def(id);
+        let field = adt.non_enum_variant().fields.raw.first()?;
+        let field_ty = tcx
+            .type_of(field.did)
+            .instantiate(tcx, args)
+            .skip_normalization();
+        let ty::Adt(option, option_args) = *field_ty.kind() else {
+            return None;
+        };
+        if !tcx.is_lang_item(option.did(), LangItem::Option) {
+            return None;
+        }
+        let ty::Ref(_, node_ty, hir::Mutability::Not) = *option_args.type_at(0).kind() else {
+            return None;
+        };
+        let ty::Adt(_, node_args) = *node_ty.kind() else {
+            return None;
+        };
+        Some(
+            tcx.type_of(chain.payload)
+                .instantiate(tcx, node_args)
+                .skip_normalization(),
+        )
     }
 }

@@ -159,6 +159,196 @@ impl<'a, T> Iterator for Iter<'a, T> {
 """
 
 
+NEGATIVE_DROP = r"""
+impl<'a, T> Iterator for Iter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next.map(|node| {
+            self.next = node.next.as_deref();
+            &node.elem
+        })
+    }
+}
+
+impl<'a, T> Drop for Iter<'a, T> {
+    fn drop(&mut self) {}
+}
+"""
+
+# A struct with the same single-field shape but no Iterator impl must never
+# be recognized as a chain machine.
+NO_ITERATOR_PROBE = r"""
+pub struct Stack<T> {
+    head: Link<T>,
+}
+
+type Link<T> = Option<Box<Node<T>>>;
+
+struct Node<T> {
+    elem: T,
+    next: Link<T>,
+}
+
+impl<T> Stack<T> {
+    pub fn new() -> Self {
+        Self { head: None }
+    }
+
+    pub fn push(&mut self, elem: T) {
+        let new_node = Box::new(Node {
+            elem,
+            next: self.head.take(),
+        });
+        self.head = Some(new_node);
+    }
+}
+
+impl<T> Drop for Stack<T> {
+    fn drop(&mut self) {
+        let mut cur_link = self.head.take();
+        while let Some(mut boxed_node) = cur_link {
+            cur_link = boxed_node.next.take();
+        }
+    }
+}
+
+pub struct Cursor<'a, T> {
+    next: Option<&'a Node<T>>,
+}
+
+impl<T> Stack<T> {
+    pub fn cursor(&self) -> Cursor<'_, T> {
+        Cursor {
+            next: self.head.as_deref(),
+        }
+    }
+}
+"""
+
+# The node payload is the tuple (B, A): any representation keyed by cursor
+# parameter positions would invert or misrepresent the element type.
+REORDERED_PROBE = r"""
+pub struct Stack<T> {
+    head: Link<T>,
+}
+
+type Link<T> = Option<Box<Node<T>>>;
+
+struct Node<T> {
+    elem: T,
+    next: Link<T>,
+}
+
+impl<T> Stack<T> {
+    pub fn new() -> Self {
+        Self { head: None }
+    }
+
+    pub fn push(&mut self, elem: T) {
+        let new_node = Box::new(Node {
+            elem,
+            next: self.head.take(),
+        });
+        self.head = Some(new_node);
+    }
+}
+
+impl<T> Drop for Stack<T> {
+    fn drop(&mut self) {
+        let mut cur_link = self.head.take();
+        while let Some(mut boxed_node) = cur_link {
+            cur_link = boxed_node.next.take();
+        }
+    }
+}
+
+pub struct PairCursor<'a, A, B> {
+    next: Option<&'a Node<(B, A)>>,
+}
+
+impl<A, B> Stack<(B, A)> {
+    pub fn cursor(&self) -> PairCursor<'_, A, B> {
+        PairCursor {
+            next: self.head.as_deref(),
+        }
+    }
+}
+
+impl<'a, A, B> Iterator for PairCursor<'a, A, B> {
+    type Item = &'a (B, A);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next.map(|node| {
+            self.next = node.next.as_deref();
+            &node.elem
+        })
+    }
+}
+"""
+
+# The node payload is Option<T>: nested inside the node rather than the
+# cursor parameter itself.
+NESTED_PROBE = r"""
+pub struct Stack<T> {
+    head: Link<T>,
+}
+
+type Link<T> = Option<Box<Node<T>>>;
+
+struct Node<T> {
+    elem: T,
+    next: Link<T>,
+}
+
+impl<T> Stack<T> {
+    pub fn new() -> Self {
+        Self { head: None }
+    }
+
+    pub fn push(&mut self, elem: T) {
+        let new_node = Box::new(Node {
+            elem,
+            next: self.head.take(),
+        });
+        self.head = Some(new_node);
+    }
+}
+
+impl<T> Drop for Stack<T> {
+    fn drop(&mut self) {
+        let mut cur_link = self.head.take();
+        while let Some(mut boxed_node) = cur_link {
+            cur_link = boxed_node.next.take();
+        }
+    }
+}
+
+pub struct NestCursor<'a, T> {
+    next: Option<&'a Node<Option<T>>>,
+}
+
+impl<T> Stack<Option<T>> {
+    pub fn cursor(&self) -> NestCursor<'_, T> {
+        NestCursor {
+            next: self.head.as_deref(),
+        }
+    }
+}
+
+impl<'a, T> Iterator for NestCursor<'a, T> {
+    type Item = &'a Option<T>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next.map(|node| {
+            self.next = node.next.as_deref();
+            &node.elem
+        })
+    }
+}
+"""
+
+
 def blood_env():
     return {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"}
 
@@ -258,6 +448,7 @@ class ChainIter(unittest.TestCase):
         for label, impl_block in [
             ("interposed panicking call", NEGATIVE_INTERPOSED),
             ("interposed deref yield", NEGATIVE_INTERPOSED_DEREF),
+            ("drop on the cursor", NEGATIVE_DROP),
         ]:
             sub = tmp / label.replace(" ", "_")
             sub.mkdir()
@@ -280,6 +471,42 @@ class ChainIter(unittest.TestCase):
                 items["<Iter<'a, T> as std::iter::Iterator>::next"]["todo"],
                 f"{label} must refuse the machine",
             )
+
+    def test_chain_iter_shape_negatives_refuse(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ba-chainshapes-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        cases = [
+            ("no Iterator impl", NO_ITERATOR_PROBE, "Stack::<T>::cursor"),
+            ("reordered tuple payload", REORDERED_PROBE, "Stack::<(B, A)>::cursor"),
+            ("nested option payload", NESTED_PROBE, "Stack::<std::option::Option<T>>::cursor"),
+        ]
+        for label, lib, ctor in cases:
+            sub = tmp / label.replace(" ", "_")
+            (sub / "src").mkdir(parents=True)
+            (sub / "Cargo.toml").write_text(
+                '[package]\nname = "negshape"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                '[lib]\nname = "negshape"\npath = "src/lib.rs"\n'
+            )
+            (sub / "src/lib.rs").write_text(lib)
+            port = sub / "port"
+            result = subprocess.run(
+                [*CLI, str(sub / "Cargo.toml"), str(port), "--rustc"],
+                capture_output=True, text=True, env=blood_env(),
+            )
+            self.assertEqual(result.returncode, 0, f"{label}: {result.stderr[-800:]}")
+            report = json.loads((port / "translation.json").read_text())
+            items = {f["rust"]: f for f in report["functions"]}
+            self.assertIsNotNone(
+                items[ctor]["todo"],
+                f"{label} must refuse the machine erasure",
+            )
+            # The wrongly ordered representation must never appear: if the
+            # next machine exists at all, its element follows the node field
+            # order exactly. Construction of non-scalar payloads is refused.
+            blood = (port / "port.blood").read_text()
+            self.assertNotIn("Vec<(A, B)>", blood, label)
+            self.assertNotIn("Vec<T>", blood.split("pub struct Node")[1] if "pub struct Node" in blood else "", label)
+
 
 
 if __name__ == "__main__":

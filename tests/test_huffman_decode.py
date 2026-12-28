@@ -175,10 +175,12 @@ def byte_vector(text):
     return ", ".join(f"{byte}u8" for byte in text.strip("[]").split(", ") if byte)
 
 
-@unittest.skipUnless(installed(), "blood missing")
+@unittest.skipUnless(
+    installed() and REAL_SOURCE.is_file(),
+    "blood missing or pinned TheAlgorithms clone unavailable",
+)
 class HuffmanDecode(unittest.TestCase):
     def test_decode_matches_rust(self):
-        self.assertTrue(REAL_SOURCE.is_file(), f"missing pinned clone at {REAL_SOURCE}")
         tmp = Path(tempfile.mkdtemp(prefix="ba-huffdec-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         main, rows = build_probe(tmp)

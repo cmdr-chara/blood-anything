@@ -350,7 +350,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             E::Struct(_, [field], hir::StructTailExpr::None)
                 if self.program.types.chain_iter(self.check.expr_ty(e).ty_adt_def()?.did()).is_some() =>
             {
-                let chain = self.program.types.chain_iter(self.check.expr_ty(e).ty_adt_def()?.did())?;
+                let iter_ty = self.check.expr_ty(e);
+                let ty::Adt(iter_adt, iter_args) = *iter_ty.kind() else {
+                    return None;
+                };
+                let chain = self.program.types.chain_iter(iter_adt.did())?;
                 let E::MethodCall(_, place, [], _) = field.expr.kind else {
                     return None;
                 };
@@ -366,7 +370,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // exact for payloads rustc proves bitwise-copyable (scalars
                 // here): anything else could carry interior sharing the flat
                 // copy would duplicate, so the machine stays unsupported.
-                let element = self.check.instantiate(chain.element);
+                let element = self
+                    .program
+                    .types
+                    .chain_iter_element(iter_adt.did(), iter_args)?;
                 // Only scalar payloads are admissible: their clone is the
                 // bitwise copy rustc guarantees, with no user-observable
                 // behavior. Any other Copy type may carry a manual or
@@ -517,9 +524,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             let owner = self.check.expr_ty_adjusted(payload_base).ty_adt_def()?;
             let index = self.check.field_index(payload_inner.hir_id);
+            // Only builtin dereferences may appear on the path to the
+            // payload: an overloaded deref runs user code, and a coercion of
+            // the field or of the yield itself would change the observed
+            // type after erasure.
+            let overloaded = |expr: &Expr<'tcx>| {
+                self.check.expr_adjustments(expr).iter().any(|adj| {
+                    matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_)))
+                })
+            };
             if owner.non_enum_variant().fields[index].did != chain.payload
                 || local_path_binding(self.check.raw, payload_base) != Some(node_hir)
                 || !self.check.expr_adjustments(payload_inner).is_empty()
+                || !self.check.expr_adjustments(yield_expr).is_empty()
+                || overloaded(payload_base)
+                || overloaded(link_base)
             {
                 return None;
             }
