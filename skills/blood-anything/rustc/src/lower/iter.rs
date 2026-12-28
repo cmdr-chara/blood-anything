@@ -2784,6 +2784,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             // `next` calls have removed their items from the same vector.
             return Ok((self.expr(x)?, false));
         }
+        if !prefer_indexed
+            && let Some(_item) = self.program.types.vec_into_iter_item(self.check.expr_ty(x))
+        {
+            // An owned vec cursor is likewise the finite remaining vector:
+            // every prior pull has already removed its item in place, so a
+            // consuming terminal sees exactly the residual sequence. Indexed
+            // consumers keep the positional machinery of the original
+            // storage instead.
+            return Ok((self.expr(x)?, false));
+        }
         if let ty::Adt(def, params) = self.check.expr_ty(x).kind()
             && self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
             && let element = params.type_at(0)
