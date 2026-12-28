@@ -16287,25 +16287,73 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ty::Array(elem, _) => *elem,
                 _ => return Err("copy_from_slice source".into()),
             };
+            let mut source_root = source;
+            loop {
+                match source_root.kind {
+                    E::Use(inner, _) | E::DropTemps(inner) | E::AddrOf(_, _, inner) => {
+                        source_root = inner;
+                    }
+                    E::Index(base, _, _) => source_root = base,
+                    _ => break,
+                }
+            }
             if name == "clone_from_slice"
                 && matches!(elem.kind(), ty::Param(_))
-                && tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, self.id), elem)
-                && let Some((base, start, end)) = &subslice
-                && self.fixed_local(source)
+                && self.fixed_local(source_root)
+                && matches!(
+                    self.check.expr_ty(source_root).kind(),
+                    ty::Ref(_, _, hir::Mutability::Not)
+                )
                 && matches!(source_ty.kind(), ty::Slice(_))
             {
                 let witness = self.clone_from_witness(elem).ok_or("slice Clone witness")?;
                 lines.push(format!("let {src} = {}", self.expr(source)?));
-                lines.push(format!("assert {src}.len() == ({end} - {start})"));
+                if let Some((base, start, end)) = &subslice {
+                    lines.push(format!("assert {src}.len() == ({end} - {start})"));
+                    lines.push(format!(
+                        "for {at} in 0u64..{src}.len() {{ {witness}.clone_from(mut {base}[{start} + {at}], {src}[{at}]) }}"
+                    ));
+                    lines.push("()".into());
+                    return Ok(block(&lines));
+                }
+                let Some(place) = place else {
+                    return Err("clone_from_slice of a non-place".into());
+                };
+                lines.push(format!("assert {src}.len() == {place}.len()"));
                 lines.push(format!(
-                    "for {at} in 0u64..{src}.len() {{ {witness}.clone_from(mut {base}[{start} + {at}], {src}[{at}]) }}"
+                    "for {at} in 0u64..{src}.len() {{ {witness}.clone_from(mut {place}[{at}], {src}[{at}]) }}"
                 ));
                 lines.push("()".into());
                 return Ok(block(&lines));
             }
-            if !elem.is_numeric() && !elem.is_bool() && !elem.is_char() || wide_int(elem) {
+            let scalar_copy = (elem.is_numeric() || elem.is_bool() || elem.is_char())
+                && !wide_int(elem);
+            let generic_copy = matches!(elem.kind(), ty::Param(_) | ty::Alias(..));
+            let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            let structural_copy = tcx.type_is_copy_modulo_regions(env, elem)
+                && self.plain_copy_data(elem)
+                && !self.handwritten_clone(elem)
+                && (name == "copy_from_slice" || !generic_copy)
+                && (generic_copy || !elem.has_non_region_param());
+            if !scalar_copy && !structural_copy {
                 return Err("copy_from_slice element".into());
             }
+            let copy_witness = if generic_copy {
+                let owner = tcx.lang_items().copy_trait().ok_or("Copy trait")?;
+                self.propagated_refs
+                    .borrow_mut()
+                    .push(ty::TraitRef::new(tcx, owner, [elem]));
+                Some(crate::types::trait_name(tcx, owner))
+            } else {
+                None
+            };
+            let copied = |access: String| {
+                if let Some(witness) = &copy_witness {
+                    format!("{witness}.copy_value({access})")
+                } else {
+                    format!("{access}.clone()")
+                }
+            };
             let mut source_expr = source;
             while let E::Use(inner, _) | E::DropTemps(inner) | E::AddrOf(_, _, inner) =
                 source_expr.kind
@@ -16322,7 +16370,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.push(format!("assert {src}.len() == ({end} - {start})"));
                 lines.push(format!("let {at}: u64 = 0"));
                 lines.push(format!(
-                    "while {at} < {src}.len() {{ {base}[{start} + {at}] = {src}[{at}].clone(); {at} = {at} + 1 }}"
+                    "while {at} < {src}.len() {{ {base}[{start} + {at}] = {}; {at} = {at} + 1 }}",
+                    copied(format!("{src}[{at}]")),
                 ));
                 lines.push("()".into());
                 return Ok(block(&lines));
@@ -16333,7 +16382,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push(format!("assert {src}.len() == {place}.len()"));
             lines.push(format!("let {at}: u64 = 0"));
             lines.push(format!(
-                "while {at} < {src}.len() {{ {place}[{at}] = {src}[{at}].clone(); {at} = {at} + 1 }}"
+                "while {at} < {src}.len() {{ {place}[{at}] = {}; {at} = {at} + 1 }}",
+                copied(format!("{src}[{at}]")),
             ));
             lines.push("()".into());
             return Ok(block(&lines));
