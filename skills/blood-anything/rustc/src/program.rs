@@ -1847,7 +1847,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                             .tcx
                             .try_normalize_erasing_regions(
                                 ty::TypingEnv::post_analysis(self.tcx, self.owner),
-                                ty::Unnormalized::new_wip(projection),
+                                ty::Unnormalized::new(projection),
                             )
                             .ok();
                         if let Some(ty::Param(param)) = item.map(|item| *item.peel_refs().kind()) {
@@ -7807,6 +7807,116 @@ fn synthesized_into_implementations<'tcx>(
     definitions
 }
 
+// Provided methods of a trait whose dispatch is statically unique (one
+// blanket over a bare parameter, no override inside the blanket — see
+// unique_blanket_dispatch) still need a witness implementation in blood
+// for generic callers to instantiate. Since coherence makes the trait
+// default body the only possible selection for every covered receiver,
+// forwarding to the monomorphic instance of that body is exact. The impl
+// is emitted only when every method of the trait has a typechecked
+// monomorphic instance for the concrete implementor: instance existence
+// is itself the rustc proof that the blanket predicates hold for it.
+fn synthesized_blanket_trait_forwarding<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    program: &Program<'tcx>,
+    trait_name: &str,
+    tr: DefId,
+    operations: &BTreeMap<String, Operation<'tcx>>,
+) -> Vec<String> {
+    let mut definitions = Vec::new();
+    let mut implementors: BTreeMap<String, (Ty<'tcx>, Vec<(String, String)>)> = BTreeMap::new();
+    for (row, operation) in operations {
+        if tcx.trait_of_assoc(operation.method) != Some(tr) {
+            continue;
+        }
+        if !crate::types::unique_blanket_dispatch(tcx, tr, operation.method) {
+            return Vec::new();
+        }
+        for (key, f) in &program.functions {
+            if key.id != operation.method || key.args.is_none() || f.todo.is_some() {
+                continue;
+            }
+            let implementor_ty = key.args.unwrap().type_at(0);
+            if implementor_ty.has_non_region_param() {
+                continue;
+            }
+            let Ok(implementor) = program.types.blood(implementor_ty) else {
+                continue;
+            };
+            let entry = implementors.entry(implementor).or_insert_with(|| (implementor_ty, Vec::new()));
+            entry.1.push((row.clone(), f.name.clone()));
+        }
+    }
+    if implementors.is_empty() {
+        return Vec::new();
+    }
+    // Blood trait parameters are the trait's own type parameters followed
+    // by the inherited associated-type projections Self_<Assoc>. Own type
+    // parameters cannot be recovered from the implementor, so only traits
+    // without them are supported here.
+    let encodes_own = program.types.encodes_trait_type_parameters(tr)
+        && tcx.generics_of(tr).own_params.iter().any(|param| {
+            matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                && param.name != rustc_span::kw::SelfUpper
+        });
+    if encodes_own {
+        return Vec::new();
+    }
+    let associated = crate::types::associated_types(tcx, tr);
+    for (implementor, (implementor_ty, rows)) in implementors {
+        let row_map: BTreeMap<String, String> = rows.into_iter().collect();
+        if row_map.len() != operations.len()
+            || operations.keys().any(|row| !row_map.contains_key(row))
+        {
+            continue;
+        }
+        // Resolve every projection parameter through rustc normalization on
+        // the concrete implementor: normalization succeeding is the proof
+        // that the implementor carries the projection uniquely.
+        let mut trait_args: Vec<String> = Vec::new();
+        let mut failed = false;
+        for assoc in &associated {
+            let projection = Ty::new_projection(tcx, ty::IsRigid::No, *assoc, [implementor_ty]);
+            let item_ty = tcx.try_normalize_erasing_regions(
+                ty::TypingEnv::fully_monomorphized(),
+                ty::Unnormalized::new(projection),
+            ).unwrap_or(projection);
+            if item_ty.has_non_region_param() || item_ty.has_aliases() {
+                failed = true;
+                break;
+            }
+            let Ok(item) = program.types.blood(item_ty) else {
+                failed = true;
+                break;
+            };
+            trait_args.push(item);
+        }
+        if failed {
+            continue;
+        }
+        let mut methods = Vec::new();
+        for (row, operation) in operations {
+            let Some(instance) = row_map.get(row) else {
+                continue;
+            };
+            methods.push(format!("{} {{ {}(arg0) }}", operation.declaration, instance));
+        }
+        let args_text = if trait_args.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", trait_args.join(", "))
+        };
+        definitions.push(format!(
+            "impl {trait_name}{args_text} for {implementor} {{
+    {}
+}}",
+            methods.join("
+    "),
+        ));
+    }
+    definitions
+}
+
 fn synthesized_blanket_into_iterators<'tcx>(
     tcx: TyCtxt<'tcx>,
     program: &Program<'tcx>,
@@ -8670,7 +8780,7 @@ pub(crate) fn implemented_type<'tcx>(
     let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, [implementor]);
     tcx.try_normalize_erasing_regions(
         ty::TypingEnv::fully_monomorphized(),
-        ty::Unnormalized::new_wip(projection),
+        ty::Unnormalized::new(projection),
     )
     .ok()
     .filter(|ty| !ty.has_aliases())
@@ -9997,7 +10107,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, [self_ty]);
                 if let Ok(ty) = tcx.try_normalize_erasing_regions(
                     ty::TypingEnv::post_analysis(tcx, key.id),
-                    ty::Unnormalized::new_wip(projection),
+                    ty::Unnormalized::new(projection),
                 ) && let Ok(value) = propagation_type_string(tcx, &program.types, ty)
                     // A composite Item can introduce several parameters. Check
                     // each leaf against this signature. A nested projection
@@ -10042,7 +10152,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 let projection = Ty::new_projection(tcx, ty::IsRigid::No, *item, [self_ty]);
                 if let Ok(ty) = tcx.try_normalize_erasing_regions(
                     ty::TypingEnv::post_analysis(tcx, key.id),
-                    ty::Unnormalized::new_wip(projection),
+                    ty::Unnormalized::new(projection),
                 ) && let Ok(value) = propagation_type_string(tcx, &program.types, ty)
                     && (!ty.has_non_region_param() || heads.contains(&value))
                 {
@@ -10080,7 +10190,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, [self_ty]);
                     let Ok(mut ty) = tcx.try_normalize_erasing_regions(
                         ty::TypingEnv::post_analysis(tcx, key.id),
-                        ty::Unnormalized::new_wip(projection),
+                        ty::Unnormalized::new(projection),
                     ) else {
                         writable = false;
                         break;
@@ -10103,7 +10213,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                             );
                             if let Ok(item_ty) = tcx.try_normalize_erasing_regions(
                                 ty::TypingEnv::post_analysis(tcx, key.id),
-                                ty::Unnormalized::new_wip(projection),
+                                ty::Unnormalized::new(projection),
                             ) {
                                 ty = item_ty;
                             }
@@ -11450,6 +11560,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 &operations,
             ));
         }
+        definitions.extend(synthesized_blanket_trait_forwarding(
+            tcx,
+            &program,
+            &name,
+            id,
+            &operations,
+        ));
         let mutable_borrow = tcx.is_diagnostic_item(rustc_span::sym::BorrowMut, id);
         if mutable_borrow {
             // Dispatch exactly once per loan. Blood 0.0.23 needs an explicit
