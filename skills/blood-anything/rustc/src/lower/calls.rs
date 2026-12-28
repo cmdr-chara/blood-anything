@@ -4174,6 +4174,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .peel_refs()
                     .ty_adt_def()
                     .is_some_and(|def| def.did().is_local());
+                // Declared iterator bounds need the same complete witness
+                // as bounds discovered during projection propagation. A
+                // separate user of the trait may need an unavailable method.
+                if local && concrete_external
+                    && (self.tcx.lang_items().iterator_trait() == Some(owner)
+                        || self.double_ended_trait() == Some(owner))
+                {
+                    self.concrete_witnesses.push((owner, actual));
+                }
                 if owner.is_local() && !actual.has_non_region_param() {
                     // A blanket impl for a dependency type has no concrete
                     // witness. Specialize a proven shared read at this site.

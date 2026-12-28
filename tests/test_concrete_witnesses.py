@@ -23,6 +23,36 @@ def installed():
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class ConcreteWitnesses(unittest.TestCase):
+    def test_iterator_bound_needs_all_emitted_methods(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "input.rs"
+            source.write_text(r'''
+pub struct Cursor(usize);
+impl Iterator for Cursor {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> { None }
+    fn size_hint(&self) -> (usize, Option<usize>) { (0, Some(self.0)) }
+}
+pub fn measure<I: Iterator>(x: &I) -> (usize, Option<usize>) { x.size_hint() }
+pub fn consume<I: Iterator>(x: I) -> usize { x.count() }
+pub fn direct(x: &Cursor) -> (usize, Option<usize>) { measure(x) }
+pub fn indirect(x: &Cursor) -> (usize, Option<usize>) { direct(x) }
+''')
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True, stdout=subprocess.DEVNULL)
+            report = json.loads((port / "translation.json").read_text())
+            todos = {item["name"]: item["todo"] for item in report["functions"]}
+            self.assertIsNone(todos["measure"])
+            self.assertIsNone(todos["consume"])
+            self.assertEqual(todos["direct"], "concrete trait witness")
+            self.assertEqual(todos["indirect"], "blocked by direct")
+            checked = subprocess.check_output(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check"],
+                cwd=port, text=True,
+            )
+            self.assertEqual(json.loads(checked)["diagnostics"], [])
+
     def test_shared_reference_selects_distinct_impl(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
