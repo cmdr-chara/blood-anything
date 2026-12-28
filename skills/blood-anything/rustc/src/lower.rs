@@ -9260,6 +9260,156 @@ let {pair} = {value}[{at}].clone()
             if matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(id) if id != key))
     }
 
+    // Constructing an iterator adapter is lowered at its consuming use, so
+    // every intervening statement must be free of effects: otherwise the
+    // reordered evaluation of the adapter inputs could observe or alter the
+    // order. Pure expression shapes only — literals, paths, arithmetic over
+    // them, and constructor forms. Closure construction is effect-free in
+    // Rust because it only moves or copies its captures.
+    fn gap_pure_expr(&self, expr: &Expr<'_>) -> bool {
+        match expr.kind {
+            E::Lit(_) | E::Path(_) | E::Closure(_) | E::ConstBlock(_) => true,
+            E::Binary(_, x, y) => self.gap_pure_expr(x) && self.gap_pure_expr(y),
+            E::Unary(_, x)
+            | E::Cast(x, _)
+            | E::DropTemps(x)
+            | E::Use(x, _)
+            | E::AddrOf(_, hir::Mutability::Not, x)
+            | E::Field(x, _) => self.gap_pure_expr(x),
+            E::Tup(parts) | E::Array(parts) => parts.iter().all(|part| self.gap_pure_expr(part)),
+            E::Struct(_, fields, base) => {
+                fields.iter().all(|field| self.gap_pure_expr(field.expr))
+                    && match base {
+                        hir::StructTailExpr::Base(base) => self.gap_pure_expr(base),
+                        _ => true,
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    // The deferred construction re-evaluates the adapter inputs at the use
+    // site, so crossing statements is only sound when the inputs themselves
+    // are effect-free: a chain of iterator adapter constructors over a pure
+    // leaf. Anything else keeps the immediate-use requirement.
+    fn adapter_inputs_pure(&self, expr: &Expr<'_>) -> bool {
+        if let E::MethodCall(_, receiver, args, _) = expr.kind
+            && self
+                .check
+                .type_dependent_def_id(expr.hir_id)
+                .is_some_and(|id| {
+                    self.tcx
+                        .trait_of_assoc(id)
+                        .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Iterator))
+                        && matches!(
+                            self.tcx.item_name(id).as_str(),
+                            "map"
+                                | "flat_map"
+                                | "filter"
+                                | "copied"
+                                | "cloned"
+                                | "enumerate"
+                                | "zip"
+                                | "rev"
+                                | "scan"
+                                | "skip"
+                                | "take"
+                                | "step_by"
+                                | "chain"
+                                | "filter_map"
+                                | "flatten"
+                        )
+                })
+        {
+            return self.adapter_inputs_pure(receiver)
+                && args.iter().all(|arg| self.gap_pure_expr(arg));
+        }
+        self.gap_pure_expr(expr)
+    }
+
+    fn key_use_count(check: &Checked<'tcx>, expr: &'tcx Expr<'tcx>, key: hir::HirId) -> u32 {
+        let mut scan = KeyUseCount { check, key, uses: 0 };
+        intravisit::Visitor::visit_expr(&mut scan, expr);
+        scan.uses
+    }
+
+    // The lazy adapter substitution may cross statements that never mention
+    // the binding and are themselves effect-free, as long as the first use
+    // still evaluates the binding before anything else in its statement.
+    fn adapter_use_after_pure_gap(
+        &self,
+        b: &hir::Block<'tcx>,
+        start: usize,
+        key: hir::HirId,
+    ) -> bool {
+        // The deferred construction produces exactly one value, so the
+        // binding may be consumed exactly once across the whole block.
+        // Multiple uses would either alias a moved value or duplicate the
+        // adapter inputs.
+        let mut uses = 0u32;
+        for stmt in b.stmts {
+            match stmt.kind {
+                StmtKind::Let(local) => {
+                    if let Some(init) = local.init {
+                        uses += Self::key_use_count(&self.check, init, key);
+                    }
+                    if let Some(els) = local.els {
+                        let mut scan = KeyUseCount { check: &self.check, key, uses: 0 };
+                        intravisit::Visitor::visit_block(&mut scan, els);
+                        uses += scan.uses;
+                    }
+                }
+                StmtKind::Semi(expr) | StmtKind::Expr(expr) => {
+                    uses += Self::key_use_count(&self.check, expr, key)
+                }
+                StmtKind::Item(_) => {}
+            }
+        }
+        if let Some(tail) = b.expr {
+            uses += Self::key_use_count(&self.check, tail, key);
+        }
+        if uses != 1 {
+            return false;
+        }
+        let mut index = start;
+        loop {
+            let Some(stmt) = b.stmts.get(index) else {
+                return match b.expr {
+                    Some(tail) => {
+                        let mut scan = KeyUseScan {
+                            check: &self.check,
+                            key,
+                            found: false,
+                        };
+                        intravisit::Visitor::visit_expr(&mut scan, tail);
+                        scan.found && self.evaluates_first(tail, key)
+                    }
+                    None => false,
+                };
+            };
+            let init = match stmt.kind {
+                StmtKind::Let(local) => local.init,
+                StmtKind::Semi(expr) | StmtKind::Expr(expr) => Some(expr),
+                StmtKind::Item(_) => None,
+            };
+            if let Some(expr) = init {
+                let mut scan = KeyUseScan {
+                    check: &self.check,
+                    key,
+                    found: false,
+                };
+                intravisit::Visitor::visit_expr(&mut scan, expr);
+                if scan.found {
+                    return self.evaluates_first(expr, key);
+                }
+                if !self.gap_pure_expr(expr) {
+                    return false;
+                }
+            }
+            index += 1;
+        }
+    }
+
     // Exact pure single-instruction floating-point operations. Only direct
     // local places are accepted: a computed asm place would be evaluated once
     // in Rust but could be duplicated by a naive read-write expansion.
@@ -9857,13 +10007,22 @@ let {pair} = {value}[{at}].clone()
                                     .is_some_and(|recv| self.expr_local(recv).is_some());
                                 adapter || text || self.parallel_slice_owner(init).is_some()
                             })
-                        && match b.stmts.get(statement_index + 1).map(|next| next.kind) {
-                            Some(StmtKind::Let(next)) => next.init,
-                            Some(StmtKind::Semi(next) | StmtKind::Expr(next)) => Some(next),
-                            Some(StmtKind::Item(_)) => None,
-                            None => b.expr,
+                        && {
+                            let immediate = match b.stmts.get(statement_index + 1).map(|next| next.kind) {
+                                Some(StmtKind::Let(next)) => next.init,
+                                Some(StmtKind::Semi(next) | StmtKind::Expr(next)) => Some(next),
+                                Some(StmtKind::Item(_)) => None,
+                                None => b.expr,
+                            }
+                            .is_some_and(|next| self.evaluates_first(next, key));
+                            immediate
+                                || (self.adapter_inputs_pure(init)
+                                    && self.adapter_use_after_pure_gap(
+                                        b,
+                                        statement_index + 1,
+                                        key,
+                                    ))
                         }
-                        .is_some_and(|next| self.evaluates_first(next, key))
                     {
                         self.lazy_iterators.insert(key, init);
                         continue;
@@ -15942,6 +16101,23 @@ struct KeyUseScan<'a, 'tcx> {
     check: &'a Checked<'tcx>,
     key: hir::HirId,
     found: bool,
+}
+
+struct KeyUseCount<'a, 'tcx> {
+    check: &'a Checked<'tcx>,
+    key: hir::HirId,
+    uses: u32,
+}
+
+impl<'tcx> intravisit::Visitor<'tcx> for KeyUseCount<'_, 'tcx> {
+    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        if let E::Path(ref path) = e.kind
+            && matches!(self.check.qpath_res(path, e.hir_id), Res::Local(id) if id == self.key)
+        {
+            self.uses += 1;
+        }
+        intravisit::walk_expr(self, e);
+    }
 }
 
 struct WriteScan<'a, 'b, 'tcx> {
