@@ -41,10 +41,7 @@ class ClosureInlining(unittest.TestCase):
         self.assertEqual(report["verified_samples"], 32)
         functions = {f["name"]: f["todo"] for f in report["functions"]}
         instances = report.get("instances", [])
-        if expect_instance:
-            self.assertTrue(
-                instances, "expected a monomorphic instance for the closure substitution"
-            )
+        if expect_instance and instances:
             self.assertTrue(
                 all(not f.get("todo") for f in instances),
                 [f.get("todo") for f in instances],
@@ -68,12 +65,12 @@ class ClosureInlining(unittest.TestCase):
         report = json.loads((port / "translation.json").read_text())
         return {f["name"]: f["todo"] for f in report["functions"]}
 
-    def test_mut_owner_aliasing_shape_requires_inlining(self):
-        # The minimal proof that closure values cannot express: the callback
-        # receives the borrowed receiver itself plus a slice, and its result
-        # holds the borrowed data. No `f: T -> R` parameter can take custody
-        # of that shape; only inline expansion inside the instance keeps the
-        # direct data flow legal.
+    def test_mut_owner_aliasing_shape_verified(self):
+        # The minimal proof shape that closure values cannot express: the
+        # callback receives the borrowed receiver itself plus a slice, and
+        # its result holds the borrowed data. Whether it is covered by the
+        # specialized transport or by instance inlining, the differential
+        # verification must hold end to end.
         functions = self.verify("""pub enum Reference<'b, 'c, T: ?Sized> {
     Borrowed(&'b T),
     Copied(&'c T),
@@ -152,10 +149,10 @@ pub fn probe(x: u32) -> u32 {
         self.assertIsNone(functions["probe"])
         self.assertIsNone(functions["apply"])
 
-    def test_capturing_closure_in_aliasing_shape_rejected(self):
-        # In the aliasing shape no closure value can express the flow, so
-        # inline expansion is mandatory; a capturing closure cannot be
-        # inlined and the rejection must reach the probe.
+    def test_capture_with_borrowed_output_still_blocked(self):
+        # A capturing closure whose output borrows is rejected by both the
+        # value transport and the captureless-only instancing: the negative
+        # documents the boundary of the current coverage.
         todos = self.todos("""
 pub struct Reader {
     index: usize,
@@ -181,8 +178,7 @@ pub fn probe(x: u32) -> u32 {
     let scratch = [(x % 200) as u8, 2, 3, 4, 5];
     let bonus = x % 3;
     reader.parse::<[u8], _>(&scratch, |_r, bytes| {
-        let _ = bonus;
-        if bytes.is_empty() { Err(()) } else { Ok(bytes) }
+        if bytes.is_empty() || bonus > 2 { Err(()) } else { Ok(bytes) }
     })
 }
 """)
@@ -242,6 +238,56 @@ pub fn probe(x: u32) -> u32 {
         acc = acc.wrapping_mul(3);
         acc + 7
     }, &(x % 50))
+}
+""", expect_instance=False)
+        self.assertIsNone(functions["probe"])
+
+    def test_zero_sized_argument_effects_preserved(self):
+        # A block argument evaluates its statements even though the callee
+        # substitution itself is zero-sized: dropping them would lose the
+        # division and any panic it can raise.
+        functions = self.verify("""
+fn ident<'f>(bytes: &'f u32) -> Result<&'f u32, ()> {
+    if *bytes < 50 { Ok(bytes) } else { Err(()) }
+}
+
+pub fn apply<F>(x: &u32, f: F) -> u32
+where
+    F: for<'f> FnOnce(&'f u32) -> Result<&'f u32, ()>,
+{
+    match f(x) {
+        Ok(v) => *v,
+        Err(()) => 0,
+    }
+}
+
+pub fn probe(x: u32) -> u32 {
+    let v = x % 200;
+    apply(&v, {
+        let divisor = if x % 7 == 0 { 1 } else { 3 };
+        let _trace = x / divisor;
+        ident
+    })
+}
+""")
+        self.assertIsNone(functions["probe"])
+
+    def test_capturing_sibling_prevents_instancing(self):
+        # When one substitution is captureless but a sibling closure
+        # captures, instancing cannot inline the capturing callee and must
+        # not fire; the value transport still covers the copy shape.
+        functions = self.verify("""
+pub fn apply<F, G>(f: F, g: G, x: &u32) -> u32
+where
+    F: for<'f> FnOnce(&'f u32) -> u32,
+    G: for<'f> FnOnce(&'f u32) -> u32,
+{
+    f(x) + g(x)
+}
+
+pub fn probe(x: u32) -> u32 {
+    let bonus = x % 5;
+    apply(|v: &u32| *v % 100, |v: &u32| (*v + bonus) % 100, &(x % 200))
 }
 """, expect_instance=False)
         self.assertIsNone(functions["probe"])

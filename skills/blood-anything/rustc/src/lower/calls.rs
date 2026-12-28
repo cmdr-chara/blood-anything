@@ -2057,42 +2057,78 @@ impl<'tcx> Lower<'_, 'tcx> {
         // as values where they can.
         // Fn items are the non-capturing static case: inside the instance
         // the callee dispatch is a direct call, with no wrapper value.
-        // Only captureless substitutions instance: capturing closures still
-        // travel through the callable transport, where captures are part of
-        // the closure value. Instancing one and failing the inline expansion
-        // would lose bodies the transport already covers.
         // Instancing is the fallback for shapes the closure-value transport
         // cannot express: a callback output holding borrowed data (the
         // aliasing and custody shapes). Copy outputs already travel as
         // closure values, and instancing them would only risk losing bodies
-        // to inline-expansion failures.
+        // to inline-expansion failures. Every closure substitution must be
+        // captureless: a capturing one can only travel as a value, and
+        // instancing because of a sibling argument would lose the body.
+        // The output reference must be tied to the higher-ranked binder or
+        // static data before erasure: any other region could name caller
+        // state the instance cannot represent.
         let output_borrows = |sig: &ty::FnSig<'tcx>| {
-            sig.output()
-                .walk()
-                .any(|part| part.as_type().is_some_and(|inner| matches!(inner.kind(), ty::Ref(..))))
+            let regions_ok = sig.output().walk().all(|part| {
+                part.as_region().is_none_or(|region| {
+                    matches!(
+                        region.kind(),
+                        ty::ReBound(..) | ty::ReStatic | ty::ReLateParam(_) | ty::ReErased
+                    )
+                })
+            });
+            regions_ok
+                && sig
+                    .output()
+                    .walk()
+                    .any(|part| part.as_type().is_some_and(|inner| matches!(inner.kind(), ty::Ref(..))))
         };
-        let instancing_candidate = |ty: &ty::Ty<'tcx>| match ty.kind() {
-            ty::Closure(id, closure_args) => match id.as_local() {
-                Some(local) => {
-                    self.tcx.closure_captures(local).is_empty()
-                        && output_borrows(&closure_args.as_closure().sig().skip_binder())
+        let mut any_candidate = false;
+        let mut blocked = false;
+        for ty in args.iter().filter_map(|arg| arg.as_type()) {
+            match ty.kind() {
+                ty::Closure(id, closure_args) => {
+                    let Some(local) = id.as_local() else {
+                        blocked = true;
+                        continue;
+                    };
+                    if !self.tcx.closure_captures(local).is_empty() {
+                        blocked = true;
+                        continue;
+                    }
+                    if output_borrows(&closure_args.as_closure().sig().skip_binder()) {
+                        any_candidate = true;
+                    }
                 }
-                None => false,
-            },
-            ty::FnDef(def, _) => {
-                let sig = self.tcx.instantiate_bound_regions_with_erased(
-                    self.tcx.fn_sig(*def).instantiate_identity().skip_normalization(),
-                );
-                output_borrows(&sig)
+                ty::FnDef(def, fn_args) => {
+                    // Instantiate with the real substitution: the identity
+                    // signature cannot see whether the concrete output
+                    // borrows, and generic function items must be judged on
+                    // their actual types.
+                    let sig = self.tcx.instantiate_bound_regions_with_erased(
+                        self.tcx.fn_sig(*def).instantiate(self.tcx, fn_args.skip_binder()).skip_normalization(),
+                    );
+                    if output_borrows(&sig) {
+                        any_candidate = true;
+                    }
+                }
+                _ => {}
             }
-            _ => false,
-        };
-        if args.iter().any(|arg| {
-            arg.as_type().is_some_and(|ty| {
-                matches!(ty.kind(), ty::Closure(..) | ty::FnDef(..))
-                    && instancing_candidate(&ty)
+        }
+        // Instancing is strictly a fallback: when the generic body already
+        // translates on its own (specialized error channels, witness
+        // transport), the instance would only replace a working dispatch
+        // with a strictly narrower one. Bodies still being translated are
+        // unknown, so the absence of a verdict cannot skip the fallback.
+        let generic_translated = self
+            .program
+            .functions
+            .get(&Key {
+                id: target,
+                args: None,
+                array_views: 0,
             })
-        }) {
+            .is_some_and(|function| function.todo.is_none());
+        if any_candidate && !blocked && !generic_translated {
             if args.has_escaping_bound_vars() {
                 return Err("unproven closure substitution".into());
             }
@@ -2805,9 +2841,30 @@ impl<'tcx> Lower<'_, 'tcx> {
     // direct data flow needs no closure value, so neither the custody
     // contract nor the call-boundary aliasing rules apply. Arguments are
     // evaluated exactly once, left to right, before the body.
+    // A zero-sized callee argument still evaluates in Rust: block
+    // statements can carry effects or panic. The closure literal or
+    // function path itself is effect-free when it captures nothing, so
+    // only the surrounding statements need rendering.
+    fn zero_sized_callee_effects(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        match expr.kind {
+            E::Closure(..) | E::Path(_) => Ok("()".to_owned()),
+            E::Block(b, _) => {
+                let mut lines = self.statement_lines(b)?;
+                let tail = match b.expr {
+                    Some(tail) => self.zero_sized_callee_effects(tail)?,
+                    None => "()".to_owned(),
+                };
+                lines.push(tail);
+                Ok(block(&lines))
+            }
+            _ => Err("zero-sized callee effect evaluation".into()),
+        }
+    }
+
     fn inline_closure_call(
         &mut self,
         e: &'tcx Expr<'tcx>,
+        fun: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
         local: rustc_span::def_id::LocalDefId,
     ) -> Code {
@@ -2843,6 +2900,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         if body.params.len() != args.len() {
             return Err("closure inline arity".into());
         }
+        // Rust evaluates the callee before the arguments; even though the
+        // callee is zero-sized in the instance, its expression can carry
+        // effects and must be sequenced first.
+        let callee = match self.expr(fun) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
         let mut free = FreeLocals {
             defined: body
                 .params
@@ -2866,7 +2930,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let outer = self.bindings.clone();
         let n = e.hir_id.local_id.as_u32();
-        let mut lines = Vec::new();
+        let mut lines = vec![format!("let baCallee{n}: () = {callee}")];
         let mut bindings = Vec::new();
         for (index, (param, arg)) in body.params.iter().zip(args).enumerate() {
             let ty = closure_check.pat_ty(param.pat);
@@ -4680,16 +4744,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             // A zero-sized callee substitution carries no behavior: the
             // instance body already dispatches statically, so the argument
-            // is the unit value rather than any wrapper.
+            // value is the unit rather than any wrapper. The argument
+            // expression itself still evaluates in Rust and can carry
+            // effects or panic (`{ state += 1; |v| v }`), so it must be
+            // evaluated and sequenced before the unit.
             if let Some(site) = key.args
                 && let Some(input) = declared.get(index)
             {
                 let concrete = ty::EarlyBinder::bind(self.tcx, *input).instantiate(self.tcx, site).skip_normalization();
                 if matches!(
                     concrete.peel_refs().kind(),
-                    ty::Closure(..) | ty::FnDef(..)
-                ) {
-                    values.push("()".to_owned());
+                    ty::Closure(..) | ty::FnDef(..))
+                {
+                    values.push(self.zero_sized_callee_effects(arg)?);
                     continue;
                 }
             }
@@ -6615,7 +6682,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let ty::Closure(closure_id, _) = self.check.expr_ty(fun).kind()
             && let Some(local) = closure_id.as_local()
         {
-            return self.inline_closure_call(e, args, local);
+            return self.inline_closure_call(e, fun, args, local);
         }
         let ty::FnDef(id, generic_args) = *self.check.expr_ty(fun).kind() else {
             return Err("indirect call".into());
@@ -12794,7 +12861,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         lines.push(format!(
             "match {cap} {{ .Ok({payload}) => {payload}, .Err({failed}) => {failure} }}"
         ));
-        Ok(crate::lower::block(&lines))
+        Ok(block(&lines))
     }
 
     pub(super) fn copy_sequence_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
