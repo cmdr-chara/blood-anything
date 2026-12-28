@@ -4499,8 +4499,12 @@ impl<'tcx> Function<'tcx> {
                         self.params.push((name, "()".into()));
                         continue;
                     }
-                    Err(_) if index == 1 && key.is_original()
-                        && let Some(mode) = virtual_input::format_object(types, id, body, sig) =>
+                    // A specialization of the other input still forwards
+                    // the same object. Recheck the Display protocol and
+                    // every use in the instantiated body during lowering.
+                    Err(_) if index == 1 && key.array_views == 0
+                        && let Some(mode) = virtual_input::format_object(types, id, body, sig)
+                        && (key.is_original() || matches!(mode, FormatObject::Forward(_))) =>
                     {
                         self.format_object = Some(mode);
                         if mode == FormatObject::Render {

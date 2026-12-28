@@ -143,6 +143,12 @@ pub fn forward(v: u32, label: &dyn Label) -> Message {
 pub fn indirect(v: u32, label: &dyn Label) -> Message {
     forward(v, label)
 }
+pub fn cast<N: Into<u32>>(v: N, label: &dyn Label) -> Message {
+    forward(v.into(), label)
+}
+pub fn via<T: Caption>(v: u16, label: T) -> String { cast(v, &label).0 }
+pub fn concrete_cast(v: u16) -> String { via(v, Number(v as u32)) }
+pub fn bad_cast(v: u16) -> String { via(v, Counter(core::cell::Cell::new(0))) }
 pub fn generic<T: Caption>(v: u32, label: T) -> String {
     indirect(v, &label).0
 }
@@ -187,6 +193,10 @@ fn main() {
             println!("{}|{}",counter.0.get(),message);
         }
         println!("{}|{}",generic(v,Number(v)),concrete(v));
+        let n = v as u16;
+        let counter = Tally(Cell::new(0));
+        let message = cast(n, &counter).0;
+        println!("{}|{}|{}", counter.0.get(), message, concrete_cast(n));
     }
 }
 '''
@@ -263,17 +273,22 @@ class FormatExpectedTraitOperation(unittest.TestCase):
             oracle = subprocess.check_output(
                 ["cargo", f"+{TOOLCHAIN}", "run", "--quiet", "--offline"], cwd=root, text=True
             ).splitlines()
-            self.assertEqual(len(oracle), 16)
+            self.assertEqual(len(oracle), 20)
             rows = iter(oracle)
             port = root / "port"
             subprocess.run([*CLI, root / "Cargo.toml", port], check=True, capture_output=True)
             report = json.loads((port / "translation.json").read_text())
             todo = {f["name"]: f["todo"] for f in report["functions"]}
-            for name in ("show", "forward", "indirect", "generic", "wrapper", "concrete"):
+            for name in ("show", "forward", "indirect", "generic", "wrapper", "concrete",
+                         "cast", "via", "concrete_cast"):
                 self.assertIsNone(todo[name], name)
-            for name in ("debug", "mixed", "counter", "via_counter"):
+            for name in ("debug", "mixed", "counter", "via_counter", "bad_cast"):
                 self.assertIsNotNone(todo[name], name)
-            lines = ["namespace baport"]
+            self.assertIn("cast__u16", [i["name"] for i in report["instances"] if not i["todo"]])
+            lines = ["""namespace baport
+impl BaTrait_std_convert_Into<u32> for u16 {
+    fn into_T(move arg0: u16) -> u32 { arg0.to_u32() }
+}"""]
             for n in (0, 1, 7, 2**32 - 1):
                 for name in ("show", "forward", "indirect"):
                     count, value = next(rows).split("|")
@@ -294,6 +309,26 @@ test "generic {n}" {{
     assert generic<Number>({n}u32, move Number {{ field0: {n}u32 }}) == {json.dumps(generic)}
     assert wrapper<Number>({n}u32, move Number {{ field0: {n}u32 }}) == {json.dumps(generic)}
     assert concrete({n}u32) == {json.dumps(concrete)}
+}}''')
+                count, value, concrete_cast = next(rows).split("|")
+                small = n & 0xffff
+                lines.append(f'''
+test "specialized forwarder {n}" {{
+    let calls = 0u32
+    let a = cast<u16>(move {small}u16, {{ () -> str => {{
+        calls += 1u32
+        "città".clone()
+    }} }})
+    assert a.field0 == {json.dumps(value, ensure_ascii=False)}
+    assert calls == {count}u32
+    let b = cast__u16({small}u16, {{ () -> str => {{
+        calls += 1u32
+        "città".clone()
+    }} }})
+    assert b.field0 == {json.dumps(value, ensure_ascii=False)}
+    assert calls == {2 * int(count)}u32
+    assert via<Number>({small}u16, move Number {{ field0: {small}u32 }}) == {json.dumps(concrete_cast)}
+    assert concrete_cast({small}u16) == {json.dumps(concrete_cast)}
 }}''')
             (port / "caption_test.blood").write_text("\n".join(lines) + "\n")
             self.check_port(root, port, len(oracle))
