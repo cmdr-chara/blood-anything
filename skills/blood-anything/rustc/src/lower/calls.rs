@@ -14399,13 +14399,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mut item = binder.clone();
             let mut steps = Vec::new();
             let mut setup = pre;
-            // Extend consumes the whole flattened iterator. When every callback
-            // result is an owned fixed array, indexed eager traversal preserves
-            // the exact order: callback once per outer item, then its elements
-            // before the next outer item is polled.
-            if let E::MethodCall(_, outer, [f], _) = source_arg.kind
-                && self.iterator_method(source_arg, "flat_map")
+            // Extend consumes the whole flattened iterator, so either an owned
+            // fixed array or another representable finite iterator can be
+            // drained after each outer item before the outer iterator is
+            // polled again.
+            let mut flat_source = source_arg;
+            let mut flat_key = None;
+            if let E::Path(ref path) = source_arg.kind
+                && let Res::Local(key) = self.check.qpath_res(path, source_arg.hir_id)
+                && let Some(init) = self.lazy_iterators.get(&key).copied()
             {
+                flat_key = Some(key);
+                flat_source = init;
+            }
+            if let E::MethodCall(_, outer, [f], _) = flat_source.kind
+                && self.iterator_method(flat_source, "flat_map")
+            {
+                if let Some(key) = flat_key {
+                    self.lazy_iterators.remove(&key);
+                }
                 let inner_output = match *self.check.expr_ty(f).kind() {
                     ty::Closure(_, parts) => parts.as_closure().sig().skip_binder().output(),
                     ty::FnDef(id, _)
@@ -14417,6 +14429,77 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                     _ => return Err("flat_map extend callback".into()),
                 };
+                if !matches!(inner_output.kind(), ty::Array(..)) {
+                    // Extend consumes every flattened item, so a callback
+                    // whose body is itself a representable finite iterator can
+                    // be nested exactly: construct it after each outer item,
+                    // drain it, then poll the outer iterator again.
+                    let E::Closure(closure) = f.kind else {
+                        return Err("flat_map extend output".into());
+                    };
+                    if self
+                        .tcx
+                        .closure_captures(closure.def_id)
+                        .iter()
+                        .any(|capture| !capture.is_by_ref())
+                    {
+                        return Err("flat_map extend closure capture".into());
+                    }
+                    let body = self.tcx.hir_body(closure.body);
+                    let [param] = body.params else {
+                        return Err("flat_map extend closure arity".into());
+                    };
+                    let env = ty::TypingEnv::post_analysis(tcx, self.id);
+                    let Some(inner_item_ty) = super::iter::recv_item(tcx, env, inner_output) else {
+                        return Err("flat_map extend iterator item".into());
+                    };
+                    let erased = |ty| tcx.erase_and_anonymize_regions(ty);
+                    let borrowed = inner_item_ty.walk().any(|arg| {
+                        arg.as_region().is_some()
+                            || arg.as_type().is_some_and(|ty| ty.is_ref())
+                    });
+                    if erased(inner_item_ty) != erased(element)
+                        || inner_item_ty.has_non_region_param()
+                        || borrowed
+                        || !tcx.type_is_copy_modulo_regions(env, inner_item_ty)
+                        || !self.plain_copy_data(inner_item_ty)
+                        || self.handwritten_clone(inner_item_ty)
+                    {
+                        return Err("flat_map extend iterator item".into());
+                    }
+                    let n = e.hir_id.local_id.as_u32();
+                    let binder = self.unique_local(format!("baItem{n}"));
+                    let mut item = binder.clone();
+                    let mut steps = Vec::new();
+                    let (source, _) =
+                        self.pipeline(outer, false, &mut setup, &mut steps, &mut item)?;
+                    self.seal_positions(&source, &mut steps);
+                    let previous_bindings = self.bindings.clone();
+                    if let Err(error) = self.bind_pattern(param.pat, &item, &mut steps) {
+                        self.bindings = previous_bindings;
+                        return Err(error);
+                    }
+                    let inner_binder = self.unique_local(format!("baFlatItem{n}"));
+                    let mut inner_item = inner_binder.clone();
+                    let mut inner_steps = Vec::new();
+                    let inner_source = self.pipeline(
+                        crate::program::strip_trivial_hir(body.value),
+                        false,
+                        &mut steps,
+                        &mut inner_steps,
+                        &mut inner_item,
+                    );
+                    self.bindings = previous_bindings;
+                    let (inner_source, _) = inner_source?;
+                    self.seal_positions(&inner_source, &mut inner_steps);
+                    inner_steps.push(format!("{place}.push({inner_item})"));
+                    steps.push(format!(
+                        "for {inner_binder} in {inner_source} {}",
+                        block(&inner_steps)
+                    ));
+                    setup.push(format!("for {binder} in {source} {}", block(&steps)));
+                    return Ok(block(&setup));
+                }
                 let ty::Array(inner_element, inner_len) = inner_output.kind() else {
                     return Err("flat_map extend output".into());
                 };

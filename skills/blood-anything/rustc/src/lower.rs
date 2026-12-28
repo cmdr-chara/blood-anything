@@ -9442,6 +9442,7 @@ let {pair} = {value}[{at}].clone()
                                 }) && matches!(
                                     name.as_str(),
                                     "map"
+                                        | "flat_map"
                                         | "filter"
                                         | "copied"
                                         | "cloned"
