@@ -18721,11 +18721,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         let types = &self.program.types;
         let map = types.hash_map(container);
         let key_type = params.type_at(0);
-        let abstract_key = map && matches!(key_type.kind(), ty::Param(_));
+        let abstract_key = matches!(key_type.kind(), ty::Param(_));
         if abstract_key && !arguments.is_empty() {
             // Borrow<Q> can select a different hashing and equality contract.
-            // Only the identity lookup is represented by Map<K, V>.
+            // Both Map and Set represent only a lookup by the stored key type.
             if let [lookup] = arguments
+                && method != "insert"
                 && self.check.expr_ty_adjusted(lookup).peel_refs() != key_type
             {
                 return Err("hash lookup key".into());

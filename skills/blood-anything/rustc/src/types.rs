@@ -2825,10 +2825,11 @@ impl<'tcx> Types<'tcx> {
                     ));
                 }
                 if self.hash_set(ty) {
-                    if !self.hash_key(args.type_at(0)) {
+                    let key = args.type_at(0);
+                    if !matches!(key.kind(), ty::Param(_)) && !self.hash_key(key) {
                         return Err("hash container key".into());
                     }
-                    return Ok(format!("Set<{}>", self.blood(args.type_at(0))?));
+                    return Ok(format!("Set<{}>", self.blood(key)?));
                 }
                 // io::Error and ErrorKind get a structural representation:
                 // the kind, its equality and the Display text are all a
@@ -3645,9 +3646,9 @@ impl<'tcx> Types<'tcx> {
     }
 
     pub fn comparable_hash_container(&self, ty: Ty<'tcx>) -> bool {
-        self.hash_set(ty)
-            || matches!(ty.kind(), ty::Adt(_, args)
-                if self.concrete_hash_map(ty) && self.plain_equality(args.type_at(1)))
+        matches!(ty.kind(), ty::Adt(_, args)
+            if (self.hash_set(ty) && self.hash_key(args.type_at(0)))
+                || (self.concrete_hash_map(ty) && self.plain_equality(args.type_at(1))))
     }
 
     fn plain_equality(&self, ty: Ty<'tcx>) -> bool {

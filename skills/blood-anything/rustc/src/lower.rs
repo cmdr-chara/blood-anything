@@ -9795,6 +9795,8 @@ let {pair} = {value}[{at}].clone()
                             ty::TypingEnv::post_analysis(self.tcx, self.id), element)
                     {
                         self.storable.insert(self.ty(element)?);
+                        let storage = self.tcx.mk_args(&[element.into()]);
+                        self.method_witnesses.push((rustc_span::Symbol::intern("std.Storable"), storage));
                     }
                     if !self.byte_cursors.is_empty()
                         && local.els.is_none()

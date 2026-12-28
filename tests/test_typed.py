@@ -160,6 +160,67 @@ fn main() {
         self.assertIn("picked=27 executed=27 passed=27 failed=0 skipped=0 refused=0",
                       result.stdout + result.stderr)
 
+    def test_generic_set_membership_and_nested_vector_callers(self):
+        source = self.root / "seen.rs"
+        source.write_text("""
+use std::{borrow::Borrow, collections::HashSet, hash::Hash};
+pub fn rows<T: Copy + Hash + Eq>(values: &[T]) -> Vec<Vec<T>> {
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    for &x in values {
+        if !seen.contains(&x) && seen.insert(x) {
+            rows.push(vec![x]);
+        }
+    }
+    rows
+}
+pub fn relay<T: Copy + Hash + Eq>(xs: &[T]) -> Vec<Vec<T>> { rows(xs) }
+pub fn direct(xs: &[i32]) -> Vec<Vec<i32>> { relay(xs) }
+pub fn outer(xs: &[i32]) -> Vec<Vec<i32>> { direct(xs) }
+pub fn lent<T: Eq + Hash + Borrow<i16>>(s: &HashSet<T>, key: &i16) -> bool {
+    s.contains(key)
+}
+pub fn equal<T: Eq + Hash>(a: &HashSet<T>, b: &HashSet<T>) -> bool { a == b }
+#[derive(PartialEq, Eq, Copy, Clone)]
+pub struct Hand(u32);
+impl Hash for Hand {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) { panic!() }
+}
+pub fn bad(xs: &[Hand]) -> Vec<Vec<Hand>> { relay(xs) }
+pub fn indirect(xs: &[Hand]) -> Vec<Vec<Hand>> { bad(xs) }
+""")
+        port = self.root / "port"
+        _, functions = self.translate(source, port)
+        for name in ("lent", "equal", "bad", "indirect"):
+            self.assertTrue(functions[name]["todo"], name)
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source.read_text() + """
+fn main() {
+    for xs in [&[][..], &[0], &[4, -2, 4, 3, -2], &[1, 1, 1]] {
+        println!("{xs:?}|{:?}", outer(xs));
+    }
+}
+""")
+        binary = self.root / "oracle"
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", oracle, "-o", binary], check=True)
+        cases = subprocess.check_output([binary], text=True).splitlines()
+        lines = ["namespace baport"]
+        for index, case in enumerate(cases):
+            values, expected = case.split("|")
+            lines.extend([f'test "set rows {index}" {{', f"let xs: Vec<i32> = {values}",
+                          f"let expected: Vec<Vec<i32>> = {expected}"])
+            for name in ("rows<i32>", "rows__i32", "relay<i32>", "relay__i32", "direct", "outer"):
+                lines.append(f"assert {name}(xs) == expected")
+            lines.append("}")
+        (port / "rows_test.blood").write_text("\n".join(lines) + "\n")
+        result = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=port, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0",
+                      result.stdout + result.stderr)
+
     def test_wide_hash_insert_order_and_replacement(self):
         source = self.root / "wide_insert.rs"
         source.write_text("""
