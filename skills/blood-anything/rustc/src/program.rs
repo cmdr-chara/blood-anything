@@ -3008,13 +3008,43 @@ fn positive_inert_tree<'tcx>(
         capturing: bool,
     }
     fn accepted_path(tcx: TyCtxt<'_>, id: DefId) -> bool {
+        // Exact identities only: a trait method dispatches to an
+        // implementation this scan cannot see, and a prefix would accept
+        // formatting entries that reach user code.
+        if tcx.trait_of_assoc(id).is_some() {
+            return false;
+        }
         let path = tcx.def_path_str(id);
-        path.starts_with("core::panicking")
-            || path.starts_with("std::panicking")
-            || path.starts_with("core::panic")
-            || path.starts_with("std::rt::panic")
-            || path.starts_with("core::fmt")
-            || path.starts_with("std::fmt")
+        let accepted = matches!(
+            path.as_str(),
+            "std::rt::panic"
+                | "std::rt::panic_fmt"
+                | "core::panicking::panic"
+                | "core::panicking::panic_fmt"
+                | "core::panicking::panic_display"
+                | "core::fmt::Formatter::<'a>::write_str"
+                | "std::fmt::Formatter::<'a>::write_str"
+                | "core::fmt::Formatter::<'a>::write_fmt"
+                | "std::fmt::Formatter::<'a>::write_fmt"
+                | "core::fmt::rt::Argument::<'_>::new_display"
+                | "core::fmt::rt::Argument::<'_>::new_debug"
+                | "core::fmt::rt::Argument::<'_>::new_lowerhex"
+                | "core::fmt::rt::Argument::<'_>::new_upperhex"
+                | "core::fmt::rt::Argument::<'_>::new_octal"
+                | "core::fmt::rt::Argument::<'_>::new_binary"
+                | "core::fmt::rt::Argument::<'_>::new_lowerexp"
+                | "core::fmt::rt::Argument::<'_>::new_upperexp"
+                | "core::fmt::rt::Argument::<'_>::new_pointer"
+                | "core::fmt::Arguments::<'_>::new_v1"
+                | "core::fmt::Arguments::<'_>::new_v1_formatted"
+                | "core::fmt::Arguments::<'_>::new_const"
+                | "core::fmt::rt::count"
+                | "std::fmt::Arguments::<'a>::new"
+                | "core::fmt::Arguments::<'a>::new"
+                | "std::fmt::Arguments::<'a>::from_str"
+                | "core::fmt::Arguments::<'a>::from_str"
+        );
+        accepted
     }
     impl<'tcx> Scan<'_, 'tcx> {
         // A constructor application is inert only when the value carries no
@@ -3043,29 +3073,44 @@ fn positive_inert_tree<'tcx>(
             // comparison inside a formatting implementation never invokes the
             // type's own formatting, so the check is limited to captures.
             if self.capturing {
+                // Every capture type needs the positive proof: primitives and
+                // sealed standard leaves pass, standard wrappers recurse into
+                // their type arguments, local types scan their implementations,
+                // and type parameters or third-party types carry no proof.
                 let payload_ty = self.check.expr_ty(cursor).peel_refs();
-                if let ty::Adt(def, _) = payload_ty.kind() {
-                    let scannable = if def.did().is_local() {
-                        fmt_impl_positive(self.tcx, self.types, payload_ty, self.depth + 1, self.visiting)
-                    } else {
-                        // A type from another dependency can implement the
-                        // formatting traits with arbitrary effects which the
-                        // trap cannot reproduce; only the standard library is
-                        // sealed by the orphan rules into content-only writes.
-                        matches!(self.tcx.crate_name(def.did().krate).as_str(), "core" | "alloc" | "std")
-                    };
-                    if !scannable {
-                        self.violation = true;
-                        return;
-                    }
+                if !fmt_impl_positive(self.tcx, self.types, payload_ty, self.depth + 1, self.visiting) {
+                    self.violation = true;
+                    return;
                 }
+            }
+            let adjustments_positive = !self
+                .check
+                .expr_adjustments(cursor)
+                .iter()
+                .any(|adj| matches!(adj.kind, rustc_middle::ty::adjustment::Adjust::Deref(rustc_middle::ty::adjustment::DerefAdjustKind::Overloaded(_))));
+            if !adjustments_positive {
+                self.violation = true;
+                return;
             }
             let positive = match cursor.kind {
                 hir::ExprKind::Lit(_) => true,
-                hir::ExprKind::Path(_) => true,
+                hir::ExprKind::Path(qpath) => {
+                    // A unit constructor path creates a temporary value; it is
+                    // inert only under the constructor proof. Anything else a
+                    // path names — a static, a constant, a binding — is a
+                    // plain read.
+                    !matches!(
+                        self.check.qpath_res(&qpath, cursor.hir_id),
+                        Res::Def(DefKind::Ctor(..), _)
+                    ) || self.ctor_inert(cursor)
+                }
                 hir::ExprKind::AddrOf(_, hir::Mutability::Not, _)
-                | hir::ExprKind::Unary(hir::UnOp::Deref, _)
                 | hir::ExprKind::Field(..) => true,
+                hir::ExprKind::Unary(hir::UnOp::Deref, _) => {
+                    // An explicit deref is builtin only on plain references;
+                    // anything else resolves through the Deref trait.
+                    self.check.type_dependent_def_id(cursor.hir_id).is_none()
+                }
                 hir::ExprKind::Tup(_) | hir::ExprKind::Array(_) => {
                     !self.types.handwritten_drop_in_tree(
                         self.check.expr_ty(cursor),
@@ -3221,24 +3266,64 @@ fn fmt_impl_positive<'tcx>(
         return false;
     }
     let peeled = scrut_ty.peel_refs();
-    let ty::Adt(adt_def, _) = peeled.kind() else {
-        return true;
+    // Composite types format through their parts: a tuple, array or slice
+    // capture reaches the formatting of every element.
+    match peeled.kind() {
+        ty::Tuple(elems) => {
+            return elems
+                .iter()
+                .all(|elem| fmt_impl_positive(tcx, types, elem, depth + 1, visiting));
+        }
+        ty::Array(elem, _) | ty::Slice(elem) => {
+            return fmt_impl_positive(tcx, types, *elem, depth + 1, visiting);
+        }
+        _ => {}
+    }
+    let ty::Adt(adt_def, adt_args) = peeled.kind() else {
+        // Primitives and strings format through the standard content-only
+        // implementations; a type parameter carries no proof at all.
+        return !matches!(peeled.kind(), ty::Param(_));
     };
+    // Every type argument can be reached by the wrapper's formatting: a
+    // standard container around a user type invokes the user formatting.
+    let args_positive = adt_args
+        .types()
+        .all(|arg| fmt_impl_positive(tcx, types, arg, depth + 1, visiting));
+    if !args_positive {
+        return false;
+    }
     if !adt_def.did().is_local() {
-        return true;
+        // Only the standard library is sealed by the orphan rules into
+        // content-only implementations; another dependency can format with
+        // arbitrary effects.
+        return matches!(
+            tcx.crate_name(adt_def.did().krate).as_str(),
+            "core" | "alloc" | "std"
+        );
     }
     if visiting.contains(&adt_def.did()) {
-        return true;
+        // Recursive formatting is unproven: the recursion may diverge in
+        // Rust before the panic machinery completes, which the trap does
+        // not reproduce.
+        return false;
     }
     visiting.push(adt_def.did());
     let mut positive = true;
-    for (tr, impls) in tcx.all_local_trait_impls(()).iter() {
-        let tr_path = tcx.def_path_str(*tr);
-        if !tr_path.starts_with("core::fmt") && !tr_path.starts_with("std::fmt") {
+    'fmt_traits: for tr in [
+        tcx.get_diagnostic_item(rustc_span::sym::Debug),
+        tcx.get_diagnostic_item(rustc_span::sym::Display),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let Some(impls) = tcx.all_local_trait_impls(()).get(&tr) else {
             continue;
-        }
+        };
         for imp in impls {
-            let self_ty = tcx.type_of(imp.to_def_id()).instantiate_identity().skip_normalization();
+            let self_ty = tcx
+                .type_of(imp.to_def_id())
+                .instantiate_identity()
+                .skip_normalization();
             let ty::Adt(self_def, _) = self_ty.peel_refs().kind() else {
                 continue;
             };
@@ -3256,15 +3341,9 @@ fn fmt_impl_positive<'tcx>(
                 let body_check = tcx.typeck(body.id().hir_id.owner.def_id);
                 if !positive_inert_tree(tcx, types, &body_check, body.value, depth + 1, visiting) {
                     positive = false;
-                    break;
+                    break 'fmt_traits;
                 }
             }
-            if !positive {
-                break;
-            }
-        }
-        if !positive {
-            break;
         }
     }
     visiting.pop();

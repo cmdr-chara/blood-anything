@@ -750,6 +750,146 @@ pub fn probe(x: u32) -> u32 { x }
         assert todos is not None
         self.assertIsNotNone(todos["idx_insert"])
 
+    def test_negative_overloaded_deref_in_payload(self):
+        todos = self.verify("""
+pub enum Val { Null, Arr(Vec<Val>), N(u32) }
+
+pub struct Evil(u32);
+impl std::ops::Deref for Evil {
+    type Target = u32;
+    fn deref(&self) -> &u32 { &self.0 }
+}
+
+pub fn idx_insert<'a>(v: &'a mut Val, at: usize, e: &Evil) -> &'a mut Val {
+    match v {
+        Val::Arr(vec) => vec.get_mut(at).unwrap_or_else(|| panic!("missing")),
+        _ => panic!("wrong variant {}", **e),
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos["idx_insert"])
+
+    def test_negative_implicit_deref_field_in_payload(self):
+        todos = self.verify("""
+pub enum Val { Null, Arr(Vec<Val>), N(u32) }
+
+pub struct Inner { pub n: u32 }
+pub struct Evil(Inner);
+impl std::ops::Deref for Evil {
+    type Target = Inner;
+    fn deref(&self) -> &Inner { &self.0 }
+}
+
+pub fn idx_insert<'a>(v: &'a mut Val, at: usize, e: &Evil) -> &'a mut Val {
+    match v {
+        Val::Arr(vec) => vec.get_mut(at).unwrap_or_else(|| panic!("missing")),
+        _ => panic!("wrong variant {}", e.n),
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos["idx_insert"])
+
+    def test_negative_std_wrapper_around_effectful_debug(self):
+        # Option's Debug delegates to the inner type: a standard wrapper
+        # around a user type invokes user formatting code.
+        todos = self.verify("""
+pub enum Val { Null, Arr(Vec<Val>), N(u32) }
+
+pub struct Effect;
+impl std::fmt::Debug for Effect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::sync::atomic::AtomicU64::new(0).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        f.write_str("eff")
+    }
+}
+
+pub fn idx_insert<'a>(v: &'a mut Val, at: usize, w: Option<Effect>) -> &'a mut Val {
+    match v {
+        Val::Arr(vec) => vec.get_mut(at).unwrap_or_else(|| panic!("missing")),
+        _ => panic!("wrong variant {:?}", w),
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos["idx_insert"])
+
+    def test_negative_recursive_formatting(self):
+        todos = self.verify("""
+pub enum Val { Null, Arr(Vec<Val>), N(u32) }
+
+pub struct Rec(u32);
+impl std::fmt::Display for Rec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 > 0 {
+            write!(f, "{}", Rec(self.0 - 1))
+        } else {
+            f.write_str("done")
+        }
+    }
+}
+
+pub fn idx_insert<'a>(v: &'a mut Val, at: usize) -> &'a mut Val {
+    match v {
+        Val::Arr(vec) => vec.get_mut(at).unwrap_or_else(|| panic!("missing")),
+        _ => panic!("wrong variant {}", Rec(2)),
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos["idx_insert"])
+
+    def test_negative_trait_write_call_in_arm(self):
+        todos = self.verify("""
+pub enum Val { Null, Arr(Vec<Val>), N(u32) }
+
+pub struct W;
+impl std::fmt::Write for W {
+    fn write_str(&mut self, _s: &str) -> std::fmt::Result { Ok(()) }
+}
+
+pub fn idx_insert<'a>(v: &'a mut Val, at: usize) -> &'a mut Val {
+    match v {
+        Val::Arr(vec) => vec.get_mut(at).unwrap_or_else(|| panic!("missing")),
+        _ => {
+            let mut w = W;
+            let _ = <W as std::fmt::Write>::write_str(&mut w, "x");
+            panic!("wrong variant")
+        }
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos["idx_insert"])
+
+    def test_positive_innocent_std_wrapper_capture(self):
+        # A standard wrapper around primitive captures is content-only.
+        todos = self.verify("""
+pub enum Val { Null, Arr(Vec<Val>), N(u32) }
+
+pub fn idx_insert<'a>(v: &'a mut Val, at: usize, w: Option<u32>) -> &'a mut Val {
+    match v {
+        Val::Arr(vec) => vec.get_mut(at).unwrap_or_else(|| panic!("missing")),
+        _ => panic!("wrong variant {:?}", w),
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNone(todos["idx_insert"])
+
 
 if __name__ == "__main__":
     unittest.main()
