@@ -342,8 +342,136 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .map(|name| format!("{name} {{ {}: [] }}", ident(field.ident.name))),
                 )
             }
+            // Iterator construction over the shared chain: the only field is
+            // the head link observed through as_deref. The erased machine is
+            // an owned copy of the flat payload buffer, exact because the
+            // shared borrow forbids any mutation during the cursor lifetime.
+            // Pop order is iteration order since the head sits at the back.
+            E::Struct(_, [field], hir::StructTailExpr::None)
+                if self.program.types.chain_iter(self.check.expr_ty(e).ty_adt_def()?.did()).is_some() =>
+            {
+                let chain = self.program.types.chain_iter(self.check.expr_ty(e).ty_adt_def()?.did())?;
+                let E::MethodCall(_, place, [], _) = field.expr.kind else {
+                    return None;
+                };
+                let method = self.check.type_dependent_def_id(field.expr.hir_id)?;
+                if !self.program.types.is_option_method(method)
+                    || self.tcx.item_name(method).as_str() != "as_deref"
+                {
+                    return None;
+                }
+                let root = types.chain_field(self.check.raw, place, chain.head)?;
+                let owner = self.bindings.get(&root)?.clone();
+                let name = ident(self.tcx.item_name(chain.head));
+                self.chain_uses.insert(place.hir_id);
+                Some(Ok(format!("{owner}.{name}.clone()")))
+            }
             _ => None,
         }
+    }
+
+    // The Iterator::next body of a chain iterator advances the shared
+    // cursor and copies the payload out of the node. The erased machine is
+    // the owned snapshot copy itself, so advancing is a pop from the back
+    // (the head end) and the payload comes with it: one exact operation.
+    // Only the canonical `self.next.map(|node| { self.next = ...; &node.elem })`
+    // shape proves the order; anything else keeps the body unsupported.
+    pub(crate) fn chain_iter_next_body(&self, body: &'tcx hir::Body<'tcx>) -> Option<String> {
+        let owner_impl = self.tcx.impl_of_assoc(self.id)?;
+        let self_ty = self.tcx.type_of(owner_impl).instantiate_identity().skip_normalization();
+        let iter_adt = self_ty.ty_adt_def()?;
+        self.program.types.chain_iter(iter_adt.did())?;
+        if self.tcx.item_name(self.id).as_str() != "next" {
+            return None;
+        }
+        // The impl reference is the witness rustc used for this body: a
+        // chain iterator body only exists inside its Iterator impl.
+        if !matches!(self.tcx.def_kind(owner_impl), DefKind::Impl { of_trait: true }) {
+            return None;
+        }
+        let tr = self
+            .tcx
+            .impl_trait_ref(owner_impl)
+            .instantiate_identity()
+            .skip_normalization()
+            .def_id;
+        if !self.tcx.is_lang_item(tr, crate::LangItem::Iterator) {
+            return None;
+        }
+        // Shape proof: the tail expression is a map over the cursor field
+        // whose closure reseats the cursor to the node link and yields the
+        // payload reference. Only the exact order of the canonical loop is
+        // proven; the payload copy is inert data either way. A plain body
+        // block around the expression carries no meaning of its own.
+        let mut value = body.value;
+        while let E::Block(inner, None) = value.kind {
+            let Some(([], tail)) = last(inner) else {
+                break;
+            };
+            value = tail;
+        }
+        let E::MethodCall(_, receiver, [closure], _) = value.kind else {
+            return None;
+        };
+        let map_id = self.check.type_dependent_def_id(value.hir_id)?;
+        if !self.program.types.is_option_method(map_id)
+            || self.tcx.item_name(map_id).as_str() != "map"
+        {
+            return None;
+        }
+        let E::Field(self_base, _) = receiver.kind else {
+            return None;
+        };
+        if !matches!(self_base.kind, E::Path(_)) {
+            return None;
+        }
+        let E::Closure(closure) = closure.kind else {
+            return None;
+        };
+        let closure_body = self.tcx.hir_body(closure.body);
+        let E::Block(closure_block, None) = closure_body.value.kind else {
+            return None;
+        };
+        let [reseat] = closure_block.stmts else { return None };
+        let yield_expr = closure_block.expr?;
+        let (StmtKind::Semi(assign) | StmtKind::Expr(assign)) = reseat.kind else {
+            return None;
+        };
+        let E::Assign(dest, source, _) = assign.kind else {
+            return None;
+        };
+        // The destination is the cursor field on self again; the source is
+        // the node link observed through as_deref, and the yield is the
+        // payload behind a shared reference. Rebinding details are proven
+        // by the types: payload and link fields come from the chain proof.
+        let E::Field(dest_base, _) = dest.kind else {
+            return None;
+        };
+        if !matches!(dest_base.kind, E::Path(_)) {
+            return None;
+        }
+        let E::MethodCall(_, link_place, [], _) = source.kind else {
+            return None;
+        };
+        let as_deref = self.check.type_dependent_def_id(source.hir_id)?;
+        if !self.program.types.is_option_method(as_deref)
+            || self.tcx.item_name(as_deref).as_str() != "as_deref"
+        {
+            return None;
+        }
+        if !matches!(link_place.kind, E::Field(..)) {
+            return None;
+        }
+        // The yield is the shared reference to the payload: after erasure
+        // the copy of inert scalar data is the same observation.
+        let E::AddrOf(_, _, payload_inner) = yield_expr.kind else {
+            return None;
+        };
+        if !matches!(payload_inner.kind, E::Field(..)) {
+            return None;
+        }
+        let name = &self.program.functions[&self.key].params[0].0;
+        Some(block(&[format!("(try {name}.pop()).ok()")]))
     }
 
     pub(crate) fn drain_body(&self) -> Option<String> {

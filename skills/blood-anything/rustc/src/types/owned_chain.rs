@@ -213,3 +213,42 @@ impl<'tcx> Types<'tcx> {
         .then_some(())
     }
 }
+
+impl<'tcx> Types<'tcx> {
+    // A chain iterator is the crate-local single-field struct holding
+    // `Option<&Node>` that implements Iterator by walking the shared links.
+    // During the shared borrow the chain cannot change, so an owned copy of
+    // the flat payload buffer observed at creation is the exact machine:
+    // the head sits at the back, hence pop order is the iteration order.
+    pub(crate) fn chain_iter(&self, id: DefId) -> Option<Chain<'tcx>> {
+        let tcx = self.tcx;
+        if !id.is_local() {
+            return None;
+        }
+        let adt = tcx.adt_def(id);
+        if !adt.is_struct() {
+            return None;
+        }
+        let [field] = adt.non_enum_variant().fields.raw.as_slice() else {
+            return None;
+        };
+        let field_ty = tcx.type_of(field.did).instantiate_identity().skip_normalization();
+        let ty::Adt(option, option_args) = *field_ty.kind() else {
+            return None;
+        };
+        if !tcx.is_lang_item(option.did(), LangItem::Option) {
+            return None;
+        }
+        let ty::Ref(_, node_ty, hir::Mutability::Not) = *option_args.type_at(0).kind() else {
+            return None;
+        };
+        let ty::Adt(node, _) = *node_ty.kind() else {
+            return None;
+        };
+        // The node type must be the link node of a proven owned chain.
+        self.owned_chains
+            .values()
+            .find(|chain| tcx.parent(chain.next) == node.did())
+            .copied()
+    }
+}
