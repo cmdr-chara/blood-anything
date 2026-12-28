@@ -2875,19 +2875,40 @@ fn loan_forward_projection<'tcx>(
             (callee, check.node_args(cursor.hir_id), all)
         }
         hir::ExprKind::Call(fun, args) => {
-            let ty::FnDef(callee, _) = *check.expr_ty(fun).kind() else {
+            // Only a direct path to a function composes: a computed callee
+            // expression can carry effects the rewritten body would drop.
+            if !matches!(fun.kind, hir::ExprKind::Path(_)) {
+                return None;
+            }
+            let ty::FnDef(callee, fn_args) = *check.expr_ty(fun).kind() else {
                 return None;
             };
-            (callee, check.node_args(cursor.hir_id), args.iter().collect())
+            (callee, fn_args.skip_binder(), args.iter().collect())
         }
         _ => return None,
     };
+    // The forward probe runs against every function in the crate, including
+    // generic ones whose call edges cannot resolve statically; anything that
+    // is not plainly a function or method must be rejected before rustc's
+    // signature and instance queries, which assume one.
+    if !matches!(
+        tcx.def_kind(callee),
+        DefKind::Fn | DefKind::AssocFn
+    ) {
+        return None;
+    }
     // A trait method call records the trait declaration; the statically
     // resolved impl body is the actual callee at this edge.
     let (callee, callee_args) = if tcx.trait_of_assoc(callee).is_some() {
         let env = ty::TypingEnv::post_analysis(tcx, key.id);
         match ty::Instance::try_resolve(tcx, env, callee, callee_args) {
-            Ok(Some(instance)) => (instance.def_id(), instance.args),
+            Ok(Some(instance)) if matches!(
+                tcx.def_kind(instance.def_id()),
+                DefKind::Fn | DefKind::AssocFn
+            ) =>
+            {
+                (instance.def_id(), instance.args)
+            }
             _ => return None,
         }
     } else {
@@ -2904,12 +2925,34 @@ fn loan_forward_projection<'tcx>(
         return None;
     }
     let projection = loan_projection_core(tcx, types, callee_key, callee_sig)?;
+    // The forwarder must hand back exactly what the callee produces: a
+    // different output type would mean the body adapts the loan, which the
+    // transparent forward cannot represent.
+    // Regions are erased for the comparison: the body already typechecks in
+    // rustc, so the lifetime relationships are sound by construction. The
+    // type the caller actually receives is the typeck type of the tail call
+    // itself, which carries no bound regions from the callee signature.
+    let tail_ty = check.expr_ty(cursor);
+    if tcx.erase_and_anonymize_regions(_sig.output()) != tcx.erase_and_anonymize_regions(tail_ty) {
+        return None;
+    }
     // Every callee argument that matters must be exactly one of the
     // forwarder's own parameters, possibly behind transparent reborrows,
     // dereferences of plain references or full-range slicing of text.
+    let no_overloaded = |node: &hir::Expr<'tcx>| -> bool {
+        check.expr_adjustments(node).iter().all(|adj| {
+            !matches!(
+                adj.kind,
+                ty::adjustment::Adjust::Deref(ty::adjustment::DerefAdjustKind::Overloaded(_))
+            )
+        })
+    };
     let outer_param = |expr: &hir::Expr<'tcx>| -> Option<usize> {
         let mut cursor = expr;
         loop {
+            if !no_overloaded(cursor) {
+                return None;
+            }
             while matches!(cursor.kind, hir::ExprKind::DropTemps(_) | hir::ExprKind::Use(..)) {
                 cursor = match cursor.kind {
                     hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) => inner,
@@ -2957,6 +3000,12 @@ fn loan_forward_projection<'tcx>(
         }
     };
     let positions: Vec<Option<usize>> = call_args.iter().map(|arg| outer_param(arg)).collect();
+    // Every argument must be a transparent forward of one of the forwarder's
+    // own parameters: a computed or literal argument is an effect or a value
+    // the loan rewrite cannot transport, so it rejects the composition.
+    if positions.iter().any(|position| position.is_none()) {
+        return None;
+    }
     // The owner input must remap; the key or index position must remap.
     let input = positions.get(projection.input).copied().flatten()?;
     let kind = match projection.kind {

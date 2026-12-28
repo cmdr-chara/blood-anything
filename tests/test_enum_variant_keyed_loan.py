@@ -265,6 +265,89 @@ pub fn probe(x: u32) -> u32 {
         self.assertIsNone(todos["obj_get_mut"])
         self.assertIsNone(todos["probe"])
 
+    def test_negative_forwarding_computed_extra_arg(self):
+        """A forwarder passing a computed or literal argument into the
+        callee beyond owner and key is an effect the loan rewrite cannot
+        transport, so the composition must be rejected."""
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+
+pub fn obj_get_mut3<'a>(v: &'a mut Val, key: &str, extra: u32) -> Option<&'a mut Val> {
+    let _ = extra;
+    match v {
+        Val::Obj(map) => map.get_mut(key),
+        _ => None,
+    }
+}
+
+pub fn forward_extra<'a>(v: &'a mut Val, key: &str) -> Option<&'a mut Val> {
+    obj_get_mut3(v, key, key.len() as u32)
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        self.assertIsNotNone(todos["forward_extra"])
+
+    def test_negative_forwarding_output_adapted(self):
+        """A forwarder whose return type adapts the callee loan output is not
+        a transparent forward and must be rejected."""
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+
+pub fn obj_get_mut<'a>(v: &'a mut Val, key: &str) -> Option<&'a mut Val> {
+    match v {
+        Val::Obj(map) => map.get_mut(key),
+        _ => None,
+    }
+}
+
+pub fn forward_adapted<'a>(v: &'a mut Val, key: &str, yes: bool) -> Option<&'a mut Val> {
+    if yes { obj_get_mut(v, key) } else { obj_get_mut(v, key) }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        # the control flow means the body is not a single tail call at all,
+        # but even a same-type single-tail version must not over-accept; here
+        # the loan projection must stay absent.
+        self.assertIsNotNone(todos["forward_adapted"])
+
+    def test_negative_forwarding_custom_deref_arg(self):
+        """An argument reaching the callee through a user Deref runs code the
+        transparent pass-through cannot represent."""
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+
+pub struct Owner { inner: Val }
+impl std::ops::Deref for Owner {
+    type Target = Val;
+    fn deref(&self) -> &Val { &self.inner }
+}
+impl std::ops::DerefMut for Owner {
+    fn deref_mut(&mut self) -> &mut Val { &mut self.inner }
+}
+
+pub fn obj_get_mut<'a>(v: &'a mut Val, key: &str) -> Option<&'a mut Val> {
+    match v {
+        Val::Obj(map) => map.get_mut(key),
+        _ => None,
+    }
+}
+
+pub fn forward_deref<'a>(o: &'a mut Owner, key: &str) -> Option<&'a mut Val> {
+    obj_get_mut(o, key)
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        self.assertIsNotNone(todos["forward_deref"])
+
     def test_forwarding_loan_composition(self):
         """A whole-body forward to another loan-projected function is the
         same loan one level up: callers consume it identically and the
