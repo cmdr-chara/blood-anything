@@ -228,6 +228,68 @@ pub fn drive_none() -> u64 {
 """
 
 
+ITERTOOLS = Path(os.environ.get("BA_ITERTOOLS_CHECKOUT", ROOT.parent / "clones/itertools"))
+FLATTEN = ITERTOOLS / "src/flatten_ok.rs"
+
+
+def flatten_fixture():
+    # Keep the two original poll bodies without the unrelated size_hint
+    # dependency or the fold overrides.
+    source = FLATTEN.read_text()
+    forward = source[source.index("pub fn flatten_ok"):source.index("    fn fold<")]
+    reverse = source[source.index("impl<I, T, E> DoubleEndedIterator"):source.index("    fn rfold<")]
+    return "use std::iter::Fuse;\n" + forward + "}\n" + reverse + "}\n" + r"""
+#[derive(Clone, Copy)]
+pub struct Outer { pub a: u64, pub b: u64 }
+#[derive(Clone, Copy)]
+pub struct Inner { pub a: u64, pub b: u64 }
+
+impl Iterator for Inner {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        if self.a >= self.b { return None; }
+        self.a += 1;
+        if self.a == 3 { return None; }
+        Some(self.a - 1)
+    }
+}
+impl DoubleEndedIterator for Inner {
+    fn next_back(&mut self) -> Option<u64> {
+        if self.a >= self.b { return None; }
+        self.b -= 1;
+        if self.b == 2 { return None; }
+        Some(self.b)
+    }
+}
+fn row(i: u64) -> Option<Result<Inner, u64>> {
+    if i == 5 { return None; }
+    if i == 1 || i == 2 { return Some(Err(i + 100)); }
+    Some(Ok(Inner { a: i * 10, b: i * 10 + 4 }))
+}
+impl Iterator for Outer {
+    type Item = Result<Inner, u64>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.a >= self.b { return None; }
+        self.a += 1;
+        row(self.a - 1)
+    }
+}
+impl DoubleEndedIterator for Outer {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.a >= self.b { return None; }
+        self.b -= 1;
+        row(self.b)
+    }
+}
+pub fn direct(f: &mut FlattenOk<Outer, Inner, u64>, back: bool) -> Option<Result<u64, u64>> {
+    if back { f.next_back() } else { f.next() }
+}
+pub fn indirect(f: &mut FlattenOk<Outer, Inner, u64>, back: bool) -> Option<Result<u64, u64>> {
+    direct(f, back)
+}
+"""
+
+
 class MatchMoveOut(unittest.TestCase):
     def translate(self, source, name="probe", *flags):
         tmp = Path(tempfile.mkdtemp(prefix="ba-moveout-"))
@@ -437,6 +499,122 @@ test "generic take moves a vector once" {
     assert indirect(13) == 8
 }
 """, 1)
+
+    @unittest.skipUnless(FLATTEN.exists(), "requires itertools checkout")
+    def test_bidirectional_cursor_writeback(self):
+        source = flatten_fixture()
+        port = self.translate(source)
+        cases = self.rust_oracle(source, r"""
+fn main() {
+    for (a, b) in [(0, 0), (0, 1), (0, 4), (1, 4), (0, 7), (4, 7), (5, 7), (2, 6)] {
+        for mask in [0, 255, 172, 85, 170, 3, 31, 64] {
+            let mut cursor = flatten_ok(Outer { a, b });
+            print!("{a} {b} {mask}");
+            for step in 0..23 {
+                let back = mask & (1 << (step % 8)) != 0;
+                let value = match indirect(&mut cursor, back) {
+                    None => 0,
+                    Some(Err(error)) => error,
+                    Some(Ok(item)) => item + 1,
+                };
+                print!(" {value}");
+            }
+            println!();
+        }
+    }
+}
+""")
+        tests = ["""
+priv fn observe(move value: Option<std.Result<u64, u64>>) -> u64 {
+    match move value {
+        .None => 0u64,
+        .Some(.Err(e)) => e,
+        .Some(.Ok(v)) => 1u64 + v,
+    }
+}
+"""]
+        types = "<Outer, u64, Inner, Inner, u64>"
+        for line in cases.splitlines():
+            a, b, mask, *expected = map(int, line.split())
+            tests.append(f'test "cursor {a} {b} {mask}" {{')
+            for i in range(4):
+                tests.append(f"    let s{i} = flatten_ok{types}(move Outer {{ a: {a}, b: {b} }})")
+            for step, value in enumerate(expected):
+                back = bool(mask & (1 << (step % 8)))
+                method = "FlattenOk_I__T__E__" + ("next_back" if back else "next")
+                for call in (
+                    f"{method}{types}(mut s0)",
+                    f"{method}__Outer_Inner_u64(mut s1)",
+                    f"direct(mut s2, {str(back).lower()})",
+                    f"indirect(mut s3, {str(back).lower()})",
+                ):
+                    tests.append(f"    assert observe(move {call}) == {value}")
+            tests.append("}")
+        self.compare(port, "\n".join(tests), 64)
+
+    @unittest.skipUnless(FLATTEN.exists(), "requires itertools checkout")
+    def test_missing_poll_implementation_blocks_callers(self):
+        # Force calls through the generic bodies. Copy cursors would
+        # specialize and discover the missing method during lowering.
+        source = flatten_fixture().replace("#[derive(Clone, Copy)]", "")
+        effect = """
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+"""
+        for owner in ("Inner", "Outer"):
+            for trait in ("Iterator", "DoubleEndedIterator"):
+                with self.subTest(owner=owner, trait=trait):
+                    start = source.index(f"impl {trait} for {owner}")
+                    at = source.index("if self.a >= self.b", start)
+                    port = self.translate(source[:at] + effect + source[at:])
+                    report = json.loads((port / "translation.json").read_text())
+                    reasons = {f["name"]: f["todo"] for f in report["functions"]}
+                    self.assertEqual(reasons["direct"], "concrete trait witness")
+                    self.assertEqual(reasons["indirect"], "blocked by direct")
+                    checked = subprocess.check_output(
+                        ["blood", "check", "--json", "--all-errors", "--db", port / "check-db"],
+                        cwd=port, text=True, env=blood_env(),
+                    )
+                    self.assertEqual(json.loads(checked)["diagnostics"], [])
+
+    def test_nested_projection_in_fused_item_is_not_a_signature_head(self):
+        port = self.translate("""
+pub struct Cursor<I, T: IntoIterator> {
+    outer: std::iter::Fuse<I>,
+    inner: Option<T::IntoIter>,
+}
+impl<I, T> Iterator for Cursor<I, T>
+where
+    I: Iterator<Item = Result<T::IntoIter, u64>>,
+    T: IntoIterator<Item = u32>,
+{
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        match self.outer.next() {
+            Some(Ok(_)) => Some(1),
+            Some(Err(_)) => Some(2),
+            None => None,
+        }
+    }
+}
+impl<I, T> DoubleEndedIterator for Cursor<I, T>
+where
+    I: DoubleEndedIterator<Item = Result<T::IntoIter, u64>>,
+    T: IntoIterator<Item = u32>,
+{
+    fn next_back(&mut self) -> Option<u32> {
+        match self.outer.next_back() {
+            Some(Ok(_)) => Some(1),
+            Some(Err(_)) => Some(2),
+            None => None,
+        }
+    }
+}
+""")
+        report = json.loads((port / "translation.json").read_text())
+        self.assertEqual(len(report["functions"]), 2)
+        for item in report["functions"]:
+            self.assertEqual(item["todo"], "propagated trait requirement not writable in signature")
 
     def test_non_take_binding_refused(self):
         # An arm binding the payload without taking it cannot be

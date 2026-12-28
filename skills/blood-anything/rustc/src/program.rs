@@ -8788,9 +8788,22 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 if let Witness::Trait(tr) = kind
                     && !instantiated.type_at(0).has_non_region_param()
                 {
+                    let input = instantiated.type_at(0);
+                    // Each poll needs an emitted implementation, including
+                    // when the cursor is an IntoIterator projection.
+                    if (tcx.lang_items().iterator_trait() == Some(tr)
+                        || (tcx.crate_name(tr.krate).as_str() == "core"
+                            && tcx.item_name(tr).as_str() == "DoubleEndedIterator"))
+                        && program.functions[caller].calls.iter().any(|call| call.target == *callee)
+                    {
+                        let cursor = tcx.try_normalize_erasing_regions(
+                            ty::TypingEnv::post_analysis(tcx, caller.id),
+                            ty::Unnormalized::new_wip(input),
+                        ).unwrap_or(input);
+                        concrete_witnesses.entry(*caller).or_default().push((tr, cursor));
+                    }
                     // Only emit float formatting helpers for precisions
                     // requested by a concrete Debug instantiation.
-                    let input = instantiated.type_at(0);
                     if tcx.is_diagnostic_item(rustc_span::sym::Debug, tr) {
                         if let ty::Float(width @ (ty::FloatTy::F32 | ty::FloatTy::F64)) = *input.kind() {
                             debug_floats.insert(width);
@@ -8936,9 +8949,21 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     ty::TypingEnv::post_analysis(tcx, key.id),
                     ty::Unnormalized::new_wip(projection),
                 ) && let Ok(value) = propagation_type_string(tcx, &program.types, ty)
-                    // A composite Item such as Result<T, E> is also writable
-                    // when this same parameter already declares it on Iterator.
+                    // A composite Item can introduce several parameters. Check
+                    // each leaf against this signature. A nested projection
+                    // needs its rustc identity, not just a matching spelling.
                     && (!ty.has_non_region_param() || heads.contains(&value)
+                        || ty.walk().all(|part| {
+                            if let Some(leaf) = part.as_type() {
+                                match leaf.kind() {
+                                    ty::Param(param) => heads.contains(&type_param_name(param.name, param.index)),
+                                    ty::Alias(..) => false,
+                                    _ => true,
+                                }
+                            } else {
+                                part.as_region().is_some()
+                            }
+                        })
                         || tcx.lang_items().iterator_trait().is_some_and(|iterator| {
                             let existing = format!("{}<{value}>", trait_name(tcx, iterator));
                             program.functions[key].generics.iter().any(|declaration| {
@@ -9509,8 +9534,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
         }
     }
+    // A concrete Iterator bound needs the actual trait implementation.
+    // A default reduction above has a separate try_fold override check.
     for (caller, required) in concrete_witnesses {
-        transitive_witnesses.entry(caller).or_default().extend(required);
+        program.functions.get_mut(&caller).unwrap().concrete_witnesses.extend(required);
     }
     program.validate_concrete_witnesses(&ids, &transitive_witnesses);
     crate::lower::emit_state_methods(&mut program, &ids, &mut definitions);

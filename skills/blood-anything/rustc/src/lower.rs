@@ -3304,6 +3304,84 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         })
     }
 
+    // An Iterator poll returns an Item independent of the temporary borrow
+    // of the cursor. Move the cursor out only for that call, then restore it
+    // before matching the result, including on the early-return path.
+    fn conditional_cursor_poll(
+        &mut self,
+        local: &'tcx hir::LetExpr<'tcx>,
+        key: hir::HirId,
+        payload: Ty<'tcx>,
+        yes: &'tcx Expr<'tcx>,
+        no: Option<&'tcx Expr<'tcx>>,
+    ) -> Result<Option<String>, String> {
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, owner) = local.init.kind
+            else { return Ok(None) };
+        let E::Block(body, _) = yes.kind else { return Ok(None) };
+        let first = match body.stmts.first().map(|stmt| stmt.kind) {
+            Some(hir::StmtKind::Expr(expr) | hir::StmtKind::Semi(expr)) => expr,
+            None if let Some(expr) = body.expr => expr,
+            _ => return Ok(None),
+        };
+        let E::If(cond, _, _) = first.kind else { return Ok(None) };
+        let E::Let(test) = cond.kind else { return Ok(None) };
+        let poll = test.init;
+        let E::MethodCall(_, cursor, [], _) = poll.kind else { return Ok(None) };
+        let Some(method) = self.check.type_dependent_def_id(poll.hir_id)
+            else { return Ok(None) };
+        let reverse = self.tcx.trait_of_assoc(method).filter(|&tr| {
+            Some(tr) == self.double_ended_trait()
+                && self.tcx.item_name(method).as_str() == "next_back"
+        });
+        if (reverse.is_none() && !self.tcx.is_lang_item(method, crate::LangItem::IteratorNext))
+            || !self.local_field_place(owner)
+            || self.expr_local(cursor) != Some(key)
+            || self.check.node_args(poll.hir_id).type_at(0) != payload
+            || !crate::program::only_borrow_uses(
+                self.tcx.hir_body_owned_by(self.id.expect_local()),
+                key,
+                &HashSet::from([cursor.hir_id]),
+            )
+        {
+            return Ok(None);
+        }
+        let mut setup = Vec::new();
+        let Some(place) = self.exclusive_place(owner, &mut setup)? else { return Ok(None) };
+        if !setup.is_empty() {
+            return Ok(None);
+        }
+        let name = self.local_name(key);
+        let held = self.unique_local("baCursorState".into());
+        let item = self.unique_local("baPolled".into());
+        let state = self.ty(self.check.expr_ty(owner))?;
+        // Only this direction needs the stronger bound. Put it on the
+        // projected cursor so forward-only IntoIterator impls keep working.
+        let read = if let Some(owner) = reverse
+            && self.key.args.is_none()
+            && traits::projected_into_iter(self.tcx, payload)
+        {
+            self.propagated_refs.borrow_mut().push(ty::TraitRef::new(self.tcx, owner, [payload]));
+            self.iterator_primitive(owner, method, "next_back");
+            format!("{}.next_back(mut {name})", crate::types::trait_name(self.tcx, owner))
+        } else {
+            self.expr(poll)?
+        };
+        self.expr_substitutions.insert(poll.hir_id, item.clone());
+        let continuation = self.expr(yes);
+        self.expr_substitutions.remove(&poll.hir_id);
+        let some = block(&[
+            format!("let {item} = {read}"),
+            format!("{place} = .Some(move {name})"),
+            continuation?,
+        ]);
+        let fallback = no.map(|expr| self.expr(expr)).transpose()?.unwrap_or_else(|| "()".into());
+        let none = block(&[format!("{place} = .None"), fallback]);
+        Ok(Some(block(&[
+            format!("let {held}: {state} = move {place}"),
+            format!("match move {held} {{ .Some({name}) => {some}, .None => {none} }}"),
+        ])))
+    }
+
     // Primitive Option payloads use a copy written back on exit and forbid
     // owner reads. Aggregate mutations write through at the mutation site
     // so a later owner read or replacement observes Rust's state.
@@ -3420,6 +3498,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             };
             *payload
         };
+        if direct_reference
+            && let Some(code) = self.conditional_cursor_poll(local, key, payload, yes, no)?
+        {
+            return Ok(Some(code));
+        }
         let boxed_payload = self.program.types.boxed_value(payload).is_some();
         let aggregate = payload.ty_adt_def().is_some_and(|def| {
             self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())

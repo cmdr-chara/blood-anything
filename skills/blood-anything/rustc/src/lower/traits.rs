@@ -565,7 +565,7 @@ fn iterator_yields_owner<'tcx>(tcx: TyCtxt<'tcx>, iterator: Ty<'tcx>) -> bool {
         })
 }
 
-fn projected_into_iter(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
+pub(super) fn projected_into_iter(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
     let ty::Alias(_, alias) = ty.kind() else {
         return false;
     };
@@ -1934,15 +1934,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         let inner = self.unique_local(format!("baFuseInner{serial}"));
         let mut concrete = None;
         if let ty::Param(param) = inner_ty.kind() {
-            if tr != iterator {
-                self.propagated_refs
-                    .borrow_mut()
-                    .push(ty::TraitRef::new(tcx, tr, [inner_raw_ty]));
-            } else if !self.program.functions[&self.key]
+            if tr == iterator && !self.program.functions[&self.key]
                 .traits
                 .contains(&(tr, param.index))
             {
                 return None;
+            }
+            // A poll must use the normalized Item even when the signature
+            // already contains an Iterator bound with a synthetic Item.
+            if tr != iterator || method_name.as_str() == "next" {
+                self.propagated_refs
+                    .borrow_mut()
+                    .push(ty::TraitRef::new(tcx, tr, [inner_raw_ty]));
             }
         } else {
             let env = ty::TypingEnv::post_analysis(tcx, self.id);
