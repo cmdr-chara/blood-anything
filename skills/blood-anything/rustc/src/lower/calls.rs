@@ -4175,11 +4175,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // because the callee's hidden type is fully determined by the
                 // instantiation; the revealed type is the same value with the
                 // same layout, so witness resolution must see through it.
-                // Rust hides the concrete type from the caller's type
-                // algebra, but the value moving through the call really is the
-                // callee's hidden type instantiated at this site. The witness
-                // must match the value, not the alias: reveal local iterator
-                // opaques exactly as representation and dispatch already do.
+                // The value moving through the call really is the callee's
+                // hidden type instantiated at this site: the witness must match
+                // the value, not the opaque alias.
                 let actual = crate::types::reveal_local_iterators_deep(self.tcx, actual, 0);
                 let concrete_external = !actual.has_non_region_param() && !actual.is_primitive();
                 let local = actual
@@ -13398,9 +13396,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(element) = self.program.types.slice_iter_element(actual) else {
             return Ok(false);
         };
+        // Same element gate as snapshot construction: Copy alone would admit
+        // shared references to interior mutability, whose Blood erasure copies
+        // pointees that Rust still aliases.
         if element.has_non_region_param()
             || crate::lower::wide_int(element)
-            || !self.program.types.is_copy(element)
+            || !self.program.types.slice_snapshot_element(element)
         {
             return Ok(false);
         }

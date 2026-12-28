@@ -224,6 +224,119 @@ test "witness {name}" {{
             f"picked={count} executed={count} passed={count} failed=0 skipped=0 refused=0", output
         )
 
+    def test_witness_negatives_and_incomplete_impl(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ba-implneg2-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        main = tmp / "main"
+        (main / "src").mkdir(parents=True)
+        (main / "Cargo.toml").write_text(
+            '[package]\nname = "implneg2"\nversion = "0.1.0"\nedition = "2021"\n\n'
+            '[lib]\nname = "implneg2"\npath = "src/lib.rs"\n'
+        )
+        (main / "src/lib.rs").write_text(r"""
+use std::cell::Cell;
+
+pub fn consume_cell<'a>(mut it: impl Iterator<Item = &'a Cell<f64>>) -> f64 {
+    let mut total = 0.0;
+    while let Some(x) = it.next() {
+        total += x.get();
+    }
+    total
+}
+
+pub fn caller_cell() -> f64 {
+    let data = [Cell::new(1.0f64)];
+    consume_cell(data.iter())
+}
+
+pub struct CustomClone(u8);
+impl Clone for CustomClone {
+    fn clone(&self) -> Self {
+        CustomClone(self.0 + 1)
+    }
+}
+impl Copy for CustomClone {}
+
+pub fn consume_custom<'a>(mut it: impl Iterator<Item = &'a CustomClone>) -> u8 {
+    match it.next() {
+        Some(x) => x.0,
+        None => 0,
+    }
+}
+
+pub fn caller_custom() -> u8 {
+    let data = [CustomClone(4)];
+    consume_custom(data.iter())
+}
+""")
+        port = tmp / "port"
+        result = subprocess.run(
+            [*CLI, str(main / "Cargo.toml"), str(port), "--rustc"],
+            capture_output=True, text=True, env=blood_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-1500:])
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        # &Cell elements: Blood erasure copies pointees that Rust aliases.
+        self.assertIsNotNone(items["caller_cell"]["todo"])
+        # Handwritten Clone in the element tree: the snapshot copy would skip it.
+        self.assertIsNotNone(items["caller_custom"]["todo"])
+
+    def test_incomplete_impl_not_emitted(self):
+        # One caller pulls with next, another folds with count on the same
+        # trait object. The count operation is not synthesized for slice
+        # cursors, so no incomplete impl may reach Blood.
+        tmp = Path(tempfile.mkdtemp(prefix="ba-implneg3-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        main = tmp / "main"
+        (main / "src").mkdir(parents=True)
+        (main / "Cargo.toml").write_text(
+            '[package]\nname = "implneg3"\nversion = "0.1.0"\nedition = "2021"\n\n'
+            '[lib]\nname = "implneg3"\npath = "src/lib.rs"\n'
+        )
+        (main / "src/lib.rs").write_text(r"""
+pub fn pull<'a>(mut it: impl Iterator<Item = &'a f64>) -> f64 {
+    let mut total = 0.0;
+    while let Some(x) = it.next() {
+        total += *x;
+    }
+    total
+}
+
+pub fn count_it<'a>(it: impl Iterator<Item = &'a f64>) -> usize {
+    it.count()
+}
+
+pub fn caller_pull() -> f64 {
+    let data = [1.0f64, 2.0];
+    pull(data.iter())
+}
+
+pub fn caller_count() -> usize {
+    let data = [1.0f64, 2.0];
+    count_it(data.iter())
+}
+""")
+        port = tmp / "port"
+        result = subprocess.run(
+            [*CLI, str(main / "Cargo.toml"), str(port), "--rustc"],
+            capture_output=True, text=True, env=blood_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-1500:])
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        # However count resolves, the package must never carry an incomplete
+        # slice cursor impl: blood check is the verdict.
+        if items["caller_pull"]["todo"] is None or items["caller_count"]["todo"] is None:
+            env = blood_env()
+            checked = subprocess.run(
+                ["blood", "check", "--db", port / "check-db"],
+                cwd=port, capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(
+                checked.returncode, 0, (checked.stdout + checked.stderr)[-1500:]
+            )
+
     def test_non_copy_element_rejected(self):
         tmp = Path(tempfile.mkdtemp(prefix="ba-implneg-"))
         self.addCleanup(shutil.rmtree, tmp, True)

@@ -10286,7 +10286,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
             let mut seen_cursors = std::collections::HashSet::new();
             for (owner, implementor, item) in program.std_slice_cursor_iterator_impls.borrow().iter() {
-                if *owner != id || !seen_cursors.insert((implementor.clone(), item.clone())) {
+                // Same verification as the post-pass: the trait collects
+                // methods from every user, so an impl that cannot synthesize
+                // all of them would be incomplete even when its own callers
+                // only pull. Skip emission exactly where validation fails.
+                if *owner != id
+                    || !seen_cursors.insert((implementor.clone(), item.clone()))
+                    || !operations.values().all(|op| {
+                        tcx.is_lang_item(op.method, crate::LangItem::IteratorNext)
+                    })
+                {
                     continue;
                 }
                 // core's slice::Iter::next on a shared slice cannot observe
