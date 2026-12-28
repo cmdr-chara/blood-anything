@@ -13818,12 +13818,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.is_diagnostic_item(sym::Vec, def.did())
             && self.program.types.global_allocator(vec_args)
             && let ty::Array(element, _) = vec_args.type_at(0).kind()
-            && (element.is_numeric() || element.is_bool() || element.is_char())
-            && !crate::types::wide_int(*element)
+            && self.closed_copy(*element)
         {
             // Vec::into_flattened is a row-major reinterpretation of the same
-            // allocation. Scalar Copy elements have neither drop nor clone
-            // effects, so materializing that order elementwise is exact.
+            // allocation. Copy elements have no drop effects and moving them
+            // elementwise invokes no clone implementation, so materializing
+            // that order is exact.
             let source = self.direct_value(receiver)?;
             let source = if matches!(receiver.kind, E::Path(_) | E::Field(..)) {
                 format!("move {source}")
@@ -13837,10 +13837,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             let value = self.unique_local(format!("baFlattenValue{n}"));
             let vec_ty = self.ty(self.check.expr_ty_adjusted(receiver).peel_refs())?;
             let element_ty = self.ty(*element)?;
+            let copied = if element.is_primitive() {
+                value.clone()
+            } else {
+                format!("{}.copy_value({value})", self.copy_witness(*element)?)
+            };
             return Ok(block(&[
                 format!("let {input}: {vec_ty} = {source}"),
                 format!("let {output}: Vec<{element_ty}> = []"),
-                format!("for {row} in move {input} {{ for {value} in {row} {{ {output}.push({value}) }} }}"),
+                format!("for {row} in move {input} {{ for {value} in {row} {{ {output}.push({copied}) }} }}"),
                 output,
             ]));
         }

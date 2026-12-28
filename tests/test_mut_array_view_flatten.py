@@ -58,6 +58,20 @@ pub fn flatten_u16(values: Vec<[u16; 2]>) -> Vec<u16> {
 pub fn flatten_bool(values: Vec<[bool; 2]>) -> Vec<bool> {
     values.into_flattened()
 }
+#[derive(Debug, PartialEq, Eq)]
+pub struct OddCopy(pub u8);
+impl Copy for OddCopy {}
+impl Clone for OddCopy {
+    fn clone(&self) -> Self {
+        panic!("Clone must not be invoked")
+    }
+}
+pub fn flatten_copy<T: Copy>(values: Vec<[T; 2]>) -> Vec<T> {
+    values.into_flattened()
+}
+pub fn flatten_copy_odd(values: Vec<[OddCopy; 2]>) -> Vec<OddCopy> {
+    flatten_copy(values)
+}
 fn takes_fixed(view: &mut [[u8; 2]; 2]) {
     view[1][0] = 8;
 }
@@ -100,6 +114,10 @@ fn main() {
     assert_eq!(app::flatten_n2(vec![[5, 6]]), vec![5, 6]);
     assert_eq!(app::flatten_u16(vec![[257, 2]]), vec![257u16, 2]);
     assert_eq!(app::flatten_bool(vec![[true, false]]), vec![true, false]);
+    assert_eq!(
+        app::flatten_copy_odd(vec![[app::OddCopy(3), app::OddCopy(4)]]),
+        vec![app::OddCopy(3), app::OddCopy(4)]
+    );
     let mut log = Vec::new();
     assert_eq!(app::flatten_effect(vec![[5, 6]], &mut log), vec![5, 6]);
     assert_eq!(log, vec![1]);
@@ -127,6 +145,7 @@ class MutArrayViewFlatten(unittest.TestCase):
             for name in [
                 "palette", "view_len", "owner_after", "flatten_scalar", "flatten_effect",
                 "flatten_n", "flatten_n2", "flatten_u16", "flatten_bool", "flatten_zero",
+                "flatten_copy", "flatten_copy_odd",
             ]:
                 self.assertIsNone(functions[name]["todo"], name)
             instances = {item["name"]: item for item in report["instances"]}
@@ -137,6 +156,9 @@ class MutArrayViewFlatten(unittest.TestCase):
             (port / "array_view_test.blood").write_text(r'''namespace baport
 struct K2 {}
 impl BaConst_usize for K2 { fn value() -> u64 { 2u64 } }
+impl BaTrait_std_marker_Copy for OddCopy {
+    fn copy_value(value: OddCopy) -> OddCopy { value }
+}
 test "mutable array view and flatten" {
     let out = palette([0u8, 1u8, 2u8], [(10u8, 20u8, 30u8), (40u8, 50u8, 60u8)], .Some(1u8))
     assert out.len() == 3u64
@@ -155,6 +177,13 @@ test "mutable array view and flatten" {
     assert flatten_n2([[5u8, 6u8]]) == [5u8, 6u8]
     assert flatten_u16([[257u16, 2u16]]) == [257u16, 2u16]
     assert flatten_bool([[true, false]]) == [true, false]
+    let copied_generic = flatten_copy<OddCopy>([[OddCopy { field0: 3u8 }, OddCopy { field0: 4u8 }]])
+    assert copied_generic.len() == 2u64
+    assert copied_generic[0].field0 == 3u8
+    assert copied_generic[1].field0 == 4u8
+    let copied_odd = flatten_copy_odd([[OddCopy { field0: 5u8 }, OddCopy { field0: 6u8 }]])
+    assert copied_odd[0].field0 == 5u8
+    assert copied_odd[1].field0 == 6u8
     let log: Vec<u8> = []
     assert flatten_effect([[5u8, 6u8]], mut log) == [5u8, 6u8]
     assert log == [1u8]
