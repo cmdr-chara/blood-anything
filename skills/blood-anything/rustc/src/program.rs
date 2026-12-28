@@ -7819,20 +7819,28 @@ fn synthesized_into_implementations<'tcx>(
 
 // Blood copies generic parameters implicitly, so a body moving a non-Copy
 // affine value is exact only when nothing can observe a duplicate. The
-// demonstrated shape is decided on MIR, where move, copy and borrow are
-// explicit and rustc itself has already proven the move happens at most
-// once: every function input whose type mentions a type parameter without
-// a Rust Copy bound must be exactly that bare parameter — composite shapes
-// (tuples, Option<T>, destructured patterns) refuse the whole function —
-// and the corresponding MIR local must have exactly one move use with no
-// projection, no borrow, no raw pointer, no copy and no capture into a
-// closure or coroutine aggregate. Anything outside this shape keeps the
-// legacy Copy fallback.
+// demonstrated shape is decided by two independent scans that must both
+// pass. MIR decides the transfer itself, where move, copy, borrow and
+// store are explicit: exactly one projection-free move operand for the
+// parameter local, no copy operand, no borrow or raw pointer, no capture
+// into a closure or coroutine aggregate and no reassignment of the local
+// — the optimized body is used because its query never yields a consumed
+// steal, and every optimization can only drop uses, never invent one, so
+// a use surviving there is real while a missing one refuses conservatively.
+// HIR covers the forms MIR does not demonstrate: no use of the binding
+// inside a loop (a use that could repeat), none inside a closure body
+// (entered explicitly since intravisit skips them by default), none as
+// the base of a projection, none borrowed or autoref'd. Composite input
+// shapes mentioning a sensitive parameter — tuples, Option<T>,
+// destructured patterns — refuse the whole function up front. Anything
+// outside this shape keeps the legacy Copy fallback.
 fn affine_params_single_use(tcx: TyCtxt<'_>, id: DefId) -> bool {
     if !id.is_local() {
         return false;
     }
     let local = id.expect_local();
+    let body = tcx.hir_body_owned_by(local);
+    let check = tcx.typeck(local);
     let copy_trait = tcx.lang_items().copy_trait();
     let copy_free = |index: u32| -> bool {
         !copy_trait.is_some_and(|copy| {
@@ -7848,7 +7856,8 @@ fn affine_params_single_use(tcx: TyCtxt<'_>, id: DefId) -> bool {
     };
     let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
     let mut positions = vec![];
-    for (position, input_ty) in sig.inputs().iter().enumerate() {
+    let mut tracked: HashMap<hir::HirId, u32> = HashMap::new();
+    for (position, (param, input_ty)) in body.params.iter().zip(sig.inputs().iter()).enumerate() {
         let mut indices = vec![];
         for arg in input_ty.walk() {
             if let Some(inner) = arg.as_type() {
@@ -7864,16 +7873,104 @@ fn affine_params_single_use(tcx: TyCtxt<'_>, id: DefId) -> bool {
         }
         let bare = indices.len() == 1
             && matches!(input_ty.kind(), ty::Param(p) if p.index == indices[0]);
-        if !bare {
-            // The sensitive parameter reaches the body through a shape the
-            // scan cannot prove: no proof is possible.
+        // A by-value binding without subpattern is the only demonstrated
+        // shape: by-ref bindings, wildcard and destructured patterns never
+        // prove the transfer.
+        let plain = matches!(param.pat.kind, hir::PatKind::Binding(hir::BindingMode(hir::ByRef::No, _), _, _, None));
+        if !bare || !plain {
             return false;
+        }
+        if let hir::PatKind::Binding(_, pat_hir_id, _, _) = param.pat.kind {
+            tracked.insert(pat_hir_id, indices[0]);
         }
         positions.push(position);
     }
     if positions.is_empty() {
         return false;
     }
+    // HIR scan: every use of a tracked binding outside the demonstrated
+    // contexts refuses the proof, however many there are.
+    struct UseScan<'a, 'tcx> {
+        tcx: TyCtxt<'tcx>,
+        tracked: &'a HashMap<hir::HirId, u32>,
+        check: &'a TypeckResults<'tcx>,
+        bad: bool,
+        depth: usize,
+    }
+    impl<'tcx> hir::intravisit::Visitor<'tcx> for UseScan<'_, 'tcx> {
+        fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+            match expr.kind {
+                ExprKind::Loop(_, _, _, _) => {
+                    self.depth += 1;
+                    hir::intravisit::walk_expr(self, expr);
+                    self.depth -= 1;
+                    return;
+                }
+                ExprKind::Closure(closure) => {
+                    // intravisit does not enter closure bodies by default;
+                    // uses inside are captures and must still be accounted.
+                    let closure_body = self.tcx.hir_body(closure.body);
+                    self.depth += 1;
+                    hir::intravisit::Visitor::visit_body(self, closure_body);
+                    self.depth -= 1;
+                    return;
+                }
+                ExprKind::Path(ref path) => {
+                    if let Res::Local(local) = self.check.qpath_res(path, expr.hir_id) {
+                        if self.tracked.contains_key(&local) {
+                            if self.depth != 0 {
+                                self.bad = true;
+                            }
+                            if self.check.expr_adjustments(expr).iter().any(|adjustment| {
+                                matches!(adjustment.kind, ty::adjustment::Adjust::Borrow(_))
+                            }) {
+                                self.bad = true;
+                            }
+                            if let hir::Node::Expr(parent) = self.tcx.parent_hir_node(expr.hir_id) {
+                                match parent.kind {
+                                    ExprKind::AddrOf(..) => self.bad = true,
+                                    ExprKind::Field(base, _) if base.hir_id == expr.hir_id => {
+                                        self.bad = true;
+                                    }
+                                    ExprKind::Index(base, ..) if base.hir_id == expr.hir_id => {
+                                        self.bad = true;
+                                    }
+                                    ExprKind::Unary(hir::UnOp::Deref, inner)
+                                        if inner.hir_id == expr.hir_id =>
+                                    {
+                                        self.bad = true;
+                                    }
+                                    ExprKind::Assign(target, ..) if target.hir_id == expr.hir_id => {
+                                        self.bad = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            hir::intravisit::walk_expr(self, expr);
+        }
+    }
+    let mut scan = UseScan {
+        tcx,
+        tracked: &tracked,
+        check,
+        bad: false,
+        depth: 0,
+    };
+    hir::intravisit::Visitor::visit_body(&mut scan, body);
+    if scan.bad {
+        return false;
+    }
+    // MIR scan: exactly one demonstrated transfer per sensitive parameter.
+    // The drops-elaborated body classifies by-value uses of type parameters
+    // as moves — the optimized body rewrites them as copies, losing the
+    // distinction entirely — while a copy operand surviving here is a real
+    // non-transferring read. The steal is never consumed at lowering time
+    // because nothing on this path has forced the optimized body yet.
     use rustc_middle::mir;
     let mir_steal = tcx.mir_drops_elaborated_and_const_checked(local);
     let mir_body = &*mir_steal.borrow();
@@ -7889,14 +7986,17 @@ fn affine_params_single_use(tcx: TyCtxt<'_>, id: DefId) -> bool {
     impl<'tcx> mir::visit::Visitor<'tcx> for MoveScan {
         fn visit_operand(&mut self, operand: &mir::Operand<'tcx>, _location: mir::Location) {
             match operand {
-                mir::Operand::Move(place) | mir::Operand::Copy(place)
-                    if place.local == self.target =>
-                {
+                mir::Operand::Move(place) if place.local == self.target => {
                     if !place.projection.is_empty() || self.in_closure_aggregate {
                         self.bad = true;
                     } else {
                         self.moves += 1;
                     }
+                }
+                // A copy use of a supposedly affine parameter means the
+                // value is read without transfer: the proof cannot hold.
+                mir::Operand::Copy(place) if place.local == self.target => {
+                    self.bad = true;
                 }
                 _ => {}
             }
@@ -7927,6 +8027,16 @@ fn affine_params_single_use(tcx: TyCtxt<'_>, id: DefId) -> bool {
             if closure {
                 self.in_closure_aggregate = false;
             }
+        }
+        fn visit_statement(&mut self, statement: &mir::Statement<'tcx>, location: mir::Location) {
+            // A reassignment of the parameter local drops and replaces the
+            // value: no transfer of the original can be demonstrated.
+            if let mir::StatementKind::Assign(assign) = &statement.kind {
+                if assign.0.local == self.target {
+                    self.bad = true;
+                }
+            }
+            mir::visit::Visitor::super_statement(self, statement, location);
         }
     }
     for &position in &positions {
