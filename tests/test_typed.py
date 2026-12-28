@@ -1097,6 +1097,11 @@ pub fn outer(values: &mut Vec<u32>) { direct(values) }
 fn alias<T>(n: &mut Box<Branch<T>>) -> Option<Box<Branch<T>>> { n.below.take() }
 fn escape<T>(n: &Branch<T>) -> &Option<Box<Branch<T>>> { &n.below }
 fn mutate<T>(n: &mut Branch<T>) { n.below = None; }
+fn empty<T>(edge: &Option<Box<Branch<T>>>) -> bool { edge.is_none() }
+fn temporary<T: Copy + Ord>(key: T) -> bool { empty(&add(None, key).below) }
+fn read_branch<T>(n: &Branch<T>) -> bool { empty(&n.above) }
+fn shared_cell(n: &Branch<std::cell::Cell<u32>>) -> bool { read_branch(n) }
+fn owned_string(n: &Branch<String>) -> bool { read_branch(n) }
 struct Link { key: u32, next: Option<Box<Link>> }
 fn replace(mut a: Box<Link>, mut b: Box<Link>) -> Box<Link> {
     a.next = { a = Box::new(Link {key: 13, next: None}); b.next.take() };
@@ -1112,7 +1117,7 @@ pub fn changed(x:u32) -> u32 {
         port = self.root / "branches"
         report, functions = self.translate(source, port)
         self.assertEqual({name for name, f in functions.items() if f["todo"]},
-                         {"alias", "escape", "mutate"})
+                         {"alias", "escape", "mutate", "temporary", "shared_cell", "owned_string"})
         self.assertIn("sort__u32", [i["name"] for i in report["instances"] if not i["todo"]])
         oracle = self.root / "oracle.rs"
         oracle.write_text(source.read_text() + """

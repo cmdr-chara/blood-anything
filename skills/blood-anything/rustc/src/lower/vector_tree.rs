@@ -97,6 +97,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     // can pass through the private representation. A mutable projection
     // into a temporary would discard the caller's write.
     fn binary_edge_use(&self, edge: &Expr<'tcx>, base: &Expr<'tcx>) -> bool {
+        if self.expr_local(base).is_none() {
+            return false;
+        }
         let mut parents = self.tcx.hir_parent_iter(edge.hir_id);
         let Some((_, hir::Node::Expr(parent))) = parents.next() else {
             return false;
