@@ -130,6 +130,8 @@ pub struct FmtSpec {
     pub align: u8,
     pub sign_plus: bool,
     pub zero_pad: bool,
+    pub debug_hex_upper: Option<bool>,
+    pub alternate: bool,
     pub width: Option<(bool, u16)>,
 }
 
@@ -4146,9 +4148,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 spec.fill = fill;
                 spec.sign_plus = flags & (1 << 21) != 0;
                 spec.zero_pad = flags & (1 << 24) != 0;
-                // Alternate, debug-hex and an explicit minus sign change the
-                // text in ways this lowering does not reproduce.
-                if flags & (1 << 22 | 1 << 23 | 1 << 25 | 1 << 26) != 0 {
+                spec.debug_hex_upper = match (flags >> 25) & 3 {
+                    0 => None,
+                    1 => Some(false),
+                    2 => Some(true),
+                    _ => return None,
+                };
+                spec.alternate = flags & (1 << 23) != 0;
+                // Alternate Debug for records can insert newlines and
+                // indentation. Only integer debug-hex has a modeled prefix.
+                if flags & (1 << 22) != 0 || (spec.alternate && spec.debug_hex_upper.is_none()) {
                     return None;
                 }
                 spec.align = ((flags >> 29) & 3) as u8;
@@ -4710,6 +4719,55 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Ok(format!("{helper}(mut {buf}, {value}, {marker:?})"))
     }
 
+    // The pinned core formatters read only the stored error kind. The
+    // parser's Option shortcut discards that kind, so this path requires
+    // an actual error value, with every variant represented in Blood.
+    fn fmt_parse_error_arms(&self, ty: Ty<'tcx>, ctor: FmtCtor) -> Option<String> {
+        let ty::Adt(def, args) = *ty.kind() else {
+            return None;
+        };
+        let tcx = self.tcx;
+        if def.did().krate != tcx.get_diagnostic_item(sym::Debug)?.krate || !def.is_struct() {
+            return None;
+        }
+        let messages: &[(&str, &str)] = match tcx.def_path_str(def.did()).as_str() {
+            "std::num::ParseIntError" | "core::num::ParseIntError" => &[
+                ("Empty", "cannot parse integer from empty string"),
+                ("InvalidDigit", "invalid digit found in string"),
+                ("PosOverflow", "number too large to fit in target type"),
+                ("NegOverflow", "number too small to fit in target type"),
+                ("Zero", "number would be zero for non-zero type"),
+                ("NotAPowerOfTwo", "number is not a power of two"),
+            ],
+            "std::num::ParseFloatError" | "core::num::ParseFloatError" => &[
+                ("Empty", "cannot parse float from empty string"),
+                ("Invalid", "invalid float literal"),
+            ],
+            _ => return None,
+        };
+        let [field] = def.non_enum_variant().fields.raw.as_slice() else {
+            return None;
+        };
+        let kind = field.ty(tcx, args).skip_normalization().ty_adt_def()?;
+        if field.name.as_str() != "kind" || !kind.is_enum() || kind.variants().len() != messages.len() {
+            return None;
+        }
+        let mut arms = Vec::new();
+        for variant in kind.variants() {
+            if !variant.fields.is_empty() {
+                return None;
+            }
+            let (name, text) = messages.iter().find(|(name, _)| *name == variant.name.as_str())?;
+            let message = match ctor {
+                FmtCtor::Display => text.to_string(),
+                FmtCtor::Debug => format!("{} {{ kind: {name} }}", tcx.item_name(def.did())),
+                _ => return None,
+            };
+            arms.push(format!(".{name} => \"{message}\""));
+        }
+        Some(arms.join(", "))
+    }
+
     fn fmt_push_typed(
         &mut self,
         buf: &str,
@@ -4740,6 +4798,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Ok(());
         }
         let radix = match ctor {
+            FmtCtor::Debug => {
+                let hex = spec.and_then(|s| s.debug_hex_upper);
+                if hex.is_some() && radix_bits(ty, &value).is_none() {
+                    return Err("fmt debug hex type".into());
+                }
+                hex.map(|upper| (16, upper))
+            }
             FmtCtor::Binary => Some((2, false)),
             FmtCtor::Octal => Some((8, false)),
             FmtCtor::LowerHex => Some((16, false)),
@@ -4767,7 +4832,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             };
             self.program.types.fmt_radix_used.set(true);
             if let Some(spec) = spec {
-                let width = self.fmt_width(spec, ctors, bound)?;
+                let mut width = self.fmt_width(spec, ctors, bound)?;
+                // The lower-case prefix precedes padding even for upper hex.
+                // The minimum field width includes both prefix characters.
+                if spec.alternate {
+                    lines.push(format!("{buf}.push(\"0x\")"));
+                    width = format!("(if {width} > 2u64 {{ {width} - 2u64 }} else {{ 0u64 }})");
+                }
                 let digits =
                     self.unique_local(format!("baFmtDigits{}", arg.hir_id.local_id.as_u32()));
                 lines.push(format!("let {digits} = \"\".clone()"));
@@ -4799,6 +4870,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let debug = ctor == FmtCtor::Debug;
         if let Some(spec) = spec {
             return self.fmt_push_spec(buf, ty, value, arg, spec, debug, ctors, bound, lines);
+        }
+        if let Some(arms) = self.fmt_parse_error_arms(ty, ctor) {
+            lines.push(format!("{buf}.push(match ({value}).kind {{ {arms} }})"));
+            return Ok(());
         }
         if ctor == FmtCtor::Display {
             if ty.ty_adt_def().is_some_and(|def| crate::types::is_io_error(self.tcx, def.did())) {
@@ -5256,6 +5331,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         // type is the concrete one, whose implementation the dynamic
         // dispatch selects anyway.
         let ty = self.check.expr_ty(arg).peel_refs();
+        if let Some(arms) = self.fmt_parse_error_arms(ty, FmtCtor::Debug) {
+            let value = self.expr(arg)?;
+            lines.push(format!("{buf}.push(match ({value}).kind {{ {arms} }})"));
+            return Ok(());
+        }
         if matches!(ty.kind(), ty::Param(_) | ty::Alias(..) | ty::Float(_))
             || self.unix_debug_path(ty)
             || self.program.types.slice_iter_element(ty).is_some()
@@ -5403,6 +5483,26 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     let key = self.call_key(target, args)?;
                     let value = self.expr(arg)?;
                     let text = self.fmt_debug_call(key, value)?;
+                    lines.push(format!("{buf}.push({text})"));
+                    return Ok(());
+                }
+                // A reference coerced to &dyn Debug still dispatches to the
+                // concrete field implementation. Resolve only that unsizing,
+                // not a user-defined dereference or an existing trait object.
+                if let Some(principal) = crate::types::dynamic(self.check.expr_ty_adjusted(arg))
+                    && self.tcx.is_diagnostic_item(sym::Debug, principal)
+                    && self.check.expr_ty(arg).is_ref()
+                    && self.check.expr_adjustments(arg).iter().all(|adj| {
+                        matches!(
+                            adj.kind,
+                            Adjust::Deref(DerefAdjustKind::Builtin)
+                                | Adjust::Borrow(ty::adjustment::AutoBorrow::Ref(..))
+                                | Adjust::Pointer(ty::adjustment::PointerCoercion::Unsize)
+                        )
+                    })
+                {
+                    let value = self.expr(arg)?;
+                    let text = self.fmt_debug_invoke(ty, value)?;
                     lines.push(format!("{buf}.push({text})"));
                     return Ok(());
                 }
@@ -5608,6 +5708,10 @@ let {pair} = {value}[{at}].clone()
                 return Ok(());
             }
             ty::Adt(..) => {
+                if let Some(arms) = self.fmt_parse_error_arms(ty, FmtCtor::Debug) {
+                    lines.push(format!("{buf}.push(match ({value}).kind {{ {arms} }})"));
+                    return Ok(());
+                }
                 if self.fmt_debug_push_derived_struct(buf, ty, value.clone(), lines)? {
                     return Ok(());
                 }

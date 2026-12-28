@@ -263,6 +263,77 @@ def installed():
 
 @unittest.skipUnless(installed(), "requires rustc and Blood")
 class FormatDebugText(unittest.TestCase):
+    def test_numeric_parse_errors_keep_the_original_kind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            port = root / "port"
+            source = root / "lib.rs"
+            source.write_text(r'''
+#[derive(Debug)]
+pub enum Failure {
+    Int(std::num::ParseIntError),
+    Float(std::num::ParseFloatError),
+}
+#[derive(Debug)]
+pub enum Wrapped {
+    Error(Failure),
+}
+pub fn explain(error: &Failure) -> String {
+    match error {
+        Failure::Int(e) => format!("{e}: {e:?}"),
+        Failure::Float(e) => format!("{e}: {e:?}"),
+    }
+}
+pub fn caller(error: &Failure) -> String { explain(error) }
+pub fn outer(error: &Failure) -> String { caller(error) }
+''')
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            self.assertFalse([f["name"] for f in report["functions"] if f["todo"]])
+            runner = root / "main.rs"
+            runner.write_text(source.read_text() + r'''
+fn main() {
+    for error in [
+        Failure::Int("".parse::<u8>().unwrap_err()),
+        Failure::Int("z".parse::<u8>().unwrap_err()),
+        Failure::Int("256".parse::<u8>().unwrap_err()),
+        Failure::Int("-129".parse::<i8>().unwrap_err()),
+        Failure::Int("0".parse::<std::num::NonZeroU8>().unwrap_err()),
+        Failure::Float("".parse::<f64>().unwrap_err()),
+        Failure::Float("z".parse::<f32>().unwrap_err()),
+    ] {
+        let text = outer(&error);
+        let debug = format!("{error:?}");
+        println!("{text}|{debug}|{:?}", Wrapped::Error(error));
+    }
+}
+''')
+            subprocess.run(["rustc", runner, "-o", root / "runner"], check=True)
+            expected = subprocess.check_output([root / "runner"], text=True).splitlines()
+            cases = [("Int", kind) for kind in ("Empty", "InvalidDigit", "PosOverflow", "NegOverflow", "Zero")]
+            cases.extend([("Float", "Empty"), ("Float", "Invalid")])
+            tests = ["namespace baport"]
+            for (variant, kind), line in zip(cases, expected, strict=True):
+                message, debug, wrapped = map(blood_string, line.split("|"))
+                error = f"Ext_std__num__Parse{variant}Error {{ kind: .{kind} }}"
+                tests.append(f'test "{variant} {kind}" {{')
+                tests.append(f"    let e = Failure.{variant} {{ field0: {error} }}")
+                for function in ("explain", "caller", "outer"):
+                    tests.append(f"    assert {function}(e) == {message}")
+                tests.append(f"    assert Failure_fmt_debug(e) == {debug}")
+                tests.append("    let w = Wrapped.Error { field0: e }")
+                tests.append(f"    assert Wrapped_fmt_debug(w) == {wrapped}")
+                tests.append(f"    assert Wrapped_fmt_debug(w) == {wrapped}")
+                tests.append("}")
+            (port / "failure_test.blood").write_text("\n".join(tests) + "\n")
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            subprocess.run(["blood", "check", "--db", root / "check.db"], cwd=port, env=env, check=True)
+            output = subprocess.check_output(
+                ["blood", "test", "--engine", "native", "--db", root / "native.db"],
+                cwd=port, env=env, text=True,
+            )
+            self.assertIn("listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0", output)
+
     def test_borrowed_tuple_fields_with_struct_debug_bounds(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
