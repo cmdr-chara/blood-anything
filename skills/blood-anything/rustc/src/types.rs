@@ -794,7 +794,7 @@ fn trait_has_impl_collision(tcx: TyCtxt<'_>, tr: DefId) -> bool {
 // competing or overriding impl for the covered types, so each call selects
 // the provided body. Anything else — no impl, several impls, a concrete or
 // partially concrete implementor — leaves the dispatch genuinely open.
-pub fn unique_blanket_dispatch(tcx: TyCtxt<'_>, tr: DefId) -> bool {
+pub fn unique_blanket_dispatch(tcx: TyCtxt<'_>, tr: DefId, method: DefId) -> bool {
     let mut impls = tcx.all_impls(tr);
     let Some(imp) = impls.next() else {
         return false;
@@ -803,7 +803,17 @@ pub fn unique_blanket_dispatch(tcx: TyCtxt<'_>, tr: DefId) -> bool {
         return false;
     }
     let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
-    matches!(self_ty.kind(), ty::Param(_))
+    if !matches!(self_ty.kind(), ty::Param(_)) {
+        return false;
+    }
+    // A single blanket over a bare parameter makes the coherence overlap
+    // check reject every competing impl for covered types, but the blanket
+    // itself may still override the method. Dispatch would then select the
+    // overriding body, so the provided default is unique only when the
+    // blanket leaves the method to the trait. When it does, rustc resolution
+    // on any covered receiver necessarily selects the trait default body:
+    // there is no other candidate in the graph.
+    !tcx.impl_item_implementor_ids(imp).contains_key(&method)
 }
 
 // Blood accepts one implementation of a trait per type, so a parameter bound
