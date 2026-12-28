@@ -1,4 +1,4 @@
-"""Debug output of ordered map cursors reflects their remaining sequence."""
+"""Debug output of map and vector cursors reflects their remaining sequence."""
 import json
 import os
 from pathlib import Path
@@ -24,6 +24,18 @@ pub struct OuterValues<'a> { pub iter: std::collections::btree_map::Values<'a, S
 pub struct OuterIntoIter { pub iter: std::collections::btree_map::IntoIter<String, u32> }
 #[derive(Debug)]
 pub struct OuterIntoValues { pub iter: std::collections::btree_map::IntoValues<String, u32> }
+
+#[derive(Debug)]
+pub struct Groups<T> { pub buffer: Vec<std::vec::IntoIter<T>> }
+
+pub fn show<T: std::fmt::Debug>(groups: &Groups<T>) -> String {
+    format!("{groups:?}")
+}
+pub fn direct(groups: &Groups<u32>) -> String { show(groups) }
+pub fn indirect(groups: &Groups<u32>) -> String { direct(groups) }
+pub fn cursor(items: &std::vec::IntoIter<u32>) -> String {
+    format!("{items:?}")
+}
 
 fn input() -> BTreeMap<String, u32> {
     let mut map = BTreeMap::new();
@@ -93,6 +105,11 @@ fn main() {
     println!("{}", sample::debug_values());
     println!("{}", sample::debug_into_iter());
     println!("{}", sample::debug_into_values());
+    let mut first = vec![99u32, 3, 5].into_iter();
+    first.next();
+    println!("{}", sample::cursor(&first));
+    let groups = sample::Groups { buffer: vec![first, vec![].into_iter(), vec![7].into_iter()] };
+    println!("{}", sample::indirect(&groups));
 }
 '''
 
@@ -135,7 +152,7 @@ class OrderedCursorDebug(unittest.TestCase):
                 check=True, capture_output=True,
             )
             oracle = subprocess.check_output([root / "runner"], text=True).splitlines()
-            self.assertEqual(len(oracle), 5)
+            self.assertEqual(len(oracle), 7)
             quoted = [json.dumps(line, ensure_ascii=False) for line in oracle]
             behavior = f'''namespace baport
 test "ordered cursor debug oracle" {{
@@ -144,6 +161,13 @@ test "ordered cursor debug oracle" {{
     assert debug_values() == {quoted[2]}
     assert debug_into_iter() == {quoted[3]}
     assert debug_into_values() == {quoted[4]}
+    let remaining: Vec<u32> = [3, 5]
+    assert cursor(remaining) == {quoted[5]}
+    let groups = Groups<u32> {{ buffer: [[3, 5], [], [7]] }}
+    assert show<u32>(groups) == {quoted[6]}
+    assert show__u32(groups) == {quoted[6]}
+    assert direct(groups) == {quoted[6]}
+    assert indirect(groups) == {quoted[6]}
     let direct = OuterIter {{ iter: BaSeqCursor<(str, u32)> {{ items: [("x", 7)] }} }}
     assert OuterIter__a__fmt_debug(direct) == "OuterIter {{ iter: [(\\"x\\", 7)] }}"
     let keys = OuterKeys {{ iter: BaSeqCursor<str> {{ items: ["k"] }} }}
@@ -165,7 +189,7 @@ test "ordered cursor debug oracle" {{
                 cwd=port, env=env, text=True, capture_output=True,
             )
             self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
-            self.assertIn("executed=1 passed=1", tested.stdout)
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", tested.stdout)
 
 
 if __name__ == "__main__":

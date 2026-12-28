@@ -4896,6 +4896,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             ty::Adt(..) if debug => {
                 if self.fmt_debug_sequence_element(ty).is_some()
+                    || self.program.types.vec_into_iter(ty)
                     || self.unix_debug_path(ty)
                     || self.program.types.slice_iter_element(ty).is_some()
                     || self.program.types.integer_range(ty)
@@ -5172,6 +5173,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         // implementation below and pass the indexed place directly, even
         // when the record contains an iterator with an observable Clone.
         let by_view = matches!(element.kind(), ty::Param(_) | ty::Alias(..))
+            || self.program.types.vec_into_iter(element)
             || matches!(element.kind(), ty::Adt(def, _) if def.is_struct() && def.did().is_local());
         if !by_view
             && (!element.is_freeze(self.tcx, env)
@@ -5226,6 +5228,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             && !matches!(ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
             && !self.program.types.tree_map(ty)
             && !self.program.types.integer_range(ty)
+            && !self.program.types.vec_into_iter(ty)
             && self.program.types.sequence_cursor_item(ty).is_none()
             && self.fmt_debug_sequence_element(ty).is_none()
         {
@@ -5263,6 +5266,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             return self.fmt_debug_push_typed(buf, ty, text, lines);
         }
         if self.program.types.tree_map(ty)
+            || self.program.types.vec_into_iter(ty)
             || self.program.types.sequence_cursor_item(ty).is_some()
             || self.fmt_debug_sequence_element(ty).is_some()
         {
@@ -5483,6 +5487,15 @@ let {pair} = {value}[{at}].clone()
                 key_lines.join("\n"),
                 value_lines.join("\n")
             ));
+            return Ok(());
+        }
+        // The vector cursor stores only unconsumed elements. Format these
+        // through indexed reads, including when the cursor itself is borrowed
+        // from another sequence. Debug must not advance or clone the cursor.
+        if let Some(item) = self.program.types.vec_into_iter_item(ty) {
+            lines.push(format!("{buf}.push(\"IntoIter(\")"));
+            self.fmt_debug_push_sequence(buf, item, value, lines)?;
+            lines.push(format!("{buf}.push(\")\")"));
             return Ok(());
         }
         if let Some(item) = self.program.types.sequence_cursor_item(ty) {
