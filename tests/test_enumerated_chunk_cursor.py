@@ -136,6 +136,39 @@ pub fn scan<P: Pix<Sub = u8>>(store: &Store<P>, out: &mut Vec<(u32, u32, u8)>) {
 pub fn scan_u8(store: &Store<u8>, out: &mut Vec<(u32, u32, u8)>) {
     scan(store, out)
 }
+pub fn filtered<P: Pix<Sub = u8>>(store: &Store<P>, threshold: u8) -> Vec<(u32, u32, u8)> {
+    store.enumerate()
+        .filter(|&(_, _, p)| p.first() >= threshold)
+        .map(|(x, y, p)| (x, y, p.first()))
+        .collect()
+}
+pub fn filtered_u8(store: &Store<u8>, threshold: u8) -> Vec<(u32, u32, u8)> {
+    filtered(store, threshold)
+}
+pub fn filtered_effect<P: Pix<Sub = u8>>(store: &Store<P>, log: &mut Vec<u8>) -> Vec<(u32, u32, u8)> {
+    store.enumerate()
+        .filter(|&(_, _, p)| {
+            log.push(1);
+            p.first() != 0
+        })
+        .map(|(x, y, p)| (x, y, p.first()))
+        .collect()
+}
+pub fn filtered_effect_u8(store: &Store<u8>, log: &mut Vec<u8>) -> Vec<(u32, u32, u8)> {
+    filtered_effect(store, log)
+}
+pub fn filtered_panic<P: Pix<Sub = u8>>(store: &Store<P>) -> Vec<(u32, u32, u8)> {
+    store.enumerate()
+        .filter(|&(_, _, p)| if p.first() == 9 { panic!("pred") } else { true })
+        .map(|(x, y, p)| if p.first() == 8 { panic!("map") } else { (x, y, p.first()) })
+        .collect()
+}
+pub fn filtered_swap(store: &Store<u8>, threshold: u8) -> Vec<(u32, u32, u8)> {
+    store.enumerate_swap()
+        .filter(|&(_, _, p)| p.first() >= threshold)
+        .map(|(x, y, p)| (x, y, p.first()))
+        .collect()
+}
 pub fn scan_swap(store: &Store<u8>, out: &mut Vec<(u32, u32, u8)>) {
     for (x, y, pixel) in store.enumerate_swap() {
         out.push((x, y, pixel.first()));
@@ -187,6 +220,44 @@ fn print_pair_case(case: usize, width: u32, height: u32, data: &[u8]) {
     println!("    scan<Pair>(pair_input{case}, mut pair_out{case})");
     print_out(&format!("pair_out{case}"), &store);
 }
+
+fn print_vec(label: &str, values: &[(u32, u32, u8)]) {
+    println!("    assert {label}.len() == {}u64", values.len());
+    for (index, (x, y, value)) in values.iter().enumerate() {
+        println!("    assert {label}[{index}] == ({x}u32, {y}u32, {value}u8)");
+    }
+}
+fn print_filtered_case(case: usize, width: u32, height: u32, threshold: u8, data: &[u8]) {
+    let store: Store<u8> = Store { data: data.to_vec(), width, height };
+    let expected = app::filtered(&store, threshold);
+    println!("    let filter_input{case} = Ext_dep__Store<u8, u8> {{ data: [{}], width: {width}u32, height: {height}u32 }}", blood_vec(data));
+    println!("    let filter_direct{case} = filtered<u8>(filter_input{case}, {threshold}u8)");
+    print_vec(&format!("filter_direct{case}"), &expected);
+    println!("    let filter_instance{case} = filtered__u8(filter_input{case}, {threshold}u8)");
+    print_vec(&format!("filter_instance{case}"), &expected);
+    println!("    let filter_caller{case} = filtered_u8(filter_input{case}, {threshold}u8)");
+    print_vec(&format!("filter_caller{case}"), &expected);
+}
+fn print_effect_case(case: usize, width: u32, height: u32, data: &[u8]) {
+    let store: Store<u8> = Store { data: data.to_vec(), width, height };
+    let mut rust_log = Vec::new();
+    let expected = app::filtered_effect(&store, &mut rust_log);
+    println!("    let effect_input{case} = Ext_dep__Store<u8, u8> {{ data: [{}], width: {width}u32, height: {height}u32 }}", blood_vec(data));
+    for flavor in ["direct", "instance", "caller"] {
+        println!("    let {flavor}_log{case}: Vec<u8> = []");
+        let call = match flavor {
+            "direct" => "filtered_effect<u8>",
+            "instance" => "filtered_effect__u8",
+            _ => "filtered_effect_u8",
+        };
+        println!("    let {flavor}_out{case} = {call}(effect_input{case}, mut {flavor}_log{case})");
+        print_vec(&format!("{flavor}_out{case}"), &expected);
+        println!("    assert {flavor}_log{case}.len() == {}u64", rust_log.len());
+        for (index, value) in rust_log.iter().enumerate() {
+            println!("    assert {flavor}_log{case}[{index}] == {value}u8");
+        }
+    }
+}
 fn main() {
     println!("namespace baport");
     println!("test \u{22}enumerated chunk cursor coordinates\u{22} {{");
@@ -206,7 +277,24 @@ fn main() {
     ] {
         print_pair_case(case, width, height, data);
     }
+    for (case, width, height, threshold, data) in [
+        (0usize, 2u32, 2u32, 6u8, &[5u8, 6, 7, 8, 9][..]),
+        (1, 0, 3, 5u8, &[4u8, 5][..]),
+        (2, 3, 2, 8u8, &[8u8, 7, 9, 2, 10, 1][..]),
+        (3, 1, 4, 10u8, &[3u8, 1, 4, 1][..]),
+    ] {
+        print_filtered_case(case, width, height, threshold, data);
+    }
+    print_effect_case(0, 2, 2, &[0u8, 3, 0, 4, 5]);
+    print_effect_case(1, 0, 2, &[7u8, 8]);
     println!("}}");
+
+    for data in [vec![1u8, 9], vec![1u8, 8]] {
+        let store: Store<u8> = Store { data, width: 1, height: 2 };
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            app::filtered_panic(&store)
+        })).is_err());
+    }
 
     let mut out = Vec::new();
     let store: Store<Pair> = Store { data: vec![1u8, 2, 99, 4], width: 1, height: 2 };
@@ -281,12 +369,22 @@ dep = { path = "../dep" }
             functions = {item["name"]: item for item in report["functions"]}
             self.assertIsNone(functions["scan"]["todo"])
             self.assertIsNone(functions["scan_u8"]["todo"])
+            self.assertIsNone(functions["filtered"]["todo"])
+            self.assertIsNone(functions["filtered_u8"]["todo"])
+            self.assertIsNone(functions["filtered_effect"]["todo"])
+            self.assertIsNone(functions["filtered_effect_u8"]["todo"])
+            self.assertIsNone(functions["filtered_panic"]["todo"])
+            self.assertIsNotNone(functions["filtered_swap"]["todo"])
             self.assertIsNotNone(functions["scan_swap"]["todo"])
             self.assertIsNotNone(functions["scan_double"]["todo"])
             self.assertIsNotNone(functions["scan_write_width"]["todo"])
             instances = {item["name"]: item for item in report["instances"]}
             self.assertIn("scan__u8", instances)
             self.assertIsNone(instances["scan__u8"]["todo"])
+            self.assertIn("filtered__u8", instances)
+            self.assertIsNone(instances["filtered__u8"]["todo"])
+            self.assertIn("filtered_effect__u8", instances)
+            self.assertIsNone(instances["filtered_effect__u8"]["todo"])
             generated = (port / "port.blood").read_text()
             self.assertIn("let baGridX: u32 = 0u32", generated)
             self.assertIn("BaTrait_dep_Pix.read<P>(baChunk)", generated)
@@ -329,6 +427,26 @@ test "conversion panic before second body" {
             panic_output = trapped.stdout + trapped.stderr
             self.assertNotEqual(trapped.returncode, 0, panic_output)
             self.assertIn("blood trap:", panic_output)
+
+            for name, data in [
+                ("predicate panic after conversion", "[1u8, 9u8]"),
+                ("mapper panic after successful predicate", "[1u8, 8u8]"),
+            ]:
+                body = (
+                    'namespace baport\n'
+                    + f'test "{name}" {{\n'
+                    + f'    let input = Ext_dep__Store<u8, u8> {{ data: {data}, width: 1u32, height: 2u32 }}\n'
+                    + '    let _ = filtered_panic<u8>(input)\n'
+                    + '}\n'
+                )
+                (port / "callback_panic_test.blood").write_text(body)
+                trapped = subprocess.run(
+                    ["blood", "test", "callback_panic_test.blood", "--engine", "native", "--db", root / ("cb" + str(len(name)) + ".db")],
+                    cwd=port, env=env, capture_output=True, text=True,
+                )
+                callback_output = trapped.stdout + trapped.stderr
+                self.assertNotEqual(trapped.returncode, 0, (name, callback_output))
+                self.assertIn("blood trap:", callback_output)
 
 
 if __name__ == "__main__":

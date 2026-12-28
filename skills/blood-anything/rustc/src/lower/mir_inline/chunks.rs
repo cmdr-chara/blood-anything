@@ -932,6 +932,34 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         name
     }
 
+
+    pub(in crate::lower) fn enumerated_chunk_candidate(&self, source: &'tcx Expr<'tcx>) -> bool {
+        if !matches!(source.kind, E::MethodCall(..)) {
+            return false;
+        }
+        let ty::Adt(def, args) = self.check.expr_ty(source).kind() else {
+            return false;
+        };
+        if !def.is_struct() || def.did().is_local() || def.non_enum_variant().fields.len() != 4 {
+            return false;
+        }
+        let mut cursors = 0;
+        let mut scalars = 0;
+        for field in &def.non_enum_variant().fields {
+            let field_ty = field.ty(self.tcx, args).skip_normalization();
+            if matches!(field_ty.kind(), ty::Adt(cursor, _)
+                if cursor.is_struct()
+                    && !cursor.did().is_local()
+                    && cursor.non_enum_variant().fields.len() == 1)
+            {
+                cursors += 1;
+            } else if field_ty.is_integral() && !wide_int(field_ty) {
+                scalars += 1;
+            }
+        }
+        cursors == 1 && scalars == 3
+    }
+
     pub(in crate::lower) fn mapped_chunks(
         &mut self,
         source: &'tcx Expr<'tcx>,
