@@ -13623,36 +13623,18 @@ let {pair} = {value}[{at}].clone()
             if !in_btree_entry {
                 return Ok(None);
             }
-            // At most one simple binding inside the variant payload.
-            let mut binding = None;
-            let mut nested = false;
-            struct PatScan<'x> {
-                binding: Option<hir::HirId>,
-                nested: bool,
-                _life: std::marker::PhantomData<&'x ()>,
-            }
-            impl<'tcx> intravisit::Visitor<'tcx> for PatScan<'_> {
-                fn visit_pat(&mut self, pat: &'tcx hir::Pat<'tcx>) {
-                    match pat.kind {
-                        hir::PatKind::Binding(_, hir_id, _, _) => {
-                            if self.binding.is_some() {
-                                self.nested = true;
-                            } else {
-                                self.binding = Some(hir_id);
-                            }
-                        }
-                        hir::PatKind::Wild | hir::PatKind::Struct(_, [], _) => {}
-                        _ => intravisit::walk_pat(self, pat),
-                    }
-                }
-            }
-            let mut scan = PatScan { binding: None, nested: false, _life: std::marker::PhantomData };
-            intravisit::walk_pat(&mut scan, arm.pat);
-            binding = scan.binding;
-            nested = nested || scan.nested;
-            if nested {
+            // The payload is exactly the variant's single field: either a
+            // plain binding or a wildcard. Anything nested disqualifies the
+            // arm, since the write-through coordinates only track the whole
+            // entry value.
+            let hir::PatKind::TupleStruct(_, [payload], _) = arm.pat.kind else {
                 return Ok(None);
-            }
+            };
+            let binding = match payload.kind {
+                hir::PatKind::Binding(_, hir_id, _, _) => Some(hir_id),
+                hir::PatKind::Wild => None,
+                _ => return Ok(None),
+            };
             let slot = if variant_name.as_str() == "Occupied" {
                 &mut occupied_arm
             } else if variant_name.as_str() == "Vacant" {

@@ -119,6 +119,46 @@ pub fn escapes() -> u32 {
     0
 }
 
+pub fn used_result() -> u32 {
+    let mut map: BTreeMap<String, u32> = BTreeMap::new();
+    map.insert("x".to_string(), 5u32);
+    let old = match map.entry("x".to_string()) {
+        Entry::Vacant(e) => {
+            e.insert(1);
+            0
+        }
+        Entry::Occupied(mut e) => e.insert(9),
+    };
+    old
+}
+
+pub struct DropVal(pub u32);
+impl Drop for DropVal {
+    fn drop(&mut self) {}
+}
+
+pub fn drop_observable() -> u32 {
+    let mut map: BTreeMap<String, DropVal> = BTreeMap::new();
+    map.insert("x".to_string(), DropVal(5));
+    match map.entry("x".to_string()) {
+        Entry::Vacant(e) => {
+            e.insert(DropVal(1));
+        }
+        Entry::Occupied(mut e) => {
+            e.insert(DropVal(9));
+        }
+    }
+    map.values().map(|v| v.0).sum()
+}
+
+pub fn chain_or_insert(pairs: &[(String, u32)]) -> u32 {
+    let mut map: BTreeMap<String, u32> = BTreeMap::new();
+    for (k, v) in pairs {
+        map.entry(k.clone()).or_insert(*v);
+    }
+    map.len() as u32 * 100 + map.values().sum::<u32>()
+}
+
 pub fn borrow_out() -> u32 {
     let mut map: BTreeMap<String, u32> = BTreeMap::new();
     match map.entry("x".to_string()) {
@@ -138,12 +178,13 @@ MAIN = r'''
 fn main() {
     let p = vec![("a".to_string(), 1u32), ("b".to_string(), 2), ("a".to_string(), 3)];
     println!(
-        "{} {} {} {} {}",
+        "{} {} {} {} {} {}",
         entprobe::build(&p),
         entprobe::bump(&p),
         entprobe::inverted(&p),
         entprobe::twice(),
-        entprobe::sorted_keys()
+        entprobe::sorted_keys(),
+        entprobe::chain_or_insert(&p)
     );
 }
 '''
@@ -170,7 +211,7 @@ class BtreeEntryImmediate(unittest.TestCase):
             oracle = subprocess.check_output(
                 ["cargo", f"+{TOOLCHAIN}", "run", "--quiet"], cwd=crate, text=True
             ).split()
-            self.assertEqual(oracle, ["201", "1005", "32", "7", "263"])
+            self.assertEqual(oracle, ["201", "1005", "32", "7", "263", "203"])
 
             port = root / "port"
             translated = subprocess.run(
@@ -179,12 +220,17 @@ class BtreeEntryImmediate(unittest.TestCase):
             self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
             report = json.loads((port / "translation.json").read_text())
             functions = {f["name"]: f for f in report["functions"]}
-            for name in ["build", "bump", "inverted", "twice", "sorted_keys"]:
+            for name in ["build", "bump", "inverted", "twice", "sorted_keys", "chain_or_insert"]:
                 self.assertIsNone(functions[name]["todo"], f"{name}: {functions[name]['todo']}")
             # Negative shapes stay blocked: an escaping entry value and a
             # method returning a live borrow have no sound write-through.
             self.assertIsNotNone(functions["escapes"]["todo"])
             self.assertIsNotNone(functions["borrow_out"]["todo"])
+            # A used occupied-insert result (the owned old value escapes) and
+            # a replaced value with a handwritten destructor both observe the
+            # drop the emission cannot reproduce.
+            self.assertIsNotNone(functions["used_result"]["todo"])
+            self.assertIsNotNone(functions["drop_observable"]["todo"])
 
             pairs = '[("a", 1u32), ("b", 2u32), ("a", 3u32)]'
             (port / "entry_test.blood").write_text(
@@ -198,6 +244,8 @@ class BtreeEntryImmediate(unittest.TestCase):
                 "    assert inverted(r) == 32u32\n"
                 "    assert twice() == 7u32\n"
                 "    assert sorted_keys() == 263u32\n"
+                f"    let c: [(str, u32)] = {pairs}\n"
+                "    assert chain_or_insert(c) == 203u32\n"
                 "}\n"
             )
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")

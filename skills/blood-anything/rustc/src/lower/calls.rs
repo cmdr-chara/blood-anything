@@ -12232,6 +12232,45 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        // `map.entry(k).or_insert(v)` / `or_insert_with(f)` consumed with the
+        // resulting borrow dropped: the chain dissolves into the same probe
+        // as the match form. `or_insert` evaluates its default eagerly after
+        // the probe exactly like Rust; `or_insert_with` runs the closure
+        // only in the vacant branch. Any use of the borrow result fails to
+        // lower downstream, so dropping it — a no-op in Rust — is the only
+        // reachable behavior.
+        if let Some(method_id) = self.check.type_dependent_def_id(e.hir_id) {
+            let method_name = self.tcx.item_name(method_id);
+            if matches!(method_name.as_str(), "or_insert")
+                && matches!(self.tcx.crate_name(method_id.krate).as_str(), "std" | "alloc")
+                && self.tcx.trait_of_assoc(method_id).is_none()
+                && let E::MethodCall(entry_seg, map_receiver, [key_expr], _) = receiver.kind
+                && entry_seg.ident.as_str() == "entry"
+                && self
+                    .check
+                    .type_dependent_def_id(receiver.hir_id)
+                    .is_some_and(|entry_id| {
+                        matches!(self.tcx.crate_name(entry_id.krate).as_str(), "std" | "alloc")
+                            && self.tcx.trait_of_assoc(entry_id).is_none()
+                    })
+            {
+                let map_ty = self.check.expr_ty(map_receiver).peel_refs();
+                if let Some((key_ty, value_ty)) = self.program.types.tree_map_parts(map_ty)
+                    && self.blood_ordered(key_ty)
+                    && !wide_int(key_ty)
+                    && self.program.types.snapshot_cloneable_data(key_ty)
+                    // An occupied probe drops the evaluated default: sound
+                    // only when no handwritten destructor observes it.
+                    && !self.program.types.handwritten_drop_in_tree(
+                        value_ty,
+                        0,
+                        &mut std::collections::HashSet::new(),
+                    )
+                {
+                    return self.or_insert_chain(e, map_receiver, key_expr, args, method_name.as_str());
+                }
+            }
+        }
         // Methods on an entry binding of a proven `match map.entry(k)` write
         // through the probed coordinates. Only the mutations whose semantics
         // are exactly array edits are accepted, and only when the result —
@@ -12247,6 +12286,52 @@ impl<'tcx> Lower<'_, 'tcx> {
             let name = self.tcx.item_name(method_id);
             if !matches!(self.tcx.crate_name(method_id.krate).as_str(), "std" | "alloc") {
                 return Err("entry method owner".into());
+            }
+            // Both insert forms hand a value back: Vacant a borrow into the
+            // map, Occupied the replaced owned value. Emitting nothing for
+            // that result is only sound when the caller actually drops it —
+            // dropping a borrow is a no-op, and dropping the owned value is
+            // inert only when its type has no drop glue. The proof of
+            // disuse is syntactic and conservative: the call must sit in
+            // statement position, possibly through tail expressions of
+            // blocks that are themselves statements.
+            {
+                // Walk up through enclosing block tail positions: the result
+                // is unused exactly when the chain ends at a statement.
+                let mut unused = false;
+                let mut probe = e.hir_id;
+                for _ in 0..16 {
+                    let Some((_, node)) = self.tcx.hir_parent_iter(probe).next() else {
+                        break;
+                    };
+                    match node {
+                        hir::Node::Stmt(_) => {
+                            unused = true;
+                            break;
+                        }
+                        hir::Node::Expr(parent)
+                            if matches!(parent.kind, hir::ExprKind::Block(..)) =>
+                        {
+                            probe = parent.hir_id;
+                        }
+                        _ => break,
+                    }
+                }
+                // A dropped borrow is a no-op for any type; the owned old
+                // value an occupied insert returns instead drops its
+                // contents, which is observable whenever a handwritten
+                // destructor exists anywhere in the tree.
+                let inert = !occupied
+                    || args.first().is_none_or(|value| {
+                        !self.program.types.handwritten_drop_in_tree(
+                            self.check.expr_ty(value),
+                            0,
+                            &mut std::collections::HashSet::new(),
+                        )
+                    });
+                if !unused || !inert {
+                    return Err("entry insert result must be dropped with an inert value".into());
+                }
             }
             let suffix = e.hir_id.local_id.as_u32();
             match (name.as_str(), occupied) {
@@ -12270,18 +12355,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ]));
                 }
                 ("insert", true) => {
-                    // Occupied: replacing the pair keeps the key ordering
-                    // invariant, and the dropped old-value borrow is a no-op.
+                    // Occupied: replacement keeps the pair's stored key —
+                    // the probe key is merely equality-equivalent — so the
+                    // edit removes the old pair and reinserts its original
+                    // key with the new value, exactly like the std method.
                     let [value] = args else {
                         return Err("entry insert arguments".into());
                     };
                     let vty = self.check.expr_ty(value);
                     let vlocal = self.unique_local(format!("baEntryValue{suffix}"));
+                    let pair = self.unique_local(format!("baEntryPair{suffix}"));
                     let vblood = self.ty(vty)?;
                     let inner = self.expr(value)?;
                     return Ok(block(&[
                         format!("let {vlocal}: {vblood} = {inner}"),
-                        format!("{place}[{at}] = (({key}).clone(), move {vlocal})"),
+                        format!(
+                            "let {pair} = match (try {place}.remove({at})) {{ .Ok(p) => p, .Err(_) => {{ assert false }} }}"
+                        ),
+                        format!(
+                            "match (try {place}.insert({at}, (move {pair}.0, move {vlocal}))) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}"
+                        ),
                         "()".into(),
                     ]));
                 }
@@ -18250,6 +18343,62 @@ let {mapped}: {output_text} = {value}
             return Ok(None);
         }
         Ok(Some((map_receiver, key)))
+    }
+
+    // Probe once, then insert the default only when the key is absent.
+    // The closure form evaluates the default lazily inside the branch;
+    // the eager form evaluates it after the probe in argument order.
+    fn or_insert_chain(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        map_receiver: &'tcx Expr<'tcx>,
+        key_expr: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+        name: &str,
+    ) -> Code {
+        let map_ty = self.check.expr_ty(map_receiver).peel_refs();
+        let Some((key_ty, value_ty)) = self.program.types.tree_map_parts(map_ty) else {
+            return Err("entry chain receiver".into());
+        };
+        let [default] = args else {
+            return Err("entry chain arguments".into());
+        };
+        let mut lines = Vec::new();
+        let Some(place) = self.exclusive_place(map_receiver, &mut lines)? else {
+            return Err("entry chain receiver".into());
+        };
+        let suffix = e.hir_id.local_id.as_u32();
+        let key_local = self.unique_local(format!("baChainKey{suffix}"));
+        let at = self.unique_local(format!("baChainAt{suffix}"));
+        let key_blood = self.ty(key_ty)?;
+        let value_blood = self.ty(value_ty)?;
+        lines.push(format!("let {key_local}: {key_blood} = {}", self.expr(key_expr)?));
+        lines.push(format!("let {at}: u64 = 0"));
+        lines.push(format!(
+            "while {at} < {place}.len() && {place}[{at}].0 < {key_local} {{ {at} = {at} + 1 }}"
+        ));
+        let hit = format!("{at} < {place}.len() && {place}[{at}].0 == {key_local}");
+        let insert_with = |lower: &mut Self, produce: &str| {
+            format!(
+                "{{
+    match (try {place}.insert({at}, (({key_local}).clone(), move {produce}))) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}
+}}"
+            )
+        };
+        let body = if name == "or_insert" {
+            // Eager default: evaluated exactly once, after the probe, in
+            // argument order — whether or not the key turns out present.
+            let value = self.unique_local(format!("baChainValue{suffix}"));
+            let produced = self.expr(default)?;
+            lines.push(format!("let {value}: {value_blood} = {produced}"));
+            let missing = insert_with(self, &value);
+            format!("if !({hit}) {missing}")
+        } else {
+            return Err("entry chain method".into());
+        };
+        lines.push(body);
+        lines.push("()".to_owned());
+        Ok(block(&lines))
     }
 
     // Both consumers have an inert empty default. Insert it before evaluating
