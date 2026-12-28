@@ -385,7 +385,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         Ok(format!("0..{len}"))
     }
 
-    fn chunk_loop(
+    pub(in crate::lower) fn chunk_loop(
         &mut self,
         source: &'tcx Expr<'tcx>,
         setup: &mut Vec<String>,
