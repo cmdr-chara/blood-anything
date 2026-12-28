@@ -8781,6 +8781,20 @@ fn enumerate_iterator_implementation<'tcx>(
             reduction
         } else if matches!(tcx.item_name(operation.method).as_str(), "all" | "any") {
             return None;
+        } else if operation.name.starts_with("item_collect") || operation.name.starts_with("collect_Vec") {
+            format!(
+                "fn {}(move arg0: Self) -> Vec<(u64, I_Item)> {{
+    let out: Vec<(u64, I_Item)> = []
+    while true {{
+        match {name}.next(mut arg0) {{
+            .Some(v) => out.push(v),
+            .None => break,
+        }}
+    }}
+    out
+}}",
+                operation.name
+            )
         } else {
             match operation.name.as_str() {
             // core Enumerate::count delegates straight to the inner
