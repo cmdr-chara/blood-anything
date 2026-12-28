@@ -102,5 +102,117 @@ pub fn probe(x: u32) -> u32 {
         self.assertIsNotNone(todos["elem_get_mut"])
 
 
+    def blocked(self, source, name):
+        self.source.write_text(source)
+        subprocess.run([*CLI, self.source, self.port], check=True)
+        report = json.loads((self.port / "translation.json").read_text())
+        todos = {f["name"]: f["todo"] for f in report["functions"]}
+        self.assertIsNotNone(todos[name])
+        return todos[name]
+
+    def test_serde_shape_receiver_deref(self):
+        # The real serde shape: the index is `*self` behind a shared reference
+        # receiver, exactly like usize::index_into_mut.
+        todos = self.verify("""
+pub enum Val { Arr(Vec<Val>), N(u32) }
+
+pub trait Index {
+    fn get<'v>(&self, v: &'v mut Val) -> Option<&'v mut Val>;
+}
+
+impl Index for usize {
+    fn get<'v>(&self, v: &'v mut Val) -> Option<&'v mut Val> {
+        match v {
+            Val::Arr(vec) => vec.get_mut(*self),
+            _ => None,
+        }
+    }
+}
+
+pub fn probe(x: u32) -> u32 {
+    let mut v = Val::Arr(vec![Val::N(1), Val::N(2)]);
+    let i: usize = (x % 2) as usize;
+    match <usize as Index>::get(&i, &mut v) {
+        Some(el) => *el = Val::N(9),
+        None => (),
+    }
+    match v {
+        Val::Arr(items) => items.iter().map(|it| match it { Val::N(n) => *n, _ => 0 }).sum(),
+        _ => 0,
+    }
+}
+""")
+        self.assertIsNone(todos["probe"])
+
+    def test_negative_guarded_arm(self):
+        self.assertEqual(self.blocked("""
+pub enum Val { Arr(Vec<Val>), N(u32) }
+
+pub fn guarded(v: &mut Val, i: usize) -> Option<&mut Val> {
+    match v {
+        Val::Arr(vec) if i < 3 => vec.get_mut(i),
+        _ => None,
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""", "guarded"), "mutable loan projection")
+
+    def test_negative_custom_drop_owner(self):
+        self.assertIsNotNone(self.blocked("""
+pub enum Val { Arr(Vec<Val>), N(u32) }
+
+pub struct Guarded;
+impl Drop for Guarded {
+    fn drop(&mut self) {}
+}
+
+pub enum Wrapped { Arr(Vec<Wrapped>), N(u32), G(Guarded) }
+
+pub fn dropped(v: &mut Wrapped, i: usize) -> Option<&mut Wrapped> {
+    match v {
+        Wrapped::Arr(vec) => vec.get_mut(i),
+        _ => None,
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""", "dropped"))
+
+    def test_negative_custom_deref_index(self):
+        self.assertIsNotNone(self.blocked("""
+pub enum Val { Arr(Vec<Val>), N(u32) }
+
+pub struct Idx(usize);
+impl std::ops::Deref for Idx {
+    type Target = usize;
+    fn deref(&self) -> &usize { &self.0 }
+}
+
+pub fn custom(v: &mut Val, i: Idx) -> Option<&mut Val> {
+    match v {
+        Val::Arr(vec) => vec.get_mut(*i),
+        _ => None,
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""", "custom"))
+
+    def test_negative_computed_index(self):
+        self.assertIsNotNone(self.blocked("""
+pub enum Val { Arr(Vec<Val>), N(u32) }
+
+pub fn computed(v: &mut Val, i: usize) -> Option<&mut Val> {
+    match v {
+        Val::Arr(vec) => vec.get_mut(i + 1),
+        _ => None,
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""", "computed"))
+
+
 if __name__ == "__main__":
     unittest.main()

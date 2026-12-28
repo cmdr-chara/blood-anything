@@ -3079,6 +3079,74 @@ impl<'tcx> Types<'tcx> {
         }
     }
 
+    // A handwritten Drop impl anywhere in the shape makes dropping the
+    // value observable: the represented model drops memory silently, so
+    // only trees without any explicit destructor are inert. Structural
+    // drop glue (heap containers freeing storage) is exactly what the
+    // representation already handles everywhere.
+    pub(crate) fn handwritten_drop_in_tree(
+        &self,
+        value: Ty<'tcx>,
+        depth: u32,
+        seen: &mut HashSet<Ty<'tcx>>,
+    ) -> bool {
+        if !seen.insert(value) {
+            return false;
+        }
+        if depth > 64 {
+            return true;
+        }
+        match value.kind() {
+            ty::Tuple(fields) => fields
+                .iter()
+                .any(|field| self.handwritten_drop_in_tree(field, depth + 1, seen)),
+            ty::Array(inner, _) | ty::Slice(inner) => {
+                self.handwritten_drop_in_tree(*inner, depth + 1, seen)
+            }
+            ty::Ref(_, inner, _) => self.handwritten_drop_in_tree(*inner, depth + 1, seen),
+            ty::Adt(def, args) => {
+                if self.hash_map(value) || self.hash_set(value) {
+                    let payload = if self.hash_map(value) { 2 } else { 1 };
+                    return args.types().take(payload).any(|arg| {
+                        self.handwritten_drop_in_tree(arg, depth + 1, seen)
+                    });
+                }
+                if is_std_path_buf(self.tcx, def.did()) {
+                    return false;
+                }
+                let library_container = def.is_box()
+                    || self.tcx.is_lang_item(def.did(), crate::LangItem::String)
+                    || self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                    || self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    || self.tree_map(value)
+                    || self.tree_set(value)
+                    || self.shared_handle_target(value).is_some();
+                if library_container {
+                    // The destructor of a library container only frees memory,
+                    // which the represented model never observes. Only the
+                    // contents can run user code when dropped.
+                    return args
+                        .types()
+                        .any(|arg| self.handwritten_drop_in_tree(arg, depth + 1, seen));
+                }
+                if self.tcx.adt_destructor(def.did()).is_some() {
+                    return true;
+                }
+                args.types()
+                    .any(|arg| self.handwritten_drop_in_tree(arg, depth + 1, seen))
+                    || def.all_fields().any(|field| {
+                        let field_ty = self
+                            .tcx
+                            .type_of(field.did)
+                            .instantiate(self.tcx, args)
+                            .skip_normalization();
+                        self.handwritten_drop_in_tree(field_ty, depth + 1, seen)
+                    })
+            }
+            _ => false,
+        }
+    }
+
     fn shared_element_freeze(&self, ty: Ty<'tcx>) -> bool {
         let env = self
             .typing_env

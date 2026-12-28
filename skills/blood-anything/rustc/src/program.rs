@@ -2953,8 +2953,6 @@ fn loan_projection<'tcx>(
     let Some(tail) = direct_tail(body.value) else {
         return None;
     };
-    if !matches!(tail.kind, hir::ExprKind::Match(..)) {
-    }
     if !optional {
         if let Some((base, field)) = optional_loan_field(types, check, tail, payload)
             && loan_path_local(check, base) == Some(root)
@@ -2999,6 +2997,13 @@ fn loan_projection<'tcx>(
     let mut indexed: Option<(String, hir::HirId, usize)> = None;
     let mut none = false;
     for arm in arms {
+        // A guard can run arbitrary effects and change which arm fires, so no
+        // arm of a dissolved loan match may carry one. Every arm must also be
+        // one of the proven shapes exactly; anything else is rejected rather
+        // than skipped.
+        if arm.guard.is_some() {
+            return None;
+        }
         if matches!(arm.pat.kind, PatKind::Wild) && loan_option_none(tcx, check, arm.body) {
             none = true;
         } else if let Some((name, _)) = loan_some_binding(tcx, check, arm) {
@@ -3018,12 +3023,18 @@ fn loan_projection<'tcx>(
             if indexed.replace((name, index, param)).is_some() {
                 return None;
             }
+        } else {
+            return None;
         }
     }
     if !none {
         return None;
     }
-    if indexed.is_none() && variant.is_none() {
+    // Copying the payload out and reconstructing the owner drops temporary
+    // copies at points Rust never runs a destructor. Any handwritten Drop in
+    // the owner tree makes that observable, so such owners are rejected.
+    if types.handwritten_drop_in_tree(owner, 0, &mut std::collections::HashSet::new()) {
+        return None;
     }
     if let Some((name, index, param)) = indexed {
         return Some(LoanProjection {
@@ -3112,6 +3123,12 @@ fn loan_indexed_variant_binding<'tcx>(
         index_cursor = inner;
     }
     if let hir::ExprKind::Unary(hir::UnOp::Deref, inner) = index_cursor.kind {
+        // Only the builtin dereference of a plain reference is transparent:
+        // an overloaded Deref would run user code the caller-side argument
+        // never repeats.
+        if !matches!(check.expr_ty(inner).kind(), ty::Ref(..)) {
+            return None;
+        }
         index_cursor = inner;
     }
     let hir::ExprKind::Path(ref index_path) = index_cursor.kind else {
