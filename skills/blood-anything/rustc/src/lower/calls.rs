@@ -4169,6 +4169,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 else {
                     continue;
                 };
+                // An impl Trait return reached through a pass-through call
+                // names the opaque alias rather than the type the callee
+                // actually produced. In the caller's body rustc can reveal it
+                // because the callee's hidden type is fully determined by the
+                // instantiation; the revealed type is the same value with the
+                // same layout, so witness resolution must see through it.
+                // Rust hides the concrete type from the caller's type
+                // algebra, but the value moving through the call really is the
+                // callee's hidden type instantiated at this site. The witness
+                // must match the value, not the alias: reveal local iterator
+                // opaques exactly as representation and dispatch already do.
+                let actual = crate::types::reveal_local_iterators_deep(self.tcx, actual, 0);
                 let concrete_external = !actual.has_non_region_param() && !actual.is_primitive();
                 let local = actual
                     .peel_refs()
