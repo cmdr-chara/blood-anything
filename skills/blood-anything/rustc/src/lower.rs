@@ -3402,13 +3402,148 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         scan.found
     }
 
-    // Lower the body of a use-binding arm with the write-back of the
-    // reconstructed state placed exactly after the last binding use. The
-    // rewritable slice is the flatten shape: the uses are confined to the
-    // scrutinee of the tail match (or if), so the scrutinee becomes a
-    // block that evaluates it, writes the place back, and yields the
-    // value; everything after the write-back — direct writes, returns —
-    // then observes exactly the state Rust would produce.
+    // `if let Variant(bindings) = &mut place` on an enum place behind an
+    // exclusive reference: the same move-out discipline as the match form,
+    // with the fallback arm restoring the unmatched state. Only Option is
+    // in the slice since the None reconstruction is exact; the matched
+    // variant must be the payload one.
+    fn move_out_if_let(
+        &mut self,
+        local: &'tcx hir::LetExpr<'tcx>,
+        yes: &'tcx Expr<'tcx>,
+        no: Option<&'tcx Expr<'tcx>>,
+    ) -> Result<Option<String>, String> {
+        let miss = Ok(None);
+        let init = local.init;
+        let ty::Ref(_, state_ty, hir::Mutability::Mut) = self.check.expr_ty(init).kind() else {
+            return miss;
+        };
+        let state_ty = *state_ty;
+        let ty::Adt(def, _) = state_ty.kind() else {
+            return miss;
+        };
+        if !def.is_enum() || !self.tcx.is_lang_item(def.did(), crate::LangItem::Option) {
+            return miss;
+        }
+        let Some((pattern, reconstruction, ids)) = self.move_out_use_pattern(local.pat)? else {
+            return miss;
+        };
+        let scrutinee_place = match init.kind {
+            E::AddrOf(_, hir::Mutability::Mut, inner_place) => inner_place,
+            _ => init,
+        };
+        let Some(place) = self
+            .exclusive_place(scrutinee_place, &mut Vec::new())
+            .ok()
+            .flatten()
+        else {
+            return miss;
+        };
+        let state_text = self.ty(state_ty)?;
+        let serial = init.hir_id.local_id.as_u32();
+        let state = format!("baMoState{serial}");
+        let yes_text = if self.expr_uses_bindings(yes, &ids) {
+            let Some(text) = self.move_out_use_body(yes, &place, &reconstruction, &ids)?
+            else {
+                return miss;
+            };
+            text
+        } else {
+            let body = self.expr(yes)?;
+            block(&[format!("{place} = {reconstruction}"), body])
+        };
+        let no_text = match no {
+            Some(else_branch) => {
+                let body = self.expr(else_branch)?;
+                block(&[format!("{place} = .None"), body])
+            }
+            None => block(&[format!("{place} = .None"), "()".into()]),
+        };
+        let arms_text = block(&[
+            format!("{pattern} => {yes_text},"),
+            format!(".None => {no_text},"),
+        ]);
+        Ok(Some(block(&[
+            format!("let {state}: {state_text} = move {place}"),
+            format!("match move {state} {arms_text}"),
+        ])))
+    }
+
+    // The scrutinee of a use region must evaluate straight through:
+    // a `?` or return inside it would escape before the write-back.
+    fn expr_has_early_exit(&self, e: &'tcx Expr<'tcx>) -> bool {
+        struct Scan {
+            found: bool,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for Scan {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                if self.found {
+                    return;
+                }
+                if matches!(e.kind, E::Ret(_))
+                    || matches!(e.kind, E::Match(_, _, MatchSource::TryDesugar(_)))
+                {
+                    self.found = true;
+                    return;
+                }
+                intravisit::walk_expr(self, e);
+            }
+        }
+        let mut scan = Scan { found: false };
+        intravisit::Visitor::visit_expr(&mut scan, e);
+        scan.found
+    }
+
+    // A closure capturing the binding reads or writes it outside the
+    // statement order, so the write-back position is unanalyzable.
+    fn closure_uses_bindings(&self, e: &'tcx Expr<'tcx>, bindings: &[hir::HirId]) -> bool {
+        struct Scan<'a, 'b> {
+            check: &'a Checked<'b>,
+            bindings: &'a [hir::HirId],
+            depth: usize,
+            found: bool,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for Scan<'_, 'tcx> {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                if self.found {
+                    return;
+                }
+                if matches!(e.kind, E::Closure(_)) {
+                    self.depth += 1;
+                    intravisit::walk_expr(self, e);
+                    self.depth -= 1;
+                    return;
+                }
+                if self.depth > 0
+                    && let E::Path(ref path) = e.kind
+                    && let Res::Local(id) = self.check.qpath_res(path, e.hir_id)
+                    && self.bindings.contains(&id)
+                {
+                    self.found = true;
+                    return;
+                }
+                intravisit::walk_expr(self, e);
+            }
+        }
+        let mut scan = Scan {
+            check: &self.check,
+            bindings,
+            depth: 0,
+            found: false,
+        };
+        intravisit::Visitor::visit_expr(&mut scan, e);
+        scan.found
+    }
+
+    // Lower the body of a use-binding arm. The write-back of the
+    // reconstructed state is placed immediately after the evaluation of
+    // the LAST binding use: the borrow checker guarantees nothing can
+    // observe the place while the binding is live, so the exact position
+    // after the final use is unobservable, and every later direct write,
+    // return or exit sees precisely the state Rust produces. Uses must be
+    // confined to if-let/match scrutinee positions; each use becomes a
+    // block that evaluates the scrutinee, and only the last one carries
+    // the write-back before its arms run.
     fn move_out_use_body(
         &mut self,
         body: &'tcx Expr<'tcx>,
@@ -3416,24 +3551,101 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         reconstruction: &str,
         bindings: &[hir::HirId],
     ) -> Result<Option<String>, String> {
+        if self.closure_uses_bindings(body, bindings) {
+            return Ok(None);
+        }
+        self.move_out_use_region(body, place, reconstruction, bindings, true)
+    }
+
+    fn move_out_use_region(
+        &mut self,
+        body: &'tcx Expr<'tcx>,
+        place: &str,
+        reconstruction: &str,
+        bindings: &[hir::HirId],
+        writeback: bool,
+    ) -> Result<Option<String>, String> {
         let miss = Ok(None);
         if !self.expr_uses_bindings(body, bindings) {
             return miss;
         }
         match body.kind {
             E::Block(hir_block, _) => {
-                // Leading statements are out of the slice: the flatten
-                // shape carries the whole machine in the tail.
-                if !hir_block.stmts.is_empty() {
+                let mut uses = Vec::new();
+                for stmt in hir_block.stmts {
+                    match stmt.kind {
+                        StmtKind::Expr(e) | StmtKind::Semi(e) => {
+                            uses.push((e, self.expr_uses_bindings(e, bindings)));
+                        }
+                        _ => return miss,
+                    }
+                }
+                let tail_use = hir_block
+                    .expr
+                    .is_some_and(|tail| self.expr_uses_bindings(tail, bindings));
+                let last_use = uses.iter().rposition(|(_, used)| *used);
+                if !tail_use && last_use.is_none() {
                     return miss;
                 }
-                let Some(tail) = hir_block.expr else {
-                    return miss;
-                };
-                self.move_out_use_body(tail, place, reconstruction, bindings)
+                let mut lines = Vec::new();
+                for (index, (e, used)) in uses.iter().enumerate() {
+                    if *used {
+                        let is_last = !tail_use && Some(index) == last_use;
+                        let Some(line) = self.move_out_use_region(
+                            e,
+                            place,
+                            reconstruction,
+                            bindings,
+                            writeback && is_last,
+                        )?
+                        else {
+                            return miss;
+                        };
+                        lines.push(line);
+                    } else {
+                        lines.push(self.expr(e)?);
+                    }
+                }
+                if let Some(tail) = hir_block.expr {
+                    let tail_text = if tail_use {
+                        let Some(text) = self.move_out_use_region(
+                            tail,
+                            place,
+                            reconstruction,
+                            bindings,
+                            writeback,
+                        )?
+                        else {
+                            return miss;
+                        };
+                        text
+                    } else {
+                        self.expr(tail)?
+                    };
+                    lines.push(tail_text);
+                }
+                Ok(Some(block(&lines)))
             }
             E::Match(scrutinee, nested_arms, _) => {
                 if !self.expr_uses_bindings(scrutinee, bindings) {
+                    return miss;
+                }
+                if self.expr_has_early_exit(scrutinee) {
+                    return miss;
+                }
+                // A use producing a reference — a view into the payload —
+                // escapes the write-back discipline: the reconstruction
+                // moves the payload while the view is live. Those shapes
+                // belong to the nested-element machinery, not here.
+                if self
+                    .check
+                    .expr_ty(scrutinee)
+                    .walk()
+                    .any(|arg| {
+                        arg.as_type()
+                            .is_some_and(|t| matches!(t.kind(), ty::Ref(..)))
+                    })
+                {
                     return miss;
                 }
                 for nested in nested_arms {
@@ -3447,11 +3659,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let scrutinee_text = self.expr(scrutinee)?;
                 let serial = scrutinee.hir_id.local_id.as_u32();
                 let held = self.unique_local(format!("baMoUse{serial}"));
-                let wrapped = block(&[
-                    format!("let {held} = {scrutinee_text}"),
-                    format!("{place} = {reconstruction}"),
-                    held.clone(),
-                ]);
+                let mut wrap_lines = vec![format!("let {held} = {scrutinee_text}")];
+                if writeback {
+                    wrap_lines.push(format!("{place} = {reconstruction}"));
+                }
+                wrap_lines.push(held.clone());
+                let wrapped = block(&wrap_lines);
                 let mut arm_texts = Vec::new();
                 for nested in nested_arms {
                     let pattern = self.pattern(nested.pat)?;
@@ -3461,8 +3674,124 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let arms_text = block(&arm_texts);
                 Ok(Some(format!("match {wrapped} {arms_text}")))
             }
+            E::If(cond, then, otherwise) => {
+                let E::Let(local) = cond.kind else {
+                    return miss;
+                };
+                if !self.expr_uses_bindings(local.init, bindings) {
+                    return miss;
+                }
+                if self.expr_has_early_exit(local.init) {
+                    return miss;
+                }
+                if self
+                    .check
+                    .expr_ty(local.init)
+                    .walk()
+                    .any(|arg| {
+                        arg.as_type()
+                            .is_some_and(|t| matches!(t.kind(), ty::Ref(..)))
+                    })
+                {
+                    return miss;
+                }
+                if self.expr_uses_bindings(then, bindings) {
+                    return miss;
+                }
+                if let Some(else_branch) = otherwise
+                    && self.expr_uses_bindings(else_branch, bindings)
+                {
+                    return miss;
+                }
+                let init_text = self.expr(local.init)?;
+                let serial = local.init.hir_id.local_id.as_u32();
+                let held = self.unique_local(format!("baMoUse{serial}"));
+                let mut wrap_lines = vec![format!("let {held} = {init_text}")];
+                if writeback {
+                    wrap_lines.push(format!("{place} = {reconstruction}"));
+                }
+                wrap_lines.push(held.clone());
+                let wrapped = block(&wrap_lines);
+                let pattern = self.arm_pattern(local.pat)?;
+                let implicit = self.take_pattern_guards();
+                let pattern = if implicit.is_empty() {
+                    pattern
+                } else {
+                    format!("{pattern} if ({})", implicit.join(" && "))
+                };
+                let then_text = self.expr(then)?;
+                let else_text = otherwise
+                    .map(|e| self.expr(e))
+                    .transpose()?
+                    .unwrap_or_else(|| "()".into());
+                Ok(Some(format!(
+                    "match {wrapped} {{ {pattern} => {then_text}, _ => {else_text} }}"
+                )))
+            }
             _ => miss,
         }
+    }
+
+
+    // The arm body is exactly `binding.take()` where the receiver is the
+    // same binding the pattern declares and the method is the inherent
+    // `Option::take` — anything else (a take on some other option, or a
+    // same-named method on another type) is outside the rewrite.
+    fn is_option_take_of_binding(
+        &self,
+        body: &'tcx Expr<'tcx>,
+        pat: &'tcx Pat<'tcx>,
+    ) -> bool {
+        let E::MethodCall(segment, receiver, [], _) = body.kind else {
+            return false;
+        };
+        if segment.ident.name.as_str() != "take" {
+            return false;
+        }
+        let E::Path(ref path) = receiver.kind else {
+            return false;
+        };
+        let Res::Local(receiver_key) = self.check.qpath_res(path, receiver.hir_id) else {
+            return false;
+        };
+        // The pattern must bind the receiver in a `binding @ ...` position.
+        struct BindingScan {
+            key: hir::HirId,
+            found: bool,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for BindingScan {
+            fn visit_pat(&mut self, pat: &'tcx Pat<'tcx>) {
+                if let PatKind::Binding(_, key, _, Some(_)) = pat.kind
+                    && key == self.key
+                {
+                    self.found = true;
+                }
+                intravisit::walk_pat(self, pat);
+            }
+        }
+        let mut scan = BindingScan {
+            key: receiver_key,
+            found: false,
+        };
+        intravisit::Visitor::visit_pat(&mut scan, pat);
+        if !scan.found {
+            return false;
+        }
+        // The method must be the inherent Option::take: its receiver type
+        // peels to Option and the method belongs to an impl over Option.
+        if !matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, inner, hir::Mutability::Mut)
+            if matches!(inner.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)))
+        {
+            return false;
+        }
+        let Some(method) = self.check.type_dependent_def_id(body.hir_id) else {
+            return false;
+        };
+        let Some(impl_id) = self.tcx.impl_of_assoc(method) else {
+            return false;
+        };
+        let self_ty = self.tcx.type_of(impl_id).instantiate_identity().skip_normalization();
+        matches!(self_ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option))
     }
 
     fn move_out_match(
@@ -3482,12 +3811,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         // The trigger: at least one arm mutates through a payload binding
         // (`binding.take()`) or binds a constructor payload for use, which
         // no other lowering can represent.
-        let has_take = arms.iter().any(|arm| {
-            matches!(arm.body.kind, E::MethodCall(segment, receiver, [], _)
-                if segment.ident.name.as_str() == "take"
-                    && matches!(receiver.kind, E::Path(..))
-                    && matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, _, hir::Mutability::Mut)))
-        });
+        let has_take = arms.iter().any(|arm| self.is_option_take_of_binding(arm.body, arm.pat));
         let has_use_binding = arms.iter().any(|arm| self.pattern_binds(arm.pat));
         if !has_take && !has_use_binding {
             return miss;
@@ -3517,15 +3841,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let state = format!("baMoState{serial}");
         let mut lowered = Vec::new();
         for arm in arms {
-            let is_take = matches!(arm.body.kind, E::MethodCall(segment, receiver, [], _)
-                if segment.ident.name.as_str() == "take"
-                    && matches!(receiver.kind, E::Path(..))
-                    && matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, _, hir::Mutability::Mut)));
+            let is_take = self.is_option_take_of_binding(arm.body, arm.pat);
             if is_take {
                 // `Variant(binding @ Variant2(inner_pat))` — rewrite as the
                 // two-level owned constructor pattern; the slot becomes the
                 // None hole and the payload wraps back into Some.
-                let Some((pattern, payload, hole)) = self.move_out_take_pattern(arm.pat)? else {
+                let Some((pattern, payload, hole, _)) = self.move_out_take_pattern(arm.pat)? else {
                     return miss;
                 };
                 let body = block(&[
@@ -3551,22 +3872,36 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             // Other arms must carry no payload wildcards: the
             // reconstruction is the constant form of the pattern, which
-            // doubles as the exact state value.
-            if self.pattern_has_payload_wildcard(arm.pat) {
+            // doubles as the exact state value. A whole-pattern wildcard
+            // drops the state entirely, so there is nothing to restore.
+            if self.pattern_has_payload_wildcard(arm.pat)
+                || matches!(arm.pat.kind, PatKind::Wild)
+            {
                 return miss;
             }
             let pattern = self.pattern(arm.pat)?;
             let reconstruction = self.pattern(arm.pat)?;
             // Determine whether the arm writes the place wholesale as its
             // first statement; pure arms get an explicit reconstruction.
-            let writes_place = matches!(arm.body.kind, E::Block(block, _)
-                if block.stmts.first().is_some_and(|first| {
+            // Only an assignment whose target is the moved place itself
+            // counts as a wholesale write; writes to sibling fields or
+            // other locals still need the reconstruction first.
+            let writes_place = match arm.body.kind {
+                E::Block(block, _) => block.stmts.first().is_some_and(|first| {
                     let e = match first.kind {
                         StmtKind::Expr(e) | StmtKind::Semi(e) => e,
                         _ => return false,
                     };
-                    matches!(e.kind, E::Assign(..))
-                }));
+                    let E::Assign(lhs, _, _) = e.kind else {
+                        return false;
+                    };
+                    self.exclusive_place(lhs, &mut Vec::new())
+                        .ok()
+                        .flatten()
+                        .is_some_and(|target| target == place)
+                }),
+                _ => false,
+            };
             let body = self.expr(arm.body)?;
             let body = if writes_place {
                 body
@@ -3591,7 +3926,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     fn move_out_take_pattern(
         &mut self,
         pat: &'tcx Pat<'tcx>,
-    ) -> Result<Option<(String, String, String)>, String> {
+    ) -> Result<Option<(String, String, String, hir::HirId)>, String> {
         let miss = Ok(None);
         let PatKind::TupleStruct(ref outer_path, outer_parts, _) = pat.kind else {
             return miss;
@@ -3641,7 +3976,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let payload = self.unique_local(format!("baMoItem{}", pat.hir_id.local_id.as_u32()));
         let pattern = format!(".{outer_variant}(.{inner_variant}({payload}))");
         let hole = format!(".{outer_variant}(.{inner_none})", inner_none = "None");
-        Ok(Some((pattern, payload, hole)))
+        let PatKind::Binding(_, outer_key, _, _) = part.kind else {
+            return miss;
+        };
+        Ok(Some((pattern, payload, hole, outer_key)))
     }
 
     // A wildcard inside a constructor payload drops the matched value in an
@@ -8694,7 +9032,7 @@ let {pair} = {value}[{at}].clone()
                 // binding Rust performs.
                 if !subject_is_ref
                     && let PatKind::TupleStruct(ref path, [part], _) = sub.kind
-                    && matches!(part.kind, PatKind::Wild | PatKind::Binding(..))
+                    && matches!(part.kind, PatKind::Wild | PatKind::Binding(_, _, _, None))
                 {
                     let Some(variant) = self
                         .check
@@ -8704,8 +9042,14 @@ let {pair} = {value}[{at}].clone()
                     else {
                         return Err("at-binding constructor".into());
                     };
-                    let payload =
-                        self.unique_local(format!("baAtPayload{}", sub.hir_id.local_id.as_u32()));
+                    // A used sub-binding keeps its own name in the
+                    // reconstruction; anything nested deeper is outside
+                    // the slice since the rebuild could not name it.
+                    let payload = match part.kind {
+                        PatKind::Binding(_, key, _, None) => self.local_name(key),
+                        _ => self
+                            .unique_local(format!("baAtPayload{}", sub.hir_id.local_id.as_u32())),
+                    };
                     let binding_ty = self.ty(self.check.pat_ty(pat))?;
                     self.at_prologues
                         .borrow_mut()
@@ -14008,6 +14352,12 @@ let {pair} = {value}[{at}].clone()
             }
             E::If(cond, yes, None) if self.integer_debug_panic(yes) => {
                 Ok(format!("assert !({})", self.expr(cond)?))
+            }
+            E::If(cond, yes, no)
+                if let E::Let(local) = cond.kind
+                    && let Some(code) = self.move_out_if_let(local, yes, no)? =>
+            {
+                return Ok(code);
             }
             E::If(cond, yes, no)
                 if let E::Let(local) = cond.kind

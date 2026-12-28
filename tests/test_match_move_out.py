@@ -247,6 +247,71 @@ pub fn drive_none() -> u64 {
 """
 
 
+
+# An arm whose take targets an EXTERNAL option — not the binding the
+# pattern declares — must not trigger the move-out rewrite.
+EXTERNAL_TAKE = """
+pub struct Mach { pub inner: Option<Option<u32>> }
+impl Mach {
+    pub fn step(&mut self, other: &mut Option<u32>) -> u32 {
+        match &mut self.inner {
+            Some(slot @ Some(_)) => other.take().unwrap_or(0),
+            _ => 9,
+        }
+    }
+}
+"""
+
+# A whole-pattern wildcard arm drops the state, so there is nothing
+# to reconstruct — the rewrite must refuse.
+WILDCARD_ARM = """
+pub struct Mach { pub inner: Option<Option<u32>> }
+impl Mach {
+    pub fn step(&mut self) -> u32 {
+        match &mut self.inner {
+            Some(item @ Some(_)) => item.take().unwrap_or(0),
+            _ => 9,
+        }
+    }
+}
+"""
+
+# A closure capturing the binding reads it outside the statement
+# order — the write-back position is unanalyzable, refused.
+CLOSURE_CAPTURE = """
+pub struct Mach { pub inner: Option<Option<u32>> }
+impl Mach {
+    pub fn step(&mut self) -> u32 {
+        match &mut self.inner {
+            Some(item @ Some(_)) => {
+                let read = { let f = |x: u32| x + item.as_ref().copied().unwrap_or(0); f(1) };
+                item.take().unwrap_or(0) + read
+            }
+            _ => 9,
+        }
+    }
+}
+"""
+
+# An arm that first assigns to a DIFFERENT field is not a wholesale
+# write of the place: the reconstruction must still happen.
+SIBLING_WRITE = """
+pub struct Mach { pub inner: Option<Option<u32>>, pub count: u32 }
+impl Mach {
+    pub fn step(&mut self) -> u32 {
+        match &mut self.inner {
+            Some(item @ Some(_)) => {
+                self.count = self.count + 1;
+                item.take().unwrap_or(0) * 10 + self.count
+            }
+            _ => 9,
+        }
+    }
+}
+"""
+
+
+
 class MatchMoveOut(unittest.TestCase):
     def translate(self, source, name="probe"):
         tmp = Path(tempfile.mkdtemp(prefix="ba-moveout-"))
@@ -416,6 +481,43 @@ test "effects fire exactly once" {
         # An arm binding the payload without taking it cannot be
         # reconstructed: the translation is conservatively refused.
         out = self.translate(NON_TAKE_BINDING)
+        report = json.loads((out / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNotNone(items["Mach::step"]["todo"])
+
+
+
+    def test_external_take_not_rewritten(self):
+        # `other.take()` targets an option outside the matched place:
+        # the receiver is not the pattern binding, so the move-out
+        # rewrite must not fire — the body is refused, not miscompiled.
+        out = self.translate(EXTERNAL_TAKE)
+        report = json.loads((out / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNotNone(items["Mach::step"]["todo"])
+
+    def test_wildcard_arm_refused(self):
+        # The wildcard arm cannot reconstruct the state it dropped.
+        out = self.translate(WILDCARD_ARM)
+        report = json.loads((out / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNotNone(items["Mach::step"]["todo"])
+
+    def test_closure_capture_refused(self):
+        # Reads of the binding inside a closure escape the write-back
+        # discipline: the rewrite must refuse.
+        out = self.translate(CLOSURE_CAPTURE)
+        report = json.loads((out / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNotNone(items["Mach::step"]["todo"])
+
+    def test_sibling_write_not_wholesale(self):
+        # The first statement assigns to a different field: it is not
+        # a wholesale write of the place, so the state must be
+        # reconstructed before the effects. (Currently refused — the
+        # use-pattern path does not cover sibling writes yet — but it
+        # must never be treated as a wholesale write.)
+        out = self.translate(SIBLING_WRITE)
         report = json.loads((out / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
         self.assertIsNotNone(items["Mach::step"]["todo"])
