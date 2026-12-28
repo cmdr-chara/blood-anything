@@ -287,18 +287,45 @@ pub struct Function<'tcx> {
 // slots legitimately sharing one substitution are both filled, and a bound
 // whose existing argument count does not even cover the unlifted positions
 // is left untouched for the downstream check to refuse.
-fn lifted_param_order<'tcx>(operations: &[Operation<'tcx>]) -> Vec<String> {
-    let mut names: Vec<String> = operations
-        .iter()
-        .flat_map(|operation| {
-            operation.method_types.iter().filter_map(|(name, ty)| {
-                matches!(ty.kind(), ty::Param(_)).then(|| name.clone())
-            })
-        })
-        .collect();
+// The Blood encoding unifies same-named method parameters into one
+// trait-level parameter, so a name is only a sound key when it sits at
+// the same positional index among the type parameters of every method
+// that declares it. method_types entries are ordered by declaration, so
+// the position within the entry list is the positional index. Returns
+// None when any name is positionally inconsistent - the trait is then
+// inexpressible and every dependent must be refused, never merged.
+fn lifted_param_order_checked<'tcx>(operations: &[&Operation<'tcx>]) -> Option<Vec<String>> {
+    let mut positions: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut consistent = true;
+    for operation in operations {
+        for (position, (name, ty)) in operation.method_types.iter().enumerate() {
+            if !matches!(ty.kind(), ty::Param(_)) {
+                continue;
+            }
+            match positions.get(name) {
+                Some(&existing) if existing != position => consistent = false,
+                Some(_) => {}
+                None => {
+                    positions.insert(name.clone(), position);
+                }
+            }
+        }
+    }
+    if !consistent {
+        return None;
+    }
+    let mut names: Vec<String> = positions.into_keys().collect();
     names.sort();
-    names.dedup();
-    names
+    Some(names)
+}
+
+fn lifted_param_order<'tcx>(operations: &[Operation<'tcx>]) -> Vec<String> {
+    // An inconsistent order is not "unlifted": it is lifted and
+    // inexpressible, so the checked form must never collapse to empty.
+    // Callers that only test emptiness treat inconsistency as lifted,
+    // which is the refusing direction everywhere.
+    lifted_param_order_checked(&operations.iter().collect::<Vec<_>>())
+        .unwrap_or_else(|| vec!["__inconsistent_lifted_order__".into()])
 }
 
 fn generics_with_lifted_bounds<'tcx>(
@@ -7859,18 +7886,19 @@ impl<'tcx> Program<'tcx> {
         operations: &BTreeMap<String, Operation<'tcx>>,
     ) -> (Vec<String>, Vec<Ty<'tcx>>, Vec<Ty<'tcx>>) {
         let tcx = self.types.tcx;
-        let lifted_order: Vec<String> = {
-            let mut names: Vec<String> = operations
-                .values()
-                .flat_map(|operation| {
-                    operation.method_types.iter().filter_map(|(n, ty)| {
-                        matches!(ty.kind(), ty::Param(_)).then(|| n.clone())
-                    })
-                })
+        let Some(lifted_order) = lifted_param_order_checked(
+            &operations.values().collect::<Vec<_>>(),
+        ) else {
+            // Positionally inconsistent names can never become rows:
+            // refuse every dependent through the conflicted channel.
+            let conflicted = self
+                .lifted_instantiations
+                .borrow()
+                .iter()
+                .filter(|((owner, _), _)| *owner == tr)
+                .map(|(_, (implementor_ty, _, _))| *implementor_ty)
                 .collect();
-            names.sort();
-            names.dedup();
-            names
+            return (Vec::new(), conflicted, Vec::new());
         };
         if lifted_order.is_empty() {
             return (Vec::new(), Vec::new(), Vec::new());
