@@ -337,6 +337,63 @@ test "concrete causes preserve the value and operand order" {
         self.assertEqual(results["executed"], 1)
         self.assertEqual(results["passed"], 1)
 
+    def test_standard_boxed_text_owns_its_message(self):
+        source = self.root / "message.rs"
+        source.write_text("""
+type Cause = Box<dyn std::error::Error + Send + Sync>;
+pub struct Failure { cause: Option<Cause> }
+pub fn pack(err: impl Into<Cause>) -> Failure {
+    Failure { cause: Some(err.into()) }
+}
+pub fn wrap(msg: String) -> Failure { pack(msg) }
+pub fn forward(msg: &str) -> Failure { pack(msg) }
+pub fn nested(msg: &str) -> Failure { forward(msg) }
+pub fn direct(msg: &str) -> Failure { Failure { cause: Some(From::from(msg)) } }
+pub fn literal() -> Failure { pack("test") }
+mod shadow {
+    use super::{Cause, Failure};
+    #[derive(Clone, Copy)]
+    pub struct String(pub u32);
+    impl From<String> for Cause {
+        fn from(_: String) -> Cause { panic!() }
+    }
+    pub fn custom(msg: String) -> Failure { Failure { cause: Some(msg.into()) } }
+}
+""")
+        output = self.root / "port"
+        report, items = self.translate(source, output)
+        for name in ["wrap", "forward", "nested", "direct", "literal"]:
+            self.assertIsNone(items[name]["todo"], name)
+        self.assertIsNotNone(items["pack"]["todo"])
+        self.assertIsNotNone(next(f for f in report["functions"] if f["rust"] == "shadow::custom")["todo"])
+        (output / "message_test.blood").write_text("""namespace baport
+priv fn message(move failure: Failure) -> str {
+    match failure.cause {
+        .Some(.Asstr { value: s }) => s,
+        _ => assert false
+    }
+}
+test "boxed text survives mutation of the source" {
+    let text = "caffè".clone()
+    let failure = nested(text)
+    text.push("!")
+    assert message(move failure) == "caffè"
+    assert message(move forward(text)) == "caffè!"
+    assert message(move direct(text)) == "caffè!"
+    assert message(move wrap(move text)) == "caffè!"
+    assert message(move pack___str("")) == ""
+    assert message(move pack__std__string__String(move "owned".clone())) == "owned"
+    assert message(move literal()) == "test"
+}
+""")
+        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+        subprocess.run(["blood", "check", "--db", self.root / "check"], cwd=output, env=env, check=True)
+        native = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native"],
+            cwd=output, env=env, text=True,
+        )
+        self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native)
+
     def test_owned_boxed_error_after_match(self):
         source = self.root / "select.rs"
         source.write_text("""

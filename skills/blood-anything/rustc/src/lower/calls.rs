@@ -1316,8 +1316,9 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // Into's blanket impl alone is not proof: it can delegate to a user
     // From impl. Resolve both steps with the instantiated HIR types, and
-    // require the blanket signatures. By coherence, a user impl cannot
-    // cover an unconstrained source parameter for these foreign types.
+    // require either the blanket signatures or alloc's concrete text
+    // conversion. A user impl cannot cover an unconstrained source
+    // parameter for these foreign types.
     fn opaque_error_conversion(
         &self,
         call: &'tcx Expr<'tcx>,
@@ -1377,7 +1378,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         let boxed = ty::Instance::try_resolve(tcx, env, convert.def_id, args).ok()??;
         let imp = tcx.trait_impl_of_assoc(boxed.def_id())?;
         let boxing = tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization();
-        if !matches!(boxing.args.type_at(1).kind(), ty::Param(_))
+        let payload = boxing.args.type_at(1);
+        let standard_payload = if self.program.types.boxed_error_text(source) {
+            tcx.crate_name(imp.krate).as_str() == "alloc"
+                && tcx.erase_and_anonymize_regions(payload) == tcx.erase_and_anonymize_regions(source)
+        } else {
+            matches!(payload.kind(), ty::Param(_))
+        };
+        if !standard_payload
             || tcx.erase_and_anonymize_regions(boxing.self_ty())
                 != tcx.erase_and_anonymize_regions(dest)
         {

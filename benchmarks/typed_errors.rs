@@ -893,6 +893,10 @@ mod writers {
 
     fn blood_byteorder_sink() {
         println!("impl BaTrait_byteorder_lite_WriteBytesExt for Sink {{");
+        println!("    fn write_i32_byteorder_lite__LittleEndian(mut s: Self, move value: i32) -> std.Result<(), BaIoError> {{");
+        println!("        assert value >= 0");
+        println!("        BaTrait_byteorder_lite_WriteBytesExt.write_u32_byteorder_lite__LittleEndian(mut s, move value.to_u32())");
+        println!("    }}");
         println!("    fn write_u8(mut s: Self, move byte: u8) -> std.Result<(), BaIoError> {{");
         println!("        s.calls += 1");
         println!("        if s.calls == s.fail_at {{ return .Err(BaIoError {{ kind: .BrokenPipe, message: \"stop\" }}) }}");

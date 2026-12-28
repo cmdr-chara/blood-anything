@@ -3949,10 +3949,20 @@ impl<'tcx> Types<'tcx> {
                     self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("Error"), id)))
     }
 
-    // Only store complete, owned local values. Neither a borrowed field nor
+    pub fn boxed_error_text(&self, ty: Ty<'tcx>) -> bool {
+        shared_str(ty) || ty.ty_adt_def().is_some_and(|def| {
+            self.tcx.is_lang_item(def.did(), crate::LangItem::String)
+        })
+    }
+
+    // Only store complete, owned values. Neither a borrowed field nor
     // a projected subset of the error is a substitute for the boxed payload.
     // The standard conversion consumes the payload, so Copy is unnecessary.
     pub fn opaque_error_payload(&self, ty: Ty<'tcx>) -> Option<String> {
+        // The standard &str conversion owns the same text as From<String>.
+        if self.boxed_error_text(ty) {
+            return Some("str".into());
+        }
         let ty::Adt(def, args) = *ty.kind() else { return None };
         if !def.did().is_local()
             || !args.is_empty()
@@ -3986,7 +3996,7 @@ impl<'tcx> Types<'tcx> {
         Some(format!("pub enum BaOpaqueError {{ {} }}", variants.join(", ")))
     }
 
-    // A carrier may retain a caller-supplied token or a proven local error.
+    // A carrier may retain a caller-supplied token or a proven owned error.
     // Keep the trait object unavailable in ordinary signatures.
     fn field_type(&self, ty: Ty<'tcx>) -> Code {
         let ty::Adt(def, args) = *ty.kind() else {
