@@ -313,10 +313,17 @@ impl<'tcx> Types<'tcx> {
                 .clauses
                 .iter()
                 .any(|(clause, _)| {
-                    matches!(clause.kind().skip_binder(), ty::ClauseKind::Trait(_))
-                        && !adt_clauses
+                    // Only region arithmetic is erased with the machine: any
+                    // other clause not already required by the cursor type
+                    // itself — trait bounds, projections, const evaluables —
+                    // can change what the impl means per instance, so the
+                    // universal proof fails conservatively.
+                    match clause.kind().skip_binder() {
+                        ty::ClauseKind::TypeOutlives(_) | ty::ClauseKind::RegionOutlives(_) => false,
+                        _ => !adt_clauses
                             .iter()
-                            .any(|(adt_clause, _)| adt_clause.kind() == clause.kind())
+                            .any(|(adt_clause, _)| adt_clause.kind() == clause.kind()),
+                    }
                 })
             {
                 return None;

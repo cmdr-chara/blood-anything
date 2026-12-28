@@ -447,6 +447,82 @@ where
 """
 
 
+PROJECTION_IMPL = r"""
+pub trait Tag {
+    type Kind;
+}
+
+impl<'a, T> Iterator for Iter<'a, T>
+where
+    T: Tag<Kind = u8>,
+{
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next.map(|node| {
+            self.next = node.next.as_deref();
+            &node.elem
+        })
+    }
+}
+"""
+
+ADT_BOUND_LIB = r"""
+pub struct Node<T: Copy> {
+    pub elem: T,
+    pub next: Option<Box<Node<T>>>,
+}
+
+pub struct Stack<T: Copy> {
+    head: Option<Box<Node<T>>>,
+}
+
+pub struct Iter<'a, T: Copy> {
+    next: Option<&'a Node<T>>,
+}
+
+impl<'a, T: Copy> Iterator for Iter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next.map(|node| {
+            self.next = node.next.as_deref();
+            &node.elem
+        })
+    }
+}
+
+impl<T: Copy> Drop for Stack<T> {
+    fn drop(&mut self) {
+        let mut cur = self.head.take();
+        while let Some(mut boxed) = cur {
+            cur = boxed.next.take();
+        }
+    }
+}
+
+impl<T: Copy> Stack<T> {
+    pub fn new() -> Self {
+        Stack { head: None }
+    }
+
+    pub fn push(&mut self, elem: T) {
+        let node = Box::new(Node {
+            elem,
+            next: self.head.take(),
+        });
+        self.head = Some(node);
+    }
+
+    pub fn cursor(&self) -> Iter<'_, T> {
+        Iter {
+            next: self.head.as_deref(),
+        }
+    }
+}
+"""
+
+
 def blood_env():
     return {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"}
 
@@ -548,6 +624,7 @@ class ChainIter(unittest.TestCase):
             ("interposed deref yield", NEGATIVE_INTERPOSED_DEREF),
             ("drop on the cursor", NEGATIVE_DROP),
             ("conditional copy predicate", CONDITIONAL_IMPL),
+            ("projection bound", PROJECTION_IMPL),
         ]:
             sub = tmp / label.replace(" ", "_")
             sub.mkdir()
@@ -606,6 +683,30 @@ class ChainIter(unittest.TestCase):
             self.assertNotIn("Vec<(A, B)>", blood, label)
             self.assertNotIn("Vec<T>", blood.split("pub struct Node")[1] if "pub struct Node" in blood else "", label)
 
+
+    def test_chain_iter_adt_bound_universal_accepts(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ba-chainadtbound-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "src").mkdir()
+        (tmp / "Cargo.toml").write_text(
+            '[package]\nname = "adtbound"\nversion = "0.1.0"\nedition = "2021"\n\n'
+            '[lib]\nname = "adtbound"\npath = "src/lib.rs"\n'
+        )
+        (tmp / "src/lib.rs").write_text(ADT_BOUND_LIB)
+        port = tmp / "port"
+        result = subprocess.run(
+            [*CLI, str(tmp / "Cargo.toml"), str(port), "--rustc"],
+            capture_output=True, text=True, env=blood_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-800:])
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        # The T: Copy bound is required by the cursor type itself, so the
+        # universal impl proof stands and the machine exists.
+        self.assertIsNone(
+            items["<Iter<'a, T> as std::iter::Iterator>::next"]["todo"],
+            "ADT-bound universal impl must prove",
+        )
 
     def test_chain_iter_disjoint_impls_refuse(self):
         tmp = Path(tempfile.mkdtemp(prefix="ba-chaindisjoint-"))
