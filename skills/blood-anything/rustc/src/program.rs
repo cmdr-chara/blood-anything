@@ -583,6 +583,15 @@ fn callable<'tcx>(
         .collect();
     let static_factory = inputs.is_empty() && types.static_handle(output).is_some();
     let output = tcx.erase_and_anonymize_regions(output);
+    // A shared reference output becomes an owned snapshot copy: the closures
+    // this representation accepts are non-capturing, so the reference can
+    // only name input data or statics, and copying immutable data preserves
+    // every observable read. The lifetime tie to the input is preserved
+    // because both sides use the same copy semantics.
+    let mut output = output;
+    while let ty::Ref(_, inner, hir::Mutability::Not) = output.kind() {
+        output = *inner;
+    }
     let input_ok = |ty: ty::Ty<'tcx>| {
         let inner = ty.peel_refs();
         !crate::types::wide_int(inner)
