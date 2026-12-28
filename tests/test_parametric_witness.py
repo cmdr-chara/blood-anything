@@ -236,5 +236,54 @@ class ParametricWitness(unittest.TestCase):
         self.assertNotIn("impl<E> BaTrait_Deserializer", blood)
 
 
+    def test_higher_ranked_bound_refused(self):
+        # A for<>-quantified where-clause is an obligation the Blood impl
+        # cannot represent at all: the witness must stay out.
+        source = BASE.replace(
+            "pub trait Deserializer {",
+            "pub trait Rel<'a> {}\nimpl<'a, T> Rel<'a> for T {}\n\npub trait Deserializer {",
+        ).replace(
+            "impl<E> Deserializer for I128Deserializer<E> {",
+            "impl<E> Deserializer for I128Deserializer<E> where for<'a> E: Rel<'a> {",
+        )
+        report, blood = self.translate(source)
+        self.assertNotIn("impl<E> BaTrait_Deserializer<E> for I128Deserializer<E>", blood)
+
+    def test_concrete_and_generic_rows_coexist(self):
+        # A concrete impl and a parametric impl of the same trait each get
+        # their own witness row when both are exercised: no overlap, no
+        # displacement either way.
+        source = BASE.replace(
+            "impl<E> Deserializer for I128Deserializer<E> {",
+            "pub struct ConcreteDeserializer { value: u64 }\n"
+            "\nimpl Deserializer for ConcreteDeserializer {\n"
+            "    type Error = ();\n"
+            "    fn any(self) -> Result<Number, ()> {\n"
+            "        Ok(Number(self.value))\n"
+            "    }\n"
+            "}\n"
+            "\npub fn deserialize_number<D>(de: D) -> Result<Number, D::Error>\n"
+            "where\n"
+            "    D: Deserializer,\n"
+            "{\n"
+            "    de.any()\n"
+            "}\n"
+            "\nimpl<E> Deserializer for I128Deserializer<E> {",
+        ).replace(
+            "pub fn probe(x: u32) -> u32 {",
+            "pub fn probe_concrete(x: u32) -> u32 {\n"
+            "    let de = ConcreteDeserializer { value: (x % 100) as u64 };\n"
+            "    match deserialize_number(de) {\n"
+            "        Ok(v) => v.0 as u32,\n"
+            "        Err(_) => 0,\n"
+            "    }\n"
+            "}\n"
+            "\npub fn probe(x: u32) -> u32 {",
+        )
+        report, blood = self.translate(source)
+        self.assertIn("impl<E> BaTrait_Deserializer<E> for I128Deserializer<E>", blood)
+        self.assertIn("for ConcreteDeserializer", blood)
+
+
 if __name__ == "__main__":
     unittest.main()

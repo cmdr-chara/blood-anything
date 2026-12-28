@@ -6451,17 +6451,15 @@ impl<'tcx> Program<'tcx> {
             .instantiate_identity()
             .skip_normalization();
         let self_ty = imp_trait.self_ty();
-        // Where-clauses on the impl are obligations Blood cannot preserve on
-        // the unconditional impl block: refuse them rather than weaken the
-        // requirement.
         use rustc_middle::ty::ClauseKind;
         // Where-clauses on the impl are obligations the Blood impl must
-        // preserve exactly: a trait clause is admissible only when every
-        // method translation carries the same rendered bound on its own
-        // generics (Blood impls can declare bounded type parameters). The
-        // impl header's own trait reference and the implicit Sized bound
-        // are not obligations.
-        let mut required_bounds: Vec<(u32, DefId)> = Vec::new();
+        // preserve exactly: a positive, non-higher-ranked trait clause on a
+        // type parameter is admissible only when every method translation
+        // carries the same fully-rendered bound - trait name and every type
+        // argument - on its own generics. The impl header's own trait
+        // reference and the implicit Sized bound are not obligations. Every
+        // other clause kind is not representable and refuses the witness.
+        let mut required_bounds: Vec<(u32, String)> = Vec::new();
         let mut unpreservable = false;
         for (unnormalized, _) in tcx
             .explicit_clauses_of(imp)
@@ -6469,6 +6467,10 @@ impl<'tcx> Program<'tcx> {
             .iter()
         {
             let kind = unnormalized.skip_normalization();
+            if !kind.kind().bound_vars().is_empty() {
+                unpreservable = true;
+                break;
+            }
             match kind.kind().skip_binder() {
                 ClauseKind::Trait(trait_clause) => {
                     if tcx.is_lang_item(trait_clause.trait_ref.def_id, crate::LangItem::Sized)
@@ -6477,6 +6479,10 @@ impl<'tcx> Program<'tcx> {
                     {
                         continue;
                     }
+                    if trait_clause.polarity != ty::ClausePolarity::Positive {
+                        unpreservable = true;
+                        break;
+                    }
                     let self_param = match trait_clause.trait_ref.self_ty().kind() {
                         ty::Param(param) => param.index,
                         _ => {
@@ -6484,13 +6490,39 @@ impl<'tcx> Program<'tcx> {
                             break;
                         }
                     };
-                    required_bounds.push((self_param, trait_clause.trait_ref.def_id));
+                    // Render the full bound: the trait name and every type
+                    // argument must be representable, so a bound with
+                    // arguments can never be confused with another arity.
+                    let mut rendered = crate::types::trait_name(tcx, trait_clause.trait_ref.def_id);
+                    let type_args: Vec<_> = trait_clause
+                        .trait_ref
+                        .args
+                        .iter()
+                        .skip(1)
+                        .filter_map(|arg| arg.as_type())
+                        .collect();
+                    if !type_args.is_empty() {
+                        let mut parts = Vec::new();
+                        for ty in type_args {
+                            match self.types.blood(ty) {
+                                Ok(part) => parts.push(part),
+                                Err(_) => {
+                                    unpreservable = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if unpreservable {
+                            break;
+                        }
+                        rendered = format!("{rendered}<{}>", parts.join(", "));
+                    }
+                    required_bounds.push((self_param, rendered));
                 }
-                ClauseKind::Projection(_) => {
+                _ => {
                     unpreservable = true;
                     break;
                 }
-                _ => {}
             }
         }
         if unpreservable {
@@ -6566,21 +6598,21 @@ impl<'tcx> Program<'tcx> {
                 return None;
             }
             // Every where-clause obligation of the impl must be preserved by
-            // a bound the method translation actually carries.
-            for &(param_index, bound) in &required_bounds {
-                let Some(param) = own_params.iter().find(|param| param.index == param_index)
+            // exactly the same fully-rendered bound - name and every type
+            // argument - in the method translation generics.
+            for (param_index, bound) in &required_bounds {
+                let Some(param) = own_params.iter().find(|param| param.index == *param_index)
                 else {
                     return None;
                 };
                 let owner = crate::types::type_param_name(param.name, param.index);
-                let bound_name = crate::types::trait_name(tcx, bound);
                 let carried = generic_names.iter().any(|declaration| {
                     let (head, rest) = declaration.split_once(':').unwrap_or(("", ""));
                     head.trim() == owner
                         && rest
                             .split('+')
                             .map(str::trim)
-                            .any(|candidate| candidate == bound_name || candidate.starts_with(&format!("{bound_name}<")))
+                            .any(|candidate| candidate == bound)
                 });
                 if !carried {
                     return None;
@@ -11246,21 +11278,34 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 definitions.push(definition);
             }
         }
-        // Parametric impls of this trait forward every exercised operation
-        // to the translated bodies of the exact impl. The builder shared
-        // with the forwarding validation decides availability, so emission
-        // and validation cannot disagree.
+        // Parametric witness impls are emitted only for the exact implementors
+        // the forwarding validation actually proved: live solver obligations
+        // resolve to one impl each through the same selection the validation
+        // uses, so the emission can never cover impls that were never
+        // requested nor overlap the concrete rows, which are driven by their
+        // own concrete witnesses.
         if !operations.is_empty() {
             let mut emitted_impls = std::collections::HashSet::new();
-            for imp in tcx.all_impls(id) {
-                if !emitted_impls.insert(imp) {
+            for f in program.functions.values() {
+                if f.todo.is_some() {
                     continue;
                 }
-                if let Some(definition) = program.parametric_witness_definition(
-                    id, imp, &name, &associated, &operations,
-                ) {
-                    if !definitions.contains(&definition) {
-                        definitions.push(definition);
+                for &(owner, actual) in &f.solver_witnesses {
+                    if owner != id {
+                        continue;
+                    }
+                    let Some(imp) = program.selected_parametric_impl(id, actual) else {
+                        continue;
+                    };
+                    if !emitted_impls.insert(imp) {
+                        continue;
+                    }
+                    if let Some(definition) = program.parametric_witness_definition(
+                        id, imp, &name, &associated, &operations,
+                    ) {
+                        if !definitions.contains(&definition) {
+                            definitions.push(definition);
+                        }
                     }
                 }
             }
