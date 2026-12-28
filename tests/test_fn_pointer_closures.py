@@ -131,7 +131,7 @@ pub fn call_cell() -> i32 {
             item = next(item for item in report["functions"] if item["name"] == "call_cell")
             self.assertEqual(item["todo"], "unsupported function callback")
 
-    def test_effectful_and_generic_function_items_stay_blocked(self):
+    def test_specialize_copy_item_and_refuse_unsupported_pointers(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "unsupported_fnptr.rs"
@@ -144,10 +144,11 @@ pub fn call_mut() -> u32 {
     x
 }
 fn generic<T: Copy>(x: T) -> T { x }
-pub fn call_generic() -> u32 {
+pub fn call_generic(x: u32) -> u32 {
     let f: fn(u32) -> u32 = generic::<u32>;
-    f(1)
+    f(x)
 }
+pub fn indirect(x: u32) -> u32 { call_generic(x) }
 fn identity(s: String) -> String { s }
 pub fn call_owned(s: String) -> String {
     let f: fn(String) -> String = identity;
@@ -159,10 +160,29 @@ pub fn call_constructor(n: u32) -> Option<u32> {
 }
 """)
             port = root / "port"
-            subprocess.run([*CLI, source, port], check=True, capture_output=True, text=True)
+            subprocess.run(
+                [*CLI, source, port, "--verify", "--edges"],
+                check=True, capture_output=True, text=True,
+            )
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
             self.assertEqual(items["call_mut"]["todo"], "unsupported function callback")
-            self.assertEqual(items["call_generic"]["todo"], "unsupported function callback")
+            self.assertCountEqual(report["verified_symbols"], ["call_generic", "indirect"])
+            self.assertEqual(report["verified_samples"], 64)
             self.assertEqual(items["call_owned"]["todo"], "unsupported function callback")
             self.assertEqual(items["call_constructor"]["todo"], "unsupported function callback")
+            with (port / "port.blood").open("a") as output:
+                output.write("""
+test "copy item generic and specialization" {
+    assert generic<u32>(move 4294967295u32) == 4294967295u32
+    assert generic__u32(4294967295u32) == 4294967295u32
+}
+""")
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "item-db"],
+                cwd=port, capture_output=True, text=True,
+                env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
+            )
+            log = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, log)
+            self.assertIn("picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", log)
