@@ -576,6 +576,13 @@ fn callable<'tcx>(
     // A function value has no fail channel. Only the outer Result travels
     // as a value, and only its success payload can be a tied snapshot.
     let result = result_parts(tcx, output);
+    // Fallible FnMut calls need the stateful trait receiver so that an
+    // error still leaves the caller with the updated callback.
+    if result.is_some() && kinds.contains(&ty::ClosureKind::FnMut)
+        && !kinds.contains(&ty::ClosureKind::Fn)
+    {
+        return Ok(None);
+    }
     let success = result.map_or(output, |(ok, _)| ok);
     let mut snapshot_param = None;
     if let ty::Ref(region, inner, hir::Mutability::Not) = *success.kind()
@@ -595,7 +602,10 @@ fn callable<'tcx>(
             return Err("unsupported callback snapshot".into());
         }
     } else if !static_factory && types.borrowed(success) {
-        return Err("unsupported borrowed callback output".into());
+        if kinds.contains(&ty::ClosureKind::Fn) {
+            return Err("unsupported borrowed callback output".into());
+        }
+        return Ok(None);
     }
     let Some(erased_output) = erased.term.as_type() else { return Ok(None) };
     let output = tcx.erase_and_anonymize_regions(erased_output);
