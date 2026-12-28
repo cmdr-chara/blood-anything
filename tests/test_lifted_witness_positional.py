@@ -730,5 +730,88 @@ class LiftedAbsorbingConflict(unittest.TestCase):
             self.assertEqual(result["refused"], 0)
 
 
+
+class InconsistentPositions(unittest.TestCase):
+    def test_two_positions_refused_port_clean(self):
+        # E sits at positional index 0 in alpha but at index 1 in beta:
+        # unifying them into one trait-level parameter would substitute at
+        # least one method incorrectly, so every dependent must be refused
+        # and the emitted port must still pass blood check in full.
+        lib = """
+use std::fmt;
+
+pub struct E1;
+impl fmt::Display for E1 {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("e1") }
+}
+
+pub trait TwoPos {
+    fn alpha<E>(&self, v: u64) -> Result<u64, E>;
+    fn beta<F, E>(&self, v: u64) -> Result<u64, E>;
+}
+pub struct Both2;
+impl TwoPos for Both2 {
+    fn alpha<E>(&self, v: u64) -> Result<u64, E> { Ok(v % 11) }
+    fn beta<F, E>(&self, v: u64) -> Result<u64, E> { Ok(v % 13) }
+}
+
+pub fn pos_generic<Er, V: TwoPos>(x: u64, c: V) -> Result<u64, Er> {
+    let a = c.alpha::<Er>(x)?;
+    let b = c.beta::<Er, Er>(x)?;
+    Ok(a + b)
+}
+pub fn use_pos(x: u32) -> u32 {
+    match pos_generic::<E1, Both2>((x % 100) as u64, Both2) {
+        Ok(v) => (v % 50) as u32,
+        Err(_) => 0,
+    }
+}
+
+// Positive control: a plain monomorphic body in the same crate must
+// survive untouched, keeping the port non-trivial for blood check.
+pub fn plain_add(x: u32) -> u32 {
+    (x + 7) % 50
+}
+"""
+        main = """
+fn main() {
+    println!("pa {}", rsapp::plain_add(3));
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "app"
+            (app / "src").mkdir(parents=True)
+            (app / "Cargo.toml").write_text(
+                '[package]\nname = "rsapp"\nversion = "0.1.0"\nedition = "2021"\n'
+            )
+            (app / "src" / "lib.rs").write_text(lib)
+            (app / "src" / "main.rs").write_text(main)
+            cargo = subprocess.run(
+                ["cargo", "build", "--release", "--quiet"], cwd=app, capture_output=True,
+            )
+            self.assertEqual(cargo.returncode, 0, cargo.stderr.decode()[-300:])
+            out = Path(tmp) / "out"
+            translate = subprocess.run(
+                CLI + [str(app / "Cargo.toml"), str(out)],
+                capture_output=True,
+            )
+            self.assertEqual(translate.returncode, 0, translate.stderr.decode()[-300:])
+            port = (out / "port.blood").read_text()
+            # No sentinel or empty parameter may ever be rendered.
+            self.assertNotIn("inconsistent", port)
+            # The inconsistent generic chain is refused (the bare generic
+            # body, which would need the witness rows)...
+            self.assertIn("// TODO pos_generic", port)
+            # ...while the positive control survives.
+            self.assertIn("pub fn plain_add", port)
+            # The whole port passes blood check.
+            check = subprocess.run(
+                ["blood", "check", "port.blood"],
+                cwd=out, capture_output=True,
+                env={"PATH": str(Path.home() / ".local/ba-tools") + ":/usr/bin:/bin",
+                     "BLOOD_NO_VERDICT_CACHE": "1"},
+            )
+            self.assertEqual(check.returncode, 0, check.stderr.decode()[-300:])
+
 if __name__ == "__main__":
     unittest.main()

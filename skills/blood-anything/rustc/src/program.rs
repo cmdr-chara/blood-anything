@@ -319,13 +319,14 @@ fn lifted_param_order_checked<'tcx>(operations: &[&Operation<'tcx>]) -> Option<V
     Some(names)
 }
 
+// Emptiness tests only: inconsistency is lifted-and-inexpressible, never
+// unlifted. No synthetic names are ever produced here; renderers must use
+// the checked form and skip the trait entirely on inconsistency.
 fn lifted_param_order<'tcx>(operations: &[Operation<'tcx>]) -> Vec<String> {
-    // An inconsistent order is not "unlifted": it is lifted and
-    // inexpressible, so the checked form must never collapse to empty.
-    // Callers that only test emptiness treat inconsistency as lifted,
-    // which is the refusing direction everywhere.
-    lifted_param_order_checked(&operations.iter().collect::<Vec<_>>())
-        .unwrap_or_else(|| vec!["__inconsistent_lifted_order__".into()])
+    match lifted_param_order_checked(&operations.iter().collect::<Vec<_>>()) {
+        Some(names) => names,
+        None => vec![String::new()],
+    }
 }
 
 fn generics_with_lifted_bounds<'tcx>(
@@ -11967,7 +11968,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         // lifted to shared parameters of the synthetic trait: the operation
         // declaration names the method's canonical parameter, so the trait
         // must bind exactly that name for the dispatch to typecheck.
-        let lifted_order = lifted_param_order(&operations.values().cloned().collect::<Vec<_>>());
+        let checked_order = lifted_param_order_checked(
+            &operations.values().collect::<Vec<_>>(),
+        );
+        let Some(lifted_order) = checked_order else {
+            // Positionally inconsistent method parameters cannot encode as
+            // shared trait parameters. Validation has already refused every
+            // dependent through the conflicted channel, so the sound outcome
+            // is no trait at all - never invented parameter names.
+            continue;
+        };
         for method_key in lifted_order {
             if !params.contains(&method_key) {
                 params.push(method_key);
