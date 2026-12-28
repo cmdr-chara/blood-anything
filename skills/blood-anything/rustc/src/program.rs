@@ -539,17 +539,29 @@ fn callable<'tcx>(
             kinds.push(tcx.fn_trait_kind_from_def_id(bound.def_id()).unwrap());
             inputs = Some(bound.trait_ref.args.type_at(1));
         }
-        if let Some(bound) = clause.as_projection_clause()
-            && let bound = tcx.instantiate_bound_regions_with_erased(bound)
+        if let Some(projection) = clause.as_projection_clause()
+            && let bound = projection.skip_binder()
             && is_param(bound.projection_term.self_ty())
             && tcx.is_lang_item(tcx.parent(bound.def_id()), crate::LangItem::FnOnce)
         {
-            output = bound.term.as_type();
+            // Compare the regions within this projection's binder. The
+            // separately quantified trait clause can use other bound indices.
+            if output.is_some() {
+                return Err("multiple callback output projections".into());
+            }
+            output = Some(projection);
         }
     }
-    let (Some(inputs), Some(output)) = (inputs, output) else {
+    let (Some(inputs), Some(projection)) = (inputs, output) else {
         return Ok(None);
     };
+    let bound = projection.skip_binder();
+    let Some(output) = bound.term.as_type() else { return Ok(None) };
+    let arguments = bound.projection_term.args.type_at(1);
+    let erased = tcx.instantiate_bound_regions_with_erased(projection);
+    if inputs != erased.projection_term.args.type_at(1) {
+        return Err("ambiguous callback inputs".into());
+    }
     let ty::Tuple(raw_inputs) = inputs.kind() else {
         return Ok(None);
     };
@@ -558,23 +570,40 @@ fn callable<'tcx>(
         .map(|ty| tcx.erase_and_anonymize_regions(ty))
         .collect();
     let static_factory = inputs.is_empty() && types.static_handle(output).is_some();
-    let output = tcx.erase_and_anonymize_regions(output);
+    // A function value has no fail channel. Only the outer Result travels
+    // as a value, and only its success payload can be a tied snapshot.
+    let result = result_parts(tcx, output);
+    let success = result.map_or(output, |(ok, _)| ok);
+    if let ty::Ref(region, inner, hir::Mutability::Not) = *success.kind()
+        && !static_factory
+    {
+        let ty::Tuple(parameters) = arguments.kind() else { return Ok(None) };
+        let tied = matches!(region.kind(), ty::ReBound(..))
+            && parameters.iter().any(|input| matches!(*input.kind(),
+                ty::Ref(source, _, hir::Mutability::Not) if source == region));
+        let data = tcx.erase_and_anonymize_regions(inner);
+        if !tied || types.borrowed(data) || !types.snapshot_cloneable_data(data) {
+            return Err("unsupported callback snapshot".into());
+        }
+    } else if !static_factory && types.borrowed(success) {
+        return Err("unsupported borrowed callback output".into());
+    }
+    let Some(erased_output) = erased.term.as_type() else { return Ok(None) };
+    let output = tcx.erase_and_anonymize_regions(erased_output);
+    let env = ty::TypingEnv::post_analysis(tcx, id);
     let input_ok = |ty: ty::Ty<'tcx>| {
         let inner = ty.peel_refs();
         !crate::types::wide_int(inner)
             && !ty.has_escaping_bound_vars()
             && !inner.has_escaping_bound_vars()
             && !matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+            && (!ty.is_ref() || inner.has_non_region_param() || inner.is_freeze(tcx, env))
     };
-    // A Result crosses calls on Blood's fail channel, which a function value
-    // cannot declare.
-    let fallible = output
-        .walk()
-        .filter_map(|arg| arg.as_type())
+    let nested_result = output.walk().skip(1).filter_map(|arg| arg.as_type())
         .any(|ty| result_parts(tcx, ty).is_some());
     if inputs.iter().any(|ty| !input_ok(*ty))
-        || (types.borrowed(output) && !static_factory)
-        || fallible
+        || nested_result
+        || result.is_some_and(|(_, error)| types.borrowed(error))
     {
         if kinds.contains(&ty::ClosureKind::Fn) {
             return Err("unsupported function parameter".into());
