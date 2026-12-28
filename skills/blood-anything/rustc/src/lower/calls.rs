@@ -2700,6 +2700,81 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.caller_param_has_trait(param.index, tr)
     }
 
+    // The generated Map witness is structural: `Map<I, F>: Iterator` is
+    // available when the inner iterator witness is available and rustc
+    // proves the caller's `F: FnMut` bound — the same proof rustc uses for
+    // the std impl. The output item type is the closure result, so no item
+    // operation can be forwarded from the inner iterator: item rows are
+    // resolved against the concrete output type at instantiation.
+    fn structural_map_forwarded(&self, tr: DefId, ty: Ty<'tcx>) -> bool {
+        let ty::Adt(def, args) = ty.kind() else {
+            return false;
+        };
+        if !matches!(self.tcx.crate_name(def.did().krate).as_str(), "core" | "std")
+            || !matches!(
+                self.tcx.def_path_str(def.did()).as_str(),
+                "core::iter::Map" | "std::iter::Map"
+            )
+        {
+            return false;
+        }
+        if args.len() != 2 {
+            return false;
+        }
+        let ty::Param(inner) = args.type_at(0).peel_refs().kind() else {
+            return false;
+        };
+        let ty::Param(callback) = args.type_at(1).peel_refs().kind() else {
+            return false;
+        };
+        self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
+            && self.caller_param_has_trait(inner.index, tr)
+            && self
+                .tcx
+                .lang_items()
+                .fn_mut_trait()
+                .is_some_and(|fn_mut| self.caller_param_has_trait(callback.index, fn_mut))
+    }
+
+    // A unique blanket implementation over Iterator — the Itertools shape —
+    // is structural for composite adapters: rustc selects the trait default
+    // through the blanket whenever the composite supplies Iterator, which the
+    // structural forwarding above proves. The blanket must constrain its
+    // parameter only with Iterator itself: any further bound would not be
+    // representable in the caller's blood signature.
+    fn structural_blanket_forwarded(&self, tr: DefId, ty: Ty<'tcx>) -> bool {
+        if !crate::types::unique_blanket_trait(self.tcx, tr) {
+            return false;
+        }
+        let Some(imp) = self.tcx.all_impls(tr).next() else {
+            return false;
+        };
+        let iterator = self.tcx.lang_items().iterator_trait();
+        let only_iterator = self.tcx.param_env(imp).caller_bounds().all(|clause| {
+            let Some(bound) = clause.as_trait_clause() else {
+                return true;
+            };
+            let bound = bound.skip_binder();
+            Some(bound.def_id()) == iterator
+                || self.tcx.is_diagnostic_item(rustc_span::sym::Sized, bound.def_id())
+                || matches!(
+                    self.tcx.def_path_str(bound.def_id()).as_str(),
+                    "core::marker::MetaSized" | "std::marker::MetaSized"
+                )
+        });
+        only_iterator && self.structural_witness_forwarded(ty)
+    }
+
+    // Only Map is admitted until the structural blanket impl emission covers
+    // the other composites: forwarding a witness blood cannot instantiate
+    // would produce a port the checker rejects, rather than a refused body.
+    fn structural_witness_forwarded(&self, ty: Ty<'tcx>) -> bool {
+        let Some(iterator) = self.tcx.lang_items().iterator_trait() else {
+            return false;
+        };
+        self.structural_map_forwarded(iterator, ty)
+    }
+
     fn structural_fuse_forwarded(&self, tr: DefId, ty: Ty<'tcx>) -> bool {
         if !crate::types::is_std_iter_fuse(self.tcx, ty) {
             return false;
@@ -2773,6 +2848,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || structural_trait_implementation(self.tcx, tr, arg)
                     || self.structural_fuse_forwarded(tr, arg)
                     || self.structural_enumerate_forwarded(tr, arg)
+                    || self.structural_map_forwarded(tr, arg)
+                    || self.structural_blanket_forwarded(tr, arg)
                     || matches!(arg.kind(), ty::Param(param)
                         if self.tcx.param_env(self.id).caller_bounds().any(|clause| {
                             let Some(bound) = clause.as_trait_clause() else {
