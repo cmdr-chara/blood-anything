@@ -4553,6 +4553,30 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 let rendered = self.lower.ty(ty)?;
                 return Ok(format!("{rendered}.None"));
             }
+            // Blood's std.Result variants take their payload positionally,
+            // so the struct-literal enum zero shape does not typecheck.
+            if crate::types::result_parts(self.tcx(), ty).is_some() {
+                let rendered = self.lower.ty(ty)?;
+                for variant in def.variants() {
+                    if variant.fields.len() != 1 {
+                        continue;
+                    }
+                    let field_ty = self.normalize_ty(
+                        variant
+                            .fields
+                            .iter()
+                            .next()
+                            .expect("single-field variant")
+                            .ty(self.tcx(), args)
+                            .skip_normalization(),
+                    );
+                    if let Ok(zero) = self.machine_zero(field_ty) {
+                        let variant_name = crate::types::ident(variant.name);
+                        return Ok(format!("({rendered}).{variant_name}({zero})"));
+                    }
+                }
+                return Err(format!("machine zero {ty}"));
+            }
             // Plain data structs have a structural zero: every field its own
             // zero. Anything with invariants (non-zero types, manual Drop) is
             // excluded because the constructor would not be a lie the machine
@@ -8251,6 +8275,80 @@ impl<'tcx> Lower<'_, 'tcx> {
     // value-level compiler for pure control flow: effects are only accepted
     // through explicitly understood standard operations. Anything else stays
     // a normal cross-crate call TODO.
+    // Render an external method as a standalone generic function. The
+    // machine is the only evaluator that never needs the absent local HIR
+    // or typeck: every type it reads comes from the MIR itself. Inputs are
+    // the function parameters directly; the signature path has already
+    // refused references, so every input is an ordinary machine value.
+    pub(crate) fn external_standalone_body(&mut self) -> Code {
+        let tcx = self.tcx;
+        let id = self.key.id;
+        if id.is_local() || !tcx.is_mir_available(id) || tcx.intrinsic(id).is_some() {
+            return Err("external standalone unavailable".into());
+        }
+        let body = tcx.optimized_mir(id);
+        let args = self
+            .key
+            .args
+            .unwrap_or_else(|| ty::GenericArgs::identity_for_item(tcx, id));
+        if args.len() != tcx.generics_of(id).count() {
+            return Err("external standalone arguments".into());
+        }
+        let params = self.program.functions[&self.key].params.clone();
+        if body.arg_count != params.len() {
+            return Err("external standalone arity".into());
+        }
+        let mut inputs = Vec::new();
+        for (index, (name, _)) in params.iter().enumerate() {
+            let local = mir::Local::from_usize(index + 1);
+            let ty = ty::EarlyBinder::bind(tcx, body.local_decls[local].ty)
+                .instantiate(tcx, args)
+                .skip_normalization();
+            inputs.push(MirValue {
+                text: name.clone(),
+                ty,
+                shape: MirShape::Plain,
+            });
+        }
+        // Acyclic bodies evaluate as structured expressions, which preserve
+        // moves: the machine escape can only clone, and a clone of parametric
+        // data has no bound to satisfy it. The machine remains the fallback
+        // for cyclic control flow, exactly like the call-site inliner.
+        let mut env = HashMap::new();
+        for (index, input) in inputs.iter().enumerate() {
+            env.insert(mir::Local::from_usize(index + 1), input.clone());
+        }
+        let mut structured = MirInline::structured(self, body, args);
+        let mut gas = 220;
+        let mut path = HashSet::new();
+        if let Ok(result) = structured.eval_block(
+            mir::BasicBlock::ZERO,
+            env,
+            &mut gas,
+            &mut path,
+        ) && !MirInline::shape_has_address(&result.shape)
+            && !MirInline::shape_has_erased_dyn(&result.shape)
+        {
+            return Ok(format!("{{\n    {}\n}}", result.text));
+        }
+        let mut machine = MirInline {
+            lower: self,
+            body,
+            args,
+            depth: 0,
+            aliases: std::cell::RefCell::new(HashMap::new()),
+            alias_shapes: std::cell::RefCell::new(HashMap::new()),
+            closures: std::cell::RefCell::new(HashMap::new()),
+            closure_refs: std::cell::RefCell::new(HashMap::new()),
+            machine: true,
+            has_bounds_check: false,
+            enum_constraints: Vec::new(),
+            fmt_tail: false,
+            mutable_view_declarations: Vec::new(),
+        };
+        machine.eval_machine(inputs)
+    }
+
     pub(super) fn external_mir_call(
         &mut self,
         id: DefId,

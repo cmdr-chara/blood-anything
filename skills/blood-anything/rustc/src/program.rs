@@ -3742,6 +3742,88 @@ impl<'tcx> Function<'tcx> {
         Ok(())
     }
 
+    // Standalone external translations (seeded by exact witness needs) have
+    // no local HIR, so none of the shape probes apply. The ABI is the plain
+    // one: inputs render by type, non-Copy inputs move, outputs keep Result
+    // as a value because the machine renderer cannot rewrite the fail
+    // channel. Anything outside that envelope is refused conservatively.
+    fn external_signature(
+        &mut self,
+        types: &Types<'tcx>,
+        key: Key<'tcx>,
+        sig: ty::FnSig<'tcx>,
+        errors: &mut BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let tcx = types.tcx;
+        let id = key.id;
+        if sig.c_variadic() || sig.safety().is_unsafe() {
+            return Err("unsafe or variadic function".into());
+        }
+        let generics = tcx.generics_of(id);
+        for i in 0..generics.count() {
+            let param = generics.param_at(i, tcx);
+            match param.kind {
+                ty::GenericParamDefKind::Lifetime => (),
+                ty::GenericParamDefKind::Type { .. } => {
+                    if param.name == kw::SelfUpper {
+                        continue;
+                    }
+                    let name = type_param_name(param.name, param.index);
+                    let copy_bound = tcx.param_env(id).caller_bounds().any(|clause| {
+                        let Some(bound) = clause.as_trait_clause() else {
+                            return false;
+                        };
+                        let tr = bound.skip_binder();
+                        matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
+                            && Some(tr.def_id()) == tcx.lang_items().copy_trait()
+                    });
+                    if copy_bound {
+                        self.copies.insert(param.index);
+                        self.generics.push(format!("{name}: Copy"));
+                    } else {
+                        self.copy_relaxed = true;
+                        self.generics.push(name);
+                    }
+                }
+                ty::GenericParamDefKind::Const { .. } => {
+                    return Err("external const parameter".into());
+                }
+            }
+        }
+        for (index, input) in sig.inputs().iter().enumerate() {
+            let ty = *input;
+            if ty.is_ref() {
+                return Err("external reference input".into());
+            }
+            if ty.walk().any(|arg| arg.as_type().is_some_and(|inner| inner.is_ref())) {
+                return Err("external borrowed input data".into());
+            }
+            let name = format!("arg{index}");
+            let mapped = types.signature_type(ty)?;
+            let copy = tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, id), ty);
+            if !copy || ty.has_non_region_param() {
+                self.owned.insert(index);
+            }
+            self.params.push((name, mapped));
+        }
+        let output = sig.output();
+        if output.is_ref() {
+            return Err("external reference output".into());
+        }
+        let mut output = output;
+        if let Some((value, error)) = crate::types::result_parts(tcx, output) {
+            let vb = types.signature_type(value)?;
+            let eb = types.blood(error)?;
+            self.output = format!("std.Result<{vb}, {eb}>");
+            self.error_value = true;
+            return Ok(());
+        }
+        self.output = types.signature_type(output)?;
+        let _ = errors;
+        let _ = &mut output;
+        Ok(())
+    }
+
     fn signature(
         &mut self,
         types: &Types<'tcx>,
@@ -3757,6 +3839,9 @@ impl<'tcx> Function<'tcx> {
             Some(ty::TypingEnv::post_analysis(tcx, id))
         });
         let mut sig = normalized_signature(tcx, key)?;
+        if !id.is_local() {
+            return self.external_signature(types, key, sig, errors);
+        }
         if key.args.is_none() && tcx.generics_of(id).count() > 0 {
             Self::check_projection_names(tcx, id, sig)?;
         }
@@ -6534,9 +6619,12 @@ impl<'tcx> Program<'tcx> {
         let ty::Adt(adt, adt_args) = self_ty.kind() else {
             return None;
         };
-        if !adt.did().is_local() {
-            return None;
-        }
+        // Locality of the implementor is no longer a gate by itself: the
+        // substantive requirement is that every method the witness forwards
+        // to is translated with a compatible ABI, which the operation loop
+        // below verifies for local and external bodies alike. External
+        // methods reach the map only through exact-witness seeding, so an
+        // unseeded external impl simply has no methods and fails there.
         // The impl type arguments must be exactly its own type parameters in
         // order: a partial or reordered specialization cannot be expressed.
         let own_params: Vec<_> = tcx
@@ -6971,6 +7059,17 @@ impl<'tcx> Program<'tcx> {
                 Some(ty::TypingEnv::post_analysis(self.types.tcx, key.id))
             });
         let mut lower = Lower::new(self, key);
+        if !key.id.is_local() {
+            let code = lower
+                .external_standalone_body()
+                .map(|code| lower.wrap_prologue(code));
+            self.types
+                .projection_substitutions
+                .replace(previous_substitutions);
+            self.types.nested_projections.replace(previous_nested);
+            self.types.typing_env.replace(previous_env);
+            return (code, lower);
+        }
         if components {
             lower.component_ops = Some(Vec::new());
         }
@@ -9177,6 +9276,64 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         f.effects = effects;
         f.calls = calls;
         cursor += 1;
+        // Exact witness needs seed external impl methods: when the solver
+        // proved a forwarding for an implementor whose selected impl is
+        // external, the witness can only be emitted if the impl's methods
+        // for that very trait translate as standalone machine bodies. Seed
+        // exactly those, once; methods that fail become TODOs and only
+        // matter when an exercised operation actually needs them.
+        let mut seeds = Vec::new();
+        for scanned in program.functions.values() {
+            for &(tr, arg) in &scanned.solver_witnesses {
+                let Some(imp) = program.selected_parametric_impl(tr, arg) else {
+                    continue;
+                };
+                if imp.is_local() {
+                    continue;
+                }
+                for item in tcx.associated_items(imp).in_definition_order() {
+                    if !matches!(item.kind, rustc_middle::ty::AssocKind::Fn { .. }) {
+                        continue;
+                    }
+                    let key = Key::original(item.def_id);
+                    if !program.functions.contains_key(&key) && !seeds.contains(&key) {
+                        seeds.push(key);
+                    }
+                }
+            }
+        }
+        for key in seeds {
+            // External methods have no entry in the local name registry;
+            // derive the same receiver_method stem the registry uses.
+            let stem = if let Some(registered) = program.types.names.get(&key.id) {
+                registered.clone()
+            } else {
+                let base = tcx.item_name(key.id).to_string();
+                let stem = if let Some(imp) = tcx.impl_of_assoc(key.id) {
+                    let receiver = tcx.type_of(imp).instantiate_identity().skip_normalization();
+                    format!(
+                        "{}_{}",
+                        receiver
+                            .to_string()
+                            .replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
+                        base.trim_start_matches("r#")
+                    )
+                } else {
+                    base
+                };
+                stem.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+            };
+            let mut f = Function {
+                name: unique_name(stem, &mut program.global_names),
+                ..Function::default()
+            };
+            f.todo = f
+                .signature(&program.types, key, &mut errors, required_traits(key.id))
+                .err();
+            program.functions.insert(key, f);
+            depths.push(0);
+            ids.push(key);
+        }
     }
 
     // Propagated trait requirements must be visible in every caller's

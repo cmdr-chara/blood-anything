@@ -668,11 +668,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         let mut prologues = Vec::new();
         let sig = normalized_signature(tcx, key).expect("only lower validated signatures");
-        for (i, param) in tcx
-            .hir_body_owned_by(id.expect_local())
-            .params
-            .iter()
-            .enumerate()
+        // External standalone translations have no local HIR: the machine
+        // binds their inputs directly from the MIR argument locals.
+        let local_params: &[_] = if id.is_local() {
+            tcx.hir_body_owned_by(id.expect_local()).params
+        } else {
+            &[]
+        };
+        for (i, param) in local_params.iter().enumerate()
         {
             if let PatKind::Binding(mode, binding, _, _) = param.pat.kind {
                 if let Some(length) = program.functions[&key].array_len_guards.get(&i) {
@@ -721,6 +724,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         let mut byte_cursors = HashMap::new();
         if let Some(index) = program.functions[&key].byte_cursor_input
+            && id.is_local()
             && let Some(param) = tcx.hir_body_owned_by(id.expect_local()).params.get(index)
             && let PatKind::Binding(_, binding, _, None) = param.pat.kind
         {
@@ -737,7 +741,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             id,
             key,
             check: Checked {
-                raw: tcx.typeck(id.expect_local()),
+                raw: if id.is_local() {
+                    tcx.typeck(id.expect_local())
+                } else {
+                    tcx.typeck(
+                        tcx.hir_body_owners()
+                            .next()
+                            .expect("external translation needs one local body"),
+                    )
+                },
                 tcx,
                 args: key.args.or_else(|| {
                     program.functions[&key].field_slice.as_ref().map(|view| view.args)
@@ -829,7 +841,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             fmt_enum_constraints: Default::default(),
             forwarded_format_args: HashSet::new(),
             terminated_blocks: HashSet::new(),
-            result_exits: result_exits(tcx.hir_body_owned_by(id.expect_local()).value),
+            result_exits: if id.is_local() {
+                result_exits(tcx.hir_body_owned_by(id.expect_local()).value)
+            } else {
+                HashSet::new()
+            },
             raw_results: HashSet::new(),
             std_results: HashSet::new(),
             at_subject: RefCell::new(None),
