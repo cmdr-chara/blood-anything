@@ -5202,6 +5202,15 @@ pub struct Program<'tcx> {
     // surface needs translated on demand, and the callers that accepted the
     // requirement optimistically: (impl block, caller key) for invalidation.
     pub external_method_demands: std::cell::RefCell<Vec<rustc_span::def_id::DefId>>,
+    // Concrete local implementors of dependency-crate traits proven inside
+    // inlined MIR bodies. They join the scan-indexed witness surface once
+    // the worklist drains, before validation and emission read it.
+    pub pending_witness_impls: std::cell::RefCell<Vec<(rustc_span::def_id::DefId, rustc_span::def_id::DefId)>>,
+    // Demanded external originals requested through static resolution whose
+    // MIR body has not finished lowering yet. Calls to them must not be
+    // emitted while the outcome is unknown: machine inlining is strictly
+    // preferable, and a body that fails leaves the inventory entirely.
+    pub external_unproven: std::cell::RefCell<std::collections::HashSet<Key<'tcx>>>,
     pub conditional_dependents:
         std::cell::RefCell<Vec<(rustc_span::def_id::DefId, rustc_span::def_id::DefId)>>,
 }
@@ -6426,7 +6435,12 @@ impl<'tcx> Program<'tcx> {
         );
         while let Some(target) = queue.pop() {
             for &(id, index) in callers.get(&target).into_iter().flatten() {
-                let callee = &self.functions[&target];
+                let Some(callee) = self.functions.get(&target) else {
+                    // Removed failed external originals leave no target;
+                    // every caller referencing them was blocked before the
+                    // removal, so there is nothing left to propagate.
+                    continue;
+                };
                 let effects = callee.effects.clone();
                 let blocked = callee.todo.is_some();
                 let reason = blocked.then(|| format!("blocked by {}", callee.name));
@@ -8235,6 +8249,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut ids: Vec<_> = ids.into_iter().map(Key::original).collect();
     let mut program = Program {
         external_method_demands: std::cell::RefCell::new(Vec::new()),
+        pending_witness_impls: std::cell::RefCell::new(Vec::new()),
+        external_unproven: std::cell::RefCell::new(std::collections::HashSet::new()),
         conditional_dependents: std::cell::RefCell::new(Vec::new()),
         conditional_bound_needs: std::cell::RefCell::new(std::collections::HashSet::new()),
         types,
@@ -8348,6 +8364,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             continue;
         }
         let mut lowered = program.body(id);
+        program.external_unproven.borrow_mut().remove(&id);
         let trait_risk = lowered.0.is_ok()
             && lowered.1.operations.iter().any(|operation| {
                 operation.concrete_witness
@@ -8382,6 +8399,28 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         let (body, lower) = lowered;
         if let Some(key) = lower.request {
+            if !program.types.names.contains_key(&key.id) {
+                // Statically resolved external callees reach the worklist
+                // only through this request: register their base name the
+                // same way the demand drain does.
+                let base = ident(tcx.item_name(key.id));
+                let stem = if let Some(imp) = tcx.impl_of_assoc(key.id) {
+                    let receiver = tcx.type_of(imp).instantiate_identity().skip_normalization();
+                    format!(
+                        "{}_{}",
+                        receiver
+                            .to_string()
+                            .replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
+                        base.trim_start_matches("r#")
+                    )
+                } else {
+                    base.trim_start_matches("r#").to_owned()
+                };
+                program
+                    .types
+                    .names
+                    .insert(key.id, unique_name(stem, &mut program.global_names));
+            }
             let mut stem = program.types.names[&key.id].clone();
             if let Some(args) = key.args {
                 let suffix = args
@@ -8411,6 +8450,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             } else {
                 Some("specialization recursion limit".into())
             };
+            if !key.id.is_local() && key.args.is_none() {
+                program.external_unproven.borrow_mut().insert(key);
+            }
             program.functions.insert(key, f);
             depths.push(depth);
             ids.push(key);
@@ -9366,6 +9408,30 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 && program.functions[key].todo.is_some()
         })
         .collect();
+    // Statically demanded external callees can be referenced by recorded
+    // calls before their body outcome is known. Block those callers before
+    // the key leaves the inventory, so propagation sees the dependency.
+    for key in &external_originals {
+        let name = program.functions[key].name.clone();
+        let mut blocked_any = false;
+        for id in ids.iter().copied() {
+            if id == *key {
+                continue;
+            }
+            let references = program.functions[&id]
+                .calls
+                .iter()
+                .any(|call| call.target == *key);
+            if references && program.functions[&id].todo.is_none() {
+                program.functions.get_mut(&id).unwrap().todo =
+                    Some(format!("blocked by {name}"));
+                blocked_any = true;
+            }
+        }
+        if blocked_any {
+            program.propagate(&ids);
+        }
+    }
     for key in external_originals {
         program.functions.remove(&key);
     }
@@ -9374,6 +9440,19 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             || key.args.is_some()
             || program.functions.contains_key(key)
     });
+    // Demand-driven witness surface extension: implementors proven inside
+    // inlined bodies join the scan index before validation and emission
+    // read it, so their rows render exactly like scan-registered ones.
+    for (owner, imp) in program.pending_witness_impls.borrow().iter() {
+        let entries = program
+            .types
+            .trait_implementations
+            .entry(*owner)
+            .or_default();
+        if !entries.contains(imp) {
+            entries.push(*imp);
+        }
+    }
     program.validate_concrete_witnesses(&ids, &transitive_witnesses);
     crate::lower::emit_state_methods(&mut program, &ids, &mut definitions);
     program.propagate(&ids);
@@ -9532,10 +9611,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 false,
             ),
         };
+        // Removed failed external originals have no entry left; the caller
+        // is blocked either way, so the dependency list simply omits them.
         let calls: Vec<_> = f
             .calls
             .iter()
-            .map(|c| &program.functions[&c.target].name)
+            .filter_map(|c| program.functions.get(&c.target).map(|target| &target.name))
             .collect();
         let mut item = json!({"name":name, "rust":path, "location":loc, "todo":f.todo,
             "calls":calls, "needs":f.effects.needs, "fails":f.effects.fails, "mut_params":f.effects.mutable,

@@ -2941,6 +2941,37 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                 .borrow_mut()
                 .push(ty::TraitRef::new(self.tcx(), owner, [implementor_ty]));
         }
+        if !implementor_ty.has_non_region_param() && !owner.is_local() {
+            // A concrete implementor inside an inlined external body never
+            // passed through the caller's own ordering scan: register it in
+            // the same witness surface a direct local call would use, so
+            // resolution, validation and row emission all agree.
+            if let Some((imp, _)) = self
+                .lower
+                .resolve_impl_mapped(owner, implementor_ty, true)
+            {
+                let mut impls = self.lower.program.cross_impls.borrow_mut();
+                let key = (owner, imp, implementor_ty);
+                if !impls.contains(&key) {
+                    impls.push(key);
+                }
+                // The scan only indexes impls of local traits, so a concrete
+                // local implementor of a dependency trait is invisible to
+                // witness resolution even though rustc selects it. Register
+                // it here, driven by actual use inside an inlined body; the
+                // entries merge into the scan surface once lowering ends.
+                if imp.is_local() {
+                    let mut pending = self.lower.program.pending_witness_impls.borrow_mut();
+                    let key = (owner, imp);
+                    if !pending.contains(&key) {
+                        pending.push(key);
+                    }
+                }
+                self.lower
+                    .concrete_witnesses
+                    .push((owner, implementor_ty));
+            }
+        }
         Ok(Some(MirValue {
             text: call,
             ty: output_ty,

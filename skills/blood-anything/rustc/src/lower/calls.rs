@@ -3839,9 +3839,34 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // conversion call needs the callee's dedicated array-view
                 // variant. Resume this body once that signature is available.
                 self.request = Some(key);
+            } else if key.is_original()
+                && key.array_views == 0
+                && !key.id.is_local()
+                && self.tcx.is_mir_available(key.id)
+                && matches!(self.tcx.def_kind(key.id), DefKind::Fn | DefKind::AssocFn)
+            {
+                // A statically resolved external callee (rustc selected the
+                // concrete impl) carries its MIR in every consumer crate.
+                // Demand it like an instance request: the caller resumes
+                // once the signature exists, and failure of the external
+                // body propagates to the caller afterwards.
+                self.request = Some(key);
             }
             return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
         };
+        if key.is_original()
+            && key.array_views == 0
+            && !key.id.is_local()
+            && (function.todo.is_some()
+                || self.program.external_unproven.borrow().contains(&key))
+        {
+            // A demanded external whose body outcome is still unknown must
+            // not capture the call: falling back to machine inlining renders
+            // every body the inliner can prove, and only when the external
+            // body has actually lowered is the direct call sound to emit.
+            // Once lowering fails the key leaves the inventory entirely.
+            return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
+        }
         if function.shared_operation.is_some() {
             if payload.is_some() || bound_args.is_some() {
                 return Err("shared operation needs direct arguments".into());
@@ -7989,7 +8014,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             matches!(fun.kind, E::Path(_)) && args.len() == 2
                 && self.inline_dynamic_argument(target, &args[1])
         } else {
-            !self.program.functions.contains_key(&Key::original(target))
+            // A demanded external entry whose body is unproven or failed
+            // must not suppress inlining: it exists only as a fallback for
+            // callers the inliner cannot render, never as a rendering of
+            // record. Only a successfully lowered body is a real callee.
+            let key = Key::original(target);
+            !self.program.functions.contains_key(&key)
+                || self.program.external_unproven.borrow().contains(&key)
+                || self.program.functions[&key].todo.is_some()
         };
         if can_inline
             && let Some(code) =
@@ -12331,7 +12363,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // through the witness is rejected by Blood and stays a TODO.
     // The impl of `owner` for a concrete dependency type, when exactly one
     // impl in the dependency graph has that self type.
-    fn resolve_cross_impl(
+    pub(super) fn resolve_cross_impl(
         &self,
         owner: rustc_span::def_id::DefId,
         actual: rustc_middle::ty::Ty<'tcx>,
@@ -12350,7 +12382,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.resolve_impl_mapped(owner, actual, false)
     }
 
-    fn resolve_impl_mapped(
+    pub(super) fn resolve_impl_mapped(
         &self,
         owner: rustc_span::def_id::DefId,
         actual: rustc_middle::ty::Ty<'tcx>,
