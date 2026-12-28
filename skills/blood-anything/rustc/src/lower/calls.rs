@@ -4973,6 +4973,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                         let actual = types[type_index];
                         if matches!(actual.kind(), ty::Slice(_)) {
                             mapped.push(self.program.types.snapshot_type(actual)?);
+                        } else if self.program.types.exclusive_loan(actual).is_some()
+                            && args.iter().any(|arg| {
+                                matches!(*self.check.expr_ty_adjusted(arg).kind(),
+                                    ty::Ref(_, inner, hir::Mutability::Mut) if inner == actual)
+                            })
+                        {
+                            mapped.push(self.program.types.partial_view_type(actual)?);
                         } else {
                             mapped.push(self.ty(actual)?);
                         }

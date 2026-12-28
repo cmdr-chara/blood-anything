@@ -464,6 +464,14 @@ impl<'tcx> Types<'tcx> {
         self.views.get(&id)?.exclusive
     }
 
+    pub(crate) fn exclusive_loan(&self, ty: Ty<'tcx>) -> Option<Symbol> {
+        let id = ty.ty_adt_def()?.did();
+        if self.names.contains_key(&id) {
+            return None;
+        }
+        self.exclusive_view_field(id)
+    }
+
     fn exclusive_view_loan(
         &self,
         id: DefId,
@@ -513,7 +521,7 @@ impl<'tcx> Types<'tcx> {
                 self.names.get(&record.did())?;
             } else {
                 // An external record has no local loan protocol. Only expose
-                // a complete inert value for shared method reborrows.
+                // a complete inert value for checked method reborrows.
                 if inner.has_non_region_param()
                     || !inner.is_freeze(tcx, env)
                     || !self.snapshot_cloneable_data(inner)

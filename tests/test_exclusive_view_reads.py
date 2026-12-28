@@ -76,6 +76,26 @@ pub fn construct(grid: &mut Grid<u16>) -> u32 {
     let b = Band { grid, start: 1 };
     literal(&b)
 }
+pub fn scoped(pitch: u32) -> u32 {
+    let mut grid = Grid { pitch, pixels: vec![41u16] };
+    let mut b = Band { grid: &mut grid, start: 0 };
+    change(&mut b);
+    grid.pitch
+}
+pub fn reused(pitch: u32) -> u32 {
+    let mut grid = Grid { pitch, pixels: vec![41u16] };
+    let mut b = Band { grid: &mut grid, start: 0 };
+    change(&mut b);
+    change(&mut b);
+    grid.pitch
+}
+pub fn captured(pitch: u32) -> u32 {
+    let mut grid = Grid { pitch, pixels: vec![41u16] };
+    let mut b = Band { grid: &mut grid, start: 0 };
+    change(&mut b);
+    let read = || literal(&b);
+    read()
+}
 pub struct Other<'a> { grid: &'a mut Grid<std::cell::Cell<u16>>, start: u32 }
 pub fn hidden(b: &Other) -> u32 { b.grid.measure(b.start) }
 pub struct Pair<'a> { grid: &'a mut Grid<u16>, pub second: &'a mut Grid<u16>, start: u32 }
@@ -119,6 +139,7 @@ fn main() {
         assert_eq!((b.grid.pitch, b.grid.pixels[0]), (pitch, 41));
         change(&mut b);
         let changed = b.grid.pitch;
+        assert_eq!(scoped(pitch), changed);
         let mut tags = [0u8; 4];
         tags[0] = adjust(&mut b, 23u8);
         tags[1] = adjust(&mut b, 23u8);
@@ -177,10 +198,10 @@ class ExclusiveViewReads(unittest.TestCase):
         todos = self.translate(manifest)
         for name in ("inspect", "inspect__u8", "caller", "observe", "literal", "shift", "shifted",
                      "advance", "attempt", "Plane_measure", "local", "change", "adjust",
-                     "adjust__u8", "first", "second"):
+                     "adjust__u8", "first", "second", "scoped"):
             self.assertIsNone(todos[name], name)
         for name in ("direct", "store", "leak", "escape", "redirect", "consume", "make", "construct",
-                     "hidden", "ambiguous", "guarded", "nested_drop", "indirect"):
+             "hidden", "ambiguous", "guarded", "nested_drop", "indirect", "reused", "captured"):
             self.assertTrue(todos[name], name)
         rows = subprocess.check_output(["cargo", f"+{TOOLCHAIN}", "run", "--quiet"], cwd=self.root,
                                        text=True, stderr=subprocess.PIPE).splitlines()
@@ -206,6 +227,7 @@ test "loan {pitch}" {{
     assert b.grid.pitch == {pitch} && b.grid.pixels[0] == 41
     change(mut b)
     assert b.grid.pitch == {changed}
+    assert scoped({pitch}) == {changed}
     assert adjust<u8>(mut b, move 23u8) == 23
     assert adjust__u8(mut b, 23) == 23
     assert first(mut b) == 23
@@ -241,11 +263,14 @@ test "short grid" {
         for sink in ("Row", "ColumnMut"):
             self.assertIsNone(todos[f"distance_transform__{sink}_____len"])
             self.assertIsNone(todos[f"distance_transform__{sink}_____put"])
-        self.assertTrue(todos["euclidean_squared_distance_transform"])
+        for name in ("euclidean_squared_distance_transform", "distance_transform_1d_mut",
+                     "distance_transform_impl", "distance_transform", "distance_transform_mut",
+                     "open", "close", "dilate", "erode", "open_mut", "close_mut", "dilate_mut", "erode_mut"):
+            self.assertIsNone(todos[name], name)
 
         # Run the private Rust impls from the same pinned source as the translation.
         source = (checkout / "src/distance_transform.rs").read_text()
-        sinks = source[source.index("trait Sink {"):source.index("impl Source for Vec<f64>")]
+        sinks = source[source.index("pub fn euclidean_squared_distance_transform("):source.index("#[cfg(test)]")]
         definitions = (checkout / "src/definitions.rs").read_text()
         alias = next(line for line in definitions.splitlines() if line.startswith("pub type Image<"))
         (self.root / "Cargo.toml").write_text("""
@@ -257,7 +282,7 @@ edition = "2024"
 image = { version = "=0.25.9", default-features = false }
 """)
         (self.root / "src/main.rs").write_text("""
-use image::{GenericImage, ImageBuffer, Pixel, Luma};
+use image::{GenericImage, GenericImageView, ImageBuffer, Pixel, Luma};
 """ + alias + "\n" + sinks + """
 fn main() {
     for (w, h) in [(0, 5), (3, 0), (1, 1), (7, 2), (2, 7)] {
@@ -270,6 +295,10 @@ fn main() {
         }
         print!("{w} {h} {row} {col}");
         for pixel in image.as_raw() { print!(" {pixel:?}"); }
+        let input = Image::from_fn(w, h, |x, y| Luma([u8::from((x + 2*y) % 5 == 2)]));
+        let result = euclidean_squared_distance_transform(&input);
+        print!("|{:?}|", input.as_raw());
+        for pixel in result.as_raw() { print!(" {}", pixel.to_bits()); }
         println!();
     }
 }
@@ -279,8 +308,10 @@ fn main() {
         self.assertEqual(len(rows), 5)
         cases = []
         for row in rows:
-            width, height, horizontal, vertical, *pixels = row.split()
+            dimensions, raw, expected = row.split("|")
+            width, height, horizontal, vertical, *pixels = dimensions.split()
             self.assertEqual(len(pixels), int(width) * int(height))
+            self.assertEqual(len(expected.split()), len(pixels))
             data = ", ".join(["0.0"] * (int(width) * int(height)))
             writes = ""
             if pixels:
@@ -295,6 +326,17 @@ fn main() {
                                     for i, pixel in enumerate(pixels))
             cases.append(f"""
 test "dimensions {width}x{height}" {{
+    let source = Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> {{
+        width: {width}, height: {height}, _phantom: (), data: {raw},
+        color: Ext_image__metadata__cicp__CicpRgb {{
+            primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant
+        }}
+    }}
+    let squared = euclidean_squared_distance_transform(source)
+    let expected: Vec<u64> = [{", ".join(expected.split())}]
+    assert squared.width == {width} && squared.height == {height}
+    assert squared.data.len() == expected.len()
+    for i in 0u64..expected.len() {{ assert squared.data[i].to_bits() == expected[i] }}
     let image = Ext_image__ImageBuffer<Ext_image__Luma<f64>, Vec<f64>> {{
         width: {width}, height: {height}, _phantom: (), data: [{data}],
         color: Ext_image__metadata__cicp__CicpRgb {{

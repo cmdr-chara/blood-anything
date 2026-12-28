@@ -4815,9 +4815,7 @@ impl<'tcx> Function<'tcx> {
         if output.walk().any(|arg| {
             arg.as_type().is_some_and(|t| {
                 crate::types::loan_wrapper_inner(tcx, t).is_some()
-                    || (types.is_partial_view(t)
-                        && t.ty_adt_def()
-                            .is_some_and(|def| types.exclusive_view_field(def.did()).is_some()))
+                    || types.exclusive_loan(t).is_some()
             })
         }) {
             return Err("loan wrapper return".into());
@@ -5974,7 +5972,12 @@ impl<'tcx> Program<'tcx> {
             {
                 continue;
             }
-            if let Ok(name) = self.types.blood(ty) {
+            let rendered = if tr.is_local() && self.types.exclusive_loan(ty).is_some() {
+                self.types.partial_view_type(ty)
+            } else {
+                self.types.blood(ty)
+            };
+            if let Ok(name) = rendered {
                 rows.push((imp, ty, name));
             }
         }
