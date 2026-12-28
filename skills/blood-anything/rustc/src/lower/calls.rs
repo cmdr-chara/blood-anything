@@ -2344,6 +2344,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         let slice_witness = |(index, arg): (usize, ty::GenericArg<'tcx>)| {
             arg.as_type().is_some_and(|ty| self.slice_witness(target, index, ty))
         };
+        // Only the parameter with the Into bound can use this owned payload
+        // representation. The same type may occur at another argument index.
+        // opaque_error_conversion verifies the selected impl at the call site.
+        let boxed_error = |index: usize, arg: ty::GenericArg<'tcx>| {
+            let Some(actual) = arg.as_type() else { return false };
+            self.tcx.param_env(target).caller_bounds().any(|clause| {
+                let Some(bound) = clause.as_trait_clause().and_then(|b| b.no_bound_vars()) else {
+                    return false;
+                };
+                bound.polarity == ty::ClausePolarity::Positive
+                    && bound.self_ty().is_param(index as u32)
+                    && self.tcx.is_diagnostic_item(sym::Into, bound.def_id())
+                    && self.program.types.opaque_error_box(bound.trait_ref.args.type_at(1))
+            }) && self.program.types.opaque_error_payload(actual).is_some()
+        };
         let has_slice_witness = args.iter().enumerate().any(slice_witness);
         // A fallible helper may return an arbitrary success type supplied
         // only by its caller. Keep that parameter in the callee's binder
@@ -2368,6 +2383,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if args.len() == self.tcx.generics_of(target).count()
             && args.iter().enumerate().all(|(index, a)| {
                 a.as_type().is_some_and(supported)
+                    || boxed_error(index, a)
                     || borrowed_iterator(index, a)
                     || stored_pointer(index, a)
                     || (has_slice_witness
@@ -5322,9 +5338,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         if self.value_result_ty(self.check.expr_ty(expr)) {
             return true;
         }
+        // Each non-exit arm captures its Result before the match joins.
+        // A following question mark must unpack that value only once.
         if matches!(
             expr.kind,
             E::Path(_) | E::Field(..) | E::Index(..) | E::Unary(hir::UnOp::Deref, _)
+                | E::Match(_, _, hir::MatchSource::Normal)
         ) {
             return true;
         }

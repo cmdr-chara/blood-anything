@@ -337,6 +337,117 @@ test "concrete causes preserve the value and operand order" {
         self.assertEqual(results["executed"], 1)
         self.assertEqual(results["passed"], 1)
 
+    def test_owned_boxed_error_after_match(self):
+        source = self.root / "select.rs"
+        source.write_text("""
+use std::{error::Error,fmt};
+type Cause = Box<dyn Error + Send + Sync>;
+pub struct Failure { code: u32, cause: Option<Cause> }
+pub fn pack(code: u32, err: impl Into<Cause>) -> Failure {
+    Failure { code, cause: Some(err.into()) }
+}
+#[derive(Debug)]
+pub enum Problem { Text(String), Index(u32) }
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{:?}", self) }
+}
+impl Error for Problem {}
+pub fn wrap(msg: String) -> Failure { pack(22, Problem::Text(msg)) }
+pub fn forward(msg: String) -> Failure { wrap(msg) }
+pub fn choose<T>(value: T, branch: u32, n: &mut u32) -> Result<T, Failure> {
+    let result = match branch {
+        0 => { *n += 1; Ok(value) },
+        1 => { *n += 2; Err(pack(7, Problem::Index(*n))) },
+        _ => { *n += 3; Err(forward(String::from("é"))) },
+    }?;
+    *n += 4;
+    Ok(result)
+}
+pub fn run(value: u32, branch: u32, n: &mut u32) -> Result<u32, Failure> {
+    choose(value, branch, n)
+}
+pub fn relay(value: u32, branch: u32, n: &mut u32) -> Result<u32, Failure> {
+    run(value, branch, n)
+}
+#[derive(Debug)]
+pub struct Change(String);
+impl Clone for Change { fn clone(&self) -> Self { panic!() } }
+impl fmt::Display for Change {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result { panic!() }
+}
+impl Error for Change {}
+pub fn observed(x: Change) -> Failure { pack(1, x) }
+pub fn two<A: Into<Cause>, B>(a: A, _: B) -> Failure { pack(2, a) }
+pub fn other(a: Problem, b: Problem) -> Failure { two(a, b) }
+
+fn main() {
+    for branch in [0, 1, 2] {
+        let mut n = 10;
+        let result = relay(31, branch, &mut n);
+        match result {
+            Ok(v) => println!("{} ok {}", n, v),
+            Err(f) => {
+                let cause = f.cause.unwrap().downcast::<Problem>().unwrap();
+                match *cause {
+                    Problem::Index(i) => println!("{} index {} {}", n, f.code, i),
+                    Problem::Text(t) => println!("{} text {} {}", n, f.code, t),
+                }
+            }
+        }
+    }
+}
+""")
+        oracle = self.root / "oracle"
+        subprocess.run(["rustc", "+" + TOOLCHAIN, source, "-o", oracle], check=True)
+        cases = subprocess.check_output([oracle], text=True).splitlines()
+        self.assertEqual(len(cases), 3)
+        output = self.root / "port"
+        report, items = self.translate(source, output)
+        for name in ["wrap", "forward", "choose", "run", "relay"]:
+            self.assertIsNone(items[name]["todo"], name)
+        for name in ["pack", "observed", "other"]:
+            self.assertIsNotNone(items[name]["todo"], name)
+        instances = {i["name"] for i in report["instances"] if not i["todo"]}
+        self.assertTrue({"pack__Problem", "choose__u32"} <= instances)
+        self.assertFalse(any(name.startswith("two__") for name in instances))
+        tests = ["namespace baport"]
+        for branch, row in enumerate(cases):
+            count, kind, *values = row.split()
+            if kind == "ok":
+                pattern = f".Ok({values[0]})"
+            else:
+                code, payload = values
+                if kind == "text":
+                    payload = json.dumps(payload, ensure_ascii=False)
+                pattern = ".Err(e)"
+            for callee in ["choose<u32>", "choose__u32", "run", "relay"]:
+                arg = "move 31u32" if callee == "choose<u32>" else "31u32"
+                tests.extend([
+                    f'test "{callee} branch {branch}" {{',
+                    "let n = 10u32",
+                    f"let result = try {callee}({arg}, {branch}, mut n)",
+                    f"assert n == {count}",
+                    f"match result {{ {pattern} => {{",
+                ])
+                if kind != "ok":
+                    tests.extend([
+                        f"assert e.value.code == {code}",
+                        "match e.value.cause {",
+                        f".Some(.AsProblem {{ value: .{kind.title()} {{ field0: v }} }}) => {{ assert v == {payload} }},",
+                        "_ => { assert false } }",
+                    ])
+                tests.append("}, _ => { assert false } } }")
+        (output / "select_test.blood").write_text("\n".join(tests))
+        native = subprocess.check_output(
+            ["blood", "test", "--json", "--engine", "native", "--db", self.root / "native"],
+            cwd=output, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"), text=True,
+        )
+        result = json.loads(native)
+        for key in ["picked", "executed", "passed"]:
+            self.assertEqual(result[key], 12)
+        for key in ["listed", "failed", "skipped", "refused"]:
+            self.assertEqual(result[key], 0)
+
     def test_io_errors(self):
         source = self.root / "io.rs"
         source.write_text("""

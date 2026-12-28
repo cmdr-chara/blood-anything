@@ -3951,12 +3951,13 @@ impl<'tcx> Types<'tcx> {
 
     // Only store complete, owned local values. Neither a borrowed field nor
     // a projected subset of the error is a substitute for the boxed payload.
+    // The standard conversion consumes the payload, so Copy is unnecessary.
     pub fn opaque_error_payload(&self, ty: Ty<'tcx>) -> Option<String> {
         let ty::Adt(def, args) = *ty.kind() else { return None };
         if !def.did().is_local()
             || !args.is_empty()
-            || !self.is_copy(ty)
             || self.structural_snapshot_data(ty, 0, &mut Vec::new()) != Some(false)
+            || (!self.is_copy(ty) && self.handwritten_clone_data(ty))
         {
             return None;
         }
