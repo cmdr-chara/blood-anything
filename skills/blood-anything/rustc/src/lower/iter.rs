@@ -11224,8 +11224,13 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         if matches!(iterator_ty.kind(), ty::Ref(..) | ty::Dynamic(..) | ty::Alias(..)) {
             return Ok(None);
         }
+        // Scan is a std adapter too, absent from the decomposition list
+        // because pipelines cannot rewrite it lazily: the collect below
+        // handles it as a materialized machine instead.
         if iterator_ty == raw_receiver_ty
             && crate::types::std_iter_adaptor(self.tcx, iterator_ty).is_none()
+            && !(self.program.types.scan_parts(iterator_ty).is_some()
+                && self.program.types.blood(iterator_ty).is_ok())
         {
             return Ok(None);
         }
@@ -11236,7 +11241,6 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         // A scan machine is a fully materialized value: even when the
         // receiver syntactically sits under a trailing adapter shape, its
         // pulls already include every step, so no separate mapper applies.
-        eprintln!("COLLDBG mc scan={}", self.program.types.scan_parts(iterator_ty).is_some());
         if self.program.types.scan_parts(iterator_ty).is_some()
             && self.program.types.blood(iterator_ty).is_ok()
         {
@@ -11280,7 +11284,6 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 None => Ok(None),
             };
             let pull = pull_result?;
-            eprintln!("COLLDBG pull-now={}", pull.is_some());
             let Some(pull) = pull else {
                 return Ok(None);
             };
@@ -11297,7 +11300,6 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 };
                 option_args.type_at(0)
             };
-            eprintln!("COLLDBG yield-passed");
             if yield_ty != out_args.type_at(0) {
                 return Ok(None);
             }

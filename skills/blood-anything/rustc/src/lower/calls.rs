@@ -2140,6 +2140,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 true
             }
+            // A slice cursor over snapshot elements is just as bounded:
+            // the snapshot cannot grow through instantiation, and the
+            // element gate is the same one snapshot construction uses.
+            _ if self
+                .program
+                .types
+                .slice_iter_element(t)
+                .is_some_and(|element| self.program.types.slice_snapshot_element(element)) =>
+            {
+                true
+            }
             // A dependency implementation of a projected bound may
             // itself be generic. Resolve that instance in rustc when its
             // arguments are all scalars rather than asking Blood for an
@@ -3948,12 +3959,23 @@ impl<'tcx> Lower<'_, 'tcx> {
     // deallocation Blood never models, and no double use, cycle or
     // user destructor can exist inside the representation.
     fn linear_vec_cursor_argument(&self, actual: Ty<'tcx>, arg: &'tcx Expr<'tcx>) -> bool {
-        let Some(element) = self.program.types.vec_into_iter_item(actual) else {
+        // A slice cursor is an immutable snapshot plus an independent window:
+        // its erasure copies immutable data, so the same temporary proof as
+        // the vec backing applies, with the snapshot element gate standing in
+        // for the scalar one.
+        let _element = if let Some(element) = self.program.types.vec_into_iter_item(actual) {
+            if !(element.is_numeric() || element.is_bool()) {
+                return false;
+            }
+            element
+        } else if let Some(element) = self.program.types.slice_iter_element(actual) {
+            if !self.program.types.slice_snapshot_element(element) {
+                return false;
+            }
+            element
+        } else {
             return false;
         };
-        if !(element.is_numeric() || element.is_bool()) {
-            return false;
-        }
         // Only a construction is a temporary rustc moves exactly once.
         // Paths, field projections, indexing, dereferences and borrows all
         // observe storage that outlives the call, so none of them can
@@ -4105,7 +4127,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         // binding through another. Occurrences whose substitution cannot be
         // resolved exactly are never admitted.
         let mut linear_params = std::collections::BTreeSet::new();
-        if key.args.is_none() {
+        // The linear proof must exist exactly where the move gates apply:
+        // unvalidated instances were not pre-validated through the original
+        // key, so their copies gate needs the same per-occurrence admission.
+        let needs_move_gates = key.args.is_none()
+            || (key.args.is_some()
+                && self
+                    .program
+                    .functions
+                    .get(&Key::original(key.id))
+                    .is_some_and(|original| original.todo.is_some()));
+        if needs_move_gates {
             let declared_inputs = self.tcx.fn_sig(key.id).skip_binder().inputs().skip_binder();
             let mut occurrences: std::collections::BTreeMap<u32, bool> =
                 std::collections::BTreeMap::new();
@@ -4145,9 +4177,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .is_some_and(|original| original.todo.is_some());
         // A vec cursor passed into any instance must be a pure construction
         // temporary: anything else observes storage that survives the call,
-        // which the erased machine cannot alias. This stays required even
-        // when the generic body validates: the linearity proof is a caller
-        // side obligation the controller asked to keep on temporaries.
+        // which the erased machine cannot alias. The controller asked to
+        // keep the temporary proof on every instance, validated or not.
         if key.args.is_some() {
             for &arg in args {
                 let actual = self.check.expr_ty_adjusted(arg).peel_refs();
