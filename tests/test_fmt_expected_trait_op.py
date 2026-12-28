@@ -98,6 +98,100 @@ fn main() {
 '''
 
 
+LABELS = r'''
+use core::fmt;
+pub trait Caption {
+    fn render(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
+}
+pub trait Label {
+    fn write(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
+}
+impl<T: Caption> Label for T {
+    fn write(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.render(f)
+    }
+}
+impl fmt::Display for dyn Label + '_ {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Label::write(self, f)
+    }
+}
+impl fmt::Debug for dyn Label + '_ {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("debug")
+    }
+}
+'''
+
+FORWARDING = r'''
+use labels::{Caption, Label};
+use core::fmt;
+pub struct Message(pub String);
+fn store(s: String) -> Message { Message(s) }
+fn convert<T: fmt::Display>(value: T) -> Message { store(value.to_string()) }
+pub fn show(v: u32, label: &dyn Label) -> Message {
+    convert(format_args!("{}: {}", v, label))
+}
+pub fn debug(v: u32, label: &dyn Label) -> Message {
+    convert(format_args!("{}: {:?}", v, label))
+}
+pub fn forward(v: u32, label: &dyn Label) -> Message {
+    if v == 0 { return store(String::new()) }
+    show(v, label)
+}
+pub fn indirect(v: u32, label: &dyn Label) -> Message {
+    forward(v, label)
+}
+pub fn generic<T: Caption>(v: u32, label: T) -> String {
+    indirect(v, &label).0
+}
+pub struct Number(pub u32);
+impl Caption for Number {
+    fn render(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "number {}", self.0)
+    }
+}
+pub fn wrapper<T: Caption>(v: u32, label: T) -> String { generic(v, label) }
+pub fn concrete(v: u32) -> String { wrapper(v, Number(v)) }
+pub fn mixed(v: u32, label: &dyn Label) -> Message {
+    if core::ptr::eq(label,label) { forward(v,label) } else { show(3,label) }
+}
+pub struct Counter(pub core::cell::Cell<u32>);
+impl Caption for Counter {
+    fn render(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.set(self.0.get() + 1);
+        f.write_str("counter")
+    }
+}
+pub fn counter(v: u32) -> String { wrapper(v, Counter(core::cell::Cell::new(v))) }
+pub fn via_counter(v: u32) -> String { counter(v) }
+'''
+
+FORWARDING_MAIN = r'''
+use labels::Caption;
+use probe::*;
+use core::{cell::Cell, fmt};
+struct Tally(Cell<u32>);
+impl Caption for Tally {
+    fn render(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.set(self.0.get() + 1);
+        f.write_str("città")
+    }
+}
+fn main() {
+    for v in [0, 1, 7, u32::MAX] {
+        for fun in [show,forward,indirect] {
+            let counter = Tally(Cell::new(0));
+            let message = fun(v, &counter).0;
+            println!("{}|{}",counter.0.get(),message);
+        }
+        println!("{}|{}",generic(v,Number(v)),concrete(v));
+    }
+}
+'''
+
+
 def installed():
     if not shutil.which("rustup") or not shutil.which("blood") or not shutil.which("cargo"):
         return False
@@ -149,19 +243,78 @@ class FormatExpectedTraitOperation(unittest.TestCase):
                 "    assert success(9u32) == 10u32\n"
                 "}\n"
             )
-            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
-            check = subprocess.run(
-                ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
-                cwd=port, env=env, text=True, capture_output=True,
+            self.check_port(root, port, 1)
+
+    def test_dynamic_formatter_forwarding_across_crates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "labels/src").mkdir(parents=True)
+            (root / "labels/Cargo.toml").write_text(
+                '[package]\nname="labels"\nversion="0.1.0"\nedition="2024"\n'
             )
-            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
-            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
-            native = subprocess.run(
-                ["blood", "test", "--engine", "native", "--db", root / "native.db"],
-                cwd=port, env=env, text=True, capture_output=True,
+            (root / "labels/src/lib.rs").write_text(LABELS)
+            (root / "src").mkdir()
+            (root / "Cargo.toml").write_text(
+                '[package]\nname="probe"\nversion="0.1.0"\nedition="2024"\n'
+                '[dependencies]\nlabels={path="labels"}\n'
             )
-            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("executed=1 passed=1 failed=0", native.stdout)
+            (root / "src/lib.rs").write_text(FORWARDING)
+            (root / "src/main.rs").write_text(FORWARDING_MAIN)
+            oracle = subprocess.check_output(
+                ["cargo", f"+{TOOLCHAIN}", "run", "--quiet", "--offline"], cwd=root, text=True
+            ).splitlines()
+            self.assertEqual(len(oracle), 16)
+            rows = iter(oracle)
+            port = root / "port"
+            subprocess.run([*CLI, root / "Cargo.toml", port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            todo = {f["name"]: f["todo"] for f in report["functions"]}
+            for name in ("show", "forward", "indirect", "generic", "wrapper", "concrete"):
+                self.assertIsNone(todo[name], name)
+            for name in ("debug", "mixed", "counter", "via_counter"):
+                self.assertIsNotNone(todo[name], name)
+            lines = ["namespace baport"]
+            for n in (0, 1, 7, 2**32 - 1):
+                for name in ("show", "forward", "indirect"):
+                    count, value = next(rows).split("|")
+                    mode = "move " if name == "show" else ""
+                    lines.append(f'''
+test "{name} {n}" {{
+    let calls = 0u32
+    let result = {name}({mode}{n}u32, {{ () -> str => {{
+        calls += 1u32
+        "città".clone()
+    }} }})
+    assert result.field0 == {json.dumps(value, ensure_ascii=False)}
+    assert calls == {count}u32
+}}''')
+                generic, concrete = next(rows).split("|")
+                lines.append(f'''
+test "generic {n}" {{
+    assert generic<Number>({n}u32, move Number {{ field0: {n}u32 }}) == {json.dumps(generic)}
+    assert wrapper<Number>({n}u32, move Number {{ field0: {n}u32 }}) == {json.dumps(generic)}
+    assert concrete({n}u32) == {json.dumps(concrete)}
+}}''')
+            (port / "caption_test.blood").write_text("\n".join(lines) + "\n")
+            self.check_port(root, port, len(oracle))
+
+    def check_port(self, root, port, count):
+        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+        check = subprocess.run(
+            ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
+            cwd=port, env=env, text=True, capture_output=True,
+        )
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+        native = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", root / "native.db"],
+            cwd=port, env=env, text=True, capture_output=True,
+        )
+        self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+        self.assertIn(
+            f"picked={count} executed={count} passed={count} failed=0 skipped=0 refused=0",
+            native.stdout,
+        )
 
 
 if __name__ == "__main__":

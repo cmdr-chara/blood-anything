@@ -468,12 +468,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         self.eval_single_write_fmt(instance, value)
     }
 
-    fn mir_dyn_display_text(
-        &mut self,
-        value: &MirValue<'tcx>,
-        object: Ty<'tcx>,
-        implementor: Ty<'tcx>,
-    ) -> Result<String, String> {
+    pub(super) fn display_protocol(&self, object: Ty<'tcx>) -> Result<DefId, String> {
         let ty::Dynamic(preds, ..) = object.kind() else {
             return Err("fmt object type".into());
         };
@@ -488,6 +483,16 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             .fmt_protocol_method(trait_id)
             .ok_or("fmt object trait method")?;
         self.prove_display_delegates(object_display, trait_method)?;
+        Ok(trait_id)
+    }
+
+    pub(super) fn mir_dyn_display_text(
+        &mut self,
+        value: &MirValue<'tcx>,
+        object: Ty<'tcx>,
+        implementor: Ty<'tcx>,
+    ) -> Result<String, String> {
+        let trait_id = self.display_protocol(object)?;
         let concrete = self.resolve_fmt_instance(trait_id, implementor)?;
         self.eval_single_write_fmt(concrete, value)
     }
@@ -521,6 +526,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             }
         }
         let ty = value.ty.peel_refs();
+        if matches!(value.shape, MirShape::FormatCallback) {
+            self.display_protocol(ty)?;
+            lines.push(format!("{buf}.push({}())", value.text));
+            return Ok(());
+        }
         if matches!(value.shape, MirShape::Adt { .. }) {
             let text = self.adt_display_text(value)?;
             lines.push(format!("{buf}.push({text})"));
@@ -580,6 +590,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         value: &MirValue<'tcx>,
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
+        // A proven Display delegation says nothing about the object's Debug impl.
+        if Self::shape_has_erased_dyn(&value.shape) {
+            return Err("mir fmt dynamic debug".into());
+        }
         let ty = value.ty.peel_refs();
         if ty.is_str()
             || matches!(ty.kind(), ty::Adt(def, _)

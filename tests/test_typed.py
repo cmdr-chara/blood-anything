@@ -3460,12 +3460,20 @@ test "none" { let ignored = increment(4294967295) }
         source = self.root / "partial.rs"
         source.write_text("""
 fn generic<T>(x: T) -> T { x }
-pub fn broken(x: i32) -> i32 { let f: fn(i32) -> i32 = generic::<i32>; f(x) }
+pub fn via_item(x: i32) -> i32 { let f: fn(i32) -> i32 = generic::<i32>; f(x) }
+pub fn effect(x: i32) -> i32 {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static COUNT: AtomicI32 = AtomicI32::new(0);
+    COUNT.fetch_add(x, Ordering::SeqCst)
+}
 fn helper(mut x: i32) -> i32 { x += 1; x }
 pub fn good(x: i32) -> i32 { crate::helper(x) }
 """)
-        report, _ = self.translate(source, self.root / "port", "--verify", "--edition", "2021")
-        self.assertEqual(report["verified_symbols"], ["good"])
+        report, items = self.translate(source, self.root / "port", "--verify", "--edition", "2021")
+        self.assertCountEqual(report["verified_symbols"], ["via_item", "good"])
+        self.assertEqual(report["verified_samples"], 64)
+        self.assertTrue(items["effect"]["todo"])
+        self.assertIsNone(items["generic"]["todo"])
         self.assertTrue(report["needs_port"])
 
     def test_bench_preserves_analyzed_debug_configuration(self):

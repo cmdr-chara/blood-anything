@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -22,8 +23,6 @@ def installed():
 def blood_env():
     return {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"}
 
-
-import os
 
 STANDALONE = r"""
 pub fn moore_voting_it<T: Eq, I: IntoIterator<Item = T>>(it: I) -> Option<T> {
@@ -88,6 +87,17 @@ pub fn swap_wheel(end: u64) -> u64 {
     fold_swap(Wheel::new(end), 0u64)
 }
 
+pub struct Borrowed<'a>(&'a mut u64);
+impl Iterator for Borrowed<'_> {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        if *self.0 >= 8 { return None; }
+        *self.0 += 1;
+        Some(*self.0)
+    }
+}
+pub fn forwarded(c: &mut u64) -> Option<u64> { wheel_direct(Borrowed(c)) }
+
 pub struct Jump(pub u32, pub u32);
 impl Iterator for Jump {
     type Item = u32;
@@ -103,6 +113,7 @@ impl Iterator for Jump {
 pub fn jump_vote() -> Option<u32> {
     moore_voting_it(Jump(0, 3))
 }
+pub fn jump_indirect() -> Option<u32> { wheel_direct(Jump(0, 3)) }
 """
 
 ORACLE_TAIL = r"""
@@ -122,6 +133,81 @@ fn main() {
         println!("count {end}: {n} {acc}");
         println!("swap {end}: {}", swap_wheel(end));
     }
+}
+"""
+
+
+VEC_SOURCE = r"""
+pub fn mv_u8(v: Vec<u8>) -> Option<u8> {
+    let mut it = v.into_iter();
+    let first = it.next()?;
+    Some(
+        it.fold((1_usize, first), |(cnt, ele), item| {
+            if cnt == 0 {
+                (1, item)
+            } else if item == ele {
+                (cnt + 1, ele)
+            } else {
+                (cnt - 1, ele)
+            }
+        })
+        .1,
+    )
+}
+
+pub fn next_then_count(v: Vec<u8>, pulls: u64) -> usize {
+    let mut it = v.into_iter();
+    for _ in 0..pulls {
+        if it.next().is_none() { break }
+    }
+    it.count()
+}
+
+pub fn next_two_sum(v: Vec<u64>) -> u64 {
+    let mut it = v.into_iter();
+    let _ = it.next();
+    let _ = it.next();
+    it.sum()
+}
+
+pub fn skip_then_fold(v: Vec<u64>, skip: u64) -> u64 {
+    let mut it = v.into_iter();
+    for _ in 0..skip {
+        if it.next().is_none() { break }
+    }
+    it.fold(100u64, |a, x| a * 10 + x)
+}
+
+pub fn interleave_peek(v: Vec<u8>) -> u64 {
+    let mut it = v.into_iter();
+    let mut total = 0u64;
+    let mut guard = 0u64;
+    while let Some(x) = it.next() {
+        total += x as u64;
+        guard += 1;
+        if guard == 2 { break }
+    }
+    total + it.count() as u64
+}
+"""
+
+VEC_ORACLE = r"""
+fn main() {
+    println!("mv {:?}", mv_u8(vec![9u8, 1, 8, 1, 1]));
+    println!("mv0 {:?}", mv_u8(vec![]));
+    println!("mv1 {:?}", mv_u8(vec![7u8]));
+    println!("mvT {:?}", mv_u8(vec![1u8, 2, 3, 4]));
+    for pulls in [0u64, 1, 3, 9] {
+        println!("cnt{pulls} {}", next_then_count(vec![1u8, 2, 3, 4], pulls));
+    }
+    println!("cntE {}", next_then_count(vec![], 2));
+    println!("sum {}", next_two_sum(vec![10u64, 20, 3, 4]));
+    println!("sumE {}", next_two_sum(vec![5u64]));
+    for skip in [0u64, 2, 9] {
+        println!("fold{skip} {}", skip_then_fold(vec![1u64, 2, 3, 4], skip));
+    }
+    println!("inter {}", interleave_peek(vec![10u8, 20, 3, 4, 5]));
+    println!("interE {}", interleave_peek(vec![]));
 }
 """
 
@@ -174,7 +260,10 @@ class FoldItemAccumulator(unittest.TestCase):
         # An iterator overriding fold is not the default reduction the witness
         # encodes: the call must stay untranslated rather than silently using
         # a next loop with different effects.
-        self.assertIsNotNone(items["jump_vote"]["todo"])
+        for name in ("jump_vote", "jump_indirect", "forwarded"):
+            self.assertIsNotNone(items[name]["todo"], name)
+        code = (port / "port.blood").read_text()
+        self.assertNotIn("impl BaTrait_std_iter_IntoIterator<u64, u64> for u64", code)
 
         def opt_u64(value):
             return f"Option<u64>.Some({value}u64)" if value != "none" else "Option<u64>.None"
@@ -220,6 +309,73 @@ test "swap wheel {end}" {{
     assert swap_wheel({end}u64) == {rows[f'swap {end}']}u64
 }}
 """)
+        self.run_cases(port, tests)
+
+    def test_residual_cursor_terminals_match_rust(self):
+        rows = {}
+        for line in self.rust_oracle(VEC_SOURCE, VEC_ORACLE).splitlines():
+            label, _, value = line.partition(" ")
+            rows[label] = value
+
+        port = self.translate(VEC_SOURCE)
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        for name in ["mv_u8", "next_then_count", "next_two_sum", "skip_then_fold", "interleave_peek"]:
+            self.assertIsNone(items[name]["todo"], f"{name}: {items[name]['todo']}")
+
+        def vec_u8(items):
+            return f"[{', '.join(f'{i}u8' for i in items)}].to_vec()" if items else ("{ let v: Vec<u8> = []; v }")
+
+        tests = []
+        cases = [
+            ("mv", [9, 1, 8, 1, 1]),
+            ("mv0", []),
+            ("mv1", [7]),
+            ("mvT", [1, 2, 3, 4]),
+        ]
+        for label, items in cases:
+            answer = rows[label]
+            inner = answer.replace("Some(", "").rstrip(")") if answer.startswith("Some") else None
+            expect = f"Option<u8>.Some({inner}u8)" if inner else "Option<u8>.None"
+            tests.append(f"""
+test "mv {label}" {{
+    assert mv_u8(move {vec_u8(items)}) == {expect}
+}}
+""")
+        for pulls in [0, 1, 3, 9]:
+            tests.append(f"""
+test "count pulls {pulls}" {{
+    assert next_then_count(move [1u8, 2u8, 3u8, 4u8].to_vec(), {pulls}u64) == {rows[f'cnt{pulls}']}u64
+}}
+""")
+        tests.append(f"""
+test "count empty" {{
+    let v: Vec<u8> = []
+    assert next_then_count(move v, 2u64) == {rows['cntE']}u64
+}}
+""")
+        tests.append(f"""
+test "sum residual" {{
+    assert next_two_sum(move [10u64, 20u64, 3u64, 4u64].to_vec()) == {rows['sum']}u64
+    assert next_two_sum(move [5u64].to_vec()) == {rows['sumE']}u64
+}}
+""")
+        for skip in [0, 2, 9]:
+            tests.append(f"""
+test "fold skip {skip}" {{
+    assert skip_then_fold(move [1u64, 2u64, 3u64, 4u64].to_vec(), {skip}u64) == {rows[f'fold{skip}']}u64
+}}
+""")
+        tests.append(f"""
+test "interleave" {{
+    assert interleave_peek(move [10u8, 20u8, 3u8, 4u8, 5u8].to_vec()) == {rows['inter']}u64
+    let v: Vec<u8> = []
+    assert interleave_peek(move v) == {rows['interE']}u64
+}}
+""")
+        self.run_cases(port, tests)
+
+    def run_cases(self, port, tests):
         test = port / "foldacc_test.blood"
         test.write_text("namespace baport\n" + "\n".join(tests))
         env = blood_env()

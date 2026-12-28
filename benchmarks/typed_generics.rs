@@ -8372,6 +8372,7 @@ fn json_utf8_as_str_oracle() {
     println!("pub struct WitnessJsonRead {{ line: u64, column: u64, failed: bool }}");
     println!("fn witness_json_error() -> Error {{ Error {{ err: ErrorImpl {{ code: ErrorCode.EofWhileParsingString, line: 0, column: 0 }} }} }}");
     println!("impl BaTrait_read_Read for WitnessJsonRead {{");
+    println!("    fn parse_str_raw(mut arg0: Self, mut arg1: Vec<u8>) -> std.Result<Reference<Vec<u8>>, Error> {{ assert false }}");
     println!("    fn byte_offset(arg0: Self) -> u64 {{ 0 }}");
     println!("    fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, Error> {{ .Err(witness_json_error()) }}");
     println!("    fn discard(mut arg0: Self) -> () {{ () }}");

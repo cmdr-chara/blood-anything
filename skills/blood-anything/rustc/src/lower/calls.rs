@@ -5,6 +5,14 @@ use hir::def::DefKind;
 use rustc_middle::ty::TypeVisitableExt;
 use rustc_span::sym;
 
+#[derive(PartialEq)]
+enum ClosureForm {
+    Bare,
+    Typed,
+    TupleFold,
+    SliceSnapshot,
+}
+
 struct MutableArrayConversion<'tcx> {
     base: &'tcx Expr<'tcx>,
     start: Option<&'tcx Expr<'tcx>>,
@@ -2258,6 +2266,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 match ty.kind() {
                     ty::Ref(_, inner, hir::Mutability::Not) => scalar(*inner),
+                    // A shared argument may forward the concrete receiver
+                    // to a generic helper. Resolve its local trait methods
+                    // on that same receiver, without expanding the set of
+                    // receiver types through recursive substitutions.
+                    ty::Adt(def, params) if def.did().is_local() && def.is_struct()
+                        && !params.is_empty() && !ty.has_non_region_param()
+                        && self.key.args.is_some()
+                        && self.tcx.opt_associated_item(self.id).is_some_and(|item| item.is_method()) =>
+                    {
+                        normalized_signature(self.tcx, self.key).is_ok_and(|sig| {
+                            sig.inputs().first().is_some_and(|input| input.peel_refs() == ty)
+                        })
+                            && normalized_signature(self.tcx, Key::original(target)).is_ok_and(|sig| {
+                                sig.inputs().iter().any(|input| matches!(input.kind(),
+                                    ty::Ref(_, inner, hir::Mutability::Not)
+                                        if inner.is_param(param)))
+                            })
+                            && self.trait_bound_proven(owner, ty)
+                    }
                     ty::Adt(def, params) if !def.did().is_local() && def.is_struct() => {
                         !params.is_empty()
                             && params.iter().all(|p| p.as_type().is_some_and(scalar))
@@ -2272,6 +2299,26 @@ impl<'tcx> Lower<'_, 'tcx> {
             arg.as_type().is_some_and(|ty| self.slice_witness(target, index, ty))
         };
         let has_slice_witness = args.iter().enumerate().any(slice_witness);
+        // A fallible helper may return an arbitrary success type supplied
+        // only by its caller. Keep that parameter in the callee's binder
+        // and resolve the reader's local operations on the concrete type.
+        if has_slice_witness && args.has_non_region_param()
+            && let Ok(sig) = normalized_signature(self.tcx, Key::original(target))
+            && let Some((success, _)) = result_parts(self.tcx, sig.output())
+            && let ty::Param(param) = success.kind()
+            && !sig.inputs().iter().any(|input| input.contains(success))
+            && args.iter().enumerate().all(|(i, arg)| {
+                arg.as_region().is_some() || i == param.index as usize || slice_witness((i, arg))
+            })
+        {
+            let mut mixed = args.to_vec();
+            mixed[param.index as usize] = success.into();
+            return Ok(Key {
+                id: target,
+                args: Some(self.tcx.erase_and_anonymize_regions(self.tcx.mk_args(&mixed))),
+                array_views: 0,
+            });
+        }
         if args.len() == self.tcx.generics_of(target).count()
             && args.iter().enumerate().all(|(index, a)| {
                 a.as_type().is_some_and(supported)
@@ -2792,7 +2839,7 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     pub(super) fn tuple_fold_literal(&mut self, expr: &'tcx Expr<'tcx>, item: Ty<'tcx>) -> Code {
         let body = self.tuple_fold_body(expr, item)?;
-        self.closure_literal_body(expr, body, Some(&[true, true]), false, true)
+        self.closure_literal_body(expr, body, Some(&[true, true]), ClosureForm::TupleFold)
     }
 
     fn closure_literal_shape(&mut self, expr: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>, bare: bool) -> Code {
@@ -2862,7 +2909,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("unsupported closure capture".into());
             }
         }
-        self.closure_literal_body(expr, body, expected_moves, bare, false)
+        let form = if bare { ClosureForm::Bare } else { ClosureForm::Typed };
+        self.closure_literal_body(expr, body, expected_moves, form)
     }
 
     fn closure_literal_body(
@@ -2870,14 +2918,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         expr: &'tcx Expr<'tcx>,
         body: &'tcx hir::Body<'tcx>,
         expected_moves: Option<&[bool]>,
-        bare: bool,
-        tuple_fold: bool,
+        form: ClosureForm,
     ) -> Code {
+        let bare = form == ClosureForm::Bare;
         let ty::Closure(_, parts) = self.check.expr_ty(expr).kind() else {
             return Err("function value type".into());
         };
         let sig = parts.as_closure().sig();
         let output = sig.output().skip_binder();
+        if !bare
+            && (output.is_ref() || result_parts(self.tcx, output).is_some())
+            && let E::Closure(closure) = expr.kind
+            && !self.tcx.closure_captures(closure.def_id).is_empty()
+        {
+            return Err("capturing callback with borrowed or fallible output".into());
+        }
         if !bare && Self::closure_uses_try(body.value) {
             let option = output
                 .ty_adt_def()
@@ -2912,7 +2967,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     param_index,
                     expr.hir_id.local_id.as_u32()
                 );
-                if tuple_fold && param_index == 1 {
+                if form == ClosureForm::TupleFold && param_index == 1 {
                     let pat = self.tuple_binding(param.pat, false)?;
                     prologue.push(format!("let {pat} = move {parameter}"));
                 } else if let Err(error) = self.bind_pattern(param.pat, &parameter, &mut prologue) {
@@ -2946,15 +3001,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             result = block(&prologue);
         }
         if bare {
-            Ok(format!("{{ {} => {} }}", parameters.join(", "), result))
-        } else {
-            Ok(format!(
-                "{{ ({}) -> {} => {} }}",
-                parameters.join(", "),
-                self.ty(output)?,
-                result
-            ))
+            return Ok(format!("{{ {} => {} }}", parameters.join(", "), result));
         }
+        let output = if form == ClosureForm::SliceSnapshot {
+            let ty = self.slice_callback_output(output)?;
+            result = format!("match ({result}) {{ .Ok(baView) => {ty}.Ok(baView.to_vec()), .Err(baErr) => {ty}.Err(baErr) }}");
+            ty
+        } else {
+            self.ty(output)?
+        };
+        Ok(format!("{{ ({}) -> {output} => {result} }}", parameters.join(", ")))
     }
 
     pub(super) fn scalar_constructor(&self, id: DefId, sig: ty::FnSig<'tcx>, item: &str) -> Code {
@@ -2976,10 +3032,38 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{name} {{ field0: {item} }}"))
     }
 
+    fn slice_callback_output(&self, output: Ty<'tcx>) -> Code {
+        let (success, error) = result_parts(self.tcx, output)
+            .ok_or("expected fallible slice callback")?;
+        if !crate::types::shared_slice(success) {
+            return Err("unsupported slice callback".into());
+        }
+        let owned = self.program.types.snapshot_type(success)?;
+        Ok(format!("std.Result<{owned}, {}>", self.ty(error)?))
+    }
+
     pub(super) fn function_value(&mut self, arg: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>) -> Code {
+        self.callback_value(arg, expected_moves, false)
+    }
+
+    fn callback_value(&mut self, arg: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>, slice_snapshot: bool) -> Code {
         let mut value = arg;
         while let E::Use(inner, _) | E::DropTemps(inner) = value.kind {
             value = inner;
+        }
+        if slice_snapshot {
+            if let E::Closure(closure) = value.kind {
+                return self.closure_literal_body(
+                    value, self.tcx.hir_body(closure.body), expected_moves, ClosureForm::SliceSnapshot,
+                );
+            }
+            // Only an ordinary function item reaches the checked Result
+            // adapter below. Pointer and trait dispatch can bypass it.
+            if !matches!(self.check.expr_ty(value).kind(), ty::FnDef(id, _)
+                if id.is_local() && self.tcx.def_kind(*id) == DefKind::Fn)
+            {
+                return Err("unproven slice callback representation".into());
+            }
         }
         // A variable already holding a function-pointer value passes through
         // unchanged: blood fn values are first-class once bound.
@@ -3091,26 +3175,47 @@ impl<'tcx> Lower<'_, 'tcx> {
                     "{{ (baCallback0: {left}, baCallback1: {right}) -> {output} => if baCallback0 < baCallback1 {{ {output}.Less }} else if baCallback0 > baCallback1 {{ {output}.Greater }} else {{ {output}.Equal }} }}"
                 ));
             }
-            let key = Key::original(id);
-            let function = self
-                .program
-                .functions
-                .get(&key)
-                .ok_or("unsupported function callback")?;
+            let key = if fn_args.iter().all(|arg| arg.as_region().is_some()) {
+                Key::original(id)
+            } else {
+                if !id.is_local() || fn_args.has_non_region_param() || fn_args.has_escaping_bound_vars() {
+                    return Err("unsupported function callback".into());
+                }
+                let key = self.call_key(id, fn_args)?;
+                if key.is_original() || key.is_partial() {
+                    return Err("unsupported function callback".into());
+                }
+                key
+            };
+            let Some(function) = self.program.functions.get(&key) else {
+                if !key.is_original() && self.program.functions.contains_key(&Key::original(id)) {
+                    self.request = Some(key);
+                }
+                return Err("unsupported function callback".into());
+            };
+            // A fallible target is not a rejection on its own: the wrapper
+            // below captures the channel into the std.Result value ABI. Any
+            // other effect — mutation, foreign needs — still cannot cross a
+            // function value.
             if !id.is_local()
                 || function.todo.is_some()
-                || fn_args
-                    .iter()
-                    .any(|arg| arg.as_region().is_none())
                 || !function.effects.mutable.is_empty()
                 || !function.effects.needs.is_empty()
-                || !function.effects.fails.is_empty()
+                || (!function.effects.fails.is_empty() && function.error.is_none())
                 || function.caller_context.is_some()
             {
                 return Err("unsupported function callback".into());
             }
-            let sig = self.tcx.fn_sig(id).instantiate_identity().skip_binder();
+            let sig = normalized_signature(self.tcx, key)?;
             let inputs = sig.inputs();
+            if slice_snapshot && function.error.is_none() {
+                return Err("unsupported slice callback channel".into());
+            }
+            self.calls.push(Call {
+                target: key,
+                handles_error: true,
+                origins: vec![None; inputs.len()],
+            });
             let mismatch = expected_moves.is_some_and(|moves| {
                 moves
                     .iter()
@@ -3120,7 +3225,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         *consume && self.program.types.is_copy(inputs[index].peel_refs())
                     })
             });
-            if !mismatch {
+            if !mismatch && function.error.is_none() {
                 return Ok(function.name.clone());
             }
             let mut parameters = Vec::new();
@@ -3142,6 +3247,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                 } else {
                     name
                 });
+            }
+            if function.error.is_some() {
+                // The fail channel cannot cross a function value: capture it
+                // and convert the nominal error wrapper back into the Rust
+                // error payload the std.Result value ABI declares.
+                let (output, payload) = if slice_snapshot {
+                    (self.slice_callback_output(sig.output())?, "baCbOk.to_vec()")
+                } else {
+                    (self.ty(sig.output())?, "baCbOk")
+                };
+                return Ok(format!(
+                    "{{ ({}) -> {output} => match (try {}({})) {{ .Ok(baCbOk) => {output}.Ok({payload}), .Err(baCbErr) => {output}.Err(baCbErr.value) }} }}",
+                    parameters.join(", "),
+                    function.name,
+                    forwarded.join(", ")
+                ));
             }
             return Ok(format!(
                 "{{ ({}) -> {} => {}({}) }}",
@@ -3921,6 +4042,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("aliased mutable argument".into());
             }
         }
+        for index in function.callables.values().filter_map(|cb| cb.snapshot_param) {
+            let data = instantiation
+                .and_then(|args| args.get(index as usize))
+                .and_then(|arg| arg.as_type())
+                .ok_or("unresolved callback snapshot")?;
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            if data.has_non_region_param() || self.program.types.borrowed(data)
+                || !data.is_freeze(self.tcx, env)
+                || !self.program.types.snapshot_cloneable_data(data)
+            {
+                return Err("unsupported callback snapshot".into());
+            }
+        }
         // Only the parameters marked Copy in the generated signature need
         // copyable substitutions. In particular, Self::Item: Copy says
         // nothing about Self. Use rustc's indices, which include lifetimes.
@@ -4371,6 +4505,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                         true
                     }
                 });
+            if index == 1 && function.format_object.is_some() {
+                if bound_args.is_some() {
+                    return Err("bound format object".into());
+                }
+                let caller = &self.program.functions[&self.key];
+                let Some(crate::program::FormatObject::Forward(key)) = caller.format_object else {
+                    values.push(self.format_object_argument(arg)?);
+                    continue;
+                };
+                if self.expr_local(arg) != Some(key)
+                    || !crate::program::object_reborrow(self.check.expr_adjustments(arg))
+                    || self.tcx.erase_and_anonymize_regions(self.check.expr_ty(arg))
+                        != self.tcx.erase_and_anonymize_regions(self.check.expr_ty_adjusted(arg))
+                {
+                    return Err("format object adjustment".into());
+                }
+                self.forwarded_format_args.insert(arg.hir_id);
+                values.push(caller.params[1].0.clone());
+                continue;
+            }
             let mut value = if let Some(&binding) = bound_args.and_then(|args| args.get(index)) {
                 binding.to_owned()
             } else if index == 0
@@ -4392,7 +4546,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // a direct parameter reborrow with matching Blood move modes.
                 let borrowed = matches!(declared[index].kind(),
                     ty::Ref(_, inner, hir::Mutability::Mut) if matches!(inner.kind(), ty::Param(_)));
-                if let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, local) = arg.kind
+                let slice_snapshot = callable_param
+                    .and_then(|param| function.callables.get(&param))
+                    .and_then(|cb| cb.snapshot_param)
+                    .and_then(|param| instantiation?.get(param as usize)?.as_type())
+                    .is_some_and(|ty| matches!(ty.kind(), ty::Slice(_)));
+                if slice_snapshot {
+                    self.callback_value(arg, moves.as_deref(), true)?
+                } else if let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, local) = arg.kind
                     && self.check.expr_ty_adjusted(arg) == self.check.expr_ty(arg)
                     && let E::Path(ref path) = local.kind
                     && let Res::Local(binding) = self.check.qpath_res(path, local.hir_id)
@@ -4410,6 +4571,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 } else {
                     self.function_value(arg, moves.as_deref())?
                 }
+            } else if let Some(slice) = self.exact_chunk_argument(arg) {
+                slice
             } else if key.array_view(index) && self.byte_buffer_cast_key(arg).is_some() {
                 self.byte_buffer_cast_arg(arg)?
             } else if key.array_view(index)
@@ -4456,6 +4619,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                     value = local;
                 }
                 value = format!("mut {value}");
+            } else if index == 0
+                && function.format_object == Some(crate::program::FormatObject::Render)
+                && matches!(arg.kind, E::Path(_) | E::Field(..) | E::Index(..))
+            {
+                // The render body consumes its Copy input. Its representation
+                // may own strings, even when the caller only borrows it.
+                value = format!("move ({value}).clone()");
             } else if function.owned.contains(&index)
                 && matches!(declared.get(index).map(|ty| ty.kind()), Some(ty::Param(param))
                     if borrowed_text.contains(&param.index))
@@ -4643,7 +4813,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if let Some(&value) = constants.get(name) {
                         mapped.push(self.program.types.const_argument(value)?);
                     } else if type_index < rust_names.len() && name == rust_names[type_index] {
-                        mapped.push(self.ty(types[type_index])?);
+                        let actual = types[type_index];
+                        if matches!(actual.kind(), ty::Slice(_)) {
+                            mapped.push(self.program.types.snapshot_type(actual)?);
+                        } else {
+                            mapped.push(self.ty(actual)?);
+                        }
                         type_index += 1;
                     } else if let Some((&term, _)) = function
                         .nested_projections
@@ -6168,6 +6343,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let callee = explicit_deref_path.unwrap_or(fun);
+            // Function values cannot declare a fail channel. Mark this call
+            // even when evaluating an argument recorded a fallible invocation.
+            if result_parts(self.tcx, self.check.expr_ty(e)).is_some() {
+                self.std_results.insert(e.hir_id);
+            }
             return Ok(format!("{}({})", self.expr(callee)?, args.join(", ")));
         }
         // A fixed mutable binding to a callback parameter names the same
@@ -7297,7 +7477,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             for (i, arg) in args.iter().enumerate() {
                 // Static text fields own their bytes. A literal is already owned.
                 let field = signature.inputs()[i];
-                let value = if self.program.functions[&self.key].snapshot_borrows
+                let value = if matches!(field.kind(), ty::Ref(_, inner, hir::Mutability::Not)
+                        if matches!(inner.kind(), ty::Param(_)))
+                    && crate::types::shared_slice(self.check.expr_ty_adjusted(arg))
+                    && matches!(self.check.expr_ty(e).kind(), ty::Adt(_, params)
+                        if params.types().any(|ty| matches!(ty.kind(), ty::Slice(_))))
+                {
+                    format!("(({})[..]).to_vec()", self.expr(arg)?)
+                } else if self.program.functions[&self.key].snapshot_borrows
                     || (crate::types::shared_str(field)
                         && !self.program.types.borrowed(field)
                         && !matches!(arg.kind, E::Lit(_)))
@@ -8089,7 +8276,8 @@ impl<'tcx> Lower<'_, 'tcx> {
     fn inline_dynamic_argument(&self, target: DefId, arg: &'tcx Expr<'tcx>) -> bool {
         crate::types::dynamic(self.check.expr_ty_adjusted(arg)).is_some()
             && self.program.functions.get(&Key::original(target)).is_none_or(|f| {
-                f.todo.is_some() || (f.shared_operation.is_some() && self.key.args.is_some())
+                f.todo.is_some() || f.format_object.is_some()
+                    || (f.shared_operation.is_some() && self.key.args.is_some())
             })
     }
 
@@ -11020,8 +11208,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(code);
         }
         let types = &self.program.types;
-        if [ty, output].into_iter().any(|t| types.borrowed(t) && !types.owned_text(t)) {
-            return Err("borrowed Result combinator".into());
+        let borrowed = [ty, output].into_iter().any(|t| types.borrowed(t) && !types.owned_text(t));
+        if borrowed {
+            // A higher-ranked callback has already materialized the shared
+            // success payload. Only transfer it directly into a constructor.
+            let ("map", E::Call(fun, _), ty::Ref(_, _, hir::Mutability::Not)) =
+                (name, receiver.kind, ok.kind()) else {
+                return Err("borrowed Result combinator".into());
+            };
+            if !matches!(self.check.expr_ty(fun).kind(), ty::Param(param)
+                if self.program.functions[&self.key].callables.contains_key(&param.index))
+            {
+                return Err("borrowed Result combinator".into());
+            }
         }
         // The subject is consumed exactly once and every payload is moved into
         // the output arm. No cloneability restriction is needed for affine or
@@ -11044,6 +11243,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 };
                 let body = if let Some(body) = self.constructor_callback(arg, &payload)? {
                     Ok(body)
+                } else if borrowed {
+                    return Err("borrowed Result combinator".into());
                 } else if name == "map"
                     && !ok.is_ref()
                     && let Some(body) = self.mapped_callback(arg, ok, &payload)?
@@ -12384,6 +12585,96 @@ impl<'tcx> Lower<'_, 'tcx> {
             && !self.handwritten_clone(element)
             && (generic || (!element.has_non_region_param() && !self.program.types.borrowed(element))))
             .then_some(element)
+    }
+
+    // Only pass a whole exact chunk or its direct reborrow. Projecting
+    // through the root of an indexed argument would discard its bounds.
+    fn exact_chunk_argument(&self, arg: &'tcx Expr<'tcx>) -> Option<String> {
+        let ty::Ref(_, slice, _) = self.check.expr_ty_adjusted(arg).kind() else {
+            return None;
+        };
+        if !slice.is_slice() {
+            return None;
+        }
+        let local = match arg.kind {
+            E::AddrOf(hir::BorrowKind::Ref, _, inner)
+                if let E::Unary(UnOp::Deref, base) = inner.kind => base,
+            _ => arg,
+        };
+        let chunk = self.mutable_slice_chunks.get(&self.expr_local(local)?)?;
+        let start = chunk.start();
+        Some(format!("{}[{start}..{start} + {}]", chunk.source, chunk.width))
+    }
+
+    // Bounds are in arrays, while the owner stores scalar lanes. Evaluate
+    // the bounds and check the destination before evaluating the argument.
+    fn write_chunk_range(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        argument: &'tcx Expr<'tcx>,
+        fill: bool,
+    ) -> Result<Option<String>, String> {
+        let mut lines = Vec::new();
+        let Some(view) = self.mutable_array_view(receiver, &mut lines)? else {
+            return Ok(None);
+        };
+        let ty::Slice(row) = self.check.expr_ty(receiver).peel_refs().kind() else {
+            return Err("chunk range destination".into());
+        };
+        let ty::Array(element, width) = row.kind() else {
+            return Err("chunk range element".into());
+        };
+        if width.try_to_target_usize(self.tcx) != Some(view.width)
+            || !((element.is_numeric() && !wide_int(*element)) || element.is_bool() || element.is_char())
+        {
+            return Err("chunk range scalar".into());
+        }
+        let len = view.length(false);
+        let value = self.unique_local("baChunkValue".into());
+        let at = self.unique_local("baChunkIndex".into());
+        let item = if fill {
+            lines.push(format!("let {value}: {} = {}", self.ty(*row)?, self.expr(argument)?));
+            value
+        } else {
+            if !matches!(self.check.expr_ty(argument).peel_refs().kind(),
+                ty::Slice(item) | ty::Array(item, _) if item == row)
+            {
+                return Err("chunk range copy source".into());
+            }
+            lines.push(format!("let {value} = {}", self.expr(argument)?));
+            lines.push(format!("assert {value}.len() == {len}"));
+            format!("{value}[{at}]")
+        };
+        let chunk = MutableArrayChunk {
+            source: view.source,
+            width: view.width,
+            at: at.clone(),
+            offset: view.offset,
+        };
+        let writes = (0..view.width)
+            .map(|i| format!("{} = {item}[{i}]", chunk.lane(i)))
+            .collect::<Vec<_>>();
+        lines.push(format!("for {at} in 0u64..{len} {}", block(&writes)));
+        lines.push("()".into());
+        Ok(Some(block(&lines)))
+    }
+
+    // Split siblings share one buffer. Naming the whole source slice would
+    // keep a view alive across the destination writes in Blood.
+    fn slice_copy_source(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        name: &str,
+        index: &str,
+        lines: &mut Vec<String>,
+    ) -> Result<(String, String), String> {
+        if matches!(source.kind, E::Path(_))
+            && let Some(alias) = self.mutable_range_alias(source)
+        {
+            return Ok((alias.length(), format!("{}[{} + {index}]", alias.base, alias.start)));
+        }
+        lines.push(format!("let {name} = {}", self.expr(source)?));
+        Ok((format!("{name}.len()"), format!("{name}[{index}]")))
     }
 
     // copy_from_slice never invokes Clone. A generic read must detach the
@@ -14064,13 +14355,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("({end} - {start})")
             };
             let offset = if start == "0u64" {
-                format!("{} * {} + {at}", chunk.at, chunk.width)
+                chunk.position(&at)
             } else {
-                format!("{} * {} + ({start}) + {at}", chunk.at, chunk.width)
+                chunk.position(&format!("({start}) + {at}"))
             };
-            let value = self.slice_copy_value(self.check.expr_ty(receiver), format!("{copied}[{at}]"))?;
-            lines.push(format!("let {copied} = {}", self.expr(source_arg)?));
-            lines.push(format!("assert {copied}.len() == {count}"));
+            let (len, access) = self.slice_copy_source(source_arg, &copied, &at, &mut lines)?;
+            let value = self.slice_copy_value(self.check.expr_ty(receiver), access)?;
+            lines.push(format!("assert {len} == {count}"));
             lines.push(format!("let {at}: u64 = 0"));
             lines.push(format!(
                 "while {at} < {count} {}",
@@ -14117,15 +14408,24 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "()".into(),
             ]));
         }
-        // <[T; N]>::as_slice views the array as a slice: the annotated
-        // binding performs blood's array-to-slice coercion once.
+        // A mapped Option can bind a snapshot of a borrowed Vec. A slice
+        // of that local cannot outlive the arm. The indexed_vec_slice path
+        // handles proven projections directly on the original owner.
         if name == "as_slice"
-            && tcx.impl_of_assoc(id).is_some_and(|imp| {
-                matches!(
-                    tcx.type_of(imp).skip_binder().peel_refs().kind(),
-                    ty::Array(..)
-                )
-            })
+            && (self.inherent_vec_method(id, &["as_slice"])
+                && !self.check.expr_ty(receiver).is_ref()
+                && self.local_field_place(receiver)
+                // A mapped payload may be a copy scoped to one match arm.
+                // Function arguments, unlike callback bindings, live for
+                // the whole call even when their Blood names are remapped.
+                && self.place_root(receiver).is_some_and(|root| {
+                    !self.bindings.contains_key(&root)
+                        || (root.owner.def_id == self.id.expect_local()
+                            && matches!(tcx.parent_hir_node(root), hir::Node::Param(_)))
+                })
+                || tcx.impl_of_assoc(id).is_some_and(|imp| {
+                    matches!(tcx.type_of(imp).skip_binder().peel_refs().kind(), ty::Array(..))
+                }))
         {
             let recv = self.expr(receiver)?;
             let view = self.ty(self.check.expr_ty(e).peel_refs())?;
@@ -14164,42 +14464,32 @@ impl<'tcx> Lower<'_, 'tcx> {
             if let Some(alias) = self.mutable_range_alias(receiver)
                 && matches!(receiver.kind, E::Path(_))
             {
-                let len = if alias.start == "0u64" {
-                    alias.end
+                let len = alias.length();
+                return Ok(if name == "len" { len } else { format!("({len} == 0)") });
+            }
+            if self.inherent_slice_method(id, &[name]) {
+                let mut lines = Vec::new();
+                let length = if let Some(view) = self.mutable_array_view(receiver, &mut lines)? {
+                    Some(view.length(false))
+                } else if let Some((chunk, range)) = self.mutable_slice_chunk_copy_target(receiver) {
+                    if let Some(range) = range {
+                        let (start, end) = self.checked_edit_range_with_len(range, &mut lines, &chunk.width)?
+                            .ok_or("chunk slice bounds")?;
+                        Some(format!("({end} - {start})"))
+                    } else {
+                        Some(chunk.width)
+                    }
                 } else {
-                    format!("({} - {})", alias.end, alias.start)
+                    self.mutable_tail_view(receiver).map(|view| view.length(true))
                 };
-                return Ok(if name == "len" {
-                    len
-                } else {
-                    format!("{len} == 0")
-                });
-            }
-            if let Some(chunk) = self.mutable_slice_chunk(receiver) {
-                return Ok(if name == "len" {
-                    chunk.width
-                } else {
-                    format!("{} == 0", chunk.width)
-                });
-            }
-            if let Some(view) = self.mutable_array_view(receiver) {
-                let len = format!("({}).len() / {}", view.source, view.width);
-                return Ok(if name == "len" {
-                    len
-                } else {
-                    format!("{len} == 0")
-                });
-            }
-            if let Some(view) = self.mutable_tail_view(receiver) {
-                let len = format!(
-                    "({}).len() - (({}).len() / {}) * {}",
-                    view.source, view.source, view.width, view.width
-                );
-                return Ok(if name == "len" {
-                    len
-                } else {
-                    format!("{len} == 0")
-                });
+                if let Some(len) = length {
+                    let result = if name == "len" { len } else { format!("({len} == 0)") };
+                    if lines.is_empty() {
+                        return Ok(result);
+                    }
+                    lines.push(result);
+                    return Ok(block(&lines));
+                }
             }
             if let Some((_, view)) = self.array_chunks_local(receiver) {
                 return Ok(if name == "len" {
@@ -16452,13 +16742,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         // attempting allocation. Keep the same evaluation order as the string
         // reserve lowering: receiver, saved length, then additional once.
         if is(sym::Vec)
-            && matches!(name, "reserve" | "reserve_exact")
+            && matches!(name, "reserve" | "reserve_exact" | "shrink_to_fit")
             && adt.is_some_and(|def| def.krate == id.krate)
             && tcx.trait_of_assoc(id).is_none()
-            && let [additional] = args
             && let ty::Adt(_, params) = ty.kind()
             && self.program.types.global_allocator(params)
         {
+            let mut lines = Vec::new();
+            let place = self.vector_edit_place(receiver, &mut lines)?;
+            // Shrinking preserves length and all elements. Receiver effects
+            // and index checks still run even when capacity is unobservable.
+            if name == "shrink_to_fit" {
+                lines.push("()".into());
+                return Ok(block(&lines));
+            }
+            let [additional] = args else {
+                return Err("vector reserve argument".into());
+            };
             let element = params.type_at(0);
             let env = ty::TypingEnv::post_analysis(tcx, self.id);
             let Ok(layout) = tcx.layout_of(env.as_query_input(element)) else {
@@ -16467,8 +16767,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             let usize_max = u64::MAX >> (64 - tcx.data_layout.pointer_size().bits());
             let size = layout.size.bytes();
             let max_len = if size == 0 { usize_max } else { (usize_max / 2) / size };
-            let mut lines = Vec::new();
-            let place = self.vector_edit_place(receiver, &mut lines)?;
             let len = self.unique_local(format!(
                 "baVecReserveLen{}",
                 additional.hir_id.local_id.as_u32()
@@ -17038,6 +17336,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push("()".into());
             return Ok(block(&lines));
         }
+        if matches!(name, "copy_from_slice" | "fill")
+            && let [argument] = args
+            && self.inherent_slice_method(id, &[name])
+            && let Some(code) = self.write_chunk_range(receiver, argument, name == "fill")?
+        {
+            return Ok(code);
+        }
         // Check the destination before evaluating the source, then check
         // lengths before the first copy or Clone::clone_from call.
         if matches!(name, "copy_from_slice" | "clone_from_slice")
@@ -17092,13 +17397,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.push("()".into());
                 return Ok(block(&lines));
             }
-            let value = if name == "copy_from_slice" {
-                self.slice_copy_value(source_ty, format!("{src}[{at}]"))?
-            } else if self.scalar_sequence_element(source_ty).is_some() {
-                format!("{src}[{at}].clone()")
-            } else {
-                return Err("copy_from_slice element".into());
-            };
             let mut source_expr = source;
             while let E::Use(inner, _) | E::DropTemps(inner) | E::AddrOf(_, _, inner) =
                 source_expr.kind
@@ -17110,12 +17408,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 source_expr = base;
             }
-            lines.push(format!("let {src} = {}", self.expr(source_expr)?));
+            let (len, access) = self.slice_copy_source(source_expr, &src, &at, &mut lines)?;
+            let value = if name == "copy_from_slice" {
+                self.slice_copy_value(source_ty, access)?
+            } else if self.scalar_sequence_element(source_ty).is_some() {
+                format!("{access}.clone()")
+            } else {
+                return Err("copy_from_slice element".into());
+            };
             if let Some((base, start, end)) = &subslice {
-                lines.push(format!("assert {src}.len() == ({end} - {start})"));
+                lines.push(format!("assert {len} == ({end} - {start})"));
                 lines.push(format!("let {at}: u64 = 0"));
                 lines.push(format!(
-                    "while {at} < {src}.len() {{ {base}[{start} + {at}] = {value}; {at} = {at} + 1 }}"
+                    "while {at} < {len} {{ {base}[{start} + {at}] = {value}; {at} = {at} + 1 }}"
                 ));
                 lines.push("()".into());
                 return Ok(block(&lines));
@@ -17123,10 +17428,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             let Some(place) = place else {
                 return Err("copy_from_slice of a non-place".into());
             };
-            lines.push(format!("assert {src}.len() == {place}.len()"));
+            lines.push(format!("assert {len} == {place}.len()"));
             lines.push(format!("let {at}: u64 = 0"));
             lines.push(format!(
-                "while {at} < {src}.len() {{ {place}[{at}] = {value}; {at} = {at} + 1 }}"
+                "while {at} < {len} {{ {place}[{at}] = {value}; {at} = {at} + 1 }}"
             ));
             lines.push("()".into());
             return Ok(block(&lines));

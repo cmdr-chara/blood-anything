@@ -134,6 +134,7 @@ fn pos_at(r: CopyBytes, limit: u64) -> Position {
 }
 
 impl BaTrait_read_Read for CopyBytes {
+    fn parse_str_raw(mut r: CopyBytes, mut scratch: Vec<u8>) -> std.Result<Reference<Vec<u8>>, Error> { assert false }
     fn position(r: CopyBytes) -> Position { pos_at(r, r.index) }
     fn peek_position(r: CopyBytes) -> Position { pos_at(r, r.index + 1u64) }
     fn byte_offset(r: CopyBytes) -> u64 { r.index }

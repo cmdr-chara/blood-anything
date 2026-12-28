@@ -146,11 +146,6 @@ impl BaTrait_std_iter_ExactSizeIterator for Wheel {
         arg0.end - arg0.next
     }
 }
-impl BaTrait_std_iter_ExactSizeIterator for OddWheel {
-    fn len(arg0: Self) -> u64 {
-        0
-    }
-}
 '''
 
 REAL_ORACLE = r'''
@@ -306,6 +301,10 @@ class FuseDoubleEnded(unittest.TestCase):
             self.assertIsNotNone(items["through_smart"]["todo"])
             self.assertIsNone(items["concrete_probe"]["todo"])
             self.assertIsNotNone(items["external_probe"]["todo"])
+            self.assertIn(
+                "impl BaTrait_std_iter_ExactSizeIterator for OddWheel {",
+                (port / "port.blood").read_text(),
+            )
 
             test = port / "fuse_test.blood"
             test.write_text(

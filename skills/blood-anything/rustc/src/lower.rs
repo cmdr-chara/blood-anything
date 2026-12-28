@@ -210,6 +210,25 @@ struct MutableArrayChunk {
     source: String,
     width: u64,
     at: String,
+    offset: Option<String>,
+}
+
+impl MutableArrayChunk {
+    fn start(&self) -> String {
+        let mut position = format!("{} * {}", self.at, self.width);
+        if let Some(offset) = &self.offset {
+            position = format!("({offset}) + ({position})");
+        }
+        position
+    }
+
+    fn lane(&self, index: u64) -> String {
+        let mut position = self.start();
+        if index != 0 {
+            position.push_str(&format!(" + {index}"));
+        }
+        format!("{}[{position}]", self.source)
+    }
 }
 
 #[derive(Clone)]
@@ -217,12 +236,37 @@ pub(super) struct MutableSliceChunk {
     pub source: String,
     pub width: String,
     pub at: String,
+    pub window: Option<(String, String)>,
+}
+
+impl MutableSliceChunk {
+    pub(super) fn start(&self) -> String {
+        let start = format!("{} * {}", self.at, self.width);
+        if let Some((offset, _)) = &self.window {
+            format!("({offset}) + ({start})")
+        } else {
+            start
+        }
+    }
+
+    pub(super) fn position(&self, index: &str) -> String {
+        format!("{} + {index}", self.start())
+    }
 }
 
 #[derive(Clone)]
 pub(super) struct MutableChunkedView {
     pub source: String,
     pub width: u64,
+    pub len: String,
+    pub offset: Option<String>,
+}
+
+impl MutableChunkedView {
+    fn length(&self, tail: bool) -> String {
+        let op = if tail { "%" } else { "/" };
+        format!("({} {op} {})", self.len, self.width)
+    }
 }
 
 #[derive(Clone)]
@@ -320,6 +364,7 @@ pub struct Lower<'a, 'tcx> {
     pub fused_iterator_params: RefCell<BTreeSet<u32>>,
     pub method_witnesses: Vec<(rustc_span::Symbol, ty::GenericArgsRef<'tcx>)>,
     pub propagated_refs: RefCell<Vec<ty::TraitRef<'tcx>>>,
+    pub hidden_format_traits: HashSet<DefId>,
     pub propagation_edges: RefCell<Vec<(DefId, ty::GenericArgsRef<'tcx>)>>,
     pub propagation_key_edges: RefCell<Vec<(Key<'tcx>, ty::GenericArgsRef<'tcx>)>>,
     pub state_methods: std::collections::BTreeMap<String, StateMethod>,
@@ -337,6 +382,7 @@ pub struct Lower<'a, 'tcx> {
     owned_arrays: HashMap<hir::HirId, usize>,
     slice_owners: HashSet<hir::HirId>,
     aliases: HashMap<hir::HirId, hir::HirId>,
+    transparent_reference_places: HashSet<hir::HirId>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     local_fn_closures: HashSet<hir::HirId>,
     pub default_reductions: HashSet<(DefId, u32)>,
@@ -397,6 +443,7 @@ pub struct Lower<'a, 'tcx> {
     fmt_lets: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     fmt_debug_maps: HashMap<hir::HirId, String>,
     fmt_enum_constraints: HashMap<hir::HirId, Vec<u128>>,
+    forwarded_format_args: HashSet<hir::HirId>,
     terminated_blocks: HashSet<hir::HirId>,
     // Expressions whose Result leaves the function: only these ride the fail
     // channel, every other Result is a std.Result value.
@@ -705,6 +752,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             owned_arrays,
             slice_owners: HashSet::new(),
             aliases: HashMap::new(),
+            transparent_reference_places: HashSet::new(),
             local_closures: HashMap::new(),
             local_fn_closures: HashSet::new(),
             default_reductions: HashSet::new(),
@@ -755,6 +803,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             iterator_methods: Vec::new(),
             method_witnesses: Vec::new(),
             propagated_refs: RefCell::new(Vec::new()),
+            hidden_format_traits: HashSet::new(),
             propagation_edges: RefCell::new(Vec::new()),
             propagation_key_edges: RefCell::new(Vec::new()),
             state_methods: Default::default(),
@@ -776,6 +825,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             fmt_lets: Default::default(),
             fmt_debug_maps: Default::default(),
             fmt_enum_constraints: Default::default(),
+            forwarded_format_args: HashSet::new(),
             terminated_blocks: HashSet::new(),
             result_exits: result_exits(tcx.hir_body_owned_by(id.expect_local()).value),
             raw_results: HashSet::new(),
@@ -1002,10 +1052,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 continue;
             }
             let inner = field.ty(self.tcx, args).skip_normalization();
-            if !types.is_copy(inner) || types.borrowed(inner) || !self.plain_copy_data(inner) {
+            // The shared field already contains the snapshot that a direct
+            // constructor would produce. Copy that value without dispatching
+            // the Rust Clone implementation of the referent.
+            let shared_snapshot = types.snapshot_ref(inner) && types.is_copy(inner.peel_refs());
+            if !shared_snapshot
+                && (!types.is_copy(inner) || types.borrowed(inner) || !self.plain_copy_data(inner))
+            {
                 return Err(format!("non-copy struct update field {}", field.name));
             }
-            let value = if inner.is_primitive() {
+            let value = if shared_snapshot || inner.is_primitive() {
                 format!("{place}.{key}")
             } else {
                 format!("({place}.{key}).clone()")
@@ -1334,9 +1390,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Ok(Some(place.clone()));
         }
         match expr.kind {
-            E::Path(_) => {
+            E::Path(ref path) => {
                 let reference = self.check.expr_ty(expr).is_ref();
-                if self.place_root(expr).is_none() || reference && !self.fixed_local(expr) {
+                let transparent = matches!(
+                    self.check.qpath_res(path, expr.hir_id),
+                    Res::Local(key) if self.transparent_reference_places.contains(&key)
+                );
+                if self.place_root(expr).is_none()
+                    || reference && !self.fixed_local(expr) && !transparent
+                {
                     return Ok(None);
                 }
                 self.expr(expr).map(Some)
@@ -1398,8 +1460,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
                     lines.push(format!("assert {at} < {}", chunk.width));
                     return Ok(Some(format!(
-                        "{}[{} * {} + {at}]",
-                        chunk.source, chunk.at, chunk.width
+                        "{}[{}]",
+                        chunk.source,
+                        chunk.position(&at)
                     )));
                 }
                 self.exclusive_index(base, index, lines)
@@ -1558,6 +1621,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 .is_some_and(|d| self.tcx.is_diagnostic_item(rustc_span::sym::Vec, d.did()))
         {
             return Ok(None);
+        }
+        if let Some(key) = self.expr_local(base)
+            && let Some(alias) = self.mutable_range_aliases.get(&key).cloned()
+        {
+            // Validate bounds relative to the borrowed window, then flatten
+            // both offsets so the resulting place still writes to the owner.
+            return Ok(self.checked_edit_range_with_len(index, lines, &alias.length())?
+                .map(|(start, end)| (
+                    alias.base,
+                    format!("({} + {start})", alias.start),
+                    format!("({} + {end})", alias.start),
+                )));
         }
         let base_place = if let Some(view) = self.mutable_subslice_view(base, lines)? {
             view
@@ -1722,20 +1797,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             )
             && let Some((receiver, width, _)) = self.direct_mutable_array_chunks_parts(init)
         {
-            let mut setup = Vec::new();
-            let Some(source) = self.exclusive_place(receiver, &mut setup)? else {
-                return Err("mutable array chunks owner".into());
-            };
-            if !setup.is_empty() || self.contains_partial_slice(receiver) {
-                return Err("computed mutable array chunks owner".into());
-            }
-            self.mutable_array_views.insert(
-                key,
-                MutableChunkedView {
-                    source,
-                    width,
-                },
-            );
+            let view = self.mutable_chunked_view(receiver, width)?;
+            self.mutable_array_views.insert(key, view);
             // The projection is effect-free for the stable owner proved above.
             // Reusing it in the single consuming iteration preserves the exact
             // iterator shape while ordinary len/is_empty uses stay symbolic.
@@ -1805,14 +1868,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if !matches!(tail_inner.kind(), ty::Slice(tail_element) if tail_element == element) {
             return Err("mutable array chunks tuple type".into());
         }
-        let mut setup = Vec::new();
-        let Some(source) = self.exclusive_place(receiver, &mut setup)? else {
-            return Err("mutable array chunks owner".into());
-        };
-        if !setup.is_empty() || self.contains_partial_slice(receiver) {
-            return Err("computed mutable array chunks owner".into());
-        }
-        let view = MutableChunkedView { source, width };
+        let view = self.mutable_chunked_view(receiver, width)?;
         self.mutable_array_views.insert(keys[0], view.clone());
         self.mutable_tail_views.insert(keys[1], view);
         Ok(true)
@@ -1864,6 +1920,36 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         if keys.iter().all(Option::is_none) {
             return Err("mutable split tuple binding".into());
+        }
+        if let Some(view) = self.mutable_array_chunk_local(receiver) {
+            let n = init.hir_id.local_id.as_u32();
+            let mid = self.unique_local(format!("baSplitMid{n}"));
+            lines.push(format!("let {mid}: u64 = {}", self.expr(index)?));
+            lines.push(format!("assert {mid} <= {}", view.width));
+            let chunk_start = view.start();
+            let split = format!("(({chunk_start}) + {mid})");
+            let chunk_end = format!("(({chunk_start}) + {})", view.width);
+            if let Some(key) = keys[0] {
+                self.mutable_range_aliases.insert(
+                    key,
+                    MutableRangeAlias {
+                        base: view.source.clone(),
+                        start: chunk_start.clone(),
+                        end: split.clone(),
+                    },
+                );
+            }
+            if let Some(key) = keys[1] {
+                self.mutable_range_aliases.insert(
+                    key,
+                    MutableRangeAlias {
+                        base: view.source,
+                        start: split,
+                        end: chunk_end,
+                    },
+                );
+            }
+            return Ok(true);
         }
         // A symbolic window can only be rebuilt from a stable owner place.
         // Computed receivers may have effects or borrow a temporary, so keep
@@ -2191,18 +2277,54 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // `base.as_chunks_mut::<N>().0`, optionally followed by iter_mut().
     // The result is the original mutable base place expression, width and
     // scalar element type; the caller still has to prove the place is stable.
+    // A projection shares its owner's borrow, but not its extent. Only
+    // transparent reborrows can use the entire window's bounds.
+    fn window_local(&self, expr: &Expr<'tcx>) -> Option<hir::HirId> {
+        let mut place = expr;
+        loop {
+            match place.kind {
+                E::Use(inner, _) | E::DropTemps(inner) | E::AddrOf(hir::BorrowKind::Ref, _, inner) => {
+                    place = inner;
+                }
+                E::Unary(UnOp::Deref, inner) if self.check.expr_ty(inner).is_ref() => place = inner,
+                _ => return self.expr_local(place),
+            }
+        }
+    }
+
     pub(super) fn mutable_slice_chunk(&self, expr: &Expr<'tcx>) -> Option<MutableSliceChunk> {
-        let root = self.place_root(expr)?;
+        let root = self.window_local(expr)?;
         self.mutable_slice_chunks.get(&root).cloned()
     }
 
-    pub(super) fn mutable_array_view(&self, expr: &Expr<'tcx>) -> Option<MutableChunkedView> {
-        let root = self.place_root(expr)?;
-        self.mutable_array_views.get(&root).cloned()
+    // A row subrange is a new scalar window. Check the row bounds before
+    // scaling them, preserving the offset of any enclosing split or cursor.
+    fn mutable_array_view(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<Option<MutableChunkedView>, String> {
+        if let Some(key) = self.window_local(expr) {
+            return Ok(self.mutable_array_views.get(&key).cloned());
+        }
+        let E::Index(base, range, _) = expr.kind else { return Ok(None) };
+        if !self.check.expr_ty(expr).is_slice() {
+            return Ok(None);
+        }
+        let Some(mut view) = self.mutable_array_view(base, lines)? else {
+            return Ok(None);
+        };
+        let (start, end) = self.checked_edit_range_with_len(range, lines, &view.length(false))?
+            .ok_or("chunk range bounds")?;
+        let width = view.width;
+        let offset = view.offset.as_deref().unwrap_or("0u64");
+        view.offset = Some(format!("({offset} + {start} * {width})"));
+        view.len = format!("(({end} - {start}) * {width})");
+        Ok(Some(view))
     }
 
     pub(super) fn mutable_tail_view(&self, expr: &Expr<'tcx>) -> Option<MutableChunkedView> {
-        let root = self.place_root(expr)?;
+        let root = self.window_local(expr)?;
         self.mutable_tail_views.get(&root).cloned()
     }
 
@@ -2248,15 +2370,108 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Some((map_receiver, key, default))
     }
 
-    pub(super) fn mutable_range_alias(&self, expr: &Expr<'tcx>) -> Option<MutableRangeAlias> {
-        if let E::Path(ref path) = expr.kind
-            && let Res::Local(key) = self.check.qpath_res(path, expr.hir_id)
-            && let Some(alias) = self.mutable_range_aliases.get(&key)
-        {
-            return Some(alias.clone());
+    fn mutable_chunk_tail_rebinding(&self, value: &Expr<'tcx>, key: hir::HirId) -> Option<u64> {
+        let mut cursor = value;
+        while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
+            cursor = inner;
         }
-        let root = self.place_root(expr)?;
-        self.mutable_range_aliases.get(&root).cloned()
+        let E::Field(as_chunks, index) = cursor.kind else {
+            return None;
+        };
+        if index.as_str() != "1" {
+            return None;
+        }
+        let E::MethodCall(_, receiver, [], _) = as_chunks.kind else {
+            return None;
+        };
+        let method = self.check.type_dependent_def_id(as_chunks.hir_id)?;
+        if self.tcx.crate_name(method.krate).as_str() != "core"
+            || self.tcx.item_name(method).as_str() != "as_chunks_mut"
+        {
+            return None;
+        }
+        let E::Path(ref path) = receiver.kind else {
+            return None;
+        };
+        if self.check.qpath_res(path, receiver.hir_id) != Res::Local(key) {
+            return None;
+        }
+        let ty::Tuple(fields) = self.check.expr_ty(as_chunks).kind() else {
+            return None;
+        };
+        let Some(chunks) = fields.first() else {
+            return None;
+        };
+        let ty::Slice(item) = chunks.peel_refs().kind() else {
+            return None;
+        };
+        let ty::Array(_, width) = item.kind() else {
+            return None;
+        };
+        let width = width.try_to_target_usize(self.tcx)?;
+        (width > 0).then_some(width)
+    }
+
+    fn mutable_chunk_cursor_reassignments(&self, block: &'tcx hir::Block<'tcx>, key: hir::HirId) -> bool {
+        struct Scan<'a, 'b, 'tcx> {
+            lower: &'a Lower<'b, 'tcx>,
+            key: hir::HirId,
+            closure_depth: usize,
+            found: bool,
+            bad: bool,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for Scan<'_, '_, 'tcx> {
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                if self.bad {
+                    return;
+                }
+                if matches!(expr.kind, E::Closure(_)) {
+                    self.closure_depth += 1;
+                    intravisit::walk_expr(self, expr);
+                    self.closure_depth -= 1;
+                    return;
+                }
+                if let E::AddrOf(_, hir::Mutability::Mut, place) = expr.kind
+                    && self.lower.check.expr_ty(place).is_ref()
+                    && let E::Path(ref path) = place.kind
+                    && self.lower.check.qpath_res(path, place.hir_id) == Res::Local(self.key)
+                {
+                    self.bad = true;
+                    return;
+                }
+                if let E::Assign(place, value, _) = expr.kind {
+                    let mut target = place;
+                    while let E::DropTemps(inner) | E::Use(inner, _) = target.kind {
+                        target = inner;
+                    }
+                    if let E::Path(ref path) = target.kind
+                        && self.lower.check.qpath_res(path, target.hir_id) == Res::Local(self.key)
+                    {
+                        self.found = true;
+                        if self.closure_depth != 0
+                            || self.lower.mutable_chunk_tail_rebinding(value, self.key).is_none()
+                        {
+                            self.bad = true;
+                            return;
+                        }
+                    }
+                }
+                intravisit::walk_expr(self, expr);
+            }
+        }
+        let mut scan = Scan {
+            lower: self,
+            key,
+            closure_depth: 0,
+            found: false,
+            bad: false,
+        };
+        intravisit::walk_block(&mut scan, block);
+        scan.found && !scan.bad
+    }
+
+    pub(super) fn mutable_range_alias(&self, expr: &Expr<'tcx>) -> Option<MutableRangeAlias> {
+        self.mutable_range_aliases.get(&self.window_local(expr)?).cloned()
     }
 
     // `slice.chunks_exact_mut(width)` used directly as an iterator. The
@@ -2333,6 +2548,42 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Some((base, width, *element))
     }
 
+    fn mutable_chunked_view(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        width: u64,
+    ) -> Result<MutableChunkedView, String> {
+        let (source, len, offset) = self.mutable_array_chunk_owner(receiver)?
+            .ok_or("mutable array chunks owner")?;
+        Ok(MutableChunkedView { source, width, len, offset })
+    }
+
+    // Fixed-array chunks of a mutable slice are flattened into their owner.
+    // A contiguous subslice contributes its scalar offset; chunk ordinals stay
+    // relative to the beginning of that view, exactly as in Rust.
+    fn mutable_array_chunk_owner(
+        &mut self,
+        base: &'tcx Expr<'tcx>,
+    ) -> Result<Option<(String, String, Option<String>)>, String> {
+        // Lazy iterators can be consumed several statements after construction.
+        // Only use subslice bounds already evaluated at the binding site.
+        if let Some(key) = self.expr_local(base)
+            && let Some(alias) = self.mutable_range_aliases.get(&key)
+        {
+            let len = alias.length();
+            return Ok(Some((alias.base.clone(), len, Some(alias.start.clone()))));
+        }
+        let mut place_setup = Vec::new();
+        let Some(place) = self.exclusive_place(base, &mut place_setup)? else {
+            return Ok(None);
+        };
+        if !place_setup.is_empty() || self.contains_partial_slice(base) {
+            return Err("computed mutable array chunks place".into());
+        }
+        let len = format!("{place}.len()");
+        Ok(Some((place, len, None)))
+    }
+
     fn mutable_array_chunk_local(&self, expr: &Expr<'tcx>) -> Option<MutableArrayChunk> {
         let mut cursor = expr;
         while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
@@ -2358,34 +2609,37 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let Some(view) = self.mutable_array_chunk_local(expr) else {
             return Ok(None);
         };
-        let E::Lit(lit) = index.kind else {
-            return Err("computed mutable array chunk index".into());
+        let at = match index.kind {
+            E::Lit(lit) => match lit.node {
+                LitKind::Int(at, _) => at.get(),
+                _ => return Err("mutable array chunk index".into()),
+            },
+            E::Path(ref path) => {
+                let Res::Local(key) = self.check.qpath_res(path, index.hir_id) else {
+                    return Err("computed mutable array chunk index".into());
+                };
+                let Some(bound) = self.bindings.get(&key) else {
+                    return Err("computed mutable array chunk index".into());
+                };
+                let Some(digits) = bound.strip_suffix("u64") else {
+                    return Err("computed mutable array chunk index".into());
+                };
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("computed mutable array chunk index".into());
+                }
+                digits.parse::<u128>().map_err(|_| "mutable array chunk index".to_string())?
+            }
+            _ => return Err("computed mutable array chunk index".into()),
         };
-        let LitKind::Int(at, _) = lit.node else {
-            return Err("mutable array chunk index".into());
-        };
-        let at = at.get();
         if at >= u128::from(view.width) {
             return Err("mutable array chunk index".into());
         }
-        let position = if at == 0 {
-            format!("{} * {}", view.at, view.width)
-        } else {
-            format!("{} * {} + {at}", view.at, view.width)
-        };
-        Ok(Some(format!("{}[{position}]", view.source)))
+        Ok(Some(view.lane(at as u64)))
     }
 
     fn mutable_array_chunk_value(&self, view: &MutableArrayChunk) -> String {
         let elements = (0..view.width)
-            .map(|i| {
-                let position = if i == 0 {
-                    format!("{} * {}", view.at, view.width)
-                } else {
-                    format!("{} * {} + {i}", view.at, view.width)
-                };
-                format!("{}[{position}]", view.source)
-            })
+            .map(|i| view.lane(i))
             .collect::<Vec<_>>()
             .join(", ");
         format!("[{elements}]")
@@ -9503,27 +9757,35 @@ let {pair} = {value}[{at}].clone()
                         self.chars_snapshots.insert(key);
                         continue;
                     }
-                    // A grouped slice iterator constructor has no effect and
-                    // its owner cannot be mutated while the borrow is live.
-                    // Delaying that constructor to its single use is therefore
-                    // exact even when another independent iterator is built in
-                    // between.
+                    // A shared iterator borrows the slice, not the binding that
+                    // holds its descriptor. Capture unstable receivers now so
+                    // a later reassignment cannot redirect the iterator.
                     if let Some(init) = local.init
                         && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
                             local.pat.kind
                         && local.els.is_none()
                         && let E::MethodCall(_, recv, [], _) = init.kind
-                        && self
-                            .check
-                            .type_dependent_def_id(init.hir_id)
-                            .is_some_and(|id| {
-                                matches!(self.tcx.item_name(id).as_str(), "iter" | "iter_mut")
-                                    && (self.direct_array_chunks_parts(recv).is_some()
-                                        || self.direct_mutable_array_chunks_parts(init).is_some())
-                            })
+                        && let Some(id) = self.check.type_dependent_def_id(init.hir_id)
+                        && self.inherent_slice_method(id, &["iter", "iter_mut"])
                     {
-                        self.lazy_iterators.insert(key, init);
-                        continue;
+                        let shared = self.direct_array_chunks_parts(recv);
+                        if shared.is_some() || self.direct_mutable_array_chunks_parts(init).is_some() {
+                            if let Some((base, _, element, _)) = shared
+                                && !self.local_field_place(base)
+                            {
+                                let source = self.unique_local(format!(
+                                    "baChunksSource{}", key.local_id.as_u32()
+                                ));
+                                lines.push(format!(
+                                    "let {source}: [{}] = {}",
+                                    self.ty(element)?,
+                                    self.expr(base)?
+                                ));
+                                self.expr_substitutions.insert(base.hir_id, source);
+                            }
+                            self.lazy_iterators.insert(key, init);
+                            continue;
+                        }
                     }
                     if let Some(init) = local.init
                         && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
@@ -9555,15 +9817,11 @@ let {pair} = {value}[{at}].clone()
                                         | "filter_map"
                                         | "flatten"
                                 );
-                                let grouped = matches!(name.as_str(), "iter" | "iter_mut")
-                                    && matches!(init.kind, E::MethodCall(_, recv, [], _)
-                                        if self.direct_array_chunks_parts(recv).is_some()
-                                            || self.direct_mutable_array_chunks_parts(init).is_some());
                                 // A local str or String has no evaluation effects.
                                 // Construct its Chars at the immediately following use.
                                 let text = self.direct_chars_receiver(init)
                                     .is_some_and(|recv| self.expr_local(recv).is_some());
-                                adapter || grouped || text || self.parallel_slice_owner(init).is_some()
+                                adapter || text || self.parallel_slice_owner(init).is_some()
                             })
                         && match b.stmts.get(statement_index + 1).map(|next| next.kind) {
                             Some(StmtKind::Let(next)) => next.init,
@@ -9769,7 +10027,37 @@ let {pair} = {value}[{at}].clone()
                             if let Some(root) = self.place_root(init) {
                                 self.aliases.insert(key, root);
                             }
+                            self.transparent_reference_places.insert(key);
                             self.bindings.insert(key, place);
+                            continue;
+                        }
+                        if let Some(init) = local.init
+                            && let PatKind::Binding(hir::BindingMode::MUT, key, _, None) =
+                                local.pat.kind
+                            && self.check.expr_ty(init) == ty
+                            && matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if inner.is_slice())
+                            && self.mutable_chunk_cursor_reassignments(b, key)
+                        {
+                            let (base, length, offset) = self.mutable_array_chunk_owner(init)?
+                                .ok_or("mutable slice cursor place")?;
+                            if let Some(root) = self.place_root(init) {
+                                self.aliases.insert(key, root);
+                            }
+                            let cursor = local.hir_id.local_id.as_u32();
+                            let start = self.unique_local(format!("baCursorStart{cursor}"));
+                            let end = self.unique_local(format!("baCursorEnd{cursor}"));
+                            let initial = offset.as_deref().unwrap_or("0u64");
+                            lines.push(format!("let {start}: u64 = {initial}"));
+                            lines.push(format!("let {end}: u64 = {start} + {length}"));
+                            self.mutable_range_aliases.insert(
+                                key,
+                                MutableRangeAlias {
+                                    base: base.clone(),
+                                    start: start.clone(),
+                                    end: end.clone(),
+                                },
+                            );
+                            self.bindings.insert(key, format!("{base}[{start}..{end}]"));
                             continue;
                         }
                         if let Some(init) = local.init
@@ -10305,7 +10593,10 @@ let {pair} = {value}[{at}].clone()
                 lines.push(self.direct_value(tail)?);
             }
         }
-        if !self.lazy_iterators.is_empty() {
+        // A named as_chunks_mut projection also supports indexed writes
+        // without a consuming loop. Its stable owner and nonzero width were
+        // checked at the binding, so the projection has no deferred effects.
+        if self.lazy_iterators.keys().any(|key| !self.mutable_array_views.contains_key(key)) {
             return Err("unused lazy iterator".into());
         }
         Ok(block(&lines))
@@ -10935,6 +11226,16 @@ let {pair} = {value}[{at}].clone()
             }
             Res::Local(id) if self.mutable_slice_chunks.contains_key(&id) => {
                 Err("mutable slice chunk value".into())
+            }
+            Res::Local(id) if self.mutable_array_views.contains_key(&id)
+                || self.mutable_tail_views.contains_key(&id) =>
+            {
+                Err("mutable chunk view value".into())
+            }
+            Res::Local(id) if self.mutable_range_aliases.contains_key(&id)
+                && !self.bindings.contains_key(&id) =>
+            {
+                Err("mutable split view value".into())
             }
             Res::Local(id) if self.byte_const_sources.contains_key(&id) => {
                 Err("immutable byte pointer value".into())
@@ -12274,6 +12575,9 @@ let {pair} = {value}[{at}].clone()
             }
             E::Binary(op, x, y) => {
                 let left = self.check.expr_ty(x);
+                if let Some(code) = self.cross_projection_equality(e, op.node.as_str(), x, y)? {
+                    return Ok(code);
+                }
                 if op.node == hir::BinOpKind::Div
                     && left == ty
                     && left == self.check.expr_ty(y)
@@ -12638,6 +12942,18 @@ let {pair} = {value}[{at}].clone()
                 Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
             }
             E::Assign(x, y, _) => {
+                if let E::Path(ref path) = x.kind
+                    && let Res::Local(key) = self.check.qpath_res(path, x.hir_id)
+                    && let Some(width) = self.mutable_chunk_tail_rebinding(y, key)
+                    && let Some(alias) = self.mutable_range_aliases.get(&key).cloned()
+                {
+                    let len = alias.length();
+                    let consumed = format!("(({len}) / {width}) * {width}");
+                    return Ok(block(&[
+                        format!("{} = {} + {consumed}", alias.start, alias.start),
+                        "()".into(),
+                    ]));
+                }
                 if let Some(code) = self.projected_slice_index(x, Some(y))? {
                     return Ok(code);
                 }
@@ -12676,12 +12992,7 @@ let {pair} = {value}[{at}].clone()
                     let array_ty = self.ty(self.check.expr_ty(x))?;
                     let mut lines = vec![format!("let {rhs}: {array_ty} = {}", self.value(y)?)];
                     for i in 0..view.width {
-                        let position = if i == 0 {
-                            format!("{} * {}", view.at, view.width)
-                        } else {
-                            format!("{} * {} + {i}", view.at, view.width)
-                        };
-                        lines.push(format!("{}[{position}] = {rhs}[{i}]", view.source));
+                        lines.push(format!("{} = {rhs}[{i}]", view.lane(i)));
                     }
                     return Ok(block(&lines));
                 }
@@ -12698,10 +13009,7 @@ let {pair} = {value}[{at}].clone()
                         format!("let {first} = {}", self.value(y)?),
                         format!("let {at}: u64 = {}", self.expr(index)?),
                         format!("assert {at} < {}", chunk.width),
-                        format!(
-                            "{}[{} * {} + {at}] = {first}",
-                            chunk.source, chunk.at, chunk.width
-                        ),
+                        format!("{}[{}] = {first}", chunk.source, chunk.position(&at)),
                     ]));
                 }
                 if let Some((unit_view, unit_ty)) = self.mutable_unit_place(x)? {
@@ -13155,8 +13463,9 @@ let {pair} = {value}[{at}].clone()
                         at,
                     ]);
                     return Ok(format!(
-                        "{}[{} * {} + {checked}]",
-                        chunk.source, chunk.at, chunk.width
+                        "{}[{}]",
+                        chunk.source,
+                        chunk.position(&checked)
                     ));
                 }
                 if let Some(alias) = self.mutable_range_alias(x)

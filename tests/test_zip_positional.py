@@ -134,6 +134,123 @@ def installed():
 
 @unittest.skipUnless(installed(), "requires cargo and Blood")
 class ZipPositional(unittest.TestCase):
+    def test_repeat_after_slice_uses_zip_ordinal(self):
+        source = r'''
+pub fn masked(a: &[u8], b: &[u8], mask: &[u8], ticks: &mut u32) -> bool {
+    a.iter().zip(b.iter())
+        .zip(mask.iter().chain(std::iter::repeat({ *ticks += 1; &255u8 })))
+        .all(|((&x, &y), &z)| { *ticks += 10; x & z == y })
+}
+pub fn call(a: &[u8], b: &[u8], m: &[u8], ticks: &mut u32) -> bool {
+    masked(a, b, m, ticks)
+}
+pub fn indirect(a: &[u8], b: &[u8], m: &[u8], ticks: &mut u32) -> bool {
+    call(a, b, m, ticks)
+}
+pub fn ordered(a: &[u8], m: &[u8], trace: &mut u32) -> u64 {
+    a.iter().rev().skip({ *trace = *trace * 10 + 1; 1 }).step_by(2)
+        .zip(({ *trace = *trace * 10 + 2; m }).iter()
+            .chain(std::iter::repeat({ *trace = *trace * 10 + 3; &9u8 })))
+        .fold(0, |v, (&x, &y)| v * 257 + (x ^ y) as u64)
+}
+static ROWS: [(&[u8], &[u8], u8); 3] = [
+    (b"ab", b"", 1), (b"", b"123", 2), (b"z", b"Q", 3)
+];
+pub fn table() -> u64 {
+    let mut value = 0;
+    for &(a, b, tag) in &ROWS {
+        value = value * 1000 + a.len() * 100 + b.len() * 10 + tag as usize;
+    }
+    value as u64
+}
+const LINKS: [(&str, &[&str]); 3] = [
+    ("root", &["a", "b", "c"]), ("a", &["d"]), ("b", &["e", "f"]),
+];
+pub fn links() -> u64 {
+    let mut total = 0;
+    for (node, children) in LINKS {
+        total += node.len() as u64;
+        for child in children { total += child.len() as u64; }
+    }
+    total
+}
+fn repeat(_x: &u8) -> std::iter::Repeat<&u8> { panic!() }
+pub fn custom(a: &[u8], m: &[u8]) -> bool {
+    a.iter().zip(m.iter().chain(repeat(&5u8))).all(|(&x, &y)| x == y)
+}
+pub fn cursor(a: &[u8], m: &mut std::slice::Iter<'_, u8>) -> bool {
+    a.iter().zip(m.chain(std::iter::repeat(&5u8))).all(|(&x, &y)| x == y)
+}
+'''
+        main = r'''
+fn main() {
+    let data = [15, 7, 3, 8, 2, 5, 10];
+    let mask = [1, 7, 255];
+    println!("namespace baport");
+    for n in 0..=data.len() {
+        for k in 0..=mask.len() {
+            for len in [0, 2, 7] {
+                let a = &data[..n];
+                let b = &data[..len];
+                let m = &mask[..k];
+                let mut ticks = 0;
+                let result = masked(a, b, m, &mut ticks);
+                let mut trace = 0;
+                let folded = ordered(a, m, &mut trace);
+                println!("test \"zip {n} {k} {len}\" {{");
+                println!("    let a: Vec<u8> = {a:?}");
+                println!("    let b: Vec<u8> = {b:?}");
+                println!("    let m: Vec<u8> = {m:?}");
+                for function in ["masked", "call", "indirect"] {
+                    println!("    let count_{function}: u32 = 0");
+                    println!("    assert {function}(a, b, m, mut count_{function}) == {result}");
+                    println!("    assert count_{function} == {ticks}u32");
+                }
+                println!("    let trace: u32 = 0");
+                println!("    assert ordered(a, m, mut trace) == {folded}u64");
+                println!("    assert trace == {trace}u32");
+                println!("}}");
+            }
+        }
+    }
+    println!("test \"mixed length tuple slices\" {{ assert table() == {}u64 }}", table());
+    println!("test \"nested string slices\" {{ assert links() == {}u64 }}", links());
+}
+'''
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            probe = root / "probe.rs"
+            probe.write_text(source)
+            port = root / "port"
+            subprocess.run([*CLI, probe, port], stdout=subprocess.DEVNULL, check=True)
+            report = json.loads((port / "translation.json").read_text())
+            todos = {f["rust"]: f["todo"] for f in report["functions"]}
+            for name in ("masked", "call", "indirect", "ordered", "table", "links"):
+                self.assertIsNone(todos[name], name)
+            for name in ("custom", "cursor"):
+                self.assertEqual(todos[name], "chain source")
+            oracle = root / "oracle.rs"
+            oracle.write_text(source + main)
+            binary = root / "oracle"
+            subprocess.run(["rustc", "--edition=2021", oracle, "-o", binary], check=True)
+            test = port / "padded_test.blood"
+            test.write_bytes(subprocess.check_output([binary]))
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            check = subprocess.check_output(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check"],
+                cwd=port, env=env, text=True,
+            )
+            verdict = json.loads(check)
+            self.assertTrue(verdict["ok"])
+            self.assertEqual(verdict["diagnostics"], [])
+            native = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "native", test.name],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("picked=98 executed=98 passed=98 failed=0 skipped=0 refused=0",
+                          native.stdout + native.stderr)
+
     def test_positional_zip_matches_rust_and_filtered_zip_is_conservative(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

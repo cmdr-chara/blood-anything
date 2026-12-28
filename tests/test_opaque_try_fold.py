@@ -219,6 +219,11 @@ fn main() {
                 let mut it = a.interleave_shortest(b);
                 if consumed == 1 { it.next(); }
                 println!("mix {left} {right} {consumed} {}", it.fold(3, append));
+                let a = Opts { index: 0, end: left, none_at: 1 };
+                let b = Opts { index: 4, end: 4 + right, none_at: 8 };
+                let mut it = a.interleave(b);
+                if consumed == 1 { it.next(); }
+                println!("interleave {left} {right} {consumed} {}", it.fold(3, append));
             }
         }
     }
@@ -352,6 +357,59 @@ test "{method} end {end} stop {stop}" {{
 """)
         self.compare(self.translate(STANDALONE), "\n".join(tests), 28)
 
+    def test_fuse_exhaustion_dispatch(self):
+        source = r"""
+pub struct Plain(pub bool);
+pub struct Marked(pub bool);
+impl Iterator for Plain {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        assert!(!self.0);
+        self.0 = true;
+        None
+    }
+}
+impl Iterator for Marked {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        assert!(!self.0);
+        self.0 = true;
+        None
+    }
+}
+impl std::iter::FusedIterator for Marked {}
+pub fn consume<I: Iterator<Item=u64>>(mut it: std::iter::Fuse<I>) -> u64 {
+    let result: Result<u64, u64> = it.try_fold(3, |a, x| Ok(a + x));
+    match result {
+        Ok(a) => a + it.next().unwrap_or(10),
+        Err(a) => a,
+    }
+}
+pub fn relay<I: Iterator<Item=u64>>(it: std::iter::Fuse<I>) -> u64 { consume(it) }
+pub fn plain() -> u64 { relay(Plain(false).fuse()) }
+pub fn direct() -> u64 { consume(Marked(false).fuse()) }
+pub fn indirect() -> u64 { relay(Marked(false).fuse()) }
+"""
+        expected = self.rust_oracle(source, r"""
+fn main() {
+    assert!(std::panic::catch_unwind(direct).is_err());
+    assert!(std::panic::catch_unwind(indirect).is_err());
+    println!("{}", plain());
+}
+""").strip()
+        port = self.translate(source)
+        functions = json.loads((port / "translation.json").read_text())["functions"]
+        blocked = {f["rust"] for f in functions if f["todo"]}
+        self.assertIn("direct", blocked)
+        self.assertIn("indirect", blocked)
+        self.compare(port, f"""
+test "generic exhausted fuse" {{
+    let it = Ext_std__iter__Fuse<Plain> {{ iter: .Some(Plain {{ field0: false }}) }}
+    assert consume<Plain>(move it) == {expected}u64
+}}
+test "forwarded exhausted fuse" {{ assert plain() == {expected}u64 }}
+""", 2)
+
     def test_override_rejected(self):
         oracle = self.rust_oracle(OVERRIDE, OVERRIDE_ORACLE)
         self.assertIn("jump:42", oracle)
@@ -388,7 +446,7 @@ test "{method} end {end} stop {stop}" {{
             )
             self.assertEqual(oracle_run.returncode, 0, oracle_run.stdout + oracle_run.stderr)
             output = oracle_run.stdout.splitlines()
-            self.assertEqual(len(output), 139)
+            self.assertEqual(len(output), 184)
             rows = dict(line.split(":", 1) for line in output[:4])
             self.assertEqual(rows, {
                 "hit": "102",
@@ -432,7 +490,19 @@ test "fold while {length} {stop} {consumed}" {{
 }}
 """
     kind, length, bound, consumed, answer = line.split()
-    if kind == "mix":
+    if kind == "interleave":
+        setup = f"""
+    let it = Interleave<Opts, Opts> {{
+        i: Ext_std__iter__Fuse<Opts> {{ iter: .Some(Opts {{ index: 0, end: {length}, none_at: 1 }}) }},
+        j: Ext_std__iter__Fuse<Opts> {{ iter: .Some(Opts {{ index: 4, end: {4 + int(bound)}, none_at: 8 }}) }},
+        next_coming_from_j: false
+    }}"""
+        if consumed == "1":
+            setup += """
+    let first = adaptors__Interleave_I__J__next<Option<u64>, Opts, Opts>(mut it)
+    assert first.is_some()"""
+        method = "adaptors__Interleave_I__J__fold<Option<u64>, Opts, Opts, u64>"
+    elif kind == "mix":
         flag = str(consumed == "1").lower()
         setup = f"""
     let it = InterleaveShortest<Opts, Opts> {{
@@ -451,9 +521,10 @@ test "fold while {length} {stop} {consumed}" {{
         done: {done}
     }}"""
         method = "take_while_inclusive__TakeWhileInclusive_I__F__fold<Option<u64>, Opts, Limit, u64>"
+    transfer = "move " if kind == "interleave" else ""
     return f"""
 test "{kind} {length} {bound} {consumed}" {{{setup}
-    let result = {method}(move it, move 3u64, {{ (a: u64, move x: Option<u64>) -> u64 =>
+    let result = {method}(move it, move 3u64, {{ ({transfer}a: u64, move x: Option<u64>) -> u64 =>
         a * 10u64 + match x {{ .Some(n) => n, .None => 9u64 }}
     }})
     assert result == {answer}u64
@@ -466,6 +537,20 @@ REAL_WITNESS = r"""
 pub struct Opts { pub index: u64, pub end: u64, pub none_at: u64 }
 
 impl BaTrait_Itertools<Option<u64>> for Opts { }
+
+impl BaIteratorFold<Option<u64>, u64> for Opts {
+    fn fold(move iter: Self, move init: u64, f: (move u64, move Option<u64>) -> u64) -> u64 {
+        let cursor = iter
+        let acc = init
+        loop {
+            match BaTrait_std_iter_Iterator.next(mut cursor) {
+                .Some(item) => acc = f(move acc, move item),
+                .None => break,
+            }
+        }
+        acc
+    }
+}
 
 @derive(Copy)
 pub struct Limit { pub seen: u64, pub limit: u64 }

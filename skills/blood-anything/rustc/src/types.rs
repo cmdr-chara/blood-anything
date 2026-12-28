@@ -663,7 +663,7 @@ pub(crate) fn reversed_reborrow<'tcx>(
     if [terminal, rev_method].iter().any(|&m| tcx.trait_of_assoc(m) != Some(iterator))
         || tcx.item_name(terminal).as_str() != "find_map"
         || tcx.item_name(rev_method).as_str() != "rev"
-        || !matches!(cursor.kind(), ty::Param(_))
+        || !(matches!(cursor.kind(), ty::Param(_)) || enumerate_cursor_inner(tcx, cursor).is_some())
         || !(check.expr_ty(base) == cursor || mutable_cursor(check.expr_ty(base)))
         || !mutable_cursor(check.expr_ty_adjusted(base))
         || !mutable_cursor(check.expr_ty(borrow))
@@ -672,6 +672,10 @@ pub(crate) fn reversed_reborrow<'tcx>(
         return None;
     }
     Some((base, reverse_iterator_trait(tcx, rev_method)?, by_ref))
+}
+
+pub(crate) fn exact_size_iterator(tcx: TyCtxt<'_>) -> Option<DefId> {
+    iter_export(tcx, "ExactSizeIterator")
 }
 
 // A wrapper returning Once<T> may still run arbitrary code before returning.
@@ -2983,10 +2987,20 @@ impl<'tcx> Types<'tcx> {
                             params.push(self.snapshot_type(arg)?);
                             continue;
                         }
-                        // Blood `str` denotes immutable text data rather than
-                        // a loan. Copying it is therefore the same snapshot
-                        // semantics used for a shared reference. Slices are
-                        // views in Blood and remain rejected here.
+                        // A view cannot escape into an enum. Materialize a vector
+                        // only if every payload is a shared borrow of this slice.
+                        if let ty::Slice(element) = arg.kind()
+                            && id.is_local() && def.is_enum()
+                            && !arg.has_non_region_param()
+                            && self.inert_snapshot_element(*element)
+                            && def.all_fields().all(|field| {
+                                let field_ty = tcx.type_of(field.did).instantiate(tcx, args).skip_normalization();
+                                matches!(field_ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if *inner == arg)
+                            })
+                        {
+                            params.push(self.snapshot_type(arg)?);
+                            continue;
+                        }
                         let unsized_snapshot = arg.is_str() && self.cloneable_data(arg);
                         if (regionful || unsized_borrow)
                             && !unsized_snapshot

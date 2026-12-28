@@ -89,6 +89,8 @@ enum MirShape<'tcx> {
         base_ty: Ty<'tcx>,
         allowed: Option<Vec<u128>>,
     },
+    // Only the formal shared object, never an arbitrary dynamic value.
+    FormatCallback,
     FormatArgument(Box<MirValue<'tcx>>),
     FormatArgumentDebug(Box<MirValue<'tcx>>),
     Diverging,
@@ -152,6 +154,28 @@ fn mir_tuple_text(parts: &[String]) -> String {
 }
 
 impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
+    fn structured(
+        lower: &'a mut Lower<'b, 'tcx>,
+        body: &'tcx mir::Body<'tcx>,
+        args: ty::GenericArgsRef<'tcx>,
+    ) -> Self {
+        Self {
+            lower,
+            body,
+            args,
+            depth: 0,
+            aliases: Default::default(),
+            alias_shapes: Default::default(),
+            closures: Default::default(),
+            closure_refs: Default::default(),
+            machine: false,
+            has_bounds_check: false,
+            enum_constraints: Vec::new(),
+            fmt_tail: false,
+            mutable_view_declarations: Vec::new(),
+        }
+    }
+
     fn tcx(&self) -> TyCtxt<'tcx> {
         self.lower.tcx
     }
@@ -510,7 +534,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     // inline boundary, later calls could select a different implementation.
     fn shape_has_erased_dyn(shape: &MirShape<'tcx>) -> bool {
         match shape {
-            MirShape::DynConcrete { .. } => true,
+            MirShape::DynConcrete { .. } | MirShape::FormatCallback => true,
             MirShape::Tuple(fields) | MirShape::Adt { fields, .. } => {
                 fields.iter().any(|field| Self::shape_has_erased_dyn(&field.shape))
             }
@@ -1408,7 +1432,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     | MirShape::FormatTemplate(_)
                     | MirShape::FormattedText
                     | MirShape::FormatArgumentsText => Err("mir format projection".into()),
-                    MirShape::DynConcrete { .. } => Err("mir trait object projection".into()),
+                    MirShape::DynConcrete { .. } | MirShape::FormatCallback =>
+                        Err("mir trait object projection".into()),
                     MirShape::ScalarConst(_)
                     | MirShape::ScalarRange { .. }
                     | MirShape::EnumTag { .. }
@@ -2711,14 +2736,21 @@ assert {start} <= {end} && {end} <= {slice}.len()
         // use alone: Iterator::size_hint, for example, does not determine the
         // Item parameter of Blood's all-or-nothing Iterator witness. Such a
         // use may still fall back to an exactly resolved default body.
-        let propagate_param_bound = hidden_param_bound
-            && crate::types::associated_types(self.tcx(), owner).is_empty();
-        if hidden_param_bound && !propagate_param_bound {
+        if hidden_param_bound && !crate::types::associated_types(self.tcx(), owner).is_empty() {
             return Ok(None);
         }
         if !self.mir_trait_bound_proven(owner, implementor_ty) {
             return Ok(None);
         }
+        // A dependency may invoke a bound the caller's HIR never mentions.
+        // Record it only once the corresponding Blood operation is selected.
+        let record_bound = |lower: &Lower<'_, 'tcx>| {
+            if hidden_param_bound {
+                lower.propagated_refs.borrow_mut().push(ty::TraitRef::new(
+                    lower.tcx, owner, [implementor_ty],
+                ));
+            }
+        };
         // A concrete standard container dereferences to its elements by the
         // core container semantics; no user-written witness or allocation is
         // involved. Render that view directly instead of requiring a synthetic
@@ -2832,6 +2864,10 @@ assert {start} <= {end} && {end} <= {slice}.len()
             }
             let receiver_ty = render_ty(declaration_sig.inputs()[0])?;
             let method_name = self.tcx().item_name(method).as_str().to_owned();
+            record_bound(self.lower);
+            if hidden_param_bound {
+                self.lower.hidden_format_traits.insert(owner);
+            }
             self.lower.operations.push(Operation {
                 owner,
                 method,
@@ -3022,17 +3058,7 @@ assert {start} <= {end} && {end} <= {slice}.len()
         } else {
             return Ok(None);
         };
-        if propagate_param_bound {
-            // The use was hidden inside dependency MIR, so the HIR scan did
-            // not know this caller signature needs the witness. rustc proves
-            // the same bound in the caller environment; record it for the
-            // post-lowering propagation pass, which writes it into the
-            // signature before the package is typechecked.
-            self.lower
-                .propagated_refs
-                .borrow_mut()
-                .push(ty::TraitRef::new(self.tcx(), owner, [implementor_ty]));
-        }
+        record_bound(self.lower);
         Ok(Some(MirValue {
             text: call,
             ty: output_ty,
@@ -8436,6 +8462,66 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    pub(super) fn format_object_argument(&mut self, arg: &'tcx Expr<'tcx>) -> Code {
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, local) = arg.kind else {
+            return Err("format object source".into());
+        };
+        let ty::Ref(_, object, hir::Mutability::Not) = *self.check.expr_ty_adjusted(arg).kind() else {
+            return Err("format object borrow".into());
+        };
+        let ty = self.check.expr_ty(local);
+        if self.expr_local(local).is_none()
+            || !self.check.expr_adjustments(local).is_empty()
+            || !crate::program::object_reborrow(self.check.expr_adjustments(arg))
+            || !matches!(ty.kind(), ty::Param(_))
+            || !self.tcx.is_mir_available(self.id)
+        {
+            return Err("unproven format object capture".into());
+        }
+        let body = self.tcx.optimized_mir(self.id);
+        let args = ty::GenericArgs::identity_for_item(self.tcx, self.id);
+        let receiver = MirValue { text: self.expr(local)?, ty, shape: MirShape::Plain };
+        let mut inline = MirInline::structured(self, body, args);
+        let text = inline.mir_dyn_display_text(&receiver, object, ty)?;
+        Ok(format!("{{ () -> str => {text} }}"))
+    }
+
+    pub(crate) fn format_object_body(
+        &mut self,
+        source: &'tcx hir::Body<'tcx>,
+        mode: crate::program::FormatObject,
+    ) -> Code {
+        let sig = normalized_signature(self.tcx, self.key)?;
+        let body = self.tcx.optimized_mir(self.id);
+        if let crate::program::FormatObject::Forward(binding) = mode {
+            let args = ty::GenericArgs::identity_for_item(self.tcx, self.id);
+            MirInline::structured(self, body, args).display_protocol(sig.inputs()[1].peel_refs())?;
+            let code = self.expr(source.value)?;
+            if self.forwarded_format_args.is_empty()
+                || !crate::program::only_borrow_uses(source, binding, &self.forwarded_format_args)
+            {
+                return Err("unproven format object use".into());
+            }
+            return Ok(code);
+        }
+        let function = &self.program.functions[&self.key];
+        let mut env = HashMap::new();
+        for (i, ty) in sig.inputs().iter().enumerate() {
+            env.insert(mir::Local::from_usize(i + 1), MirValue {
+                text: function.params[i].0.clone(),
+                ty: *ty,
+                shape: if i == 1 { MirShape::FormatCallback } else { MirShape::Plain },
+            });
+        }
+        let mut inline = MirInline::structured(self, body, ty::GenericArgs::empty());
+        let value = inline.eval_block(mir::BasicBlock::ZERO, env, &mut 220, &mut HashSet::new())?;
+        let MirShape::LocalTail(target) = value.shape else {
+            return Err("format object consumer".into());
+        };
+        self.calls.push(crate::program::Call { target, handles_error: false, origins: vec![None] });
+        Ok(block(&[value.text]))
+    }
+
     pub(super) fn inline_mir_call(
         &mut self,
         id: DefId,
@@ -8667,21 +8753,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 },
             );
         }
-        let mut inline = MirInline {
-            lower: self,
-            body,
-            args,
-            depth: 0,
-            aliases: std::cell::RefCell::new(HashMap::new()),
-            alias_shapes: std::cell::RefCell::new(HashMap::new()),
-            closures: std::cell::RefCell::new(HashMap::new()),
-            closure_refs: std::cell::RefCell::new(HashMap::new()),
-            machine: false,
-            has_bounds_check: false,
-            enum_constraints: Vec::new(),
-            fmt_tail: false,
-            mutable_view_declarations: Vec::new(),
-        };
+        let mut inline = MirInline::structured(self, body, args);
         let mut gas = 220;
         let mut path = HashSet::new();
         let structured_result = if mutable_targets.iter().any(Option::is_some)

@@ -179,6 +179,69 @@ fn main() {
 }
 """
 
+REVERSE = OVERRIDE + r"""
+use std::iter::Enumerate;
+
+impl DoubleEndedIterator for Step {
+    fn next_back(&mut self) -> Option<u32> {
+        if self.0 >= self.1 { return None; }
+        self.1 -= 1;
+        Some(self.1 + 1)
+    }
+}
+impl ExactSizeIterator for Step {
+    fn len(&self) -> usize { (self.1 - self.0) as usize }
+}
+impl DoubleEndedIterator for Jump {
+    fn next_back(&mut self) -> Option<u32> { None }
+    fn try_rfold<B, F, R>(&mut self, init: B, mut f: F) -> R
+    where F: FnMut(B, u32) -> R, R: Try<Output=B> { f(init, 42) }
+}
+impl ExactSizeIterator for Jump {
+    fn len(&self) -> usize { 1 }
+}
+impl DoubleEndedIterator for Alternate {
+    fn next_back(&mut self) -> Option<u32> { None }
+    fn rfold<B, F: FnMut(B, u32) -> B>(self, init: B, mut f: F) -> B { f(init, 42) }
+}
+impl ExactSizeIterator for Alternate {
+    fn len(&self) -> usize { 1 }
+}
+pub fn back<I: DoubleEndedIterator<Item=u32> + ExactSizeIterator>(it: &mut Enumerate<I>) -> Option<usize> {
+    it.by_ref().rev().find_map(|(index, item)| if item % 2 == 0 { Some(index) } else { None })
+}
+pub fn via<I: DoubleEndedIterator<Item=u32> + ExactSizeIterator>(it: &mut Enumerate<I>) -> Option<usize> {
+    back(it)
+}
+pub fn back_jump(it: &mut Enumerate<Jump>) -> Option<usize> { via(it) }
+pub fn back_step(it: &mut Enumerate<Step>) -> Option<usize> { via(it) }
+pub fn reverse<I: DoubleEndedIterator<Item=u32> + ExactSizeIterator>(frame: Frame<I>) -> u64 {
+    frame.iter.rfold(7u64, |acc, (index, value)| acc * 100 + index as u64 * 10 + value as u64)
+}
+pub fn pass<I: DoubleEndedIterator<Item=u32> + ExactSizeIterator>(frame: Frame<I>) -> u64 {
+    reverse(frame)
+}
+pub fn reverse_step(frame: Frame<Step>) -> u64 { pass(frame) }
+pub fn reverse_alt(frame: Frame<Alternate>) -> u64 { pass(frame) }
+"""
+
+REVERSE_ORACLE = r"""
+fn main() {
+    assert_eq!(back_jump(&mut Jump(0).enumerate()), Some(0));
+    assert_eq!(reverse_alt(Frame { iter: Alternate.enumerate() }), 742);
+    for end in [0, 1, 2, 5, 6, 7] {
+        for start in [0, 1, 3] {
+            let mut iter = Step(0, end).enumerate();
+            for _ in 0..start { iter.next(); }
+            let folded = reverse_step(Frame { iter: iter.clone() });
+            print!("{end} {start} {folded}");
+            for _ in 0..5 { print!(" {}", back_step(&mut iter).unwrap_or(99)); }
+            println!();
+        }
+    }
+}
+"""
+
 REAL_ORACLE = r"""
 use itertools::Itertools;
 
@@ -187,7 +250,7 @@ fn main() {
     for end in [0u64, 1, 2, 5, 9] {
         for start in [0u64, 1, 3] {
             let calls = Cell::new(0u64);
-            let mut it = (1..=end).positions(|x| {
+            let mut it = (0..end as usize).map(|i| i as u64 + 1).positions(|x| {
                 calls.set(calls.get() + 1);
                 (x + calls.get()) % 3 == 0
             });
@@ -201,6 +264,19 @@ fn main() {
             });
             println!("fold {sum} {hits} {}", calls.get());
             calls.set(consumed);
+            let mut reverse = it.clone();
+            let mut hits = 0u64;
+            let sum = reverse.clone().rfold(7u64, |acc, i| {
+                hits += 1;
+                acc * 10 + i as u64
+            });
+            println!("rfold {sum} {hits} {}", calls.get());
+            calls.set(consumed);
+            for _ in 0..4 {
+                let result = reverse.next_back().unwrap_or(99);
+                println!("back {result} {}", calls.get());
+            }
+            calls.set(consumed);
             for _ in 0..4 {
                 let result = it.next().unwrap_or(99);
                 println!("step {result} {}", calls.get());
@@ -213,6 +289,21 @@ fn main() {
 WITNESS_WHEEL = r"""
 @derive(Copy)
 pub struct Wheel { pub index: u64, pub end: u64 }
+impl BaTrait_std_iter_ExactSizeIterator for Wheel {
+    fn len(arg0: Self) -> u64 { arg0.end - arg0.index }
+}
+impl BaTrait_std_iter_DoubleEndedIterator<u64> for Wheel {
+    fn next_back(mut arg0: Self) -> Option<u64> {
+        if arg0.index >= arg0.end { Option<u64>.None } else {
+            arg0.end -= 1
+            Option<u64>.Some(arg0.end + 1)
+        }
+    }
+    fn nth_back(mut arg0: Self, move arg1: u64) -> Option<u64> {
+        if arg1 >= arg0.end - arg0.index { arg0.end = arg0.index } else { arg0.end -= arg1 }
+        BaTrait_std_iter_DoubleEndedIterator.next_back(mut arg0)
+    }
+}
 impl BaTrait_std_iter_Iterator<u64> for Wheel {
     fn count(move arg0: Self) -> u64 { arg0.end - arg0.index }
     fn item_clone(arg0: u64) -> u64 { arg0 }
@@ -278,17 +369,29 @@ test "positions end {end} after {start} calls" {{
         }},
         f: Counter {{ calls: {consumed} }}
     }}
+    let rev = p.clone()
 """])
-        elif kind == "fold":
+        elif kind in ("fold", "rfold"):
             total, hits, _ = data
             cases[-1].append(f"""
-    let hits: u64 = 0
-    let result = adaptors__Positions_I__F__fold<u64, Wheel, Counter, u64>(
+    let {kind}Hits: u64 = 0
+    let {kind}Result = adaptors__Positions_I__F__{kind}<u64, Wheel, Counter, u64>(
         move p.clone(), move 7u64,
-        {{ (move acc: u64, i: u64) -> u64 => {{ hits += 1; acc * 10 + i }} }}
+        {{ (move acc: u64, i: u64) -> u64 => {{ {kind}Hits += 1; acc * 10 + i }} }}
     )
-    assert result == {total}u64
-    assert hits == {hits}u64
+    assert {kind}Result == {total}u64
+    assert {kind}Hits == {hits}u64
+""")
+        elif kind == "back":
+            expected, calls = data
+            remaining = int(end) - (int(calls) - int(consumed))
+            cases[-1].append(f"""
+    assert match adaptors__Positions_I__F__next_back<u64, Wheel, Counter>(mut rev) {{
+        .Some(i) => i == {expected}u64, .None => {expected}u64 == 99u64
+    }}
+    assert rev.iter.iter.end == {remaining}u64
+    assert rev.iter.count == {consumed}u64
+    assert rev.f.calls == {calls}u64
 """)
         else:
             expected, calls = data
@@ -452,6 +555,105 @@ test "{method} after {start} reads" {{
 """)
         self.compare(out, "\n".join(cases), 20)
 
+    def test_reverse_reductions(self):
+        lines = self.rust_oracle(REVERSE, REVERSE_ORACLE).splitlines()
+        self.assertEqual(len(lines), 18)
+        out = self.translate(REVERSE)
+        report = json.loads((out / "translation.json").read_text())
+        items = {row["rust"]: row["todo"] for row in report["functions"]}
+        instances = {row["name"]: row["todo"] for row in report["instances"]}
+        for caller, target in (("back_jump", "back__Jump"), ("reverse_alt", "reverse__Alternate")):
+            self.assertIn("blocked by", items[caller])
+            self.assertEqual(instances[target], "reverse iterator reduction witness")
+        cases = []
+        for line in lines:
+            end, start, folded, *answers = map(int, line.split())
+            count = min(start, end)
+            cursor = f"""Ext_std__iter__Enumerate<Step> {{
+                iter: Step {{ field0: {count}, field1: {end} }}, count: {count}
+            }}"""
+            for method in ("back<Step>", "back__Step", "via<Step>", "via__Step", "back_step"):
+                steps = "\n".join(
+                    f"assert match {method}(mut it) {{ .Some(i) => i == {value}u64, "
+                    f".None => {value}u64 == 99u64 }}"
+                    for value in answers
+                )
+                cases.append(f"""
+test "{method} end {end} after {start} reads" {{
+    let it = {cursor}
+    {steps}
+    assert it.iter.field1 == {count}u32
+    assert it.count == {count}u64
+}}
+""")
+            for method in ("reverse<Step>", "reverse__Step", "pass<Step>", "pass__Step", "reverse_step"):
+                cases.append(f"""
+test "{method} end {end} after {start} reads" {{
+    let frame = Frame<Step> {{ iter: {cursor} }}
+    assert {method}(move frame) == {folded}u64
+}}
+""")
+        self.compare(out, "\n".join(cases), 180)
+
+    def test_reverse_length_before_poll(self):
+        source = REVERSE.replace(
+            "fn len(&self) -> usize { (self.1 - self.0) as usize }",
+            "fn len(&self) -> usize { assert!(self.1 == 7); (self.1 - self.0) as usize }",
+        )
+        oracle = self.rust_oracle(source, r"""
+fn main() {
+    for end in [0, 7] {
+        let first = std::panic::catch_unwind(|| back_step(&mut Step(0, end).enumerate()));
+        let sum = std::panic::catch_unwind(|| reverse_step(Frame { iter: Step(0, end).enumerate() }));
+        if end == 0 {
+            assert!(first.is_err() && sum.is_err());
+            println!("panic panic");
+        } else {
+            println!("{} {}", first.unwrap().unwrap(), sum.unwrap());
+        }
+    }
+}
+""")
+        self.assertEqual(oracle.splitlines(), ["panic panic", "5 767564534231201"])
+        out = self.translate(source)
+        port = (out / "port.blood").read_text()
+        for symbol in ("back", "back__Step", "reverse", "reverse__Step"):
+            body = re.search(rf"^pub fn {symbol}[<(].*?^}}", port, re.M | re.S)[0]
+            self.assertEqual(body.count("BaTrait_std_iter_ExactSizeIterator.len("), 1)
+            self.assertLess(body.index("ExactSizeIterator.len("), body.index("while true"))
+        cases = ["namespace baport"]
+        for end in (0, 7):
+            for method in ("back<Step>", "back__Step", "back_step", "reverse<Step>",
+                           "reverse__Step", "reverse_step"):
+                cases.append(f"""
+test "{method} len for {end}" {{
+    let it = Ext_std__iter__Enumerate<Step> {{
+        iter: Step {{ field0: 0, field1: {end} }}, count: 0
+    }}
+""")
+                if method.startswith("back"):
+                    cases.append(f"assert match {method}(mut it) {{ .Some(i) => i == 5u64, .None => false }}")
+                else:
+                    cases.append("let frame = Frame<Step> { iter: it }")
+                    cases.append(f"assert {method}(move frame) == 767564534231201u64")
+                cases.append("}")
+        test = out / "timing_test.blood"
+        test.write_text("\n".join(cases))
+        checked = subprocess.check_output(
+            ["blood", "check", "--json", "--all-errors", "--db", out / "check-db"],
+            cwd=out, text=True, env=blood_env(),
+        )
+        self.assertEqual(json.loads(checked)["diagnostics"], [])
+        native = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", out / "native-db", test.name],
+            cwd=out, capture_output=True, text=True, env=blood_env(),
+        )
+        output = native.stdout + native.stderr
+        self.assertEqual(native.returncode, 1, output)
+        self.assertIn("listed=0 picked=12 executed=12 passed=6 failed=6 skipped=0 refused=0", output)
+        self.assertEqual(output.count("assertion_failed in baport:baport.Step_len"), 6)
+        self.assertEqual(output.count("len for 0 (depth"), 6)
+
     @unittest.skipUnless((CHECKOUT / "Cargo.toml").is_file(), "requires the pinned itertools checkout")
     def test_itertools_positions_next(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -474,7 +676,7 @@ test "{method} after {start} reads" {{
             )
             self.assertEqual(oracle_run.returncode, 0, oracle_run.stdout + oracle_run.stderr)
             observations = oracle_run.stdout.splitlines()
-            self.assertEqual(len(observations), 90)
+            self.assertEqual(len(observations), 165)
 
             port = root / "port"
             translated = subprocess.run(
