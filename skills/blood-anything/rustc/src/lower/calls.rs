@@ -6373,6 +6373,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let raw = self.check.expr_ty(arg);
                 let scalar = (ty.is_primitive() || self.program.types.is_copy(ty)) && ty == raw;
                 let snapshot = !scalar && self.closure_snapshot_argument(raw, ty);
+                // A Copy reference can still write through to its owner. The
+                // temporary below would redirect those writes to a copy.
+                if self.has_interior_borrow(ty) {
+                    return Err("local closure argument with interior borrow".into());
+                }
                 if !scalar && !snapshot {
                     return Err("non-scalar closure argument".into());
                 }
@@ -6388,7 +6393,29 @@ impl<'tcx> Lower<'_, 'tcx> {
                 names.push(name);
             }
             let names = names.iter().map(String::as_str).collect::<Vec<_>>();
-            let body = self.closure(closure, &names, &mut lines)?;
+            let body = if result_parts(self.tcx, self.check.expr_ty(e)).is_some()
+                && let E::Closure(local) = closure.kind
+            {
+                // A direct local call produces a Result value, even if a
+                // payload constructor called a function on the fail channel.
+                let body = self.tcx.hir_body(local.body);
+                if !self.tcx.closure_captures(local.def_id).is_empty()
+                    || Self::closure_uses_try(body.value)
+                    || self.program.types.borrowed(self.check.expr_ty(e))
+                    || body.params.len() != names.len()
+                    || body.params.iter().any(|param| {
+                        !self.program.types.snapshot_cloneable_data(self.check.pat_ty(param.pat))
+                    })
+                {
+                    return Err("unsupported local Result closure".into());
+                }
+                let bindings = body.params.iter().zip(names).map(|(param, name)| (param.pat, name));
+                let value = self.inline_closure_body(local, bindings, &mut lines)?;
+                self.std_results.insert(e.hir_id);
+                value
+            } else {
+                self.closure(closure, &names, &mut lines)?
+            };
             lines.push(body);
             return Ok(block(&lines));
         }

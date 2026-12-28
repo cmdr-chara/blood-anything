@@ -1427,6 +1427,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("Result-valued iterator callback".into());
         }
+        self.inline_closure_body(closure, bindings, setup)
+    }
+
+    pub(super) fn inline_closure_body<'a>(
+        &mut self,
+        closure: &'tcx hir::Closure<'tcx>,
+        bindings: impl IntoIterator<Item = (&'tcx Pat<'tcx>, &'a str)>,
+        setup: &mut Vec<String>,
+    ) -> Code {
+        let body = self.tcx.hir_body(closure.body);
         // Bind owned captures once, before later arguments can reinitialize
         // the moved-from variable. A moved &mut or &Cell still points at
         // the original storage, even though &Cell itself is Copy.
