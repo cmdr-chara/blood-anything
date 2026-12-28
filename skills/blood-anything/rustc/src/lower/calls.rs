@@ -2560,6 +2560,22 @@ impl<'tcx> Lower<'_, 'tcx> {
     // The synthetic Iterator trait also carries item operations in ports that
     // use them, so the caller is strengthened with the corresponding item
     // bound after lowering.
+    // `Enumerate<P>` forwards the inner parameter's Iterator witness
+    // through the synthesized blanket implementation, exactly like Fuse.
+    fn structural_enumerate_forwarded(&self, tr: DefId, ty: Ty<'tcx>) -> bool {
+        if crate::types::enumerate_cursor_inner(self.tcx, ty).is_none() {
+            return false;
+        }
+        let ty::Adt(_, args) = ty.kind() else {
+            return false;
+        };
+        let ty::Param(param) = args.type_at(0).peel_refs().kind() else {
+            return false;
+        };
+        self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
+            && self.caller_param_has_trait(param.index, tr)
+    }
+
     fn structural_fuse_forwarded(&self, tr: DefId, ty: Ty<'tcx>) -> bool {
         if !crate::types::is_std_iter_fuse(self.tcx, ty) {
             return false;
@@ -2630,6 +2646,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || (!function.component_ops.is_empty() && self.component_type(tr, arg).is_some())
                     || structural_trait_implementation(self.tcx, tr, arg)
                     || self.structural_fuse_forwarded(tr, arg)
+                    || self.structural_enumerate_forwarded(tr, arg)
                     || matches!(arg.kind(), ty::Param(param)
                         if self.tcx.param_env(self.id).caller_bounds().any(|clause| {
                             let Some(bound) = clause.as_trait_clause() else {
