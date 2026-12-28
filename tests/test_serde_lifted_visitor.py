@@ -157,6 +157,40 @@ pub fn probe_parametric(x: u32) -> u32 {
     }
 }
 
+// The integer deserializers forward deserialize_str and deserialize_map
+// to deserialize_any. With a visitor implementing the matching visit
+// method the value round-trips through the forwarding chain; the default
+// method fallback of the visitor trait is a separate documented wall.
+pub fn probe_str_branch(x: u32) -> u32 {
+    let de = I128Deserializer::<NumError>::new((x % 100) as i128);
+    match de.deserialize_str(NumVisitor) {
+        Ok(v) => (v % 50) as u32 + 100,
+        Err(_) => 7,
+    }
+}
+
+struct MapVisitor;
+impl<'de> Visitor<'de> for MapVisitor {
+    type Value = u64;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a map")
+    }
+    fn visit_i128<E>(self, v: i128) -> Result<u64, E> {
+        Ok((v as u64) % 61)
+    }
+    fn visit_u128<E>(self, v: u128) -> Result<u64, E> {
+        Ok((v as u64) % 61)
+    }
+}
+
+pub fn probe_map_branch(x: u32) -> u32 {
+    let de = U128Deserializer::<NumError>::new((x % 100) as u128);
+    match de.deserialize_map(MapVisitor) {
+        Ok(v) => (v % 50) as u32 + 100,
+        Err(_) => 9,
+    }
+}
+
 // Two levels of callers above the direct generic call.
 pub fn caller_mid(x: u32) -> u32 {
     probe_parametric(x) + 1
@@ -176,6 +210,8 @@ MAIN = """fn main() {
         println!("pu {} {}", x, rsapp::probe_u(x));
         println!("p {} {}", x, rsapp::probe(x));
         println!("pg {} {}", x, rsapp::probe_generic(x));
+        println!("psb {} {}", x, rsapp::probe_str_branch(x));
+        println!("pmb {} {}", x, rsapp::probe_map_branch(x));
     }
 }
 """
@@ -189,6 +225,8 @@ PROBES = {
     "pu": "probe_u",
     "p": "probe",
     "pg": "probe_generic",
+    "psb": "probe_str_branch",
+    "pmb": "probe_map_branch",
 }
 
 
@@ -236,7 +274,7 @@ class SerdeLiftedVisitor(unittest.TestCase):
                     lines.append(f"    assert {fn}({x}u32) == {v}u32")
                     total += 1
             lines.append("}")
-            self.assertEqual(total, 104)
+            self.assertEqual(total, 130)
             (out / "diff.blood").write_text("\n".join(lines) + "\n")
             db = Path(tmp) / "db"
             run = subprocess.run(
