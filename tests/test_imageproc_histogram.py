@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 from test_imageproc_mir_oracle import CLI, IMAGEPROC, ROOT, installed
+from test_imageproc_render_pixel import RGB_WITNESS
 
 
 WITNESS = '''
@@ -66,6 +67,7 @@ class ImageprocHistogram(unittest.TestCase):
                 "histogram",
                 "cumulative_histogram",
                 "percentile",
+                "min_max",
                 "otsu_level",
                 "kapur_level",
                 "match_histogram",
@@ -86,15 +88,15 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
 ''')
             (root / "src/main.rs").write_text(r'''
 use imageproc::definitions::Image;
-use imageproc::image::{GenericImageView, Luma, Pixel};
+use imageproc::image::{GenericImageView, Luma, Pixel, Rgb};
 use imageproc::filter::bilateral::{ColorDistance, GaussianEuclideanColorDistance};
 use imageproc::contrast::{kapur_level, match_histogram, match_histogram_mut, otsu_level};
-use imageproc::stats::{cumulative_histogram, histogram, percentile};
+use imageproc::stats::{cumulative_histogram, histogram, min_max, percentile};
 use std::cmp::{max, min};
 
 ''' + hist_set + '\n' + windows + r'''
 
-fn blood_bytes(image: &Image<Luma<u8>>) -> String {
+fn blood_bytes<P: Pixel<Subpixel = u8>>(image: &Image<P>) -> String {
     image.as_raw().iter().map(|value| format!("{value}u8")).collect::<Vec<_>>().join(", ")
 }
 
@@ -107,6 +109,11 @@ fn contrast_case(index: usize, values: Vec<u8>, target: &Image<Luma<u8>>) {
             image.width(), image.height(), blood_bytes(image)
         );
     }
+    let extrema = min_max(&input);
+    println!("    let extrema = min_max<Ext_image__Luma<u8>, u8>(input)");
+    println!("    assert extrema.len() == 1u64");
+    println!("    assert extrema[0].min == {}u8", extrema[0].min);
+    println!("    assert extrema[0].max == {}u8", extrema[0].max);
     println!("    assert otsu_level(input) == {}u8", otsu_level(&input));
     println!("    provide {{ BaFfi }} {{ assert kapur_level(input) == {}u8 }}", kapur_level(&input));
     for p in [0, 1, 25, 50, 75, 99, 100] {
@@ -126,6 +133,8 @@ fn contrast_case(index: usize, values: Vec<u8>, target: &Image<Luma<u8>>) {
 }
 
 fn main() {
+    let empty = Image::<Luma<u8>>::new(0, 1);
+    assert!(std::panic::catch_unwind(|| min_max(&empty)).is_err());
     let image = Image::<Luma<u8>>::from_fn(4, 3, |x, y| {
         Luma([((x * 47 + y * 29 + x * y * 11 + 5) % 251) as u8])
     });
@@ -137,6 +146,15 @@ fn main() {
         contrast_case(index, values, &image);
     }
     println!("test \u{22}histset and channel histograms\u{22} {{");
+    let rgb = Image::<Rgb<u8>>::from_raw(2, 2, vec![0, 71, 18, 85, 4, 18, 9, 255, 0, 1, 18, 19]).unwrap();
+    println!("    let rgb = Ext_image__ImageBuffer<Ext_image__Rgb<u8>, Vec<u8>> {{ width: 2u32, height: 2u32, _phantom: (), color: Ext_image__metadata__cicp__CicpRgb {{ primaries: .SRgb, transfer: .Bt709, luminance: .Constant }}, data: [{}] }}", blood_bytes(&rgb));
+    println!("    let extrema = min_max<Ext_image__Rgb<u8>, u8>(rgb)");
+    println!("    assert extrema.len() == 3u64");
+    for (i, channel) in min_max(&rgb).iter().enumerate() {
+        println!("    assert extrema[{i}].min == {}u8", channel.min);
+        println!("    assert extrema[{i}].max == {}u8", channel.max);
+    }
+    println!("    assert rgb.data == [{}]", blood_bytes(&rgb));
     println!(
         "    let image: Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> = Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> {{ width: 4u32, height: 3u32, _phantom: (), color: Ext_image__metadata__cicp__CicpRgb {{ primaries: .SRgb, transfer: .Bt709, luminance: .Constant }}, data: [{}] }}",
         blood_bytes(&image)
@@ -223,6 +241,7 @@ fn main() {
             (port / "histogram_test.blood").write_text(oracle.stdout)
             with (port / "port.blood").open("a") as output:
                 output.write(WITNESS)
+                output.write(RGB_WITNESS)
 
             env = dict(os.environ)
             env["BLOOD_NO_VERDICT_CACHE"] = "1"
@@ -242,6 +261,26 @@ fn main() {
                 "ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0",
                 output,
             )
+            negative = port / "empty_test.blood"
+            negative.write_text("""namespace baport
+test "empty image has no extrema" {
+    let blank = Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> {
+        width: 0u32, height: 1u32, _phantom: (),
+        color: Ext_image__metadata__cicp__CicpRgb { primaries: .SRgb, transfer: .Bt709, luminance: .Constant },
+        data: []
+    }
+    let ranges = min_max<Ext_image__Luma<u8>, u8>(blank)
+    assert ranges.len() == 0
+}
+""")
+            trap = subprocess.run(
+                ["blood", "test", negative.name, "--engine", "native", "--db", root / "empty.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            output = trap.stdout + trap.stderr
+            self.assertNotEqual(trap.returncode, 0)
+            self.assertIn("assertion_failed in baport:baport.min_max", output, output)
+            self.assertIn("picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0", output)
 
 
 if __name__ == "__main__":

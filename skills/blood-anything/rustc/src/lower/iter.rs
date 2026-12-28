@@ -3635,21 +3635,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                         setup.push(format!("let {count}: u64 = 0"));
                         // A pair owns its value, while the loop only lends it.
                         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-                        let text =
-                            recv_item(self.tcx, env, self.check.expr_ty(recv)).is_some_and(|ty| {
-                                let value = ty.peel_refs();
-                                value.is_str()
-                                    || !self.program.types.is_copy(value)
-                                        && self.program.types.cloneable_data(ty)
-                            });
-                        let structural = recv_item(self.tcx, env, self.check.expr_ty(recv))
-                            .is_some_and(|ty| {
-                                let peeled = ty.peel_refs();
-                                !peeled.is_primitive()
-                                    && !peeled.is_str()
-                                    && self.plain_copy_data(ty)
-                            });
-                        let value = if text || structural {
+                        let element = recv_item(self.tcx, env, self.check.expr_ty(recv));
+                        let text = element.is_some_and(|ty| {
+                            let value = ty.peel_refs();
+                            value.is_str()
+                                || !self.program.types.is_copy(value)
+                                    && self.program.types.cloneable_data(ty)
+                        });
+                        let structural = element.is_some_and(|ty| {
+                            let peeled = ty.peel_refs();
+                            !peeled.is_primitive()
+                                && !peeled.is_str()
+                                && self.plain_copy_data(ty)
+                        });
+                        let value = if let Some(ty) = element
+                            && let ty::Ref(_, inner, hir::Mutability::Not) = *ty.kind()
+                            && matches!(inner.kind(), ty::Param(_))
+                            && self.tcx.type_is_copy_modulo_regions(env, inner)
+                        {
+                            format!("{}.copy_value({item})", self.copy_witness(inner)?)
+                        } else if text || structural {
                             format!("({item}).clone()")
                         } else {
                             item.clone()

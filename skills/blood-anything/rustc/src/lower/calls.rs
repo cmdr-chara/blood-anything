@@ -14040,6 +14040,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             });
         }
         if args.is_empty() && matches!(name, "len" | "is_empty") {
+            // A proven whole-field Deref preserves both the slice length
+            // and the absence of effects when reading a local binding.
+            if self.inherent_slice_method(id, &[name])
+                && let E::Path(ref path) = receiver.kind
+                && self.fixed_local(receiver)
+                && self.check.expr_ty_adjusted(receiver).peel_refs().is_slice()
+                && let Some(field) = self.deref_vec_field(self.check.expr_ty(receiver).peel_refs(), false)
+            {
+                let base = self.path(receiver, path)?;
+                let len = format!("{base}.{field}.len()");
+                return Ok(if name == "len" { len } else { format!("({len} == 0u64)") });
+            }
             if let Some(alias) = self.mutable_range_alias(receiver)
                 && matches!(receiver.kind, E::Path(_))
             {

@@ -56,6 +56,9 @@ pub fn read<P: Read, C: Deref<Target = [P::Part]>>(b: &Store<P, C>, i: usize) ->
 
 pub fn concrete(b: &Store<u8, Vec<u8>>, i: usize) -> Option<u8> { read(b, i) }
 
+pub fn size(b: &Store<u8, Vec<u8>>) -> usize { b.len() }
+pub fn empty(b: &Store<u8, Vec<u8>>) -> bool { b.is_empty() }
+
 pub struct Shift { pub data: Vec<u8>, pub calls: u8 }
 impl Deref for Shift {
     type Target = [u8];
@@ -65,6 +68,8 @@ impl DerefMut for Shift {
     fn deref_mut(&mut self) -> &mut Self::Target { self.calls += 1; &mut self.data[1..] }
 }
 pub fn shifted(b: &mut Store<u8, Shift>) { b.deref_mut()[0] = 9; }
+pub fn shifted_len(b: &Shift) -> usize { b.len() }
+pub fn shifted_empty(b: &Store<u8, Shift>) -> bool { b.is_empty() }
 
 pub fn unknown<P: Read, C: DerefMut<Target = [P::Part]>>(b: &mut Store<P, C>, v: P::Part) {
     b.deref_mut()[0] = v;
@@ -102,6 +107,11 @@ fn main() {
     patch(&mut b, 1, 23);
     println!("{}", b.data[1]);
     println!("{}", update(&mut b, 1, 29).unwrap());
+    println!("{}", size(&b));
+    println!("{}", empty(&b));
+    b.data.clear();
+    println!("{}", size(&b));
+    println!("{}", empty(&b));
 }
 """
 
@@ -122,6 +132,11 @@ test "projected generic and specialized loans" {{
     assert b.data[1] == {3}
     assert (update(mut b, 1, 29) ?? 0) == {4}
     assert b.data[1] == {4}
+    assert size(b) == {5}
+    assert empty(b) == {6}
+    let blank = Store<u8, Vec<u8>> {{ data: [], tag: () }}
+    assert size(blank) == {7}
+    assert empty(blank) == {8}
 }}
 """
 
@@ -137,7 +152,9 @@ class ProjectedSliceBorrow(unittest.TestCase):
             subprocess.run([*CLI, source, port], check=True, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
             todos = {f["name"] for f in report["functions"] if f["todo"]}
-            self.assertEqual(todos, {"shifted", "unknown", "not_copy", "other_region", "effect"})
+            self.assertEqual(todos, {
+                "shifted", "shifted_len", "shifted_empty", "unknown", "not_copy", "other_region", "effect",
+            })
 
             source.write_text(LIB + ORACLE)
             subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", source, "-o", root / "oracle"], check=True)
