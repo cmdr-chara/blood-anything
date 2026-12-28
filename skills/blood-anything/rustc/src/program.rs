@@ -8446,6 +8446,39 @@ fn enumerate_iterator_implementation<'tcx>(
     {name}.size_hint(arg0.iter)
 }}"
             ),
+            // Item comparisons on enumerated pairs are the lexicographic
+            // tuple ordering: the index first, then the inner item. These
+            // are pure functions with no iteration consumption, so no
+            // try_fold override can be bypassed.
+            "item_lt" => format!(
+                "fn item_lt(arg0: (u64, I_Item), arg1: (u64, I_Item)) -> bool {{
+    if arg0.0 < arg1.0 {{
+        true
+    }} else if arg0.0 > arg1.0 {{
+        false
+    }} else {{
+        {name}.item_lt<I>(arg0.1, arg1.1)
+    }}
+}}"
+            ),
+            "item_eq" => format!(
+                "fn item_eq(arg0: (u64, I_Item), arg1: (u64, I_Item)) -> bool {{
+    if arg0.0 == arg1.0 {{
+        {name}.item_eq<I>(arg0.1, arg1.1)
+    }} else {{
+        false
+    }}
+}}"
+            ),
+            "item_ne" => format!(
+                "fn item_ne(arg0: (u64, I_Item), arg1: (u64, I_Item)) -> bool {{
+    if arg0.0 == arg1.0 {{
+        {name}.item_ne<I>(arg0.1, arg1.1)
+    }} else {{
+        true
+    }}
+}}"
+            ),
             _ => return None,
         };
         methods.push(method);
