@@ -6277,6 +6277,9 @@ impl<'tcx> Program<'tcx> {
             // MIR, with every HIR facility rejecting explicitly.
             let mut lower = Lower::external_mir(self, key);
             let mut code = lower.external_mir_body().map(|text| lower.wrap_prologue(text));
+            if std::env::var("BA_DEBUG_EXT").is_ok() {
+                eprintln!("extmir {} -> {:?}", self.types.tcx.def_path_str(key.id), code.as_ref().map(|_| "ok").map_err(|e| e.clone()));
+            }
             self.types
                 .projection_substitutions
                 .replace(previous_substitutions);

@@ -2909,8 +2909,15 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         } else {
             self.lower.ty(implementor_ty)?
         };
-        let input_self = sig.inputs().iter().any(|input| input.peel_refs() == implementor_ty);
-        let output_self = sig.output().peel_refs() == implementor_ty;
+        // Self may itself be a reference type: implementations on `&mut T`
+        // wrap the receiver one level further, so compare the fully peeled
+        // forms on both sides.
+        let peeled_implementor = implementor_ty.peel_refs();
+        let input_self = sig
+            .inputs()
+            .iter()
+            .any(|input| input.peel_refs() == peeled_implementor);
+        let output_self = sig.output().peel_refs() == peeled_implementor;
         let values = inputs
             .iter()
             .enumerate()
@@ -2949,7 +2956,10 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         // implementor arguments; those are expressed in caller parameters
         // and writable. Propagate them alongside the witness use.
         if implementor_ty.has_non_region_param()
-            && matches!(implementor_ty.kind(), ty::Adt(..))
+            && matches!(
+                implementor_ty.kind(),
+                ty::Adt(..) | ty::Ref(..) | ty::Array(..) | ty::Slice(..) | ty::Tuple(..)
+            )
         {
             if let Some((imp, map)) = self
                 .lower
@@ -2994,7 +3004,10 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         }
         if !owner.is_local()
             && (!implementor_ty.has_non_region_param()
-                || matches!(implementor_ty.kind(), ty::Adt(..)))
+                || matches!(
+                    implementor_ty.kind(),
+                    ty::Adt(..) | ty::Ref(..) | ty::Array(..) | ty::Slice(..) | ty::Tuple(..)
+                ))
         {
             // A concrete implementor inside an inlined external body never
             // passed through the caller's own ordering scan: register it in
@@ -7868,6 +7881,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Ok(result) => result,
                 Err(_) if unsafe_read => return Ok(None),
                 Err(_structured_error) => {
+                    if std::env::var("BA_DEBUG_INLINE").is_ok() {
+                        eprintln!("inline-structured {} -> {_structured_error}", self.tcx.def_path_str(id));
+                    }
                     // Cyclic bodies cannot be structured expressions, but the
                     // state machine evaluates them as machine iterations.
                     let inputs: Vec<MirValue> = (0..hir_args.len())
@@ -7895,7 +7911,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 shape: MirShape::Plain,
                             }
                         }
-                        Err(_) => return Ok(None),
+                        Err(error) => {
+                            if std::env::var("BA_DEBUG_INLINE").is_ok() {
+                                eprintln!("inline-machine {} -> {error}", self.tcx.def_path_str(id));
+                            }
+                            return Ok(None);
+                        }
                     }
                 }
             };

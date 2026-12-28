@@ -12411,8 +12411,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if !self_ty.has_non_region_param() {
                     return (self_ty == erased).then_some((imp, map));
                 }
-                (matches!(self_ty.kind(), ty::Adt(..))
-                    && Self::match_impl_type(self_ty, erased, &mut map)
+                // Structural constructors (references included) determine
+                // the implementor shape exactly; a bare type parameter would
+                // be a blanket impl, which cannot resolve the trait's other
+                // parameters from the receiver alone.
+                (matches!(
+                    self_ty.kind(),
+                    ty::Adt(..) | ty::Ref(..) | ty::Array(..) | ty::Slice(..) | ty::Tuple(..)
+                ) && Self::match_impl_type(self_ty, erased, &mut map)
                     && self.tcx.generics_of(imp).own_params.iter().all(|param| {
                         matches!(param.kind, ty::GenericParamDefKind::Lifetime)
                             || map.contains_key(&param.index)
