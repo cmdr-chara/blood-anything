@@ -8061,49 +8061,66 @@ fn enumerate_iterator_implementation<'tcx>(
             return None;
         } else {
             match operation.name.as_str() {
+            // core Enumerate::count delegates straight to the inner
+            // iterator: the consumption and the inner override dispatch
+            // are exactly the inner's own.
             "count" => format!(
-                "fn count(move arg0: Self) -> u64 {{
-    let n = 0u64
-    while true {{
-        match {name}.next(mut arg0) {{
-            .Some(v) => n += 1u64,
-            .None => break,
-        }}
-    }}
-    n
-}}"
+                "{} {{\n    {}\n}}",
+                replace_type_tokens(
+                    &operation.declaration,
+                    &[("Self_Item".into(), "(u64, I_Item)".into())],
+                ),
+                format!("{name}.count(move arg0.iter)")
             ),
-            "last" => format!(
-                "fn last(move arg0: Self) -> Option<(u64, I_Item)> {{
-    let acc: Option<(u64, I_Item)> = .None
+            "last" => {
+                let body_text = format!(
+                    "let acc: Option<(u64, I_Item)> = .None
     while true {{
         match {name}.next(mut arg0) {{
             .Some(v) => acc = .Some(v),
             .None => break,
         }}
     }}
-    acc
-}}"
-            ),
-            "nth" => format!(
-                "fn nth(mut arg0: Self, move arg1: u64) -> Option<(u64, I_Item)> {{
-    let n = arg1
-    let out: Option<(u64, I_Item)> = .None
-    while true {{
-        match {name}.next(mut arg0) {{
-            .Some(v) => {{
-                if n == 0u64 {{
-                    out = .Some(v)
-                    break
-                }}
-                n -= 1u64
-            }},
-            .None => break,
+    acc"
+                );
+                format!(
+                    "{} {{\n    {}\n}}",
+                    replace_type_tokens(
+                        &operation.declaration,
+                        &[("Self_Item".into(), "(u64, I_Item)".into())],
+                    ),
+                    body_text.replace('\n', "\n    ")
+                )
+            },
+            "nth" => {
+                // core Enumerate::nth delegates to the inner nth; the
+                // enumerate count jumps by n + 1 only when the inner yields
+                // an item, and stays unchanged on failure even though the
+                // inner consumed items — the indices of a half-consumed
+                // skip are reused, matching the pinned-nightly oracle.
+                let body_text = format!(
+                    "let baEnumCur = move arg0.iter
+    let baEnumN = arg1
+    let baEnumOut = {name}.nth(mut baEnumCur, move baEnumN)
+    arg0.iter = baEnumCur
+    match baEnumOut {{
+        .Some(baEnumItem) => {{
+            let baEnumI = arg0.count + baEnumN
+            arg0.count = baEnumI + 1u64
+            .Some((baEnumI, baEnumItem))
         }}
-    }}
-    out
-}}"
-            ),
+        .None => .None,
+    }}"
+                );
+                format!(
+                    "{} {{\n    {}\n}}",
+                    replace_type_tokens(
+                        &operation.declaration,
+                        &[("Self_Item".into(), "(u64, I_Item)".into())],
+                    ),
+                    body_text.replace('\n', "\n    ")
+                )
+            },
             "item_clone" => format!(
                 "fn item_clone(arg0: (u64, I_Item)) -> (u64, I_Item) {{
     (arg0.0, {name}.item_clone<I>(arg0.1))
