@@ -26,6 +26,15 @@ pub fn sum_and_len(xs: &Vec<u8>) -> (u8, u64) {
     (total, xs.len() as u64)
 }
 
+pub fn rebound<'a>(mut xs: &'a [u8], other: &'a [u8]) -> u8 {
+    let mut total = 0;
+    for x in xs {
+        total += *x;
+        xs = other;
+    }
+    total + xs.len() as u8
+}
+
 pub fn custom_values(xs: &Vec<CopyCustom>) -> Vec<u8> {
     let mut out = vec![];
     for value in xs {
@@ -57,6 +66,8 @@ fn main() {
     println!("    let sums = sum_and_len(xs)");
     println!("    assert sums.0 == {sum}u8");
     println!("    assert sums.1 == {len}u64");
+    let expected = sharedloop::rebound(&xs, &[13]);
+    println!("    assert rebound(xs, [13u8]) == {expected}u8");
     let custom = vec![sharedloop::CopyCustom(2), sharedloop::CopyCustom(3)];
     let values = sharedloop::custom_values(&custom);
     println!("    let custom_in: Vec<CopyCustom> = [CopyCustom {{ field0: 2u8 }}, CopyCustom {{ field0: 3u8 }}]");

@@ -6936,6 +6936,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         let other = if let Some((iter_receiver, _)) = explicit_iter_source {
             if let Some(place) = self.whole_vec_deref_place(iter_receiver, &mut setup, false)? {
                 place
+            } else if self.reads_rebindable_ref(iter_receiver) {
+                let other = self.unique_local("baZipSource".into());
+                setup.push(format!("let {other} = {}", self.expr(iter_receiver)?));
+                other
             } else {
                 self.expr(iter_receiver)?
             }
@@ -7284,16 +7288,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let right = self.unique_local(format!("baChunkByRight{n}"));
                 let decision = self.unique_local(format!("baChunkByDecision{n}"));
                 let source_expression = self.expr(slice)?;
-                if crate::program::local_path_binding(
-                    &self.check,
-                    crate::program::strip_trivial_hir(slice),
-                )
-                .is_some()
+                let place = crate::program::strip_trivial_hir(slice);
+                if crate::program::local_path_binding(&self.check, place).is_some()
+                    && !self.reads_rebindable_ref(place)
                 {
-                    // A shared slice place can be read repeatedly without
-                    // re-evaluating user code. Keeping its original name also
-                    // preserves the non-owning provenance needed when the
-                    // owner is iterated again after the collect.
+                    // A callback may rebind a slice variable. Only reuse a
+                    // stable place so every row comes from the original slice.
                     source_name = source_expression;
                 } else {
                     setup.push(format!("let {source_name}: {source_blood} = {source_expression}"));
@@ -11109,7 +11109,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         owner_place = crate::program::strip_trivial_hir(inner);
                     }
                     let owner = if crate::program::local_path_binding(&self.check, owner_place)
-                        .is_some()
+                        .is_some() && !self.reads_rebindable_ref(owner_place)
                     {
                         owner_expression
                     } else {

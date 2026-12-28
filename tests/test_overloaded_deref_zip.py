@@ -30,6 +30,13 @@ pub fn zip_copy<T: Copy>(input: &[T], output: &mut Buf<T>) {
     output.iter_mut().zip(input.iter()).for_each(|(o, x)| *o = *x);
 }
 
+pub fn zip_rebound<'a>(mut input: &'a [u8], other: &'a [u8], output: &mut Buf<u8>) {
+    output.iter_mut().zip(input.iter()).for_each(|(o, x)| {
+        input = other;
+        *o = *x;
+    });
+}
+
 pub fn zip_copy_buf<T: Copy>(input: &Buf<T>, output: &mut Buf<T>) {
     output.iter_mut().zip(input.iter()).for_each(|(o, x)| *o = *x);
 }
@@ -216,6 +223,11 @@ fn main() {
     println!("    zip_count(count_input, mut count_out, mut count_value)");
     assert_buf_u8(&count_out, "count_out");
     println!("    assert count_value == {count}u8");
+    let mut rebound = derefzip::Buf { data: count_initial.clone() };
+    derefzip::zip_rebound(&count_input, &[42], &mut rebound);
+    println!("    let rebound = {}", blood_buf_u8(&count_initial));
+    println!("    zip_rebound(count_input.data[..], [42u8], mut rebound)");
+    assert_buf_u8(&rebound, "rebound");
     println!("}}");
 }
 """
@@ -250,6 +262,7 @@ edition = "2021"
                 "zip_copy_buf",
                 "zip_float",
                 "zip_count",
+                "zip_rebound",
                 "zip_overflow",
                 "caller_u8",
                 "caller_u16",

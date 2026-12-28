@@ -22,6 +22,13 @@ pub fn group_heads(xs: &[u8]) -> Vec<u8> {
     xs.chunk_by(|a, b| a == b).map(|row| row[0]).collect()
 }
 
+pub fn rebound<'a>(xs: &'a [u8], other: &'a [u8]) -> Vec<u8> {
+    let mut current = xs;
+    current.chunk_by(|a, b| a == b)
+        .map(|row| { current = other; row[0] })
+        .collect()
+}
+
 pub fn asymmetric(xs: &[u8]) -> Vec<(u8, u8)> {
     xs.chunk_by(|a, b| a < b).map(|row| (row[0], row.len() as u8)).collect()
 }
@@ -138,6 +145,8 @@ fn main() {
         println!("    let in{case}: Vec<u8> = [{init}]");
         println!("    let heads{case} = group_heads(in{case})");
         print_u8s(&format!("heads{case}"), &chunkprobe::group_heads(&xs));
+        println!("    let rebound{case} = rebound(in{case}, [42u8])");
+        print_u8s(&format!("rebound{case}"), &chunkprobe::rebound(&xs, &[42]));
         println!("    let asym{case} = asymmetric(in{case})");
         print_pairs(&format!("asym{case}"), &chunkprobe::asymmetric(&xs));
     }
