@@ -38,9 +38,6 @@ CLI = [sys.executable, str(ROOT / "skills/blood-anything/scripts/ba.py"), "trans
 
 def blood_env():
     env = dict(os.environ)
-    tools = Path.home() / ".local/ba-tools"
-    if tools.is_dir():
-        env["PATH"] = str(tools) + os.pathsep + env.get("PATH", "")
     env["BLOOD_NO_VERDICT_CACHE"] = "1"
     return env
 
@@ -72,8 +69,10 @@ impl<'a> Wire for &'a Plug {
 pub fn use_cell(x: u32) -> u32 {
     let c = Cell(x);
     // UFCS is required: method syntax on &Plug auto-derefs to Plug.
+    // The weights make every implementor distinguishable: a swap of any
+    // two bodies changes the result, which a plain sum could not.
     let reference = <&Plug as Wire>::read(&&Plug);
-    c.read() as u32 + (Plug.read() as u32) + (reference as u32)
+    c.read() as u32 + (Plug.read() as u32) * 1024 + (reference as u32) * 65536
 }
 """
 
