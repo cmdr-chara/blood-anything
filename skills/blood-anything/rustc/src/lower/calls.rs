@@ -19501,8 +19501,7 @@ let {mapped}: {output_text} = {value}
         }
         // The standard Index impl takes a borrowed key. A downstream
         // impl with a local index type can have arbitrary behavior.
-        if name == "index" && ((map.has_param()
-            && ((!nested_read && !matches!(receiver.kind, E::Path(_))) || !self.borrowed_key(&args[0], key)))
+        if name == "index" && ((map.has_param() && !self.borrowed_key(&args[0], key))
             || !self.check.expr_ty_adjusted(&args[0]).is_ref()
             || (!nested_read && !self.local_field_place(receiver))
             || !self.program.types.snapshot_cloneable_data(value))

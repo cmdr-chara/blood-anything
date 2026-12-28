@@ -1,5 +1,5 @@
 //! Blood 0.0.23 rejects cyclic generic declarations at native link time.
-//! Store private recursive edges as preorder records. The length in each
+//! Store recursive edges in field drop order. The length in each
 //! record describes the entire subtree for a forest, or its first child
 //! for a binary branch. Opening a branch moves its payloads in order.
 use super::*;
@@ -12,39 +12,45 @@ pub(crate) struct VectorTree {
     pub open: String,
 }
 
-// Two optional owned edges need only one length per preorder record.
+// Two optional owned edges need only one length per record.
 // An empty sequence is None, otherwise the root splits the remaining
 // records into the two subtrees in declaration order.
 pub(crate) struct BinaryTree {
     pub children: [Symbol; 2],
-    payload: Symbol,
+    payload: BinaryPayload,
     pub pack: String,
     pub open: String,
 }
 
+enum BinaryPayload {
+    Leading(Symbol),
+    Trailing {
+        value: Symbol,
+        metadata: Symbol,
+        scalar: String,
+    },
+}
+
 impl<'tcx> Types<'tcx> {
-    fn private_tree_node(&self, id: DefId, fields: usize) -> Option<ty::AdtDef<'tcx>> {
+    fn tree_node(&self, id: DefId) -> Option<ty::AdtDef<'tcx>> {
         let tcx = self.tcx;
         if !id.is_local()
             || tcx.def_kind(id) != hir::def::DefKind::Struct
-            || tcx.visibility(id).is_public()
             || tcx.generics_of(id).count() != 1
         {
             return None;
         }
         let def = tcx.adt_def(id);
-        let variant = def.non_enum_variant();
-        if def.has_dtor(tcx)
-            || variant.ctor.is_some()
-            || variant.fields.len() != fields
-            || variant
+        (!def.has_dtor(tcx) && def.non_enum_variant().ctor.is_none()).then_some(def)
+    }
+
+    fn private_tree_node(&self, def: ty::AdtDef<'tcx>) -> bool {
+        !self.tcx.visibility(def.did()).is_public()
+            && def
+                .non_enum_variant()
                 .fields
                 .iter()
-                .any(|field| tcx.visibility(field.did).is_public())
-        {
-            return None;
-        }
-        Some(def)
+                .all(|field| !self.tcx.visibility(field.did).is_public())
     }
 
     pub(crate) fn binary_tree(
@@ -53,19 +59,43 @@ impl<'tcx> Types<'tcx> {
         mut unique: impl FnMut(String) -> String,
     ) -> Option<BinaryTree> {
         let tcx = self.tcx;
-        let def = self.private_tree_node(id, 3)?;
+        let def = self.tree_node(id)?;
         let declared = tcx.type_of(id).instantiate_identity().skip_normalization();
         let field_type = |field: &ty::FieldDef| {
             tcx.type_of(field.did)
                 .instantiate_identity()
                 .skip_normalization()
         };
-        let mut fields = def.non_enum_variant().fields.iter();
-        let payload = fields.next()?;
-        if !matches!(field_type(payload).kind(), ty::Param(_)) {
-            return None;
-        }
-        let children = [fields.next()?, fields.next()?];
+        let fields = &def.non_enum_variant().fields;
+        let (children, payload) = match fields.raw.as_slice() {
+            [value, left, right]
+                if self.private_tree_node(def)
+                    && matches!(field_type(value).kind(), ty::Param(_)) =>
+            {
+                ([left, right], BinaryPayload::Leading(value.name))
+            }
+            [left, right, value, metadata] => {
+                let ty::Adt(option, args) = field_type(value).kind() else {
+                    return None;
+                };
+                let scalar = field_type(metadata);
+                if !tcx.is_lang_item(option.did(), crate::LangItem::Option)
+                    || !matches!(args.type_at(0).kind(), ty::Param(_))
+                    || !(scalar.is_integral() || scalar.is_bool() || scalar.is_char())
+                {
+                    return None;
+                }
+                (
+                    [left, right],
+                    BinaryPayload::Trailing {
+                        value: value.name,
+                        metadata: metadata.name,
+                        scalar: self.blood(scalar).ok()?,
+                    },
+                )
+            }
+            _ => return None,
+        };
         for field in children {
             let ty::Adt(option, args) = field_type(field).kind() else {
                 return None;
@@ -78,7 +108,7 @@ impl<'tcx> Types<'tcx> {
         }
         Some(BinaryTree {
             children: children.map(|field| field.name),
-            payload: payload.name,
+            payload,
             pack: unique("baPackBranch".into()),
             open: unique("baOpenBranch".into()),
         })
@@ -96,7 +126,10 @@ impl<'tcx> Types<'tcx> {
         mut unique: impl FnMut(String) -> String,
     ) -> Option<VectorTree> {
         let tcx = self.tcx;
-        let def = self.private_tree_node(id, 2)?;
+        let def = self.tree_node(id)?;
+        if !self.private_tree_node(def) || def.non_enum_variant().fields.len() != 2 {
+            return None;
+        }
         let declared = tcx.type_of(id).instantiate_identity().skip_normalization();
         // Match Rust field drop order with the traversal order of the records.
         let mut fields = def.non_enum_variant().fields.iter();
@@ -132,8 +165,13 @@ impl<'tcx> Types<'tcx> {
 }
 
 impl BinaryTree {
-    pub fn storage(element: &str) -> String {
-        format!("Vec<({element}, u64)>")
+    pub fn storage(&self, element: &str) -> String {
+        match &self.payload {
+            BinaryPayload::Leading(_) => format!("Vec<({element}, u64)>"),
+            BinaryPayload::Trailing { scalar, .. } => {
+                format!("Vec<((Option<{element}>, {scalar}), u64)>")
+            }
+        }
     }
 
     pub fn conversions(&self, name: &str) -> String {
@@ -144,8 +182,34 @@ impl BinaryTree {
             open,
         } = self;
         let [left, right] = children.map(ident);
-        let payload = ident(payload);
-        let storage = Self::storage("BaItem");
+        let storage = self.storage("BaItem");
+        let append = format!(
+            "rows.append_move(move node.{left})\n        rows.append_move(move node.{right})"
+        );
+        // Trailing payloads follow both children in Rust's drop order.
+        // Pop their root before reversing the descendants for the split.
+        let pop = "let first = match (try rows.pop()) { .Ok(v) => v, .Err(_) => { assert false } }";
+        let (write, read, init) = match payload {
+            BinaryPayload::Leading(value) => {
+                let value = ident(value);
+                (
+                    format!("rows.push((node.{value}, size))\n        {append}"),
+                    format!("rows.reverse()\n    {pop}"),
+                    format!("{value}: first.0"),
+                )
+            }
+            BinaryPayload::Trailing {
+                value, metadata, ..
+            } => {
+                let value = ident(value);
+                let metadata = ident(metadata);
+                (
+                    format!("{append}\n        rows.push(((node.{value}, node.{metadata}), size))"),
+                    format!("{pop}\n    rows.reverse()"),
+                    format!("{value}: first.0.0, {metadata}: first.0.1"),
+                )
+            }
+        };
         let branch = format!("Option<std.Box<{name}<BaItem>>>");
         format!(
             r#"priv fn {pack}<BaItem>(move root: {branch}) -> {storage} {{
@@ -153,17 +217,14 @@ impl BinaryTree {
     if root is .Some(boxed) {{
         let node = boxed.take()
         let size = node.{left}.len()
-        rows.push((node.{payload}, size))
-        rows.append_move(move node.{left})
-        rows.append_move(move node.{right})
+        {write}
     }}
     rows
 }}
 
 priv fn {open}<BaItem>(mut rows: {storage}) -> {branch} {{
     if rows.is_empty() {{ return .None }}
-    rows.reverse()
-    let first = match (try rows.pop()) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}
+    {read}
     let left: {storage} = []
     for i in 0u64..first.1 {{
         let row = match (try rows.pop()) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}
@@ -173,7 +234,7 @@ priv fn {open}<BaItem>(mut rows: {storage}) -> {branch} {{
     let right: {storage} = []
     right.append_move(move rows)
     rows = []
-    {branch}.Some(std.Box.new({name}<BaItem> {{ {payload}: first.0, {left}: left, {right}: right }}))
+    {branch}.Some(std.Box.new({name}<BaItem> {{ {init}, {left}: left, {right}: right }}))
 }}"#
         )
     }

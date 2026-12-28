@@ -4168,8 +4168,10 @@ impl<'tcx> Types<'tcx> {
                     && field.name == tree.children
                 {
                     VectorTree::storage(&params[0])
-                } else if self.binary_trees.get(&id).is_some_and(|tree| tree.children.contains(&field.name)) {
-                    BinaryTree::storage(&params[0])
+                } else if let Some(tree) = self.binary_trees.get(&id)
+                    && tree.children.contains(&field.name)
+                {
+                    tree.storage(&params[0])
                 } else {
                     self.field_type(ty)?
                 };

@@ -1361,6 +1361,101 @@ pub fn box_mutations(x: u32) -> u64 {
         self.assertIn("std.mem.replace", blood)
         self.assertIn(".set(move baBoxRhs", blood)
 
+    def test_postorder_branch_and_generic_map_field(self):
+        source = self.root / "table.rs"
+        source.write_text("""
+use std::{borrow::Borrow, cell::Cell, collections::BTreeMap};
+pub struct Branch<T> {
+    pub a: Option<Box<Branch<T>>>,
+    pub b: Option<Box<Branch<T>>>,
+    pub mark: Option<T>,
+    pub weight: u32,
+}
+pub struct Table<T> {
+    pub values: BTreeMap<T, u32>,
+    pub tree: Branch<T>,
+}
+pub fn read<T: Ord + Copy>(table: &Table<T>, key: &T) -> u32 {
+    table.values[key]
+}
+pub fn direct(t: &Table<u32>, key: u32) -> u32 { read(t, &key) }
+pub fn outer(t: &Table<u32>, key: u32) -> u32 { direct(t, key) }
+pub fn build<T: Copy>(x: T, y: T) -> Branch<T> {
+    let a = Branch { a: None, b: None, mark: Some(x), weight: 1 };
+    let b = Branch { a: None, b: None, mark: Some(y), weight: 2 };
+    let parent = Branch { a: Some(Box::new(a)), b: Some(Box::new(b)), mark: None, weight: 3 };
+    Branch { a: Some(Box::new(parent)), b: None, mark: None, weight: 4 }
+}
+pub fn visit<T: Copy>(root: &Option<Box<Branch<T>>>, out: &mut Vec<(Option<T>, u32)>) {
+    if let Some(n) = root {
+        visit(&n.a, out);
+        visit(&n.b, out);
+        out.push((n.mark, n.weight));
+    }
+}
+pub fn walk<T: Copy>(root: &Branch<T>, out: &mut Vec<(Option<T>, u32)>) {
+    visit(&root.a, out);
+    visit(&root.b, out);
+}
+pub fn query<T: Ord + Borrow<u32>>(t: &Table<T>, key: &u32) -> u32 { t.values[key] }
+pub struct Interior<T> { pub values: BTreeMap<T, Cell<u32>> }
+pub fn mutate<T: Ord>(t: &Interior<T>, key: &T) { t.values[key].set(5); }
+pub struct Alias<'a,T> { pub values: &'a BTreeMap<T, u32> }
+pub fn alias<T: Ord>(t: &Alias<T>, key: &T) -> u32 { t.values[key] }
+pub fn project<T: Ord>(get: fn() -> Table<T>, key: &T) -> u32 { get().values[key] }
+""")
+        port = self.root / "table"
+        _, functions = self.translate(source, port)
+        self.assertEqual({name for name, f in functions.items() if f["todo"]},
+                         {"query", "mutate", "alias", "project"})
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source.read_text() + """
+fn main() {
+    for x in [0, 5, u32::MAX] {
+        for y in [0, 8, u32::MAX] {
+            let table = Table {
+                values: BTreeMap::from([(0, x), (11, y), (22, x ^ y)]),
+                tree: build(x, y),
+            };
+            let mut out = Vec::new();
+            walk(&table.tree, &mut out);
+            assert_eq!(out, [(Some(x), 1), (Some(y), 2), (None, 3)]);
+            println!("{x} {y} {} {} {}", outer(&table, 0), outer(&table, 11), outer(&table, 22));
+        }
+    }
+}
+""")
+        binary = self.root / "oracle"
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", oracle, "-o", binary], check=True)
+        cases = subprocess.check_output([binary], text=True).splitlines()
+        self.assertEqual(len(cases), 9)
+        lines = ["namespace baport"]
+        for case in cases:
+            x, y, first, second, last = case.split()
+            lines.append(f"""
+test "postorder {x} {y}" {{
+    let tree = build<u32>({x}, {y})
+    let out: Vec<(Option<u32>, u32)> = []
+    walk<u32>(tree, mut out)
+    assert out.len() == 3
+    assert out[0].0 == .Some({x}) && out[0].1 == 1
+    assert out[1].0 == .Some({y}) && out[1].1 == 2
+    assert out[2].0.is_none() && out[2].1 == 3
+    let t = Table<u32> {{ tree: move tree, values: [(0, {x}), (11, {y}), (22, {x}u32 ^ {y}u32)] }}
+    assert read<u32>(t, 0) == {first}
+    assert read__u32(t, 11) == {second}
+    assert direct(t, 22) == {last}
+    assert outer(t, 0) == {first}
+}}""")
+        (port / "table_test.blood").write_text("\n".join(lines) + "\n")
+        result = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.root / "table.db"],
+            cwd=port, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("picked=9 executed=9 passed=9 failed=0 skipped=0 refused=0",
+                      result.stdout + result.stderr)
+
     def test_owned_box_branches_restore_the_updated_owner(self):
         source = self.root / "branches.rs"
         source.write_text("""
