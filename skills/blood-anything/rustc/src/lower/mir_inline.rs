@@ -12,14 +12,22 @@ use rustc_middle::mir;
 use rustc_middle::mir::interpret::{GlobalAlloc, alloc_range};
 use rustc_middle::ty::TypeFoldable;
 
-pub(super) struct SliceReborrow<'a, 'tcx> {
-    pub wrapper: Ty<'tcx>,
-    pub element: Ty<'tcx>,
-    pub project: DefId,
-    pub args: ty::GenericArgsRef<'tcx>,
-    pub bounds: &'a str,
-    pub statements: &'a mut Vec<String>,
-    pub at_access: Option<&'a mut Vec<String>>,
+// MIR proof that a by-value type-parameter input is consumed with exact
+// affine semantics inside this body. Drop elaboration has already run on
+// optimized MIR, so an input whose local never appears as the base of a
+// Drop or DropAndReplace terminator needs no drop glue on any path,
+// including early returns: had it needed one, the elaborator would have
+// inserted the terminator. Move linearity itself is already enforced by
+// rustc on the callee body, and reborrows cannot outlive a move in valid
+// MIR, so drop absence is the remaining semantic obligation.
+fn mir_input_drop_free(body: &mir::Body<'_>, local: mir::Local) -> bool {
+    !body.basic_blocks.iter().any(|block| {
+        matches!(
+            block.terminator().kind,
+            mir::TerminatorKind::Drop { ref place, .. }
+            if place.local == local
+        )
+    })
 }
 
 #[derive(Clone)]
@@ -611,13 +619,20 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     && !self.machine_erased_copy(copy_ty, 0)
                     && !copy_ty.is_unit()
                 {
-                    if matches!(value.ty.kind(), ty::Param(_)) {
-                        return Err("machine move of type parameter".into());
-                    }
-                    if !self.lower.program.types.cloneable_data(copy_ty)
-                        && !self.lower.mir_partial_view_mirror(copy_ty)
-                    {
-                        return Err(format!("machine noncopy operand {copy_ty}"));
+                    // An affine move passes through unchanged: MIR move
+                    // checking has already proven that the source local is
+                    // dead after this point or reinitialized before any
+                    // later use on every path, including loop re-entry.
+                    // Blood's affine checker verifies the same property on
+                    // the emitted machine; non-linear uses surface as a
+                    // sound rejection there rather than a silent clone of
+                    // the wrong value. Duplication is reserved for values
+                    // with a faithful clone.
+                    let affine = matches!(value.ty.kind(), ty::Param(_))
+                        || (!self.lower.program.types.cloneable_data(copy_ty)
+                            && !self.lower.mir_partial_view_mirror(copy_ty));
+                    if affine {
+                        return Ok(value);
                     }
                     return Ok(MirValue {
                         text: format!("{}.clone()", value.text),
@@ -1619,6 +1634,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     // machine. Only structural immutable data can be duplicated exactly; a
     // handwritten Clone or destructor would make the extra copy observable.
     fn machine_duplicated_text(&self, value: &MirValue<'tcx>) -> Result<String, String> {
+        // Closure values carry no text: they live in the closure table. Any
+        // materialization depending on their text would emit malformed
+        // Blood, so it is a hard failure rather than silent corruption.
+        if value.text.is_empty() && matches!(value.shape, MirShape::Closure(..)) {
+            return Err("machine materialized closure".into());
+        }
         if !(self.machine || self.fmt_tail) || value.ty.is_unit() {
             return Ok(value.text.clone());
         }
@@ -4880,7 +4901,16 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             }
             let name = format!("baMa{}x{}", self.depth, local.as_usize());
             let rendered = self.machine_local_type(input.ty)?;
-            let input_text = self.machine_duplicated_text(&input)?;
+            // By-value inputs owned by the callee are moved, not duplicated:
+            // MIR consumption is affine-linear by construction, so the
+            // caller's value cannot be observed after the call. Duplicating
+            // affine values (iterators, adapters) is both impossible and
+            // semantically wrong — a clone would not be the consumed value.
+            let input_text = if matches!(input.ty.kind(), ty::Ref(..)) {
+                self.machine_duplicated_text(&input)?
+            } else {
+                input.text.clone()
+            };
             declarations.push(format!("let {name}: {rendered} = {input_text}"));
             env.insert(
                 local,
@@ -5366,6 +5396,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     } else if self.lower.program.types.has_observable_drop(ty, ty::TypingEnv::post_analysis(self.tcx(), self.lower.id))
                         && !(data.is_cleanup && self.cloned_getter_input(*place, ty))
                     {
+                        if std::env::var("BA_TRACE_INLINE").is_ok() { eprintln!("trace-drop-ty {ty}"); }
                         return Err("machine observable drop".into());
                     }
                     // Ordinary deallocation without user drop glue is unobservable.
@@ -8603,12 +8634,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || matches!(arg.kind, hir::ExprKind::Path(hir::QPath::Resolved(_, path))
                         if matches!(path.res, Res::Local(_))))
         };
+        let body = self.tcx.optimized_mir(id);
         if mutable_input_count > 1
             || input_types
                 .iter()
                 .zip(&recovered_inputs)
                 .zip(hir_args)
-                .any(|((input, (_, recovered)), arg)| match input.kind() {
+                .enumerate()
+                .any(|(position, ((input, (_, recovered)), arg))| match input.kind() {
                     // The erased value was reached through a shared borrow before
                     // the unsize coercion. It is an input to the implementation
                     // selected for the object, not a move of the implementor.
@@ -8617,12 +8650,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ty::Ref(_, _, hir::Mutability::Mut) => false,
                     ty::Ref(_, _, hir::Mutability::Not) => !self.program.types.snapshot_ref(*input),
                     _ if input.has_escaping_bound_vars() => true,
-                    // Type parameters and opaque iterator composites are
-                    // affine Blood values already: binding them once at the
-                    // inline entry preserves the caller's move semantics,
-                    // since MIR consumes a by-value parameter at most once
-                    // per path by construction.
-                    _ if matches!(input.kind(), ty::Param(_)) => false,
+                    // By-value inputs move into the inline exactly once
+                    // (affine Blood semantics match) whenever the MIR drop
+                    // proof holds for their local: an input consumed without
+                    // any drop terminator needs no drop glue on any path, so
+                    // the affine move is the exact semantics. Inputs whose
+                    // consumption involves drop glue or early-return drops
+                    // fall back to the representability requirement.
+                    _ if mir_input_drop_free(body, mir::Local::from_usize(position + 1)) => false,
                     _ => {
                         !self.program.types.is_copy(*input)
                             && !self.program.types.cloneable_data(*input)
@@ -8630,9 +8665,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                 })
         {
+            if std::env::var("BA_TRACE_INLINE").is_ok() { eprintln!("trace-bail input-repr"); }
             return Ok(None);
         }
-        let body = self.tcx.optimized_mir(id);
         if body.arg_count != hir_args.len() {
             return Ok(None);
         }
@@ -8736,7 +8771,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Err(_) if id.is_local() => return Ok(None),
                 Ok(result) => result,
                 Err(_) if unsafe_read => return Ok(None),
-                Err(_structured_error) => {
+                Err(structured_error) => {
+                    if std::env::var("BA_TRACE_INLINE").is_ok() { eprintln!("trace-machine-enter {structured_error}"); }
                     // Cyclic bodies cannot be structured expressions, but the
                     // state machine evaluates them as machine iterations.
                     let inputs: Vec<MirValue> = (0..hir_args.len())
@@ -8766,7 +8802,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 shape: MirShape::Plain,
                             }
                         }
-                        Err(_) => return Ok(None),
+                        Err(machine_err) => {
+                            if std::env::var("BA_TRACE_INLINE").is_ok() { eprintln!("trace-machine {machine_err}"); }
+                            return Ok(None)
+                        }
                     }
                 }
             };
