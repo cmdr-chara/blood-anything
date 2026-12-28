@@ -55,6 +55,31 @@ pub fn both_split_zip(data: &mut [u32], at: usize) {
     }
 }
 
+pub fn reverse_fill_copy<T: Copy>(data: &mut [T], at: usize, left: T, right: T) {
+    let (head, tail) = data.split_at_mut(at);
+    head.iter_mut().rev().for_each(|x| *x = left);
+    tail.iter_mut().rev().for_each(|x| *x = right);
+}
+
+pub fn forward_fill_copy<T: Copy>(data: &mut [T], at: usize, left: T, right: T) {
+    let (head, tail) = data.split_at_mut(at);
+    head.iter_mut().for_each(|x| *x = left);
+    tail.iter_mut().for_each(|x| *x = right);
+}
+
+pub fn reverse_fill_u8_caller(data: &mut [u8]) {
+    reverse_fill_copy(data, 1, 3u8, 4u8);
+}
+
+pub fn reverse_weight(data: &mut [u32], at: usize) -> u32 {
+    let (head, _) = data.split_at_mut(at);
+    let mut out = 0u32;
+    head.iter_mut().rev().for_each(|x| {
+        out = out * 10 + *x;
+    });
+    out
+}
+
 pub fn computed_negative(data: &mut [u32], at: usize) {
     let (left, _right) = (&mut data[..]).split_at_mut(at);
     left[0] = 1;
@@ -152,6 +177,64 @@ fn main() {
             println!("    assert both{case}[{index}] == {value}u32");
         }
     }
+
+    let reverse_input8 = [1u8, 2, 3, 4];
+    let mut reverse_actual8 = reverse_input8;
+    reverse_fill_copy(&mut reverse_actual8, 2, 7u8, 9u8);
+    println!("    let reverse8: Vec<u8> = [{}]", u8s(&reverse_input8));
+    println!("    reverse_fill_copy<u8>(mut reverse8[..], 2u64, 7u8, 9u8)");
+    for (index, value) in reverse_actual8.iter().enumerate() {
+        println!("    assert reverse8[{index}] == {value}u8");
+    }
+    let reverse_spec_input = [2u8, 4, 6];
+    let mut reverse_spec_actual = reverse_spec_input;
+    reverse_fill_copy(&mut reverse_spec_actual, 1, 8u8, 10u8);
+    println!("    let reversespec: Vec<u8> = [{}]", u8s(&reverse_spec_input));
+    println!("    reverse_fill_copy__u8(mut reversespec[..], 1u64, 8u8, 10u8)");
+    for (index, value) in reverse_spec_actual.iter().enumerate() {
+        println!("    assert reversespec[{index}] == {value}u8");
+    }
+
+    let reverse_input64 = [5u64, 6, 7];
+    let mut reverse_actual64 = reverse_input64;
+    reverse_fill_copy(&mut reverse_actual64, 1, 11u64, 13u64);
+    println!("    let reverse64: Vec<u64> = [{}]", u64s(&reverse_input64));
+    println!("    reverse_fill_copy<u64>(mut reverse64[..], 1u64, 11u64, 13u64)");
+    for (index, value) in reverse_actual64.iter().enumerate() {
+        println!("    assert reverse64[{index}] == {value}u64");
+    }
+
+    let forward_input = [1u8, 2, 3];
+    let mut forward_actual = forward_input;
+    forward_fill_copy(&mut forward_actual, 1, 5u8, 6u8);
+    println!("    let forwardfill: Vec<u8> = [{}]", u8s(&forward_input));
+    println!("    forward_fill_copy<u8>(mut forwardfill[..], 1u64, 5u8, 6u8)");
+    for (index, value) in forward_actual.iter().enumerate() {
+        println!("    assert forwardfill[{index}] == {value}u8");
+    }
+
+    let reverse_caller_input = [1u8, 2, 3];
+    let mut reverse_caller_actual = reverse_caller_input;
+    reverse_fill_u8_caller(&mut reverse_caller_actual);
+    println!("    let reversecaller: Vec<u8> = [{}]", u8s(&reverse_caller_input));
+    println!("    reverse_fill_u8_caller(mut reversecaller[..])");
+    for (index, value) in reverse_caller_actual.iter().enumerate() {
+        println!("    assert reversecaller[{index}] == {value}u8");
+    }
+
+    for (case, input, at) in [
+        (0usize, vec![1u32, 2, 3, 4], 3usize),
+        (1, vec![1u32, 2, 3, 4], 0),
+        (2, vec![1u32, 2, 3, 4], 4),
+    ] {
+        let mut actual = input.clone();
+        let value = reverse_weight(&mut actual, at);
+        println!("    let weight{case}: Vec<u32> = [{}]", u32s(&input));
+        println!("    assert reverse_weight(mut weight{case}[..], {at}u64) == {value}u32");
+        for (index, value) in actual.iter().enumerate() {
+            println!("    assert weight{case}[{index}] == {value}u32");
+        }
+    }
     println!("}}");
 }
 '''
@@ -189,6 +272,10 @@ class MutableSplitAt(unittest.TestCase):
                 "nested_zip",
                 "split_order",
                 "both_split_zip",
+                "reverse_fill_copy",
+                "forward_fill_copy",
+                "reverse_fill_u8_caller",
+                "reverse_weight",
             ]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
             self.assertEqual(items["computed_negative"]["todo"], "computed mutable split owner")

@@ -5489,6 +5489,167 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(block(&lines)))
     }
 
+    // Both for loops and for_each must evaluate the window and width once,
+    // before captures, and reject width zero even for an empty receiver.
+    fn mutable_chunk_setup(
+        &mut self,
+        base: &'tcx Expr<'tcx>,
+        width: &'tcx Expr<'tcx>,
+        partial: bool,
+        suffix: u32,
+        setup: &mut Vec<String>,
+    ) -> Result<Option<(MutableSliceChunk, String, bool)>, String> {
+        if self.scalar_sequence_element(self.check.expr_ty(base)).is_none() {
+            return Ok(None);
+        }
+        let mut place_setup = Vec::new();
+        let window = self.mutable_subslice_view(base, setup)?;
+        let bounded = window.is_some();
+        let source_place = if let Some(window) = window {
+            window
+        } else {
+            let Some(place) = self.exclusive_place(base, &mut place_setup)? else {
+                return Err("mutable exact chunks place".into());
+            };
+            if !place_setup.is_empty() || self.contains_partial_slice(base) {
+                return Err("computed mutable exact chunks place".into());
+            }
+            place
+        };
+        let width_name = self.unique_local(format!("baChunkWidth{suffix}"));
+        let total = self.unique_local(format!("baExactChunksLen{suffix}"));
+        let current = self.unique_local(format!("baExactChunkIndex{suffix}"));
+        setup.push(format!("let {width_name}: u64 = {}", self.expr(width)?));
+        setup.push(format!("assert {width_name} > 0"));
+        let len = format!("{source_place}.len()");
+        let count = if partial {
+            format!("if {len} == 0 {{ 0 }} else {{ ({len} - 1) / {width_name} + 1 }}")
+        } else {
+            format!("{len} / {width_name}")
+        };
+        setup.push(format!("let {total}: u64 = {count}"));
+        let chunk = MutableSliceChunk { source: source_place, width: width_name, at: current };
+        Ok(Some((chunk, total, bounded)))
+    }
+
+    fn mutable_chunk_view(
+        &mut self,
+        chunk: &MutableSliceChunk,
+        binder: &str,
+        suffix: u32,
+        steps: &mut Vec<String>,
+    ) {
+        let MutableSliceChunk { source: source_place, width: width_name, at: current } = chunk;
+        let len = format!("{source_place}.len()");
+        let start = self.unique_local(format!("baChunkStart{suffix}"));
+        let end = self.unique_local(format!("baChunkEnd{suffix}"));
+        self.program
+            .types
+            .helpers
+            .borrow_mut()
+            .insert("baChunkMut".to_owned());
+        steps.push(format!("let {start} = {current} * {width_name}"));
+        steps.push(format!("let {end} = if {width_name} > {len} - {start} {{ {len} }} else {{ {start} + {width_name} }}"));
+        steps.push(format!(
+            "let {binder} = baChunkMut(mut {source_place}[{start}..{end}])"
+        ));
+    }
+
+    // Bind the index and mutable place separately. Building a tuple would
+    // detach a mutable element from the slice being written.
+    fn mutable_slice_for_each(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let enumerated = self.iterator_method(recv, "enumerate");
+        let reversed = self.iterator_method(recv, "rev");
+        let iter = if enumerated || reversed {
+            let E::MethodCall(_, iter, [], _) = recv.kind else {
+                return Ok(None);
+            };
+            iter
+        } else {
+            recv
+        };
+        let E::MethodCall(_, base, args, _) = iter.kind else { return Ok(None) };
+        let Some(id) = self.check.type_dependent_def_id(iter.hir_id) else { return Ok(None) };
+        let suffix = recv.hir_id.local_id.as_u32();
+        let mut setup = Vec::new();
+        let mut steps = Vec::new();
+        let (index, value, len) = match args {
+            [] if self.inherent_slice_method(id, &["iter_mut"]) => {
+                // Let the general pipeline handle custom Deref implementations
+                // and ordinary scans that do not need symbolic split offsets.
+                let ty = self.check.expr_ty(base).peel_refs();
+                if !(ty.is_slice() || ty.is_array() || self.program.types.vec_element(ty).is_some())
+                    || (!enumerated && !reversed && self.mutable_range_alias(base).is_none())
+                {
+                    return Ok(None);
+                }
+                let index = self.unique_local(format!("baMutIndex{suffix}"));
+                let Some((place, len)) = self.mutable_iteration_place(base, &mut setup, &index)? else {
+                    return Ok(None);
+                };
+                (index, place, len)
+            }
+            [width] if enumerated && self.inherent_slice_method(id, &["chunks_mut"]) => {
+                let Some((chunk, len, _)) =
+                    self.mutable_chunk_setup(base, width, true, suffix, &mut setup)?
+                else {
+                    return Ok(None);
+                };
+                let binder = self.unique_local(format!("baChunk{suffix}"));
+                self.mutable_chunk_view(&chunk, &binder, suffix, &mut steps);
+                (chunk.at, binder, len)
+            }
+            _ => return Ok(None),
+        };
+        let body = if enumerated {
+            self.mutable_pair_callback(callback, &index, &value, &mut setup)?
+        } else {
+            self.iterator_callback(callback, &[&value], &mut setup)?
+        };
+        if reversed {
+            setup.push(format!("let {index}: u64 = {len}"));
+            let body = block(&[format!("{index} -= 1"), body]);
+            setup.push(format!("while {index} > 0 {body}"));
+        } else {
+            steps.push(body);
+            setup.push(format!("for {index} in 0..{len} {}", block(&steps)));
+        }
+        Ok(Some(block(&setup)))
+    }
+
+    fn mutable_pair_callback(
+        &mut self,
+        callback: &'tcx Expr<'tcx>,
+        index: &str,
+        value: &str,
+        setup: &mut Vec<String>,
+    ) -> Code {
+        let closure = match callback.kind {
+            E::Closure(closure) => closure,
+            E::Path(ref path)
+                if let Res::Local(key) = self.check.qpath_res(path, callback.hir_id)
+                    && let Some(local) = self.local_closures.get(&key)
+                    && let E::Closure(closure) = local.kind
+                    && self.tcx.closure_captures(closure.def_id).is_empty() => closure,
+            _ => return Err("mutable enumerate callback".into()),
+        };
+        let body = self.tcx.hir_body(closure.body);
+        let [param] = body.params else { return Err("mutable enumerate arity".into()) };
+        let PatKind::Tuple([left, right], dots) = param.pat.kind else {
+            return Err("mutable enumerate pair".into());
+        };
+        if dots.as_opt_usize().is_some() || ![left, right].iter().all(|pat| {
+            matches!(pat.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None) | PatKind::Wild)
+        }) {
+            return Err("mutable enumerate binding".into());
+        }
+        self.inline_iterator_closure(closure, [(left, index), (right, value)], setup)
+    }
+
     // State machine operations of the primitive unsigned integer range
     // iterator. The range itself is already represented as its `(start, end)`
     // payload, so advancing it is exact when the receiver is an exclusive
@@ -5964,6 +6125,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(value);
         }
         if let Some(value) = self.enumerate_slice_terminal(recv, name, args)? {
+            return Ok(value);
+        }
+        if let ("for_each", [callback]) = (name, args)
+            && self.iterator_method(e, "for_each")
+            && let Some(value) = self.mutable_slice_for_each(recv, callback)?
+        {
             return Ok(value);
         }
         if let Some(value) = self.integer_range_terminal(recv, name, args)? {
@@ -8216,53 +8383,14 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && self.inherent_slice_method(id, &["chunks_exact_mut", "chunks_mut"])
         {
             let partial = self.tcx.item_name(id).as_str() == "chunks_mut";
-            let receiver_ty = self.check.expr_ty(base).peel_refs();
-            let element = match receiver_ty.kind() {
-                ty::Slice(element) | ty::Array(element, _) => Some(*element),
-                ty::Adt(def, args)
-                    if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) =>
-                {
-                    Some(args.type_at(0))
-                }
-                _ => None,
-            };
-            let Some(element) = element else {
-                return Err("mutable exact chunks receiver".into());
-            };
-            if !(element.is_numeric() && !wide_int(element)
-                || element.is_bool()
-                || element.is_char())
-            {
-                return Err("mutable exact chunks payload".into());
-            }
-            let mut place_setup = Vec::new();
-            let window = self.mutable_subslice_view(base, &mut setup)?;
-            let bounded = window.is_some();
-            let source_place = if let Some(window) = window {
-                window
-            } else {
-                let Some(place) = self.exclusive_place(base, &mut place_setup)? else {
-                    return Err("mutable exact chunks place".into());
-                };
-                if !place_setup.is_empty() || self.contains_partial_slice(base) {
-                    return Err("computed mutable exact chunks place".into());
-                }
-                place
-            };
             let suffix = head.hir_id.local_id.as_u32();
-            let width_name = self.unique_local(format!("baChunkWidth{suffix}"));
-            let total = self.unique_local(format!("baExactChunksLen{suffix}"));
-            let at = self.unique_local(format!("baExactChunksAt{suffix}"));
-            let current = self.unique_local(format!("baExactChunkIndex{suffix}"));
-            setup.push(format!("let {width_name}: u64 = {}", self.expr(width)?));
-            setup.push(format!("assert {width_name} > 0"));
-            let len = format!("{source_place}.len()");
-            let count = if partial {
-                format!("if {len} == 0 {{ 0 }} else {{ ({len} - 1) / {width_name} + 1 }}")
-            } else {
-                format!("{len} / {width_name}")
+            let Some((chunk, total, bounded)) =
+                self.mutable_chunk_setup(base, width, partial, suffix, &mut setup)?
+            else {
+                return Err("mutable exact chunks payload".into());
             };
-            setup.push(format!("let {total}: u64 = {count}"));
+            let current = &chunk.at;
+            let at = self.unique_local(format!("baExactChunksAt{suffix}"));
             if let Some(limit) = chunk_take {
                 let taken = self.unique_local(format!("baExactChunksTake{suffix}"));
                 setup.push(format!("let {taken}: u64 = {}", self.expr(limit)?));
@@ -8310,7 +8438,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 return Err("mutable exact chunks binding".into());
             }
             if let Some(index_pat) = index_pat {
-                self.bind_pattern(index_pat, &current, &mut steps)?;
+                self.bind_pattern(index_pat, current, &mut steps)?;
             }
             let lowered = if partial || bounded || zipped_chunks.is_some() {
                 // A returned view retains the mutable loan in Blood. A local
@@ -8318,31 +8446,13 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 if !matches!(chunk_pat.kind, PatKind::Binding(hir::BindingMode::NONE, ..)) {
                     return Err("rebound mutable chunk".into());
                 }
-                let start = self.unique_local(format!("baChunkStart{suffix}"));
-                let end = self.unique_local(format!("baChunkEnd{suffix}"));
-                self.program
-                    .types
-                    .helpers
-                    .borrow_mut()
-                    .insert("baChunkMut".to_owned());
-                steps.push(format!("let {start} = {current} * {width_name}"));
-                steps.push(format!("let {end} = if {width_name} > {len} - {start} {{ {len} }} else {{ {start} + {width_name} }}"));
-                steps.push(format!(
-                    "let {binder} = baChunkMut(mut {source_place}[{start}..{end}])"
-                ));
+                self.mutable_chunk_view(&chunk, &binder, suffix, &mut steps);
                 self.bindings.insert(key, binder.clone());
                 let body = self.labeled(head.hir_id, false, |this| this.expr(some.body));
                 self.bindings.remove(&key);
                 body
             } else {
-                self.mutable_slice_chunks.insert(
-                    key,
-                    crate::lower::MutableSliceChunk {
-                        source: source_place,
-                        width: width_name,
-                        at: current,
-                    },
-                );
+                self.mutable_slice_chunks.insert(key, chunk);
                 let body = self.labeled(head.hir_id, false, |this| this.expr(some.body));
                 self.mutable_slice_chunks.remove(&key);
                 body

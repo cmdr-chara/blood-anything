@@ -777,7 +777,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    fn scalar_sequence_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    pub(super) fn scalar_sequence_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         let ty = ty.peel_refs();
         let element = match ty.kind() {
             ty::Slice(element) | ty::Array(element, _) => *element,
