@@ -13490,6 +13490,40 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let [source_arg] = args
             && let Some(chunk) = self.mutable_slice_chunk(receiver)
         {
+            let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+            let elem = match receiver_ty.kind() {
+                ty::Slice(elem) | ty::Array(elem, _) => *elem,
+                _ => return Err("copy_from_slice chunk element".into()),
+            };
+            let scalar_copy = (elem.is_numeric() || elem.is_bool() || elem.is_char())
+                && !wide_int(elem);
+            let generic_copy = matches!(elem.kind(), ty::Param(_) | ty::Alias(..));
+            let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            let structural_copy = tcx.type_is_copy_modulo_regions(env, elem)
+                && self.plain_copy_data(elem)
+                && !self.handwritten_clone(elem)
+                && (generic_copy || !elem.has_non_region_param());
+            if !scalar_copy && !structural_copy {
+                return Err("copy_from_slice chunk element".into());
+            }
+            let copy_witness = if generic_copy {
+                let owner = tcx.lang_items().copy_trait().ok_or("Copy trait")?;
+                self.propagated_refs
+                    .borrow_mut()
+                    .push(ty::TraitRef::new(tcx, owner, [elem]));
+                Some(crate::types::trait_name(tcx, owner))
+            } else {
+                None
+            };
+            let copied_item = |access: String| {
+                if scalar_copy {
+                    access
+                } else if let Some(witness) = &copy_witness {
+                    format!("{witness}.copy_value({access})")
+                } else {
+                    format!("{access}.clone()")
+                }
+            };
             let n = e.hir_id.local_id.as_u32();
             let copied = self.unique_local(format!("baCopySliceSrc{n}"));
             let at = self.unique_local(format!("baCopySliceAt{n}"));
@@ -13502,8 +13536,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                     chunk.width,
                     block(&[
                         format!(
-                            "{}[{} * {} + {at}] = {copied}[{at}]",
-                            chunk.source, chunk.at, chunk.width
+                            "{}[{} * {} + {at}] = {}",
+                            chunk.source,
+                            chunk.at,
+                            chunk.width,
+                            copied_item(format!("{copied}[{at}]"))
                         ),
                         format!("{at} += 1"),
                     ])

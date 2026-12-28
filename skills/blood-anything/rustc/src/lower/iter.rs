@@ -8218,10 +8218,17 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             let Some(element) = element else {
                 return Err("mutable exact chunks receiver".into());
             };
-            if !(element.is_numeric() && !wide_int(element)
+            let scalar_payload = element.is_numeric() && !wide_int(element)
                 || element.is_bool()
-                || element.is_char())
-            {
+                || element.is_char();
+            let copy_payload = self.tcx.type_is_copy_modulo_regions(
+                ty::TypingEnv::post_analysis(self.tcx, self.id),
+                element,
+            ) && self.plain_copy_data(element)
+                && !self.handwritten_clone(element)
+                && (matches!(element.kind(), ty::Param(_) | ty::Alias(..))
+                    || !element.has_non_region_param());
+            if !scalar_payload && !copy_payload {
                 return Err("mutable exact chunks payload".into());
             }
             let mut place_setup = Vec::new();

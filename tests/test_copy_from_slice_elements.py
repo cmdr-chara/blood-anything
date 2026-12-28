@@ -46,6 +46,18 @@ pub fn copy_generic_caller(x: u64) -> u64 {
     to[0] + to[1]
 }
 
+pub fn copy_rows_generic<T: Copy + Default>(input: &[T], stride: usize, rows: usize) -> Vec<T> {
+    let mut out = vec![T::default(); rows * stride];
+    for dst in out.chunks_exact_mut(stride) {
+        dst.copy_from_slice(&input[..stride]);
+    }
+    out
+}
+
+pub fn copy_rows_caller(x: u64) -> Vec<u64> {
+    copy_rows_generic(&[x, x + 1], 2, 3)
+}
+
 pub fn copy_custom(from: &[CustomClone], to: &mut [CustomClone]) {
     to.copy_from_slice(from)
 }
@@ -94,6 +106,8 @@ fn main() {
     copy_pair(&[Pair(3, 4), Pair(5, 6)], &mut pairs);
     println!("pair={:?}", pairs);
     println!("caller={:?}", copy_generic_caller(3));
+    println!("directrows={:?}", copy_rows_generic(&[7u64, 8], 2, 3));
+    println!("rows={:?}", copy_rows_caller(3));
     let mut failed = [0u64, 0];
     let result = try_replace(&[11, 12], &mut failed);
     println!("failed={:?}", failed);
@@ -125,6 +139,8 @@ fn main() {
                 "copy_subslice",
                 "copy_pair",
                 "copy_generic_caller",
+                "copy_rows_generic",
+                "copy_rows_caller",
                 "try_replace",
                 "replace_on_return",
             ]:
@@ -136,7 +152,13 @@ fn main() {
             failed = rows["failed"].strip("[]").split(", ")
             returned = rows["returned"].strip("[]").split(", ")
             pair_parts = rows["pair"].replace("Pair(", "").replace(")", "").strip("[]").split(", ")
+            direct_row_parts = rows["directrows"].strip("[]").split(", ")
+            row_parts = rows["rows"].strip("[]").split(", ")
             test = f'''namespace baport
+
+impl BaTrait_std_default_Default for u64 {{
+    fn default() -> u64 {{ 0u64 }}
+}}
 
 test "copy_from_slice Copy elements match Rust" {{
     let direct = [0u64, 0u64, 0u64]
@@ -155,6 +177,12 @@ test "copy_from_slice Copy elements match Rust" {{
     let specialized = [0u64, 0u64]
     copy_generic__u64([15u64, 16u64], mut specialized)
     assert specialized == [15u64, 16u64]
+    let direct_rows = copy_rows_generic<u64>([7u64, 8u64], 2u64, 3u64)
+    assert direct_rows.len() == {len(direct_row_parts)}u64
+    assert direct_rows[0] == {direct_row_parts[0]}u64 && direct_rows[1] == {direct_row_parts[1]}u64 && direct_rows[5] == {direct_row_parts[5]}u64
+    let rows = copy_rows_caller(3u64)
+    assert rows.len() == {len(row_parts)}u64
+    assert rows[0] == {row_parts[0]}u64 && rows[1] == {row_parts[1]}u64 && rows[5] == {row_parts[5]}u64
     let failing = [0u64, 0u64]
     let result: Option<u64> = try_replace([11u64, 12u64], mut failing)
     assert failing == [{failed[0]}u64, {failed[1]}u64]
