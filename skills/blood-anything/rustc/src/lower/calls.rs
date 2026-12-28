@@ -7261,7 +7261,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             let swapped = self.check.expr_ty_adjusted(left).peel_refs();
             if !self.program.types.is_copy(swapped) {
                 // Blood requires Storable to swap values that move.
-                if swapped.has_non_region_param() {
+                if self.program.types.tree(swapped).is_some()
+                    && let ty::Adt(_, args) = swapped.kind()
+                    && matches!(args.type_at(0).kind(), ty::Param(_))
+                {
+                    let storage = self.tcx.mk_args(&[args.type_at(0).into()]);
+                    self.method_witnesses.push((rustc_span::Symbol::intern("std.Storable"), storage));
+                } else if swapped.has_non_region_param() {
                     return Err("swap of a generic value that moves".into());
                 }
                 lines.push(format!("std.mem.swap(mut {lplace}, mut {rplace})"));

@@ -142,6 +142,76 @@ test "missing ordered index panics" {
 ''')
             self.check_and_native(root, port, panic_test, panic=True)
 
+    def test_recursive_children_are_restored_before_owner_reads(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "scoped.rs"
+            source.write_text("""
+struct Node<T> { keys: Vec<T>, children: Vec<Node<T>> }
+struct Tree<T> { root: Node<T> }
+struct Writer { count: usize }
+
+impl Writer {
+    fn append(&mut self, child: &mut Node<u32>, key: u32) {
+        child.keys.push(key);
+        self.count += 1;
+    }
+    fn read(&self, child: &Node<u32>) -> usize { child.keys.len() }
+    fn view<'a>(&self, child: &'a Node<u32>) -> &'a [u32] { &child.keys }
+}
+fn grow<T>(tree: &mut Tree<T>, mut other: Node<T>) {
+    std::mem::swap(&mut other, &mut tree.root);
+    tree.root.children.insert(0, other);
+}
+fn relay<T>(tree: &mut Tree<T>, other: Node<T>) { grow(tree, other) }
+fn direct(tree: &mut Tree<u32>, other: Node<u32>) { relay(tree, other) }
+fn size(node: &Node<u32>) -> usize { node.children.len() }
+fn update(writer: &mut Writer, node: &mut Node<u32>, key: u32) -> usize {
+    if size(node) == 0 { return 0; }
+    writer.append(&mut node.children[0], key);
+    if key == 7 { return size(node); }
+    writer.read(&node.children[0]) + size(node)
+}
+fn observe(writer: &Writer, node: &mut Node<u32>) -> usize {
+    writer.read(&node.children[size(node) - 1])
+}
+fn escape<'a>(writer: &Writer, node: &'a mut Node<u32>) -> &'a [u32] {
+    let _ = size(node);
+    writer.view(&node.children[0])
+}
+fn shared(writer: &Writer, node: &Node<u32>) -> usize { writer.read(&node.children[0]) }
+fn observe_insert(node: &mut Node<u32>, other: Node<u32>) {
+    node.children.insert(size(node), other);
+}
+""")
+            port = root / "port"
+            self.translate(source, port)
+            report = json.loads((port / "translation.json").read_text())
+            blocked = {item["rust"] for item in report["functions"] if item["todo"]}
+            self.assertEqual(blocked, {"observe", "escape", "shared", "observe_insert"})
+            test = port / "scoped_test.blood"
+            test.write_text("""namespace baport
+
+test "a later owner read sees writes to the original subtree" {
+    let tree = Tree<u32> { root: Node<u32> { keys: [1u32], children: [] } }
+    let writer = Writer { count: 0 }
+    assert update(mut writer, mut tree.root, 7) == 0
+    grow<u32>(mut tree, move Node<u32> { keys: [2u32], children: [] })
+    assert update(mut writer, mut tree.root, 7) == 1
+    assert update(mut writer, mut tree.root, 8) == 4
+    assert writer.count == 2
+    relay<u32>(mut tree, move Node<u32> { keys: [3u32], children: [] })
+    grow__u32(mut tree, move Node<u32> { keys: [4u32], children: [] })
+    relay__u32(mut tree, move Node<u32> { keys: [5u32], children: [] })
+    direct(mut tree, move Node<u32> { keys: [6u32], children: [] })
+    assert tree.root.children.len() == 1
+    assert tree.root.children[0].len() == 5
+    assert tree.root.children[0][0].1 == 5
+    assert tree.root.children[0][4].0 == [1u32, 7u32, 8u32]
+}
+""")
+            self.check_and_native(root, port, test)
+
     def test_real_prufer_encode(self):
         real = CHECKOUT / "src/graph/prufer_code.rs"
         if not real.exists():

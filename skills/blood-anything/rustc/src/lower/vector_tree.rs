@@ -108,6 +108,108 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    // If the owner itself is used between calls, opening its child vector
+    // for the whole body would expose an empty forest. Limit the loan to
+    // a single call whose other operands cannot observe the owner.
+    fn tree_call(&self, field: &'tcx Expr<'tcx>) -> Option<hir::HirId> {
+        let root = self.place_root(field)?;
+        let index = *self.origins.get(&root)?;
+        let signature = normalized_signature(self.tcx, self.key).ok()?;
+        if !matches!(
+            signature.inputs().get(index)?.kind(),
+            ty::Ref(_, _, hir::Mutability::Mut)
+        ) || !self.local_field_place(field)
+        {
+            return None;
+        }
+        let simple = |arg: &Expr<'tcx>| {
+            matches!(arg.kind, E::Lit(_))
+                || self.expr_local(arg).is_some_and(|key| key != root)
+                    && self.check.expr_adjustments(arg).is_empty()
+        };
+        let mut parents = self.tcx.hir_parent_iter(field.hir_id);
+        let (_, hir::Node::Expr(parent)) = parents.next()? else {
+            return None;
+        };
+        match parent.kind {
+            E::MethodCall(_, receiver, args, _)
+                if receiver.hir_id == field.hir_id
+                    && self.inherent_vec_method(
+                        self.check.type_dependent_def_id(parent.hir_id)?,
+                        &["insert"],
+                    )
+                    && args.iter().all(simple) =>
+            {
+                Some(parent.hir_id)
+            }
+            E::Index(base, at, _)
+                if base.hir_id == field.hir_id
+                    && self.check.expr_ty(at).is_usize()
+                    && simple(at) =>
+            {
+                let (_, hir::Node::Expr(borrow)) = parents.next()? else {
+                    return None;
+                };
+                let E::AddrOf(hir::BorrowKind::Ref, _, _) = borrow.kind else {
+                    return None;
+                };
+                let (_, hir::Node::Expr(call)) = parents.next()? else {
+                    return None;
+                };
+                let E::MethodCall(_, receiver, args, _) = call.kind else {
+                    return None;
+                };
+                let key = self.expr_local(receiver)?;
+                if self
+                    .check
+                    .expr_adjustments(receiver)
+                    .iter()
+                    .any(|adj| matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_))))
+                {
+                    return None;
+                }
+                (key != root
+                    && self.origins.contains_key(&key)
+                    && self.fixed_local(receiver)
+                    && self.check.type_dependent_def_id(call.hir_id)?.is_local()
+                    && !self.program.types.borrowed(self.check.expr_ty(call))
+                    && args.iter().any(|arg| arg.hir_id == borrow.hir_id)
+                    && args
+                        .iter()
+                        .all(|arg| arg.hir_id == borrow.hir_id || simple(arg)))
+                .then_some(call.hir_id)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn scoped_tree_call(
+        &mut self,
+        call: &'tcx Expr<'tcx>,
+        field: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        let node = self.packed_field(field).ok_or("recursive vector field")?;
+        let tree = self
+            .program
+            .types
+            .tree(node)
+            .ok_or("recursive vector field")?;
+        let item = self.tree_item(node)?;
+        let place = self.expr(field)?;
+        let local = self.unique_local(format!("baSubtrees{}", field.hir_id.local_id.as_u32()));
+        let open = format!("let {local} = {}<{item}>(mut {place})", tree.open);
+        let restore = format!("defer {{ {place} = {}<{item}>(move {local}) }}", tree.pack);
+        if self.loan_receivers.contains_key(&field.hir_id) {
+            return Err("overlapping recursive vector loan".into());
+        }
+        self.loan_receivers.insert(field.hir_id, local);
+        let result = self.method(call, receiver, args);
+        self.loan_receivers.remove(&field.hir_id);
+        Ok(block(&[open, restore, result?]))
+    }
+
     pub(crate) fn prepare_tree_fields(
         &mut self,
         body: &'tcx hir::Body<'tcx>,
@@ -161,6 +263,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                 };
                 self.loan_receivers.insert(field.hir_id, local.clone());
+            } else if let Some(call) = self.tree_call(field) {
+                self.tree_call_fields.insert(call, field);
             } else if !self.supported_tree_use(field, false) || !self.local_field_place(field) {
                 return Err("unsupported recursive vector projection".into());
             }

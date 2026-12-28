@@ -425,6 +425,7 @@ pub struct Lower<'a, 'tcx> {
     writebacks: Vec<ActiveWriteback>,
     payload_stores: HashMap<hir::HirId, String>,
     loan_receivers: HashMap<hir::HirId, String>,
+    tree_call_fields: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     temporary_loan_roots: HashMap<hir::HirId, String>,
     indexed_loan_arms: HashSet<hir::HirId>,
     wrapper_aliases: HashMap<hir::HirId, String>,
@@ -783,6 +784,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             writebacks: Vec::new(),
             payload_stores: HashMap::new(),
             loan_receivers: HashMap::new(),
+            tree_call_fields: HashMap::new(),
             temporary_loan_roots: HashMap::new(),
             indexed_loan_arms: HashSet::new(),
             wrapper_aliases: HashMap::new(),
@@ -14020,7 +14022,11 @@ let {pair} = {value}[{at}].clone()
             }
             E::Call(fun, args) => self.with_callee(fun, |lower| lower.call(e, fun, args)),
             E::MethodCall(_, receiver, args, _) => {
-                let call = self.method(e, receiver, args)?;
+                let call = if let Some(&field) = self.tree_call_fields.get(&e.hir_id) {
+                    self.scoped_tree_call(e, field, receiver, args)?
+                } else {
+                    self.method(e, receiver, args)?
+                };
                 if let Some(store) = self.payload_stores.get(&e.hir_id) {
                     if self.check.expr_ty(e).is_unit() {
                         return Ok(block(&[call, store.clone()]));
