@@ -118,6 +118,123 @@ def analyze(source, stage, edition, workspace=False):
     return json.loads(report.read_text())
 
 
+def validate_port(pkg, definitions, items):
+    """Blood-check the emitted port and invalidate unchecked bodies.
+
+    Only bodies the Blood checker accepts may count as translated: a body
+    whose dispatch references a witness method or row that emission never
+    produced is refused here, transitively with its callers, exactly like
+    the workspace linker does for multi-crate packages. Returns the final
+    definitions list. `items` is the parallel list of item dicts (or None)
+    for each definition that carries one.
+    """
+    import re as _re
+    def build(defs):
+        text = "namespace baport\n\n" + "\n\n".join(defs) + "\n"
+        ranges = {}
+        line = 3
+        for index, block in enumerate(defs):
+            end = line + block.count("\n")
+            ranges[index] = (line, end)
+            line = end + 2
+        return text, ranges
+
+    for _round in range(20):
+        defs = [item_or_code if isinstance(item_or_code, str) else item_or_code
+                for item_or_code in definitions]
+        text, ranges = build(defs)
+        (pkg / "port.blood").write_text(text)
+        db = pkg / "validatedb"
+        import shutil
+        shutil.rmtree(db, ignore_errors=True)
+        check = subprocess.run(
+            ["blood", "check", "--json", "--all-errors", "--db", str(db), "port.blood"],
+            cwd=pkg, capture_output=True, timeout=600,
+            env={"PATH": os.environ.get("PATH", ""), "BLOOD_NO_VERDICT_CACHE": "1"},
+        )
+        out = check.stdout.decode(errors="replace").strip()
+        if not out:
+            raise ValueError("blood check produced no output: " + check.stderr.decode(errors="replace")[-200:])
+        report = json.loads(out)
+        if check.returncode == 0 and report.get("ok"):
+            return definitions
+        # Map diagnostics to definitions: prefer the definition name in the
+        # header, fall back to the line range.
+        invalid = set()
+        dropped = set()
+        unrecognized = []
+        changed = False
+        for diagnostic in report.get("diagnostics", []):
+            header = diagnostic.splitlines()[0]
+            match = _re.search(r"\(baport\.([A-Za-z0-9_]+)\)", header)
+            target = None
+            if match:
+                for index, block in enumerate(defs):
+                    name = items[index] and items[index].get("name")
+                    if name and name == match.group(1):
+                        target = index
+                        break
+            if target is None:
+                line_match = _re.search(r"port[.]blood:([0-9]+):[0-9]+", header)
+                if line_match:
+                    lineno = int(line_match.group(1))
+                    for index, (start, end) in ranges.items():
+                        if start <= lineno <= end:
+                            target = index
+                            break
+            if target is not None and items[target] is not None:
+                invalid.add(target)
+            elif target is not None:
+                # A witness row or declaration that does not even load is
+                # removed itself: every body relying on it then fails the
+                # next round and is refused transitively, which is exactly
+                # the honest accounting of what Blood cannot execute.
+                dropped.add(target)
+            else:
+                unrecognized.append(header)
+        for index in sorted(dropped, reverse=True):
+            item = items[index] if index < len(items) else None
+            del definitions[index]
+            del items[index]
+            changed = True
+        if dropped and not invalid:
+            # Rows and declarations carry no inventory entry; nothing else
+            # to invalidate this round beyond the deletion itself.
+            pass
+        if not invalid and not dropped:
+            raise ValueError("blood check errors outside translatable bodies: "
+                             + (unrecognized[0] if unrecognized else "unknown")[:200])
+        todo_names = set()
+        for index in sorted(invalid):
+            item = items[index]
+            if item is None or item.get("todo"):
+                continue
+            name = item["name"]
+            item["todo"] = "blood check refusal"
+            item["verifiable"] = False
+            definitions[index] = f"// TODO {name}: blood check refusal"
+            todo_names.add(name)
+            changed = True
+        # Transitive invalidation across one hop per round; the fixpoint
+        # comes from the outer loop re-checking.
+        by_name = {it.get("name"): it for it in items if it}
+        queue = list(todo_names)
+        while queue:
+            blocked = queue.pop()
+            for index, it in enumerate(items):
+                if it is None or it.get("todo"):
+                    continue
+                if blocked in (it.get("calls") or []):
+                    it["todo"] = f"blocked by {blocked}"
+                    it["verifiable"] = False
+                    definitions[index] = f"// TODO {it['name']}: blocked by {blocked}"
+                    queue.append(it["name"])
+                    changed = True
+        if not changed:
+            return definitions
+    raise ValueError("blood check validation did not converge")
+
+
 def translate(args, verify):
     source = args.source.resolve()
     require(
@@ -199,7 +316,13 @@ def translate(args, verify):
                 compiler=(*compiler, "--extern", f"ba_input={library}"),
             )
         elif not args.workspace:
+            # Only bodies the Blood checker accepts may count as translated:
+            # refuse malformed dispatches and their callers right here, so
+            # the published port passes blood check in full.
             cargo_workspace.write_package(pkg, {"port.blood": header + "\n\n".join(definitions) + "\n"})
+            parallel = [None] * (len(definitions) - len(standalone)) + list(standalone)
+            definitions = validate_port(pkg, list(definitions), parallel)
+            translated = [item for item in items if not item["todo"]]
         result["derived"] = [
             {key: value for key, value in item.items() if key != "code"} for item in derived
         ]
