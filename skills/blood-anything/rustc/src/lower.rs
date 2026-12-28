@@ -210,6 +210,7 @@ struct MutableArrayChunk {
     source: String,
     width: u64,
     at: String,
+    offset: Option<String>,
 }
 
 #[derive(Clone)]
@@ -2427,6 +2428,32 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Some((base, width, *element))
     }
 
+    // Fixed-array chunks of a mutable slice are flattened into their owner.
+    // A contiguous subslice contributes its scalar offset; chunk ordinals stay
+    // relative to the beginning of that view, exactly as in Rust.
+    pub(super) fn mutable_array_chunk_owner(
+        &mut self,
+        base: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<Option<(String, String, Option<String>)>, String> {
+        if let Some(alias) = self.mutable_range_alias(base) {
+            let len = alias.length();
+            return Ok(Some((alias.base, len, Some(alias.start))));
+        }
+        if let Some((owner, start, end)) = self.subslice_dest(base, lines)? {
+            return Ok(Some((owner, format!("({end} - {start})"), Some(start))));
+        }
+        let mut place_setup = Vec::new();
+        let Some(place) = self.exclusive_place(base, &mut place_setup)? else {
+            return Ok(None);
+        };
+        if !place_setup.is_empty() || self.contains_partial_slice(base) {
+            return Err("computed mutable array chunks place".into());
+        }
+        let len = format!("{place}.len()");
+        Ok(Some((place, len, None)))
+    }
+
     fn mutable_array_chunk_local(&self, expr: &Expr<'tcx>) -> Option<MutableArrayChunk> {
         let mut cursor = expr;
         while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
@@ -2452,20 +2479,41 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let Some(view) = self.mutable_array_chunk_local(expr) else {
             return Ok(None);
         };
-        let E::Lit(lit) = index.kind else {
-            return Err("computed mutable array chunk index".into());
+        let at = match index.kind {
+            E::Lit(lit) => match lit.node {
+                LitKind::Int(at, _) => at.get(),
+                _ => return Err("mutable array chunk index".into()),
+            },
+            E::Path(ref path) => {
+                let Res::Local(key) = self.check.qpath_res(path, index.hir_id) else {
+                    return Err("computed mutable array chunk index".into());
+                };
+                let Some(bound) = self.bindings.get(&key) else {
+                    return Err("computed mutable array chunk index".into());
+                };
+                let Some(digits) = bound.strip_suffix("u64") else {
+                    return Err("computed mutable array chunk index".into());
+                };
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("computed mutable array chunk index".into());
+                }
+                digits.parse::<u128>().map_err(|_| "mutable array chunk index".to_string())?
+            }
+            _ => return Err("computed mutable array chunk index".into()),
         };
-        let LitKind::Int(at, _) = lit.node else {
-            return Err("mutable array chunk index".into());
-        };
-        let at = at.get();
         if at >= u128::from(view.width) {
             return Err("mutable array chunk index".into());
         }
-        let position = if at == 0 {
-            format!("{} * {}", view.at, view.width)
+        let chunk_start = format!("{} * {}", view.at, view.width);
+        let chunk_start = if let Some(offset) = &view.offset {
+            format!("({offset}) + ({chunk_start})")
         } else {
-            format!("{} * {} + {at}", view.at, view.width)
+            chunk_start
+        };
+        let position = if at == 0 {
+            chunk_start
+        } else {
+            format!("{chunk_start} + {at}")
         };
         Ok(Some(format!("{}[{position}]", view.source)))
     }
@@ -2473,10 +2521,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     fn mutable_array_chunk_value(&self, view: &MutableArrayChunk) -> String {
         let elements = (0..view.width)
             .map(|i| {
-                let position = if i == 0 {
-                    format!("{} * {}", view.at, view.width)
+                let chunk_start = format!("{} * {}", view.at, view.width);
+                let chunk_start = if let Some(offset) = &view.offset {
+                    format!("({offset}) + ({chunk_start})")
                 } else {
-                    format!("{} * {} + {i}", view.at, view.width)
+                    chunk_start
+                };
+                let position = if i == 0 {
+                    chunk_start
+                } else {
+                    format!("{chunk_start} + {i}")
                 };
                 format!("{}[{position}]", view.source)
             })
