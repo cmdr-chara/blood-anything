@@ -30,6 +30,17 @@ enum MirShape<'tcx> {
         width: u64,
         align: u64,
     },
+    // Provenance of a mutable slice or one of its contiguous ranges. The
+    // text is the backing storage place; start/end are Blood u64 indices in
+    // that storage. This is never a value: writes are decomposed through the
+    // transparent layout checked at the mutable dereference.
+    MutSliceAddress {
+        element: Ty<'tcx>,
+        align: u64,
+        start: String,
+        end: String,
+        setup: Option<String>,
+    },
     // The unrepresented fields of this particular owner are all None.
     EmptyPartial,
     BoxStorage(Ty<'tcx>),
@@ -101,6 +112,7 @@ struct MirInline<'a, 'b, 'tcx> {
     // Machine mode only: mutable borrows recorded as aliases of their place,
     // so a mutation method through the borrow writes the original variable.
     aliases: std::cell::RefCell<HashMap<mir::Local, String>>,
+    alias_shapes: std::cell::RefCell<HashMap<mir::Local, MirShape<'tcx>>>,
     // Machine mode only: closure locals hold their captures and definition,
     // because Blood cannot name a closure type. Calls through them evaluate
     // the closure MIR inline.
@@ -121,6 +133,10 @@ struct MirInline<'a, 'b, 'tcx> {
     has_bounds_check: bool,
     // Follow only a statically determined path to an infallible tail write.
     fmt_tail: bool,
+    // Machine-scope slots holding escaped mutable-view index pairs. They are
+    // assigned when the callee machine runs and read after the control-flow
+    // machine finishes, outside the arm that produced the reference.
+    mutable_view_declarations: Vec<String>,
     // Control-flow restrictions proven by enclosing discriminant switches.
     // They apply only to the enum value with exactly this representation text.
     enum_constraints: Vec<(String, Ty<'tcx>, Vec<u128>)>,
@@ -467,14 +483,16 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
 
     fn address_alignment(shape: &MirShape<'tcx>) -> Option<u64> {
         match shape {
-            MirShape::BoxAddress { align, .. } | MirShape::SliceAddress { align, .. } => Some(*align),
+            MirShape::BoxAddress { align, .. }
+            | MirShape::SliceAddress { align, .. }
+            | MirShape::MutSliceAddress { align, .. } => Some(*align),
             _ => None,
         }
     }
 
     fn shape_has_address(shape: &MirShape<'tcx>) -> bool {
         match shape {
-            MirShape::BoxAddress { .. } | MirShape::SliceAddress { .. } => true,
+            MirShape::BoxAddress { .. } | MirShape::SliceAddress { .. } | MirShape::MutSliceAddress { .. } => true,
             MirShape::Tuple(fields) => fields.iter().any(|field| Self::shape_has_address(&field.shape)),
             MirShape::Adt { fields, .. } => {
                 fields.iter().any(|field| Self::shape_has_address(&field.shape))
@@ -1059,10 +1077,16 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         env: &HashMap<mir::Local, MirValue<'tcx>>,
     ) -> Result<MirValue<'tcx>, String> {
         let mut value = if let Some(target) = self.aliases.borrow().get(&place.local) {
+            let shape = self
+                .alias_shapes
+                .borrow()
+                .get(&place.local)
+                .cloned()
+                .unwrap_or(MirShape::MutablePlace);
             MirValue {
                 text: target.clone(),
                 ty: self.instantiate_ty(self.body.local_decls[place.local].ty),
-                shape: MirShape::MutablePlace,
+                shape,
             }
         } else {
             env.get(&place.local)
@@ -1313,9 +1337,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             .cloned()
                             .ok_or_else(|| "mir adt projection".into())
                     }
-                    MirShape::FixedSlice(_) | MirShape::SliceAddress { .. } => {
-                        Err("mir slice field".into())
-                    }
+                    MirShape::FixedSlice(_)
+                    | MirShape::SliceAddress { .. }
+                    | MirShape::MutSliceAddress { .. } => Err("mir slice field".into()),
                     MirShape::BoxStorage(_) | MirShape::BoxDeref | MirShape::BoxAddress { .. } => {
                         Err("mir box pointer field".into())
                     }
@@ -1972,8 +1996,16 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 Ok(result)
             }
             mir::Rvalue::UnaryOp(mir::UnOp::PtrMetadata, operand) => {
-                // Slice/str metadata is exactly the length in Blood.
+                // Slice/str metadata is exactly the length in Blood. For a
+                // proven subrange it is the range width, not the backing length.
                 let operand = self.eval_operand(operand, env)?;
+                if let MirShape::MutSliceAddress { start, end, .. } = &operand.shape {
+                    return Ok(MirValue {
+                        text: format!("({end} - {start})"),
+                        ty: self.tcx().types.usize,
+                        shape: MirShape::Plain,
+                    });
+                }
                 if Self::shape_has_address(&operand.shape) {
                     return Err("mir observable address metadata".into());
                 }
@@ -2140,6 +2172,26 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             }
                             _ => Err("mir unsize target".into()),
                         }
+                    }
+                    mir::CastKind::PtrToPtr
+                        if let MirShape::MutSliceAddress { .. } = operand.shape
+                            && matches!(target.kind(), ty::RawPtr(_, hir::Mutability::Mut) | ty::RawPtr(_, hir::Mutability::Not)) =>
+                    {
+                        Ok(MirValue { ty: target, ..operand })
+                    }
+                    mir::CastKind::Transmute
+                        if let MirShape::MutSliceAddress { align, .. } = operand.shape
+                            && target == self.tcx().types.usize =>
+                    {
+                        // The address itself is unrepresentable. Keep only a
+                        // non-zero aligned token; binary-address reasoning
+                        // folds the alignment/null proofs and rejects any
+                        // observable use of the numeric address.
+                        Ok(MirValue {
+                            text: format!("{align}u64"),
+                            ty: target,
+                            ..operand
+                        })
                     }
                     mir::CastKind::PtrToPtr
                         if let MirShape::SliceAddress { element, .. } = operand.shape
@@ -3308,12 +3360,14 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             args,
             depth: self.depth + 1,
             aliases: Default::default(),
+            alias_shapes: Default::default(),
             closures: Default::default(),
             closure_refs: Default::default(),
             machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
+            mutable_view_declarations: Vec::new(),
         };
         let env = HashMap::from([(mir::Local::from_usize(2), scalar)]);
         let test = nested.eval_block(mir::BasicBlock::ZERO, env, &mut 64, &mut HashSet::new())?;
@@ -4193,12 +4247,14 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                         args: resolved_args,
                         depth: self.depth + 1,
                         aliases: std::cell::RefCell::new(HashMap::new()),
+                        alias_shapes: std::cell::RefCell::new(HashMap::new()),
                         closures: std::cell::RefCell::new(HashMap::new()),
                         closure_refs: std::cell::RefCell::new(HashMap::new()),
                         machine: false,
                         has_bounds_check: false,
                         enum_constraints: Vec::new(),
                         fmt_tail: nested_fmt_tail,
+                        mutable_view_declarations: Vec::new(),
                     };
                     let mut nested_env = HashMap::new();
                     for (index, input) in inputs.into_iter().enumerate() {
@@ -4412,6 +4468,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             let zero = self.machine_zero(inner)?;
             return Ok(format!("std.Box.new({zero})"));
         }
+        if self.lower.program.types.integer_range(ty)
+            && let ty::Adt(_, range_args) = ty.kind()
+        {
+            let zero = self.machine_zero(range_args.type_at(0))?;
+            return Ok(format!("({zero}, {zero})"));
+        }
         if let ty::Adt(def, args) = ty.kind() {
             if def.is_phantom_data() {
                 return Ok("()".into());
@@ -4580,6 +4642,103 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     }
 
     // The write target of a MIR place as assignable Blood text.
+    fn machine_mut_view_write(
+        &mut self,
+        dest: mir::Place<'tcx>,
+        value: &MirValue<'tcx>,
+        env: &HashMap<mir::Local, MirValue<'tcx>>,
+        lines: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        if dest.projection.as_slice() != [mir::PlaceElem::Deref] {
+            return Ok(false);
+        }
+        let (base, shape) = if let Some(input) = env.get(&dest.local) {
+            (input.text.clone(), input.shape.clone())
+        } else if let Some(target) = self.aliases.borrow().get(&dest.local) {
+            (
+                target.clone(),
+                self.alias_shapes
+                    .borrow()
+                    .get(&dest.local)
+                    .cloned()
+                    .unwrap_or(MirShape::MutablePlace),
+            )
+        } else {
+            return Ok(false);
+        };
+        let MirShape::MutSliceAddress { element, start, end, .. } = shape else {
+            return Ok(false);
+        };
+        let wrapper = self.place_ty(dest);
+        if wrapper != value.ty {
+            return Err("machine mutable view write type".into());
+        }
+        let layout = super::transparent::transparent_array(self.tcx(), wrapper)
+            .filter(|layout| layout.element == element)
+            .filter(|layout| self.lower.program.types.is_copy(layout.wrapper))
+            .ok_or("machine mutable view write layout")?;
+        let rendered = self
+            .machine_local_type(wrapper)
+            .map_err(|_| "machine mutable view write type".to_string())?;
+        let held = format!("baMutView{}", lines.len());
+        lines.push(format!("let {held}: {rendered} = {}", value.text));
+        // The view constructor already proved this equality at its original
+        // program point. Repeating the cheap bounds fact here keeps the
+        // indexed writes within the proven backing range even when the view
+        // came through the unchecked unsafe contract.
+        lines.push(format!("assert ({end} - {start}) == {}u64", layout.width));
+        for index in 0..layout.width {
+            let at = if index == 0 {
+                start.clone()
+            } else {
+                format!("({start} + {index}u64)")
+            };
+            lines.push(format!(
+                "{base}[{at}] = {held}.{}[{index}]",
+                ident(layout.field)
+            ));
+        }
+        Ok(true)
+    }
+
+    fn machine_place_target_shape(
+        &mut self,
+        place: mir::Place<'tcx>,
+        env: &HashMap<mir::Local, MirValue<'tcx>>,
+    ) -> Result<(String, MirShape<'tcx>), String> {
+        if let [mir::PlaceElem::Deref] = place.projection.as_slice() {
+            let base = if let Some(target) = self.aliases.borrow().get(&place.local) {
+                MirValue {
+                    text: target.clone(),
+                    ty: self.instantiate_ty(self.body.local_decls[place.local].ty),
+                    shape: self
+                        .alias_shapes
+                        .borrow()
+                        .get(&place.local)
+                        .cloned()
+                        .unwrap_or(MirShape::MutablePlace),
+                }
+            } else {
+                env.get(&place.local)
+                    .cloned()
+                    .ok_or_else(|| format!("uninitialized mir local _{}", place.local.as_usize()))?
+            };
+            if let MirShape::MutSliceAddress { element, .. } = &base.shape
+                && let ty::RawPtr(pointee, hir::Mutability::Mut) = *base.ty.kind()
+            {
+                let layout = super::transparent::transparent_array(self.tcx(), pointee)
+                    .filter(|layout| layout.element == *element)
+                    .ok_or("mir mutable slice wrapper layout")?;
+                // The cast target is a repr(transparent) array of exactly the
+                // backing element. Its alignment and size are therefore the
+                // array's, so the proven backing elements are the whole value.
+                let _ = layout;
+                return Ok((base.text, base.shape));
+            }
+        }
+        Ok((self.machine_place_target(place, env)?, MirShape::MutablePlace))
+    }
+
     fn machine_place_target(
         &mut self,
         place: mir::Place<'tcx>,
@@ -4673,12 +4832,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         for (index, input) in inputs.into_iter().enumerate() {
             let local = mir::Local::from_usize(index + 1);
             if matches!(input.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
-                if !matches!(input.shape, MirShape::MutablePlace) {
+                if !matches!(input.shape, MirShape::MutablePlace | MirShape::MutSliceAddress { .. }) {
                     return Err("machine mutable input is not a stable place".into());
                 }
                 self.aliases
                     .borrow_mut()
                     .insert(local, input.text.clone());
+                self.alias_shapes
+                    .borrow_mut()
+                    .insert(local, input.shape.clone());
                 continue;
             }
             if let MirShape::Closure(id, closure_args, captures) = input.shape {
@@ -4727,12 +4889,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         {
             return Err("machine partial return with unknown drop state".into());
         }
-        if self.machine_zero(machine_return).is_err()
-            || self.machine_local_type(machine_return).is_err()
-            || (!self.lower.program.types.is_copy(machine_return_data)
-                && !machine_return_data.is_unit()
-                && !self.lower.program.types.cloneable_data(machine_return_data)
-                && !self.lower.mir_partial_view_mirror(machine_return_data))
+        let mutable_ref_return = matches!(machine_return.kind(), ty::Ref(_, _, hir::Mutability::Mut));
+        if !mutable_ref_return
+            && (self.machine_zero(machine_return).is_err()
+                || self.machine_local_type(machine_return).is_err()
+                || (!self.lower.program.types.is_copy(machine_return_data)
+                    && !machine_return_data.is_unit()
+                    && !self.lower.program.types.cloneable_data(machine_return_data)
+                    && !self.lower.mir_partial_view_mirror(machine_return_data)))
         {
             return Err("machine return type".into());
         }
@@ -4841,9 +5005,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             }
             let mut lines = Vec::new();
             let proven_diverging_trap = match &data.terminator().kind {
-                mir::TerminatorKind::Call { func, target: None, .. } => {
+                mir::TerminatorKind::Call { func, args, target: None, .. } => {
                     let func_ty = self.instantiate(func.ty(&self.body.local_decls, self.tcx()));
-                    if let ty::FnDef(id, _) = *func_ty.kind() {
+                    if let ty::FnDef(id, panic_args) = *func_ty.kind() {
                         use crate::LangItem;
                         let panic_lang = [
                             LangItem::Panic,
@@ -4870,7 +5034,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         ]
                         .iter()
                         .any(|item| self.tcx().is_lang_item(id, *item));
-                        panic_lang || self.tcx().is_intrinsic(id, rustc_span::sym::abort)
+                        panic_lang
+                            || (matches!(
+                                self.tcx().def_path_str(id).as_str(),
+                                "core::panicking::assert_failed" | "std::panicking::assert_failed"
+                            ) && {
+                                let types: Vec<_> = panic_args.skip_binder().types().collect();
+                                types.len() == 2
+                                    && types.iter().all(|ty| self.inert_debug_data(*ty, 0))
+                                    && matches!(args.as_ref(), [_, _, _, message]
+                                        if matches!(message.node, mir::Operand::Constant(_)))
+                            })
+                            || self.tcx().is_intrinsic(id, rustc_span::sym::abort)
                     } else {
                         false
                     }
@@ -4946,8 +5121,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             if self.assignments(dest.local) != 1 || !fixed_index {
                                 return Err("machine reassigned mutable borrow".into());
                             }
-                            let target = self.machine_place_target(*place, &env)?;
+                            let (target, shape) = self.machine_place_target_shape(*place, &env)?;
                             self.aliases.borrow_mut().insert(dest.local, target);
+                            self.alias_shapes.borrow_mut().insert(dest.local, shape);
                             continue;
                         }
                         // A closure aggregate is not a Blood value: record the
@@ -5014,7 +5190,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 return Err("machine reassigned alias".into());
                             }
                             if let Some(target) = target {
+                                let shape = self
+                                    .alias_shapes
+                                    .borrow()
+                                    .get(&place.local)
+                                    .cloned()
+                                    .unwrap_or(MirShape::MutablePlace);
                                 self.aliases.borrow_mut().insert(dest.local, target);
+                                self.alias_shapes.borrow_mut().insert(dest.local, shape);
                                 continue;
                             }
                             if let Some(closure) = closure {
@@ -5034,16 +5217,29 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             && let Some(&source) = metadata_sources.get(&local)
                         {
                             let slice = self.eval_place(source, &env)?;
-                            self.value(format!("({}).len()", slice.text), ty)
+                            let len = if let MirShape::MutSliceAddress { start, end, .. } = &slice.shape {
+                                format!("({end} - {start})")
+                            } else {
+                                format!("({}).len()", slice.text)
+                            };
+                            self.value(len, ty)
                         } else {
                             self.eval_rvalue(rvalue, ty, &env)?
                         };
+                        if self.machine_mut_view_write(*dest, &value, &env, &mut lines)? {
+                            continue;
+                        }
                         if dest.projection.is_empty() {
                             if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
-                                && matches!(value.shape, MirShape::MutablePlace)
+                                && matches!(value.shape, MirShape::MutablePlace | MirShape::MutSliceAddress { .. })
                                 && self.flatten_option(ty.peel_refs()).is_some()
                                 && self.assignments(dest.local) == 1
                             {
+                                if matches!(value.shape, MirShape::MutSliceAddress { .. }) {
+                                    self.alias_shapes
+                                        .borrow_mut()
+                                        .insert(dest.local, value.shape.clone());
+                                }
                                 self.aliases.borrow_mut().insert(dest.local, value.text);
                                 continue;
                             }
@@ -5051,11 +5247,19 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 if self.assignments(dest.local) != 1 {
                                     return Err("machine reassigned opaque local".into());
                                 }
-                                if let Err(type_error) = self.machine_local_type(value.ty) {
+                                if !matches!(value.shape, MirShape::MutSliceAddress { .. })
+                                    && let Err(type_error) = self.machine_local_type(value.ty)
+                                {
                                     return Err(format!(
                                         "machine opaque local type {}: {type_error}",
                                         value.ty
                                     ));
+                                }
+                                if dest.local == mir::RETURN_PLACE
+                                    && matches!(value.shape, MirShape::MutSliceAddress { .. })
+                                {
+                                    self.aliases.borrow_mut().insert(dest.local, value.text.clone());
+                                    self.alias_shapes.borrow_mut().insert(dest.local, value.shape.clone());
                                 }
                                 env.insert(dest.local, value);
                                 continue;
@@ -5484,7 +5688,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         call_inputs.push(self.eval_operand(&operand.node, &env)?);
                     }
                     let dest_ty = self.local_ty(destination.local);
-                    let value = self.machine_call(id, nested_args, call_inputs, dest_ty)?;
+                    let mut value = self.machine_call(id, nested_args, call_inputs, dest_ty)?;
+                    if let MirShape::MutSliceAddress { setup, .. } = &mut value.shape
+                        && let Some(setup_text) = setup.take()
+                    {
+                        lines.push(setup_text);
+                    }
                     if !destination.projection.is_empty() {
                         let target_text = self.machine_place_target(*destination, &env)?;
                         lines.push(format!("{target_text} = {}", value.text));
@@ -5515,6 +5724,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             declarations.push(format!("let {slot}: Option<{ty}> = Option<{ty}>.None"));
                             lines.push(format!("{slot} = Option<{ty}>.Some({})", value.text));
                             value.text = format!("(match {slot} {{ .Some(v) => v, .None => {{ assert false }} }})");
+                        }
+                        if destination.local == mir::RETURN_PLACE
+                            && matches!(value.shape, MirShape::MutSliceAddress { .. })
+                        {
+                            self.aliases.borrow_mut().insert(destination.local, value.text.clone());
+                            self.alias_shapes.borrow_mut().insert(destination.local, value.shape.clone());
                         }
                         env.insert(destination.local, value);
                     }
@@ -5556,7 +5771,22 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             _ => return_ty,
         };
 
-        let escape = if self.lower.program.types.is_copy(return_data) || return_data.is_unit() {
+        let mutable_reference_return = matches!(
+            return_ty.kind(),
+            ty::Ref(_, _, hir::Mutability::Mut)
+        );
+        let escape = if mutable_reference_return {
+            // A mutable reference is provenance, not a representable Blood
+            // value. Evaluate the provenance indices while the machine locals
+            // are still in scope and return them through the internal protocol;
+            // the caller binds the pair and reconstructs the view outside.
+            let shape = self.alias_shapes.borrow().get(&mir::RETURN_PLACE).cloned();
+            if let Some(MirShape::MutSliceAddress { start, end, .. }) = shape {
+                format!("(({start}), ({end}))")
+            } else {
+                "()".into()
+            }
+        } else if self.lower.program.types.is_copy(return_data) || return_data.is_unit() {
             result_name.clone()
         } else {
             // A clone, not a move: the machine loop reassigns the slot, so
@@ -5575,6 +5805,7 @@ else "
             )
         );
         let mut all = declarations;
+        all.extend(std::mem::take(&mut self.mutable_view_declarations));
         all.push(machine);
         Ok(block(&all))
     }
@@ -5852,12 +6083,14 @@ else "
             args: closure_args,
             depth: self.depth + 1,
             aliases: std::cell::RefCell::new(HashMap::new()),
+            alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: true,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
+            mutable_view_declarations: Vec::new(),
         };
         for (local, target) in nested_mutable_inputs {
             nested.aliases.borrow_mut().insert(local, target);
@@ -6081,6 +6314,208 @@ if {old} < ({place}).1 {{
             })
     }
 
+    fn mutable_slice_base(
+        &self,
+        input: &MirValue<'tcx>,
+    ) -> Result<(Ty<'tcx>, u64, String, String), String> {
+        let ty::Slice(raw_element) = *input.ty.peel_refs().kind() else {
+            return Err("machine mutable slice receiver".into());
+        };
+        let element = self.normalize_ty(raw_element);
+        if !element.is_primitive() || wide_int(element) || element.is_str() {
+            return Err("machine mutable slice element".into());
+        }
+        let layout = self
+            .tcx()
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(element))
+            .map_err(|_| "machine mutable slice element layout")?;
+        let (start, end) = match &input.shape {
+            MirShape::MutSliceAddress { element: existing, start, end, .. }
+                if *existing == element =>
+            {
+                (start.clone(), end.clone())
+            }
+            MirShape::MutablePlace => ("0u64".into(), format!("{}.len()", input.text)),
+            _ => return Err("machine mutable slice provenance".into()),
+        };
+        Ok((element, layout.align.abi.bytes(), start, end))
+    }
+
+    fn integer_range_bounds(&self, value: &MirValue<'tcx>) -> Option<(String, String)> {
+        if !self.lower.program.types.integer_range(value.ty) {
+            return None;
+        }
+        if let MirShape::Adt { fields, .. } = &value.shape
+            && let [start, end, ..] = fields.as_slice()
+        {
+            return Some((start.text.clone(), end.text.clone()));
+        }
+        Some((format!("({}).0", value.text), format!("({}).1", value.text)))
+    }
+
+    fn mutable_slice_constructor(
+        &mut self,
+        id: rustc_span::def_id::DefId,
+        inputs: &[MirValue<'tcx>],
+        dest_ty: Ty<'tcx>,
+    ) -> Result<Option<MirValue<'tcx>>, String> {
+        if let [input] = inputs
+            && self.lower.inherent_slice_method(id, &["as_mut_ptr"])
+            && matches!(input.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+            && matches!(dest_ty.kind(), ty::RawPtr(_, hir::Mutability::Mut))
+        {
+            let (element, align, start, end) = self.mutable_slice_base(input)?;
+            if !matches!(dest_ty.kind(), ty::RawPtr(inner, hir::Mutability::Mut) if *inner == element) {
+                return Err("machine mutable slice pointer type".into());
+            }
+            return Ok(Some(MirValue {
+                text: input.text.clone(),
+                ty: dest_ty,
+                shape: MirShape::MutSliceAddress {
+                    element,
+                    align,
+                    start,
+                    end,
+                    setup: None,
+                },
+            }));
+        }
+        // Vec's standard DerefMut is exactly a whole-buffer mutable slice.
+        // The element order and length are part of the Vec representation;
+        // custom containers do not participate because the implementor type
+        // itself is the rustc Vec diagnostic item.
+        if let [input] = inputs
+            && {
+                let owner = self.tcx().trait_of_assoc(id).or_else(|| {
+                    let imp = self.tcx().impl_of_assoc(id)?;
+                    matches!(self.tcx().def_kind(imp), hir::def::DefKind::Impl { of_trait: true })
+                        .then(|| self.tcx().impl_trait_ref(imp).instantiate_identity().skip_normalization().def_id)
+                });
+                owner.is_some_and(|tr| self.tcx().lang_items().deref_mut_trait() == Some(tr))
+            }
+            && matches!(input.shape, MirShape::MutablePlace)
+            && let ty::Adt(def, args) = input.ty.peel_refs().kind()
+            && self.tcx().is_diagnostic_item(sym::Vec, def.did())
+            && self.lower.program.types.global_allocator(args)
+            && let ty::Ref(_, out, hir::Mutability::Mut) = dest_ty.kind()
+            && matches!(out.kind(), ty::Slice(element) if *element == args.type_at(0))
+        {
+            let element = self.normalize_ty(args.type_at(0));
+            if !element.is_primitive() || wide_int(element) || element.is_str() {
+                return Err("machine vec deref element".into());
+            }
+            let layout = self
+                .tcx()
+                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(element))
+                .map_err(|_| "machine vec deref element layout")?;
+            return Ok(Some(MirValue {
+                text: input.text.clone(),
+                ty: dest_ty,
+                shape: MirShape::MutSliceAddress {
+                    element,
+                    align: layout.align.abi.bytes(),
+                    start: "0u64".into(),
+                    end: format!("{}.len()", input.text),
+                    setup: None,
+                },
+            }));
+        }
+
+        // An unchecked mutable subrange has the same contiguous provenance as
+        // its receiver. Invalid indices are already UB in Rust, so retaining
+        // the range bounds for the eventual checked write is a sound trap
+        // refinement while every valid input is exact.
+        if let [input, index] = inputs
+            && self.lower.inherent_slice_method(id, &["get_unchecked_mut"])
+            && let ty::Ref(_, out, hir::Mutability::Mut) = dest_ty.kind()
+            && matches!(out.kind(), ty::Slice(_))
+        {
+            let (element, align, base_start, _base_end) = self.mutable_slice_base(input)?;
+            if !matches!(out.kind(), ty::Slice(out_element) if *out_element == element) {
+                return Err("machine unchecked mutable slice type".into());
+            }
+            let ty::Adt(range_def, range_args) = index.ty.kind() else {
+                return Err("machine unchecked mutable index".into());
+            };
+            if !self.tcx().is_lang_item(range_def.did(), LangItem::Range)
+                || range_args.type_at(0) != self.tcx().types.usize
+            {
+                return Err("machine unchecked mutable index".into());
+            }
+            let Some((range_start, range_end)) = self.integer_range_bounds(index) else {
+                return Err("machine unchecked mutable range".into());
+            };
+            let add = |left: String, right: String| {
+                if left == "0u64" { right } else { format!("({left} + {right})") }
+            };
+            return Ok(Some(MirValue {
+                text: input.text.clone(),
+                ty: dest_ty,
+                shape: MirShape::MutSliceAddress {
+                    element,
+                    align,
+                    start: add(base_start.clone(), range_start),
+                    end: add(base_start, range_end),
+                    setup: None,
+                },
+            }));
+        }
+
+        // Checked slice IndexMut over a half-open usize range is the same
+        // contiguous provenance after its two bounds tests. Keep those tests
+        // in the constructor setup so a failure traps at the Rust program
+        // point, before any later write through the view.
+        if let [input, index] = inputs
+            && {
+                let owner = self.tcx().trait_of_assoc(id).or_else(|| {
+                    let imp = self.tcx().impl_of_assoc(id)?;
+                    matches!(self.tcx().def_kind(imp), hir::def::DefKind::Impl { of_trait: true })
+                        .then(|| self.tcx().impl_trait_ref(imp).instantiate_identity().skip_normalization().def_id)
+                });
+                owner.is_some_and(|owner| self.tcx().is_lang_item(owner, LangItem::IndexMut))
+            }
+            && let ty::Ref(_, out, hir::Mutability::Mut) = dest_ty.kind()
+            && matches!(out.kind(), ty::Slice(_))
+        {
+            let (element, align, base_start, base_end) = self.mutable_slice_base(input)?;
+            if !matches!(out.kind(), ty::Slice(out_element) if *out_element == element) {
+                return Err("machine checked mutable slice type".into());
+            }
+            let ty::Adt(range_def, range_args) = index.ty.kind() else {
+                return Err("machine checked mutable index".into());
+            };
+            if !self.tcx().is_lang_item(range_def.did(), LangItem::Range)
+                || range_args.type_at(0) != self.tcx().types.usize
+            {
+                return Err("machine checked mutable index".into());
+            }
+            let Some((range_start, range_end)) = self.integer_range_bounds(index) else {
+                return Err("machine checked mutable range".into());
+            };
+            let add = |left: String, right: String| {
+                if left == "0u64" { right } else { format!("({left} + {right})") }
+            };
+            let receiver_len = format!("({base_end} - {base_start})");
+            let setup = block(&[
+                format!("assert {range_start} <= {range_end}"),
+                format!("assert {range_end} <= {receiver_len}"),
+                "()".into(),
+            ]);
+            return Ok(Some(MirValue {
+                text: input.text.clone(),
+                ty: dest_ty,
+                shape: MirShape::MutSliceAddress {
+                    element,
+                    align,
+                    start: add(base_start.clone(), range_start),
+                    end: add(base_start, range_end),
+                    setup: Some(setup),
+                },
+            }));
+        }
+        Ok(None)
+    }
+
     fn machine_call(
         &mut self,
         id: rustc_span::def_id::DefId,
@@ -6088,9 +6523,20 @@ if {old} < ({place}).1 {{
         inputs: Vec<MirValue<'tcx>>,
         dest_ty: Ty<'tcx>,
     ) -> Result<MirValue<'tcx>, String> {
+        let (constructor_id, _) = self.lower.resolved(id, nested_args);
+        if let Some(value) = self.mutable_slice_constructor(constructor_id, &inputs, dest_ty)? {
+            return Ok(value);
+        }
+        let mutable_view_return = matches!(dest_ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+            && inputs.iter().any(|input| matches!(input.shape, MirShape::MutSliceAddress { .. }))
+            && inputs.iter().all(|input| {
+                !Self::shape_has_address(&input.shape)
+                    || matches!(input.shape, MirShape::MutSliceAddress { .. })
+            });
         if inputs
             .iter()
             .any(|input| Self::shape_has_address(&input.shape))
+            && !mutable_view_return
         {
             return Err("machine observable address call".into());
         }
@@ -6173,6 +6619,19 @@ if {old} < ({place}).1 {{
             // Pure arithmetic intrinsics the optimiser substitutes for the
             // generic std wrappers: render the operation directly.
             let name = intrinsic.name.as_str();
+            if name == "black_box"
+                && let [input] = inputs.as_slice()
+                && input.ty == dest_ty
+            {
+                // The intrinsic is an optimisation barrier only. Rust defines
+                // its result as the same value; the barrier itself has no
+                // runtime effect or ownership transformation.
+                return Ok(MirValue {
+                    text: input.text.clone(),
+                    ty: dest_ty,
+                    shape: input.shape.clone(),
+                });
+            }
             if name == "saturating_sub"
                 && let [left, right] = inputs.as_slice()
                 && left.ty == dest_ty
@@ -6863,12 +7322,14 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             args: resolved_args,
             depth: self.depth + 1,
             aliases: std::cell::RefCell::new(HashMap::new()),
+            alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
+            mutable_view_declarations: Vec::new(),
         };
         let mut nested_env = HashMap::new();
         for (index, input) in inputs.iter().enumerate() {
@@ -6891,12 +7352,14 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             args: resolved_args,
             depth: self.depth + 1,
             aliases: std::cell::RefCell::new(HashMap::new()),
+            alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
+            mutable_view_declarations: Vec::new(),
         };
         nested.machine = true;
         // A mutable receiver is not a value in the erased representation.
@@ -6913,6 +7376,10 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
                 .aliases
                 .borrow_mut()
                 .insert(mir::Local::from_usize(1), inputs[0].text.clone());
+            nested
+                .alias_shapes
+                .borrow_mut()
+                .insert(mir::Local::from_usize(1), inputs[0].shape.clone());
             let mut seeded_env = HashMap::new();
             let mut declarations = Vec::new();
             for (index, input) in inputs.into_iter().enumerate().skip(1) {
@@ -6934,6 +7401,42 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
         } else {
             nested.eval_machine(inputs)?
         };
+        if matches!(dest_ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+            let target = nested
+                .aliases
+                .borrow()
+                .get(&mir::RETURN_PLACE)
+                .cloned()
+                .ok_or("machine mutable return provenance")?;
+            let shape = nested
+                .alias_shapes
+                .borrow()
+                .get(&mir::RETURN_PLACE)
+                .cloned()
+                .ok_or("machine mutable return shape")?;
+            let MirShape::MutSliceAddress { element, align, setup, .. } = shape else {
+                return Err("machine mutable return view".into());
+            };
+            if setup.is_some() {
+                return Err("machine mutable return effect".into());
+            }
+            let provenance = format!("baMview{}x{}", self.depth, self.mutable_view_declarations.len());
+            self.mutable_view_declarations.push(format!(
+                "let {provenance}: (u64, u64) = (0u64, 0u64)"
+            ));
+            let setup_text = format!("{provenance} = {text}");
+            return Ok(MirValue {
+                text: target,
+                ty: dest_ty,
+                shape: MirShape::MutSliceAddress {
+                    element,
+                    align,
+                    start: format!("({provenance}).0"),
+                    end: format!("({provenance}).1"),
+                    setup: Some(setup_text),
+                },
+            });
+        }
         Ok(MirValue {
             text,
             ty: dest_ty,
@@ -7007,12 +7510,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             args,
             depth: 0,
             aliases: std::cell::RefCell::new(HashMap::new()),
+            alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: true,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
+            mutable_view_declarations: Vec::new(),
         };
         let input = mir::Local::from_usize(1);
         let mutable_ref = |ty: Ty<'tcx>| matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut));
@@ -7105,10 +7610,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         site: &'tcx Expr<'tcx>,
         hir_args: &[&'tcx Expr<'tcx>],
     ) -> Result<Option<String>, String> {
+        // An unsafe trait-method contract is a caller precondition, not an
+        // effect. Inputs satisfying it must be exact; violations are already
+        // Rust UB and may become traps in the checked representation below.
+        // Unsafe operations in the body itself still fail the MIR scan unless
+        // proven. Inherent unsafe methods remain outside this increment.
+        let unsafe_trait_method = self.tcx.fn_sig(id).skip_binder().safety().is_unsafe() && {
+            let owner = self.tcx.trait_of_assoc(id).or_else(|| {
+                let imp = self.tcx.impl_of_assoc(id)?;
+                matches!(self.tcx.def_kind(imp), hir::def::DefKind::Impl { of_trait: true })
+                    .then(|| self.tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization().def_id)
+            });
+            owner.is_some()
+        };
         if id.is_local()
             || !self.tcx.is_mir_available(id)
             || self.tcx.intrinsic(id).is_some()
-            || self.tcx.fn_sig(id).skip_binder().safety().is_unsafe()
+            || (self.tcx.fn_sig(id).skip_binder().safety().is_unsafe() && !unsafe_trait_method)
             || args.len() != self.tcx.generics_of(id).count()
         {
             return Ok(None);
@@ -7124,12 +7642,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 args,
                 depth: 0,
                 aliases: std::cell::RefCell::new(HashMap::new()),
+                alias_shapes: std::cell::RefCell::new(HashMap::new()),
                 closures: std::cell::RefCell::new(HashMap::new()),
                 closure_refs: std::cell::RefCell::new(HashMap::new()),
                 machine: false,
                 has_bounds_check: false,
                 enum_constraints: Vec::new(),
                 fmt_tail: false,
+                mutable_view_declarations: Vec::new(),
             };
             (1..=body.arg_count)
                 .map(|index| {
@@ -7156,12 +7676,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 args,
                 depth: 0,
                 aliases: std::cell::RefCell::new(HashMap::new()),
+                alias_shapes: std::cell::RefCell::new(HashMap::new()),
                 closures: std::cell::RefCell::new(HashMap::new()),
                 closure_refs: std::cell::RefCell::new(HashMap::new()),
                 machine: false,
                 has_bounds_check: false,
                 enum_constraints: Vec::new(),
                 fmt_tail: false,
+                mutable_view_declarations: Vec::new(),
             };
             probe.instantiate_ty(body.return_ty())
         };
@@ -7214,12 +7736,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             args,
             depth: 0,
             aliases: std::cell::RefCell::new(HashMap::new()),
+            alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: true,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
+            mutable_view_declarations: Vec::new(),
         };
         machine
             .aliases
@@ -7265,12 +7789,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             args: ty::GenericArgs::empty(),
             depth: 0,
             aliases: RefCell::default(),
+            alias_shapes: RefCell::default(),
             closures: RefCell::default(),
             closure_refs: RefCell::default(),
             machine: true,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
+            mutable_view_declarations: Vec::new(),
         };
         let snapshot = machine.lower.unique_local("baSnapshot".into());
         let ty = machine.lower.ty(transform.borrowed.peel_refs())?;
@@ -7432,6 +7958,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             args,
             depth: 0,
             aliases: std::cell::RefCell::new(HashMap::new()),
+            alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
@@ -7440,6 +7967,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .map(|allowed| vec![(text.clone(), receiver_ty.peel_refs(), allowed)])
                 .unwrap_or_default(),
             fmt_tail: false,
+            mutable_view_declarations: Vec::new(),
         };
         match shell.eval_write_fmt(id, args, &receiver) {
             Ok(text) => Ok(Some(text)),
@@ -7678,12 +8206,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             args,
             depth: 0,
             aliases: std::cell::RefCell::new(HashMap::new()),
+            alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
+            mutable_view_declarations: Vec::new(),
         };
         let mut gas = 220;
         let mut path = HashSet::new();
@@ -7713,12 +8243,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                         args,
                         depth: 0,
                         aliases: std::cell::RefCell::new(HashMap::new()),
+                        alias_shapes: std::cell::RefCell::new(HashMap::new()),
                         closures: std::cell::RefCell::new(HashMap::new()),
                         closure_refs: std::cell::RefCell::new(HashMap::new()),
                         machine: true,
                         has_bounds_check: false,
                         enum_constraints: Vec::new(),
                         fmt_tail: false,
+                        mutable_view_declarations: Vec::new(),
                     };
                     match machine.eval_machine(inputs) {
                         Ok(text) => {

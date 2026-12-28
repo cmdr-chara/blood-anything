@@ -104,15 +104,28 @@ pub(crate) fn unchecked_element<'tcx>(
 // ranges or elements. Inspect the source of each conversion recursively,
 // skipping only the casts and dereference that byte_source has already proved.
 pub(super) fn proven(types: &Types<'_>, id: DefId) -> bool {
+    proven_inner(types, id, &mut Vec::new())
+}
+
+fn proven_inner<'a, 'tcx>(
+    types: &'a Types<'tcx>,
+    id: DefId,
+    visiting: &'a mut Vec<DefId>,
+) -> bool {
     let tcx = types.tcx;
+    if visiting.contains(&id) {
+        return false;
+    }
     let Some(local) = id.as_local() else {
         return false;
     };
+    visiting.push(id);
     struct Scan<'a, 'tcx> {
         types: &'a Types<'tcx>,
         env: ty::TypingEnv<'tcx>,
         check: &'tcx TypeckResults<'tcx>,
         shared_inputs: bool,
+        visiting: &'a mut Vec<DefId>,
         valid: bool,
     }
     impl<'tcx> Visitor<'tcx> for Scan<'_, 'tcx> {
@@ -132,6 +145,12 @@ pub(super) fn proven(types: &Types<'_>, id: DefId) -> bool {
                                 && let Some(source) = byte_source(tcx, self.check, bytes)
                             {
                                 self.visit_expr(source);
+                            } else if callee.is_local()
+                                && proven_inner(self.types, callee, self.visiting)
+                            {
+                                for arg in args {
+                                    self.visit_expr(arg);
+                                }
                             } else {
                                 self.valid = false;
                             }
@@ -155,6 +174,9 @@ pub(super) fn proven(types: &Types<'_>, id: DefId) -> bool {
                         && !((self.shared_inputs
                             || matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, _, Not)))
                             && crate::lower::shared_read_call(self.types, self.check, self.env, expr))
+                        && tcx.trait_of_assoc(method).is_none()
+                        && tcx.trait_impl_of_assoc(method).is_none()
+                        && !(method.is_local() && proven_inner(self.types, method, self.visiting))
                     {
                         self.valid = false;
                     }
@@ -199,8 +221,12 @@ pub(super) fn proven(types: &Types<'_>, id: DefId) -> bool {
         types,
         env: ty::TypingEnv::post_analysis(tcx, id),
         check: tcx.typeck(local),
+        visiting,
         valid: true,
     };
     scan.visit_expr(tcx.hir_body_owned_by(local).value);
-    scan.valid
+    let valid = scan.valid;
+    drop(scan);
+    visiting.pop();
+    valid
 }
