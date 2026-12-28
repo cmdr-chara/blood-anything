@@ -8613,6 +8613,39 @@ let {pair} = {value}[{at}].clone()
         Ok(format!("{name} if {test}"))
     }
 
+    // A shared-reference binding of a type that may carry interior
+    // mutability is still sound to copy at the match head when the arm uses
+    // it exactly once, in place, as the receiver of a clone. No user code can
+    // observe the original between the match head and such a use: the scan
+    // rejects every other operation in the arm that could mutate through
+    // interior mutability or store the reference for later observation.
+    fn immediate_clone_only_use(&self, key: hir::HirId) -> bool {
+        let mut arm_body = None;
+        for (_, node) in self.tcx.hir_parent_iter(key) {
+            match node {
+                hir::Node::Arm(arm) => {
+                    if arm.guard.is_some() {
+                        return false;
+                    }
+                    arm_body = Some(arm.body);
+                    break;
+                }
+                hir::Node::Expr(_) | hir::Node::Pat(_) | hir::Node::PatField(_) => {}
+                _ => return false,
+            }
+        }
+        let Some(body) = arm_body else { return false };
+        let mut scan = CloneOnlyUseScan {
+            tcx: self.tcx,
+            check: &self.check,
+            key,
+            saw_use: false,
+            violation: false,
+        };
+        intravisit::Visitor::visit_expr(&mut scan, body);
+        scan.saw_use && !scan.violation
+    }
+
     fn pattern(&mut self, pat: &'tcx Pat<'tcx>) -> Code {
         match pat.kind {
             PatKind::Binding(
@@ -8637,6 +8670,7 @@ let {pair} = {value}[{at}].clone()
                         || (!inner
                             .is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
                             && !self.program.types.cloneable_data(*inner)))
+                    && !self.immediate_clone_only_use(key)
                 {
                     return Err("mutable pattern alias".into());
                 }
@@ -15330,6 +15364,79 @@ struct PayloadUses<'a, 'tcx> {
     key: hir::HirId,
     writes: Vec<hir::HirId>,
     violation: bool,
+}
+
+// Scan one match arm for the in-place-clone relaxation: the reference
+// binding may appear only as the receiver of a clone, and the arm may not
+// contain any other call, assignment, mutable borrow, or closure that could
+// mutate shared interior state or carry the reference somewhere it would
+// observe a later mutation.
+struct CloneOnlyUseScan<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    check: &'a Checked<'tcx>,
+    key: hir::HirId,
+    saw_use: bool,
+    violation: bool,
+}
+
+impl<'a, 'tcx> CloneOnlyUseScan<'a, 'tcx> {
+    fn is_key_path(&self, expr: &Expr<'tcx>) -> bool {
+        let mut inner = expr;
+        while let E::DropTemps(next) | E::Use(next, _) = inner.kind {
+            inner = next;
+        }
+        matches!(&inner.kind, E::Path(path) if matches!(self.check.qpath_res(path, inner.hir_id), Res::Local(key) if key == self.key))
+    }
+
+    fn is_clone_method(&self, expr: &Expr<'tcx>) -> bool {
+        self.check
+            .type_dependent_def_id(expr.hir_id)
+            .is_some_and(|id| self.tcx.trait_of_assoc(id) == self.tcx.lang_items().clone_trait())
+    }
+}
+
+impl<'a, 'tcx> intravisit::Visitor<'tcx> for CloneOnlyUseScan<'a, 'tcx> {
+    fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+        match &expr.kind {
+            E::MethodCall(_, receiver, args, _) if self.is_clone_method(expr) => {
+                if self.is_key_path(receiver) {
+                    self.saw_use = true;
+                    for arg in *args {
+                        self.visit_expr(arg);
+                    }
+                    return;
+                }
+                // Clones of other match bindings or values cannot mutate the
+                // shared original, so they remain allowed.
+            }
+            E::Call(callee, args) if matches!(&callee.kind, E::Path(path) if matches!(self.check.qpath_res(path, callee.hir_id), Res::Def(hir::def::DefKind::Ctor(..), _))) => {
+                // A struct or enum variant constructor only moves its inputs
+                // into the new value. It cannot mutate shared interior state.
+                for arg in *args {
+                    self.visit_expr(arg);
+                }
+                return;
+            }
+            E::MethodCall(..) | E::Call(..) => {
+                self.violation = true;
+                return;
+            }
+            E::Assign(..) | E::AssignOp(..) | E::Closure(_) => {
+                self.violation = true;
+                return;
+            }
+            E::AddrOf(_, hir::Mutability::Mut, _) => {
+                self.violation = true;
+                return;
+            }
+            E::Path(path) if matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(key) if key == self.key) => {
+                self.violation = true;
+                return;
+            }
+            _ => {}
+        }
+        intravisit::walk_expr(self, expr);
+    }
 }
 
 impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
