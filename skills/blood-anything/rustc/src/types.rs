@@ -90,6 +90,7 @@ pub fn std_iter_adaptor(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<&'static str> {
         "std::iter::Peekable" | "core::iter::Peekable" => Some("peekable"),
         "std::iter::Rev" | "core::iter::Rev" => Some("rev"),
         "std::iter::Enumerate" | "core::iter::Enumerate" => Some("enumerate"),
+        "std::iter::Map" | "core::iter::Map" => Some("map"),
         "std::iter::Skip" | "core::iter::Skip" => Some("skip"),
         "std::iter::Take" | "core::iter::Take" => Some("take"),
         "std::iter::Zip" | "core::iter::Zip" | "std::iter::adapters::zip::Zip"

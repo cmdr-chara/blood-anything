@@ -2628,7 +2628,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let iterator = self.tcx.lang_items().iterator_trait();
         let only_iterator = self.tcx.param_env(imp).caller_bounds().all(|clause| {
             let Some(bound) = clause.as_trait_clause() else {
-                return true;
+                return false;
             };
             let bound = bound.skip_binder();
             Some(bound.def_id()) == iterator
