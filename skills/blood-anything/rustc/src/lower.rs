@@ -10951,6 +10951,15 @@ let {pair} = {value}[{at}].clone()
                 at
             }
         };
+        let mut scan = ViewMutation {
+            check: &self.check,
+            key,
+            mutation: false,
+        };
+        intravisit::Visitor::visit_expr(&mut scan, some_arm.body);
+        if scan.mutation {
+            return Err("vector loan payload mutation".into());
+        }
         let empty = self.expr(none_arm.body)?;
         self.bindings.insert(key, view.clone());
         let yes = self.expr(some_arm.body);
@@ -11031,6 +11040,15 @@ let {pair} = {value}[{at}].clone()
         } else {
             format!("{len} == 0u64")
         };
+        let mut scan = ViewMutation {
+            check: &self.check,
+            key,
+            mutation: false,
+        };
+        intravisit::Visitor::visit_expr(&mut scan, yes);
+        if scan.mutation {
+            return Err("vector loan payload mutation".into());
+        }
         self.bindings.insert(key, view.clone());
         let yes = self.expr(yes)?;
         let branch = format!("{{ let {view} = {recv}[{index}]\n{yes} }}");
@@ -15808,6 +15826,53 @@ struct ActiveWriteback {
 
 // Accept direct field reads and writes, or a dereferenced scalar. Borrowing
 // the copy mutably or capturing it could hide a write from the assignment path.
+// Scan for uses of a confined affine view binding that Blood cannot write
+// through: writes through affine indexed views are silently dropped by Blood,
+// so any mutation use would diverge and the body must be refused instead.
+// Conservative: any method call on the payload, mutable borrow, or assignment
+// through it counts as a mutation use. Passing the payload on as a shared
+// reference and reading fields or indices are exact read-only uses.
+struct ViewMutation<'a, 'tcx> {
+    check: &'a Checked<'tcx>,
+    key: hir::HirId,
+    mutation: bool,
+}
+
+impl<'a, 'tcx> ViewMutation<'a, 'tcx> {
+    fn is_key(&self, e: &Expr<'tcx>) -> bool {
+        let mut cursor = e;
+        loop {
+            match cursor.kind {
+                E::Path(ref path) => {
+                    return self.check.qpath_res(path, cursor.hir_id) == Res::Local(self.key);
+                }
+                E::Field(inner, _) | E::Index(inner, _, _) | E::Unary(hir::UnOp::Deref, inner) => {
+                    cursor = inner;
+                }
+                _ => return false,
+            }
+        }
+    }
+}
+
+impl<'a, 'tcx> intravisit::Visitor<'tcx> for ViewMutation<'a, 'tcx> {
+    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        match e.kind {
+            E::MethodCall(_, receiver, _, _) if self.is_key(receiver) => {
+                self.mutation = true;
+            }
+            E::Assign(target, _, _) | E::AssignOp(_, target, _) if self.is_key(target) => {
+                self.mutation = true;
+            }
+            E::AddrOf(_, hir::Mutability::Mut, inner) if self.is_key(inner) => {
+                self.mutation = true;
+            }
+            _ => {}
+        }
+        intravisit::walk_expr(self, e);
+    }
+}
+
 struct PayloadUses<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     check: &'a Checked<'tcx>,
