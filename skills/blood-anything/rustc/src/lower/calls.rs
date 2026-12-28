@@ -3411,9 +3411,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         let body = tcx.hir_maybe_body_owned_by(local)?;
         let (binding, tail) = crate::types::views::getter_tail(body)?;
         let check = Checked {
-            raw: tcx.typeck(local),
+            raw: Some(tcx.typeck(local)),
             tcx,
             args: Some(instance.args),
+            env_id: local.to_def_id(),
         };
         if !matches!(check.pat_ty(body.params[0].pat).kind(), ty::Ref(_, _, hir::Mutability::Not))
             || tcx.fn_sig(id).skip_binder().safety().is_unsafe()
@@ -4284,7 +4285,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 let Some(local) = crate::program::unsafe_outparams::uninit_as_mut_ptr_local(
                     self.tcx,
-                    self.check.raw,
+                    self.check.hir_results(),
                     arg,
                 ) else {
                     return Err("unproven raw out-parameter argument".into());
@@ -4335,7 +4336,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let (_, _, binding) = self
                     .program
                     .types
-                    .rc_identity_forward(self.check.raw, arg)
+                    .rc_identity_forward(self.check.hir_results(), arg)
                     .filter(|&(id, position, _)| id == key.id && position == index)
                     .ok_or("call requires an Rc allocation identity")?;
                 values.push(self.rc_identity_token(binding)?.to_owned());
@@ -6203,7 +6204,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(format!("BaFfi.{symbol}({})", operands.join(", ")));
             }
         }
-        if let Some([left, right]) = self.program.types.rc_ptr_eq(self.check.raw, e) {
+        if let Some([left, right]) = self.program.types.rc_ptr_eq(self.check.hir_results(), e) {
             return Ok(format!(
                 "({}.token == {}.token)",
                 self.rc_identity_token(left)?,
@@ -7448,7 +7449,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(block(&lines));
             }
             if let Some(uninit) =
-                crate::program::unsafe_utf8::byte_source(self.tcx, self.check.raw, bytes)
+                crate::program::unsafe_utf8::byte_source(self.tcx, self.check.hir_results(), bytes)
             {
                 let copied = self.unique_local(format!("baUtf8Bytes{suffix}"));
                 let at = self.unique_local(format!("baUtf8At{suffix}"));
@@ -12156,7 +12157,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Ok(format!("{}[..]", self.expr(receiver)?));
         }
-        if let Some(read) = self.program.types.optional_rc_member(self.check.raw, e) {
+        if let Some(read) = self.program.types.optional_rc_member(self.check.hir_results(), e) {
             let slot = format!("{}.{}", self.expr(read.base)?, read.name);
             return Ok(if read.predicate {
                 format!("(match {slot} {{ .Some(flag) => flag, .None => false }})")
@@ -12824,7 +12825,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let mut scan = Scan {
             tcx: self.tcx,
-            check: self.check.raw,
+            check: self.check.hir_results(),
             seen: HashSet::new(),
             found: false,
         };
@@ -15442,7 +15443,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.unwrap_option_call(self.check.expr_ty(e), &recv, false);
         }
         if option && self.is_option_unwrap(id) {
-            if let Some(field) = self.program.types.optional_projection(self.check.raw, e) {
+            if let Some(field) = self.program.types.optional_projection(self.check.hir_results(), e) {
                 return Ok(Self::unwrap_read(&self.expr(field)?));
             }
             if let Some(place) = self.mutable_slice_place(e)? {

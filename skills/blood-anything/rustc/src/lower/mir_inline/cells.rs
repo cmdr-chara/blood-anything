@@ -39,7 +39,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         self.key.args.is_none()
             && self.tcx.is_mir_available(self.id)
             && self.tcx.generics_of(self.id).count() == 0
-            && self.check.raw.node_types().items().any(|(_, ty)| {
+            && self.check.hir_results().node_types().items().any(|(_, ty)| {
                 matches!(*ty.kind(), ty::Adt(def, args)
                     if self.tcx.is_diagnostic_item(sym::Rc, def.did())
                     && cell_payload(self.tcx, args.type_at(0)).is_some())

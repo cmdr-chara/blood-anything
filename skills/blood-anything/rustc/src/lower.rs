@@ -114,16 +114,21 @@ pub struct FmtSpec {
 
 // Typeck results describe the generic HIR. Rebind type-bearing queries
 // using the same rustc arguments that instantiated the signature.
+// External MIR-only bodies have no typeck: every HIR-level query is
+// rejected explicitly, while type instantiation keeps working through
+// the real method's typing environment.
 struct Checked<'tcx> {
-    raw: &'tcx TypeckResults<'tcx>,
+    raw: Option<&'tcx TypeckResults<'tcx>>,
     tcx: TyCtxt<'tcx>,
     args: Option<ty::GenericArgsRef<'tcx>>,
+    env_id: DefId,
 }
 
 impl<'tcx> std::ops::Deref for Checked<'tcx> {
     type Target = TypeckResults<'tcx>;
     fn deref(&self) -> &Self::Target {
         self.raw
+            .expect("HIR typeck query on an external MIR body: unsupported")
     }
 }
 
@@ -135,7 +140,7 @@ impl<'tcx> Checked<'tcx> {
         let raw = ty::EarlyBinder::bind(self.tcx, value).instantiate(self.tcx, args);
         let ty = raw.skip_normalization();
         if ty.has_aliases() && args.has_non_region_param() && !ty.has_escaping_bound_vars() {
-            let env = ty::TypingEnv::post_analysis(self.tcx, self.raw.hir_owner.def_id);
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.env_id);
             return self.tcx.try_normalize_erasing_regions(env, raw).unwrap_or(ty);
         }
         if ty.has_aliases() && !ty.has_non_region_param() && !ty.has_escaping_bound_vars() {
@@ -146,17 +151,21 @@ impl<'tcx> Checked<'tcx> {
         }
         ty
     }
+    fn hir_results(&self) -> &'tcx TypeckResults<'tcx> {
+        self.raw
+            .expect("HIR typeck query on an external MIR body: unsupported")
+    }
     fn expr_ty(&self, expr: &Expr<'_>) -> Ty<'tcx> {
-        self.instantiate(self.raw.expr_ty(expr))
+        self.instantiate(self.hir_results().expr_ty(expr))
     }
     fn expr_ty_adjusted(&self, expr: &Expr<'_>) -> Ty<'tcx> {
-        self.instantiate(self.raw.expr_ty_adjusted(expr))
+        self.instantiate(self.hir_results().expr_ty_adjusted(expr))
     }
     fn pat_ty(&self, pat: &Pat<'_>) -> Ty<'tcx> {
-        self.instantiate(self.raw.pat_ty(pat))
+        self.instantiate(self.hir_results().pat_ty(pat))
     }
     fn node_args(&self, site: hir::HirId) -> ty::GenericArgsRef<'tcx> {
-        self.instantiate(self.raw.node_args(site))
+        self.instantiate(self.hir_results().node_args(site))
     }
 }
 
@@ -674,11 +683,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             id,
             key,
             check: Checked {
-                raw: tcx.typeck(id.expect_local()),
+                raw: Some(tcx.typeck(id.expect_local())),
                 tcx,
                 args: key.args.or_else(|| {
                     program.functions[&key].field_slice.as_ref().map(|view| view.args)
                 }),
+                env_id: id,
             },
             effects: program.functions[&key].effects.clone(),
             bindings,
@@ -5487,9 +5497,9 @@ let {pair} = {value}[{at}].clone()
                 return Ok(false);
             }
             (owner, None)
-        } else if let Some(payload) = self.program.types.mutable_loan_payload(self.check.raw.expr_ty(init))
+        } else if let Some(payload) = self.program.types.mutable_loan_payload(self.check.hir_results().expr_ty(init))
             && let Some((base, field)) = crate::program::optional_loan_field(
-                &self.program.types, self.check.raw, init, payload,
+                &self.program.types, self.check.hir_results(), init, payload,
             )
         {
             (base, Some(field))
@@ -9596,7 +9606,7 @@ let {pair} = {value}[{at}].clone()
                         if self
                             .program
                             .types
-                            .optional_projection(self.check.raw, init)
+                            .optional_projection(self.check.hir_results(), init)
                             .is_some()
                         {
                             lines.push(format!("let {} = {value}", self.local_name(key)));
@@ -9605,7 +9615,7 @@ let {pair} = {value}[{at}].clone()
                         let place = self
                             .program
                             .types
-                            .rc_projection(self.check.raw, place)
+                            .rc_projection(self.check.hir_results(), place)
                             .unwrap_or(place);
                         if !matches!(place.kind, E::Path(_)) {
                             let shared = matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Not));
@@ -11440,7 +11450,7 @@ let {pair} = {value}[{at}].clone()
     }
 
     fn expr_unadjusted(&mut self, e: &'tcx Expr<'tcx>) -> Code {
-        if let Some(binding) = self.program.types.rc_projection(self.check.raw, e) {
+        if let Some(binding) = self.program.types.rc_projection(self.check.hir_results(), e) {
             return self.expr(binding);
         }
         let ty = self.check.expr_ty(e);
@@ -11509,7 +11519,7 @@ let {pair} = {value}[{at}].clone()
             return Err("overloaded slice dereference".into());
         }
         if let Some((table, index)) =
-            crate::program::unsafe_utf8::unchecked_range(self.tcx, self.check.raw, e)
+            crate::program::unsafe_utf8::unchecked_range(self.tcx, self.check.hir_results(), e)
         {
             let source = self.expr(table)?;
             return self.slice_range_expr(table, index, source);

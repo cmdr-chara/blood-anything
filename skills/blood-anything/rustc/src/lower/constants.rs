@@ -48,8 +48,9 @@ impl<'tcx> ConstantExpr<'tcx> {
         }
         let check = Checked {
             tcx,
-            raw: tcx.typeck(local),
+            raw: Some(tcx.typeck(local)),
             args: Some(args),
+        env_id: local.to_def_id(),
         };
         let expr = tcx.hir_body_owned_by(local).value;
         Self::arithmetic(&check, expr, remaining)
@@ -328,8 +329,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let check = Checked {
             tcx,
-            raw: tcx.typeck(local),
+            raw: Some(tcx.typeck(local)),
             args: Some(instance.args),
+        env_id: local.to_def_id(),
         };
         let expr = tcx.hir_body_owned_by(local).value;
         if def.is_enum() {
