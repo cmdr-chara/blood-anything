@@ -2809,12 +2809,18 @@ impl<'tcx> Types<'tcx> {
                     return Ok(format!("Vec<{}>", self.blood(element)?));
                 }
                 if self.hash_map(ty) {
-                    if !self.hash_key(args.type_at(0)) {
+                    // The storage type itself has no Eq/Hash requirement.
+                    // Operations on an abstract key supply their own witnesses.
+                    let key = args.type_at(0);
+                    if matches!(key.kind(), ty::Param(_)) && self.recursive_generic(args.type_at(1)) {
+                        return Err("recursive generic map value".into());
+                    }
+                    if !matches!(key.kind(), ty::Param(_)) && !self.hash_key(key) {
                         return Err("hash container key".into());
                     }
                     return Ok(format!(
                         "Map<{}, {}>",
-                        self.blood(args.type_at(0))?,
+                        self.blood(key)?,
                         self.blood(args.type_at(1))?
                     ));
                 }
@@ -3632,10 +3638,16 @@ impl<'tcx> Types<'tcx> {
         }
     }
 
+    // Paths without a propagated Eq + Hash witness need a concrete key.
+    pub fn concrete_hash_map(&self, ty: Ty<'tcx>) -> bool {
+        matches!(ty.kind(), ty::Adt(_, args)
+            if self.hash_map(ty) && self.hash_key(args.type_at(0)))
+    }
+
     pub fn comparable_hash_container(&self, ty: Ty<'tcx>) -> bool {
         self.hash_set(ty)
             || matches!(ty.kind(), ty::Adt(_, args)
-                if self.hash_map(ty) && self.plain_equality(args.type_at(1)))
+                if self.concrete_hash_map(ty) && self.plain_equality(args.type_at(1)))
     }
 
     fn plain_equality(&self, ty: Ty<'tcx>) -> bool {

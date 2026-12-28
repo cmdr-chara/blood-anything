@@ -2368,7 +2368,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
         }
         let map_ty = self.check.expr_ty(map_receiver).peel_refs();
-        if !self.program.types.hash_map(map_ty) && !self.program.types.tree_map(map_ty) {
+        if !self.program.types.concrete_hash_map(map_ty) && !self.program.types.tree_map(map_ty) {
             return None;
         }
         Some((map_receiver, key, default))
@@ -13856,10 +13856,10 @@ let {pair} = {value}[{at}].clone()
                 {
                     // A missing key panics in Rust after the receiver and the key.
                     let value_ty = match container.kind() {
-                        ty::Adt(_, cargs) if self.program.types.hash_map(container) => {
+                        ty::Adt(_, cargs) if self.program.types.concrete_hash_map(container) => {
                             cargs.type_at(1)
                         }
-                        ty::Adt(_, cargs) => cargs.type_at(0),
+                        ty::Adt(_, cargs) if self.program.types.hash_set(container) => cargs.type_at(0),
                         _ => return Err("hash index shape".into()),
                     };
                     if self.program.types.hash_set(container)

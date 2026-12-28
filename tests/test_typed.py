@@ -35,6 +35,131 @@ class TypedTranslation(unittest.TestCase):
         self.assertEqual(report["parser"], "rustc_driver")
         return report, {f["name"]: f for f in report["functions"]}
 
+    def test_generic_hash_map_keys_require_the_selected_eq_and_hash(self):
+        source = self.root / "keys.rs"
+        source.write_text("""
+use std::borrow::Borrow;
+use std::collections::HashMap;
+use std::hash::Hash;
+pub struct Table<K> {
+    map: HashMap<K, u32>,
+}
+impl<K: Hash + Eq> Table<K> {
+    pub fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+        }
+    }
+    pub fn write(&mut self, k: K, v: u32) -> Option<u32> {
+        self.map.insert(k, v)
+    }
+    pub fn read(&self, k: &K) -> Option<u32> {
+        self.map.get(k).copied()
+    }
+    pub fn take(&mut self, k: &K) -> Option<u32> {
+        self.map.remove(k)
+    }
+}
+pub fn round<K: Hash + Eq>(a: K, b: K, c: &K) -> (Option<u32>, Option<u32>, Option<u32>, usize) {
+    let mut t = Table::new();
+    t.write(a, 3);
+    (t.write(b, 9), t.read(c), t.take(c), t.map.len())
+}
+pub fn relay<K: Hash + Eq>(a: K, b: K, c: &K) -> (Option<u32>, Option<u32>, Option<u32>, usize) {
+    round(a, b, c)
+}
+pub fn direct(a: i32, b: i32, c: i32) -> (Option<u32>, Option<u32>, Option<u32>, usize) {
+    relay(a, b, &c)
+}
+pub fn outer(a: i32, b: i32, c: i32) -> (Option<u32>, Option<u32>, Option<u32>, usize) {
+    direct(a, b, c)
+}
+#[derive(PartialEq, Eq, Copy, Clone)]
+pub struct Hand(u32);
+impl Hash for Hand {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {
+        panic!()
+    }
+}
+pub fn bad(k: Hand) -> usize {
+    relay(k, k, &k).3
+}
+pub fn badouter(k: Hand) -> usize {
+    bad(k)
+}
+pub fn lent<K: Hash + Eq + Borrow<u32>>(m: &HashMap<K, usize>, k: &u32) -> bool {
+    m.contains_key(k)
+}
+pub fn idx<K: Hash + Eq + Borrow<u32>>(m: &HashMap<K, usize>, k: &u32) -> usize {
+    m[k]
+}
+pub fn add<K: Hash + Eq>(m: &mut HashMap<K, usize>, k: K) {
+    *m.entry(k).or_insert(0) += 1;
+}
+pub fn equal<K: Hash + Eq>(a: &HashMap<K, usize>, b: &HashMap<K, usize>) -> bool {
+    a == b
+}
+pub struct Node<K> {
+    pub links: HashMap<K, Node<K>>,
+}
+pub fn recursive<K>() -> Node<K> {
+    Node {
+        links: HashMap::new(),
+    }
+}
+pub fn bad_field(t: &mut Table<Hand>, k: Hand) -> Option<u32> {
+    t.write(k, 7)
+}
+pub fn bad_field_outer(t: &mut Table<Hand>, k: Hand) -> Option<u32> {
+    bad_field(t, k)
+}
+""")
+        port = self.root / "port"
+        report, functions = self.translate(source, port)
+        for name in ("bad", "badouter", "bad_field", "bad_field_outer", "lent",
+                     "idx", "add", "equal", "recursive"):
+            self.assertTrue(functions[name]["todo"], name)
+        for item in report["instances"]:
+            if item["types"] == ["Hand"]:
+                self.assertTrue(item["todo"], item["name"])
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source.read_text() + """
+fn main() {
+    for a in [-2, 0, 4] {
+        for b in [-2, 0, 4] {
+            for c in [-2, 0, 4] {
+                let (old, found, removed, size) = outer(a, b, c);
+                println!("{a} {b} {c} {} {} {} {size}", old.unwrap_or(0),
+                         found.unwrap_or(0), removed.unwrap_or(0));
+            }
+        }
+    }
+}
+""")
+        binary = self.root / "oracle"
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", oracle, "-o", binary], check=True)
+        cases = subprocess.check_output([binary], text=True).splitlines()
+        self.assertEqual(len(cases), 27)
+        lines = ["namespace baport"]
+        for index, case in enumerate(cases):
+            a, b, c, old, found, removed, size = case.split()
+            lines.append(f'test "keys {index}" {{')
+            for i, name in enumerate(("round<i32>", "round__i32", "relay<i32>",
+                                      "relay__i32", "direct", "outer")):
+                lines.append(f"let r{i} = {name}({a}, {b}, {c})")
+                for j, expected in enumerate((old, found, removed)):
+                    lines.append(f"assert r{i}.{j}.unwrap_or(0) == {expected}")
+                lines.append(f"assert r{i}.3 == {size}")
+            lines.append("}")
+        (port / "keys_test.blood").write_text("\n".join(lines) + "\n")
+        result = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=port, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("picked=27 executed=27 passed=27 failed=0 skipped=0 refused=0",
+                      result.stdout + result.stderr)
+
     def test_wide_hash_insert_order_and_replacement(self):
         source = self.root / "wide_insert.rs"
         source.write_text("""

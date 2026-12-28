@@ -18702,7 +18702,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         }
         let map_ty = self.check.expr_ty(map_receiver).peel_refs();
-        if !self.program.types.hash_map(map_ty) {
+        if !self.program.types.concrete_hash_map(map_ty) {
             return Ok(None);
         }
         Ok(Some((map_receiver, key)))
@@ -18721,7 +18721,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         let types = &self.program.types;
         let map = types.hash_map(container);
         let key_type = params.type_at(0);
-        if !types.cloneable_data(key_type) {
+        let abstract_key = map && matches!(key_type.kind(), ty::Param(_));
+        if abstract_key && !arguments.is_empty() {
+            // Borrow<Q> can select a different hashing and equality contract.
+            // Only the identity lookup is represented by Map<K, V>.
+            if let [lookup] = arguments
+                && self.check.expr_ty_adjusted(lookup).peel_refs() != key_type
+            {
+                return Err("hash lookup key".into());
+            }
+            let storage = self.tcx.mk_args(&[key_type.into()]);
+            for (trait_name, bound) in [(sym::Hash, "std.Hash"), (sym::Eq, "std.Eq")] {
+                let tr = self.tcx.get_diagnostic_item(trait_name).ok_or("hash key trait")?;
+                if !self.trait_bound_proven(tr, key_type) {
+                    return Err("hash key bound".into());
+                }
+                self.method_witnesses.push((rustc_span::Symbol::intern(bound), storage));
+            }
+        } else if !abstract_key && (!types.hash_key(key_type) || !types.cloneable_data(key_type)) {
             return Err("hash container key".into());
         }
 
@@ -18744,6 +18761,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 setup.push(format!("let {local}: {ty} = {operand}"));
             }
             setup.push(format!("let {displaced} = {destination}.remove({key_local})"));
+            let key_local = if abstract_key { format!("move {key_local}") } else { key_local };
             setup.push(format!("{destination}.insert({key_local}, {value_local})"));
             setup.push(displaced);
             return Ok(block(&setup));
