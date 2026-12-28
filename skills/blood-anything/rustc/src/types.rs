@@ -3467,11 +3467,13 @@ impl<'tcx> Types<'tcx> {
             // exactly one of those two forms. Scanning for both inside the
             // closure body, nested closures included, is therefore a
             // complete mutation witness for admitted capture types.
-            struct Mutation {
+            struct Mutation<'a, 'tcx> {
                 roots: hir::HirIdSet,
                 bad: bool,
+                tcx: ty::TyCtxt<'tcx>,
+                check: &'a rustc_middle::ty::TypeckResults<'tcx>,
             }
-            impl Mutation {
+            impl<'a, 'tcx> Mutation<'a, 'tcx> {
                 fn base_key(mut base: &hir::Expr<'_>) -> Option<hir::HirId> {
                     while let hir::ExprKind::Field(inner, _)
                     | hir::ExprKind::Index(inner, _, _)
@@ -3487,19 +3489,48 @@ impl<'tcx> Types<'tcx> {
                     None
                 }
             }
-            impl<'tcx> hir::intravisit::Visitor<'tcx> for Mutation {
+            impl<'a, 'tcx> hir::intravisit::Visitor<'tcx> for Mutation<'a, 'tcx> {
                 fn visit_expr(&mut self, e: &'tcx hir::Expr<'tcx>) {
                     match e.kind {
                         hir::ExprKind::Assign(target, _, _)
                         | hir::ExprKind::AssignOp(_, target, _) => {
-                            if let Some(key) = Mutation::base_key(target)
+                            if let Some(key) = Self::base_key(target)
                                 && self.roots.contains(&key)
                             {
                                 self.bad = true;
                             }
                         }
                         hir::ExprKind::AddrOf(_, hir::Mutability::Mut, target) => {
-                            if let Some(key) = Mutation::base_key(target)
+                            if let Some(key) = Self::base_key(target)
+                                && self.roots.contains(&key)
+                            {
+                                self.bad = true;
+                            }
+                        }
+                        // A method call auto-borrows its receiver without
+                        // any visible AddrOf in the HIR. When the method
+                        // takes &mut self and the receiver chains back to a
+                        // capture root, the capture is mutated.
+                        hir::ExprKind::MethodCall(_, receiver, _, _) => {
+                            let mutates = self
+                                .check
+                                .type_dependent_def_id(e.hir_id)
+                                .is_some_and(|method| {
+                                    self.tcx
+                                        .fn_sig(method)
+                                        .skip_binder()
+                                        .inputs()
+                                        .skip_binder()
+                                        .first()
+                                        .is_some_and(|input| {
+                                            matches!(
+                                                input.kind(),
+                                                ty::Ref(_, _, hir::Mutability::Mut)
+                                            )
+                                        })
+                                });
+                            if mutates
+                                && let Some(key) = Self::base_key(receiver)
                                 && self.roots.contains(&key)
                             {
                                 self.bad = true;
@@ -3525,7 +3556,9 @@ impl<'tcx> Types<'tcx> {
                 .iter()
                 .map(|capture| capture.get_root_variable())
                 .collect();
-            let mut scan = Mutation { roots, bad: false };
+            let owner = self.tcx.typeck_root_def_id(local.to_def_id()).expect_local();
+            let check = self.tcx.typeck(owner);
+            let mut scan = Mutation { roots, bad: false, tcx: self.tcx, check };
             hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
             if scan.bad {
                 return None;
