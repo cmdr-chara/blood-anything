@@ -9526,6 +9526,92 @@ let {pair} = {value}[{at}].clone()
         Ok(block(&[format!("match {mode}{owner} {arms}")]))
     }
 
+    // A discarded `x?` statement whose value is `source.as_ref().filter(cb)`
+    // never observes the loan payload: the borrow checker confines the loan
+    // to the predicate, and Blood reads the owner in place. Emitting only the
+    // boolean test avoids reconstructing any Option around the payload, so
+    // no copy, clone or move is needed for any payload type and no view of
+    // the owner survives the expression.
+    fn discarded_try_filter_loan(&mut self, x: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let E::Match(head, _, MatchSource::TryDesugar(_)) = x.kind else {
+            return Ok(None);
+        };
+        let E::Call(_, [value]) = head.kind else {
+            return Ok(None);
+        };
+        if !self.check.expr_ty(value).ty_adt_def().is_some_and(|d| {
+            self.tcx.is_lang_item(d.did(), crate::LangItem::Option)
+        }) {
+            return Ok(None);
+        }
+        let ret = match self.closure_output {
+            Some(output) => output,
+            None => normalized_signature(self.tcx, self.key)?.output(),
+        };
+        if !ret
+            .ty_adt_def()
+            .is_some_and(|d| self.tcx.is_lang_item(d.did(), crate::LangItem::Option))
+        {
+            return Ok(None);
+        }
+        let E::MethodCall(_, receiver, [arg], _) = value.kind else {
+            return Ok(None);
+        };
+        let Some(filter_method) = self.check.type_dependent_def_id(value.hir_id) else {
+            return Ok(None);
+        };
+        if !self.is_option_method(filter_method)
+            || self.tcx.item_name(filter_method).as_str() != "filter"
+        {
+            return Ok(None);
+        }
+        let E::MethodCall(_, source, [], _) = receiver.kind else {
+            return Ok(None);
+        };
+        let Some(as_ref_method) = self.check.type_dependent_def_id(receiver.hir_id) else {
+            return Ok(None);
+        };
+        if !self.is_option_method(as_ref_method)
+            || self.tcx.item_name(as_ref_method).as_str() != "as_ref"
+        {
+            return Ok(None);
+        }
+        let ty::Adt(source_option, source_args) = self.check.expr_ty(source).peel_refs().kind()
+        else {
+            return Ok(None);
+        };
+        if !self.tcx.is_lang_item(source_option.did(), crate::LangItem::Option) {
+            return Ok(None);
+        }
+        let ty::Adt(view_option, view_args) = self.check.expr_ty(receiver).kind() else {
+            return Ok(None);
+        };
+        if !self.tcx.is_lang_item(view_option.did(), crate::LangItem::Option) {
+            return Ok(None);
+        }
+        let ty::Ref(_, view_payload, hir::Mutability::Not) = view_args.type_at(0).kind() else {
+            return Ok(None);
+        };
+        if self.tcx.erase_and_anonymize_regions(*view_payload)
+            != self
+                .tcx
+                .erase_and_anonymize_regions(source_args.type_at(0))
+        {
+            return Ok(None);
+        }
+        let n = x.hir_id.local_id.as_u32();
+        let payload = self.unique_local(format!("baPayload{n}"));
+        let test = self.unique_local(format!("baLoanTest{n}"));
+        let mut lines = Vec::new();
+        let body = self.iterator_callback(arg, &[&payload], &mut lines)?;
+        let source = self.expr(source)?;
+        lines.push(format!(
+            "let {test}: bool = match {source} {{ .Some({payload}) => {body}, .None => false }}"
+        ));
+        lines.push(format!("if !{test} {{ return .None }}"));
+        Ok(Some(block(&lines)))
+    }
+
     fn statement_lines(&mut self, b: &'tcx hir::Block<'tcx>) -> Result<Vec<String>, String> {
         // The unsafe keyword itself does not change evaluation. Operations that
         // require unsafe proof still have to lower through an exact or safely
@@ -10676,6 +10762,18 @@ let {pair} = {value}[{at}].clone()
                 StmtKind::Expr(x) | StmtKind::Semi(x) => {
                     if let Some(write) = self.discarded_byte_write(x)? {
                         lines.push(write);
+                        continue;
+                    }
+                    // A discarded try on an Option filter over as_ref never
+                    // observes the payload: the loan only feeds the
+                    // predicate. Test it in place and return early on
+                    // rejection, without reconstructing any Option around
+                    // the borrowed payload. Nothing is copied or moved, no
+                    // view of the owner survives the expression, and the
+                    // predicate runs exactly once inside Some, in the
+                    // original order.
+                    if let Some(test) = self.discarded_try_filter_loan(x)? {
+                        lines.push(test);
                         continue;
                     }
                     // A discarded loan needs no writeback: the callee has
