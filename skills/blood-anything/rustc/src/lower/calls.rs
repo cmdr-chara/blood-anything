@@ -3004,13 +3004,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("{{ {} => {} }}", parameters.join(", "), result));
         }
         let output = if form == ClosureForm::SliceSnapshot {
-            let (success, error) = result_parts(self.tcx, output)
-                .ok_or("expected fallible slice callback")?;
-            if !crate::types::shared_slice(success) {
-                return Err("unsupported slice callback".into());
-            }
-            let owned = self.program.types.snapshot_type(success)?;
-            let ty = format!("std.Result<{owned}, {}>", self.ty(error)?);
+            let ty = self.slice_callback_output(output)?;
             result = format!("match ({result}) {{ .Ok(baView) => {ty}.Ok(baView.to_vec()), .Err(baErr) => {ty}.Err(baErr) }}");
             ty
         } else {
@@ -3038,10 +3032,38 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{name} {{ field0: {item} }}"))
     }
 
+    fn slice_callback_output(&self, output: Ty<'tcx>) -> Code {
+        let (success, error) = result_parts(self.tcx, output)
+            .ok_or("expected fallible slice callback")?;
+        if !crate::types::shared_slice(success) {
+            return Err("unsupported slice callback".into());
+        }
+        let owned = self.program.types.snapshot_type(success)?;
+        Ok(format!("std.Result<{owned}, {}>", self.ty(error)?))
+    }
+
     pub(super) fn function_value(&mut self, arg: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>) -> Code {
+        self.callback_value(arg, expected_moves, false)
+    }
+
+    fn callback_value(&mut self, arg: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>, slice_snapshot: bool) -> Code {
         let mut value = arg;
         while let E::Use(inner, _) | E::DropTemps(inner) = value.kind {
             value = inner;
+        }
+        if slice_snapshot {
+            if let E::Closure(closure) = value.kind {
+                return self.closure_literal_body(
+                    value, self.tcx.hir_body(closure.body), expected_moves, ClosureForm::SliceSnapshot,
+                );
+            }
+            // Only an ordinary function item reaches the checked Result
+            // adapter below. Pointer and trait dispatch can bypass it.
+            if !matches!(self.check.expr_ty(value).kind(), ty::FnDef(id, _)
+                if id.is_local() && self.tcx.def_kind(*id) == DefKind::Fn)
+            {
+                return Err("unproven slice callback representation".into());
+            }
         }
         // A variable already holding a function-pointer value passes through
         // unchanged: blood fn values are first-class once bound.
@@ -3186,6 +3208,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             let sig = normalized_signature(self.tcx, key)?;
             let inputs = sig.inputs();
+            if slice_snapshot && function.error.is_none() {
+                return Err("unsupported slice callback channel".into());
+            }
             self.calls.push(Call {
                 target: key,
                 handles_error: true,
@@ -3227,9 +3252,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // The fail channel cannot cross a function value: capture it
                 // and convert the nominal error wrapper back into the Rust
                 // error payload the std.Result value ABI declares.
-                let output = self.ty(sig.output())?;
+                let (output, payload) = if slice_snapshot {
+                    (self.slice_callback_output(sig.output())?, "baCbOk.to_vec()")
+                } else {
+                    (self.ty(sig.output())?, "baCbOk")
+                };
                 return Ok(format!(
-                    "{{ ({}) -> {output} => match (try {}({})) {{ .Ok(baCbOk) => {output}.Ok(baCbOk), .Err(baCbErr) => {output}.Err(baCbErr.value) }} }}",
+                    "{{ ({}) -> {output} => match (try {}({})) {{ .Ok(baCbOk) => {output}.Ok({payload}), .Err(baCbErr) => {output}.Err(baCbErr.value) }} }}",
                     parameters.join(", "),
                     function.name,
                     forwarded.join(", ")
@@ -4523,12 +4552,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .and_then(|param| instantiation?.get(param as usize)?.as_type())
                     .is_some_and(|ty| matches!(ty.kind(), ty::Slice(_)));
                 if slice_snapshot {
-                    let E::Closure(closure) = arg.kind else {
-                        return Err("unproven slice callback representation".into());
-                    };
-                    self.closure_literal_body(
-                        arg, self.tcx.hir_body(closure.body), moves.as_deref(), ClosureForm::SliceSnapshot,
-                    )?
+                    self.callback_value(arg, moves.as_deref(), true)?
                 } else if let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, local) = arg.kind
                     && self.check.expr_ty_adjusted(arg) == self.check.expr_ty(arg)
                     && let E::Path(ref path) = local.kind

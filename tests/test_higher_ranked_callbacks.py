@@ -212,6 +212,45 @@ pub fn probe(x: u32) -> u32 {
             else:
                 self.assertIn("picked=10 executed=10 passed=10 failed=0 skipped=0 refused=0", run.stdout)
 
+    def test_generic_slice_snapshots(self):
+        todos = self.verify("""
+pub enum Ref<'a, T: ?Sized> { Original(&'a T), Copy(&'a T) }
+
+fn tail(x: &[u8]) -> Result<&[u8], u32> {
+    if x[0] == 0 { Err(42) } else { Ok(&x[1..]) }
+}
+
+pub fn call<'a, T: ?Sized, F>(x: &'a [u8], f: F) -> Result<Ref<'a, T>, u32>
+where F: for<'f> FnOnce(&'f [u8]) -> Result<&'f T, u32> {
+    f(x).map(Ref::Original)
+}
+
+pub fn read(x: &[u8], item: bool) -> u32 {
+    let result = if item {
+        call(x, tail)
+    } else {
+        call(x, |v| if v[0] == 0 { Err(45) } else { Ok(&v[1..]) })
+    };
+    match result {
+        Ok(Ref::Original(data)) => data.len() as u32 + data[0] as u32,
+        Ok(Ref::Copy(data)) => data.len() as u32,
+        Err(code) => code,
+    }
+}
+
+pub fn capture(x: &[u8], code: u32) -> Result<Ref<'_, [u8]>, u32> {
+    call(x, |v| if v[0] == 0 { Err(code) } else { Ok(v) })
+}
+
+pub fn probe(n: u32) -> u32 {
+    let x = [(n % 2) as u8, n as u8, 7];
+    read(&x, true) * 1000 + read(&x, false)
+}
+""")
+        for name in ("tail", "call", "read", "probe"):
+            self.assertIsNone(todos[name], name)
+        self.assertIsNotNone(todos["capture"])
+
     def test_error_without_clone(self):
         todos = self.verify("""
 pub struct Problem { code: Vec<u32> }
