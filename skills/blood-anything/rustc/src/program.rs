@@ -6975,44 +6975,12 @@ impl<'tcx> Program<'tcx> {
             }
             arguments.push(self.types.blood(instantiated).ok()?);
         }
-        let implementors = tcx.impl_item_implementor_ids(imp);
         let mut methods = Vec::new();
         for operation in operations.values() {
             if operation.constant || operation.projection.is_some() {
                 return None;
             }
-            let &method = implementors.get(&operation.method)?;
-            // Method substitution: the parent part is the concrete impl
-            // substitution; the method's own type parameters must each be
-            // fixed concretely by the use site.
-            let parent_count = tcx.generics_of(method).parent_count;
-            if parent_count != impl_args.len() {
-                return None;
-            }
-            let mut method_args_vec: Vec<_> = impl_args.iter().collect();
-            for param in &tcx.generics_of(method).own_params {
-                match param.kind {
-                    ty::GenericParamDefKind::Lifetime => {
-                        method_args_vec.push(tcx.lifetimes.re_erased.into());
-                    }
-                    ty::GenericParamDefKind::Type { .. } => {
-                        let rendered = crate::types::type_param_name(param.name, param.index);
-                        let Some((_, fixed)) = operation
-                            .method_types
-                            .iter()
-                            .find(|(key, _)| *key == rendered)
-                        else {
-                            return None;
-                        };
-                        if fixed.has_non_region_param() {
-                            return None;
-                        }
-                        method_args_vec.push((*fixed).into());
-                    }
-                    ty::GenericParamDefKind::Const { .. } => return None,
-                }
-            }
-            let erased = tcx.erase_and_anonymize_regions(tcx.mk_args(&method_args_vec));
+            let (method, erased) = self.instance_method_key(imp, actual, operation)?;
             let function = self
                 .functions
                 .iter()
@@ -7043,13 +7011,16 @@ impl<'tcx> Program<'tcx> {
                     return None;
                 }
                 params.push(format!("{mode}arg{index}: {rendered}"));
-                // The forwarding call follows the callee's own convention:
-                // a moved argument the instance only reads would be a
-                // convention mismatch, and the row still owns the value.
-                if function.owned.contains(&index) {
-                    forward.push(format!("move arg{index}"));
-                } else {
+                // The forwarding call follows the operation mode, except
+                // that a moved argument the instance only reads is a
+                // convention mismatch: the row still owns the value and a
+                // read borrow is the exact weakening. Mutable modes are
+                // preserved as the operation declares them - validation
+                // already proved the callee compatible.
+                if *mode == "move " && !function.owned.contains(&index) {
                     forward.push(format!("arg{index}"));
+                } else {
+                    forward.push(format!("{mode}arg{index}"));
                 }
             }
             let result = concrete_operation_type(
@@ -7095,6 +7066,91 @@ impl<'tcx> Program<'tcx> {
             methods.join("
     ")
         ))
+    }
+
+    // The instance key of one impl method at a concrete instantiation:
+    // the parent part is the impl substitution and every method type
+    // parameter must be fixed concretely by the operation's use site.
+    // Shared by the seeding, the validation and the emission so the three
+    // can never disagree about which body a row forwards to.
+    pub(crate) fn instance_method_key(
+        &self,
+        imp: DefId,
+        actual: Ty<'tcx>,
+        operation: &Operation<'tcx>,
+    ) -> Option<(DefId, ty::GenericArgsRef<'tcx>)> {
+        let tcx = self.types.tcx;
+        let ty::Adt(_, actual_args) = actual.kind() else {
+            return None;
+        };
+        let imp_trait = tcx
+            .impl_trait_ref(imp)
+            .instantiate_identity()
+            .skip_normalization();
+        let ty::Adt(_, adt_args) = imp_trait.self_ty().kind() else {
+            return None;
+        };
+        let own_params: Vec<_> = tcx
+            .generics_of(imp)
+            .own_params
+            .iter()
+            .filter(|param| matches!(param.kind, ty::GenericParamDefKind::Type { .. }))
+            .collect();
+        let subst_types: Vec<_> = actual_args.iter().filter_map(|arg| arg.as_type()).collect();
+        if subst_types.len() != own_params.len() || subst_types.len() != adt_args.len() {
+            return None;
+        }
+        let mut type_iter = subst_types.iter();
+        let mut impl_args_vec = Vec::new();
+        for param in &tcx.generics_of(imp).own_params {
+            match param.kind {
+                ty::GenericParamDefKind::Lifetime => {
+                    impl_args_vec.push(tcx.lifetimes.re_erased.into());
+                }
+                ty::GenericParamDefKind::Type { .. } => {
+                    impl_args_vec.push((*type_iter.next()?).into());
+                }
+                ty::GenericParamDefKind::Const { .. } => return None,
+            }
+        }
+        let impl_args = tcx.mk_args(&impl_args_vec);
+        let implementors = tcx.impl_item_implementor_ids(imp);
+        let &method = implementors.get(&operation.method)?;
+        let parent_count = tcx.generics_of(method).parent_count;
+        if parent_count != impl_args.len() {
+            return None;
+        }
+        let mut method_args_vec: Vec<_> = impl_args.iter().collect();
+        for param in &tcx.generics_of(method).own_params {
+            match param.kind {
+                ty::GenericParamDefKind::Lifetime => {
+                    method_args_vec.push(tcx.lifetimes.re_erased.into());
+                }
+                ty::GenericParamDefKind::Type { .. } => {
+                    let trait_param = tcx
+                        .generics_of(operation.method)
+                        .own_params
+                        .iter()
+                        .find(|candidate| candidate.index == param.index)?;
+                    let rendered =
+                        crate::types::type_param_name(trait_param.name, trait_param.index);
+                    let Some((_, fixed)) = operation
+                        .method_types
+                        .iter()
+                        .find(|(key, _)| *key == rendered)
+                    else {
+                        return None;
+                    };
+                    if fixed.has_non_region_param() {
+                        return None;
+                    }
+                    method_args_vec.push((*fixed).into());
+                }
+                ty::GenericParamDefKind::Const { .. } => return None,
+            }
+        }
+        let erased = tcx.erase_and_anonymize_regions(tcx.mk_args(&method_args_vec));
+        Some((method, erased))
     }
 
     // A concrete-instantiation witness is sound only when the exact impl
@@ -7225,6 +7281,7 @@ impl<'tcx> Program<'tcx> {
                                         )
                                     } else {
                                         !self.concrete_local_witness_supported(owner, actual)
+                                            && !self.instance_witness_supported(owner, actual)
                                     }
                                 })
                             }))
@@ -9634,7 +9691,43 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         // exactly those, once; methods that fail become TODOs and only
         // matter when an exercised operation actually needs them.
         let mut seeds = Vec::new();
+        let mut instance_seeds = Vec::new();
         for scanned in program.functions.values() {
+            // A concrete witness requirement needs the impl methods at the
+            // exact instantiation: nothing else seeds them when the chain
+            // dispatches through generic forwarders.
+            for &(tr, actual) in &scanned.concrete_witnesses {
+                if actual.has_non_region_param() {
+                    continue;
+                }
+                let Some(imp) = program.selected_parametric_impl(tr, actual) else {
+                    continue;
+                };
+                if imp.is_local() {
+                    continue;
+                }
+                for operation in program.exercised_operations(tr).values() {
+                    // Constants and projected operations have no method
+                    // body to seed, exactly like the witness row builder
+                    // refuses them.
+                    if operation.constant || operation.projection.is_some() {
+                        continue;
+                    }
+                    let Some((method, erased)) =
+                        program.instance_method_key(imp, actual, operation)
+                    else {
+                        continue;
+                    };
+                    let key = Key {
+                        id: method,
+                        args: Some(erased),
+                        array_views: 0,
+                    };
+                    if !program.functions.contains_key(&key) && !instance_seeds.contains(&key) {
+                        instance_seeds.push(key);
+                    }
+                }
+            }
             for &(tr, arg) in &scanned.solver_witnesses {
                 let Some(imp) = program.selected_parametric_impl(tr, arg) else {
                     continue;
@@ -9658,7 +9751,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 }
             }
         }
-        for key in seeds {
+        for key in seeds.into_iter().chain(instance_seeds) {
             // External methods have no entry in the local name registry;
             // derive the same receiver_method stem the registry uses.
             let stem = if let Some(registered) = program.types.names.get(&key.id) {
@@ -11949,20 +12042,25 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     let Some(imp) = program.selected_parametric_impl(id, actual) else {
                         continue;
                     };
-                    if !actual.has_non_region_param() {
-                        // A concrete instantiation forwards to the rendered
-                        // instances: the row is keyed by the exact type so
-                        // distinct instantiations never share a method.
-                        if !emitted_impls.insert((imp, Some(actual))) {
-                            continue;
-                        }
-                        if let Some(definition) = program.instance_witness_definition(
+                    // A concrete instantiation prefers the instance row,
+                    // which forwards to the rendered instances; when no
+                    // instance row is available the parametric forwarding
+                    // remains the fallback exactly like validation accepts.
+                    // The two never coexist for the same impl: Blood impls
+                    // cannot overlap, so a parametric row is only ever
+                    // emitted when no concrete row of the same impl is.
+                    if !actual.has_non_region_param()
+                        && emitted_impls.insert((imp, Some(actual)))
+                        && let Some(definition) = program.instance_witness_definition(
                             id, imp, actual, &name, &associated, &operations,
-                        ) {
-                            if !definitions.contains(&definition) {
-                                definitions.push(definition);
-                            }
+                        )
+                    {
+                        if !definitions.contains(&definition) {
+                            definitions.push(definition);
                         }
+                        continue;
+                    }
+                    if emitted_impls.iter().any(|&(other, key)| other == imp && key.is_some()) {
                         continue;
                     }
                     if !emitted_impls.insert((imp, None)) {

@@ -40,14 +40,19 @@ class InstanceWitness(unittest.TestCase):
     def test_full_visit_chain_and_oracle(self):
         with tempfile.TemporaryDirectory() as tmp:
             data, out = self.translate(Path(tmp))
-            for name in ["probe", "probe_generic", "probe_full"]:
+            for name in ["probe", "probe_generic", "probe_full", "probe_full2"]:
                 probe = next((f for f in data["functions"] if f["name"] == name), None)
                 self.assertIsNotNone(probe, name)
                 self.assertIsNone(probe.get("todo"), f"{name}: {probe.get('todo')}")
             port = (out / "port.blood").read_text()
-            # The witness row is keyed by the exact concrete instantiation.
+            # The witness row is keyed by the exact concrete instantiation,
+            # and distinct error types yield distinct non-overlapping rows.
             self.assertIn(
                 "impl BaTrait_serde_Deserializer<NumError> for Ext_serde__de__value__I128Deserializer<NumError>",
+                port,
+            )
+            self.assertIn(
+                "impl BaTrait_serde_Deserializer<NumError2> for Ext_serde__de__value__I128Deserializer<NumError2>",
                 port,
             )
             check = subprocess.run(
@@ -63,12 +68,18 @@ class InstanceWitness(unittest.TestCase):
             )
             self.assertEqual(build.returncode, 0, build.stderr.decode()[:200])
             cases = []
+            cases2 = []
             for line in build.stdout.decode().strip().splitlines():
-                x, y = line.split()
-                cases.append((int(x), int(y)))
+                parts = line.split()
+                if parts[0] == "two":
+                    cases2.append((int(parts[1]), int(parts[2])))
+                else:
+                    cases.append((int(parts[0]), int(parts[1])))
             self.assertEqual(len(cases), 10)
+            self.assertEqual(len(cases2), 10)
             test = out / "oracle_test.blood"
             lines = "\n".join(f"    assert probe_full({x}u32) == {y}u32" for x, y in cases)
+            lines += "\n" + "\n".join(f"    assert probe_full2({x}u32) == {y}u32" for x, y in cases2)
             test.write_text("namespace baport\n\n" + f'test "oracle" {{\n{lines}\n}}\n')
             run = subprocess.run(
                 ["blood", "test", "--engine", "native", "--json", "--db", str(out / "dbt"), str(test)],
