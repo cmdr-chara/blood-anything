@@ -221,6 +221,81 @@ pub fn probe(x: u32) -> u32 { x }
 """)
         self.assertIsNotNone(todos.get("obj_get_mut"))
 
+    def test_negative_guarded_arm(self):
+        """A guarded match arm can run arbitrary effects and change which arm
+        fires, so the whole loan shape is rejected."""
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+
+pub fn obj_get_mut<'a>(v: &'a mut Val, key: &str) -> Option<&'a mut Val> {
+    match v {
+        Val::Obj(map) if key.len() > 0 => map.get_mut(key),
+        _ => None,
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        self.assertIsNotNone(todos.get("obj_get_mut"))
+
+    def test_negative_handwritten_drop(self):
+        """Copying the owner out and reconstructing it drops temporary copies
+        at points Rust never observes; any handwritten Drop in the owner tree
+        makes that observable, so the owner is rejected."""
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+impl Drop for Val {
+    fn drop(&mut self) {}
+}
+
+pub fn obj_get_mut<'a>(v: &'a mut Val, key: &str) -> Option<&'a mut Val> {
+    match v {
+        Val::Obj(map) => map.get_mut(key),
+        _ => None,
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        self.assertIsNotNone(todos.get("obj_get_mut"))
+
+    def test_negative_owner_overlap(self):
+        """Reading the owner inside the arm would observe the copy-out state,
+        not the real owner; the consumption is rejected."""
+        source = """
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+
+pub fn obj_get_mut<'a>(v: &'a mut Val, key: &str) -> Option<&'a mut Val> {
+    match v {
+        Val::Obj(map) => map.get_mut(key),
+        _ => None,
+    }
+}
+
+pub fn probe(x: u32) -> u32 {
+    let mut map = BTreeMap::new();
+    map.insert("k".to_string(), Val::N(1));
+    let mut v = Val::Obj(map);
+    let leaked = match obj_get_mut(&mut v, "k") {
+        Some(found) => {
+            *found = Val::N(x % 9);
+            match &v { Val::N(n) => *n, _ => 0 }
+        }
+        None => 0,
+    };
+    leaked
+}
+"""
+        self.source.write_text(source)
+        outcome = subprocess.run([*CLI, self.source, self.port, "--verify"], capture_output=True)
+        self.assertNotEqual(outcome.returncode, 0)
+
     def test_negative_computed_key(self):
         """A key computed in place cannot be repeated at the caller."""
         todos = self.verify("""
