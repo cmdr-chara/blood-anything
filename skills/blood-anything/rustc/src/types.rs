@@ -827,15 +827,7 @@ pub fn unique_blanket_trait(tcx: TyCtxt<'_>, tr: DefId) -> bool {
 }
 
 pub fn unique_blanket_dispatch(tcx: TyCtxt<'_>, tr: DefId, method: DefId) -> bool {
-    let mut impls = tcx.all_impls(tr);
-    let Some(imp) = impls.next() else {
-        return false;
-    };
-    if impls.next().is_some() {
-        return false;
-    }
-    let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
-    if !matches!(self_ty.kind(), ty::Param(_)) {
+    if !unique_blanket_trait(tcx, tr) {
         return false;
     }
     // A single blanket over a bare parameter makes the coherence overlap
@@ -845,6 +837,9 @@ pub fn unique_blanket_dispatch(tcx: TyCtxt<'_>, tr: DefId, method: DefId) -> boo
     // blanket leaves the method to the trait. When it does, rustc resolution
     // on any covered receiver necessarily selects the trait default body:
     // there is no other candidate in the graph.
+    let Some(imp) = tcx.all_impls(tr).next() else {
+        return false;
+    };
     !tcx.impl_item_implementor_ids(imp).contains_key(&method)
 }
 
