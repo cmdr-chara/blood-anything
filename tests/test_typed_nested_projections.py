@@ -374,6 +374,64 @@ fn main() {
 """
 
 
+RECEIVER = r"""
+pub trait Width { fn width(&self) -> u32; }
+impl Width for u32 {
+    fn width(&self) -> u32 { *self + 7 }
+}
+pub struct Buffer<T> { pub data: Vec<T>, pub cols: u32 }
+impl<T> Width for Buffer<T> {
+    fn width(&self) -> u32 { self.cols + 7 }
+}
+impl<T> Width for &Buffer<T> {
+    fn width(&self) -> u32 { self.cols + 91 }
+}
+pub fn read_width<S: Width + ?Sized>(source: &S) -> u32 {
+    source.width()
+}
+impl<T> Buffer<T> {
+    pub fn change(&mut self, next: u32) -> u32 {
+        let old = read_width(self);
+        self.cols = next;
+        old + read_width(self)
+    }
+    pub fn by_reference(&self) -> u32 { read_width(&self) }
+}
+pub fn call(data: Vec<u8>, cols: u32) -> u32 {
+    let mut buffer = Buffer { data, cols };
+    let answer = buffer.change(6);
+    answer + buffer.cols
+}
+pub fn indirect(cols: u32) -> u32 { call(vec![3, 5], cols) }
+pub fn call_ref(data: Vec<u8>, cols: u32) -> u32 {
+    let buffer = Buffer { data, cols };
+    buffer.by_reference()
+}
+"""
+
+RECEIVER_ORACLE = r"""
+fn main() {
+    println!("namespace baport");
+    for cols in [0, 6, 12345] {
+        let mut buffer = Buffer { data: vec![3u8, 5], cols };
+        assert_ne!(read_width(&buffer), call_ref(buffer.data.clone(), cols));
+        println!("test \"shared receiver {cols}\" {{");
+        println!("    let b = Buffer<u8> {{ data: [3, 5], cols: {cols} }}");
+        println!("    assert read_width<u32>({cols}) == {}", read_width(&cols));
+        println!("    assert Buffer_T__width<u8>(b) == {}", buffer.width());
+        println!("    assert _Buffer_T__width<u8>(b) == {}", buffer.by_reference());
+        println!("    assert Buffer_T__width__u8(b) == {}", buffer.width());
+        println!("    assert read_width__Buffer_u8_(b) == {}", read_width(&buffer));
+        println!("    assert Buffer_T__change__u8(mut b, 6) == {}", buffer.change(6));
+        println!("    assert b.cols == {} && b.data == [3u8, 5u8]", buffer.cols);
+        println!("    assert call(move [3u8, 5u8], {cols}) == {}", call(buffer.data, cols));
+        println!("    assert indirect({cols}) == {}", indirect(cols));
+        println!("}}");
+    }
+}
+"""
+
+
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class NestedProjections(unittest.TestCase):
     def translate(self, source):
@@ -439,22 +497,35 @@ where I::Target: Edit {
 """)
         self.assertEqual([f["name"] for f in report["functions"] if f["todo"]], ["write"])
 
-    def check_native(self, rust, oracle, count):
+    def test_shared_receiver_keeps_reference_impl_distinct(self):
+        self.check_native(RECEIVER, RECEIVER_ORACLE, 3, blocked={
+            "Buffer_T__change", "Buffer_T__by_reference", "call_ref",
+        })
+
+    def check_native(self, rust, oracle, count, blocked=()):
         report = self.translate(rust)
-        self.assertEqual(report["blocked"], 0, report["functions"])
+        self.assertCountEqual([f["name"] for f in report["functions"] if f["todo"]], blocked)
         source = self.root / "oracle.rs"
         source.write_text(rust + oracle)
         exe = self.root / "oracle"
         subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024",
                         source, "-o", exe], check=True)
         (self.port / "oracle_test.blood").write_bytes(subprocess.check_output([exe]))
+        check = subprocess.run(
+            ["blood", "check", "--json", "--all-errors", "--db", self.root / "check.db"],
+            cwd=self.port, capture_output=True, text=True,
+        )
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertTrue(json.loads(check.stdout)["ok"])
+        self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
         result = subprocess.run(
-            ["blood", "test", "--engine", "native"], cwd=self.port, text=True,
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=self.port, text=True,
             env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"), capture_output=True,
         )
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
-        self.assertIn(f"executed={count} passed={count} failed=0 skipped=0 refused=0", output)
+        self.assertIn(f"picked={count} executed={count} passed={count} failed=0 skipped=0 refused=0", output)
 
     def test_colliding_associated_names(self):
         report = self.translate(SOURCE + r"""

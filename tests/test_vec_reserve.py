@@ -46,7 +46,21 @@ pub fn evaluation_order() -> u64 {
     let mut trace = 0u64;
     { trace = trace * 10 + 1; vec![3u8] }.reserve({ trace = trace * 10 + 2; 4 });
     { trace = trace * 10 + 3; vec![5u8] }.reserve_exact({ trace = trace * 10 + 4; 6 });
+    { trace = trace * 10 + 5; vec![7u8] }.shrink_to_fit();
+    let mut buffers = vec![vec![8u8], vec![9u8]];
+    buffers[{ trace = trace * 10 + 6; 1 }].shrink_to_fit();
     trace
+}
+
+pub fn compact<T>(items: &mut Vec<T>, keep: usize) {
+    items.truncate(keep);
+    items.shrink_to_fit();
+}
+
+pub fn compact_bytes(keep: usize) -> Vec<u8> {
+    let mut bytes = vec![9u8, 4, 7, 8];
+    compact(&mut bytes, keep);
+    bytes
 }
 
 pub fn zst(amount: usize) -> usize {
@@ -92,6 +106,11 @@ pub fn length_overflow() {
     result.push(());
     result.reserve_exact(usize::MAX)
 }
+
+pub fn index_overflow() {
+    let mut buffers = vec![vec![1u8]];
+    buffers[1].shrink_to_fit()
+}
 '''
 
 NEGATIVE = r'''
@@ -113,12 +132,17 @@ pub fn recursive_generic<T>(slot: &mut Vec<Node<T>>, additional: usize) {
 pub fn custom_allocator(slot: &mut Vec<u8, std::alloc::System>, additional: usize) {
     slot.reserve_exact(additional);
 }
+
+pub fn custom_shrink(slot: &mut Vec<u8, std::alloc::System>) {
+    slot.shrink_to_fit();
+}
 '''
 
 ORACLE_MAIN = r'''
 fn main() {
     for len in [0usize, 1, 2, 17, 128] {
         println!("perm {len} {:?}", permutation(len));
+        println!("compact {len} {:?}", compact_bytes(len));
         let mut count = 7u64;
         let got = reserve_effects(len, &mut count);
         println!("effect {len} {} {}", got.0, got.1);
@@ -141,6 +165,7 @@ TRAP_MAIN = r'''
 fn main() {
     println!("byte {}", std::panic::catch_unwind(byte_overflow).is_err());
     println!("length {}", std::panic::catch_unwind(length_overflow).is_err());
+    println!("index {}", std::panic::catch_unwind(index_overflow).is_err());
 }
 '''
 
@@ -185,7 +210,7 @@ class VecReserve(unittest.TestCase):
             )
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
             rows = subprocess.check_output([binary], text=True).splitlines()
-            self.assertEqual(len(rows), 18)
+            self.assertEqual(len(rows), 23)
 
             port = root / "port"
             translated = subprocess.run([*CLI, source, port], capture_output=True, text=True)
@@ -209,6 +234,15 @@ class VecReserve(unittest.TestCase):
                 elif parts[0] == "perm":
                     length = int(parts[1])
                     lines.append(f"    assert permutation({length}u64) == {vec_text(parts[2])}")
+                elif parts[0] == "compact":
+                    length = int(parts[1])
+                    expected = vec_text(parts[2], "u8")
+                    for suffix, target in [("generic", "compact<u8>"), ("spec", "compact__u8")]:
+                        value = f"bytes_{suffix}_{length}"
+                        lines.append(f"    let {value}: Vec<u8> = [9u8, 4u8, 7u8, 8u8]")
+                        lines.append(f"    {target}(mut {value}, {length}u64)")
+                        lines.append(f"    assert {value} == {expected}")
+                    lines.append(f"    assert compact_bytes({length}u64) == {expected}")
                 elif parts[0] == "effect":
                     length = int(parts[1])
                     expected_len, expected_count = parts[2].split()
@@ -289,7 +323,7 @@ class VecReserve(unittest.TestCase):
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
             oracle = subprocess.run([binary], capture_output=True, text=True)
             self.assertEqual(oracle.returncode, 0, oracle.stdout + oracle.stderr)
-            self.assertEqual(oracle.stdout.splitlines(), ["byte true", "length true"])
+            self.assertEqual(oracle.stdout.splitlines(), ["byte true", "length true", "index true"])
 
             port = root / "port"
             translated = subprocess.run([*CLI, source, port], capture_output=True, text=True)
@@ -298,7 +332,7 @@ class VecReserve(unittest.TestCase):
             for item in report["functions"]:
                 self.assertIsNone(item["todo"], item["rust"])
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
-            for name in ("byte", "length"):
+            for name in ("byte", "length", "index"):
                 test_file = port / f"{name}_test.blood"
                 test_file.write_text(f'namespace baport\ntest "{name} trap" {{ {name}_overflow() }}\n')
                 check = blood_run(
@@ -331,3 +365,4 @@ class VecReserve(unittest.TestCase):
             self.assertEqual(items["capacity_is_not_translated"]["todo"], "method std::vec::Vec::<T, A>::capacity")
             self.assertEqual(items["recursive_generic"]["todo"], "vector element layout")
             self.assertIsNotNone(items["custom_allocator"]["todo"])
+            self.assertIsNotNone(items["custom_shrink"]["todo"])

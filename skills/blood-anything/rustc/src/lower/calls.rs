@@ -2258,6 +2258,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 match ty.kind() {
                     ty::Ref(_, inner, hir::Mutability::Not) => scalar(*inner),
+                    // A shared argument may forward the concrete receiver
+                    // to a generic helper. Resolve its local trait methods
+                    // on that same receiver, without expanding the set of
+                    // receiver types through recursive substitutions.
+                    ty::Adt(def, params) if def.did().is_local() && def.is_struct()
+                        && !params.is_empty() && !ty.has_non_region_param()
+                        && self.key.args.is_some()
+                        && self.tcx.opt_associated_item(self.id).is_some_and(|item| item.is_method()) =>
+                    {
+                        normalized_signature(self.tcx, self.key).is_ok_and(|sig| {
+                            sig.inputs().first().is_some_and(|input| input.peel_refs() == ty)
+                        })
+                            && normalized_signature(self.tcx, Key::original(target)).is_ok_and(|sig| {
+                                sig.inputs().iter().any(|input| matches!(input.kind(),
+                                    ty::Ref(_, inner, hir::Mutability::Not)
+                                        if inner.is_param(param)))
+                            })
+                            && self.trait_bound_proven(owner, ty)
+                    }
                     ty::Adt(def, params) if !def.did().is_local() && def.is_struct() => {
                         !params.is_empty()
                             && params.iter().all(|p| p.as_type().is_some_and(scalar))
@@ -16452,13 +16471,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         // attempting allocation. Keep the same evaluation order as the string
         // reserve lowering: receiver, saved length, then additional once.
         if is(sym::Vec)
-            && matches!(name, "reserve" | "reserve_exact")
+            && matches!(name, "reserve" | "reserve_exact" | "shrink_to_fit")
             && adt.is_some_and(|def| def.krate == id.krate)
             && tcx.trait_of_assoc(id).is_none()
-            && let [additional] = args
             && let ty::Adt(_, params) = ty.kind()
             && self.program.types.global_allocator(params)
         {
+            let mut lines = Vec::new();
+            let place = self.vector_edit_place(receiver, &mut lines)?;
+            // Shrinking preserves length and all elements. Receiver effects
+            // and index checks still run even when capacity is unobservable.
+            if name == "shrink_to_fit" {
+                lines.push("()".into());
+                return Ok(block(&lines));
+            }
+            let [additional] = args else {
+                return Err("vector reserve argument".into());
+            };
             let element = params.type_at(0);
             let env = ty::TypingEnv::post_analysis(tcx, self.id);
             let Ok(layout) = tcx.layout_of(env.as_query_input(element)) else {
@@ -16467,8 +16496,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             let usize_max = u64::MAX >> (64 - tcx.data_layout.pointer_size().bits());
             let size = layout.size.bytes();
             let max_len = if size == 0 { usize_max } else { (usize_max / 2) / size };
-            let mut lines = Vec::new();
-            let place = self.vector_edit_place(receiver, &mut lines)?;
             let len = self.unique_local(format!(
                 "baVecReserveLen{}",
                 additional.hir_id.local_id.as_u32()
