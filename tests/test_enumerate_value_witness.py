@@ -222,5 +222,52 @@ class EnumerateValueWitnessTest(unittest.TestCase):
         self.assertEqual(entry(data, "drive")["todo"], "concrete trait witness")
 
 
+
+PARAM_FORWARDING = """
+pub struct Seq { pub pos: u32 }
+impl Iterator for Seq {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.pos < 3 { self.pos += 1; Some(self.pos * 10) } else { None }
+    }
+}
+pub fn consume<I: Iterator>(mut it: I) -> (Option<I::Item>, Option<I::Item>) {
+    (it.next(), it.next())
+}
+pub fn drive_generic<I: Iterator>(it: I) -> (Option<(usize, I::Item)>, Option<(usize, I::Item)>) {
+    consume(it.enumerate())
+}
+pub fn drive() -> u64 {
+    let (a, b) = drive_generic(Seq { pos: 0 });
+    let mut acc = 0u64;
+    for item in [a, b] {
+        if let Some((i, x)) = item {
+            acc = acc * 1000 + i as u64 * 100 + x as u64;
+        }
+    }
+    acc
+}
+"""
+
+
+class EnumerateParamForwardingTest(unittest.TestCase):
+    def test_generic_body_called_directly(self):
+        if not installed():
+            self.skipTest("requires blood")
+        data, out = translate(PARAM_FORWARDING)
+        self.assertIsNone(entry(data, "drive_generic")["todo"])
+        test = out / "fwd_test.blood"
+        test.write_text(
+            'test "param forwarding" {\n    assert baport.drive() == 10120u64\n}\n'
+        )
+        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+        env["PATH"] = "/home/ubuntu/.local/ba-tools-023:" + env.get("PATH", "")
+        result = subprocess.run(
+            ["blood", "--db", str(out / "blooddb"), "test", "--engine", "native", "fwd_test.blood"],
+            cwd=out, env=env, capture_output=True, text=True,
+        )
+        self.assertIn("passed=1", result.stdout + result.stderr, result.stdout + result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
