@@ -8163,14 +8163,45 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         .entry(tr.def_id)
                         .or_default()
                         .push(id);
-                    if tr.def_id.is_local()
-                        && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty())
-                    {
-                        types.implementations.entry(tr.def_id).or_default().push(id);
-                    }
+                }
+                // The dispatch enum enumerates the implementors rustc
+                // sees in this closed-world compilation. The trait may
+                // live in a dependency: coherence still guarantees every
+                // implementor is visible here, and the completion pass
+                // below adds the ones defined outside this crate.
+                if tr.args.types().count() == 1
+                    && !tr.self_ty().has_non_region_param()
+                    && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty())
+                {
+                    types.implementations.entry(tr.def_id).or_default().push(id);
                 }
             }
             _ => (),
+        }
+    }
+    // Implementors of a non-local trait can live in any dependency, which
+    // the per-item scan never visits. The closed world is this crate plus
+    // its dependencies, so `all_impls` enumerates every implementor rustc
+    // will ever resolve here; concrete ones complete the dispatch enum.
+    // Anything parametric or non-representable simply never packages: the
+    // coercion stays blocked rather than dispatching wrong.
+    let external_traits: Vec<DefId> = types
+        .implementations
+        .keys()
+        .copied()
+        .filter(|tr| !tr.is_local())
+        .collect();
+    for tr in external_traits {
+        for imp in tcx.all_impls(tr) {
+            let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+            if matches!(self_ty.kind(), ty::Adt(_, args) if args.is_empty())
+                && !self_ty.has_non_region_param()
+            {
+                let rows = types.implementations.entry(tr).or_default();
+                if !rows.contains(&imp) {
+                    rows.push(imp);
+                }
+            }
         }
     }
     types.collect_global_objects(&body_owners);

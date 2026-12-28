@@ -4,8 +4,9 @@
 variants are the concrete implementors rustc proves. The enum owns its
 payload while the coercion only borrowed the source, so the packaging
 copies the contents when that is exact: byte-wise reads for Copy types,
-`.clone()` for non-Copy contents without interior mutability (Freeze)
-whose Clone rustc proves. Everything else stays blocked or refused.
+`.clone()` only for non-Copy contents without interior mutability,
+without drop glue and with a derived (structural) Clone. Handwritten
+Clone implementations are user behavior and stay blocked. Everything else stays blocked or refused.
 
 Pinned behaviors:
 
@@ -92,6 +93,37 @@ pub fn use_noclone() -> u32 {
 }
 """
 
+NEGATIVE_EFFECTS = """pub trait ExpectC {
+    fn what(&self) -> u32;
+}
+pub struct EvilClone { pub x: u32 }
+impl Clone for EvilClone {
+    fn clone(&self) -> Self { EvilClone { x: self.x + 100 } }
+}
+impl ExpectC for EvilClone {
+    fn what(&self) -> u32 { self.x }
+}
+#[derive(Clone)]
+pub struct Dropper { pub x: u32 }
+impl Drop for Dropper {
+    fn drop(&mut self) { println!("drop"); }
+}
+impl ExpectC for Dropper {
+    fn what(&self) -> u32 { self.x }
+}
+fn inner_c(exp: &dyn ExpectC) -> u32 {
+    exp.what() + 1
+}
+pub fn use_evil() -> u32 {
+    let e = EvilClone { x: 5 };
+    inner_c(&e) + e.x
+}
+pub fn use_dropper() -> u32 {
+    let d = Dropper { x: 5 };
+    inner_c(&d) + d.x
+}
+"""
+
 
 def crate_toml(name):
     return f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n'
@@ -161,6 +193,19 @@ class DynStaticDispatch(unittest.TestCase):
             output = run.stdout + run.stderr
             self.assertIn("passed=1", output)
             self.assertIn("failed=0", output)
+
+
+    def test_effectful_clone_and_drop_stay_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            port = self.translate(root, "dneg2", NEGATIVE_EFFECTS)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["rust"]: item for item in report["functions"]}
+            # A handwritten Clone can change the value, so packaging it
+            # would not reproduce the borrowed contents; a Drop makes the
+            # extra copy observable. Both callers stay blocked.
+            self.assertIsNotNone(functions["use_evil"]["todo"])
+            self.assertIsNotNone(functions["use_dropper"]["todo"])
 
     def test_non_clone_borrow_stays_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

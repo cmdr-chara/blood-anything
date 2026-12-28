@@ -2321,6 +2321,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err(format!("missing dispatch variant for {receiver} in {name}"));
         }
         let concrete = self.ty(receiver)?;
+        // Same 128-byte identifier limit as the enum declaration: a variant
+        // too long to name is never emitted, so packaging it would dangle.
+        if concrete.len() + 2 > 128 {
+            return Err(format!("missing dispatch variant for {receiver} in {name}"));
+        }
         // The enum payload owns its contents while the coercion only
         // borrowed the source. Moving out of a still-live borrow is not
         // representable, but copying it is exact when the contents cannot
@@ -2328,13 +2333,31 @@ impl<'tcx> Lower<'_, 'tcx> {
         // proven Clone. Copy types are read out by Blood directly.
         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
         let copy = self.tcx.type_is_copy_modulo_regions(env, receiver);
+        // A handwritten Clone is user behavior: it can change the value or
+        // perform effects, and a Drop implementation makes the extra copy
+        // observable. The copy is exact only for a derived Clone of data
+        // without drop glue and without interior mutability, where cloning
+        // is a structural reproduction of the contents.
+        let structural_clone = |receiver: Ty<'tcx>| {
+            let Some(clone) = self.tcx.lang_items().clone_trait() else {
+                return false;
+            };
+            let erased = self.tcx.erase_and_anonymize_regions(receiver);
+            self.tcx.all_impls(clone).any(|imp| {
+                self.tcx.is_automatically_derived(imp)
+                    && self.tcx.erase_and_anonymize_regions(
+                        self.tcx
+                            .impl_trait_ref(imp)
+                            .instantiate_identity()
+                            .skip_normalization()
+                            .self_ty(),
+                    ) == erased
+            })
+        };
         let cloneable = !copy
             && receiver.is_freeze(self.tcx, env)
-            && self
-                .tcx
-                .lang_items()
-                .clone_trait()
-                .is_some_and(|clone| self.trait_bound_proven(clone, receiver));
+            && !receiver.needs_drop(self.tcx, env)
+            && structural_clone(receiver);
         let value = if cloneable {
             format!("({value}).clone()")
         } else {

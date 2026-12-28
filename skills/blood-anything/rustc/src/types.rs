@@ -3619,7 +3619,9 @@ impl<'tcx> Types<'tcx> {
 
     pub fn declaration(&self, id: DefId) -> Code {
         let tcx = self.tcx;
-        let name = if id.is_local() {
+        // Dispatch enums must use the same registered name every consumer
+        // sees, including for traits defined in a dependency.
+        let name = if id.is_local() || self.implementations.contains_key(&id) {
             self.name(id)?
         } else {
             self.external_name(id)
@@ -3642,6 +3644,11 @@ impl<'tcx> Types<'tcx> {
             // Two implementors collapsing onto the same Blood type instead
             // make the dispatch ambiguous: the witness is a todo.
             variants.retain(|(ty, _)| ty != "()");
+            // Blood identifiers are limited to 128 bytes. Dependency type
+            // paths can encode far longer names; those implementors simply
+            // never package, and the packaging site must reject them with
+            // the same rule so emission and declaration agree exactly.
+            variants.retain(|(ty, _)| ty.len() + 2 <= 128);
             let mut seen = std::collections::HashSet::new();
             if !variants.iter().all(|(ty, _)| seen.insert(ty.clone())) {
                 return Err(format!("colliding witness implementors for {name}"));
