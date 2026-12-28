@@ -50,9 +50,17 @@ impl<'tcx> Visitor<'tcx> for Scan<'_, '_, 'tcx> {
             E::Path(ref path) if let Res::Local(key) = lower.check.qpath_res(path, expr.hir_id) => {
                 let node = lower.check.expr_ty(expr).peel_refs();
                 if lower.reads_rebindable_ref(expr)
-                    && (lower.program.types.tree(node).is_some() || lower.binary_node(node))
+                    && (lower.program.types.tree(node).is_some()
+                        || lower.binary_node(node)
+                        || lower.branch_node(node).is_some())
                 {
                     self.uses.cursors.entry(key).or_default().push(expr);
+                }
+                if node.is_box()
+                    && lower.branch_cursor(key).is_some()
+                    && !lower.branch_payload_use(expr)
+                {
+                    self.uses.unsupported = true;
                 }
                 if !matches!(lower.tcx.hir_parent_iter(expr.hir_id).next(),
                     Some((_, hir::Node::Expr(parent))) if matches!(parent.kind, E::Field(..)))
@@ -90,6 +98,113 @@ impl<'tcx> Visitor<'tcx> for Scan<'_, '_, 'tcx> {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    fn branch_node(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let boxed = self.program.types.option_payload(ty)?;
+        let ty::Adt(_, args) = boxed.kind() else {
+            return None;
+        };
+        let node = boxed.boxed_ty()?;
+        // The cursor's snapshot proof checks the item after generic bounds
+        // are known. Checking cloneable_data here would lose generic cursors.
+        (self.binary_node(node) && self.program.types.global_allocator(args)).then_some(node)
+    }
+
+    // A payload bound by Some on a rebindable shared branch belongs to
+    // that cursor. Its address and any references into it must stay private.
+    fn branch_cursor(&self, payload: hir::HirId) -> Option<hir::HirId> {
+        let mut parents = self.tcx.hir_parent_iter(payload);
+        let (_, hir::Node::Pat(_)) = parents.next()? else {
+            return None;
+        };
+        let (_, hir::Node::Expr(condition)) = parents.next()? else {
+            return None;
+        };
+        let E::Let(binding) = condition.kind else {
+            return None;
+        };
+        if self.some_binding(binding.pat) != Some(payload)
+            || !self.reads_rebindable_ref(binding.init)
+        {
+            return None;
+        }
+        self.branch_node(self.check.expr_ty(binding.init).peel_refs())?;
+        self.expr_local(binding.init)
+    }
+
+    fn branch_payload_use(&self, expr: &Expr<'tcx>) -> bool {
+        let mut parents = self.tcx.hir_parent_iter(expr.hir_id);
+        let Some((_, hir::Node::Expr(field))) = parents.next() else {
+            return false;
+        };
+        let E::Field(_, name) = field.kind else {
+            return false;
+        };
+        let Some((_, hir::Node::Expr(borrow))) = parents.next() else {
+            return false;
+        };
+        if !matches!(
+            borrow.kind,
+            E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, _)
+        ) {
+            return false;
+        }
+        if self
+            .program
+            .types
+            .binary_edge(self.check.expr_ty_adjusted(expr), name.name)
+            .is_some()
+        {
+            // The edge visitor checks the borrow and its destination.
+            return true;
+        }
+        // The snapshot proof limits generic items to scalar witnesses.
+        let Some((_, hir::Node::Expr(call))) = parents.next() else {
+            return false;
+        };
+        matches!(call.kind, E::MethodCall(_, _, [arg], _) if arg.hir_id == borrow.hir_id)
+            && self
+                .check
+                .type_dependent_def_id(call.hir_id)
+                .is_some_and(|method| {
+                    self.tcx.item_name(method).as_str() == "cmp"
+                        && self
+                            .tcx
+                            .trait_of_assoc(method)
+                            .is_some_and(|id| self.tcx.is_diagnostic_item(rustc_span::sym::Ord, id))
+                })
+    }
+
+    fn branch_cursor_edge(
+        &self,
+        base: &Expr<'tcx>,
+        field: rustc_span::Symbol,
+    ) -> Option<hir::HirId> {
+        self.program
+            .types
+            .binary_edge(self.check.expr_ty_adjusted(base), field)?;
+        self.branch_cursor(self.expr_local(base)?)
+    }
+
+    fn branch_destination(&self, borrow: &Expr<'tcx>) -> Option<hir::HirId> {
+        let mut parents = self.tcx.hir_parent_iter(borrow.hir_id);
+        let (_, hir::Node::Arm(arm)) = parents.next()? else {
+            return None;
+        };
+        let (_, hir::Node::Expr(choice)) = parents.next()? else {
+            return None;
+        };
+        let (_, hir::Node::Expr(assign)) = parents.next()? else {
+            return None;
+        };
+        if arm.body.hir_id == borrow.hir_id
+            && let E::Assign(place, rhs, _) = assign.kind
+            && rhs.hir_id == choice.hir_id
+        {
+            return self.expr_local(place);
+        }
+        None
+    }
+
     fn binary_node(&self, node: Ty<'tcx>) -> bool {
         node.ty_adt_def()
             .is_some_and(|def| self.program.types.binary_trees.contains_key(&def.did()))
@@ -181,7 +296,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(edge) = self.unwrapped_child(expr) else {
             return Ok(None);
         };
-        self.require_tree_snapshot(self.check.expr_ty_adjusted(expr).peel_refs())?;
+        self.require_tree_snapshot(self.check.expr_ty_adjusted(expr).peel_refs(), false)?;
         let child = self.expr(edge)?;
         Ok(Some(format!(
             "(match move {child} {{ .Some(boxed) => boxed, .None => {{ assert false }} }})"
@@ -221,7 +336,34 @@ impl<'tcx> Lower<'_, 'tcx> {
                         })
             }
             E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, _) => {
-                let Some((_, hir::Node::Expr(call))) = parents.next() else {
+                if let Some(cursor) = self.branch_destination(parent) {
+                    return matches!(edge.kind, E::Field(_, name) if self.branch_cursor_edge(base, name.name) == Some(cursor));
+                }
+                // An accessor returning a shared edge selected from an immutable
+                // parameter uses the same owned snapshot as a single field read.
+                let context = parents.next();
+                if let Some((_, hir::Node::Arm(arm))) = context {
+                    let Some((_, hir::Node::Expr(choice))) = parents.next() else {
+                        return false;
+                    };
+                    let Some(local) = self.id.as_local() else {
+                        return false;
+                    };
+                    let body = self.tcx.hir_body_owned_by(local);
+                    return arm.body.hir_id == parent.hir_id
+                        && self.fixed_local(base)
+                        && self.check.expr_ty(base).peel_refs()
+                            == self.check.expr_ty_adjusted(base)
+                        && matches!(body.value.kind, E::Block(block, _) if block.expr.is_some_and(|e| e.hir_id == choice.hir_id))
+                        && matches!(
+                            self.check.expr_ty(base).kind(),
+                            ty::Ref(_, _, hir::Mutability::Not)
+                        )
+                        && self
+                            .expr_local(base)
+                            .is_some_and(|id| self.origins.contains_key(&id));
+                }
+                let Some((_, hir::Node::Expr(call))) = context else {
                     return false;
                 };
                 matches!(call.kind, E::Call(fun, _) if matches!(self.check.expr_ty(fun).kind(), ty::FnDef(id, _) if id.is_local()))
@@ -238,6 +380,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some((_, hir::Node::Expr(parent))) = parents.next() else {
             return false;
         };
+        if self
+            .branch_node(self.check.expr_ty(expr).peel_refs())
+            .is_some()
+        {
+            return match parent.kind {
+                E::Let(local) => self.some_binding(local.pat).is_some(),
+                E::Assign(lhs, ..) => lhs.hir_id == expr.hir_id,
+                _ => false,
+            };
+        }
         match parent.kind {
             E::Assign(x, ..) => x.hir_id == expr.hir_id,
             E::MethodCall(_, receiver, [], _)
@@ -329,7 +481,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("recursive cursor lender".into());
         }
-        self.require_tree_snapshot(node)?;
+        let branch = self.branch_node(node);
+        self.require_tree_snapshot(branch.unwrap_or(node), branch.is_some())?;
         let value = self.expr(place)?;
         Ok(format!("({value}).clone()"))
     }
@@ -350,12 +503,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(())
     }
 
-    fn require_tree_snapshot(&mut self, node: Ty<'tcx>) -> Result<(), String> {
+    fn require_tree_snapshot(&mut self, node: Ty<'tcx>, branch: bool) -> Result<(), String> {
         let ty::Adt(_, args) = node.kind() else {
             return Err("recursive cursor type".into());
         };
         let item = args.type_at(0);
-        if !self
+        if branch && matches!(item.kind(), ty::Param(_)) {
+            let copy = self.tcx.lang_items().copy_trait().ok_or("Copy trait")?;
+            self.propagated_refs
+                .borrow_mut()
+                .push(ty::TraitRef::new(self.tcx, copy, [item]));
+        } else if !self
             .tcx
             .type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(self.tcx, self.id), item)
         {
@@ -421,6 +579,31 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     pub(super) fn advance_tree_cursor(&mut self, key: hir::HirId, next: &'tcx Expr<'tcx>) -> Code {
+        if self
+            .branch_node(self.check.expr_ty_adjusted(next).peel_refs())
+            .is_some()
+        {
+            let E::Match(_, arms, MatchSource::Normal) = next.kind else {
+                return Err("recursive branch choice".into());
+            };
+            for arm in arms {
+                if self.check.expr_ty(arm.body).is_never() {
+                    continue;
+                }
+                let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, edge) = arm.body.kind
+                else {
+                    return Err("recursive branch source".into());
+                };
+                let E::Field(base, name) = edge.kind else {
+                    return Err("recursive branch field".into());
+                };
+                if self.branch_cursor_edge(base, name.name) != Some(key) {
+                    return Err("recursive branch origin".into());
+                }
+            }
+            let rhs = self.expr(next)?;
+            return Ok(format!("{} = {rhs}", self.local_name(key)));
+        }
         if self.binary_node(self.check.expr_ty_adjusted(next).peel_refs()) {
             let value = self.binary_step(key, next)?;
             return Ok(format!("{} = {value}", self.local_name(key)));
@@ -619,7 +802,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         for (key, reads) in uses.cursors {
             if !uses.captured.contains(&key)
                 && matches!(self.tcx.hir_parent_iter(key).next(), Some((_, hir::Node::LetStmt(local))) if local.init.is_some())
-                && reads.iter().all(|expr| self.tree_cursor_use(expr))
+                && reads.iter().all(|expr| {
+                    if let hir::Node::Expr(parent) =
+                        self.tcx.hir_node(self.tcx.parent_hir_id(expr.hir_id))
+                        && let E::Let(local) = parent.kind
+                        && self
+                            .some_binding(local.pat)
+                            .is_some_and(|id| uses.captured.contains(&id))
+                    {
+                        return false;
+                    }
+                    self.tree_cursor_use(expr)
+                })
             {
                 self.tree_cursors.insert(key);
             }

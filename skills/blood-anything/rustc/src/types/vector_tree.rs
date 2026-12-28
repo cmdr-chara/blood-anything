@@ -24,7 +24,8 @@ pub(crate) struct BinaryTree {
 
 enum BinaryPayload {
     Leading(Symbol),
-    Trailing {
+    Pair {
+        leading: bool,
         value: Symbol,
         metadata: Symbol,
         scalar: String,
@@ -74,6 +75,24 @@ impl<'tcx> Types<'tcx> {
             {
                 ([left, right], BinaryPayload::Leading(value.name))
             }
+            [value, metadata, left, right]
+                if self.private_tree_node(def)
+                    && matches!(field_type(value).kind(), ty::Param(_)) =>
+            {
+                let scalar = field_type(metadata);
+                if !(scalar.is_integral() || scalar.is_bool() || scalar.is_char()) {
+                    return None;
+                }
+                (
+                    [left, right],
+                    BinaryPayload::Pair {
+                        leading: true,
+                        value: value.name,
+                        metadata: metadata.name,
+                        scalar: self.blood(scalar).ok()?,
+                    },
+                )
+            }
             [left, right, value, metadata] => {
                 let ty::Adt(option, args) = field_type(value).kind() else {
                     return None;
@@ -87,7 +106,8 @@ impl<'tcx> Types<'tcx> {
                 }
                 (
                     [left, right],
-                    BinaryPayload::Trailing {
+                    BinaryPayload::Pair {
+                        leading: false,
                         value: value.name,
                         metadata: metadata.name,
                         scalar: self.blood(scalar).ok()?,
@@ -168,7 +188,18 @@ impl BinaryTree {
     pub fn storage(&self, element: &str) -> String {
         match &self.payload {
             BinaryPayload::Leading(_) => format!("Vec<({element}, u64)>"),
-            BinaryPayload::Trailing { scalar, .. } => {
+            BinaryPayload::Pair {
+                scalar,
+                leading: true,
+                ..
+            } => {
+                format!("Vec<(({element}, {scalar}), u64)>")
+            }
+            BinaryPayload::Pair {
+                scalar,
+                leading: false,
+                ..
+            } => {
                 format!("Vec<((Option<{element}>, {scalar}), u64)>")
             }
         }
@@ -198,16 +229,29 @@ impl BinaryTree {
                     format!("{value}: first.0"),
                 )
             }
-            BinaryPayload::Trailing {
-                value, metadata, ..
+            BinaryPayload::Pair {
+                value,
+                metadata,
+                leading,
+                ..
             } => {
                 let value = ident(value);
                 let metadata = ident(metadata);
-                (
-                    format!("{append}\n        rows.push(((node.{value}, node.{metadata}), size))"),
-                    format!("{pop}\n    rows.reverse()"),
-                    format!("{value}: first.0.0, {metadata}: first.0.1"),
-                )
+                let push = format!("rows.push(((node.{value}, node.{metadata}), size))");
+                let init = format!("{value}: first.0.0, {metadata}: first.0.1");
+                if *leading {
+                    (
+                        format!("{push}\n        {append}"),
+                        format!("rows.reverse()\n    {pop}"),
+                        init,
+                    )
+                } else {
+                    (
+                        format!("{append}\n        {push}"),
+                        format!("{pop}\n    rows.reverse()"),
+                        init,
+                    )
+                }
             }
         };
         let branch = format!("Option<std.Box<{name}<BaItem>>>");

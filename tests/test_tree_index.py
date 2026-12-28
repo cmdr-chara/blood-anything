@@ -74,8 +74,7 @@ class TreeIndex(unittest.TestCase):
             self.assertIn("assertion_failed", output)
         else:
             self.assertEqual(native.returncode, 0, output)
-            self.assertIn("executed=1 passed=1 failed=0", output)
-            self.assertIn("refused=0", output)
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", output)
 
     def test_ordered_index_matches_rust(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -289,6 +288,131 @@ test "each descent leaves the root and both children available" {
     assert tree.top.children[1][0].0 == [8u32]
 }
 """)
+            self.check_and_native(root, port, test)
+
+    def test_shared_branch_cursor_matches_rust(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "lookup.rs"
+            source.write_text("""
+use std::cmp::Ordering;
+
+struct Node<T> {
+    key: T,
+    id: usize,
+    before: Option<Box<Node<T>>>,
+    after: Option<Box<Node<T>>>,
+}
+
+pub struct Index<T> {
+    top: Option<Box<Node<T>>>,
+}
+
+pub fn lookup<T: Ord>(index: &Index<T>, value: &T) -> bool {
+    let mut cursor = &index.top;
+    while let Some(node) = cursor {
+        cursor = match value.cmp(&node.key) {
+            Ordering::Equal => return true,
+            Ordering::Less => &node.before,
+            Ordering::Greater => &node.after,
+        }
+    }
+    false
+}
+pub fn inner(t: &Index<i32>, x: i32) -> bool { lookup(t, &x) }
+pub fn outer(t: &Index<i32>, x: i32) -> bool { inner(t, x) }
+
+pub fn other(tree: &Index<i32>, second: &Index<i32>) -> bool {
+    let mut cursor = &tree.top;
+    if let Some(node) = cursor {
+        cursor = match 1.cmp(&node.key) {
+            Ordering::Equal => return true,
+            _ => &second.top,
+        };
+    }
+    if let Some(node) = cursor { return 2.cmp(&node.key) == Ordering::Equal; }
+    false
+}
+pub fn borrow_key(index: &Index<i32>) -> Option<&i32> {
+    let mut cursor = &index.top;
+    while let Some(node) = cursor {
+        cursor = match 1.cmp(&node.key) {
+            Ordering::Equal => return Some(&node.key),
+            _ => &node.before,
+        };
+    }
+    None
+}
+pub fn mutate(index: &mut Index<i32>) {
+    let mut cursor = &mut index.top;
+    while let Some(node) = cursor {
+        node.id += 1;
+        cursor = &mut node.after;
+    }
+}
+pub fn alias(index: &Index<i32>) -> bool {
+    let mut cursor = &index.top;
+    let old = cursor;
+    while let Some(node) = cursor {
+        cursor = match 1.cmp(&node.key) {
+            Ordering::Equal => return true,
+            _ => &node.before,
+        };
+    }
+    old.is_some()
+}
+pub fn capture(index: &Index<i32>) -> bool {
+    let mut cursor = &index.top;
+    while let Some(node) = cursor {
+        let f = || 2.cmp(&node.key);
+        cursor = match f() {
+            Ordering::Equal => return true,
+            _ => &node.before,
+        };
+    }
+    false
+}
+pub fn noncopy(index: &Index<String>, x: &String) -> bool { lookup(index, x) }
+""")
+            port = root / "port"
+            self.translate(source, port)
+            report = json.loads((port / "translation.json").read_text())
+            blocked = {f["name"] for f in report["functions"] if f["todo"]}
+            self.assertEqual(blocked, {"other", "borrow_key", "mutate", "alias", "capture", "noncopy"})
+            self.assertIn("lookup__i32", {i["name"] for i in report["instances"] if not i["todo"]})
+
+            source.write_text(source.read_text() + """
+fn main() {
+    let leaf = |key, id| Some(Box::new(Node { key, id, before: None, after: None }));
+    let tree = Index { top: Some(Box::new(Node {
+        key: 4, id: 0,
+        before: Some(Box::new(Node { key: 1, id: 2, before: None, after: leaf(3, 5) })),
+        after: leaf(8, 9),
+    })) };
+    for key in -1..10 {
+        println!("{} {}", key, outer(&tree, key));
+    }
+}
+""")
+            oracle = root / "oracle"
+            subprocess.run(["rustc", f"+{TOOLCHAIN}", source, "-o", oracle], check=True)
+            lines = ["""namespace baport
+test "search leaves both subtrees and metadata intact" {
+    let rows: Vec<((i32, u64), u64)> = [
+        ((4i32, 0u64), 2u64), ((1i32, 2u64), 0u64),
+        ((3i32, 5u64), 0u64), ((8i32, 9u64), 0u64)
+    ]
+    let saved = rows.clone()
+    let tree = Index<i32> { top: baOpenBranch<i32>(mut rows) }
+    let empty = Index<i32> { top: .None }
+    assert !lookup<i32>(empty, 0)"""]
+            for line in subprocess.check_output([oracle], text=True).splitlines():
+                key, found = line.split()
+                for function in ("lookup<i32>", "lookup__i32", "inner", "outer"):
+                    lines.append(f"    assert {function}(tree, {key}i32) == {found}")
+            lines.extend(["    assert baPackBranch<i32>(move tree.top) == saved", "}"])
+            test = port / "lookup_test.blood"
+            test.write_text("\n".join(lines) + "\n")
             self.check_and_native(root, port, test)
 
     def test_real_prufer_encode(self):
