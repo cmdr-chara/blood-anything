@@ -672,21 +672,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
             && inner.is_str()
         {
-            let mir::ConstValue::Slice { alloc_id, meta } = value else {
-                return Err(format!("mir indirect string {ty}"));
-            };
-            let GlobalAlloc::Memory(memory) = self.tcx().global_alloc(alloc_id) else {
-                return Err(format!("mir shared string {ty}"));
-            };
-            let bytes = memory
-                .inner()
-                .get_bytes_strip_provenance(
-                    &self.tcx(),
-                    alloc_range(Size::ZERO, Size::from_bytes(meta)),
-                )
-                .map_err(|_| format!("mir unreadable string {ty}"))?;
-            let text = std::str::from_utf8(bytes).map_err(|_| "mir invalid UTF-8")?;
-            return Ok(self.value(super::string_literal(text)?, ty));
+            return Ok(self.value(self.lower.text_literal(value)?, ty));
         }
         if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
             && let ty::Array(element, count) = inner.kind()

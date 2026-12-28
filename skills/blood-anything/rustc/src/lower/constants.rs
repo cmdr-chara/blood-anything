@@ -609,7 +609,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok((provenance.alloc_id(), start, len))
     }
 
-    fn text_literal(&self, value: ConstValue) -> Code {
+    pub(super) fn text_literal(&self, value: ConstValue) -> Code {
         let (id, start, len) = self.constant_slice(value)?;
         if len == 0 {
             return string_literal("");
