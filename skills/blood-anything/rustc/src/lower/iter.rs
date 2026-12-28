@@ -6107,11 +6107,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         if self.program.types.scan_capture_types(recv_ty).is_none() {
             return Ok(None);
         }
+        // next takes &mut self, so a method receiver shows the mutable
+        // auto-borrow. An already-owned machine value (e.g. the receiver of
+        // a consuming collect) is just as exclusive: mutation in place is
+        // the same state advance.
         if !matches!(
             self.check.expr_ty_adjusted(recv).kind(),
             ty::Ref(_, _, hir::Mutability::Mut)
         ) {
-            return Ok(None);
+            let owned = crate::types::reveal_local_iterators_deep(
+                self.tcx,
+                self.check.expr_ty_adjusted(recv).peel_refs(),
+                0,
+            );
+            if self.program.types.scan_parts(owned).is_none() {
+                return Ok(None);
+            }
         }
         let closure_hir = self.tcx.local_def_id_to_hir_id(closure_local);
         let node = self.tcx.hir_node(closure_hir);
@@ -11064,6 +11075,84 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && crate::types::std_iter_adaptor(self.tcx, iterator_ty).is_none()
         {
             return Ok(None);
+        }
+        // A scan machine collects by repeated static pulls: the closure runs
+        // once per produced item in order, exactly like the lazy terminal,
+        // and exhaustion stops without further closure work. The machine is
+        // already a materialized value, so no laziness is lost.
+        // A scan machine is a fully materialized value: even when the
+        // receiver syntactically sits under a trailing adapter shape, its
+        // pulls already include every step, so no separate mapper applies.
+        if self.program.types.scan_parts(iterator_ty).is_some()
+            && self.program.types.blood(iterator_ty).is_ok()
+        {
+            let ty::Adt(out_def, out_args) = self.check.expr_ty(e).kind() else {
+                return Ok(None);
+            };
+            if !self.tcx.is_diagnostic_item(sym::Vec, out_def.did())
+                || !self.program.types.global_allocator(out_args)
+            {
+                return Ok(None);
+            }
+            let suffix = e.hir_id.local_id.as_u32();
+            let iterator = self.unique_local(format!("baScanCollectIter{suffix}"));
+            let next_name = self.unique_local(format!("baScanCollectNext{suffix}"));
+            let item = self.unique_local(format!("baScanCollectItem{suffix}"));
+            let acc = self.unique_local(format!("baScanCollectAcc{suffix}"));
+            let output_type = self.ty(self.check.expr_ty(e))?;
+            let iterator_type = self.ty(iterator_ty)?;
+            let mut value = self.direct_value(source)?;
+            if matches!(source.kind, E::Path(_) | E::Field(..))
+                && !self.program.types.is_copy(raw_receiver_ty)
+            {
+                value = format!("move {value}");
+            }
+            // scan_terminal resolves the receiver place through the local
+            // bindings; reseed the source local to the owned machine first.
+            if let E::Path(ref path) = source.kind
+                && let Res::Local(key) = self.check.qpath_res(path, source.hir_id)
+            {
+                self.bindings.insert(key, iterator.clone());
+            }
+            let next_id = self.tcx.lang_items().get(crate::LangItem::IteratorNext);
+            let pull_result = match next_id {
+                Some(next_id) => self.scan_terminal(source, "next", &[], Some(next_id)),
+                None => Ok(None),
+            };
+            let pull = pull_result?;
+            let Some(pull) = pull else {
+                return Ok(None);
+            };
+            let yield_ty = {
+                let ty::Adt(_, scan_args) = iterator_ty.kind() else {
+                    return Ok(None);
+                };
+                let ty::Closure(_, parts) = *scan_args.type_at(2).kind() else {
+                    return Ok(None);
+                };
+                let out = parts.as_closure().sig().skip_binder().output();
+                let ty::Adt(_, option_args) = out.kind() else {
+                    return Ok(None);
+                };
+                option_args.type_at(0)
+            };
+            if yield_ty != out_args.type_at(0) {
+                return Ok(None);
+            }
+            let item_type = self.ty(yield_ty)?;
+            let mut prelude = vec![
+                format!("let {iterator}: {iterator_type} = {value}"),
+                format!("let {acc}: {output_type} = []"),
+            ];
+            prelude.push(format!(
+                "while true {}",
+                block(&[
+                    format!("let {next_name}: Option<{item_type}> = {pull}"),
+                    format!("match {next_name} {{ .Some({item}) => {{ {acc}.push({item}) }}, .None => break }}"),
+                ])
+            ));
+            prelude.push(acc);
+            return Ok(Some(block(&prelude)));
         }
         if !self.inert_machine_iterator(iterator_ty, 0) {
             return Ok(None);

@@ -72,6 +72,18 @@ pub fn ema_partial() -> f64 {
     }
     total
 }
+
+pub fn ema_collect() -> f64 {
+    let prices = vec![2.0f64, 5.0, 3.0, 8.2, 6.0, 9.0, 10.0];
+    let mut total = 0.0;
+    if let Ok(it) = exponential_moving_average(prices.into_iter(), 3) {
+        let collected: Vec<f64> = it.collect();
+        for x in collected {
+            total += x;
+        }
+    }
+    total
+}
 """
 
 ORACLE_MAIN = (
@@ -80,6 +92,7 @@ ORACLE_MAIN = (
 fn main() {
     println!("{}", ema_caller().to_bits());
     println!("{}", ema_error_path().to_bits());
+    println!("{}", ema_collect().to_bits());
 }
 """
 )
@@ -106,7 +119,7 @@ def oracle():
 
 class EmaChain(unittest.TestCase):
     def test_ema_real_chain(self):
-        chain, error_path = oracle()
+        chain, error_path, collect_total = oracle()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "src").mkdir()
@@ -122,7 +135,7 @@ class EmaChain(unittest.TestCase):
             )
             data = json.loads((target / "translation.json").read_text())
             blocked = {f["rust"]: f["todo"] for f in data["functions"] if f["todo"]}
-            for wanted in ["ema_caller", "ema_error_path"]:
+            for wanted in ["ema_caller", "ema_error_path", "ema_collect"]:
                 self.assertNotIn(wanted, blocked, blocked.get(wanted))
             self.assertIn("exponential_moving_average", blocked)
             instances = data.get("instances", [])
@@ -136,6 +149,8 @@ class EmaChain(unittest.TestCase):
                 f"    assert r == {chain}f64 }}\n"
                 'test "ema error path" { let r: f64 = ema_error_path()\n'
                 f"    assert r == {error_path}f64 }}\n"
+                'test "ema collect" { let r: f64 = ema_collect()\n'
+                f"    assert r == {collect_total}f64 }}\n"
             )
             out = subprocess.run(
                 ["blood", "test", "--engine", "native", "--db", str(root / "db"),
@@ -144,7 +159,7 @@ class EmaChain(unittest.TestCase):
                 env={"PATH": "/tmp/blood-tools:/usr/bin:/bin",
                      "BLOOD_NO_VERDICT_CACHE": "1"},
             )
-            self.assertIn("executed=2 passed=2 failed=0 skipped=0 refused=0", out.stdout + out.stderr)
+            self.assertIn("executed=3 passed=3 failed=0 skipped=0 refused=0", out.stdout + out.stderr)
 
 
 if __name__ == "__main__":
