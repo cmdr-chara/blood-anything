@@ -781,6 +781,121 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    // External MIR-only bodies have no HIR at all. The state is the empty
+    // positional one: no bindings, no HIR-keyed tables, and a Checked that
+    // rejects every HIR query explicitly while keeping type instantiation
+    // on the real method's typing environment.
+    pub fn external_mir(program: &'a Program<'tcx>, key: Key<'tcx>) -> Self {
+        let id = key.id;
+        let tcx = program.types.tcx;
+        let mut local_names = LocalNames::default();
+        for (param, _) in &program.functions[&key].params {
+            local_names
+                .used
+                .insert(param.trim_start_matches("r#").into());
+        }
+        Self {
+            program,
+            tcx,
+            id,
+            key,
+            check: Checked {
+                raw: None,
+                tcx,
+                args: key.args,
+                env_id: id,
+            },
+            effects: program.functions[&key].effects.clone(),
+            bindings: HashMap::new(),
+            expr_substitutions: HashMap::new(),
+            chain_uses: HashSet::new(),
+            decimal_buffers: HashSet::new(),
+            local_names: RefCell::new(local_names),
+            origins: HashMap::new(),
+            owned_arrays: HashMap::new(),
+            slice_owners: HashSet::new(),
+            aliases: HashMap::new(),
+            local_closures: HashMap::new(),
+            local_fn_closures: HashSet::new(),
+            default_reductions: HashSet::new(),
+            byte_buffer_casts: HashMap::new(),
+            byte_cursors: HashMap::new(),
+            byte_const_sources: HashMap::new(),
+            raw_byte_slices: HashMap::new(),
+            chunk_starts: HashMap::new(),
+            chunk_origins: HashMap::new(),
+            lazy_iterators: HashMap::new(),
+            chars_snapshots: HashSet::new(),
+            char_cursors: HashMap::new(),
+            text_splits: HashSet::new(),
+            pipeline_positions: HashMap::new(),
+            owned_move_items: HashSet::new(),
+            hash_reduce: 0,
+            sealed_positions: HashMap::new(),
+            array_chunks: HashMap::new(),
+            mutable_array_chunks: HashMap::new(),
+            mutable_slice_chunks: HashMap::new(),
+            mutable_array_views: HashMap::new(),
+            mutable_tail_views: HashMap::new(),
+            mutable_range_aliases: HashMap::new(),
+            unit_view_locals: HashSet::new(),
+            suppress_deref_adjust_error: false,
+            text_views: HashSet::new(),
+            own_text_views: false,
+            writebacks: Vec::new(),
+            payload_stores: HashMap::new(),
+            loan_receivers: HashMap::new(),
+            temporary_loan_roots: HashMap::new(),
+            indexed_loan_arms: HashSet::new(),
+            wrapper_aliases: HashMap::new(),
+            loan_claimed: false,
+            suppress_box_copy: false,
+            calls: Vec::new(),
+            operations: Vec::new(),
+            visitor_operations: Vec::new(),
+            loan_forward: None,
+            concrete_witnesses: Vec::new(),
+            deferred_concrete_witnesses: std::cell::RefCell::new(Vec::new()),
+            request: None,
+            fatal: false,
+            storable: Default::default(),
+            component_ops: None,
+            component_calls: Default::default(),
+            owned_slice_bounds: Default::default(),
+            fused_iterator_params: RefCell::new(BTreeSet::new()),
+            iterator_methods: Vec::new(),
+            method_witnesses: Vec::new(),
+            propagated_refs: RefCell::new(Vec::new()),
+            propagation_edges: RefCell::new(Vec::new()),
+            propagation_key_edges: RefCell::new(Vec::new()),
+            state_methods: Default::default(),
+            loan_operations: Default::default(),
+            blocked: None,
+            prologues: Vec::new(),
+            pattern_guards: RefCell::new(Vec::new()),
+            or_pattern_depth: std::cell::Cell::new(0),
+            in_closure: false,
+            closure_output: None,
+            guard_effects: 0,
+            option_snapshot: false,
+            tail_option_closure: false,
+            closure_result_value: false,
+            loop_depth: 0,
+            loop_labels: HashMap::new(),
+            while_exit: None,
+            fmt_target: None,
+            fmt_lets: Default::default(),
+            fmt_debug_maps: Default::default(),
+            fmt_enum_constraints: Default::default(),
+            terminated_blocks: HashSet::new(),
+            result_exits: HashSet::new(),
+            raw_results: HashSet::new(),
+            std_results: HashSet::new(),
+            at_subject: RefCell::new(None),
+            at_prologues: RefCell::new(Vec::new()),
+        }
+    }
+
     fn ty(&self, ty: Ty<'tcx>) -> Code {
         if let ty::Param(param) = ty.kind()
             && self.program.functions[&self.key]
