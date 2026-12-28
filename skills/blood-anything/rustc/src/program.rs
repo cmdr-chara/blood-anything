@@ -6666,6 +6666,21 @@ impl<'tcx> Program<'tcx> {
             return fuse_iterator_implementation(tcx, &trait_name(tcx, owner), &fuse, &operations).is_some()
                 && self.concrete_local_witness_supported(owner, args.type_at(0));
         }
+        if tcx.lang_items().iterator_trait() == Some(owner)
+            && let Some(inner) = crate::types::enumerate_cursor_inner(tcx, actual)
+            && let ty::Adt(def, args) = actual.kind()
+        {
+            let operations: BTreeMap<String, Operation> = self.functions.values()
+                .filter(|f| f.todo.is_none())
+                .flat_map(|f| &f.operations)
+                .filter(|op| op.owner == owner)
+                .map(|op| (op.name.clone(), op.clone()))
+                .collect();
+            let enumerate = self.types.external_name(def.did());
+            let generatable = enumerate_iterator_implementation(tcx, &trait_name(tcx, owner), &enumerate, &operations).is_some();
+            let rec = self.concrete_local_witness_supported(owner, args.type_at(0));
+            return generatable && rec;
+        }
         if (tcx.is_diagnostic_item(rustc_span::sym::Borrow, owner)
             || tcx.is_diagnostic_item(rustc_span::sym::BorrowMut, owner))
             && let ty::Adt(def, args) = actual.kind()
@@ -6764,6 +6779,13 @@ impl<'tcx> Program<'tcx> {
             {
                 continue;
             }
+            if iterator_size_hint_trait_default(tcx, operation).is_some()
+                && !tcx
+                    .impl_item_implementor_ids(imp)
+                    .contains_key(&operation.method)
+            {
+                continue;
+            }
             let key = self.witness_key(operation, imp, implementor_ty);
             if !self
                 .functions
@@ -6815,7 +6837,9 @@ impl<'tcx> Program<'tcx> {
                                         let env = ty::TypingEnv::post_analysis(tcx, id.id);
                                         crate::lower::iterator_try_fold_overridden(
                                             self.types.tcx, env, owner, actual,
-                                        )
+                                        ) && !(crate::types::enumerate_cursor_inner(tcx, actual)
+                                            .is_some()
+                                            && self.concrete_local_witness_supported(owner, actual))
                                     } else {
                                         !self.concrete_local_witness_supported(owner, actual)
                                     }
@@ -7923,6 +7947,25 @@ fn synthesized_blanket_into_iterators<'tcx>(
     definitions
 }
 
+fn iterator_size_hint_trait_default(
+    tcx: TyCtxt<'_>,
+    operation: &Operation<'_>,
+) -> Option<String> {
+    if !tcx.is_lang_item(operation.owner, crate::LangItem::Iterator)
+        || tcx.item_name(operation.method).as_str() != "size_hint"
+    {
+        return None;
+    }
+    // The Rust trait default is exactly `(0, None)`: a conservative hint
+    // every non-overriding implementor shares.
+    Some(format!(
+        "{} {{
+    (0u64, Option<u64>.None)
+}}",
+        operation.declaration
+    ))
+}
+
 fn iterator_reduction_trait_default(
     tcx: TyCtxt<'_>,
     operation: &Operation<'_>,
@@ -8366,6 +8409,52 @@ pub(crate) fn fuse_reduction_loop(
     }}
     {outcome}"
     )
+}
+
+fn enumerate_iterator_implementation<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    name: &str,
+    enumerate: &str,
+    operations: &BTreeMap<String, Operation<'tcx>>,
+) -> Option<String> {
+    let mut methods = Vec::<String>::new();
+    for operation in operations.values() {
+        if iterator_reduction_trait_default(tcx, operation, operations).is_some()
+            || iterator_find_trait_default(tcx, operation, operations).is_some()
+        {
+            continue;
+        }
+        let method = match operation.name.as_str() {
+            "next" => format!(
+                "fn next(mut arg0: Self) -> Option<(u64, I_Item)> {{
+    let baEnumCur = move arg0.iter
+    let baEnumOut = {name}.next(mut baEnumCur)
+    arg0.iter = baEnumCur
+    match baEnumOut {{
+        .Some(baEnumItem) => {{
+            let baEnumIndex = arg0.count
+            arg0.count += 1u64
+            .Some((baEnumIndex, baEnumItem))
+        }}
+        .None => .None,
+    }}
+}}"
+            ),
+            "size_hint" => format!(
+                "fn size_hint(arg0: Self) -> (u64, Option<u64>) {{
+    {name}.size_hint(arg0.iter)
+}}"
+            ),
+            _ => return None,
+        };
+        methods.push(method);
+    }
+    Some(format!(
+        "impl<I_Item, I: {name}<I_Item>> {name}<(u64, I_Item)> for {enumerate}<I> {{
+    {}
+}}",
+        methods.join("\n    ")
+    ))
 }
 
 fn fuse_iterator_implementation<'tcx>(
@@ -10345,6 +10434,20 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 )
         })
         .map(|id| program.types.external_name(id));
+    let enumerate_type = program
+        .types
+        .external_definitions
+        .borrow()
+        .keys()
+        .copied()
+        .find(|id| {
+            matches!(tcx.crate_name(id.krate).as_str(), "core" | "std")
+                && matches!(
+                    tcx.def_path_str(*id).as_str(),
+                    "core::iter::Enumerate" | "std::iter::Enumerate"
+                )
+        })
+        .map(|id| program.types.external_name(id));
     for (name, (id, operations)) in traits {
         let associated = associated_types(tcx, id);
         let mut params: Vec<_> = tcx
@@ -10376,6 +10479,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             .map(|operation| {
                 iterator_reduction_trait_default(tcx, operation, &operations)
                     .or_else(|| iterator_find_trait_default(tcx, operation, &operations))
+                    .or_else(|| iterator_size_hint_trait_default(tcx, operation))
                     .unwrap_or_else(|| operation.declaration.clone())
             })
             .collect();
@@ -10738,6 +10842,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             && tcx.is_lang_item(id, crate::LangItem::Iterator)
             && let Some(fuse) = &fuse_type
             && let Some(implementation) = fuse_iterator_implementation(tcx, &name, fuse, &operations)
+        {
+            definitions.push(implementation);
+        }
+        if tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.is_lang_item(id, crate::LangItem::Iterator)
+            && let Some(enumerate) = &enumerate_type
+            && let Some(implementation) = enumerate_iterator_implementation(tcx, &name, enumerate, &operations)
         {
             definitions.push(implementation);
         }
@@ -11187,7 +11298,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     break;
                 }
                 if (iterator_reduction_trait_default(tcx, operation, &operations).is_some()
-                    || iterator_find_trait_default(tcx, operation, &operations).is_some())
+                    || iterator_find_trait_default(tcx, operation, &operations).is_some()
+                    || iterator_size_hint_trait_default(tcx, operation).is_some())
                     && !tcx
                         .impl_item_implementor_ids(imp)
                         .contains_key(&operation.method)
