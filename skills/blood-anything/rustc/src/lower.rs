@@ -9330,7 +9330,25 @@ let {pair} = {value}[{at}].clone()
                                 // Construct its Chars at the immediately following use.
                                 let text = self.direct_chars_receiver(init)
                                     .is_some_and(|recv| self.expr_local(recv).is_some());
-                                adapter || grouped || slice_cursor || text
+                                // The standard Rayon mutable-slice cursor is
+                                // likewise only a borrow of its owner. It is
+                                // valid to defer the effect-free constructor
+                                // to an immediately following first use; the
+                                // terminal itself proves the sequential-order
+                                // refinement before consuming this alias.
+                                let parallel_slice_cursor = name.as_str() == "par_iter_mut"
+                                    && matches!(self.check.expr_ty(init).kind(), ty::Adt(def, _)
+                                        if self.tcx.def_path_str(def.did()).as_str()
+                                            == "rayon::slice::IterMut")
+                                    && matches!(init.kind, E::MethodCall(_, recv, [], _) if {
+                                        let owner = self.check.expr_ty(recv).peel_refs();
+                                        owner.is_slice()
+                                            || owner.ty_adt_def().is_some_and(|def| {
+                                                self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                                            })
+                                            || self.deref_vec_field(owner, true).is_some()
+                                    });
+                                adapter || grouped || slice_cursor || parallel_slice_cursor || text
                             })
                         && match b.stmts.get(statement_index + 1).map(|next| next.kind) {
                             Some(StmtKind::Let(next)) => next.init,

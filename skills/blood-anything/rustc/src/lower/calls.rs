@@ -14108,6 +14108,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             let iter = self.expr(receiver)?;
             return Ok(format!("{output} {{ iter: {iter}, count: 0u64 }}"));
         }
+        if name == "for_each"
+            && tcx.trait_of_assoc(id).is_some_and(|tr| {
+                tcx.def_path_str(tr).as_str() == "rayon::iter::ParallelIterator"
+            })
+        {
+            if !self.frozen_parallel_callback(&args[0]) {
+                return Err("parallel for_each callback capture".into());
+            }
+            // External effects inside the unordered parallel iterations are
+            // not order-refinable. Element writes are represented in Blood's
+            // value semantics rather than in this effect set.
+            let effects = self.effects.needs.clone();
+            let result = self.reduce(e, receiver, name, args);
+            if result.is_ok() && self.effects.needs != effects {
+                return Err("parallel for_each callback effect".into());
+            }
+            return result;
+        }
         if let Some(tr) = dynamic(ty) {
             return self.dispatch(tr, id, &all, false);
         }

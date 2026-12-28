@@ -31,6 +31,8 @@ class ImageprocContrastStats(unittest.TestCase):
                 "kapur_level",
                 "match_histogram",
                 "match_histogram_mut",
+                "equalize_histogram",
+                "equalize_histogram_mut",
                 "percentile",
             ]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
@@ -47,10 +49,10 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
+imageproc = {{ path = {json.dumps(str(checkout))} }}
 ''')
             (root / "src/main.rs").write_text(r'''
-use imageproc::contrast::{kapur_level, match_histogram, otsu_level};
+use imageproc::contrast::{equalize_histogram, kapur_level, match_histogram, otsu_level};
 use imageproc::definitions::Image;
 use imageproc::image::Luma;
 use imageproc::stats::percentile;
@@ -79,6 +81,11 @@ fn main() {
     println!("    assert kapur_level(image) == {}u8", kapur_level(&image));
     for p in [0u8, 10, 50, 100] {
         println!("    assert percentile(image, {p}u8) == {}u8", percentile(&image, p));
+    }
+    let equalized = equalize_histogram(&image);
+    println!("    let equalized = equalize_histogram(image)");
+    for (index, value) in equalized.as_raw().iter().enumerate() {
+        println!("    assert equalized.data[{}] == {}u8", index, value);
     }
     let matched = match_histogram(&image, &target);
     println!("    let matched = match_histogram(image, target)");

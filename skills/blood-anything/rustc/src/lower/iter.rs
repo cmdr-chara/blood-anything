@@ -980,6 +980,79 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
+    // A parallel terminal is lowered to one valid forward scheduling. Keep
+    // that refinement confined to closures whose captured environment cannot
+    // mutate underneath the iterations: rustc's Freeze query rejects atomics,
+    // Cell/RefCell and other interior mutation through the captured data.
+    pub(super) fn frozen_parallel_callback(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        let expr = match expr.kind {
+            E::Path(ref path)
+                if let Res::Local(key) = self.check.qpath_res(path, expr.hir_id)
+                    && let Some(&local) = self.local_closures.get(&key) =>
+            {
+                local
+            }
+            _ => expr,
+        };
+        let E::Closure(closure) = expr.kind else {
+            return false;
+        };
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let captures_frozen = self
+            .tcx
+            .closure_captures(closure.def_id)
+            .iter()
+            .all(|capture| {
+                matches!(
+                    capture.info.capture_kind,
+                    ty::UpvarCapture::ByRef(ty::BorrowKind::Immutable)
+                        | ty::UpvarCapture::ByValue
+                ) && capture
+                    .place
+                    .base_ty
+                    .walk()
+                    .filter_map(|part| part.as_type())
+                    .all(|part| part.is_freeze(self.tcx, env))
+            });
+        if !captures_frozen {
+            return false;
+        }
+        struct Scan<'a, 'tcx> {
+            tcx: TyCtxt<'tcx>,
+            check: &'a TypeckResults<'tcx>,
+            env: ty::TypingEnv<'tcx>,
+            frozen: &'a mut bool,
+        }
+        impl<'a, 'tcx> Visitor<'tcx> for Scan<'a, 'tcx> {
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                if let E::Path(ref path) = expr.kind
+                    && let Res::Def(hir::def::DefKind::Static { .. }, key) =
+                        self.check.qpath_res(path, expr.hir_id)
+                {
+                    let static_ty = self.tcx.type_of(key).instantiate_identity();
+                    if static_ty
+                        .skip_normalization()
+                        .walk()
+                        .filter_map(|part| part.as_type())
+                        .any(|part| !part.is_freeze(self.tcx, self.env))
+                    {
+                        *self.frozen = false;
+                    }
+                }
+                intravisit::walk_expr(self, expr);
+            }
+        }
+        let mut frozen = true;
+        let mut scan = Scan {
+            tcx: self.tcx,
+            check: &self.check,
+            env,
+            frozen: &mut frozen,
+        };
+        scan.visit_expr(self.tcx.hir_body(closure.body).value);
+        frozen
+    }
+
     pub(super) fn closure(
         &mut self,
         expr: &'tcx Expr<'tcx>,
@@ -2605,6 +2678,36 @@ impl<'tcx> Lower<'_, 'tcx> {
                 steps.push(format!("let {pair} = ({source}[{item}], {source}[{item} + 1])"));
                 *item = pair;
                 return Ok((format!("0..{len}"), false));
+            }
+            // Rayon mutable slice iteration applies the callback to every
+            // element exactly once but does not specify an order. In the
+            // fragment Blood can represent, shared captures are frozen and
+            // each mutable element view is disjoint, so forward sequential
+            // order is one valid scheduling. The output type is significant:
+            // rustc has already resolved the blanket par_iter_mut method to
+            // the standard mutable-slice parallel iterator, never to a custom
+            // collection implementation.
+            if op.as_str() == "par_iter_mut"
+                && args.is_empty()
+                && matches!(self.check.expr_ty(x).kind(), ty::Adt(def, _)
+                    if self.tcx.def_path_str(def.did()).as_str() == "rayon::slice::IterMut")
+            {
+                if let E::Path(ref path) = recv.kind
+                    && self.fixed_local(recv)
+                    && let Some(field) = self.deref_vec_field(ty, true)
+                {
+                    let base = self.path(recv, path)?;
+                    return Ok((format!("mut {base}.{field}"), false));
+                }
+                if ty.is_slice()
+                    || ty.ty_adt_def().is_some_and(|def| {
+                        self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    })
+                {
+                    let source = self.collection(recv, before_args, setup)?;
+                    return Ok((format!("mut {source}"), false));
+                }
+                return Err("parallel mutable slice owner".into());
             }
             if op.as_str() == "cartesian_product"
                 && let [other] = args
