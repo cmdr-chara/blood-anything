@@ -8987,9 +8987,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 let instantiated = ty::EarlyBinder::bind(tcx, requirement)
                     .instantiate(tcx, args)
                     .skip_normalization();
-                // The scalar witness is selected on the actual Item, not
-                // the syntactic <ConcreteCursor as Iterator>::Item alias.
-                let instantiated = if matches!(kind, Witness::Method(name) if matches!(name.as_str(), "BaDisplayText" | "Ord")) {
+                // Resolve method arguments in the caller's environment. A
+                // nested associated type can reduce to a parameter there.
+                let instantiated = if matches!(kind, Witness::Method(_)) && instantiated.has_aliases() {
                     tcx.try_normalize_erasing_regions(
                         ty::TypingEnv::post_analysis(tcx, caller.id),
                         ty::Unnormalized::new_wip(instantiated),
@@ -9210,15 +9210,15 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     writable = false;
                 }
             }
-            // An iterator extension can refer to its inherited Item. The
-            // blanket impl is selected in Rust, but the extracted default
-            // still requires an explicit witness with that Item in Blood.
+            // An iterator extension can refer to its inherited Item. A
+            // projected receiver can also require a witness with its own
+            // associated type. Recover that argument in the caller.
             if let Witness::Trait(tr) = kind
                 && writable
-                && tr.is_local()
                 && tcx.generics_of(tr).count() == 1
                 && let [item] = associated_types(tcx, tr).as_slice()
-                && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, *item)
+                && ((tr.is_local() && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, *item))
+                    || (matches!(self_ty.kind(), ty::Alias(..)) && tcx.parent(*item) == tr))
             {
                 let projection = Ty::new_projection(tcx, ty::IsRigid::No, *item, [self_ty]);
                 if let Ok(ty) = tcx.try_normalize_erasing_regions(

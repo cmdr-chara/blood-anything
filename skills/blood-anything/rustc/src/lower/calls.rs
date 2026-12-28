@@ -2725,13 +2725,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             if let Some(arg) = arg
                 && arg.has_non_region_param()
-                && self.tcx.is_diagnostic_item(sym::IntoIterator, tr)
+                && (self.tcx.is_diagnostic_item(sym::IntoIterator, tr)
+                    || (matches!(arg.kind(), ty::Alias(_, alias) if alias.args.len() > 1)
+                        && projection_has_trait(self.tcx, arg, tr)
+                        && matches!(crate::types::associated_types(self.tcx, tr).as_slice(),
+                            [item] if self.tcx.parent(*item) == tr)))
                 && self.trait_bound_proven(tr, arg)
             {
-                // rustc proves the blanket Iterator -> IntoIterator impl
-                // inside the caller, but Blood has no blanket impls. Carry
-                // the witness requirement in the caller signature instead of
-                // silently dropping it.
+                // Neither blanket impls nor bounds on associated types of
+                // generic traits are implicit on Blood's synthetic parameters.
                 self.propagated_refs
                     .borrow_mut()
                     .push(ty::TraitRef::new(self.tcx, tr, [arg]));

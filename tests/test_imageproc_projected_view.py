@@ -20,11 +20,12 @@ use imageproc::{
         overlay_mut, replace, replace_mut,
     },
     drawing::{flood_fill, flood_fill_mut},
-    filter::{filter, gaussian_blur_f32, horizontal_filter, separable_filter, separable_filter_equal,
-             vertical_filter},
+    filter::{filter, filter_clamped, gaussian_blur_f32, horizontal_filter, separable_filter,
+             separable_filter_equal, vertical_filter},
     geometric_transformations::{rotate180, rotate180_mut, rotate270, rotate90, translate, Border},
     image::{GrayImage, ImageBuffer, Luma, Pixel, Rgb, RgbImage},
     kernel::Kernel,
+    map::WithChannel,
     seam_carving::{find_vertical_seam, remove_vertical_seam},
 };
 
@@ -40,7 +41,10 @@ fn emit<P: Pixel<Subpixel = u8>>(name: &str, img: &Image<P>) {
     );
 }
 
-fn check<P: Pixel<Subpixel = u8> + PartialEq>(img: &Image<P>, patch: &Image<P>, fill: P) {
+fn check<P>(img: &Image<P>, patch: &Image<P>, fill: P)
+where
+    P: Pixel<Subpixel = u8> + WithChannel<u8, Pixel = P> + PartialEq,
+{
     emit("input", img);
     let weights = [0.25f32, -0.5, 0.75, 1.0];
     let mut calls = 0u32;
@@ -50,6 +54,8 @@ fn check<P: Pixel<Subpixel = u8> + PartialEq>(img: &Image<P>, patch: &Image<P>, 
     });
     assert_eq!(calls as usize, img.as_raw().len());
     emit("filter", &filtered);
+    let clamped: Image<P> = filter_clamped::<P, f32, u8>(img, Kernel::new(&weights, 2, 2));
+    emit("filter_clamped", &clamped);
     emit("patch", patch);
     let (width, height) = img.dimensions();
     let (x, y) = (width / 2, height / 2);
@@ -156,6 +162,9 @@ def view_witness(pixel, channels):
         f"        data[start + {i}u64] = value.field0[{i}]" for i in range(channels)
     )
     return f"""
+impl BaTrait_map_WithChannel<u8, {pixel}> for {pixel} {{
+    fn pixel_CHANNEL_COUNT() -> u8 {{ {channels}u8 }}
+}}
 impl BaView_BaTrait_image_Pixel_from_slice_mut_BaTrait_image_Pixel_channels_mut<u8> for {pixel} {{
     fn reborrow(mut data: [u8], range: (u64, u64), tag: Option<Self>) -> (u64, u64) {{
         assert range.1 == range.0 + {channels}u64 && range.1 <= data.len()
@@ -239,14 +248,18 @@ def tests_from_rust(results):
                 extra += ", v"
         elif name == "gaussian_blur_f32":
             extra = ", 1.0f32"
-        elif name == "filter":
+        elif name in ("filter", "filter_clamped"):
             tests.extend([
                 "    let weights: Vec<f32> = [0.25f32, -0.5f32, 0.75f32, 1.0f32]",
                 "    let k = kernel__Kernel__a__K__new<f32>(weights, 2u32, 2u32)",
-                "    let calls = 0u32",
             ])
-            call = f"filter<u8, {pixel}, f32, u8, {pixel}>"
-            extra = """, move k, { v =>
+            if name == "filter_clamped":
+                call = f"filter_clamped<{pixel}, u8, {pixel}, f32, u8>"
+                extra = ", move k"
+            else:
+                tests.append("    let calls = 0u32")
+                call = f"filter<u8, {pixel}, f32, u8, {pixel}>"
+                extra = """, move k, { v =>
         calls = calls + 1u32
         BaTrait_definitions_Clamp.clamp_T<u8>(move (v + (calls % 19u32).to_f32()))
     }"""
@@ -304,7 +317,7 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
                 ["blood", "--db", root / "native.db", "test", "--engine", "native", "views.blood"],
                 cwd=port, env=env, text=True,
             )
-            self.assertIn("listed=0 picked=276 executed=276 passed=276 failed=0 skipped=0 refused=0", native)
+            self.assertIn("listed=0 picked=288 executed=288 passed=288 failed=0 skipped=0 refused=0", native)
 
             rust = subprocess.run(
                 ["cargo", "run", "--quiet", "--", "callback"], cwd=root, text=True, capture_output=True,
