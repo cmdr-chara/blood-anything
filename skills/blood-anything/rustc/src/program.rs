@@ -10,7 +10,7 @@ use hir::{
 };
 use rustc_abi::Size;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, TypeckResults};
-use rustc_span::kw;
+use rustc_span::{kw, sym};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod direct_result;
@@ -4906,6 +4906,9 @@ impl<'tcx> Function<'tcx> {
     // witness when every nested type is value data in the caller's generic
     // scope. References, raw pointers, closures and opaque types are not
     // witness ABI data; projections must already have a symbolic Blood name.
+    // ADT lifetime or const arguments can hide references or distinct layouts
+    // behind the same erased Blood type, so only representationally supported
+    // standard types may erase them.
     fn structural_trait_type_argument(&self, types: &Types<'tcx>, ty: ty::Ty<'tcx>) -> bool {
         match ty.kind() {
             ty::Bool
@@ -4921,9 +4924,21 @@ impl<'tcx> Function<'tcx> {
             ty::Tuple(fields) => fields
                 .iter()
                 .all(|field| self.structural_trait_type_argument(types, field)),
-            ty::Adt(_, args) => args
-                .types()
-                .all(|inner| self.structural_trait_type_argument(types, inner)),
+            ty::Adt(def, args) => {
+                // Cow has an explicit owned/borrowed Blood representation,
+                // so its lifetime is representation detail rather than an
+                // unmodeled field hidden behind type erasure. Other ADTs may
+                // hide references or const-generic layout behind arguments
+                // that Blood cannot encode.
+                let cow = types.tcx.is_diagnostic_item(sym::Cow, def.did());
+                (cow
+                    || args
+                        .iter()
+                        .all(|argument| matches!(argument.kind(), ty::GenericArgKind::Type(_))))
+                    && args
+                        .types()
+                        .all(|inner| self.structural_trait_type_argument(types, inner))
+            }
             ty::Alias(_, _) => self.blood_with_current_projections(types, ty).is_ok(),
             _ => false,
         }
@@ -5304,8 +5319,7 @@ impl<'tcx> Function<'tcx> {
                     .skip(1)
                     .any(|arg| match arg.as_type() {
                         Some(ty) => {
-                            ty.has_non_region_param()
-                                && !matches!(ty.kind(), ty::Param(_))
+                            !matches!(ty.kind(), ty::Param(_))
                                 && !iterator_item(ty)
                                 && self.projected_trait_argument(types, owner, ty).is_none()
                                 && !self.encodable_trait_type_argument(types, ty)

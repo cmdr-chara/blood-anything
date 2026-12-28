@@ -62,6 +62,24 @@ pub fn consume_borrowed_ignore<'a, T: 'a, I: Consume<Vec<&'a T>>>(input: I) {
 pub fn consume_raw_ignore<T, I: Consume<Vec<*const T>>>(input: I) {
     let _ = input.consume();
 }
+
+pub struct Hidden<'a> {
+    pub value: &'a u8,
+}
+
+pub fn consume_hidden_lifetime<'a, I: Consume<Vec<Hidden<'a>>>>(input: I) {
+    let _ = input.consume();
+}
+
+pub struct Fixed<const N: usize>(pub [u8; N]);
+
+pub fn consume_const_three<I: Consume<Vec<Fixed<3>>>>(input: I) {
+    let _ = input.consume();
+}
+
+pub fn consume_const_four<I: Consume<Vec<Fixed<4>>>>(input: I) {
+    let _ = input.consume();
+}
 '''
 
 MAIN_RS = r'''
@@ -138,6 +156,9 @@ edition = "2021"
                 self.assertIsNone(functions[name]["todo"], (name, functions[name]["todo"]))
             self.assertIsNotNone(functions["consume_borrowed_ignore"]["todo"])
             self.assertIsNotNone(functions["consume_raw_ignore"]["todo"])
+            self.assertIsNotNone(functions["consume_hidden_lifetime"]["todo"])
+            self.assertIsNotNone(functions["consume_const_three"]["todo"])
+            self.assertIsNotNone(functions["consume_const_four"]["todo"])
 
             blood = (port / "port.blood").read_text()
             self.assertIn("pub fn consume_into<T, I: BaTrait_std_convert_Into<Out<T>>>", blood)
