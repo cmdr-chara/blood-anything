@@ -1,6 +1,68 @@
 use super::*;
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // Only inspect an existing place. A RefCell with a writer or a saturated
+    // reader count formats a placeholder without touching its payload.
+    pub(super) fn fmt_debug_cell(
+        &mut self,
+        buf: &str,
+        arg: &'tcx Expr<'tcx>,
+        ty: Ty<'tcx>,
+        def: DefId,
+        inner: Ty<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let tcx = self.tcx;
+        let debug = tcx.get_diagnostic_item(sym::Debug).ok_or("no Debug")?;
+        let fmt = tcx.associated_items(debug).in_definition_order()
+            .find(|item| item.name().as_str() == "fmt").ok_or("no fmt")?;
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let E::Field(base, _) = arg.kind else {
+            return Err("expected direct cell field".into());
+        };
+        if self.expr_local(base).is_none()
+            || self.check.expr_adjustments(base).iter().any(|adj| {
+                matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_)))
+            })
+            || !ty::Instance::try_resolve(tcx, env, fmt.def_id, tcx.mk_args(&[ty.into()]))
+                .ok().flatten().is_some_and(|i| i.def_id().krate == debug.krate)
+        {
+            return Err("unproven cell Debug".into());
+        }
+        let value = self.expr(arg)?;
+        if tcx.is_diagnostic_item(sym::Cell, def) {
+            if !inner.is_primitive() || self.ty(ty)? != self.ty(inner)? {
+                return Err("unsupported Cell representation".into());
+            }
+            lines.push(format!("{buf}.push(\"Cell {{ value: \")"));
+            self.fmt_debug_push_typed(buf, inner, value, lines)?;
+        } else {
+            let field = |owner: Ty<'tcx>, name: &str| {
+                let ty::Adt(def, args) = *owner.kind() else { return None };
+                def.non_enum_variant().fields.iter().find(|f| f.name.as_str() == name)
+                    .map(|f| f.ty(tcx, args).skip_normalization())
+            };
+            let borrow = field(ty, "borrow").ok_or("missing RefCell borrow flag")?;
+            let cell = field(ty, "value").ok_or("missing RefCell value")?;
+            if tcx.data_layout.pointer_size().bits() != 64
+                || !matches!(*borrow.kind(), ty::Adt(def, args)
+                    if tcx.is_diagnostic_item(sym::Cell, def.did()) && args.type_at(0) == tcx.types.isize)
+                || !cell.ty_adt_def().is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::UnsafeCell))
+                || field(cell, "value") != Some(inner)
+            {
+                return Err("unsupported RefCell layout".into());
+            }
+            lines.push(format!("{buf}.push(\"RefCell {{ value: \")"));
+            lines.push(format!("if ({value}).borrow < 0i64 || ({value}).borrow == 9223372036854775807i64 {{"));
+            lines.push(format!("{buf}.push(\"<borrowed>\")"));
+            lines.push("} else {".into());
+            self.fmt_debug_push_typed(buf, inner, format!("({value}).value.value"), lines)?;
+            lines.push("}".into());
+        }
+        lines.push(format!("{buf}.push(\" }}\")"));
+        Ok(())
+    }
+
     // A bound such as Wrapper<I>: Debug can hide the implementation from
     // instance selection. Only the built-in derive makes every field read
     // through a shared reference with no user-defined builder operations.

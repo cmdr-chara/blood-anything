@@ -795,6 +795,78 @@ test "generic debug and concrete dispatch" {{
             )
             self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", output)
 
+    def test_cell_fields_observe_refcell_borrows_without_consuming_the_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            port = root / "port"
+            source = root / "lib.rs"
+            source.write_text(r'''
+use std::cell::{Cell, RefCell};
+#[derive(Debug)]
+pub struct State<T> { pub data: RefCell<T>, pub count: Cell<usize> }
+pub fn read<T: std::fmt::Debug>(s: &State<T>) -> String { format!("{s:?}") }
+pub fn direct(s: &State<i32>) -> String { read(s) }
+pub fn relay(s: &State<i32>) -> String { direct(s) }
+
+pub struct Temporary(pub i32);
+impl std::fmt::Debug for Temporary {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_tuple("Temporary").field(&RefCell::new(self.0)).finish()
+    }
+}
+''')
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            self.assertRegex(
+                (port / "port.blood").read_text(),
+                r"// TODO <Temporary as std::fmt::Debug>::fmt .*expected direct cell field",
+            )
+            runner = root / "main.rs"
+            runner.write_text(source.read_text() + r'''
+fn main() {
+    let s = State { data: RefCell::new(i32::MIN), count: Cell::new(usize::MAX) };
+    println!("{}", relay(&s));
+    {
+        let _reader = s.data.borrow();
+        println!("{}", relay(&s));
+    }
+    {
+        let mut writer = s.data.borrow_mut();
+        println!("{}", relay(&s));
+        *writer = 42;
+    }
+    println!("{}", relay(&s));
+}
+''')
+            subprocess.run(["rustc", runner, "-o", root / "runner"], check=True)
+            expected = subprocess.check_output([root / "runner"], text=True).splitlines()
+            self.assertEqual(len(expected), 4)
+            calls = ("State_T__fmt_debug<i32>", "State_T__fmt_debug__i32", "read<i32>",
+                     "read__i32", "direct", "relay")
+            lines = ['namespace baport', 'test "Debug observes the current borrow" {', '''
+    let s = State<i32> {
+        data: Ext_std__cell__RefCell<i32> {
+            borrow: 0i64,
+            value: Ext_std__cell__UnsafeCell<i32> { value: -2147483647i32 - 1i32 }
+        },
+        count: 18446744073709551615u64
+    }''']
+            for i, flag in enumerate((0, 1, -1, 0)):
+                lines.append(f"    s.data.borrow = {flag}i64")
+                for call in calls:
+                    lines.append(f"    assert {call}(s) == {blood_string(expected[i])}")
+                lines.append(f"    assert s.data.borrow == {flag}i64")
+                if flag == -1:
+                    lines.append("    s.data.value.value = 42i32")
+            lines.append("}")
+            (port / "cell_test.blood").write_text("\n".join(lines))
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            subprocess.run(["blood", "check", "--db", root / "check.db"], cwd=port, env=env, check=True)
+            output = subprocess.check_output(
+                ["blood", "test", "--engine", "native", "--db", root / "native.db"],
+                cwd=port, env=env, text=True,
+            )
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", output)
+
     def test_generic_sequence_debug_uses_element_views(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

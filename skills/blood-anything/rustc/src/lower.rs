@@ -5334,6 +5334,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         // type is the concrete one, whose implementation the dynamic
         // dispatch selects anyway.
         let ty = self.check.expr_ty(arg).peel_refs();
+        if let ty::Adt(def, args) = *ty.kind()
+            && (self.tcx.is_diagnostic_item(sym::Cell, def.did())
+                || self.tcx.is_diagnostic_item(sym::RefCell, def.did()))
+        {
+            return self.fmt_debug_cell(buf, arg, ty, def.did(), args.type_at(0), lines);
+        }
         if let Some(arms) = self.fmt_parse_error_arms(ty, FmtCtor::Debug) {
             let value = self.expr(arg)?;
             lines.push(format!("{buf}.push(match ({value}).kind {{ {arms} }})"));
