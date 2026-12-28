@@ -4524,6 +4524,33 @@ impl<'tcx> Lower<'_, 'tcx> {
             *item = pair;
             return Ok((source, false));
         }
+        // An impl Trait return names the opaque alias, but the value really
+        // is the callee's hidden state type. Reveal it before giving up.
+        let revealed = crate::types::reveal_local_iterators_deep(self.tcx, ty, 0);
+        let owned_cursor_ty = if revealed != ty { revealed } else { ty };
+        if !prefer_indexed
+            && let Some(element) = self.program.types.slice_iter_element(owned_cursor_ty)
+        {
+            // A slice cursor value is its immutable snapshot plus the
+            // half-open residual window. The tuple is owned, so consuming it
+            // iterates exactly the remaining elements in order. Borrowed
+            // cursors (by_ref or &mut receivers) would need writeback of the
+            // advanced window and stay rejected.
+            if self.check.expr_ty(x).is_ref() {
+                return Err("borrowed slice cursor".into());
+            }
+            if wide_int(element) || !self.program.types.slice_snapshot_element(element) {
+                return Err("slice cursor element".into());
+            }
+            let n = x.hir_id.local_id.as_u32();
+            let cursor = self.unique_local(format!("baSliceCursorValue{n}"));
+            setup.push(format!(
+                "let {cursor}: (Vec<{}>, (u64, u64)) = {}",
+                self.ty(element)?,
+                self.expr(x)?
+            ));
+            return Ok((format!("({cursor}.0)[{cursor}.1.0..{cursor}.1.1]"), false));
+        }
         Err(format!("iterator source {ty}"))
     }
 

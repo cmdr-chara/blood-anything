@@ -105,6 +105,30 @@ pub fn caller_identity() -> f64 {
     consume_refs(identity(data.iter()))
 }
 
+pub fn make_slice_iter_direct<'a>(data: &'a [f64]) -> impl Iterator<Item = &'a f64> + 'a {
+    data.iter()
+}
+
+pub fn consume_for_opaque() -> f64 {
+    let data = [1.0f64, 2.0, 3.0];
+    let mut total = 0.0;
+    for x in make_slice_iter_direct(&data) {
+        total += *x;
+    }
+    total
+}
+
+pub fn consume_for_opaque_offset() -> f64 {
+    let data = [1.0f64, 2.0, 3.0, 4.0];
+    let mut it = make_slice_iter_direct(&data);
+    it.next();
+    let mut total = 0.0;
+    for x in it {
+        total += *x;
+    }
+    total
+}
+
 pub fn scan_none_stops<'a>(it: impl Iterator<Item = &'a f64>) -> usize {
     it.scan(0.0f64, |acc, x| {
         *acc += x;
@@ -130,6 +154,8 @@ fn main() {
     println!("cem {}", implprobe::caller_ema());
     println!("csn {}", implprobe::caller_scan_none());
     println!("cid {}", implprobe::caller_identity());
+    println!("cfo {}", implprobe::consume_for_opaque());
+    println!("coo {}", implprobe::consume_for_opaque_offset());
 }
 """
 
@@ -143,6 +169,8 @@ CALLS = [
     ("caller_ema", "cem"),
     ("caller_scan_none", "csn"),
     ("caller_identity", "cid"),
+    ("consume_for_opaque", "cfo"),
+    ("consume_for_opaque_offset", "coo"),
 ]
 
 
@@ -193,7 +221,8 @@ class ImplIteratorWitness(unittest.TestCase):
         items = {f["rust"]: f for f in report["functions"]}
         for name, _ in CALLS:
             self.assertIsNone(items[name]["todo"], f"{name}: {items[name]['todo']}")
-        for name in ["consume_refs", "consume_generic", "relay", "enumerate_sum", "ema_like", "scan_none_stops", "identity"]:
+        for name in ["consume_refs", "consume_generic", "relay", "enumerate_sum", "ema_like", "scan_none_stops", "identity",
+            "make_slice_iter_direct", "consume_for_opaque", "consume_for_opaque_offset"]:
             self.assertIsNone(items[name]["todo"], f"{name}: {items[name]['todo']}")
 
         tests = []
@@ -281,6 +310,49 @@ pub fn caller_custom() -> u8 {
         self.assertIsNotNone(items["caller_cell"]["todo"])
         # Handwritten Clone in the element tree: the snapshot copy would skip it.
         self.assertIsNotNone(items["caller_custom"]["todo"])
+
+    def test_borrowed_cursor_rejected(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ba-implneg4-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        main = tmp / "main"
+        (main / "src").mkdir(parents=True)
+        (main / "Cargo.toml").write_text(
+            '[package]\nname = "implneg4"\nversion = "0.1.0"\nedition = "2021"\n\n'
+            '[lib]\nname = "implneg4"\npath = "src/lib.rs"\n'
+        )
+        (main / "src/lib.rs").write_text(r"""
+pub fn consume_borrowed() -> f64 {
+    let data = [1.0f64, 2.0];
+    let mut it = data.iter();
+    let mut total = 0.0;
+    for x in &mut it {
+        total += *x;
+    }
+    total
+}
+
+pub fn consume_by_ref() -> f64 {
+    let data = [1.0f64, 2.0];
+    let mut it = data.iter();
+    let mut total = 0.0;
+    for x in it.by_ref() {
+        total += *x;
+    }
+    total
+}
+""")
+        port = tmp / "port"
+        result = subprocess.run(
+            [*CLI, str(main / "Cargo.toml"), str(port), "--rustc"],
+            capture_output=True, text=True, env=blood_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-1500:])
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        # Borrowed cursors mutate the original through the pull: writeback of
+        # the advanced window is not modeled, so both stay conservative TODOs.
+        self.assertIn("borrowed slice cursor", str(items["consume_borrowed"]["todo"]))
+        self.assertIsNotNone(items["consume_by_ref"]["todo"])
 
     def test_incomplete_impl_not_emitted(self):
         # One caller pulls with next, another folds with count on the same
