@@ -4512,7 +4512,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             if self.tcx().is_lang_item(def.did(), crate::LangItem::String) {
                 return Ok("\"\"".into());
             }
-            if Some(def.did()) == self.str_chars_def() {
+            if Some(def.did()) == crate::types::str_chars_def(self.tcx()) {
                 return Ok("(\"\", 0u64)".into());
             }
             if self
@@ -4623,7 +4623,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             return Ok("str".into());
         }
         if let ty::Adt(def, _) = ty.kind()
-            && Some(def.did()) == self.str_chars_def()
+            && Some(def.did()) == crate::types::str_chars_def(self.tcx())
         {
             return Ok("(str, u64)".into());
         }
@@ -6142,19 +6142,6 @@ else "
         nested.eval_machine_seeded(env, declarations, None)
     }
 
-    fn str_chars_def(&self) -> Option<rustc_span::def_id::DefId> {
-        let method = self
-            .tcx()
-            .get_diagnostic_item(rustc_span::Symbol::intern("str_chars"))?;
-        let sig = self
-            .tcx()
-            .fn_sig(method)
-            .instantiate_identity()
-            .skip_normalization()
-            .skip_binder();
-        Some(sig.output().ty_adt_def()?.did())
-    }
-
     // Constructors of the canonical shared slice iterator state. These are
     // pure enough for structured evaluation as well as machine evaluation.
     fn standard_slice_constructor(
@@ -6816,7 +6803,7 @@ if {old} < ({place}).1 {{
                 .ty
                 .peel_refs()
                 .ty_adt_def()
-                .is_some_and(|def| Some(def.did()) == self.str_chars_def())
+                .is_some_and(|def| Some(def.did()) == crate::types::str_chars_def(self.tcx()))
         {
             if !matches!(inputs[0].shape, MirShape::MutablePlace) {
                 return Err("machine chars next receiver is not a stable place".into());

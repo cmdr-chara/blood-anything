@@ -354,6 +354,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         id: hir::def_id::DefId,
         name: &str,
     ) -> Result<Option<String>, String> {
+        // Local character iterators can have a double-ended snapshot
+        // representation. Only construct the escaping cursor for a direct return.
+        if args.is_empty()
+            && matches!(name, "chars" | "char_indices")
+            && self.str_method(id, name)
+            && self.check.expr_ty(receiver).peel_refs().is_str()
+            && let Some(local) = self.id.as_local()
+            && strip_trivial_hir(self.tcx.hir_body_owned_by(local).value).hir_id == e.hir_id
+        {
+            let text = self.expr(receiver)?;
+            let chars = format!("(({text})[0..].clone(), 0u64)");
+            if name == "chars" {
+                return Ok(Some(chars));
+            }
+            let cursor = self.ty(self.check.expr_ty(e))?;
+            return Ok(Some(format!("{cursor} {{ front_offset: 0u64, iter: {chars} }}")));
+        }
         if let [width] = args
             && name == "chunks_exact"
             && self.inherent_slice_method(id, &[name])
@@ -529,6 +546,36 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         };
         if !expected {
             return Ok(None);
+        }
+        if name == "next"
+            && let ty::Adt(def, _) = cursor_ty.kind()
+            && self.check.node_args(e.hir_id).type_at(0) == cursor_ty
+            && let Some(key) = self.expr_local(receiver)
+            && !self.chars_snapshots.contains(&key)
+        {
+            let indexed = crate::types::is_char_indices(self.tcx, def.did());
+            if indexed || Some(def.did()) == crate::types::str_chars_def(self.tcx) {
+                let place = self.direct_value(receiver)?;
+                let chars = if indexed { format!("{place}.iter") } else { place.clone() };
+                let offset = self.unique_local(format!("baCharOffset{}", e.hir_id.local_id.as_u32()));
+                let scalar = self.unique_local(format!("baScalar{}", e.hir_id.local_id.as_u32()));
+                let output = self.ty(self.check.expr_ty(e))?;
+                self.helper("baCharWidth");
+                let mut lines = vec![
+                    format!("let {offset}: u64 = {chars}.1"),
+                    format!("if {offset} >= {chars}.0.len() {{ {output}.None }} else {{"),
+                    format!("    let {scalar}: u32 = std.text.scalar_at({chars}.0, {offset})"),
+                    format!("    {chars}.1 += baCharWidth({scalar})"),
+                ];
+                if indexed {
+                    lines.push(format!("    {place}.front_offset = {chars}.1"));
+                    lines.push(format!("    {output}.Some(({offset}, {scalar}))"));
+                } else {
+                    lines.push(format!("    {output}.Some({scalar})"));
+                }
+                lines.push("}".into());
+                return Ok(Some(block(&lines)));
+            }
         }
         // The remaining whole chunks occupy v[front..back]. The incomplete
         // tail stays in rem even when the cursor is exhausted.

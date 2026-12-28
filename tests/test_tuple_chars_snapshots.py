@@ -74,6 +74,11 @@ pub fn pair_order(counter: &mut Counter, a: &str, b: &str) -> bool {
     first.is_some() && second.is_some()
 }
 
+pub fn scalars(s: &str) -> std::str::Chars<'_> { s.chars() }
+pub fn offsets(s: &str) -> std::str::CharIndices<'_> { s.char_indices() }
+pub fn scalar(c: &mut std::str::Chars<'_>) -> Option<char> { c.next() }
+pub fn indexed(c: &mut std::str::CharIndices<'_>) -> Option<(usize, char)> { c.next() }
+
 pub fn mixed_bad(a: &str, bytes: &[u8]) -> bool {
     let (mut x, mut y) = (a.chars(), bytes.iter());
     x.next().is_some() && y.next().is_some()
@@ -91,6 +96,12 @@ fn main() {
     assert!(equals_ignore_case("Σ", "σ"));
     assert!(equals_ignore_case("Σ", "ς"));
 
+    let mut chars = scalars("é水");
+    let mut positions = offsets("é水");
+    for expected in [Some((0, 'é')), Some((2, '水')), None, None] {
+        assert_eq!(indexed(&mut positions), expected);
+        assert_eq!(scalar(&mut chars), expected.map(|(_, c)| c));
+    }
     let mut counter = Counter { value: 0 };
     assert!(pair_order(&mut counter, "a", "z"));
     assert_eq!(counter.value, 12);
@@ -119,12 +130,22 @@ class TupleCharsSnapshots(unittest.TestCase):
             subprocess.run([*CLI, input_rs, port], check=True)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["equals_ignore_case", "pair_order"]:
+            for name in ["equals_ignore_case", "pair_order", "scalars", "offsets", "scalar", "indexed"]:
                 self.assertIsNone(items[name]["todo"], name)
             self.assertIsNotNone(items["mixed_bad"]["todo"])
 
             (port / "tuple_chars_test.blood").write_text('''namespace baport
 test "destructured chars snapshots" {
+    let chars = scalars("é水")
+    let positions = offsets("é水")
+    assert scalar(mut chars) == Option<u32>.Some(233)
+    assert indexed(mut positions) == Option<(u64, u32)>.Some((0, 233))
+    assert scalar(mut chars) == Option<u32>.Some(27700)
+    assert indexed(mut positions) == Option<(u64, u32)>.Some((2, 27700))
+    assert scalar(mut chars) == Option<u32>.None
+    assert indexed(mut positions) == Option<(u64, u32)>.None
+    assert scalar(mut chars) == Option<u32>.None
+    assert indexed(mut positions) == Option<(u64, u32)>.None
     assert equals_ignore_case("hello", "HELLO")
     assert equals_ignore_case("Éclair", "éclair")
     assert equals_ignore_case("🙂a", "🙂A")

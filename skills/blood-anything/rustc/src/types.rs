@@ -53,6 +53,22 @@ pub fn uninhabited_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: usize) -> bo
     }
 }
 
+pub fn str_chars_def(tcx: TyCtxt<'_>) -> Option<rustc_span::def_id::DefId> {
+    let method = tcx
+        .get_diagnostic_item(rustc_span::Symbol::intern("str_chars"))?;
+    let sig = tcx
+        .fn_sig(method)
+        .instantiate_identity()
+        .skip_normalization()
+        .skip_binder();
+    Some(sig.output().ty_adt_def()?.did())
+}
+
+pub fn is_char_indices(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    tcx.crate_name(id.krate).as_str() == "core"
+        && matches!(tcx.def_path_str(id).as_str(), "std::str::CharIndices" | "core::str::CharIndices")
+}
+
 pub fn is_chunks_exact(tcx: TyCtxt<'_>, id: DefId) -> bool {
     tcx.crate_name(id.krate).as_str() == "core"
         && matches!(
@@ -2655,6 +2671,11 @@ impl<'tcx> Types<'tcx> {
                 }
                 if tcx.is_diagnostic_item(sym::Cell, id) && args.type_at(0).is_primitive() {
                     return self.blood(args.type_at(0));
+                }
+                // Use the MIR representation for HIR as well. The offset
+                // counts UTF-8 bytes consumed from the owned text.
+                if Some(id) == str_chars_def(tcx) {
+                    return Ok("(str, u64)".into());
                 }
                 if let Some(element) = self.slice_iter_element(ty) {
                     // An existing cursor can expose its indices without

@@ -204,6 +204,19 @@ fn main() {
     let second = repeat.peeking_next(|x| *x == 103);
     let after = repeat.next();
     println!("repeat:{}:{}:{}", enc(first), enc(second), enc(after));
+    let text = "Aé水𐍈";
+    let mut chars = text.chars();
+    let mut indices = text.char_indices();
+    for accept in [false, true, false, true, false, true, false, true, true, false] {
+        let mut calls = 0;
+        let c = chars.peeking_next(|_| { calls += 1; accept });
+        let pair = indices.peeking_next(|_| { calls += 1; accept });
+        assert_eq!(c, pair.map(|(_, c)| c));
+        let (at, scalar) = pair.map_or((-1, -1), |(i, c)| (i as i64, c as i64));
+        let offset = text.len() - chars.as_str().len();
+        assert_eq!(offset, indices.offset());
+        println!("{accept} {calls} {at} {scalar} {offset}");
+    }
 }
 '''
 
@@ -449,8 +462,9 @@ test "non clone inner stays conservative" {
                 text=True,
             )
             self.assertEqual(oracle_run.returncode, 0, oracle_run.stdout + oracle_run.stderr)
+            oracle_lines = oracle_run.stdout.strip().splitlines()
             self.assertEqual(
-                oracle_run.stdout.strip().splitlines(),
+                oracle_lines[:4],
                 ["hit:1:3:2", "reject:1:90:103", "empty:0:90:90", "repeat:90:103:102"],
             )
 
@@ -499,9 +513,29 @@ test "itertools rev peeking next state" {
 }
 '''
             )
+            steps = oracle_lines[4:]
+            self.assertEqual(len(steps), 10)
+            with test.open("a") as out:
+                print('test "rejected UTF-8 scalars restore both offsets" {', file=out)
+                print('    let chars = ("Aé水𐍈", 0u64)', file=out)
+                print('    let indices = Ext_std__str__CharIndices { front_offset: 0u64, iter: chars.clone() }', file=out)
+                print('    let calls: u64 = 0', file=out)
+                for step in steps:
+                    accept, calls, at, scalar, offset = step.split()
+                    char = "None" if at == "-1" else f"Some({scalar})"
+                    pair = "None" if at == "-1" else f"Some(({at}, {scalar}))"
+                    print("    calls = 0", file=out)
+                    print(f"    assert std__str__Chars__a__peeking_next(mut chars, "
+                          f"{{ (c: u32) -> bool => {{ calls += 1; {accept} }} }}) == Option<u32>.{char}", file=out)
+                    print(f"    assert std__str__CharIndices__a__peeking_next(mut indices, "
+                          f"{{ (x: (u64, u32)) -> bool => {{ calls += 1; {accept} }} }}) == Option<(u64, u32)>.{pair}", file=out)
+                    print(f"    assert calls == {calls}", file=out)
+                    print(f"    assert chars.1 == {offset}", file=out)
+                    print(f"    assert indices.front_offset == {offset} && indices.iter.1 == {offset}", file=out)
+                print("}", file=out)
             native, check = run_native_and_check(port, test)
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
+            self.assertIn("listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0", native.stdout)
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             checked = json.loads(check.stdout)
             self.assertTrue(checked["ok"])
