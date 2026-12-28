@@ -980,6 +980,68 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
+    // A type parameter, raw pointer or type with a custom Drop implementation
+    // can hide user-controlled shared mutation. Treat the whole callback as
+    // opaque in that case: destructors and pointer writes may indirectly
+    // mutate state shared across the iterations.
+    fn drop_transparent_parallel_type(&self, ty: Ty<'tcx>) -> bool {
+        ty.walk().filter_map(|part| part.as_type()).all(|part| {
+            !matches!(
+                part.kind(),
+                ty::Param(_) | ty::Dynamic(..) | ty::RawPtr(..)
+            ) && !matches!(part.kind(), ty::Adt(def, _) if {
+                self.tcx.adt_destructor(def.did()).is_some()
+            })
+        })
+    }
+
+    // Calls inside a parallel callback must be transparently order-independent:
+    // primitive inherent operations or read-only slice lookups. Anything
+    // user-defined, trait-dispatched, effectful or unknown is opaque because
+    // it may observe or mutate state shared between iterations indirectly.
+    fn transparent_parallel_call(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        let primitive = |ty: Ty<'tcx>| {
+            let ty = ty.peel_refs();
+            ty.is_bool() || ty.is_char() || ty.is_numeric()
+        };
+        match expr.kind {
+            E::MethodCall(segment, receiver, _, _) => {
+                let Some(id) = self.check.type_dependent_def_id(expr.hir_id) else {
+                    return false;
+                };
+                if self.tcx.trait_of_assoc(id).is_some()
+                    || !matches!(self.tcx.crate_name(id.krate).as_str(), "core" | "std")
+                {
+                    return false;
+                }
+                let owner = self.check.expr_ty(receiver).peel_refs();
+                if primitive(owner) {
+                    return true;
+                }
+                let slice_read = matches!(
+                    segment.ident.as_str(),
+                    "get" | "get_unchecked" | "len" | "is_empty" | "first" | "last"
+                ) && (owner.is_slice() || owner.is_array());
+                slice_read
+            }
+            E::Call(fun, _) => {
+                let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+                    return false;
+                };
+                if self.tcx.trait_of_assoc(id).is_some()
+                    || !matches!(self.tcx.crate_name(id.krate).as_str(), "core" | "std")
+                {
+                    return false;
+                }
+                self.tcx
+                    .impl_of_assoc(id)
+                    .map(|imp| self.tcx.type_of(imp).instantiate_identity().skip_normalization())
+                    .is_some_and(primitive)
+            }
+            _ => true,
+        }
+    }
+
     // A parallel terminal is lowered to one valid forward scheduling. Keep
     // that refinement confined to closures whose captured environment cannot
     // mutate underneath the iterations: rustc's Freeze query rejects atomics,
@@ -1017,33 +1079,65 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !captures_frozen {
             return false;
         }
-        struct Scan<'a, 'tcx> {
+        struct Scan<'a, 'b, 'tcx> {
+            parent: &'b Lower<'a, 'tcx>,
             tcx: TyCtxt<'tcx>,
-            check: &'a TypeckResults<'tcx>,
+            check: &'b TypeckResults<'tcx>,
             env: ty::TypingEnv<'tcx>,
             frozen: &'a mut bool,
         }
-        impl<'a, 'tcx> Visitor<'tcx> for Scan<'a, 'tcx> {
+        impl<'a, 'b, 'tcx> Visitor<'tcx> for Scan<'a, 'b, 'tcx> {
             fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
                 if let E::Path(ref path) = expr.kind
                     && let Res::Def(hir::def::DefKind::Static { .. }, key) =
                         self.check.qpath_res(path, expr.hir_id)
                 {
                     let static_ty = self.tcx.type_of(key).instantiate_identity();
-                    if static_ty
-                        .skip_normalization()
-                        .walk()
-                        .filter_map(|part| part.as_type())
-                        .any(|part| !part.is_freeze(self.tcx, self.env))
+                    if self.tcx.is_mutable_static(key)
+                        || static_ty
+                            .skip_normalization()
+                            .walk()
+                            .filter_map(|part| part.as_type())
+                            .any(|part| !part.is_freeze(self.tcx, self.env))
                     {
                         *self.frozen = false;
                     }
+                }
+                if self
+                    .check
+                    .expr_adjustments(expr)
+                    .iter()
+                    .any(|adjustment| {
+                        matches!(adjustment.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_)))
+                    })
+                {
+                    *self.frozen = false;
+                }
+                if matches!(
+                    expr.kind,
+                    E::Unary(..) | E::Binary(..) | E::AssignOp(..) | E::Index(..)
+                ) && self.check.is_method_call(expr)
+                {
+                    *self.frozen = false;
+                }
+                if !self
+                    .parent
+                    .drop_transparent_parallel_type(self.check.expr_ty(expr))
+                {
+                    *self.frozen = false;
+                }
+                if matches!(expr.kind, E::InlineAsm(_)) {
+                    *self.frozen = false;
+                }
+                if !self.parent.transparent_parallel_call(expr) {
+                    *self.frozen = false;
                 }
                 intravisit::walk_expr(self, expr);
             }
         }
         let mut frozen = true;
         let mut scan = Scan {
+            parent: self,
             tcx: self.tcx,
             check: &self.check,
             env,
@@ -2683,12 +2777,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             // element exactly once but does not specify an order. In the
             // fragment Blood can represent, shared captures are frozen and
             // each mutable element view is disjoint, so forward sequential
-            // order is one valid scheduling. The output type is significant:
-            // rustc has already resolved the blanket par_iter_mut method to
-            // the standard mutable-slice parallel iterator, never to a custom
-            // collection implementation.
+            // order is one valid scheduling. The output type and the resolved
+            // Rayon trait are significant, but not sufficient for a custom
+            // owner: it is accepted only when method resolution demonstrably
+            // went through the MIR-proved transparent DerefMut projection, so
+            // an effectful user conversion cannot be dropped as part of the
+            // constructor.
             if op.as_str() == "par_iter_mut"
                 && args.is_empty()
+                && self.tcx.trait_of_assoc(id).is_some_and(|tr| {
+                    self.tcx.def_path_str(tr).as_str()
+                        == "rayon::iter::IntoParallelRefMutIterator"
+                })
                 && matches!(self.check.expr_ty(x).kind(), ty::Adt(def, _)
                     if self.tcx.def_path_str(def.did()).as_str() == "rayon::slice::IterMut")
             {
@@ -2696,6 +2796,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && self.fixed_local(recv)
                     && let Some(field) = self.deref_vec_field(ty, true)
                 {
+                    let resolved_through_deref = self
+                        .check
+                        .expr_adjustments(recv)
+                        .iter()
+                        .any(|adjustment| {
+                            matches!(
+                                adjustment.kind,
+                                Adjust::Deref(DerefAdjustKind::Overloaded(_))
+                            )
+                        });
+                    if !resolved_through_deref {
+                        return Err("parallel mutable slice conversion".into());
+                    }
                     let base = self.path(recv, path)?;
                     return Ok((format!("mut {base}.{field}"), false));
                 }

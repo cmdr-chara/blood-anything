@@ -9332,11 +9332,16 @@ let {pair} = {value}[{at}].clone()
                                     .is_some_and(|recv| self.expr_local(recv).is_some());
                                 // The standard Rayon mutable-slice cursor is
                                 // likewise only a borrow of its owner. It is
-                                // valid to defer the effect-free constructor
-                                // to an immediately following first use; the
-                                // terminal itself proves the sequential-order
-                                // refinement before consuming this alias.
+                                // valid to defer the constructor to an
+                                // immediately following first use only when
+                                // the terminal can prove the same conversion
+                                // and sequential-order refinement before
+                                // consuming this alias.
                                 let parallel_slice_cursor = name.as_str() == "par_iter_mut"
+                                    && self.tcx.trait_of_assoc(id).is_some_and(|tr| {
+                                        self.tcx.def_path_str(tr).as_str()
+                                            == "rayon::iter::IntoParallelRefMutIterator"
+                                    })
                                     && matches!(self.check.expr_ty(init).kind(), ty::Adt(def, _)
                                         if self.tcx.def_path_str(def.did()).as_str()
                                             == "rayon::slice::IterMut")
@@ -9346,7 +9351,13 @@ let {pair} = {value}[{at}].clone()
                                             || owner.ty_adt_def().is_some_and(|def| {
                                                 self.tcx.is_diagnostic_item(sym::Vec, def.did())
                                             })
-                                            || self.deref_vec_field(owner, true).is_some()
+                                            || (self.deref_vec_field(owner, true).is_some()
+                                                && self.check.expr_adjustments(recv).iter().any(|adjustment| {
+                                                    matches!(
+                                                        adjustment.kind,
+                                                        Adjust::Deref(DerefAdjustKind::Overloaded(_))
+                                                    )
+                                                }))
                                     });
                                 adapter || grouped || slice_cursor || parallel_slice_cursor || text
                             })

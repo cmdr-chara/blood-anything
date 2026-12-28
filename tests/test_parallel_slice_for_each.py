@@ -40,7 +40,8 @@ pub fn p_scale(seed: u8) -> u16 {
 '''
 
 NEGATIVE = r'''
-use rayon::iter::{IntoParallelRefMutIterator, ParallelIterator};
+use rayon::iter::{IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
+use std::ops::{Add, Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub fn atomic_order(values: &mut [u16], hits: &AtomicUsize) {
@@ -51,11 +52,156 @@ pub fn atomic_order(values: &mut [u16], hits: &AtomicUsize) {
 }
 
 static HITS: AtomicUsize = AtomicUsize::new(0);
+static mut MUTABLE_HITS: u16 = 0;
+
+pub fn mutable_static(values: &mut [u16]) {
+    values.par_iter_mut().for_each(|x| unsafe {
+        MUTABLE_HITS = MUTABLE_HITS.wrapping_add(*x);
+        *x = x.wrapping_add(1);
+    });
+}
 
 pub fn atomic_static(values: &mut [u16]) {
     values.par_iter_mut().for_each(|x| {
         HITS.store(*x as usize, Ordering::SeqCst);
         *x = x.wrapping_add(1);
+    });
+}
+
+fn double(x: u16) -> u16 {
+    x * 2
+}
+
+pub fn opaque_call(values: &mut [u16]) {
+    values.par_iter_mut().for_each(|x| {
+        *x = double(*x);
+    });
+}
+
+struct EffectfulOwner {
+    data: Vec<u16>,
+}
+
+impl Deref for EffectfulOwner {
+    type Target = [u16];
+    fn deref(&self) -> &[u16] {
+        &self.data
+    }
+}
+
+impl DerefMut for EffectfulOwner {
+    fn deref_mut(&mut self) -> &mut [u16] {
+        &mut self.data
+    }
+}
+
+impl EffectfulOwner {
+    fn par_iter_mut(&mut self) -> rayon::slice::IterMut<'_, u16> {
+        self.data.push(0);
+        self.data.as_mut_slice().par_iter_mut()
+    }
+}
+
+pub fn effectful_same_shape(owner: &mut EffectfulOwner) {
+    owner.par_iter_mut().for_each(|x| *x = 1);
+}
+
+struct TraitEffectfulOwner {
+    data: Vec<u16>,
+}
+
+impl Deref for TraitEffectfulOwner {
+    type Target = [u16];
+    fn deref(&self) -> &[u16] {
+        &self.data
+    }
+}
+
+impl DerefMut for TraitEffectfulOwner {
+    fn deref_mut(&mut self) -> &mut [u16] {
+        &mut self.data
+    }
+}
+
+impl<'a> IntoParallelIterator for &'a mut TraitEffectfulOwner {
+    type Item = &'a mut u16;
+    type Iter = rayon::slice::IterMut<'a, u16>;
+
+    fn into_par_iter(self) -> Self::Iter {
+        self.data.push(0);
+        self.data.as_mut_slice().par_iter_mut()
+    }
+}
+
+pub fn effectful_trait_conversion(owner: &mut TraitEffectfulOwner) {
+    owner.par_iter_mut().for_each(|x| *x = 1);
+}
+
+#[derive(Clone, Copy)]
+struct Twice(u16);
+
+impl Add for Twice {
+    type Output = Twice;
+    fn add(self, other: Twice) -> Twice {
+        Twice(self.0.wrapping_add(other.0))
+    }
+}
+
+pub fn overloaded_add(values: &mut [Twice]) {
+    values.par_iter_mut().for_each(|x| {
+        *x = *x + Twice(1);
+    });
+}
+
+struct Inner {
+    value: u16,
+}
+
+struct Smart(Inner);
+
+impl Deref for Smart {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
+}
+
+impl DerefMut for Smart {
+    fn deref_mut(&mut self) -> &mut Inner {
+        &mut self.0
+    }
+}
+
+pub fn overloaded_deref(values: &mut [Smart]) {
+    values.par_iter_mut().for_each(|x| {
+        x.value = x.value.wrapping_add(1);
+    });
+}
+
+#[repr(transparent)]
+struct Dropping(u16);
+
+impl Drop for Dropping {
+    fn drop(&mut self) {
+        unsafe {
+            MUTABLE_HITS = MUTABLE_HITS.wrapping_add(1);
+        }
+    }
+}
+
+
+pub fn raw_pointer_capture(values: &mut [u16], shared: usize) {
+    values.par_iter_mut().for_each(|x| unsafe {
+        let shared = shared as *mut u16;
+        *shared = (*shared).wrapping_add(1);
+        *x = x.wrapping_add(1);
+    });
+}
+
+pub fn custom_drop(values: &mut [u16]) {
+    values.par_iter_mut().for_each(|x| {
+        let guard = Dropping(*x);
+        *x = guard.0.wrapping_add(1);
     });
 }
 '''
@@ -132,7 +278,15 @@ fn main() {
             report, _ = self.translate(root, NEGATIVE)
             todos = {f["name"]: f["todo"] for f in report["functions"]}
             self.assertEqual(todos["atomic_order"], "parallel for_each callback capture")
+            self.assertEqual(todos["mutable_static"], "parallel for_each callback capture")
             self.assertEqual(todos["atomic_static"], "parallel for_each callback capture")
+            self.assertEqual(todos["opaque_call"], "parallel for_each callback capture")
+            self.assertEqual(todos["overloaded_add"], "parallel for_each callback capture")
+            self.assertEqual(todos["overloaded_deref"], "parallel for_each callback capture")
+            self.assertEqual(todos["custom_drop"], "parallel for_each callback capture")
+            self.assertEqual(todos["raw_pointer_capture"], "parallel for_each callback capture")
+            self.assertEqual(todos["effectful_same_shape"], "iterator source rayon::slice::IterMut<'_, u16>")
+            self.assertEqual(todos["effectful_trait_conversion"], "parallel mutable slice conversion")
 
 
 if __name__ == "__main__":

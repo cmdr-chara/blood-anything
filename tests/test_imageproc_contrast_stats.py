@@ -52,7 +52,7 @@ edition = "2021"
 imageproc = {{ path = {json.dumps(str(checkout))} }}
 ''')
             (root / "src/main.rs").write_text(r'''
-use imageproc::contrast::{equalize_histogram, kapur_level, match_histogram, otsu_level};
+use imageproc::contrast::{equalize_histogram, equalize_histogram_mut, kapur_level, match_histogram, otsu_level};
 use imageproc::definitions::Image;
 use imageproc::image::Luma;
 use imageproc::stats::percentile;
@@ -84,8 +84,34 @@ fn main() {
     }
     let equalized = equalize_histogram(&image);
     println!("    let equalized = equalize_histogram(image)");
+    println!("    assert equalized.width == 5u32");
+    println!("    assert equalized.height == 4u32");
     for (index, value) in equalized.as_raw().iter().enumerate() {
         println!("    assert equalized.data[{}] == {}u8", index, value);
+    }
+    println!("    assert image.width == 5u32");
+    println!("    assert image.height == 4u32");
+    for (index, value) in image.as_raw().iter().enumerate() {
+        println!("    assert image.data[{}] == {}u8", index, value);
+    }
+    let mut direct = image.clone();
+    equalize_histogram_mut(&mut direct);
+    for name in ["direct_original", "direct_mut"] {
+        println!(
+            "    let {name}: Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> = Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> {{ width: 5u32, height: 4u32, _phantom: (), color: Ext_image__metadata__cicp__CicpRgb {{ primaries: .SRgb, transfer: .Bt709, luminance: .Constant }}, data: [{}] }}",
+            blood_bytes(&image)
+        );
+    }
+    println!("    equalize_histogram_mut(mut direct_mut)");
+    println!("    assert direct_mut.width == 5u32");
+    println!("    assert direct_mut.height == 4u32");
+    for (index, value) in direct.as_raw().iter().enumerate() {
+        println!("    assert direct_mut.data[{}] == {}u8", index, value);
+    }
+    println!("    assert direct_original.width == 5u32");
+    println!("    assert direct_original.height == 4u32");
+    for (index, value) in image.as_raw().iter().enumerate() {
+        println!("    assert direct_original.data[{}] == {}u8", index, value);
     }
     let matched = match_histogram(&image, &target);
     println!("    let matched = match_histogram(image, target)");
