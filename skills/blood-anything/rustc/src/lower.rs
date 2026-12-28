@@ -9308,11 +9308,29 @@ let {pair} = {value}[{at}].clone()
                                     && matches!(init.kind, E::MethodCall(_, recv, [], _)
                                         if self.direct_array_chunks_parts(recv).is_some()
                                             || self.direct_mutable_array_chunks_parts(init).is_some());
+                                // A slice cursor is effect-free but its state
+                                // has no independent Blood representation.
+                                // When the next expression evaluates that cursor
+                                // first, constructing it there preserves both the
+                                // effects order and the mutable write-through
+                                // provenance of the inline form.
+                                let slice_cursor = name.as_str() == "iter_mut"
+                                    && self.inherent_slice_method(id, &["iter_mut"])
+                                    && matches!(init.kind, E::MethodCall(_, recv, [], _) if {
+                                        let owner = self.check.expr_ty(recv).peel_refs();
+                                        owner.is_slice()
+                                            || owner.ty_adt_def().is_some_and(|def| {
+                                                self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                                            })
+                                            || self
+                                                .deref_vec_field(owner, name.as_str() == "iter_mut")
+                                                .is_some()
+                                    });
                                 // A local str or String has no evaluation effects.
                                 // Construct its Chars at the immediately following use.
                                 let text = self.direct_chars_receiver(init)
                                     .is_some_and(|recv| self.expr_local(recv).is_some());
-                                adapter || grouped || text
+                                adapter || grouped || slice_cursor || text
                             })
                         && match b.stmts.get(statement_index + 1).map(|next| next.kind) {
                             Some(StmtKind::Let(next)) => next.init,
