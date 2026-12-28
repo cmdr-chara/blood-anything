@@ -497,11 +497,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                         }
                                         mir::Operand::Constant(constant) => {
                                             // Constants are context-free only
-                                            // when their type does not depend on
-                                            // the callee's generics: the parent
-                                            // machine evaluates them as they are,
-                                            // exactly like the callee would.
-                                            if constant.const_.ty().has_non_region_param() {
+                                            // when both type and value are
+                                            // instantiation-independent. An
+                                            // unevaluated const — a generic
+                                            // const parameter or an associated
+                                            // const — can carry a parametric
+                                            // value behind a concrete type.
+                                            if constant.const_.ty().has_non_region_param()
+                                                || !matches!(constant.const_, mir::Const::Val(..))
+                                            {
                                                 return None;
                                             }
                                             fields.push(ConstructorField::Const(operand.clone()));
@@ -586,7 +590,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         operand_sources.push(Some(ConstructorField::Input(input.as_usize())));
                     }
                     mir::Operand::Constant(constant) => {
-                        if constant.const_.ty().has_non_region_param() {
+                        if constant.const_.ty().has_non_region_param()
+                            || !matches!(constant.const_, mir::Const::Val(..))
+                        {
                             return None;
                         }
                         operand_sources.push(Some(ConstructorField::Const(operand.clone())));
@@ -594,14 +600,13 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     _ => return None,
                 }
             }
+            let env = ty::TypingEnv::post_analysis(tcx, id);
             for index in 1..=body.arg_count {
                 let input_ty = body.local_decls[mir::Local::from_usize(index)].ty;
-                let zst = matches!(input_ty.kind(), ty::Closure(_, cargs) if cargs.as_closure().upvar_tys().is_empty())
-                    || input_ty.is_unit();
-                if zst {
+                if call_consumed.contains(&mir::Local::from_usize(index)) {
                     continue;
                 }
-                if !call_consumed.contains(&mir::Local::from_usize(index)) {
+                if input_ty.needs_drop(tcx, env) {
                     return None;
                 }
             }
@@ -632,14 +637,16 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             });
         }
         let shape = shape?;
+        let env = ty::TypingEnv::post_analysis(tcx, id);
         for index in 1..=shape.arg_count {
             let input_ty = body.local_decls[mir::Local::from_usize(index)].ty;
-            let zst = matches!(input_ty.kind(), ty::Closure(_, cargs) if cargs.as_closure().upvar_tys().is_empty())
-                || input_ty.is_unit();
-            if zst {
+            if consumed.contains(&mir::Local::from_usize(index)) {
                 continue;
             }
-            if !consumed.contains(&mir::Local::from_usize(index)) {
+            // An input the construction does not use is dropped inside the
+            // callee. That effect survives virtualization only when there is
+            // no drop glue at all — zero-sized types can still impl Drop.
+            if input_ty.needs_drop(tcx, env) {
                 return None;
             }
         }
@@ -5270,7 +5277,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             MirValue {
                 text: target.clone(),
                 ty: self.instantiate_ty(self.body.local_decls[place.local].ty),
-                shape: MirShape::Plain,
+                shape: self
+                    .alias_shapes
+                    .borrow()
+                    .get(&place.local)
+                    .cloned()
+                    .unwrap_or(MirShape::Plain),
             }
         } else {
             env.get(&place.local)
@@ -5290,10 +5302,32 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         }
         let mut text = base.text;
         let mut ty = base.ty;
-        if text.is_empty() && !place.projection.is_empty() {
+        let mut shape = base.shape.clone();
+        if text.is_empty()
+            && !place.projection.is_empty()
+            && !matches!(shape, MirShape::Adt { .. } | MirShape::Tuple(_))
+        {
             return Err("machine write through virtual base".into());
         }
         for elem in place.projection {
+            // A field of a decomposed virtual adapter is a real machine
+            // local: writes route to it by name instead of projecting off a
+            // value that has no text of its own.
+            if let mir::PlaceElem::Field(field, field_ty) = elem {
+                let routed = match &shape {
+                    MirShape::Adt { fields, .. } => fields.get(field.as_usize()),
+                    MirShape::Tuple(fields) => fields.get(field.as_usize()),
+                    _ => None,
+                };
+                if let Some(field_value) = routed
+                    && !field_value.text.is_empty()
+                {
+                    text = field_value.text.clone();
+                    ty = self.instantiate(field_ty);
+                    shape = field_value.shape.clone();
+                    continue;
+                }
+            }
             match elem {
                 mir::PlaceElem::Deref => {
                     if let ty::Ref(_, inner, hir::Mutability::Mut) = ty.kind() {
@@ -5303,6 +5337,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     }
                 }
                 mir::PlaceElem::Field(field, field_ty) => {
+                    if text.is_empty() {
+                        return Err("machine write through virtual base".into());
+                    }
                     let access = match ty.kind() {
                         ty::Tuple(_) => format!("{text}.{}", field.as_usize()),
                         ty::Adt(def, _) => {
@@ -5322,8 +5359,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     };
                     text = access;
                     ty = self.instantiate(field_ty);
+                    shape = MirShape::Plain;
                 }
                 mir::PlaceElem::Index(local) => {
+                    if text.is_empty() {
+                        return Err("machine write through virtual base".into());
+                    }
                     let Some(index) = env.get(&local) else {
                         return Err("machine index write".into());
                     };
@@ -5500,6 +5541,250 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     },
                 },
             );
+        }
+        // Virtual adapter constructions decompose their materializable fields
+        // into real machine locals: adapter state mutates during consumption
+        // (the enumerate count is the canonical case) and only a real local
+        // can be reassigned across machine iterations. The scan is static —
+        // keyed by the construction destination, which the hook verifies is
+        // assigned exactly once — so the slots line up with the runtime
+        // construction sites one to one. Fields that stay virtual at runtime
+        // simply leave their slot unused at its zero value.
+        let mut decomposition: HashMap<mir::Local, Vec<Option<(String, String, String)>>> =
+            HashMap::new();
+        // Slots born with the real value at preamble time: the construction
+        // arm must not move the input a second time, or the Blood move would
+        // read a dead local. Keyed by destination local, then field index.
+        let mut hoisted_slots: HashMap<mir::Local, HashSet<usize>> = HashMap::new();
+        for scan_data in self.body.basic_blocks.iter() {
+            let mir::TerminatorKind::Call {
+                func,
+                args: scan_args,
+                destination: scan_dest,
+                ..
+            } = &scan_data.terminator().kind
+            else {
+                continue;
+            };
+            if !scan_dest.projection.is_empty() || self.assignments(scan_dest.local) != 1 {
+                continue;
+            }
+            let scan_func_ty = self.instantiate(func.ty(&self.body.local_decls, self.tcx()));
+            let ty::FnDef(scan_id, _) = *scan_func_ty.kind() else {
+                continue;
+            };
+            let Some(scan_shape) = Self::constructor_shape(self.tcx(), scan_id) else {
+                continue;
+            };
+            let plausible = scan_shape.fields.iter().any(|field| match field {
+                ConstructorField::Const(operand) => {
+                    matches!(operand.ty(&self.body.local_decls, self.tcx()).kind(), ty::Closure(..))
+                }
+                ConstructorField::Input(input) => scan_args.get(input - 1).is_some_and(|arg| {
+                    Self::type_may_bear_closure(self.place_ty_of(&arg.node), 0)
+                }),
+            });
+            if !plausible {
+                continue;
+            }
+            let dest_ty = self.place_ty(*scan_dest);
+            let ty::Adt(dest_def, dest_args) = dest_ty.kind() else {
+                continue;
+            };
+            let variant_def = dest_def.variant(scan_shape.variant);
+            if variant_def.fields.len() != scan_shape.fields.len() {
+                continue;
+            }
+            // A field slot needs an owned initial value. Types without a
+            // machine zero — the inner iterator is the canonical case — can
+            // still decompose when the construction is hoistable: every
+            // material field comes from a direct move of a machine input
+            // used exactly once in this body, so evaluating the pure
+            // constructor at preamble time cannot cross any read.
+            let scan_env_snapshot = env.clone();
+            let mut hoist_inputs: HashMap<usize, String> = HashMap::new();
+            let mut hoistable = true;
+            for field in &scan_shape.fields {
+                let ConstructorField::Input(input) = field else {
+                    continue;
+                };
+                let Some(arg) = scan_args.get(input - 1) else {
+                    hoistable = false;
+                    break;
+                };
+                let mir::Operand::Move(place) = &arg.node else {
+                    hoistable = false;
+                    break;
+                };
+                // MIR threads inputs through straight temporary moves before
+                // the call. Follow the chain — every link exactly one use —
+                // back to the machine input the value ultimately is.
+                let mut resolved = place.local;
+                let mut chain_ok = !place.projection.is_empty() == false;
+                for _ in 0..8 {
+                    if !chain_ok {
+                        break;
+                    }
+                    if resolved.as_usize() >= 1 && resolved.as_usize() <= self.body.arg_count {
+                        break;
+                    }
+                    let mut moved_from = None;
+                    let mut writes = 0usize;
+                    for data in self.body.basic_blocks.iter() {
+                        for statement in &data.statements {
+                            let mir::StatementKind::Assign(assign) = &statement.kind else {
+                                continue;
+                            };
+                            let (dest, rvalue) = &**assign;
+                            if dest.projection.is_empty() && dest.local == resolved {
+                                writes += 1;
+                                if let mir::Rvalue::Use(mir::Operand::Move(src), _) = rvalue {
+                                    moved_from = Some(*src);
+                                }
+                            }
+                        }
+                    }
+                    if writes != 1 {
+                        chain_ok = false;
+                        break;
+                    }
+                    let Some(src) = moved_from else {
+                        chain_ok = false;
+                        break;
+                    };
+                    if !src.projection.is_empty() {
+                        chain_ok = false;
+                        break;
+                    }
+                    resolved = src.local;
+                }
+                if !chain_ok
+                    || resolved.as_usize() < 1
+                    || resolved.as_usize() > self.body.arg_count
+                {
+                    hoistable = false;
+                    break;
+                }
+                // The hoisted move must be the input's only use: any other
+                // read would observe the value after the preamble moved it.
+                use mir::visit::{PlaceContext, Visitor};
+                struct UseCount(Vec<usize>);
+                impl<'tcx> Visitor<'tcx> for UseCount {
+                    fn visit_local(&mut self, local: mir::Local, context: PlaceContext, _: mir::Location) {
+                        if context.is_use() {
+                            self.0[local.as_usize()] += 1;
+                        }
+                    }
+                }
+                let mut counter = UseCount(vec![0; self.body.local_decls.len()]);
+                counter.visit_body(self.body);
+                // Drop uses do not count: once the input is moved into the
+                // construction the drop flag is false, so the terminator is
+                // dead exactly as it is inside the callee.
+                let drop_uses = self
+                    .body
+                    .basic_blocks
+                    .iter()
+                    .filter(|data| {
+                        matches!(
+                            &data.terminator().kind,
+                            mir::TerminatorKind::Drop { place: drop_place, .. }
+                                if drop_place.local == resolved
+                        )
+                    })
+                    .count();
+                if counter.0[resolved.as_usize()] != 1 + drop_uses {
+                    hoistable = false;
+                    break;
+                }
+                // Evaluate the resolved machine input, not the call operand:
+                // the temporaries of the move chain do not exist at preamble
+                // time, but the input they carry does.
+                let resolved_operand = mir::Operand::Move(mir::Place::from(resolved));
+                match self.eval_operand(&resolved_operand, &scan_env_snapshot) {
+                    Ok(value) if !value.text.is_empty() => {
+                        hoist_inputs.insert(*input, value.text);
+                    }
+                    _ => {
+                        // Closure and virtual inputs need no slot at all.
+                    }
+                }
+            }
+            let mut slots = Vec::new();
+            let mut possible = true;
+            for (index, field_def) in variant_def.fields.iter().enumerate() {
+                let field_ty = self.instantiate_ty(
+                    field_def.ty(self.tcx(), dest_args).skip_normalization(),
+                );
+                let name = format!(
+                    "baMa{}x{}f{}",
+                    self.depth,
+                    scan_dest.local.as_usize(),
+                    index
+                );
+                let zeroable = self
+                    .machine_zero(field_ty)
+                    .ok()
+                    .zip(self.machine_local_type(field_ty).ok());
+                if let Some((zero_text, rendered_text)) = zeroable {
+                    slots.push(Some((name, rendered_text, zero_text)));
+                    continue;
+                }
+                // No zero: the hoist must cover this field with a real value.
+                let hoist_text = match scan_shape.fields.get(index) {
+                    Some(ConstructorField::Input(input)) => hoist_inputs.get(input).cloned(),
+                    _ => None,
+                };
+                let rendered = self.machine_local_type(field_ty);
+                if let (Some(init), Ok(rendered)) = (hoist_text, rendered) {
+                    slots.push(Some((name, rendered, init)));
+                } else {
+                    slots.push(None);
+                    if !Self::type_may_bear_closure(field_ty, 0) {
+                        possible = false;
+                    }
+                }
+            }
+            if !hoistable {
+                // Without single-use direct inputs the construction order is
+                // load-bearing: only zeroable fields may decompose.
+                for (index, slot) in slots.iter().enumerate() {
+                    if slot.is_none()
+                        && matches!(scan_shape.fields.get(index), Some(ConstructorField::Input(_)))
+                    {
+                        let field_ty = self.instantiate_ty(
+                            variant_def.fields[rustc_abi::FieldIdx::from_usize(index)].ty(self.tcx(), dest_args).skip_normalization(),
+                        );
+                        if !Self::type_may_bear_closure(field_ty, 0) {
+                            possible = false;
+                        }
+                    }
+                }
+            }
+            if possible {
+                let mut born = HashSet::new();
+                for (index, slot) in slots.iter().enumerate() {
+                    if let Some(slot) = slot {
+                        declarations.push(format!("let {}: {} = {}", slot.0, slot.1, slot.2));
+                        if matches!(
+                            scan_shape.fields.get(index),
+                            Some(ConstructorField::Input(input)) if hoist_inputs.contains_key(input)
+                        ) && self.machine_zero(
+                            self.instantiate_ty(
+                                variant_def.fields[rustc_abi::FieldIdx::from_usize(index)]
+                                    .ty(self.tcx(), dest_args)
+                                    .skip_normalization(),
+                            ),
+                        )
+                        .is_err()
+                        {
+                            born.insert(index);
+                        }
+                    }
+                }
+                decomposition.insert(scan_dest.local, slots);
+                hoisted_slots.insert(scan_dest.local, born);
+            }
         }
         let result_name = format!("baMa{}x{}", self.depth, mir::RETURN_PLACE.as_usize());
         // Runtime-check operands are compilation constants. Prune the edge
@@ -6217,20 +6502,57 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             });
                         if virtual_here {
                             let dest_ty = self.place_ty(*destination);
-                            let value = MirValue {
-                                text: String::new(),
-                                ty: dest_ty,
-                                shape: MirShape::Adt {
-                                    variant: shape.variant,
-                                    fields: field_values,
-                                },
-                            };
                             if !destination.projection.is_empty() {
                                 return Err("machine virtual constructor projection".into());
                             }
                             if self.assignments(destination.local) != 1 {
                                 return Err("machine reassigned virtual constructor".into());
                             }
+                            let Some(field_slots) = decomposition.get(&destination.local) else {
+                    return Err("machine virtual constructor without decomposition".into());
+                            };
+                            // Materializable fields move into their real
+                            // machine locals — the only representation that
+                            // supports later mutation — while closure-bearing
+                            // fields stay virtual inside the shape.
+                            let mut decomposed_fields = Vec::new();
+                            for (index, field_value) in field_values.into_iter().enumerate() {
+                                let stays_virtual = Self::shape_bears_closure(&field_value.shape)
+                                    || (field_value.text.is_empty()
+                                        && matches!(
+                                            field_value.shape,
+                                            MirShape::Adt { .. } | MirShape::Tuple(_)
+                                        ));
+                                if stays_virtual {
+                                    decomposed_fields.push(field_value);
+                                    continue;
+                                }
+                                let Some(Some(slot)) = field_slots.get(index) else {
+                                    return Err("machine virtual constructor field slot".into());
+                                };
+                                // A hoisted slot was born carrying this very
+                                // value: assigning again would move the input
+                                // a second time, after it is already dead.
+                                let hoisted = hoisted_slots
+                                    .get(&destination.local)
+                                    .is_some_and(|born| born.contains(&index));
+                                if !hoisted {
+                                    lines.push(format!("{} = {}", slot.0, field_value.text));
+                                }
+                                decomposed_fields.push(MirValue {
+                                    text: slot.0.clone(),
+                                    ty: field_value.ty,
+                                    shape: field_value.shape,
+                                });
+                            }
+                            let value = MirValue {
+                                text: String::new(),
+                                ty: dest_ty,
+                                shape: MirShape::Adt {
+                                    variant: shape.variant,
+                                    fields: decomposed_fields,
+                                },
+                            };
                             env.insert(destination.local, value);
                             lines.push(format!("baMbb = {}u32", next.as_u32()));
                             arms.push(format!(
@@ -9315,7 +9637,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 shape: MirShape::Plain,
                             }
                         }
-                        Err(_) => return Ok(None),
+                        Err(machine_err) => {
+                            return Ok(None)
+                        }
                     }
                 }
             };
