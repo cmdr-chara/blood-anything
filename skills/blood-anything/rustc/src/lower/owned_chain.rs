@@ -382,28 +382,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let E::AddrOf(_, _, payload_inner) = yield_expr.kind else {
             return None;
         };
-        let E::Field(payload_base, _) = payload_inner.kind else {
-            return None;
-        };
-        {
-            let owner = self.check.expr_ty_adjusted(payload_base).ty_adt_def()?;
-            let index = self.check.field_index(payload_inner.hir_id);
-            // Only builtin derefs may carry the path to the field: an
-            // overloaded Deref runs user code with arbitrary effects, and
-            // only the reference-to-node autoderef is inert by construction.
-            let overloaded = self
-                .check
-                .expr_adjustments(payload_base)
-                .iter()
-                .any(|adj| matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_))));
-            if owner.non_enum_variant().fields[index].did != chain.payload
-                || local_path_binding(self.check.raw, payload_base) != Some(node_hir)
-                || !self.check.expr_adjustments(payload_inner).is_empty()
-                || overloaded
-            {
-                return None;
-            }
-        }
+        self.proven_payload_read(payload_inner, node_hir, &chain)?;
         let name = &self.program.functions[&self.key].params[0].0;
         Some(block(&[format!("(try {name}.pop()).ok()")]))
     }
@@ -565,19 +544,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let E::AddrOf(_, hir::Mutability::Not, payload_inner) = payload_ref.kind else {
             return None;
         };
-        let E::Field(payload_base, _) = payload_inner.kind else {
-            return None;
-        };
-        {
-            let owner = self.check.expr_ty_adjusted(payload_base).ty_adt_def()?;
-            let index = self.check.field_index(payload_inner.hir_id);
-            if owner.non_enum_variant().fields[index].did != chain.payload
-                || local_path_binding(self.check.raw, payload_base) != Some(node_hir)
-                || !self.check.expr_adjustments(payload_inner).is_empty()
-            {
-                return None;
-            }
-        }
+        self.proven_payload_read(payload_inner, node_hir, &chain)?;
         // Every proof is concluded: only now does the head access register
         // as a proven use, so a body that fails any later gate keeps the
         // scan conservative.
@@ -587,6 +554,38 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(block(&[format!(
             "match {place}.is_empty() {{ true => .None, false => .Some({place}[{place}.len() - 1]) }}"
         )]))
+    }
+
+    // One proof for every payload read in a chain machine: the field is
+    // the chain's own payload by DefId on the node owner type, read off the
+    // exact binding rustc resolved, with no adjustments of its own on the
+    // field expression and only builtin derefs carrying the base path — an
+    // overloaded Deref runs user code with arbitrary effects, while the
+    // reference-to-node autoderef is inert by construction.
+    fn proven_payload_read(
+        &self,
+        payload_inner: &'tcx Expr<'tcx>,
+        node_hir: hir::HirId,
+        chain: &Chain<'tcx>,
+    ) -> Option<()> {
+        let E::Field(payload_base, _) = payload_inner.kind else {
+            return None;
+        };
+        let owner = self.check.expr_ty_adjusted(payload_base).ty_adt_def()?;
+        let index = self.check.field_index(payload_inner.hir_id);
+        let overloaded = self
+            .check
+            .expr_adjustments(payload_base)
+            .iter()
+            .any(|adj| matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_))));
+        if owner.non_enum_variant().fields[index].did != chain.payload
+            || local_path_binding(self.check.raw, payload_base) != Some(node_hir)
+            || !self.check.expr_adjustments(payload_inner).is_empty()
+            || overloaded
+        {
+            return None;
+        }
+        Some(())
     }
 
     pub(crate) fn drain_body(&self) -> Option<String> {
