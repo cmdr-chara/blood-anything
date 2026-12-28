@@ -8443,8 +8443,8 @@ let {pair} = {value}[{at}].clone()
             && matches!(self.check.pat_ty(inner).peel_refs().kind(), ty::Slice(_))
     }
 
-    // Blood deliberately has no slice patterns. Compile the safe scalar
-    // subset to a whole-value binding, a length/index guard, and arm-local
+    // Blood deliberately has no slice patterns. Compile supported patterns
+    // to a whole-value binding, a length/index guard, and arm-local
     // bindings. This preserves Rust's single scrutinee evaluation and the
     // fall-through behavior of a failed match.
     fn slice_pattern_plan(
@@ -8461,9 +8461,8 @@ let {pair} = {value}[{at}].clone()
         let ty::Slice(element) = self.check.pat_ty(inner).peel_refs().kind() else {
             return Ok(None);
         };
-        if wide_int(*element) || !(element.is_numeric() || element.is_bool() || element.is_char()) {
-            return Err("non-scalar slice pattern".into());
-        }
+        let scalar = !wide_int(*element)
+            && (element.is_numeric() || element.is_bool() || element.is_char());
         let binder = self.unique_local(format!("baSlice{}", pat.hir_id.local_id.as_u32()));
         let fixed = parts.len();
         let mut tests = Vec::new();
@@ -8482,6 +8481,14 @@ let {pair} = {value}[{at}].clone()
             }
             match part.kind {
                 PatKind::Wild => (),
+                PatKind::Binding(_, key, _, None)
+                    if !scalar && self.check.pat_binding_modes().get(key) == Some(&hir::BindingMode::REF) =>
+                {
+                    // A shared binding names the element in the matched view.
+                    // Reading it into an owned local would move or clone it.
+                    self.bindings.insert(key, access);
+                }
+                _ if !scalar => return Err("non-scalar slice pattern".into()),
                 PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, key, _, None) => {
                     let local = self.local_name(key);
                     prologue.push(format!("let {local}: {} = {access}", self.ty(*element)?));

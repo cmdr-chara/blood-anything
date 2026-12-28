@@ -158,6 +158,62 @@ def run_native_and_check(port, test):
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class CopyArrayPatterns(unittest.TestCase):
+    def test_shared_slice_binding_reads_noncopy_elements_in_place(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "records.rs"
+            source.write_text("""
+pub struct Entry<T> { pub key: u64, pub value: T }
+
+pub fn score<T>(rows: &[Entry<T>]) -> u64 {
+    if let [first, tail @ ..] = rows {
+        tail.iter().fold(first.key, |acc, item| acc * 10 + item.key)
+    } else { 99 }
+}
+
+pub fn direct(rows: &[Entry<u64>]) -> u64 { score(rows) }
+pub fn indirect(rows: &[Entry<u64>]) -> u64 { direct(rows) }
+
+pub fn by_mut(rows: &mut [Entry<u64>]) {
+    if let [first, ..] = rows { first.key += 1; }
+}
+
+pub fn by_value(rows: &[(u64, u64)]) -> u64 {
+    match *rows { [first, ..] => first.0, _ => 0 }
+}
+""")
+            oracle = root / "oracle.rs"
+            oracle.write_text(source.read_text() + """
+fn main() {
+    let rows: Vec<_> = (1..=6).map(|key| Entry { key, value: 0u64 }).collect();
+    for n in 0..=rows.len() { println!("{}", indirect(&rows[..n])); }
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", oracle, "-o", binary], check=True)
+            expected = subprocess.check_output([binary], text=True).splitlines()
+            self.assertEqual(len(expected), 7)
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True, stdout=subprocess.DEVNULL)
+            report = json.loads((port / "translation.json").read_text())
+            todos = {item["name"]: item["todo"] for item in report["functions"]}
+            for name in ("by_mut", "by_value"):
+                self.assertIn("slice pattern", todos[name])
+
+            entries = ", ".join(f"Entry<u64> {{ key: {i}, value: 0 }}" for i in range(1, 7))
+            test = port / "records_test.blood"
+            lines = ["namespace baport", 'test "borrowed record and tail" {',
+                     f"    let rows: Vec<Entry<u64>> = [{entries}]"]
+            for n, result in enumerate(expected):
+                for function in ("score<u64>", "score__u64", "direct", "indirect"):
+                    lines.append(f"    assert {function}(rows[..{n}]) == {result}")
+            test.write_text("\n".join([*lines, "}", ""]))
+            native, check = run_native_and_check(port, test)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
+
     def test_copy_array_bindings_generic_concrete_and_negative(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
