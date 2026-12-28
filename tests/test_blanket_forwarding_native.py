@@ -20,7 +20,7 @@ pub trait Tools: Iterator {
         Self: Sized,
     {
         let mut s = 0u32;
-        while let Some(_) = self.next() { s = s * 10 + 1; }
+        while let Some(v) = self.next() { s = s * 10 + v; }
         s
     }
 }
@@ -59,10 +59,21 @@ fn main() {
 class BlanketForwardingNativeTest(unittest.TestCase):
     def test_non_copy_iterator_forwarding_native_differential(self):
         cargo = shutil.which("cargo")
-        blood = shutil.which("blood") or "/home/ubuntu/.local/ba-tools-023/blood"
-        if not pathlib.Path(blood).exists() and shutil.which("blood") is None:
+        if cargo is None:
+            self.fail("cargo toolchain unavailable")
+        blood = shutil.which("blood")
+        if blood is None:
             self.fail("blood toolchain unavailable")
-        scratch = pathlib.Path(tempfile.mkdtemp(prefix="ba-ncnative-"))
+        toolchain = "nightly-2026-10-01"
+        toolchain_file = REPO / "rust-toolchain.toml"
+        if toolchain_file.exists():
+            for line in toolchain_file.read_text().splitlines():
+                if line.strip().startswith("channel"):
+                    toolchain = line.split("=")[1].strip().strip('"')
+                    break
+        holder = tempfile.TemporaryDirectory(prefix="ba-ncnative-")
+        self.addCleanup(holder.cleanup)
+        scratch = pathlib.Path(holder.name)
         (scratch / "src").mkdir()
         (scratch / "Cargo.toml").write_text(
             "[package]\nname = \"coltest\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
@@ -71,7 +82,7 @@ class BlanketForwardingNativeTest(unittest.TestCase):
         (scratch / "src" / "main.rs").write_text(MAIN_RS)
         # cargo is the oracle: build and run the Rust binary at test time.
         run = subprocess.run(
-            ["rustup", "run", "nightly-2026-10-01", "cargo", "run", "--quiet"],
+            ["rustup", "run", toolchain, "cargo", "run", "--quiet"],
             cwd=scratch, capture_output=True, text=True,
         )
         if run.returncode != 0:
@@ -111,18 +122,19 @@ class BlanketForwardingNativeTest(unittest.TestCase):
                 f'test "drive {length}" {{\n    assert drive({length}) == {value}\n}}\n'
                 f'test "specialized {length}" {{\n    assert specialized({length}) == {value}\n}}\n'
                 f'test "generic direct {length}" {{\n    assert total_generic(move make({length})) == {value}\n}}\n'
+                f'test "instance direct {length}" {{\n    assert total__NcIt(move make({length})) == {value}\n}}\n'
             )
         with open(target / "port.blood", "a") as handle:
             handle.write("\n" + "\n".join(tests))
 
         env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
         check = subprocess.run(
-            [blood, "check", "port.blood"],
+            [blood, "--db", str(target / "checkdb"), "check", "port.blood"],
             cwd=target, env=env, capture_output=True, text=True,
         )
         self.assertEqual(check.returncode, 0, check.stderr[-600:] + check.stdout[-600:])
         native = subprocess.run(
-            [blood, "--db", str(target / "blooddb"), "test", "--engine", "native", "port.blood"],
+            [blood, "--db", str(target / "testdb"), "test", "--engine", "native", "port.blood"],
             cwd=target, env=env, capture_output=True, text=True,
         )
         self.assertEqual(native.returncode, 0, native.stderr[-600:] + native.stdout[-600:])
@@ -131,7 +143,10 @@ class BlanketForwardingNativeTest(unittest.TestCase):
         executed = int(re.search(r"executed=(\d+)", summary).group(1))
         passed = int(re.search(r"passed=(\d+)", summary).group(1))
         failed = int(re.search(r"failed=(\d+)", summary).group(1))
-        self.assertEqual((picked, executed, passed, failed), (12, 12, 12, 0), summary)
+        listed = int(re.search(r"listed=(\d+)", summary).group(1))
+        skipped = int(re.search(r"skipped=(\d+)", summary).group(1)) if "skipped=" in summary else 0
+        refused = int(re.search(r"refused=(\d+)", summary).group(1)) if "refused=" in summary else 0
+        self.assertEqual((listed, picked, executed, passed, failed, skipped, refused), (0, 16, 16, 16, 0, 0, 0), summary)
 
 
 if __name__ == "__main__":

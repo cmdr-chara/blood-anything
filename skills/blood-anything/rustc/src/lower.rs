@@ -13322,10 +13322,16 @@ let {pair} = {value}[{at}].clone()
                         // operand order and treating None as incomparable.
                         if target == id
                             && left == right
-                            && left.ty_adt_def().is_some_and(|d| {
-                                d.is_enum() && d.all_fields().next().is_none()
-                            })
-                            && self.program.types.is_copy(left)
+                            && left.ty_adt_def().is_some()
+                            && {
+                                // Copying the operands into the comparison is
+                                // transparent only for pure data: no Drop glue
+                                // and no interior mutability, so a duplicated
+                                // value cannot diverge from the borrowed
+                                // original Rust compares through.
+                                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                                !left.needs_drop(self.tcx, env) && left.is_freeze(self.tcx, env)
+                            }
                             && matches!(ty::Instance::try_resolve(
                                 self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id), id, types
                             ), Ok(Some(default)) if default.def_id() == id)
