@@ -3169,10 +3169,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                 );
                 return Ok((indexed, false));
             }
+            // VecDeque and LinkedList use the same owned sequence
+            // representation as Vec, so consuming iteration can move their
+            // non-Copy elements through the same pipeline.
             if self.tcx.is_lang_item(id, crate::LangItem::IntoIterIntoIter)
                 && self.check.expr_ty_adjusted(recv) == self.check.expr_ty(recv)
                 && let ty::Adt(def, params) = self.check.expr_ty(recv).kind()
-                && self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                && (self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    || self
+                        .tcx
+                        .is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did())
+                    || self
+                        .tcx
+                        .is_diagnostic_item(rustc_span::Symbol::intern("LinkedList"), def.did()))
                 && !self.program.types.is_copy(params.type_at(0))
             {
                 return self.pipeline_mode(recv, before_args, setup, steps, item, prefer_indexed);

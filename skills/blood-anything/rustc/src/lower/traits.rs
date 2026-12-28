@@ -1847,9 +1847,21 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Option<Code> {
         let tcx = self.tcx;
         let site = self.check.node_args(expr.hir_id);
-        let iterator = self.check.expr_ty(receiver);
+        let receiver_ty = self.check.expr_ty(receiver);
         let accumulator = self.check.expr_ty(init);
         let closure = matches!(callback.kind, E::Closure(_)) && accumulator.is_unit();
+        // Fuse::fold consumes its inner iterator if present. Resolve the
+        // fold witness on that iterator so a custom fold is preserved.
+        let fused = crate::types::is_std_iter_fuse(tcx, receiver_ty);
+        let iterator = if fused {
+            let ty::Adt(_, args) = receiver_ty.kind() else { return None };
+            if closure || !self.local_field_place(receiver) {
+                return None;
+            }
+            args.type_at(0)
+        } else {
+            receiver_ty
+        };
         if !closure {
             let ty::Param(f) = self.check.expr_ty(callback).kind() else {
                 return None;
@@ -1871,7 +1883,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if self.key.args.is_some()
             || !(self.local_field_place(receiver) || into_iter)
             || !matches!(iterator.kind(), ty::Param(_) | ty::Alias(..))
-            || site.type_at(0) != iterator
+            || site.type_at(0) != receiver_ty
             || site.type_at(1) != accumulator
             || site.type_at(2) != self.check.expr_ty(callback)
             || !self.check.expr_adjustments(receiver).is_empty()
@@ -1905,14 +1917,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         );
         Some((|| {
             let owner = self.ty(iterator)?;
-            let source = self.value(receiver)?;
+            let source = if fused { self.direct_value(receiver)? } else { self.value(receiver)? };
             let init = self.value(init)?;
             let f = if closure {
                 self.tuple_fold_literal(callback, item)?
             } else {
                 self.expr(callback)?
             };
-            Ok(format!("BaIteratorFold.fold<{owner}>(move {source}, move {init}, {f})"))
+            let fold = |cursor: &str| format!("BaIteratorFold.fold<{owner}>(move {cursor}, move {init}, {f})");
+            if fused {
+                let inner = self.unique_local(format!("baFuseInner{}", expr.hir_id.local_id.as_u32()));
+                let reduced = fold(&inner);
+                Ok(format!("match move {source}.iter {{ .None => {init}, .Some({inner}) => {reduced} }}"))
+            } else {
+                Ok(fold(&source))
+            }
         })())
     }
 
