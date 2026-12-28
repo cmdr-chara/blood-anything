@@ -551,6 +551,55 @@ impl<'tcx> Lower<'_, 'tcx> {
             .any(|stmt| self.closure_guard_return(stmt).is_some())
     }
 
+    // A destructured tuple item need not be copied as a whole when every
+    // leaf it exposes is either bitwise copyable or itself a reference.
+    // Then no non-copy owned value is moved out of the iterator item;
+    // mutable references can remain write-through projections instead.
+    fn tuple_pattern_leaves_copy_or_ref(&self, pat: &'tcx Pat<'tcx>) -> bool {
+        match pat.kind {
+            PatKind::Wild => {
+                let ty = self.check.pat_ty(pat);
+                ty.is_ref()
+                    || self.tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                        ty,
+                    )
+            }
+            PatKind::Binding(_, key, _, None) => {
+                let ty = self.check.instantiate(self.check.node_type(key));
+                ty.is_ref()
+                    || self.tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                        ty,
+                    )
+            }
+            PatKind::Tuple(parts, dots) => {
+                dots.as_opt_usize().is_none()
+                    && parts
+                        .iter()
+                        .all(|part| self.tuple_pattern_leaves_copy_or_ref(part))
+            }
+            _ => false,
+        }
+    }
+
+    fn tuple_pattern_has_mut_ref(&self, pat: &'tcx Pat<'tcx>) -> bool {
+        match pat.kind {
+            PatKind::Wild => matches!(
+                self.check.pat_ty(pat).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            ),
+            PatKind::Binding(_, key, _, None) => matches!(
+                self.check.instantiate(self.check.node_type(key)).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            ),
+            PatKind::Tuple(parts, _) => parts
+                .iter()
+                .any(|part| self.tuple_pattern_has_mut_ref(part)),
+            _ => false,
+        }
+    }
+
     pub(crate) fn bind_pattern(
         &mut self,
         pat: &'tcx Pat<'tcx>,
@@ -574,6 +623,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     _ => false,
                 }
             }))
+            && !(self.tuple_pattern_leaves_copy_or_ref(pat)
+                && self.tuple_pattern_has_mut_ref(pat))
             && !self.plain_copy_data(ty)
             && !self.program.types.cloneable_data(ty)
         {
@@ -8497,8 +8548,8 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did())))
             && let PatKind::Tuple([index_pat, value], dots) = field.pat.kind
             && dots.as_opt_usize().is_none()
-            && let PatKind::Binding(hir::BindingMode::NONE, index_key, _, None) = index_pat.kind
-            && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = value.kind
+            && (matches!(index_pat.kind, PatKind::Wild)
+                || matches!(index_pat.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None)))
             && let Some(place) = self.exclusive_place(place, &mut setup)?
         {
             let len = self.unique_local(format!("baEnumLen{}", source.hir_id.local_id.as_u32()));
@@ -8523,8 +8574,10 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     ));
                 }
             }
-            self.bindings.insert(index_key, binder.clone());
-            self.bindings.insert(key, format!("{place}[{binder}]"));
+            if let PatKind::Binding(_, index_key, _, None) = index_pat.kind {
+                self.bindings.insert(index_key, binder.clone());
+            }
+            self.bind_pattern(value, &format!("{place}[{binder}]"), &mut steps)?;
             steps.push(self.expr(some.body)?);
             setup.push(format!("for {binder} in {start}..{len} {}", block(&steps)));
             return Ok(block(&setup));
