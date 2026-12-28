@@ -10415,8 +10415,23 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         let name = trait_name(tcx, copy);
         let mut methods = Vec::new();
         let mut implementations = Vec::new();
+        let slice_cursor = used_external.contains("baSliceCursor<");
+        if slice_cursor {
+            // Detach a whole shared slice before returning the iterator. Blood
+            // otherwise tracks a loop binding borrowed from a mutable cursor
+            // through the surrounding Option payload.
+            definitions.push(format!(
+                "fn baSliceCursor<T: Copy + {name}>(items: [T]) -> (Vec<T>, (u64, u64)) from {{}} {{
+    let data: Vec<T> = []
+    for item in items {{ data.push({name}.copy_value(item)) }}
+    (move data, (0u64, items.len()))
+}}"
+            ));
+        }
         for (method, mode) in [("copy_value", ""), ("copy_result", "move ")] {
-            if used_external.contains(&format!("{name}.{method}(")) {
+            if (slice_cursor && method == "copy_value")
+                || used_external.contains(&format!("{name}.{method}("))
+            {
                 let signature = format!("fn {method}({mode}value: Self) -> Self");
                 methods.push(format!("{signature} from {{}}"));
                 implementations.push(format!("{signature} {{ value }}"));

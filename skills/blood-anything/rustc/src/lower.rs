@@ -916,12 +916,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Err("struct update type".into());
         };
         let types = &self.program.types;
+        // A non-Copy update on a place constructs a fresh record. Explicit
+        // fields are evaluated below, and copy_update_fields checks each
+        // inherited field, so the old record need not itself be cloneable.
+        let fieldwise = !types.is_copy(ty)
+            && self.update_place(base)
+            && !types.is_partial_view(ty)
+            && !def.has_dtor(self.tcx);
         if !def.is_struct()
             || !def.did().is_local()
             || def.non_enum_variant().ctor.is_some()
             || self.check.expr_ty(base) != ty
             || types.borrowed(ty)
-            || !types.cloneable_data(ty)
+            || (!fieldwise && !types.cloneable_data(ty))
             || ty
                 .walk()
                 .filter_map(|arg| arg.as_type())
@@ -9464,7 +9471,7 @@ let {pair} = {value}[{at}].clone()
                                 // Construct its Chars at the immediately following use.
                                 let text = self.direct_chars_receiver(init)
                                     .is_some_and(|recv| self.expr_local(recv).is_some());
-                                adapter || grouped || text
+                                adapter || grouped || text || self.parallel_slice_owner(init).is_some()
                             })
                         && match b.stmts.get(statement_index + 1).map(|next| next.kind) {
                             Some(StmtKind::Let(next)) => next.init,

@@ -14552,6 +14552,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(code);
         }
         if name == "for_each"
+            && let [callback] = args
+            && tcx.trait_of_assoc(id).is_some_and(|tr| {
+                !tr.is_local() && tcx.def_path_str(tr) == "rayon::iter::ParallelIterator"
+            })
+        {
+            return self.parallel_slice_for_each(receiver, callback);
+        }
+        if name == "for_each"
             && tcx
                 .trait_of_assoc(id)
                 .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Iterator))
@@ -14936,6 +14944,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ]));
             }
             let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            // Cloning slice::Iter copies the two cursor positions and
+            // shares the immutable data without calling the element's Clone.
+            if let Some(element) = self.program.types.slice_iter_element(ty)
+                && matches!(element.kind(), ty::Param(_))
+                && tcx.type_is_copy_modulo_regions(env, element)
+                && self.check.expr_ty(e) == ty
+            {
+                return Ok(format!("({}).clone()", self.expr(receiver)?));
+            }
             let inert_structural_copy = self.program.types.cloneable_data(ty)
                 && !self.handwritten_clone_in_tree(ty, id, 0, &mut HashSet::new());
             if let ty::Adt(def, params) = ty.kind()

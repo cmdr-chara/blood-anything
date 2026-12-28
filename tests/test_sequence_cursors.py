@@ -41,12 +41,20 @@ pub fn cloned_back<T: Clone>(c: &mut Iter<'_, T>) -> Option<T> {
     c.next_back().cloned()
 }
 pub fn generic_snapshot<T: Copy>(c: &[T]) -> Iter<'_, T> { c.iter() }
+pub fn snapshot_bytes(c: &[u8]) -> Iter<'_, u8> { generic_snapshot(c) }
+pub fn duplicate<'a, T: Copy>(c: &Iter<'a, T>) -> Iter<'a, T> { c.clone() }
+pub fn duplicate_bytes<'a>(c: &Iter<'a, u8>) -> Iter<'a, u8> { duplicate(c) }
+pub fn cloned_snapshot<T: Clone>(c: &[T]) -> Iter<'_, T> { c.iter() }
 pub fn no_copy<'a, T>(c: &mut Iter<'a, T>) -> Option<&'a T> { c.next() }
 """
         oracle = """
 fn main() {
-    let mut c = [11u8, 3, 0, 7, 5].iter();
+    let mut c = snapshot_bytes(&[11u8, 3, 0, 7, 5]);
     for _ in 0..4 {
+        let mut copy = duplicate_bytes(&c);
+        let first = front_byte(&mut copy);
+        assert_eq!(first, front_byte(&mut duplicate_bytes(&c)));
+        println!("{first:?}");
         for value in [front_byte(&mut c), back_byte(&mut c)] {
             println!("{value:?}");
         }
@@ -62,24 +70,27 @@ fn main() {
             subprocess.run([*CLI, rust, port], check=True, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
             blocked = {f["rust"] for f in report["functions"] if f["todo"]}
-            self.assertEqual(blocked, {"cloned_back", "generic_snapshot", "no_copy"})
+            self.assertEqual(blocked, {"cloned_back", "cloned_snapshot", "no_copy"})
             rust.write_text(source + oracle)
             subprocess.run(["rustc", "+" + TOOLCHAIN, rust, "-o", root / "oracle"], check=True)
             expected = subprocess.check_output([root / "oracle"], text=True).splitlines()
-            self.assertEqual(len(expected), 12)
+            self.assertEqual(len(expected), 16)
             cases = ["namespace baport"]
-            for front, back, show in [
-                ("read_front<u8>", "read_back<u8>", "show<u8>"),
-                ("read_front__u8", "read_back__u8", "show__u8"),
-                ("front_byte", "back_byte", "show_bytes"),
+            for front, back, show, snapshot, duplicate in [
+                ("read_front<u8>", "read_back<u8>", "show<u8>", "generic_snapshot<u8>", "duplicate<u8>"),
+                ("read_front__u8", "read_back__u8", "show__u8", "generic_snapshot__u8", "duplicate__u8"),
+                ("front_byte", "back_byte", "show_bytes", "snapshot_bytes", "duplicate_bytes"),
             ]:
                 cases.extend([
                     f'test "alternating {front} and {back}" {{',
                     "    let data: Vec<u8> = [11u8, 3u8, 0u8, 7u8, 5u8]",
-                    "    let c = (move data, (0u64, 5u64))",
+                    f"    let c = {snapshot}(data[..])",
                 ])
-                for index in range(0, len(expected), 3):
-                    first, last, remaining = expected[index:index + 3]
+                for index in range(0, len(expected), 4):
+                    cloned, first, last, remaining = expected[index:index + 4]
+                    self.assertEqual(first, cloned)
+                    cases.append(f"    let copy{index} = {duplicate}(c)")
+                    cases.append(f"    assert {front}(mut copy{index}) == Option<u8>.{cloned}")
                     for method, value in [(front, first), (back, last)]:
                         cases.append(f"    assert {method}(mut c) == Option<u8>.{value}")
                     cases.append(f'    assert {show}(c) == "{remaining}"')

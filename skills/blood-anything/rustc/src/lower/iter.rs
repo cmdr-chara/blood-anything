@@ -1089,6 +1089,145 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
+    // Only a direct Rayon slice traversal can be serialized. Resolve the
+    // adjusted receiver too: a custom conversion can return IterMut while
+    // modifying other state or selecting only a subslice.
+    pub(super) fn parallel_slice_owner(&self, iter: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+        let E::MethodCall(_, owner, [], _) = iter.kind else {
+            return None;
+        };
+        let id = self.check.type_dependent_def_id(iter.hir_id)?;
+        let tr = self.tcx.trait_of_assoc(id)?;
+        let cursor = self.check.expr_ty(iter).ty_adt_def()?;
+        let adjusted = self.check.expr_ty_adjusted(owner).peel_refs();
+        if tr.is_local()
+            || cursor.did().krate != tr.krate
+            || !self.fixed_local(owner)
+            || self.tcx.item_name(id).as_str() != "par_iter_mut"
+            || self.tcx.def_path_str(tr) != "rayon::iter::IntoParallelRefMutIterator"
+            || self.tcx.def_path_str(cursor.did()) != "rayon::slice::IterMut"
+            || !(adjusted.is_slice() || self.program.types.vec_element(adjusted).is_some())
+        {
+            return None;
+        }
+        Some(owner)
+    }
+
+    // Admit only total scalar operations. A panic partway through a loop
+    // could expose a different subset of writes under a parallel schedule.
+    fn parallel_scalar_expr(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        let ty = self.check.expr_ty(expr);
+        if self
+            .check
+            .expr_adjustments(expr)
+            .iter()
+            .any(|a| matches!(a.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_))))
+        {
+            return false;
+        }
+        match expr.kind {
+            E::Path(ref path) => match self.check.qpath_res(path, expr.hir_id) {
+                Res::Local(_) => {
+                    let ty = ty.peel_refs();
+                    ty.is_primitive()
+                        || matches!(ty.kind(), ty::Array(element, _) if element.is_primitive())
+                }
+                Res::Def(hir::def::DefKind::AssocFn, _) => true,
+                _ => false,
+            },
+            E::Block(..) | E::DropTemps(_) | E::Assign(..) | E::Lit(_) => true,
+            E::Cast(inner, _) => ty.is_numeric() && self.check.expr_ty(inner).is_numeric(),
+            E::Unary(UnOp::Deref, inner) => self.check.expr_ty(inner).is_ref(),
+            E::Binary(_, lhs, rhs) => {
+                ty.is_floating_point()
+                    && self.check.expr_ty(lhs) == ty
+                    && self.check.expr_ty(rhs) == ty
+            }
+            E::MethodCall(_, receiver, _, _) => {
+                if let Some((table, index)) = self.unchecked_slice_method(expr, false) {
+                    // A byte converted to usize is in bounds for every such table.
+                    return matches!(self.check.expr_ty(table).kind(), ty::Array(_, n)
+                        if crate::types::array_len(self.tcx, *n).is_some_and(|len| len >= 256))
+                        && matches!(index.kind, E::Cast(byte, _) if self.check.expr_ty(byte) == self.tcx.types.u8);
+                }
+                self.check.expr_ty(receiver).peel_refs().is_integral()
+                    && self
+                        .check
+                        .type_dependent_def_id(expr.hir_id)
+                        .is_some_and(|id| {
+                            self.tcx.crate_name(id.krate).as_str() == "core"
+                                && self.tcx.trait_of_assoc(id).is_none()
+                                && matches!(
+                                    self.tcx.item_name(id).as_str(),
+                                    "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+                                )
+                        })
+            }
+            E::Call(fun, [_, _]) => {
+                matches!(*self.check.expr_ty(fun).kind(), ty::FnDef(id, _)
+                    if ty.is_floating_point()
+                        && matches!(self.tcx.crate_name(id.krate).as_str(), "core" | "std")
+                        && self.tcx.trait_of_assoc(id).is_none()
+                        && matches!(self.tcx.item_name(id).as_str(), "min" | "max"))
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn parallel_slice_for_each(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let source = self
+            .expr_local(recv)
+            .and_then(|key| self.lazy_iterators.remove(&key))
+            .unwrap_or(recv);
+        let owner = self
+            .parallel_slice_owner(source)
+            .ok_or("parallel mutable slice conversion")?;
+        let ty = self.check.expr_ty(owner).peel_refs();
+        let E::Path(ref path) = owner.kind else {
+            return Err("parallel mutable slice conversion".into());
+        };
+        let mut place = self.path(owner, path)?;
+        if !(ty.is_slice() || self.program.types.vec_element(ty).is_some()) {
+            let field = self
+                .deref_vec_field(ty, true)
+                .ok_or("parallel mutable slice conversion")?;
+            place = format!("{place}.{field}");
+        }
+
+        let E::Closure(closure) = callback.kind else {
+            return Err("parallel for_each callback capture".into());
+        };
+        struct Scan<'a, 'b, 'tcx> {
+            lower: &'a Lower<'b, 'tcx>,
+            valid: bool,
+        }
+        impl<'tcx> Visitor<'tcx> for Scan<'_, '_, 'tcx> {
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                self.valid &= self.lower.parallel_scalar_expr(expr);
+                if self.valid {
+                    intravisit::walk_expr(self, expr);
+                }
+            }
+        }
+        let mut scan = Scan {
+            lower: self,
+            valid: true,
+        };
+        scan.visit_expr(self.tcx.hir_body(closure.body).value);
+        if !scan.valid {
+            return Err("parallel for_each callback capture".into());
+        }
+        let item = self.unique_local(format!("baItem{}", recv.hir_id.local_id.as_u32()));
+        let mut setup = Vec::new();
+        let body = self.iterator_callback(callback, &[&item], &mut setup)?;
+        setup.push(format!("for {item} in mut {place} {}", block(&[body])));
+        Ok(block(&setup))
+    }
+
     pub(super) fn closure(
         &mut self,
         expr: &'tcx Expr<'tcx>,
@@ -5290,11 +5429,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         else {
             return Ok(None);
         };
+        let source_ty = self.check.expr_ty(receiver).peel_refs();
+        if matches!(element.kind(), ty::Param(_)) && source_ty.is_slice() {
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            if !self.tcx.type_is_copy_modulo_regions(env, element) {
+                return Ok(None);
+            }
+            self.copy_witness(element)?;
+            let element_ty = self.ty(element)?;
+            let source = self.expr(receiver)?;
+            return Ok(Some(format!("baSliceCursor<{element_ty}>({source})")));
+        }
         if wide_int(element) || !self.program.types.slice_snapshot_element(element) {
             return Ok(None);
         }
         let element_ty = self.ty(element)?;
-        let source_ty = self.check.expr_ty(receiver).peel_refs();
         let source = self.expr(receiver)?;
         let snapshot = match *source_ty.kind() {
             ty::Adt(def, _) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {

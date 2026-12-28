@@ -70,6 +70,8 @@ class ImageprocHistogram(unittest.TestCase):
                 "min_max",
                 "otsu_level",
                 "kapur_level",
+                "equalize_histogram",
+                "equalize_histogram_mut",
                 "match_histogram",
                 "match_histogram_mut",
                 "filter__bilateral__GaussianEuclideanColorDistance_color_distance",
@@ -84,13 +86,13 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
+imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false, features = ["rayon"] }}
 ''')
             (root / "src/main.rs").write_text(r'''
 use imageproc::definitions::Image;
 use imageproc::image::{GenericImageView, Luma, Pixel, Rgb};
 use imageproc::filter::bilateral::{ColorDistance, GaussianEuclideanColorDistance};
-use imageproc::contrast::{kapur_level, match_histogram, match_histogram_mut, otsu_level};
+use imageproc::contrast::{equalize_histogram, equalize_histogram_mut, kapur_level, match_histogram, match_histogram_mut, otsu_level};
 use imageproc::stats::{cumulative_histogram, histogram, min_max, percentile};
 use std::cmp::{max, min};
 
@@ -119,6 +121,20 @@ fn contrast_case(index: usize, values: Vec<u8>, target: &Image<Luma<u8>>) {
     for p in [0, 1, 25, 50, 75, 99, 100] {
         println!("    assert percentile(input, {p}u8) == {}u8", percentile(&input, p));
     }
+    let equalized = equalize_histogram(&input);
+    println!("    let equalized = equalize_histogram(input)");
+    println!("    assert equalized.width == {}u32", equalized.width());
+    println!("    assert equalized.height == {}u32", equalized.height());
+    println!("    assert equalized.data == [{}]", blood_bytes(&equalized));
+    println!("    assert input.data == [{}]", blood_bytes(&input));
+    let mut direct = input.clone();
+    equalize_histogram_mut(&mut direct);
+    println!("    let direct = input.clone()");
+    println!("    equalize_histogram_mut(mut direct)");
+    println!("    assert direct.width == {}u32", direct.width());
+    println!("    assert direct.height == {}u32", direct.height());
+    println!("    assert direct.data == [{}]", blood_bytes(&direct));
+    println!("    assert input.data == [{}]", blood_bytes(&input));
     let matched = match_histogram(&input, target);
     println!("    let matched = match_histogram(input, target)");
     println!("    assert matched.width == {}u32", matched.width());

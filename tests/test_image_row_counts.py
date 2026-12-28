@@ -52,13 +52,31 @@ fn main() {
     }
     for (width, height) in [(0, 3), (3, 0), (1, 1), (1, 4), (3, 2), (5, 3)] {
         let image = GrayImage::from_fn(width, height, |x, y| image::Luma([(y * width + x + 7) as u8]));
+        let mut numbered = image.enumerate_rows();
+        print!("{width} {height}");
+        for _ in 0..height + 2 {
+            print!("|{} ", numbered.len());
+            if let Some((row, pixels)) = numbered.next() {
+                print!("{row}");
+                for (x, y, pixel) in pixels {
+                    print!(" {x} {y} {}", pixel.0[0]);
+                }
+            } else {
+                print!("-1");
+            }
+        }
+        println!();
         let mut pixels = image.enumerate_pixels();
         print!("{width} {height}");
         for _ in 0..width * height + 2 {
-            print!("|{pixels:?}|");
+            let mut copy = pixels.clone();
+            print!("|{copy:?}|");
+            let cloned = copy.next();
             let (low, high) = pixels.size_hint();
             print!(" {} {low} {}", pixels.len(), high.unwrap());
-            match pixels.next() {
+            let original = pixels.next();
+            assert_eq!(cloned, original);
+            match original {
                 Some((x, y, p)) => print!(" {x} {y} {}", p.0[0]),
                 None => print!(" -1 -1 -1"),
             }
@@ -135,6 +153,52 @@ test "remaining rows {width} by {height} after {step}" {{
 """
 
 
+def numbered_case(line):
+    dimensions, *states = line.split("|")
+    width, height = map(int, dimensions.split())
+    assert len(states) == height + 2
+    data = ", ".join(f"Luma<u8> {{ field0: [{i + 7}u8] }}" for i in range(max(1, width * height)))
+    prefix = "images__buffer__EnumerateRows__a__P"
+    pixel = "images__buffer__EnumeratePixels__a__P__next<Luma<u8>>"
+    checks = []
+    for index, state in enumerate(states):
+        count, row, *values = map(int, state.split())
+        checks.extend([
+            f"    assert {prefix}__len<Luma<u8>>(it) == {count}u64",
+            f"    let item{index} = {prefix}__next<Luma<u8>>(mut it)",
+            f"    assert it.y == {index + 1}u32",
+        ])
+        if row == -1:
+            checks.append(f"    assert match move item{index} {{ .None => true, .Some(_) => false }}")
+            continue
+        assert len(values) == 3 * width
+        checks.extend([
+            f"    match move item{index} {{ .None => {{ assert false }}, .Some(pair) => {{",
+            f"        assert pair.0 == {row}u32",
+            "        let pixels = move pair.1",
+        ])
+        for offset in range(0, len(values), 3):
+            x, y, value = values[offset:offset + 3]
+            checks.append(
+                f"        assert match {pixel}(mut pixels) {{ .None => false, .Some(p) => "
+                f"p.0 == {x}u32 && p.1 == {y}u32 && p.2.field0[0] == {value}u8 }}"
+            )
+        checks.extend([
+            f"        assert match {pixel}(mut pixels) {{ .None => true, .Some(_) => false }}",
+            "    } }",
+        ])
+    return f"""
+test "numbered rows {width} by {height}" {{
+    let data = [{data}]
+    let rows = images__buffer__Rows__a__P__with_image<Luma<u8>>(
+        data[..{width * height}], {width}u32, {height}u32
+    )
+    let it = EnumerateRows<Luma<u8>> {{ rows: rows, y: 0u32, width: {width}u32 }}
+{chr(10).join(checks)}
+}}
+"""
+
+
 def pixel_case(line):
     dimensions, *states = line.split("|")
     width, height = map(int, dimensions.split())
@@ -146,18 +210,22 @@ def pixel_case(line):
         debug, values = states[index:index + 2]
         length, low, high, x, y, value = map(int, values.split())
         checks.extend([
+            f"    let copy{index} = images__buffer__EnumeratePixels_____P__clone<Luma<u8>>(it)",
+            f'    assert images__buffer__EnumeratePixels_____P__fmt_debug<Luma<u8>>(copy{index}) == "{debug}"',
+            f"    let cloned{index} = {prefix}__next<Luma<u8>>(mut copy{index})",
             f'    assert images__buffer__EnumeratePixels_____P__fmt_debug<Luma<u8>>(it) == "{debug}"',
             f"    assert {prefix}__len<Luma<u8>>(it) == {length}u64",
             f"    assert {prefix}__size_hint<Luma<u8>>(it) == ({low}u64, Option<u64>.Some({high}u64))",
             f"    let item{index} = {prefix}__next<Luma<u8>>(mut it)",
         ])
-        if value < 0:
-            checks.append(f"    assert match item{index} {{ .None => true, .Some(_) => false }}")
-        else:
-            checks.append(
-                f"    assert match item{index} {{ .None => false, .Some(p) => "
-                f"p.0 == {x}u32 && p.1 == {y}u32 && p.2.field0[0] == {value}u8 }}"
-            )
+        for item in (f"cloned{index}", f"item{index}"):
+            if value < 0:
+                checks.append(f"    assert match {item} {{ .None => true, .Some(_) => false }}")
+            else:
+                checks.append(
+                    f"    assert match {item} {{ .None => false, .Some(p) => "
+                    f"p.0 == {x}u32 && p.1 == {y}u32 && p.2.field0[0] == {value}u8 }}"
+                )
     return f"""
 test "enumerate pixels {width} by {height}" {{
     let data: Vec<Luma<u8>> = [{data}]
@@ -189,7 +257,7 @@ image = {{ path = "{IMAGE.resolve().as_posix()}", default-features = false }}
             lines = subprocess.check_output(
                 ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"], cwd=root, text=True
             ).splitlines()
-            self.assertEqual(len(lines), 31)
+            self.assertEqual(len(lines), 37)
             port = root / "port"
             subprocess.run([*CLI, IMAGE / "Cargo.toml", port], check=True, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
@@ -208,7 +276,8 @@ impl BaTrait_std_fmt_Debug for Luma<u8> {
 }
 """ + "".join(map(constructor_case, lines[:4]))
                 + "".join(map(row_case, lines[4:25]))
-                + "".join(map(pixel_case, lines[25:])))
+                + "".join(map(numbered_case, lines[25::2]))
+                + "".join(map(pixel_case, lines[26::2])))
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             check = subprocess.run(
                 ["blood", "check", "--all-errors", "--json", "--db", root / "check.db"],
@@ -224,4 +293,4 @@ impl BaTrait_std_fmt_Debug for Luma<u8> {
             )
             output = native.stdout + native.stderr
             self.assertEqual(native.returncode, 0, output)
-            self.assertIn("picked=35 executed=35 passed=35 failed=0 skipped=0 refused=0", output)
+            self.assertIn("picked=41 executed=41 passed=41 failed=0 skipped=0 refused=0", output)
