@@ -3945,6 +3945,16 @@ impl<'tcx> Function<'tcx> {
                         // A call to next may consume just a prefix. Keep the
                         // actual cursor so later items stay unevaluated.
                         && !uses.iterator_cursors.contains(&param.index)
+                        // The slice rewrite covers plain iteration only. A
+                        // direct use of any other trait — a blanket-provided
+                        // method like position_minmax — would have no
+                        // witness for the rewritten slice, so the parameter
+                        // must keep its iterator shape instead of emitting
+                        // an unbound instantiation.
+                        && !uses.direct.iter().any(|&(tr, index)| {
+                            index == param.index
+                                && Some(tr) != tcx.lang_items().iterator_trait()
+                        })
                         && let Some(item) = stream(types, id, param) =>
                 {
                     self.streams.insert(param.index, item);
