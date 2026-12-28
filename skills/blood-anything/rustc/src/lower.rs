@@ -5732,7 +5732,10 @@ let {pair} = {value}[{at}].clone()
                 // reinsertion probes the key in the sorted pair storage of
                 // the untouched owner copy. The probe is guaranteed to hit:
                 // the key was present when the loan was taken and the
-                // exclusive borrow proves nobody else mutated the map.
+                // exclusive borrow proves nobody else mutated the map. The
+                // key expression is never re-evaluated: the captured local
+                // only locates the pair, and the reinserted pair keeps the
+                // originally stored key rather than the query form.
                 let pairs = match field {
                     Some(field) => format!("baWbMap.{field}"),
                     None => "baWbMap".to_string(),
@@ -5744,7 +5747,7 @@ let {pair} = {value}[{at}].clone()
                     None => format!("{owner_place} = .{variant}(move baWbPairs)"),
                 };
                 format!(
-                    "{{ match {loan_name}[1] {{ .{variant} {{ field0: baWbMap }} => {{ let baWbPairs = ({pairs}).clone(); let baWbAt: u64 = 0; while baWbAt < baWbPairs.len() && baWbPairs[baWbAt].0 < {key} {{ baWbAt = baWbAt + 1 }}; if baWbAt < baWbPairs.len() && baWbPairs[baWbAt].0 == {key} {{ baWbPairs[baWbAt] = (({key}).clone(), ({loan_name}[0]).clone()); {rebuild} }} }}, _ => () }} }}"
+                    "{{ match {loan_name}[1] {{ .{variant} {{ field0: baWbMap }} => {{ let baWbPairs = ({pairs}).clone(); let baWbAt: u64 = 0; while baWbAt < baWbPairs.len() && baWbPairs[baWbAt].0 < {key} {{ baWbAt = baWbAt + 1 }}; if baWbAt < baWbPairs.len() && baWbPairs[baWbAt].0 == {key} {{ baWbPairs[baWbAt] = ((baWbPairs[baWbAt].0).clone(), ({loan_name}[0]).clone()); {rebuild} }} }}, _ => () }} }}"
                 )
             }
             crate::program::LoanProjectionKind::OptionalField(field) => {

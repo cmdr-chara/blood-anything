@@ -3266,7 +3266,17 @@ fn forwarding_tree_lookup<'tcx>(
     let hir::ExprKind::Path(ref self_path) = base.kind else {
         return false;
     };
-    if !matches!(body_check.qpath_res(self_path, base.hir_id), Res::Local(_)) {
+    let PatKind::Binding(_, self_local, _, None) = body.params[0].pat.kind else {
+        return false;
+    };
+    if !matches!(body_check.qpath_res(self_path, base.hir_id), Res::Local(found) if found == self_local) {
+        return false;
+    }
+    // The receiver field access itself must not adjust through a custom
+    // Deref before reaching the inner map.
+    if body_check.expr_adjustments(receiver).iter().any(|adjust| {
+        matches!(adjust.kind, ty::adjustment::Adjust::Deref(ty::adjustment::DerefAdjustKind::Overloaded(_)))
+    }) {
         return false;
     }
     // The argument must pass the key parameter unchanged.
@@ -3310,8 +3320,8 @@ fn loan_keyed_variant_binding<'tcx>(
         return None;
     };
     let direct = types.tree_map_parts(*map_ty);
-    let (field, value_ty) = if let Some((_, value_ty)) = direct {
-        (None, value_ty)
+    let (field, key_ty, value_ty) = if let Some((key_ty, value_ty)) = direct {
+        (None, key_ty, value_ty)
     } else {
         let ty::Adt(def, args) = map_ty.kind() else {
             return None;
@@ -3324,12 +3334,20 @@ fn loan_keyed_variant_binding<'tcx>(
             .type_of(single.did)
             .instantiate(tcx, args)
             .skip_normalization();
-        let Some((_, value_ty)) = types.tree_map_parts(field_ty) else {
+        let Some((key_ty, value_ty)) = types.tree_map_parts(field_ty) else {
             return None;
         };
-        (Some(ident(single.name).to_string()), value_ty)
+        (Some(ident(single.name).to_string()), key_ty, value_ty)
     };
     if value_ty != owner {
+        return None;
+    }
+    // The probe compares keys with Blood's string ordering, so the stored
+    // key must be exactly String and the query exactly str: any other pair
+    // would order through user Ord or Borrow implementations the probe
+    // never runs.
+    let is_string = matches!(key_ty.kind(), ty::Adt(def, _) if tcx.is_lang_item(def.did(), crate::LangItem::String));
+    if !is_string {
         return None;
     }
     let Res::Def(DefKind::Ctor(..), ctor) = check.qpath_res(path, arm.pat.hir_id) else {
@@ -3353,6 +3371,21 @@ fn loan_keyed_variant_binding<'tcx>(
         return None;
     }
     if loan_path_local(check, receiver) != Some(key) {
+        return None;
+    }
+    // No adjustment on the receiver or the key may run a user Deref: the
+    // copy-out probe and reinsertion never repeat that code. The builtin
+    // dereference of a plain reference is transparent.
+    let no_custom_deref = |expr: &hir::Expr<'tcx>| {
+        check.expr_adjustments(expr).iter().all(|adjust| {
+            !matches!(adjust.kind, ty::adjustment::Adjust::Deref(ty::adjustment::DerefAdjustKind::Overloaded(_)))
+        })
+    };
+    if !no_custom_deref(receiver) || !no_custom_deref(key_expr) {
+        return None;
+    }
+    let query = check.expr_ty(key_expr).peel_refs();
+    if !query.is_str() {
         return None;
     }
     let param = loan_param_position(check, key_expr, fn_body)?;

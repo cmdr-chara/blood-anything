@@ -296,6 +296,84 @@ pub fn probe(x: u32) -> u32 {
         outcome = subprocess.run([*CLI, self.source, self.port, "--verify"], capture_output=True)
         self.assertNotEqual(outcome.returncode, 0)
 
+    def test_negative_wrapper_custom_derefmut(self):
+        """A single-field wrapper whose get_mut resolution reaches
+        BTreeMap::get_mut through a user DerefMut would run arbitrary code
+        the probe never repeats; the shape must be rejected."""
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub struct Tricky { inner: BTreeMap<String, Val> }
+impl std::ops::Deref for Tricky {
+    type Target = BTreeMap<String, Val>;
+    fn deref(&self) -> &BTreeMap<String, Val> { panic!("effect") }
+}
+impl std::ops::DerefMut for Tricky {
+    fn deref_mut(&mut self) -> &mut BTreeMap<String, Val> { panic!("effect") }
+}
+
+pub enum Val { Obj(Tricky), N(u32) }
+
+pub fn obj_get_mut<'a>(v: &'a mut Val, key: &str) -> Option<&'a mut Val> {
+    match v {
+        Val::Obj(map) => map.get_mut(key),
+        _ => None,
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        self.assertIsNotNone(todos.get("obj_get_mut"))
+
+    def test_negative_non_string_keys(self):
+        """Keys ordered through user Ord or Borrow implementations never
+        match the probe's string ordering; only String keys qualify."""
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub struct K(pub u32);
+pub enum Val { Obj(BTreeMap<K, Val>), N(u32) }
+
+pub fn obj_get_mut<'a>(v: &'a mut Val, key: &K) -> Option<&'a mut Val> {
+    match v {
+        Val::Obj(map) => map.get_mut(key),
+        _ => None,
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        self.assertIsNotNone(todos.get("obj_get_mut"))
+
+    def test_negative_forwarding_not_self(self):
+        """A forwarding body that reads the field through anything but the
+        self parameter itself is not a proven pass-through."""
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub struct Wrap { inner: BTreeMap<String, Val> }
+
+impl Wrap {
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Val> {
+        let alias = &mut *self;
+        alias.inner.get_mut(key)
+    }
+}
+
+pub enum Val { Obj(Wrap), N(u32) }
+
+pub fn obj_get_mut<'a>(v: &'a mut Val, key: &str) -> Option<&'a mut Val> {
+    match v {
+        Val::Obj(map) => map.get_mut(key),
+        _ => None,
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        self.assertIsNotNone(todos.get("obj_get_mut"))
+
     def test_negative_computed_key(self):
         """A key computed in place cannot be repeated at the caller."""
         todos = self.verify("""
