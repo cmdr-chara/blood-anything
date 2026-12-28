@@ -1300,35 +1300,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             if capture.is_by_ref() {
                 continue;
             }
-            // FnMut parameters have a callable signature in Blood, not a
-            // named type. An immutable non-Copy parameter cannot be copied or
-            // reinitialized after the move capture, so the inlined callback
-            // can use it directly with the same state.
-            if let ty::Param(param) = ty.kind()
-                && self.program.functions[&self.key].callables.contains_key(&param.index)
+            // A move capture makes the outer binding dead in Rust, and an
+            // inlined closure cannot outlive the expression that consumes
+            // it, so a later reinitialization of the variable can never
+            // interleave with the callback invocations. Using the same slot
+            // directly is exact: its mutations across iterations are the
+            // moved closure's own state. Param types are skipped as values
+            // too because a generic cannot be copied into a fresh capture
+            // temporary without a proof that it is plain data.
+            if let ty::Param(_) = ty.kind()
+                && capture.place.projections.is_empty()
             {
-                let root = capture.get_root_variable();
-                let immutable_parameter = self
-                    .tcx
-                    .hir_body_owned_by(self.id.expect_local())
-                    .params
-                    .iter()
-                    .any(|param| {
-                        param.pat.hir_id == root
-                            && matches!(
-                                param.pat.kind,
-                                PatKind::Binding(hir::BindingMode::NONE, _, _, None)
-                            )
-                    });
-                if immutable_parameter
-                    && !self.tcx.type_is_copy_modulo_regions(
-                        ty::TypingEnv::post_analysis(self.tcx, self.id),
-                        ty,
-                    )
-                {
-                    continue;
-                }
-                return Err("owned iterator callback capture".into());
+                continue;
             }
             if !capture.place.projections.is_empty() {
                 return Err("projected iterator capture by value".into());
@@ -4452,7 +4435,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         match recv.kind {
             E::Path(_) => true,
             E::Field(base, _) => {
-                matches!(self.tcx.item_name(terminal).as_str(), "find" | "find_map" | "rfind" | "try_fold")
+                matches!(self.tcx.item_name(terminal).as_str(), "find" | "find_map" | "rfind" | "try_fold" | "fold")
                     && self.expr_local(base).is_some()
                     && self.check.expr_ty(base).peel_refs() == self.check.expr_ty_adjusted(base).peel_refs()
                     && self.check.expr_ty(base).peel_refs().ty_adt_def().is_some_and(|def| def.is_struct())
@@ -4476,6 +4459,46 @@ impl<'tcx> Lower<'_, 'tcx> {
         let reborrow = crate::types::reversed_reborrow(self.tcx, &self.check, terminal, recv);
         let reverse = reborrow.is_some() || self.tcx.item_name(terminal).as_str() == "rfind";
         let recv = reborrow.map_or(recv, |(base, _, _)| base);
+        // `fold` consumes its receiver by value, so an owned generic cursor
+        // has no autoref adjustment. Polling the place directly still yields
+        // the same per-item effects; the exhausted residual is dropped with
+        // the frame in both languages. Overrides of fold or of the try_fold
+        // it delegates to are rejected at concrete instantiation.
+        // Only a field of an owned local struct is a proven mutable owned
+        // cursor in this representation. A bare parameter can erase to a
+        // shared sequence view, where polling `next` mutably is invalid.
+        if self.tcx.item_name(terminal).as_str() == "fold"
+            && let E::Field(base, _) = recv.kind
+            && self.expr_local(base).is_some()
+            && self.check.expr_ty(base).peel_refs() == self.check.expr_ty_adjusted(base).peel_refs()
+            && self.check.expr_ty(base).peel_refs().ty_adt_def().is_some_and(|def| def.is_struct())
+            && !self.check.expr_ty(recv).is_ref()
+            && self.check.expr_ty_adjusted(recv) == self.check.expr_ty(recv)
+            && let ty::Param(param) = self.check.expr_ty(recv).kind()
+        {
+            let iterator = self.tcx.trait_of_assoc(terminal).ok_or("iterator trait")?;
+            let method = |name: &str| {
+                self.tcx.associated_items(iterator).in_definition_order()
+                    .find(|item| item.name().as_str() == name)
+                    .map(|item| item.def_id)
+                    .ok_or("iterator method")
+            };
+            let next = method("next")?;
+            let reduction = method("try_fold")?;
+            let receiver_ty = self.check.expr_ty(recv);
+            let site = self.tcx.mk_args(&[receiver_ty.into()]);
+            let next = self.call_operation_with_site(
+                recv,
+                iterator,
+                next,
+                &[recv],
+                false,
+                Some(site),
+            )?;
+            self.default_reductions.insert((reduction, param.index));
+            self.default_reductions.insert((terminal, param.index));
+            return Ok(Some(next));
+        }
         if self.iterator_cursor_place(terminal, recv)
             && let ty::Ref(_, inner, hir::Mutability::Mut) = self.check.expr_ty_adjusted(recv).kind()
             && (matches!(inner.kind(), ty::Param(_)) || !inner.has_non_region_param())
@@ -6567,11 +6590,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // Keep callable parameters on the trait dispatch path so custom
         // terminals receive the callback unchanged.
-        let direct_opaque = if matches!(name, "all" | "any" | "find" | "find_map" | "rfind" | "try_fold")
+        let direct_opaque = if matches!(name, "all" | "any" | "find" | "find_map" | "rfind" | "try_fold" | "fold")
+            && (name != "fold" || matches!(recv.kind, E::Field(..)))
             && let Some(id) = self.check.type_dependent_def_id(e.hir_id)
             && (!self.iterator_cursor_place(id, recv)
                 || matches!(args, [arg] if matches!(arg.kind, E::Closure(_)))
-                || (name == "try_fold"
+                || (matches!(name, "try_fold" | "fold")
                     && matches!(args, [_, f] if matches!(f.kind, E::Closure(_)))))
             && self.resolved(id, self.check.node_args(e.hir_id)).0 == id
         {

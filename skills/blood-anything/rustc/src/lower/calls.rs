@@ -6196,14 +6196,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // A constructor can invoke a callback before moving it into its
         // result. This parameter still has the owner's generic type F.
+        // FnMut is sound through the same witness: Rust only calls a
+        // param-typed FnMut value through a mutable binding, so the Blood
+        // slot is mutable too and its mutations across calls are exactly
+        // the Rust closure state.
         if matches!(self.check.expr_ty(fun).kind(), ty::Param(_))
             && matches!(fun.kind, E::Path(_))
-            && self
-                .check
-                .type_dependent_def_id(e.hir_id)
-                .and_then(|method| self.tcx.trait_of_assoc(method))
-                .and_then(|owner| self.tcx.fn_trait_kind_from_def_id(owner))
-                == Some(ty::ClosureKind::Fn)
+            && matches!(
+                self.check
+                    .type_dependent_def_id(e.hir_id)
+                    .and_then(|method| self.tcx.trait_of_assoc(method))
+                    .and_then(|owner| self.tcx.fn_trait_kind_from_def_id(owner)),
+                Some(ty::ClosureKind::Fn | ty::ClosureKind::FnMut)
+            )
         {
             return self.stored_callback(e, fun, args);
         }

@@ -2017,17 +2017,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Reduce closure terminals on an iterator temporary or a generic
         // cursor. Rust inserts a mutable borrow for owned cursors too.
         let terminal_name = self.tcx.item_name(method).as_str().to_string();
-        if matches!(terminal_name.as_str(), "all" | "any" | "find" | "find_map" | "rfind" | "try_fold")
-            && (self.direct_opaque_into_receiver(receiver)
+        let fold_field_receiver = terminal_name.as_str() == "fold"
+            && matches!(receiver.kind, E::Field(..))
+            && !self.check.expr_ty(receiver).is_ref()
+            && self.check.expr_ty_adjusted(receiver) == self.check.expr_ty(receiver)
+            && matches!(self.check.expr_ty(receiver).kind(), ty::Param(_));
+        if matches!(terminal_name.as_str(), "all" | "any" | "find" | "find_map" | "rfind" | "try_fold" | "fold")
+            && ((self.direct_opaque_into_receiver(receiver) && terminal_name.as_str() != "fold")
                 || (self.iterator_cursor_place(method, receiver)
                     && (matches!(args, [arg] if matches!(arg.kind, E::Closure(_)))
-                        || (terminal_name.as_str() == "try_fold"
+                        || (matches!(terminal_name.as_str(), "try_fold" | "fold")
                             && matches!(args, [_, f] if matches!(f.kind, E::Closure(_)))))
-                    && matches!(
+                    && (matches!(
                         self.check.expr_ty_adjusted(receiver).kind(),
                         ty::Ref(_, inner, hir::Mutability::Mut)
                             if matches!(inner.kind(), ty::Param(_))
-                    )))
+                    ) || fold_field_receiver)))
         {
             return None;
         }
