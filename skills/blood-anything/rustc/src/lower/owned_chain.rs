@@ -177,6 +177,135 @@ impl<'tcx> Lower<'_, 'tcx> {
         }))
     }
 
+    // rustc may reborrow the reference when passing it to Some.
+    // A coercion or user-defined dereference could select another place.
+    fn chain_reborrow(&self, expr: &Expr<'tcx>, mode: hir::Mutability) -> bool {
+        matches!((self.check.expr_ty(expr).kind(), self.check.expr_ty_adjusted(expr).kind()),
+            (ty::Ref(_, a, m), ty::Ref(_, b, n)) if a == b && *m == mode && *n == mode)
+            && self.check.expr_adjustments(expr).iter().all(|adjustment| {
+                matches!(
+                    adjustment.kind,
+                    Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+                )
+            })
+    }
+
+    pub(crate) fn chain_view_body(
+        &mut self,
+        body: &'tcx hir::Body<'tcx>,
+        mode: hir::Mutability,
+    ) -> Code {
+        let reason = "unproven chain view";
+        let [param] = body.params else {
+            return Err(reason.into());
+        };
+        let root = binding(param.pat).ok_or(reason)?;
+        let tail = crate::program::direct_tail(body.value).ok_or(reason)?;
+        if let E::Match(subject, arms, MatchSource::Normal) = tail.kind {
+            let place = self
+                .chain_head_view(root, subject, arms, mode)
+                .ok_or(reason)?;
+            let len = self.unique_local("baLength".into());
+            let view = match mode {
+                hir::Mutability::Not => format!("{place}[{len} - 1..{len}]"),
+                hir::Mutability::Mut => format!("{place}.slice_mut({len} - 1, {len})"),
+            };
+            return Ok(block(&[
+                format!("let {len} = {place}.len()"),
+                format!("if {len} == 0 {{ return .None }}"),
+                format!(".Some({view})"),
+            ]));
+        }
+
+        // Only a direct reborrow can forward the original owner's lifetime.
+        let arg = match tail.kind {
+            E::MethodCall(_, arg, [], _) => arg,
+            E::Call(fun, [arg])
+                if matches!(fun.kind, E::Path(_))
+                    && matches!(self.check.expr_ty(fun).kind(), ty::FnDef(..)) =>
+            {
+                arg
+            }
+            _ => return Err(reason.into()),
+        };
+        if self.expr_local(arg) != Some(root) || !self.chain_reborrow(arg, mode) {
+            return Err(reason.into());
+        }
+        self.loan_claimed = mode == hir::Mutability::Mut;
+        let code = self.expr(tail)?;
+        if self.loan_claimed
+            || !matches!(self.calls.as_slice(), [call]
+            if self.program.functions.get(&call.target).is_some_and(|f| f.chain_view == Some(mode)))
+        {
+            return Err("unproven chain view callee".into());
+        }
+        Ok(block(&[code]))
+    }
+
+    fn chain_head_view(
+        &mut self,
+        root: hir::HirId,
+        subject: &'tcx Expr<'tcx>,
+        arms: &'tcx [hir::Arm<'tcx>],
+        mode: hir::Mutability,
+    ) -> Option<String> {
+        let E::MethodCall(_, source, [], _) = subject.kind else {
+            return None;
+        };
+        let method = self.check.type_dependent_def_id(subject.hir_id)?;
+        let (chain, owner, place) = self.chain_place(source)?;
+        let expected = match mode {
+            hir::Mutability::Not => "as_ref",
+            hir::Mutability::Mut => "as_mut",
+        };
+        if owner != root
+            || !self.is_option_method(method)
+            || self.tcx.item_name(method).as_str() != expected
+        {
+            return None;
+        }
+        let [a, b] = arms else { return None };
+        let (some, none) = if self.none_pattern(a.pat) {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        if some.guard.is_some()
+            || none.guard.is_some()
+            || !self.none_pattern(none.pat)
+            || !crate::program::loan_option_none(self.tcx, self.check.raw, none.body)
+        {
+            return None;
+        }
+        let node = self.some_binding(some.pat)?;
+        let E::Call(fun, [borrow]) = some.body.kind else {
+            return None;
+        };
+        let ty::FnDef(ctor, _) = *self.check.expr_ty(fun).kind() else {
+            return None;
+        };
+        let E::AddrOf(hir::BorrowKind::Ref, access, field) = borrow.kind else {
+            return None;
+        };
+        if !matches!(fun.kind, E::Path(_))
+            || !matches!(self.tcx.def_kind(ctor), DefKind::Ctor(..))
+            || !self
+                .tcx
+                .is_lang_item(self.tcx.parent(ctor), LangItem::OptionSome)
+            || access != mode
+            || !self.chain_reborrow(borrow, mode)
+            || self
+                .program
+                .types
+                .chain_field(self.check.raw, field, chain.payload)?
+                != node
+        {
+            return None;
+        }
+        self.chain_uses.insert(source.hir_id);
+        Some(place)
+    }
+
     pub(super) fn chain_expr(&mut self, e: &'tcx Expr<'tcx>) -> Option<Code> {
         let types = &self.program.types;
         match e.kind {

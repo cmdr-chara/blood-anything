@@ -38,6 +38,25 @@ pub(crate) fn last<'tcx>(
 }
 
 impl<'tcx> Types<'tcx> {
+    // A caller can instantiate the generic body directly, without a separate
+    // concrete signature. Check its actual element before erasing wrappers.
+    pub(crate) fn chain_view_element(&self, owner: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = *owner.kind() else {
+            return None;
+        };
+        self.owned_chains.get(&def.did())?;
+        let element = args.type_at(0);
+        let env = self.typing_env.borrow().unwrap_or_else(ty::TypingEnv::fully_monomorphized);
+        if !matches!(element.kind(), ty::Param(_))
+            && (self.borrowed(element)
+                || !element.is_freeze(self.tcx, env)
+                || self.has_observable_drop(element, env))
+        {
+            return None;
+        }
+        Some(element)
+    }
+
     // Only a direct local or its builtin reference/Box dereference. An
     // overloaded receiver could run arbitrary code or change the place.
     pub(crate) fn chain_field(

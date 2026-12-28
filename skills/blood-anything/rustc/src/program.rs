@@ -242,6 +242,9 @@ pub struct Function<'tcx> {
     // Shared slice output tied to the sole shared input of the Rust
     // signature. Blood needs the provenance row to let the view escape.
     pub shared_view_input: Option<usize>,
+    // A packed chain requires a proof of the projection before the backing
+    // vector can be used as the source of a shared view or indexed loan.
+    pub chain_view: Option<hir::Mutability>,
     pub mutable_view_output: bool,
     pub snapshot_text: bool,
     pub snapshot_borrows: bool,
@@ -2602,7 +2605,7 @@ pub(crate) fn only_borrow_uses<'tcx>(
     !scan.used
 }
 
-fn direct_tail<'a, 'tcx>(expr: &'a hir::Expr<'tcx>) -> Option<&'a hir::Expr<'tcx>> {
+pub(crate) fn direct_tail<'a, 'tcx>(expr: &'a hir::Expr<'tcx>) -> Option<&'a hir::Expr<'tcx>> {
     let hir::ExprKind::Block(block, _) = expr.kind else {
         return None;
     };
@@ -4579,6 +4582,36 @@ impl<'tcx> Function<'tcx> {
             self.params.push((name, "BaLocation".into()));
         }
         let mut output = sig.output();
+        // A link payload occupies one slot in the owner's packed Vec.
+        // The body must prove that exact projection or forward the same view.
+        if let [input] = sig.inputs()
+            && let ty::Ref(_, owner, mode) = *input.kind()
+            && let ty::Adt(def, args) = *owner.kind()
+            && types.owned_chains.contains_key(&def.did())
+            && let Some(payload) = types.option_payload(output)
+            && let ty::Ref(_, element, result_mode) = *payload.kind()
+            && mode == result_mode
+            && element == args.type_at(0)
+            && let [param] = body.params
+            && let Some(root) = crate::types::owned_chain::binding(param.pat)
+        {
+            if types.chain_view_element(owner).is_none() {
+                return Err("observable chain payload".into());
+            }
+            self.chain_view = Some(mode);
+            if mode == hir::Mutability::Mut {
+                self.effects.mutable.insert(0);
+                self.loan_projection = Some(LoanProjection {
+                    input: 0,
+                    payload: element,
+                    kind: LoanProjectionKind::Indexed(root),
+                });
+            } else {
+                self.shared_view_input = Some(0);
+            }
+            self.output = format!("Option<[{}]>", types.blood(element)?);
+            return Ok(());
+        }
         if let ty::Adt(def, args) = output.kind()
             && tcx.is_lang_item(def.did(), crate::LangItem::Option)
             && crate::types::shared_slice(args.type_at(0))
@@ -6638,6 +6671,12 @@ impl<'tcx> Program<'tcx> {
             Err(REPEATED_BOUND.into())
         } else if let Some(drain) = lower.drain_body() {
             Ok(drain)
+        } else if let Some(mode) = self.functions[&key].chain_view {
+            let result = lower.chain_view_body(body, mode);
+            if result.is_err() {
+                lower.fatal = true;
+            }
+            result
         } else if self.functions[&key].state_input || self.functions[&key].state_output {
             lower.state_loan_body(body)
         } else if let Some(fold) = &self.functions[&key].entry_fold {

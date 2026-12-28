@@ -27,6 +27,12 @@ impl<A> Drop for Pile<A> {
 impl<A> Pile<A> {
     pub fn empty() -> Self { Self { first: None } }
     pub fn any(&self) -> bool { self.first.is_some() }
+    pub fn top(&self) -> Option<&A> {
+        match self.first.as_ref() { None => None, Some(n) => Some(&n.item) }
+    }
+    pub fn edit(&mut self) -> Option<&mut A> {
+        match self.first.as_mut() { Some(n) => Some(&mut n.item), None => None }
+    }
     pub fn put(&mut self, item: A) {
         let cell = Box::new(Link { rest: self.first.take(), item });
         self.first = Some(cell);
@@ -100,6 +106,52 @@ fn captured(p: &mut Pile<u32>) -> bool { (0..3).any(|_| p.first.take().is_some()
 fn borrowed(p: &Pile<u32>) -> Option<&u32> {
     match p.first.as_ref() { Some(link) => Some(&link.item), None => None }
 }
+pub fn via<A>(p: &Pile<A>) -> Option<&A> { p.top() }
+pub fn direct(p: &Pile<u32>) -> Option<&u32> { via(p) }
+pub fn outer(p: &Pile<u32>) -> Option<&u32> { direct(p) }
+pub struct Token(pub Vec<u32>);
+pub fn token(p: &Pile<Token>) -> Option<&Token> { via(p) }
+pub fn token_outer(p: &Pile<Token>) -> Option<&Token> { token(p) }
+pub fn edit_via<A>(p: &mut Pile<A>) -> Option<&mut A> { p.edit() }
+pub fn edit_direct(p: &mut Pile<u32>) -> Option<&mut u32> { edit_via(p) }
+pub fn edit_outer(p: &mut Pile<u32>) -> Option<&mut u32> { edit_direct(p) }
+pub fn change(p: &mut Pile<u32>, value: u32) {
+    if let Some(head) = edit_outer(p) { *head = value; }
+}
+pub fn change_outer(p: &mut Pile<u32>, value: u32) { change(p, value); }
+pub fn edit_token(p: &mut Pile<Token>) -> Option<&mut Token> { edit_via(p) }
+pub fn edit_token_outer(p: &mut Pile<Token>) -> Option<&mut Token> { edit_token(p) }
+fn cell_write(p: &mut Pile<std::cell::Cell<u32>>) {
+    if let Some(v) = p.edit() { v.set(13); }
+}
+fn edit_callback(p: &mut Pile<u32>, f: fn(&mut u32)) {
+    if let Some(v) = p.edit() { f(v); }
+}
+fn raw(p: &Pile<u32>) -> Option<*const u32> { p.top().map(|v| v as *const _) }
+fn edit_alias(p: &mut Pile<u32>) -> Option<&mut u32> { let q = p; q.edit() }
+fn edit_tail(p: &mut Pile<u32>) -> Option<&mut u32> {
+    match p.first.as_mut() {
+        Some(link) => Some(&mut link.rest.as_mut()?.item),
+        None => None,
+    }
+}
+fn edit_effect(p: &mut Pile<u32>) -> Option<&mut u32> {
+    match p.first.as_mut() {
+        Some(link) => { link.item += 1; Some(&mut link.item) },
+        None => None,
+    }
+}
+fn alias(p: &Pile<u32>) -> Option<&u32> { let q = p; q.top() }
+fn closure(p: &Pile<u32>) -> Option<&u32> { (|| p.top())() }
+fn callback(p: &Pile<u32>, f: fn(&u32) -> u32) -> Option<u32> { p.top().map(f) }
+fn other(p: &Pile<u32>) -> Option<&u32> {
+    match p.first.as_ref() { Some(_) => Some(&42), None => None }
+}
+fn effect(p: &Pile<u32>) -> Option<&u32> {
+    match p.first.as_ref() { Some(link) => Some(&link.item), None => panic!() }
+}
+fn cells(p: &Pile<std::cell::Cell<u32>>) -> Option<&std::cell::Cell<u32>> { p.top() }
+fn loud(p: &Pile<Loud>) -> Option<&Loud> { p.top() }
 fn destructured(p: &Pile<u32>) -> bool { let Pile { first } = p; first.is_some() }
 fn conditional(p: &mut Pile<u32>) -> u32 {
     match p.first.take() {
@@ -150,7 +202,22 @@ fn main() {
     p.put(13);
     p.put(29);
     p.put(5);
+    println!("{}", outer(&p).unwrap());
     println!("{}", p.pull().unwrap());
+    println!("{}", borrowed(&p).unwrap());
+    let mut tokens = Pile::empty();
+    tokens.put(Token(vec![47, 83]));
+    println!("{}", token_outer(&tokens).unwrap().0[1]);
+    edit_token_outer(&mut tokens).unwrap().0[0] = 73;
+    println!("{}", tokens.pull().unwrap().0[0]);
+    let mut updates = Pile::empty();
+    change_outer(&mut updates, 22);
+    assert!(updates.top().is_none());
+    updates.put(17);
+    updates.put(31);
+    change_outer(&mut updates, 97);
+    println!("{}", updates.pull().unwrap());
+    println!("{}", updates.pull().unwrap());
     let mut it = p.consume();
     for _ in 0..4 { println!("{}", it.next().unwrap_or(99)); }
     println!("{}", mix(3u32, 20));
@@ -192,17 +259,22 @@ class OwnedChain(unittest.TestCase):
             bodies = {f["name"]: f for f in report["functions"]}
             instances = {f["name"]: f for f in report["instances"]}
             for name in ("Pile_A__empty", "Pile_A__put", "Pile_A__pull", "Pile_A__consume",
-                         "Readout_A__next", "mix"):
+                         "Readout_A__next", "mix", "Pile_A__top", "via", "Pile_A__edit", "edit_via"):
                 self.assertIsNone(bodies[name]["todo"], name)
                 self.assertIsNone(instances[name + "__u32"]["todo"], name)
             for name in ("Pile_A__drop", "Pile_A__any", "caller", "text", "ordered",
-                         "inline", "pull_or_log"):
+                         "inline", "pull_or_log", "borrowed", "direct", "outer", "token", "token_outer",
+                         "edit_direct", "edit_outer", "change", "change_outer", "edit_token",
+                         "edit_token_outer"):
                 self.assertIsNone(bodies[name]["todo"], name)
+            self.assertEqual(bodies["token"]["calls"], ["via"])
             self.assertEqual(bodies["Readout_A__next"]["calls"], ["Pile_A__pull"])
             self.assertEqual(instances["Readout_A__next__u32"]["calls"], ["Pile_A__pull__u32"])
             self.assertEqual(bodies["caller"]["calls"], ["mix__u32"])
             for name in ("mismatch", "misplaced", "interrupted", "bypass", "escaped",
-                         "indirect", "captured", "borrowed", "destructured", "conditional", "observe_drop",
+                         "indirect", "captured", "destructured", "conditional", "observe_drop",
+                         "alias", "closure", "callback", "other", "effect", "cells", "loud",
+                         "edit_alias", "edit_tail", "edit_effect", "cell_write", "edit_callback", "raw",
                          "noisy", "tracked", "shadow"):
                 self.assertTrue(bodies[name]["todo"], name)
 
@@ -211,11 +283,73 @@ class OwnedChain(unittest.TestCase):
                 ["rustc", "+" + NIGHTLY, "--edition=2024", source, "-o", root / "oracle"],
                 check=True,
             )
-            (error, top, second, first, empty, again, mixed, called, ordered, text, word,
+            (error, peek, top, after_pop, token, popped, updated, underneath, second, first,
+             empty, again, mixed, called, ordered, text, word,
              present, silent, fallback, logged) = (
                 subprocess.check_output([root / "oracle"], text=True).splitlines()
             )
             tests = ["namespace baport"]
+            for call in ("Pile_A__edit<u32>", "Pile_A__edit__u32", "edit_via<u32>", "edit_via__u32",
+                         "edit_direct", "edit_outer", "change", "change_outer"):
+                if call in ("change", "change_outer"):
+                    write = f"{call}(mut p, 97)"
+                else:
+                    write = f"match {call}(mut p) {{ .Some(v) => {{ v[0] = 97 }}, .None => () }}"
+                tests.append(f"""
+test "update through {call}" {{
+    let p = Pile_A__empty<u32>()
+    {write}
+    assert !Pile_A__any<u32>(p)
+    Pile_A__put<u32>(mut p, 17)
+    Pile_A__put<u32>(mut p, 31)
+    {write}
+    assert (try Pile_A__pull<u32>(mut p)).ok().unwrap_or(0) == {updated}
+    assert (try Pile_A__pull<u32>(mut p)).ok().unwrap_or(0) == {underneath}
+}}
+""")
+            for call in ("Pile_A__top<u32>", "Pile_A__top__u32", "via<u32>", "via__u32",
+                         "direct", "outer", "borrowed"):
+                tests.append(f"""
+test "borrow through {call}" {{
+    let p = Pile_A__empty<u32>()
+    assert {call}(p).is_none()
+    Pile_A__put<u32>(mut p, 13)
+    Pile_A__put<u32>(mut p, 29)
+    Pile_A__put<u32>(mut p, 5)
+    match {call}(p) {{
+        .Some(v) => {{ assert v.len() == 1; assert v[0] == {peek} }},
+        .None => {{ assert false }},
+    }}
+    assert (try Pile_A__pull<u32>(mut p)).ok().unwrap_or(99) == {top}
+    match {call}(p) {{
+        .Some(v) => {{ assert v[0] == {after_pop} }},
+        .None => {{ assert false }},
+    }}
+}}
+""")
+            for call, edit in (("Pile_A__top<Token>", "Pile_A__edit<Token>"),
+                               ("via<Token>", "edit_via<Token>"), ("token", "edit_token"),
+                               ("token_outer", "edit_token_outer")):
+                tests.append(f"""
+test "borrow affine token through {call}" {{
+    let p = Pile_A__empty<Token>()
+    assert {call}(p).is_none()
+    Pile_A__put<Token>(mut p, Token {{ field0: [47, 83] }})
+    match {call}(p) {{
+        .Some(v) => {{ assert v.len() == 1; assert v[0].field0[1] == {token} }},
+        .None => {{ assert false }},
+    }}
+    match {edit}(mut p) {{
+        .Some(v) => {{ v[0].field0[0] = 73 }},
+        .None => {{ assert false }},
+    }}
+    match (try Pile_A__pull<Token>(mut p)) {{
+        .Ok(t) => {{ assert t.field0[0] == {popped} }},
+        .Err(_) => {{ assert false }},
+    }}
+    assert {call}(p).is_none()
+}}
+""")
             for variant, generic in [("", "<u32>"), ("__u32", "")]:
                 suffix = variant + generic
                 tests.append(f"""
@@ -284,6 +418,6 @@ test "only the empty arm runs the fallback" {{
                     self.assertEqual(result["diagnostics"], [])
                 else:
                     for counter in ("picked", "executed", "passed"):
-                        self.assertEqual(result[counter], 5, result)
+                        self.assertEqual(result[counter], 24, result)
                     for counter in ("listed", "failed", "skipped", "refused", "omitted", "cached"):
                         self.assertEqual(result[counter], 0, result)

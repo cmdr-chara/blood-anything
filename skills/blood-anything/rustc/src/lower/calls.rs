@@ -4081,6 +4081,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.copied_callback.is_some() {
             return Err("unresolved callback default witness".into());
         }
+        if let Some(mode) = function.chain_view {
+            let [owner] = args else { return Err("chain view owner".into()) };
+            let actual = self.check.expr_ty(owner).peel_refs();
+            if self.program.types.chain_view_element(actual).is_none() {
+                return Err("observable chain payload".into());
+            }
+            if mode == hir::Mutability::Not
+                && self.program.functions[&self.key].chain_view != function.chain_view
+            {
+                return Err("shared chain view requires a forwarding caller".into());
+            }
+        }
         // The caller must write the borrowed value back; only the loan paths do.
         if function.loan_projection.is_some() && !std::mem::take(&mut self.loan_claimed) {
             return Err("mutable loan use".into());
