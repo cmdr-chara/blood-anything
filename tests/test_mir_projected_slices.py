@@ -84,6 +84,88 @@ class ProjectedSlices(unittest.TestCase):
         report = json.loads((self.port / "translation.json").read_text())
         return [f["name"] for f in report["functions"] if f["todo"]]
 
+    def test_reborrow_only_the_transparent_array(self):
+        dependency = r"""
+#[repr(transparent)]
+#[derive(Copy,Clone)]
+pub struct Pixel([u8; 2]);
+impl Pixel {
+    #[inline]
+    pub fn values(&mut self) -> &mut [u8] { &mut self.0 }
+    #[inline]
+    pub fn offset(&mut self) -> &mut [u8] { &mut self.0[1..] }
+}
+pub struct Buffer { pub data: Vec<u8> }
+impl Buffer {
+    #[inline]
+    pub fn at(&mut self, i: usize) -> &mut Pixel {
+        let data = &mut std::ops::DerefMut::deref_mut(&mut self.data)[i..i+3];
+        // SAFETY: Pixel wraps the first two bytes of this three-byte loan.
+        unsafe { &mut *(data.as_mut_ptr() as *mut Pixel) }
+    }
+}
+"""
+        app = r"""
+use viewdep::Buffer;
+fn write(a: &mut [u8], v: u8) { a[1] = v + a.len() as u8; }
+pub fn update(mut b: Buffer, i: usize, v: u8) -> Buffer {
+    let a = b.at(i).values();
+    write(a, v);
+    b
+}
+pub fn twice(mut b: Buffer, i: usize, v: u8) -> Buffer {
+    let a = b.at(i).values();
+    write(a, v);
+    write(a, 0);
+    b
+}
+pub fn delayed(mut b: Buffer, i: usize, v: u8) -> Buffer {
+    let a = b.at(i).values();
+    let x = v+1;
+    write(a, x);
+    b
+}
+pub fn shift(mut b: Buffer, i: usize, v: u8) -> Buffer {
+    let a = b.at(i).offset();
+    write(a, v);
+    b
+}
+pub fn capture(mut b: Buffer, i: usize, v: u8) -> Buffer {
+    let a = b.at(i).values();
+    let mut perform = || write(a, v);
+    perform();
+    b
+}
+"""
+        self.assertCountEqual(self.translate(dependency, app), ["twice", "delayed", "shift", "capture"])
+        (self.app / "src/main.rs").write_text("""
+fn main() {
+    for i in 0..=2 {
+        let b = viewdep::Buffer { data: vec![3, 5, 7, 9, 11] };
+        println!("{:?}", viewapp::update(b, i, 40).data);
+    }
+}
+""")
+        results = subprocess.check_output(
+            ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"], cwd=self.app, text=True,
+        ).splitlines()
+        self.assertEqual(len(results), 3)
+        tests = ["namespace baport"]
+        for i, expected in enumerate(results):
+            tests.append(f"""
+test "array at offset {i}" {{
+    let b = Ext_viewdep__Buffer {{ data: [3, 5, 7, 9, 11] }}
+    let actual = update(move b, {i}, 40)
+    let expected: Vec<u8> = {expected}
+    assert actual.data == expected
+}}""")
+        (self.port / "array_test.blood").write_text("\n".join(tests))
+        native = subprocess.check_output(
+            ["blood", "--db", self.port.parent / "native", "test", "--engine", "native"],
+            cwd=self.port, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"), text=True,
+        )
+        self.assertIn("listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0", native)
+
     def test_shared_slice(self):
         self.assertEqual(self.translate(DEPENDENCY), [])
         (self.app / "src/main.rs").write_text(ORACLE)

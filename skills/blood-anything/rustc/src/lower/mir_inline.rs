@@ -12,6 +12,15 @@ use rustc_middle::mir;
 use rustc_middle::mir::interpret::{GlobalAlloc, alloc_range};
 use rustc_middle::ty::TypeFoldable;
 
+pub(super) struct SliceReborrow<'a, 'tcx> {
+    pub wrapper: Ty<'tcx>,
+    pub element: Ty<'tcx>,
+    pub project: DefId,
+    pub args: ty::GenericArgsRef<'tcx>,
+    pub bounds: &'a str,
+    pub statements: &'a mut Vec<String>,
+}
+
 #[derive(Clone)]
 struct MirValue<'tcx> {
     text: String,
@@ -4759,7 +4768,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         env: &HashMap<mir::Local, MirValue<'tcx>>,
     ) -> Result<(String, MirShape<'tcx>), String> {
         if let [mir::PlaceElem::Deref] = place.projection.as_slice() {
-            let base = if let Some(target) = self.aliases.borrow().get(&place.local) {
+            let mut base = if let Some(target) = self.aliases.borrow().get(&place.local) {
                 MirValue {
                     text: target.clone(),
                     ty: self.instantiate_ty(self.body.local_decls[place.local].ty),
@@ -4775,16 +4784,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     .cloned()
                     .ok_or_else(|| format!("uninitialized mir local _{}", place.local.as_usize()))?
             };
-            if let MirShape::MutSliceAddress { element, .. } = &base.shape
+            if let MirShape::MutSliceAddress { element, start, end, .. } = &mut base.shape
                 && let ty::RawPtr(pointee, hir::Mutability::Mut) = *base.ty.kind()
             {
                 let layout = super::transparent::transparent_array(self.tcx(), pointee)
                     .filter(|layout| layout.element == *element)
                     .ok_or("mir mutable slice wrapper layout")?;
-                // The cast target is a repr(transparent) array of exactly the
-                // backing element. Its alignment and size are therefore the
-                // array's, so the proven backing elements are the whole value.
-                let _ = layout;
+                // A thin pointer addresses the first wrapper, even when the
+                // backing slice is longer. The pointee fixes the loan's extent.
+                *end = format!("({start} + {}u64)", layout.width);
                 return Ok((base.text, base.shape));
             }
         }
@@ -7904,7 +7912,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         site: &'tcx Expr<'tcx>,
         hir_args: &[&'tcx Expr<'tcx>],
     ) -> Result<Option<String>, String> {
-        self.external_mir_mut_call_inner(id, args, site, hir_args, None)
+        self.external_mir_mut_call_inner(id, args, site, hir_args, None, None)
     }
 
     // The receiver of a consumed iterator can be bound once by the caller and
@@ -7925,16 +7933,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             site,
             &[],
             Some((receiver_place, receiver_ty)),
+            None,
         )
     }
 
-    fn external_mir_mut_call_inner(
+    pub(super) fn external_mir_mut_call_inner(
         &mut self,
         id: DefId,
         args: ty::GenericArgsRef<'tcx>,
         site: &'tcx Expr<'tcx>,
         hir_args: &[&'tcx Expr<'tcx>],
         bound_receiver: Option<(&str, Ty<'tcx>)>,
+        slice: Option<SliceReborrow<'_, 'tcx>>,
     ) -> Result<Option<String>, String> {
         // An unsafe trait-method contract is a caller precondition, not an
         // effect. Inputs satisfying it must be exact; violations are already
@@ -8020,7 +8030,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             .and_then(|method| self.tcx.trait_of_assoc(method))
             .is_some_and(|tr| self.tcx.lang_items().iterator_trait() == Some(tr))
             && self.program.types.snapshot_borrowed_output(output_ty);
-        if output_ty.walk().any(|part| {
+        if let Some(reborrow) = &slice {
+            if !matches!(output_ty.kind(), ty::Ref(_, inner, hir::Mutability::Mut)
+                if *inner == reborrow.wrapper) {
+                return Ok(None);
+            }
+        } else if output_ty.walk().any(|part| {
             part.as_type().is_some_and(|ty| match ty.kind() {
                 ty::Ref(_, _, hir::Mutability::Mut) | ty::Dynamic(..) | ty::Alias(..) => true,
                 ty::Ref(_, _, hir::Mutability::Not) => !snapshot_refs,
@@ -8089,7 +8104,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         machine
             .aliases
             .borrow_mut()
-            .insert(mir::Local::from_usize(1), receiver_place);
+            .insert(mir::Local::from_usize(1), receiver_place.clone());
         let mut env: HashMap<mir::Local, MirValue<'tcx>> = HashMap::new();
         let mut declarations = Vec::new();
         let extra_args = if bound { hir_args } else { &hir_args[1..] };
@@ -8111,6 +8126,79 @@ impl<'tcx> Lower<'_, 'tcx> {
             );
         }
         let result = machine.eval_machine_seeded(env, declarations, None)?;
+        if let Some(reborrow) = slice {
+            let SliceReborrow { wrapper, element, project, args, bounds, statements } = reborrow;
+            let base = machine.aliases.borrow_mut().remove(&mir::RETURN_PLACE)
+                .ok_or("missing slice base")?;
+            let Some(MirShape::MutSliceAddress {
+                element: stored, projection, setup: None, ..
+            }) = machine.alias_shapes.borrow_mut().remove(&mir::RETURN_PLACE) else {
+                return Err("unproven mutable slice owner".into());
+            };
+            let ty::Adt(def, params) = *receiver_ty.kind() else {
+                return Err("mutable slice receiver".into());
+            };
+            // Only an owned Vec field of the receiver can carry the range
+            // out of the machine. A machine temporary would die here.
+            if stored != element || !def.is_struct() || def.has_dtor(machine.tcx())
+                || !def.non_enum_variant().fields.iter().any(|field| {
+                    let field_ty = machine.tcx().type_of(field.did)
+                        .instantiate(machine.tcx(), params).skip_normalization();
+                    machine.lower.program.types.vec_element(field_ty) == Some(element)
+                        && base == format!("{receiver_place}.{}", ident(field.name))
+                })
+            {
+                return Err("mutable slice storage".into());
+            }
+            lines.push(result);
+            let range = block(&lines);
+            if let (ty::Param(param), Some(constructor)) = (wrapper.kind(), projection.as_ref()) {
+                let tcx = machine.tcx();
+                let owner = tcx.trait_of_assoc(project).ok_or("slice projection trait")?;
+                let sig = tcx.fn_sig(project).instantiate_identity().skip_normalization().skip_binder();
+                if !machine.mir_trait_bound_proven(owner, wrapper)
+                    || args.types().collect::<Vec<_>>() != [wrapper]
+                    || args.iter().any(|arg| arg.as_const().is_some())
+                    || sig.safety().is_unsafe()
+                    || !matches!((sig.inputs(), sig.output().kind()),
+                        ([input], ty::Ref(out, t, hir::Mutability::Mut))
+                        if t.is_slice() && !out.is_static() && matches!(input.kind(),
+                            ty::Ref(region, t, hir::Mutability::Mut) if region == out && t.is_param(0)))
+                {
+                    return Err("unproven projected reborrow".into());
+                }
+                // The constructor's prepare operation ran at its MIR call.
+                // Require a separate witness for the reborrow, which can
+                // itself mutate the storage or return a narrower subrange.
+                let witness = format!("{constructor}_{}_{}", trait_name(tcx, owner), ident(tcx.item_name(project)));
+                let parameter = type_param_name(param.name, param.index);
+                let view_args = tcx.mk_args(&[wrapper.into(), element.into()]);
+                self.method_witnesses.push((rustc_span::Symbol::intern(&witness), view_args));
+                self.program.types.witness_declarations.borrow_mut().insert(
+                    witness.clone(),
+                    format!("pub trait {witness}<T> {{
+    fn reborrow(mut data: [T], range: (u64, u64), tag: Option<Self>) -> (u64, u64)
+}}"),
+                );
+                statements.push(format!("let {bounds}: (u64, u64) = {{
+    let initial = {range}
+    {witness}.reborrow(mut {base}, initial, Option<{parameter}>.None)
+}}"));
+            } else {
+                let layout = super::transparent::transparent_array(self.tcx, wrapper)
+                    .filter(|layout| layout.element == element && self.program.types.is_copy(wrapper))
+                    .ok_or("unproven mutable array layout")?;
+                if projection.is_some() {
+                    return Err("unexpected projected slice".into());
+                }
+                // With one field, any pure field-only projection from this
+                // receiver to an unsized array must borrow that field.
+                self.mir_mut_slice_place(project, args, receiver_place)?;
+                statements.push(format!("let {bounds}: (u64, u64) = {range}"));
+                statements.push(format!("assert {bounds}.1 - {bounds}.0 == {}u64", layout.width));
+            }
+            return Ok(Some(base));
+        }
         lines.push(result);
         if crate::types::result_parts(self.tcx, self.check.expr_ty(site)).is_some() {
             self.std_results.insert(site.hir_id);
@@ -8231,6 +8319,43 @@ impl<'tcx> Lower<'_, 'tcx> {
             });
         }
         Some((MirShape::Closure(id, args, captures), setup))
+    }
+
+    // Resolve an external nullary constructor at the concrete call edge.
+    // Restrict evaluation to scalar data flow without calls or unwind edges.
+    pub(crate) fn mir_scalar_constructor(
+        &mut self,
+        method: DefId,
+        scalar: Ty<'tcx>,
+    ) -> Option<String> {
+        let tcx = self.tcx;
+        let env = ty::TypingEnv::fully_monomorphized();
+        let args = tcx.mk_args(&[scalar.into()]);
+        if tcx.generics_of(method).count() != 1 || track_caller(tcx, method) {
+            return None;
+        }
+        let sig = tcx.fn_sig(method).instantiate_identity().skip_normalization().skip_binder();
+        if sig.safety().is_unsafe() || !sig.inputs().is_empty() || !sig.output().is_param(0) {
+            return None;
+        }
+        let instance = ty::Instance::try_resolve(tcx, env, method, args).ok()??;
+        let id = instance.def_id();
+        if id.is_local() || !tcx.is_mir_available(id) || track_caller(tcx, id) {
+            return None;
+        }
+        let body = tcx.optimized_mir(id);
+        if body.arg_count != 0 || body.basic_blocks.iter().any(|bb| !matches!(
+            bb.terminator().kind,
+            mir::TerminatorKind::Goto { .. } | mir::TerminatorKind::SwitchInt { .. }
+                | mir::TerminatorKind::Return
+        )) {
+            return None;
+        }
+        let mut machine = MirInline::structured(self, body, instance.args);
+        let value = machine.eval_block(
+            mir::BasicBlock::ZERO, HashMap::new(), &mut 220, &mut HashSet::new(),
+        ).ok()?;
+        (value.ty == scalar && matches!(value.shape, MirShape::ScalarConst(_))).then_some(value.text)
     }
 
     // Inline a small acyclic dependency body from MIR. This is deliberately a

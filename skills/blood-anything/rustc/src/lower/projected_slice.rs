@@ -46,6 +46,79 @@ impl<'tcx> Visitor<'tcx> for Uses {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // Keep both calls on the original allocation. The inner method's
+    // MIR supplies the checked range. The outer method must project that
+    // range through a transparent field or an explicit trait requirement.
+    pub(super) fn projected_slice_alias(
+        &mut self,
+        block: &'tcx hir::Block<'tcx>,
+        index: usize,
+        key: hir::HirId,
+        init: &'tcx Expr<'tcx>,
+        statements: &mut Vec<String>,
+    ) -> Result<Option<(String, String, String)>, String> {
+        let E::MethodCall(_, view, [], _) = init.kind else { return Ok(None) };
+        let E::MethodCall(_, source, params, _) = view.kind else { return Ok(None) };
+        let ty::Ref(_, wrapper, hir::Mutability::Mut) = *self.check.expr_ty(view).kind() else {
+            return Ok(None);
+        };
+        let ty::Ref(_, out, hir::Mutability::Mut) = *self.check.expr_ty(init).kind() else {
+            return Ok(None);
+        };
+        let ty::Slice(element) = *out.kind() else { return Ok(None) };
+        if self.check.expr_ty_adjusted(view) != self.check.expr_ty(view)
+            || self.check.expr_adjustments(view).iter().any(|a| !matches!(
+                a.kind, Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+            ))
+            || self.expr_local(source).is_none()
+            || self.check.expr_ty(source).is_ref()
+            || self.check.expr_adjustments(source).iter().any(|a| !matches!(a.kind, Adjust::Borrow(_)))
+        {
+            return Ok(None);
+        }
+        // The short-lived projection can be loaned to one local consumer.
+        // Do not allow storage, capture, rebinding or a borrowed result.
+        let Some(root) = self.place_root(source) else { return Ok(None) };
+        let Some(next) = block.stmts.get(index + 1) else { return Ok(None) };
+        let (StmtKind::Semi(call) | StmtKind::Expr(call)) = next.kind else {
+            return Ok(None);
+        };
+        let E::Call(callee, arguments) = call.kind else { return Ok(None) };
+        if !matches!(self.check.expr_ty(callee).kind(), ty::FnDef(id, _) if id.is_local())
+            || !self.check.expr_ty(call).is_unit()
+            || !arguments.iter().any(|arg| self.expr_local(arg) == Some(key))
+            || !self.single_local_use(block, key)
+        {
+            return Ok(None);
+        }
+        let resolve = |expr: &Expr<'tcx>| {
+            let method = self.check.type_dependent_def_id(expr.hir_id)?;
+            let args = self.check.node_args(expr.hir_id);
+            Some(self.resolved(method, args))
+        };
+        let Some((method, args)) = resolve(view) else { return Ok(None) };
+        let Some((project, types)) = resolve(init) else { return Ok(None) };
+        // The inner call is interpreted in full by the MIR machine, which
+        // rejects caller-location reads. The projection may use a witness,
+        // so it must not depend on a caller location.
+        if project.is_local() || method.is_local() || track_caller(self.tcx, project)
+            || self.tcx.fn_sig(method).skip_binder().safety().is_unsafe()
+        {
+            return Ok(None);
+        }
+        let bounds = self.unique_local(format!("baBounds{}", init.hir_id.local_id.as_u32()));
+        let mut inputs = vec![source];
+        inputs.extend(params);
+        let reborrow = mir_inline::SliceReborrow {
+            wrapper, element, project, args: types, bounds: &bounds, statements,
+        };
+        let Some(base) = self.external_mir_mut_call_inner(
+            method, args, view, &inputs, None, Some(reborrow),
+        )? else { return Ok(None) };
+        self.aliases.insert(key, root);
+        Ok(Some((base, format!("{bounds}.0"), format!("{bounds}.1"))))
+    }
+
     // Concrete callers must resolve the dependency method themselves.
     // The associated element may occur only inside the body, not in
     // the signature. Scan the typed subscripts independently of worklist order.

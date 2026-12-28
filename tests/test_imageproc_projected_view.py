@@ -20,6 +20,8 @@ use imageproc::{
         overlay_mut, replace, replace_mut,
     },
     drawing::{flood_fill, flood_fill_mut},
+    filter::{gaussian_blur_f32, horizontal_filter, separable_filter, separable_filter_equal,
+             vertical_filter},
     geometric_transformations::{rotate180, rotate180_mut, rotate270, rotate90, translate, Border},
     image::{GrayImage, ImageBuffer, Luma, Pixel, Rgb, RgbImage},
     seam_carving::{find_vertical_seam, remove_vertical_seam},
@@ -88,16 +90,51 @@ fn check<P: Pixel<Subpixel = u8> + PartialEq>(img: &Image<P>, patch: &Image<P>, 
 }
 
 fn main() {
+    if std::env::args().nth(1).is_some() {
+        let gray = GrayImage::new(0, 0);
+        let _ = separable_filter(&gray, &[], &[0.0f32, 1.0, -2.0, 0.5]);
+        return;
+    }
     let gray_patch = GrayImage::from_raw(2, 2, vec![91, 62, 53, 44]).unwrap();
     let rgb_patch = RgbImage::from_raw(2, 2, (81..93).collect()).unwrap();
     for (width, height) in [(1, 1), (2, 3), (5, 3), (4, 4), (5, 1), (1, 5)] {
         let gray = GrayImage::from_fn(width, height, |x, y| Luma([(x / 2 + 7 * y) as u8]));
         check(&gray, &gray_patch, Luma([234]));
+        let k = [0.25f32, 0.5, 0.25];
+        let v = [-1.0f32, 0.0, 1.0];
+        emit("horizontal_filter", &horizontal_filter(&gray, &k));
+        emit("vertical_filter", &vertical_filter(&gray, &k));
+        emit("separable_filter", &separable_filter(&gray, &k, &v));
+        emit("separable_filter_equal", &separable_filter_equal(&gray, &k));
+        emit("gaussian_blur_f32", &gaussian_blur_f32(&gray, 1.0));
         let rgb = RgbImage::from_fn(width, height, |x, y| {
             let v = (x / 2 + 7 * y) as u8;
             Rgb([v, v + 50, v + 100])
         });
         check(&rgb, &rgb_patch, Rgb([234, 127, 36]));
+    }
+}
+"""
+
+
+FILTER_WITNESSES = """
+impl BaView_BaTrait_image_Pixel_from_slice_mut_BaTrait_image_Pixel_channels_mut<u8> for Ext_image__Luma<u8> {
+    fn reborrow(mut data: [u8], range: (u64, u64), tag: Option<Self>) -> (u64, u64) {
+        assert range.1 == range.0 + 1u64 && range.1 <= data.len()
+        range
+    }
+}
+impl BaOwned_BaTrait_image_Pixel_channels<u8> for Ext_image__Luma<u8> {
+    fn snapshot(p: Self) -> Vec<u8> { [p.field0[0]] }
+}
+impl BaTrait_std_convert_Into<f32> for u8 {
+    fn into_T(move x: Self) -> f32 { x.to_f32() }
+}
+impl BaTrait_definitions_Clamp<f32> for u8 {
+    fn clamp_T(move x: f32) -> Self {
+        if x < 255.0f32 {
+            if x > 0.0f32 { x.to_u8() } else { 0u8 }
+        } else { 255u8 }
     }
 }
 """
@@ -136,7 +173,7 @@ def tests_from_rust(results):
     rgb = "Ext_image__Rgb<u8>"
     tests = [
         "namespace baport", LUMA_WITNESS, RGB_WITNESS,
-        view_witness(gray, 1), view_witness(rgb, 3),
+        view_witness(gray, 1), view_witness(rgb, 3), FILTER_WITNESSES,
     ]
     for line in results.splitlines():
         name, width, height, raw = line.split(" ", 3)
@@ -173,11 +210,23 @@ def tests_from_rust(results):
             extra = f", 0u32, 0u32, move {pixel} {{ field0: [{u8_vec(fill)}] }}"
         elif name == "remove_vertical_seam":
             extra = f", VerticalSeam {{ field0: [{u32_vec(seam)}] }}"
+        elif name in ("horizontal_filter", "vertical_filter", "separable_filter", "separable_filter_equal"):
+            tests.append("    let k: Vec<f32> = [0.25f32, 0.5f32, 0.25f32]")
+            call = f"{name}<u8, {pixel}, f32>"
+            extra = ", k"
+            if name == "separable_filter":
+                tests.append("    let v: Vec<f32> = [-1.0f32, 0.0f32, 1.0f32]")
+                extra += ", v"
+        elif name == "gaussian_blur_f32":
+            extra = ", 1.0f32"
         if name.endswith("_mut"):
             tests.append(f"    {call}(mut image{extra})")
             actual = "image"
         else:
-            tests.append(f"    let result = {call}(image{extra})")
+            expression = f"{call}(image{extra})"
+            if name == "gaussian_blur_f32":
+                expression = f"provide {{ BaFfi }} {{ {expression} }}"
+            tests.append(f"    let result = {expression}")
             tests.append(f"    let original: Vec<u8> = [{u8_vec(values)}]")
             tests.append("    assert image.data == original")
             actual = "result"
@@ -222,4 +271,32 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
                 ["blood", "--db", root / "native.db", "test", "--engine", "native", "views.blood"],
                 cwd=port, env=env, text=True,
             )
-            self.assertIn("picked=234 executed=234 passed=234 failed=0 skipped=0 refused=0", native)
+            self.assertIn("listed=0 picked=264 executed=264 passed=264 failed=0 skipped=0 refused=0", native)
+
+            rust = subprocess.run(
+                ["cargo", "run", "--quiet", "--", "mismatch"], cwd=root, text=True, capture_output=True,
+            )
+            self.assertNotEqual(rust.returncode, 0)
+            self.assertIn("the two 1D kernels must be the same length", rust.stderr)
+            pixel = "Ext_image__Luma<u8>"
+            for mode, callee in [
+                ("generic", f"separable_filter<u8, {pixel}, f32>"),
+                ("instance", "separable_filter__image__Luma_u8__f32"),
+            ]:
+                (port / "mismatch_test.blood").write_text(f"""namespace baport
+test "kernel length mismatch" {{
+    let src = {image_value(pixel, 0, 0, [])}
+    let first: Vec<f32> = []
+    let second: Vec<f32> = [0.0, 1.0, -2.0, 0.5]
+    let result = {callee}(src, first, second)
+    assert result.width == 0
+}}
+""")
+                trap = subprocess.run(
+                    ["blood", "--db", root / f"{mode}.db", "test", "--engine", "native", "mismatch_test.blood"],
+                    cwd=port, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                )
+                self.assertNotEqual(trap.returncode, 0)
+                self.assertIn("listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0", trap.stdout)
+                name = callee.split("<")[0]
+                self.assertRegex(trap.stdout, rf"assertion_failed in baport:baport\.{name}(?:#[a-f0-9]+)? at port\.blood:")

@@ -10883,9 +10883,13 @@ let {pair} = {value}[{at}].clone()
                                 continue;
                             }
                             let mut range_lines = Vec::new();
-                            if let Some((base, start, end)) =
-                                self.subslice_dest(init, &mut range_lines)?
-                            {
+                            let range = match self.subslice_dest(init, &mut range_lines)? {
+                                Some(range) => Some(range),
+                                None => self.projected_slice_alias(
+                                    b, statement_index, key, init, &mut range_lines,
+                                )?,
+                            };
+                            if let Some((base, start, end)) = range {
                                 lines.extend(range_lines);
                                 if let Some(root) = self.place_root(init) {
                                     self.aliases.insert(key, root);

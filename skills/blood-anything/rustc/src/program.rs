@@ -9756,6 +9756,51 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         program.functions.get_mut(&caller).unwrap().concrete_witnesses.extend(required);
     }
     program.validate_concrete_witnesses(&ids, &transitive_witnesses);
+    // A generic call can fix a numeric parameter while its other arguments
+    // remain generic. Resolve each required external constructor with rustc
+    // before accepting the caller. Emit only the operations still in use.
+    let mut scalar_constructors = HashMap::new();
+    for &(caller, callee, args) in &edge_list {
+        let f = &program.functions[&caller];
+        if f.todo.is_some() || !f.calls.iter().any(|call| call.target == callee) {
+            continue;
+        }
+        let mut supported = true;
+        for &(owner, index) in &program.functions[&callee].traits {
+            let Some(scalar) = args.get(index as usize).and_then(|arg| arg.as_type()) else {
+                continue;
+            };
+            if owner.is_local() || tcx.is_diagnostic_item(rustc_span::sym::Default, owner)
+                || !matches!(scalar.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64))
+                || tcx.generics_of(owner).count() != 1 || !associated_types(tcx, owner).is_empty()
+            {
+                continue;
+            }
+            let operations = program.functions.values()
+                .filter(|f| f.todo.is_none())
+                .flat_map(|f| &f.operations)
+                .filter(|op| op.owner == owner && op.nested_witness.is_none());
+            if !operations.clone().any(|op| op.arg_count == 0 && !op.constant && op.result == "Self") {
+                continue;
+            }
+            for op in operations {
+                if op.arg_count != 0 || op.constant || op.fallible || op.projection.is_some()
+                    || tcx.trait_of_assoc(op.method) != Some(owner)
+                    || scalar_constructors.entry((op.method, scalar)).or_insert_with(|| {
+                        Lower::new(&program, caller).mir_scalar_constructor(op.method, scalar)
+                    }).is_none()
+                {
+                    supported = false;
+                    break;
+                }
+            }
+        }
+        if !supported {
+            program.functions.get_mut(&caller).unwrap().todo =
+                Some("unproven scalar constructor witness".into());
+        }
+    }
+    program.propagate(&ids);
     crate::lower::emit_state_methods(&mut program, &ids, &mut definitions);
     program.propagate(&ids);
     for (name, id) in loan_operations {
@@ -10109,6 +10154,19 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             continue;
         }
         let partial_eq = tcx.is_lang_item(id, crate::LangItem::PartialEq);
+        if params.is_empty() && !operations.is_empty() {
+            for scalar in [tcx.types.f32, tcx.types.f64] {
+                let methods = operations.values().map(|op| {
+                    let value = scalar_constructors.get(&(op.method, scalar))?.as_ref()?;
+                    Some(format!("fn {}() -> Self {{ {value} }}", op.name))
+                }).collect::<Option<Vec<_>>>();
+                if let Some(methods) = methods {
+                    definitions.push(format!(
+                        "impl {name} for {scalar} {{\n    {}\n}}", methods.join("\n    ")
+                    ));
+                }
+            }
+        }
         let local_impls = if partial_eq && operations.is_empty() {
             Vec::new()
         } else {

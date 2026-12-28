@@ -4246,8 +4246,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 } else {
                     type_param_name(param.name, param.index)
                 };
-                let actual =
-                    param_substitution(input, whole_actual, param.index).unwrap_or(whole_actual);
+                // A projection such as &[P::Item] need not contain P after
+                // normalization. In that case use rustc's substitution for P.
+                let actual = param_substitution(input, whole_actual, param.index)
+                    .or_else(|| instantiation?.get(param.index as usize)?.as_type())
+                    .unwrap_or(whole_actual);
                 if key.args.is_none()
                     && function
                         .generics
@@ -13189,8 +13192,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.component_arg(method, owner, ComponentKind::Snapshot)?
         } else {
             let name = format!("BaOwned_{}_{}", crate::types::trait_name(tcx, tr), ident(tcx.item_name(method)));
-            let parameter = crate::types::type_param_name(param.name, param.index);
-            self.owned_slice_bounds.insert((parameter, format!("{name}<{rendered}>")));
+            // A component variant replaces the snapshot with a callback.
+            // Ordinary generic calls must forward it on the actual owner.
+            if self.program.functions[&self.key].component_ops.is_empty() {
+                let args = tcx.mk_args(&[owner.into(), element.into()]);
+                self.method_witnesses.push((rustc_span::Symbol::intern(&name), args));
+            } else {
+                let parameter = crate::types::type_param_name(param.name, param.index);
+                self.owned_slice_bounds.insert((parameter, format!("{name}<{rendered}>")));
+            }
             self.program.types.witness_declarations.borrow_mut().insert(
                 name.clone(), format!("pub trait {name}<T> {{ fn snapshot(arg0: Self) -> Vec<T> }}")
             );
