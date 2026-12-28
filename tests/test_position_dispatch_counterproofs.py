@@ -34,13 +34,15 @@ def itertools_checkout():
 
 
 MAIN = r"""
-use itertools::Itertools;
-use std::sync::atomic::{AtomicU64, Ordering};
+#![feature(try_trait_v2)]
 
-static FOLD_CALLS: AtomicU64 = AtomicU64::new(0);
-static TRY_FOLD_CALLS: AtomicU64 = AtomicU64::new(0);
-static NEXT_CALLS: AtomicU64 = AtomicU64::new(0);
-static SIZE_HINT_CALLS: AtomicU64 = AtomicU64::new(0);
+use itertools::Itertools;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static FOLD_CALLS: AtomicUsize = AtomicUsize::new(0);
+static TRY_FOLD_CALLS: AtomicUsize = AtomicUsize::new(0);
+static NEXT_CALLS: AtomicUsize = AtomicUsize::new(0);
+static SIZE_HINT_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 struct Probe { inner: std::vec::IntoIter<u64> }
 impl Probe { fn new(v: Vec<u64>) -> Self { Probe { inner: v.into_iter() } } }
@@ -58,6 +60,14 @@ impl Iterator for Probe {
         FOLD_CALLS.fetch_add(1, Ordering::SeqCst);
         self.inner.fold(init, |acc, x| f(acc, x))
     }
+    fn try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+    where
+        F: FnMut(B, u64) -> R,
+        R: std::ops::Try<Output = B>,
+    {
+        TRY_FOLD_CALLS.fetch_add(1, Ordering::SeqCst);
+        self.inner.try_fold(init, |acc, x| f(acc, x))
+    }
 }
 
 fn reset() {
@@ -74,6 +84,12 @@ fn report(tag: &str) {
 
 fn main() {
     let v = vec![3u64, 1, 4, 1, 5, 9, 2, 6];
+    // Positive control: any() short-circuits through try_fold in core,
+    // proving the counter observes a real dispatch.
+    reset();
+    let r = Probe::new(v.clone()).map(|x| x).any(|x| x == 5);
+    println!("anyctrl_result {:?}", r);
+    report("anyctrl");
     reset();
     let r = Probe::new(v.clone()).position_max_by_key(|x| x);
     println!("pmbk_result {:?}", r);
@@ -124,6 +140,8 @@ class TestPositionDispatchCounterproofs(unittest.TestCase):
             parts = line.split()
             if len(parts) >= 2 and "=" in line:
                 lines[parts[0]] = line
+        self.assertIn("anyctrl_result true", out)
+        self.assertIn("anyctrl fold=0 try_fold=1", lines.get("anyctrl", ""), lines.get("anyctrl"))
         self.assertIn("pmbk_result Some(5)", out)
         self.assertIn("pminbk_result Some(1)", out)
         self.assertIn("pmmbk_result MinMax(1, 5)", out)
@@ -140,6 +158,9 @@ class TestPositionDispatchCounterproofs(unittest.TestCase):
             self.assertIn("%s fold=0 " % tag, lines.get(tag, ""), lines.get(tag))
             self.assertIn("try_fold=0", lines[tag])
             self.assertIn("next=9 ", lines[tag])
+        # size_hint is never consulted by any of these consumption chains.
+        for tag in ("anyctrl", "pmbk", "pminbk", "pmax", "pmmbk", "pmm"):
+            self.assertIn("size_hint=0", lines[tag])
 
 
 if __name__ == "__main__":
