@@ -1682,18 +1682,9 @@ pub fn itertools() {
     println!("@derive(Copy)");
     println!("pub struct PairIter {{ values: [u32; 2], at: u64 }}");
     println!("impl BaTrait_std_clone_Clone for PairIter {{ fn clone_op(arg0: Self) -> Self {{ arg0 }} }}");
-    println!("impl BaTrait_std_fmt_Display for u32 {{}}");
     println!("impl BaTrait_std_iter_IntoIterator<u32, PairIter> for PairIter {{");
     println!("    fn into_iter(move arg0: Self) -> PairIter {{ arg0 }}");
-    println!("{}", r#"    fn into_iter_join(mut arg0: PairIter, sep: str) -> str {
-        let out = "".clone()
-        while arg0.at < 2 {
-            if out.len() > 0 { out.push(sep) }
-            std.text.push_u64(mut out, arg0.values[arg0.at].to_u64())
-            arg0.at += 1
-        }
-        out
-    }"#);
+    println!("    fn into_iter_join(mut arg0: PairIter, sep: str) -> str {{ join_2<u32, PairIter>(mut arg0, sep) }}");
     println!("    fn into_iter_intersperse(move arg0: PairIter, move arg1: u32) -> IntersperseWith<PairIter, IntersperseElementSimple<u32>, u32> {{ IntersperseWith<PairIter, IntersperseElementSimple<u32>, u32> {{ peek: Option<Option<u32>>.None, iter: Ext_std__iter__Fuse<PairIter> {{ iter: Option<PairIter>.Some(arg0) }}, element: IntersperseElementSimple<u32> {{ field0: arg1 }} }} }}");
     println!("{}", "    fn into_iter_max(move arg0: PairIter) -> Option<u32> { if arg0.at >= 2 { .None } else if arg0.at == 1 { .Some(arg0.values[1]) } else { .Some(if arg0.values[0] >= arg0.values[1] { arg0.values[0] } else { arg0.values[1] }) } }");
     println!("{}", "    fn into_iter_min(move arg0: PairIter) -> Option<u32> { if arg0.at >= 2 { .None } else if arg0.at == 1 { .Some(arg0.values[1]) } else { .Some(if arg0.values[0] <= arg0.values[1] { arg0.values[0] } else { arg0.values[1] }) } }");
