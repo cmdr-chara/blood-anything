@@ -2971,73 +2971,291 @@ fn owner_variant_replacement<'tcx>(
     Some((variant, replacement))
 }
 
-// Every expression in the tree must stay inside the panic machinery:
-// constructors are inert values, but any other call could publish through
-// shared state before the process aborts, which the diverging extraction
-// arm (a bare `assert false`) would not reproduce.
-fn panic_purity<'tcx>(tcx: TyCtxt<'tcx>, check: &TypeckResults<'tcx>, expr: &'tcx hir::Expr<'tcx>) -> bool {
+// Positive structural proof of an inert panic tree: rather than rejecting
+// known-bad constructs, every node must match a shape that is provably free
+// of observable effects. A diverging extraction arm compiles to a bare
+// `assert false`, so anything Rust would execute before the abort — a
+// function-pointer call, an assignment, an overloaded operator, the drop of
+// a temporary, or a handwritten formatting implementation — is a divergence
+// unless it is proven absent. The accepted shapes are exactly:
+//   * the panic entry points and the fmt::Arguments construction glue,
+//     resolved as direct calls to standard-library function definitions;
+//   * literals, references, field reads and dereferences of shared places;
+//   * constructor applications of drop-free types whose formatting
+//     implementations are themselves pure (checked recursively);
+//   * builtin operators on primitive operands (an overloaded operator
+//     resolution is a user call and rejects the tree).
+// Anything else — assignments, loops, returns, closures, function-pointer
+// calls, method calls, index expressions — has no positive proof.
+fn positive_inert_tree<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    check: &TypeckResults<'tcx>,
+    expr: &'tcx hir::Expr<'tcx>,
+    depth: u32,
+    visiting: &mut Vec<DefId>,
+) -> bool {
+    if depth > 6 {
+        return false;
+    }
     struct Scan<'a, 'tcx> {
-        check: &'a TypeckResults<'tcx>,
         tcx: TyCtxt<'tcx>,
+        types: &'a Types<'tcx>,
+        check: &'a TypeckResults<'tcx>,
+        depth: u32,
+        visiting: &'a mut Vec<DefId>,
         violation: bool,
+        capturing: bool,
+    }
+    fn accepted_path(tcx: TyCtxt<'_>, id: DefId) -> bool {
+        let path = tcx.def_path_str(id);
+        path.starts_with("core::panicking")
+            || path.starts_with("std::panicking")
+            || path.starts_with("core::panic")
+            || path.starts_with("std::rt::panic")
+            || path.starts_with("core::fmt")
+            || path.starts_with("std::fmt")
+    }
+    impl<'tcx> Scan<'_, 'tcx> {
+        // A constructor application is inert only when the value carries no
+        // drop anywhere in its tree — a temporary in the panic message is
+        // still dropped during unwinding in Rust — and every formatting
+        // implementation the panic rendering can invoke is itself pure.
+        fn ctor_inert(&mut self, e: &'tcx hir::Expr<'tcx>) -> bool {
+            let ty = self.check.expr_ty(e).peel_refs();
+            if self.types.handwritten_drop_in_tree(ty, 0, &mut std::collections::HashSet::new()) {
+                return false;
+            }
+            fmt_impl_positive(self.tcx, self.types, ty, self.depth + 1, self.visiting)
+        }
     }
     impl<'tcx> hir::intravisit::Visitor<'tcx> for Scan<'_, 'tcx> {
         fn visit_expr(&mut self, e: &'tcx hir::Expr<'tcx>) {
-            // The never type covers every diverging control flow, but only
-            // the panic machinery matches the extraction's `assert false`:
-            // a return hands the caller a value the copy-out never wrote
-            // back, a loop can hang where Rust neither traps nor returns,
-            // and break or continue escapes the match entirely.
-            if matches!(
-                e.kind,
-                hir::ExprKind::Loop(..)
-                    | hir::ExprKind::Ret(..)
-                    | hir::ExprKind::Break(..)
-                    | hir::ExprKind::Continue(..)
-            ) {
-                self.violation = true;
+            if self.violation {
+                return;
             }
             let mut cursor = e;
             while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = cursor.kind {
                 cursor = inner;
             }
-            let resolved = match cursor.kind {
-                hir::ExprKind::MethodCall(..) => self.check.type_dependent_def_id(cursor.hir_id),
-                hir::ExprKind::Call(fun, _) => match self.check.expr_ty(fun).kind() {
-                    ty::FnDef(id, _) => Some(*id),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some(id) = resolved {
-                if matches!(self.tcx.def_kind(id), DefKind::Ctor(..)) {
-                    hir::intravisit::walk_expr(self, e);
+            // User-typed values are formatting-reachable only in capture
+            // position: inside the arguments of the fmt glue. A scrutinee or
+            // comparison inside a formatting implementation never invokes the
+            // type's own formatting, so the check is limited to captures.
+            if self.capturing {
+                let payload_ty = self.check.expr_ty(cursor).peel_refs();
+                if matches!(payload_ty.kind(), ty::Adt(def, _) if def.did().is_local())
+                    && !fmt_impl_positive(self.tcx, self.types, payload_ty, self.depth + 1, self.visiting)
+                {
+                    self.violation = true;
                     return;
                 }
-                let path = self.tcx.def_path_str(id);
-                let panic_machinery = path.starts_with("core::panicking")
-                    || path.starts_with("std::panicking")
-                    || path.starts_with("core::panic")
-                    || path.starts_with("std::rt::panic")
-                    || path.starts_with("core::fmt")
-                    || path.starts_with("std::fmt");
-                if !panic_machinery {
-                    self.violation = true;
-                }
             }
-            hir::intravisit::walk_expr(self, e);
+            let positive = match cursor.kind {
+                hir::ExprKind::Lit(_) => true,
+                hir::ExprKind::Path(_) => true,
+                hir::ExprKind::AddrOf(_, hir::Mutability::Not, _)
+                | hir::ExprKind::Unary(hir::UnOp::Deref, _)
+                | hir::ExprKind::Field(..) => true,
+                hir::ExprKind::Tup(_) | hir::ExprKind::Array(_) => true,
+                hir::ExprKind::Repeat(elem, _) => {
+                    // Repeating an inert element copies it; copies of a
+                    // drop-carrying element would run in Rust during
+                    // unwinding where the trap runs nothing.
+                    !self.types.handwritten_drop_in_tree(
+                        self.check.expr_ty(elem),
+                        0,
+                        &mut std::collections::HashSet::new(),
+                    )
+                }
+                hir::ExprKind::Binary(..) => {
+                    // A builtin operator is inert only when no overloaded
+                    // implementation resolved and both operands are
+                    // primitive; the operands themselves are walked below.
+                    self.check.type_dependent_def_id(cursor.hir_id).is_none()
+                        && self.check.node_args(cursor.hir_id).types().all(|t| t.is_primitive_ty())
+                }
+                hir::ExprKind::MethodCall(..) => {
+                    // Writes into the formatter are part of the panic
+                    // machinery; any other method is a user call.
+                    self.check
+                        .type_dependent_def_id(cursor.hir_id)
+                        .is_some_and(|id| accepted_path(self.tcx, id))
+                }
+                hir::ExprKind::Call(fun, _) => {
+                    let resolved = match self.check.expr_ty(fun).kind() {
+                        ty::FnDef(id, _) => Some(*id),
+                        // A function pointer or closure call has no positive
+                        // proof: reject by falling through to the negative.
+                        _ => None,
+                    };
+                    match resolved {
+                        Some(id) if matches!(self.tcx.def_kind(id), DefKind::Ctor(..)) => {
+                            self.ctor_inert(cursor)
+                        }
+                        Some(id) => accepted_path(self.tcx, id),
+                        None => false,
+                    }
+                }
+                hir::ExprKind::Struct(..) => self.ctor_inert(cursor),
+                hir::ExprKind::Match(..) => {
+                    // Matching itself is effect-free; the scrutinee, guards
+                    // and arm bodies are verified by the positive walk.
+                    true
+                }
+                hir::ExprKind::If(..) => true,
+                hir::ExprKind::Block(block, _) => {
+                    // The format_args expansion binds its captures in let
+                    // statements inside the block. Those bindings are inert
+                    // only when they are simple patterns whose values are
+                    // themselves positive — verified by the walk below — and
+                    // carry no drop, since unwinding drops them in Rust while
+                    // the trap drops nothing.
+                    block.stmts.iter().all(|stmt| {
+                        // Item statements never execute at runtime: a use
+                        // declaration or a nested item is compile-time only.
+                        if matches!(stmt.kind, hir::StmtKind::Item(_)) {
+                            return true;
+                        }
+                        // A statement expression is inert only when the
+                        // expression itself passes the positive walk below
+                        // and its type carries no drop: unwinding would run
+                        // it in Rust where the trap runs nothing.
+                        if let hir::StmtKind::Semi(expr) | hir::StmtKind::Expr(expr) = stmt.kind {
+                            return !self.types.handwritten_drop_in_tree(
+                                self.check.expr_ty(expr),
+                                0,
+                                &mut std::collections::HashSet::new(),
+                            );
+                        }
+                        let hir::StmtKind::Let(local) = stmt.kind else {
+                            return false;
+                        };
+                        local.els.is_none()
+                            // A mutable binding is still inert: any mutation
+                            // would be an assignment in this tree, which the
+                            // positive scan rejects on its own.
+                            && matches!(local.pat.kind, PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, _, _, None))
+                            && local.init.is_some_and(|init| {
+                                !self.types.handwritten_drop_in_tree(
+                                    self.check.expr_ty(init),
+                                    0,
+                                    &mut std::collections::HashSet::new(),
+                                )
+                            })
+                    })
+                }
+                _ => false,
+            };
+            if !positive {
+                self.violation = true;
+                return;
+            }
+            // Capture position opens inside the arguments of the formatting
+            // glue: only there can a user-typed value reach a formatting
+            // implementation.
+            let entering_fmt = match cursor.kind {
+                hir::ExprKind::Call(fun, _) => {
+                    matches!(self.check.expr_ty(fun).kind(), ty::FnDef(id, _) if {
+                        let path = self.tcx.def_path_str(*id);
+                        path.starts_with("core::fmt") || path.starts_with("std::fmt")
+                    })
+                }
+                hir::ExprKind::MethodCall(..) => self
+                    .check
+                    .type_dependent_def_id(cursor.hir_id)
+                    .is_some_and(|id| {
+                        let path = self.tcx.def_path_str(id);
+                        path.starts_with("core::fmt") || path.starts_with("std::fmt")
+                    }),
+                _ => false,
+            };
+            let was_capturing = self.capturing;
+            if entering_fmt {
+                self.capturing = true;
+            }
+            hir::intravisit::walk_expr(self, cursor);
+            self.capturing = was_capturing;
         }
     }
-    let mut scan = Scan { check, tcx, violation: false };
+    let mut scan = Scan {
+        tcx,
+        types,
+        check,
+        depth,
+        visiting,
+        violation: false,
+        capturing: false,
+    };
     hir::intravisit::Visitor::visit_expr(&mut scan, expr);
     !scan.violation
 }
 
-// The arm shape `Variant(vec) => { <inert lets> vec.get_mut(index)
-// .unwrap_or_else(|| panic!(..)) }`: an indexed probe whose miss diverges.
-// Leading statements may only be inert bindings of zero-argument inherent
-// slice reads on the probe vector or plain literals and parameter paths:
-// their values can only flow into the panic message, which is unobservable.
+// A local type's formatting is part of the panic payload only when every
+// Display/Debug method body is itself a positive inert tree. Non-local
+// types are outside this proof: their bodies cannot be scanned here, and
+// the standard library implementations write content only.
+fn fmt_impl_positive<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    scrut_ty: Ty<'tcx>,
+    depth: u32,
+    visiting: &mut Vec<DefId>,
+) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let peeled = scrut_ty.peel_refs();
+    let ty::Adt(adt_def, _) = peeled.kind() else {
+        return true;
+    };
+    if !adt_def.did().is_local() {
+        return true;
+    }
+    if visiting.contains(&adt_def.did()) {
+        return true;
+    }
+    visiting.push(adt_def.did());
+    let mut positive = true;
+    for (tr, impls) in tcx.all_local_trait_impls(()).iter() {
+        let tr_path = tcx.def_path_str(*tr);
+        if !tr_path.starts_with("core::fmt") && !tr_path.starts_with("std::fmt") {
+            continue;
+        }
+        for imp in impls {
+            let self_ty = tcx.type_of(imp.to_def_id()).instantiate_identity().skip_normalization();
+            let ty::Adt(self_def, _) = self_ty.peel_refs().kind() else {
+                continue;
+            };
+            if self_def.did() != adt_def.did() {
+                continue;
+            }
+            for item in tcx.associated_items(imp.to_def_id()).in_definition_order() {
+                if !matches!(item.kind, ty::AssocKind::Fn { .. }) {
+                    continue;
+                }
+                let Some(local) = item.def_id.as_local() else {
+                    continue;
+                };
+                let body = tcx.hir_body_owned_by(local);
+                let body_check = tcx.typeck(body.id().hir_id.owner.def_id);
+                if !positive_inert_tree(tcx, types, &body_check, body.value, depth + 1, visiting) {
+                    positive = false;
+                    break;
+                }
+            }
+            if !positive {
+                break;
+            }
+        }
+        if !positive {
+            break;
+        }
+    }
+    visiting.pop();
+    positive
+}
+
 fn loan_indexed_panic_variant_binding<'tcx>(
     tcx: TyCtxt<'tcx>,
     types: &Types<'tcx>,
@@ -3150,7 +3368,8 @@ fn loan_indexed_panic_variant_binding<'tcx>(
         return None;
     };
     let closure_body = tcx.hir_body(closure.body);
-    if !panic_purity(tcx, tcx.typeck(closure_body.id().hir_id.owner.def_id), closure_body.value) {
+    let closure_check = tcx.typeck(closure_body.id().hir_id.owner.def_id);
+    if !positive_inert_tree(tcx, types, &closure_check, closure_body.value, 0, &mut Vec::new()) {
         return None;
     }
     // The receiver is the indexed get_mut probe on the vec binding.
@@ -3305,7 +3524,7 @@ fn loan_insert_variant_projection<'tcx>(
         if !check.expr_ty(arm.body).is_never() {
             return None;
         }
-        let purity_violation = !panic_purity(tcx, check, arm.body);
+        let purity_violation = !positive_inert_tree(tcx, types, check, arm.body, 0, &mut Vec::new());
         if purity_violation {
             return None;
         }
@@ -4155,7 +4374,12 @@ fn sealed_key_chain<'tcx>(
     check: &TypeckResults<'tcx>,
     expr: &'tcx hir::Expr<'tcx>,
     key_binding: hir::HirId,
+    instantiation: Option<ty::GenericArgsRef<'tcx>>,
 ) -> bool {
+    let std_string = |ty: Ty<'tcx>| {
+        ty.peel_refs().is_str()
+            || matches!(ty.peel_refs().kind(), ty::Adt(def, _) if tcx.is_lang_item(def.did(), crate::LangItem::String))
+    };
     let mut cursor = expr;
     loop {
         while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = cursor.kind {
@@ -4172,6 +4396,29 @@ fn sealed_key_chain<'tcx>(
                     || tcx.def_path_str(tr).ends_with("convert::From")
             });
             if !sealed {
+                return false;
+            }
+            // The trait being a standard one is not enough: a user type can
+            // implement Into/From/Clone/ToOwned with content-rewriting or
+            // effectful code. A conversion step starting from a generic
+            // parameter of the wrapper is sealed only when the instantiation
+            // at the outer call sites a plain string type there: the orphan
+            // rules then force the standard implementation. Concrete steps
+            // must resolve to an implementation inside the standard library
+            // itself.
+            let receiver_ty = check.expr_ty(inner_receiver).peel_refs();
+            if let ty::Param(param) = receiver_ty.kind() {
+                let Some(args) = instantiation else {
+                    return false;
+                };
+                if !std_string(args.type_at(param.index as usize)) {
+                    return false;
+                }
+            } else if tcx
+                .impl_of_assoc(method)
+                .is_none_or(|imp| imp.is_local())
+                && !std_string(receiver_ty)
+            {
                 return false;
             }
             cursor = inner_receiver;
@@ -4192,6 +4439,7 @@ fn rebinding_tree_entry<'tcx>(
     tcx: TyCtxt<'tcx>,
     types: &Types<'tcx>,
     method: DefId,
+    instantiation: Option<ty::GenericArgsRef<'tcx>>,
 ) -> bool {
     if !method.is_local() {
         return false;
@@ -4285,7 +4533,7 @@ fn rebinding_tree_entry<'tcx>(
         Some(PatKind::Binding(_, binding, _, None)) => binding,
         _ => return false,
     };
-    if !sealed_key_chain(tcx, check, entry_key, key_binding) {
+    if !sealed_key_chain(tcx, check, entry_key, key_binding, instantiation) {
         return false;
     }
     // Every arm constructs a variant around the entry binding unchanged.
@@ -4420,7 +4668,7 @@ fn loan_keyed_insert_variant_binding<'tcx>(
     };
     if !inherent_tree_entry(tcx, entry_method)
         && !forwarding_tree_entry(tcx, types, entry_method)
-        && !rebinding_tree_entry(tcx, types, entry_method)
+        && !rebinding_tree_entry(tcx, types, entry_method, Some(check.node_args(entry_call.hir_id)))
     {
         return None;
     }
@@ -4653,7 +4901,7 @@ fn forwarding_tree_entry<'tcx>(
         Some(PatKind::Binding(_, binding, _, None)) => binding,
         _ => return false,
     };
-    sealed_key_chain(tcx, check, entry_key, key_binding)
+    sealed_key_chain(tcx, check, entry_key, key_binding, None)
 }
 
 struct TreeEntryProbeScan<'a, 'tcx> {

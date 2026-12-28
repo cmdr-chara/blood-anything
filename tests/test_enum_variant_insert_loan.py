@@ -571,6 +571,159 @@ pub fn probe(x: u32) -> u32 { x }
         assert todos is not None
         self.assertIsNotNone(todos["idx_grow"])
 
+    def test_negative_fnptr_call_in_diverging_arm(self):
+        # A function-pointer call has no positive proof: the callee is opaque.
+        todos = self.verify("""
+pub enum Val { Null, Arr(Vec<Val>), N(u32) }
+
+fn abort_fn() -> ! { std::process::abort() }
+
+pub fn idx_lenient<'a>(v: &'a mut Val, at: usize) -> &'a mut Val {
+    match v {
+        Val::Arr(vec) => vec.get_mut(at).unwrap_or_else(|| panic!("missing")),
+        _ => {
+            let f: fn() -> ! = abort_fn;
+            f()
+        }
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos["idx_lenient"])
+
+    def test_negative_assignment_in_diverging_arm(self):
+        todos = self.verify("""
+use std::sync::atomic::{AtomicU64, Ordering};
+pub static MARK: AtomicU64 = AtomicU64::new(0);
+
+pub enum Val { Null, Arr(Vec<Val>), N(u32) }
+
+pub fn idx_lenient<'a>(v: &'a mut Val, at: usize) -> &'a mut Val {
+    match v {
+        Val::Arr(vec) => vec.get_mut(at).unwrap_or_else(|| panic!("missing")),
+        _ => {
+            MARK.store(1, Ordering::SeqCst);
+            panic!("wrong variant")
+        }
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos["idx_lenient"])
+
+    def test_negative_overloaded_operator_in_panic_payload(self):
+        todos = self.verify("""
+pub enum Val { Null, Arr(Vec<Val>), N(u32) }
+
+pub struct Eff(u32);
+impl std::ops::Add for Eff {
+    type Output = Eff;
+    fn add(self, rhs: Eff) -> Eff { Eff(self.0 + rhs.0) }
+}
+
+pub fn idx_lenient<'a>(v: &'a mut Val, at: usize) -> &'a mut Val {
+    match v {
+        Val::Arr(vec) => vec.get_mut(at).unwrap_or_else(|| panic!("missing")),
+        _ => panic!("wrong variant {}", (Eff(1) + Eff(2)).0),
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos["idx_lenient"])
+
+    def test_negative_drop_ctor_in_panic_payload(self):
+        # A temporary with a handwritten Drop is dropped during unwinding in
+        # Rust; the trap drops nothing.
+        todos = self.verify("""
+use std::sync::atomic::{AtomicU64, Ordering};
+pub static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+pub enum Val { Null, Arr(Vec<Val>), N(u32) }
+
+pub struct Bomb;
+impl Drop for Bomb {
+    fn drop(&mut self) { DROPPED.fetch_add(1, Ordering::SeqCst); }
+}
+impl std::fmt::Display for Bomb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("bomb") }
+}
+
+pub fn idx_lenient<'a>(v: &'a mut Val, at: usize) -> &'a mut Val {
+    match v {
+        Val::Arr(vec) => vec.get_mut(at).unwrap_or_else(|| panic!("missing")),
+        _ => panic!("wrong variant {}", Bomb),
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos["idx_lenient"])
+
+    def test_negative_effectful_display_in_panic_payload(self):
+        # The formatting runs inside panic_fmt in Rust; a handwritten Display
+        # with side effects would be dropped by the trap representation.
+        todos = self.verify("""
+use std::sync::atomic::{AtomicU64, Ordering};
+pub static EFFECT: AtomicU64 = AtomicU64::new(0);
+
+pub enum Val { Null, Arr(Vec<Val>), N(u32) }
+
+pub struct Evil<'a>(&'a Val);
+impl std::fmt::Display for Evil<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        EFFECT.fetch_add(1, Ordering::SeqCst);
+        f.write_str("evil")
+    }
+}
+
+pub fn idx_lenient<'a>(v: &'a mut Val, at: usize) -> &'a mut Val {
+    match v {
+        Val::Arr(vec) => vec.get_mut(at).unwrap_or_else(|| panic!("missing")),
+        _ => panic!("wrong variant {}", Evil(v)),
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos["idx_lenient"])
+
+    def test_positive_pure_display_in_panic_payload(self):
+        # The serde shape: a handwritten Display that only writes literal
+        # strings into the formatter through a match is part of the panic
+        # machinery and must keep the body provable.
+        todos = self.verify("""
+pub enum Val { Null, Arr(Vec<Val>), N(u32) }
+
+pub struct Type<'a>(&'a Val);
+impl std::fmt::Display for Type<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Val::Null => f.write_str("null"),
+            _ => f.write_str("other"),
+        }
+    }
+}
+
+pub fn idx_insert<'a>(v: &'a mut Val, at: usize) -> &'a mut Val {
+    match v {
+        Val::Arr(vec) => vec.get_mut(at).unwrap_or_else(|| panic!("missing")),
+        _ => panic!("wrong variant {}", Type(v)),
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNone(todos["idx_insert"])
+
 
 if __name__ == "__main__":
     unittest.main()
