@@ -4364,6 +4364,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // conversion call needs the callee's dedicated array-view
                 // variant. Resume this body once that signature is available.
                 self.request = Some(key);
+            } else if !key.id.is_local()
+                && key.args.is_some_and(|args| {
+                    args.iter().all(|arg| {
+                        arg.as_region().is_some()
+                            || arg
+                                .as_type()
+                                .is_some_and(|ty| !ty.has_non_region_param())
+                    })
+                })
+                && self.tcx.is_mir_available(key.id)
+                && self.tcx.intrinsic(key.id).is_none()
+            {
+                // A direct call to an external generic with a concrete
+                // substitution seeds its instance exactly like the witness
+                // seeding does for originals: the machine renders the body.
+                self.request = Some(key);
             }
             return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
         };
