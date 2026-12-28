@@ -49,6 +49,29 @@ impl Buffer {
         let n = other.data.len();
         self.data[from..].copy_from_slice(&other.data[from..]);
     }
+    pub fn copy_empty(&mut self, other: &Buffer, at: usize) {
+        self.data[at..at].copy_from_slice(&other.data[at..at]);
+    }
+    pub fn copy_twice(&mut self, other: &Buffer) {
+        self.data[0..1].copy_from_slice(&other.data[0..1]);
+        self.data[1..2].copy_from_slice(&other.data[1..2]);
+    }
+    pub fn copy_full(&mut self, other: &Buffer) {
+        let n = self.data.len().min(other.data.len());
+        self.data[..].copy_from_slice(&other.data[..]);
+        let _ = n;
+    }
+}
+
+pub struct PairBuffer {
+    pub data: Vec<(u8, u8)>,
+}
+
+impl PairBuffer {
+    pub fn copy_pairs(&mut self, other: &PairBuffer) {
+        let n = other.data.len().min(self.data.len());
+        self.data[..n].copy_from_slice(&other.data[..n]);
+    }
 }
 """
 
@@ -65,6 +88,26 @@ pub fn range_copy(out: &mut Buffer, src: &Buffer) {
 
 pub fn tail_copy(out: &mut Buffer, src: &Buffer) {
     out.copy_tail(src, 2);
+}
+
+pub fn empty_copy(out: &mut Buffer, src: &Buffer) {
+    out.copy_empty(src, 1);
+}
+
+pub fn twice_copy(out: &mut Buffer, src: &Buffer) {
+    out.copy_twice(src);
+}
+
+pub fn full_copy(out: &mut Buffer, src: &Buffer) {
+    out.copy_full(src);
+}
+
+pub fn indirect_copy(out: &mut Buffer, src: &Buffer) -> bool {
+    copy_or_err(out, src)
+}
+
+pub fn pair_copy(out: &mut depimg::PairBuffer, src: &depimg::PairBuffer) {
+    out.copy_pairs(src);
 }
 """
 
@@ -94,6 +137,18 @@ fn main() {
     let mut tail_out = buffer(&[0, 0, 0, 0]);
     mainprobe::tail_copy(&mut tail_out, &range_src);
     println!("tail {:?}", tail_out.data);
+    let mut empty_out = buffer(&[1, 2, 3]);
+    mainprobe::empty_copy(&mut empty_out, &range_src);
+    println!("empty {:?}", empty_out.data);
+    let mut twice_out = buffer(&[0, 0, 0]);
+    mainprobe::twice_copy(&mut twice_out, &range_src);
+    println!("twice {:?}", twice_out.data);
+    let mut full_out = buffer(&[0, 0, 0, 0]);
+    mainprobe::full_copy(&mut full_out, &range_src);
+    println!("full {:?}", full_out.data);
+    let mut ind_out = buffer(&[0, 0, 0]);
+    println!("ind {}", mainprobe::indirect_copy(&mut ind_out, &src));
+    println!("indd {:?}", ind_out.data);
 }
 """
 
@@ -146,8 +201,12 @@ class DependencyCopySlice(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr[-1500:])
         report = json.loads((port / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
-        for name in ["copy_or_err", "range_copy", "tail_copy"]:
+        for name in ["copy_or_err", "range_copy", "tail_copy", "empty_copy",
+                     "twice_copy", "full_copy", "indirect_copy"]:
             self.assertIsNone(items[name]["todo"], f"{name}: {items[name]['todo']}")
+        # Non-primitive elements cannot use the bitwise machine copy: the
+        # Clone-free requirement is enforced conservatively.
+        self.assertIsNotNone(items["pair_copy"]["todo"])
 
         def vec(items):
             values = [x.strip() for x in items.strip("[]").split(",") if x.strip()]
@@ -195,6 +254,38 @@ test "copy range from" {{
     let src = {buf('[9, 8, 7, 6]')}
     tail_copy(mut out, src)
     assert out.data == {vec(rows['tail'])}
+}}
+""")
+        tests.append(f"""
+test "copy empty range" {{
+    let out = {buf('[1, 2, 3]')}
+    let src = {buf('[9, 8, 7, 6]')}
+    empty_copy(mut out, src)
+    assert out.data == {vec(rows['empty'])}
+}}
+""")
+        tests.append(f"""
+test "copy twice reassignment" {{
+    let out = {buf('[0, 0, 0]')}
+    let src = {buf('[9, 8, 7, 6]')}
+    twice_copy(mut out, src)
+    assert out.data == {vec(rows['twice'])}
+}}
+""")
+        tests.append(f"""
+test "copy full range" {{
+    let out = {buf('[0, 0, 0, 0]')}
+    let src = {buf('[9, 8, 7, 6]')}
+    full_copy(mut out, src)
+    assert out.data == {vec(rows['full'])}
+}}
+""")
+        tests.append(f"""
+test "indirect caller" {{
+    let out = {buf('[0, 0, 0]')}
+    let src = {buf('[7, 8, 9]')}
+    assert indirect_copy(mut out, src) == {rows['ind']}
+    assert out.data == {vec(rows['indd'])}
 }}
 """)
         test = port / "depcopy_test.blood"
