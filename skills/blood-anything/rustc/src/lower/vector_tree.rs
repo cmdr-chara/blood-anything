@@ -10,6 +10,8 @@ use std::collections::hash_map::Entry;
 struct FieldUses<'tcx> {
     fields: Vec<&'tcx Expr<'tcx>>,
     whole: HashSet<hir::HirId>,
+    cursors: HashMap<hir::HirId, Vec<&'tcx Expr<'tcx>>>,
+    captured: HashSet<hir::HirId>,
     unsupported: bool,
 }
 
@@ -39,10 +41,20 @@ impl<'tcx> Visitor<'tcx> for Scan<'_, '_, 'tcx> {
             E::Closure(closure) => {
                 if let Some(captures) = lower.tcx.upvars_mentioned(closure.def_id) {
                     self.uses.whole.extend(captures.keys().copied());
+                    self.uses.captured.extend(captures.keys().copied());
                 }
                 self.visit_body(lower.tcx.hir_body(closure.body));
             }
             E::Path(ref path) if let Res::Local(key) = lower.check.qpath_res(path, expr.hir_id) => {
+                if lower.reads_rebindable_ref(expr)
+                    && lower
+                        .program
+                        .types
+                        .tree(lower.check.expr_ty(expr).peel_refs())
+                        .is_some()
+                {
+                    self.uses.cursors.entry(key).or_default().push(expr);
+                }
                 if !matches!(lower.tcx.hir_parent_iter(expr.hir_id).next(),
                     Some((_, hir::Node::Expr(parent))) if matches!(parent.kind, E::Field(..)))
                 {
@@ -66,6 +78,143 @@ impl<'tcx> Visitor<'tcx> for Scan<'_, '_, 'tcx> {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // The cursor owns a snapshot. Only allow observations that cannot expose
+    // its address, retain a loan into the old snapshot or modify its payload.
+    fn tree_cursor_use(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        let mut parents = self.tcx.hir_parent_iter(expr.hir_id);
+        let Some((_, hir::Node::Expr(parent))) = parents.next() else {
+            return false;
+        };
+        match parent.kind {
+            E::Assign(x, ..) => x.hir_id == expr.hir_id,
+            E::MethodCall(_, receiver, [], _) => {
+                receiver.hir_id == expr.hir_id
+                    && self
+                        .check
+                        .type_dependent_def_id(parent.hir_id)
+                        .is_some_and(|id| id.is_local() && self.tcx.trait_of_assoc(id).is_none())
+                    && !self.check.expr_adjustments(receiver).iter().any(|adj| {
+                        matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_)))
+                    })
+                    && self.check.expr_ty(parent).is_bool()
+            }
+            E::Field(..) if self.packed_field(parent).is_some() => {
+                let Some((_, hir::Node::Expr(index))) = parents.next() else {
+                    return false;
+                };
+                if matches!(index.kind, E::MethodCall(_, receiver, [], _) if receiver.hir_id == parent.hir_id)
+                {
+                    return self.supported_tree_use(parent, false);
+                }
+                let Some((_, hir::Node::Expr(borrow))) = parents.next() else {
+                    return false;
+                };
+                let Some((_, hir::Node::Expr(assign))) = parents.next() else {
+                    return false;
+                };
+                matches!(index.kind, E::Index(..))
+                    && matches!(borrow.kind, E::AddrOf(..))
+                    && matches!(assign.kind, E::Assign(lhs, _, _) if self.expr_local(lhs) == self.expr_local(expr))
+            }
+            E::Field(..) => {
+                let Some((_, hir::Node::Expr(call))) = parents.next() else {
+                    return false;
+                };
+                matches!(call.kind, E::MethodCall(_, receiver, _, _) if receiver.hir_id == parent.hir_id)
+                    && self
+                        .check
+                        .type_dependent_def_id(call.hir_id)
+                        .is_some_and(|id| self.inherent_slice_method(id, &["binary_search"]))
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn start_tree_cursor(
+        &mut self,
+        key: hir::HirId,
+        node: Ty<'tcx>,
+        init: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = init.kind else {
+            return Err("recursive cursor origin".into());
+        };
+        let root = self
+            .place_root(place)
+            .and_then(|id| self.origins.get(&id))
+            .ok_or("recursive cursor owner")?;
+        let signature = normalized_signature(self.tcx, self.key)?;
+        if !matches!(
+            signature.inputs().get(*root).map(|ty| ty.kind()),
+            Some(ty::Ref(_, _, hir::Mutability::Not))
+        ) || !self.local_field_place(place)
+            || self.check.expr_ty(place) != node
+        {
+            return Err("recursive cursor lender".into());
+        }
+        let ty::Adt(_, args) = node.kind() else {
+            return Err("recursive cursor type".into());
+        };
+        let item = args.type_at(0);
+        if !self
+            .tcx
+            .type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(self.tcx, self.id), item)
+        {
+            return Err("recursive cursor needs Copy".into());
+        }
+        if matches!(item.kind(), ty::Param(_)) {
+            // Limit callers to the same scalar witnesses as rebindable
+            // shared references. Copy alone permits references to a Cell.
+            let freeze = self.tcx.lang_items().freeze_trait().ok_or("Freeze trait")?;
+            self.propagated_refs
+                .borrow_mut()
+                .push(ty::TraitRef::new(self.tcx, freeze, [item]));
+            let storage = self.tcx.mk_args(&[item.into()]);
+            self.method_witnesses
+                .push((rustc_span::Symbol::intern("std.Storable"), storage));
+        } else if scalar_default(item).is_none() || wide_int(item) {
+            return Err("recursive cursor element".into());
+        }
+        let value = self.expr(place)?;
+        lines.push(format!(
+            "let {}: {} = ({value}).clone()",
+            self.local_name(key),
+            self.ty(node)?
+        ));
+        Ok(())
+    }
+
+    pub(super) fn advance_tree_cursor(&mut self, key: hir::HirId, next: &'tcx Expr<'tcx>) -> Code {
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, indexed) = next.kind else {
+            return Err("unsupported recursive cursor borrow".into());
+        };
+        let E::Index(field, at, _) = indexed.kind else {
+            return Err("unsupported recursive cursor index".into());
+        };
+        let node = self.packed_field(field).ok_or("recursive cursor field")?;
+        if !matches!(field.kind,E::Field(base, _) if self.expr_local(base) == Some(key))
+            || !self.check.expr_ty(at).is_usize()
+            || !(self.expr_local(at).is_some() || matches!(at.kind, E::Lit(_)))
+        {
+            return Err("unsupported recursive cursor step".into());
+        }
+        let tree = self
+            .program
+            .types
+            .tree(node)
+            .ok_or("recursive cursor type")?;
+        let item = self.tree_item(node)?;
+        let place = self.expr(field)?;
+        let local = self.unique_local(format!("baChildren{}", field.hir_id.local_id.as_u32()));
+        let index = self.expr(at)?;
+        Ok(block(&[
+            format!("let {local} = {}<{item}>(mut {place})", tree.open),
+            format!("{} = {local}[{index}].clone()", self.local_name(key)),
+            "()".into(),
+        ]))
+    }
+
     pub(super) fn tree_item(&self, node: Ty<'tcx>) -> Code {
         let ty::Adt(_, args) = node.kind() else {
             return Err("tree owner".into());
@@ -230,6 +379,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(());
         }
         let mut opened = HashMap::new();
+        for (key, reads) in uses.cursors {
+            if !uses.captured.contains(&key)
+                && matches!(self.tcx.hir_parent_iter(key).next(), Some((_, hir::Node::LetStmt(local))) if local.init.is_some())
+                && reads.iter().all(|expr| self.tree_cursor_use(expr))
+            {
+                self.tree_cursors.insert(key);
+            }
+        }
         let output = normalized_signature(self.tcx, self.key)?.output();
         for field in uses.fields {
             let E::Field(base, name) = field.kind else {
@@ -263,6 +420,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                 };
                 self.loan_receivers.insert(field.hir_id, local.clone());
+            } else if self
+                .expr_local(base)
+                .is_some_and(|key| self.tree_cursors.contains(&key))
+            {
+                continue;
             } else if let Some(call) = self.tree_call(field) {
                 self.tree_call_fields.insert(call, field);
             } else if !self.supported_tree_use(field, false) || !self.local_field_place(field) {

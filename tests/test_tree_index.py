@@ -212,6 +212,85 @@ test "a later owner read sees writes to the original subtree" {
 """)
             self.check_and_native(root, port, test)
 
+    def test_recursive_search_preserves_the_lender(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "search.rs"
+            source.write_text("""
+struct Node<T> { keys: Vec<T>, children: Vec<Node<T>> }
+struct Tree<T> { top: Node<T> }
+
+fn contains<T: Copy + Ord>(tree: &Tree<T>, key: T) -> bool {
+    let mut cursor = &tree.top;
+    loop {
+        match cursor.keys.binary_search(&key) {
+            Ok(_) => return true,
+            Err(i) => {
+                if cursor.children.is_empty() { return false; }
+                cursor = &cursor.children[i];
+            }
+        }
+    }
+}
+fn via<T: Copy + Ord>(tree: &Tree<T>, key: T) -> bool { contains(tree, key) }
+fn direct(tree: &Tree<u32>, key: u32) -> bool { via(tree, key) }
+fn indirect(tree: &Tree<u32>, key: u32) -> bool { direct(tree, key) }
+fn escape(tree: &Tree<u32>) -> &Node<u32> {
+    let mut cursor = &tree.top;
+    cursor = &cursor.children[0];
+    cursor
+}
+fn retained(tree: &Tree<u32>) -> usize {
+    let mut cursor = &tree.top;
+    let old = cursor;
+    cursor = &cursor.children[0];
+    old.children.len() + cursor.children.len()
+}
+fn noncopy<T>(tree: &Tree<T>) -> usize {
+    let mut cursor = &tree.top;
+    cursor = &cursor.children[0];
+    cursor.children.len()
+}
+fn captured(tree: &Tree<u32>) -> usize {
+    let mut cursor = &tree.top;
+    cursor = &cursor.children[0];
+    let count = || cursor.children.len();
+    count()
+}
+fn switch(tree: &Tree<u32>, other: &Tree<u32>) -> usize {
+    let mut cursor = &tree.top;
+    cursor = &other.top.children[0];
+    cursor.children.len()
+}
+""")
+            port = root / "port"
+            self.translate(source, port)
+            report = json.loads((port / "translation.json").read_text())
+            blocked = {item["rust"] for item in report["functions"] if item["todo"]}
+            self.assertEqual(blocked, {"escape", "retained", "noncopy", "captured", "switch"})
+            test = port / "search_test.blood"
+            test.write_text("""namespace baport
+test "each descent leaves the root and both children available" {
+    let tree = Tree<u32> { top: Node<u32> {
+        keys: [4u32], children: [[([2u32], 1u64)], [([8u32], 1u64)]]
+    } }
+    for key in 0u32..10u32 {
+        let found = key == 2 || key == 4 || key == 8
+        assert contains<u32>(tree, move key) == found
+        assert contains__u32(tree, key) == found
+        assert via<u32>(tree, move key) == found
+        assert via__u32(tree, key) == found
+        assert direct(tree, key) == found
+        assert indirect(tree, key) == found
+    }
+    assert tree.top.keys == [4u32]
+    assert tree.top.children.len() == 2
+    assert tree.top.children[0][0].0 == [2u32]
+    assert tree.top.children[1][0].0 == [8u32]
+}
+""")
+            self.check_and_native(root, port, test)
+
     def test_real_prufer_encode(self):
         real = CHECKOUT / "src/graph/prufer_code.rs"
         if not real.exists():

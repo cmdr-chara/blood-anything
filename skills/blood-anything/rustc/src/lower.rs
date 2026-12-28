@@ -426,6 +426,7 @@ pub struct Lower<'a, 'tcx> {
     payload_stores: HashMap<hir::HirId, String>,
     loan_receivers: HashMap<hir::HirId, String>,
     tree_call_fields: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
+    tree_cursors: HashSet<hir::HirId>,
     temporary_loan_roots: HashMap<hir::HirId, String>,
     indexed_loan_arms: HashSet<hir::HirId>,
     wrapper_aliases: HashMap<hir::HirId, String>,
@@ -785,6 +786,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             payload_stores: HashMap::new(),
             loan_receivers: HashMap::new(),
             tree_call_fields: HashMap::new(),
+            tree_cursors: HashSet::new(),
             temporary_loan_roots: HashMap::new(),
             indexed_loan_arms: HashSet::new(),
             wrapper_aliases: HashMap::new(),
@@ -10386,6 +10388,10 @@ let {pair} = {value}[{at}].clone()
                         else {
                             return Err("reassignable reference".into());
                         };
+                        if self.tree_cursors.contains(&key) {
+                            self.start_tree_cursor(key, inner, init, &mut lines)?;
+                            continue;
+                        }
                         if matches!(inner.kind(), ty::Param(_)) {
                             // Concrete callers must supply a scalar Freeze witness.
                             let freeze = self.tcx.lang_items().freeze_trait().ok_or("Freeze trait")?;
@@ -13104,6 +13110,11 @@ let {pair} = {value}[{at}].clone()
                 Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
             }
             E::Assign(x, y, _) => {
+                if let Some(key) = self.expr_local(x)
+                    && self.tree_cursors.contains(&key)
+                {
+                    return self.advance_tree_cursor(key, y);
+                }
                 if let E::Path(ref path) = x.kind
                     && let Res::Local(key) = self.check.qpath_res(path, x.hir_id)
                     && let Some(width) = self.mutable_chunk_tail_rebinding(y, key)
