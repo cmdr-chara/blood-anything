@@ -11886,7 +11886,20 @@ let {pair} = {value}[{at}].clone()
         }
         let ty = self.check.expr_ty(e);
         if ty.is_box() && self.check.expr_ty_adjusted(e).is_box() {
-            self.ty(self.check.expr_ty_adjusted(e))?;
+            let adjusted = self.check.expr_ty_adjusted(e);
+            if let Some(item) = self.program.types.boxed_integer_iterator(adjusted) {
+                if ty != adjusted {
+                    return self.boxed_range(e, item);
+                }
+                if !matches!(e.kind, E::Block(..) | E::If(..) | E::Match(..))
+                    && !matches!(e.kind, E::Call(fun, _)
+                        if matches!(self.check.expr_ty(fun).kind(), ty::FnDef(id, _) if id.is_local()))
+                {
+                    return Err("unproven boxed iterator".into());
+                }
+            } else {
+                self.ty(adjusted)?;
+            }
         }
         if wide_int(ty)
             && !matches!(

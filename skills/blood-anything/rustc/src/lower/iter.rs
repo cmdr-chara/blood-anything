@@ -4971,6 +4971,43 @@ impl<'tcx> Lower<'_, 'tcx> {
         ])))
     }
 
+    // Erase only the standard Box unsizing of a half-open integer range
+    // or its standard reverse adapter. Keep both bounds even for an empty
+    // range, and never allocate a collection proportional to its length.
+    pub(super) fn boxed_range(&mut self, expr: &'tcx Expr<'tcx>, item: Ty<'tcx>) -> Code {
+        let E::Call(fun, [arg]) = expr.kind else {
+            return Err("boxed iterator construction".into());
+        };
+        let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+            return Err("boxed iterator constructor".into());
+        };
+        let tcx = self.tcx;
+        if tcx.crate_name(id.krate).as_str() != "alloc"
+            || tcx.item_name(id).as_str() != "new"
+            || tcx.trait_of_assoc(id).is_some()
+            || !tcx.impl_of_assoc(id)
+                .is_some_and(|owner| tcx.type_of(owner).skip_binder().is_box())
+        {
+            return Err("boxed iterator constructor".into());
+        }
+        let (range, reverse) = match arg.kind {
+            E::MethodCall(_, recv, [], _) if self.iterator_method(arg, "rev") => (recv, true),
+            _ => (arg, false),
+        };
+        let ty = self.check.expr_ty(range);
+        if !self.program.types.integer_range(ty)
+            || !matches!(ty.kind(), ty::Adt(_, args) if args.type_at(0) == item)
+        {
+            return Err("unsupported boxed iterator source".into());
+        }
+        let mut setup = Vec::new();
+        let Some((start, end, false)) = self.range_bounds(range, &mut setup)? else {
+            return Err("boxed iterator bounds".into());
+        };
+        setup.push(format!("({start}, {end}, {reverse})"));
+        Ok(block(&setup))
+    }
+
     pub(super) fn range_bounds(
         &mut self,
         x: &'tcx Expr<'tcx>,
@@ -7817,6 +7854,29 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         let mut item = binder.clone();
         let mut steps = Vec::new();
         let mut setup = Vec::new();
+        if self.program.types.boxed_integer_iterator(self.check.expr_ty(source)).is_some()
+            && self.check.expr_ty(source) == self.check.expr_ty(head)
+        {
+            let cursor = self.unique_local("baBounds".into());
+            let lo = self.unique_local("baLow".into());
+            let hi = self.unique_local("baHigh".into());
+            let current = self.unique_local("baCurrent".into());
+            setup.push(format!("let {cursor} = {}", self.expr(source)?));
+            setup.push(format!("let {lo} = {cursor}.0"));
+            setup.push(format!("let {hi} = {cursor}.1"));
+            // Advance before the body, including when it continues early.
+            let back = block(&[format!("{hi} = {hi} - 1"), hi.clone()]);
+            let front = block(&[
+                format!("let {current} = {lo}"),
+                format!("{lo} = {lo} + 1"),
+                current,
+            ]);
+            steps.push(format!("let {binder} = if {cursor}.2 {back} else {front}"));
+            self.bind_pattern(field.pat, &binder, &mut steps)?;
+            steps.push(self.loop_body(head.hir_id, false, some.body)?);
+            setup.push(format!("while {lo} < {hi} {}", block(&steps)));
+            return Ok(block(&setup));
+        }
         if let Some(pending) = self.full_vec_drain(source, &mut setup)? {
             if !matches!(
                 field.pat.kind,

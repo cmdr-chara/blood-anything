@@ -4039,6 +4039,13 @@ impl<'tcx> Function<'tcx> {
             self.output = view.output_type(types, output)?;
             return Ok(());
         }
+        // Only local returns can establish the range provenance. Inputs,
+        // fields and foreign calls still have no general dyn Iterator ABI.
+        if let Some(item) = types.boxed_integer_iterator(output) {
+            let item = types.blood(item)?;
+            self.output = format!("({item}, {item}, bool)");
+            return Ok(());
+        }
         if types.static_handle(output).is_some() {
             self.output = types.blood(output)?;
             return Ok(());

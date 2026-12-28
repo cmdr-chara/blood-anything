@@ -3168,6 +3168,28 @@ impl<'tcx> Types<'tcx> {
             .is_some_and(|self_ty| matches!(self_ty.kind(), ty::Slice(_)))
     }
 
+    // This identifies the item type only. The object can use our bounded
+    // cursor representation only if its constructor proves the iterator.
+    pub fn boxed_integer_iterator(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = *ty.kind() else { return None };
+        if !def.is_box() || !self.global_allocator(args) {
+            return None;
+        }
+        let inner = args.type_at(0);
+        let ty::Dynamic(bounds, ..) = inner.kind() else { return None };
+        let iterator = self.tcx.lang_items().iterator_trait()?;
+        if dynamic(inner) != Some(iterator) {
+            return None;
+        }
+        bounds.projection_bounds().find_map(|bound| {
+            let projection = bound.skip_binder();
+            let item = projection.term.as_type()?;
+            (self.tcx.parent(projection.def_id) == iterator
+                && self.tcx.item_name(projection.def_id).as_str() == "Item"
+                && item.is_integral() && !wide_int(item)).then_some(item)
+        })
+    }
+
     pub fn integer_range(&self, ty: Ty<'tcx>) -> bool {
         matches!(ty.kind(), ty::Adt(def, args)
             if self.tcx.is_lang_item(def.did(), crate::LangItem::Range)
