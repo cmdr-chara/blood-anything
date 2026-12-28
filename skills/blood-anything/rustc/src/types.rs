@@ -1903,6 +1903,9 @@ impl<'tcx> Types<'tcx> {
         if inner.is_str() {
             return shared_str(ty);
         }
+        if inner.ty_adt_def().is_some_and(|def| is_unix_os_str(self.tcx, def.did())) {
+            return true;
+        }
         if let ty::Slice(element) = inner.kind() {
             return self.cloneable_data(*element);
         }
@@ -4051,7 +4054,7 @@ impl<'tcx> Types<'tcx> {
         // PathBuf owns its platform-encoded OsString bytes. A shared Path
         // snapshot owns a copy of those same bytes, including non-UTF-8 data.
         // Keep the two nominal types distinct for generic trait selection.
-        if is_std_path(tcx, id) || is_std_path_buf(tcx, id) {
+        if is_std_path(tcx, id) || is_std_path_buf(tcx, id) || is_unix_os_str(tcx, id) {
             return Ok(format!("pub struct {name} {{ encoded: Vec<u8> }}"));
         }
         if def.is_union() {
@@ -4246,6 +4249,13 @@ pub fn is_time_error(tcx: TyCtxt<'_>, id: DefId) -> bool {
         && tcx.crate_name(id.krate).as_str() == "std"
         && tcx.item_name(id).as_str() == "SystemTimeError"
         && tcx.def_path_str(id) == "std::time::SystemTimeError"
+}
+
+pub fn is_unix_os_str(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    !id.is_local()
+        && tcx.item_name(id).as_str() == "OsStr"
+        && tcx.def_path_str(id) == "std::ffi::OsStr"
+        && tcx.sess.target.options.families.iter().any(|family| family == "unix")
 }
 
 pub fn is_std_path(tcx: TyCtxt<'_>, id: DefId) -> bool {

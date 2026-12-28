@@ -96,6 +96,31 @@ const WHITESPACE: &str = "fn baWhitespace(c: u32) -> bool {
         || c == 8287 || c == 12288
 }";
 
+// Path::file_name skips trailing separators and current-directory components,
+// but a parent component stops the search. An initial dot alone is not a split.
+const UNIX_PATH_EXTENSION: &str = "fn baUnixPathExtension(bytes: [u8]) -> Option<Vec<u8>> {
+    let end = bytes.len()
+    while end > 0 {
+        let start = end
+        while start > 0 && bytes[start - 1] != 47u8 { start -= 1 }
+        let size = end - start
+        if size > 0 && !(size == 1 && bytes[start] == 46u8) {
+            if size == 2 && bytes[start] == 46u8 && bytes[start + 1] == 46u8 {
+                return .None
+            }
+            let i = end
+            while i > start + 1 {
+                if bytes[i - 1] == 46u8 { return .Some(bytes[i..end].to_vec()) }
+                i -= 1
+            }
+            return .None
+        }
+        if start == 0 { break }
+        end = start - 1
+    }
+    .None
+}";
+
 const UNIX_PATH_JOIN: &str = "fn baUnixPathJoin(base: Vec<u8>, suffix: [u8]) -> Vec<u8> {
     if suffix.len() > 0 && suffix[0] == 47u8 {
         return suffix.to_vec()
@@ -1260,6 +1285,7 @@ fn char_table(name: &str, predicate: fn(char) -> bool) -> String {
 pub fn sources(name: &str) -> Vec<String> {
     match name {
         "baUnixPathJoin" => return vec![UNIX_PATH_JOIN.to_string()],
+        "baUnixPathExtension" => return vec![UNIX_PATH_EXTENSION.to_string()],
         "baJoinText" => return vec![join_text(name, "str", "parts[i]")],
         "baJoinCowText" => return vec![join_text(name, "BaCowStr", "baCowStrRead(parts[i])")],
         _ => {}

@@ -318,12 +318,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         if args.is_empty()
             && !id.is_local()
             && let Some(name) = self.tcx.opt_item_name(id)
-            && matches!(name.as_str(), "new" | "as_path" | "to_path_buf" | "exists" | "is_dir" | "is_file" | "is_absolute" | "is_relative")
+            && matches!(name.as_str(), "new" | "as_path" | "to_path_buf" | "exists" | "is_dir" | "is_file" | "is_absolute" | "is_relative" | "extension" | "to_str")
             && self.tcx.trait_of_assoc(id).is_none()
             && let Some(owner) = self.tcx.impl_of_assoc(id)
             && let Some(def) = self.tcx.type_of(owner).skip_binder().ty_adt_def()
             && match name.as_str() {
                 "as_path" => crate::types::is_std_path_buf(self.tcx, def.did()),
+                "to_str" => crate::types::is_unix_os_str(self.tcx, def.did()),
                 _ => crate::types::is_std_path(self.tcx, def.did()),
             }
         {
@@ -331,8 +332,28 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Some(self.path_from_text(call, receiver));
             }
             let source = self.check.expr_ty(receiver).peel_refs().ty_adt_def()?;
-            if source != def && !crate::types::is_std_path_buf(self.tcx, source.did()) {
+            if source != def && (name.as_str() == "to_str" || !crate::types::is_std_path_buf(self.tcx, source.did())) {
                 return Some(Err("custom Path coercion".into()));
+            }
+            if name.as_str() == "to_str" {
+                return Some(self.expr(receiver).map(|base| format!(
+                    "match (try std.text.from_utf8_slice(({base}).encoded[..])) {{ .Ok(text) => Option<str>.Some(text.clone()), .Err(_) => Option<str>.None }}"
+                )));
+            }
+            if name.as_str() == "extension" {
+                let ty::Adt(_, args) = self.check.expr_ty(call).kind() else { return None };
+                let item = args.type_at(0).peel_refs();
+                if !crate::types::is_unix_os_str(self.tcx, item.ty_adt_def()?.did()) {
+                    return Some(Err("non-Unix path extension".into()));
+                }
+                self.helper("baUnixPathExtension");
+                return Some((|| {
+                    let dest = self.ty(item)?;
+                    let base = self.expr(receiver)?;
+                    Ok(format!(
+                        "match move baUnixPathExtension(({base}).encoded[..]) {{ .Some(bytes) => Option<{dest}>.Some({dest} {{ encoded: move bytes }}), .None => Option<{dest}>.None }}"
+                    ))
+                })());
             }
             if matches!(name.as_str(), "is_absolute" | "is_relative") {
                 if !self.tcx.sess.target.options.families.iter().any(|family| family == "unix") {
@@ -404,6 +425,11 @@ impl<'tcx> Lower<'_, 'tcx> {
     // The standard AsRef<OsStr> for str and String preserves UTF-8 bytes.
     fn path_from_text(&mut self, call: &Expr<'tcx>, value: &'tcx Expr<'tcx>) -> Code {
         let source = self.check.expr_ty(value).peel_refs();
+        if source.ty_adt_def().is_some_and(|d| crate::types::is_unix_os_str(self.tcx, d.did())) {
+            let dest = self.ty(self.check.expr_ty(call).peel_refs())?;
+            let base = self.expr(value)?;
+            return Ok(format!("{dest} {{ encoded: ({base}).encoded.clone() }}"));
+        }
         if !source.is_str() && !source.ty_adt_def().is_some_and(|d| {
             self.tcx.is_lang_item(d.did(), LangItem::String)
         }) {
@@ -1392,7 +1418,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.program.types.global_allocator(source_args)
     }
 
-    // On Unix the standard conversion from str/String (owned or shared) to
+    // On Unix the standard conversion from str, String or OsStr to
     // PathBuf stores exactly the same bytes. Custom AsRef<OsStr> impls can
     // run arbitrary code and are rejected by the type check.
     fn path_text_conversion(&self, id: DefId, arg: &Expr<'tcx>, dest: Ty<'tcx>) -> bool {
@@ -1410,7 +1436,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             && (source.is_str()
                 || source
                     .ty_adt_def()
-                    .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String)))
+                    .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String)
+                        || crate::types::is_unix_os_str(tcx, def.did())))
     }
 
     // Vec::from copies a shared slice or moves a fixed array into the same
@@ -2262,6 +2289,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return false;
                 }
                 if !owner.is_local() {
+                    // Keep the concrete reference for AsRef<OsStr>. The
+                    // erased Blood trait can also require unrelated views.
+                    if self.tcx.is_diagnostic_item(sym::AsRef, owner)
+                        && let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
+                        && (inner.is_str() || inner.ty_adt_def()
+                            .is_some_and(|def| crate::types::is_unix_os_str(self.tcx, def.did())))
+                        && self.tcx.param_env(target).caller_bounds().any(|clause| {
+                            let Some(bound) = clause.as_trait_clause() else { return false };
+                            let bound = bound.skip_binder();
+                            bound.def_id() == owner && bound.self_ty().is_param(param)
+                                && bound.trait_ref.args.type_at(1).ty_adt_def()
+                                    .is_some_and(|def| crate::types::is_unix_os_str(self.tcx, def.did()))
+                        })
+                    {
+                        return true;
+                    }
                     return wide_int(ty) && self.tcx.is_diagnostic_item(sym::From, owner);
                 }
                 match ty.kind() {
@@ -4294,6 +4337,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 if !concrete_external {
                     continue;
+                }
+                // Erasing &T to T cannot prove a forwarding AsRef impl.
+                // Check the selected implementor against every live view.
+                if local && self.tcx.is_diagnostic_item(sym::AsRef, owner) {
+                    self.concrete_witnesses.push((owner, actual));
                 }
                 // Declared iterator bounds need the same complete witness
                 // as bounds discovered during projection propagation. A
@@ -14889,6 +14937,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             if name == "as_ref" {
                 let output = self.check.expr_ty(e).peel_refs();
+                if output.ty_adt_def().is_some_and(|def| crate::types::is_unix_os_str(tcx, def.did()))
+                    && (ty.is_str() || ty == output)
+                {
+                    return self.path_from_text(e, receiver);
+                }
                 let read = if output.is_str() && crate::types::cow_str(tcx, ty) {
                     Some("baCowStrRead")
                 } else if matches!(output.kind(), ty::Slice(element) if *element == tcx.types.u8)

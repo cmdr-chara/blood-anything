@@ -49,6 +49,26 @@ pub fn debug_buf(dir: &PathBuf) -> String {
 }
 #[cfg(unix)]
 pub fn debug_outer(dir: &PathBuf) -> String { debug_buf(dir) }
+#[cfg(unix)]
+use std::ffi::OsStr;
+#[cfg(unix)]
+pub fn parse<S: AsRef<OsStr>>(s: S) -> Option<String> {
+    Some(s.as_ref().to_str()?.to_ascii_lowercase())
+}
+#[cfg(unix)]
+pub fn parse_text(s: &str) -> Option<String> { parse(s) }
+#[cfg(unix)]
+pub fn parse_file(p: &Path) -> Option<String> { p.extension().and_then(parse) }
+#[cfg(unix)]
+pub fn parse_outer(p: &PathBuf) -> Option<String> { parse_file(p) }
+#[cfg(unix)]
+pub fn extension_bytes(p: &PathBuf) -> Option<PathBuf> {
+    match p.extension() { Some(s) => Some(s.into()), None => None }
+}
+#[cfg(unix)]
+impl AsRef<OsStr> for Custom { fn as_ref(&self) -> &OsStr { panic!() } }
+#[cfg(unix)]
+pub fn custom_os(s: &Custom) -> Option<String> { parse(s) }
 pub fn join(dir: &Path) -> PathBuf { dir.join("x") }
 pub fn joined(dir: &PathBuf, part: &Path) -> PathBuf { dir.join(part) }
 pub fn relative(dir: &Path, part: &str) -> PathBuf { Path::join(dir, part) }
@@ -78,6 +98,12 @@ fn main() {
             vec![0xf0, 0x9f, 0x80, 0x80, 0xed, 0xa0, 0x80, 0x61, 0xe2, 0x82]
         )));
         inputs.push("'\u{301}\"\\\t\n\r\u{7f}".into());
+        for path in [".png", "file.", "a.b.c//./", "/a.JPG/..", ".x.ÉλA", "...", "a.b//."] {
+            inputs.push(path.into());
+        }
+        for bytes in [vec![255, 46, 65], vec![65, 46, 255], vec![46, 46, 226, 130]] {
+            inputs.push(PathBuf::from(std::ffi::OsString::from_vec(bytes)));
+        }
     }
     inputs.push("�".into());
     for (i, p) in inputs.into_iter().enumerate() {
@@ -121,6 +147,32 @@ fn main() {
             println!("    assert debug_path__u8(before, 0u8) == \"{}\"", escaped.escape_unicode());
             println!("    assert debug_buf(c.dir) == \"{}\"", debug_buf(&before).escape_unicode());
             println!("    assert debug_outer(c.dir) == \"{}\"", debug_outer(&before).escape_unicode());
+            let check = |call: &str, value: Option<String>| {
+                match value {
+                    Some(s) => println!("    assert match {call} {{ .Some(v) => v == \"{}\", .None => false }}", s.escape_unicode()),
+                    None => println!("    assert {call}.is_none()"),
+                }
+            };
+            check("parse_file(before)", parse_file(&before));
+            check("parse_outer(c.dir)", parse_outer(&before));
+            if let Some(ext) = before.extension() {
+                let bytes = ext.as_encoded_bytes();
+                println!("    let os = Ext_std__ffi__OsStr {{ encoded: {bytes:?} }}");
+                check("parse___std__ffi__OsStr(os)", parse(ext));
+                check("parse<Ext_std__ffi__OsStr>(move os)", parse(ext));
+                if let Some(text) = ext.to_str() {
+                    for f in ["parse_text", "parse___str"] {
+                        check(&format!("{f}(\"{}\")", text.escape_unicode()), parse_text(text));
+                    }
+                }
+                println!("    let leaf = match extension_bytes(c.dir) {{ .Some(v) => v, .None => {{ assert false }} }}");
+                println!("    assert leaf.encoded.len() == {}", bytes.len());
+                for (j, byte) in bytes.iter().enumerate() {
+                    println!("    assert leaf.encoded[{j}] == {byte}");
+                }
+            } else {
+                println!("    assert extension_bytes(c.dir).is_none()");
+            }
             let absolute = rooted_wrapper(&before);
             println!("    assert rooted<u8>(before, 0u8) == {absolute}");
             println!("    assert rooted__u8(before, 0u8) == {absolute}");
@@ -184,11 +236,20 @@ class PathSnapshots(unittest.TestCase):
             for name in ("join", "joined", "relative"):
                 self.assertEqual(todos[name], None if os.name == "posix" else "join receiver", name)
             self.assertEqual(todos["custom"], "custom Path coercion")
+            if os.name == "posix":
+                self.assertTrue(todos["custom_os"])
             source.write_text(SOURCE + ORACLE)
             exe = Path(tmp) / "oracle"
             subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024",
                             source, "-o", exe], check=True)
             cases = subprocess.check_output([exe], text=True)
-            (port / "paths_test.blood").write_text(IMPL + cases)
+            witness = """
+impl BaTrait_std_convert_AsRef for Ext_std__ffi__OsStr {
+    fn as_ref_std__ffi__OsStr(arg0: Self) -> Ext_std__ffi__OsStr {
+        Ext_std__ffi__OsStr { encoded: arg0.encoded.clone() }
+    }
+}
+""" if os.name == "posix" else ""
+            (port / "paths_test.blood").write_text(IMPL + witness + cases)
             subprocess.run(["blood", "check"], cwd=port, check=True)
             subprocess.run(["blood", "test", "--engine", "native"], cwd=port, check=True)

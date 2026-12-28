@@ -1685,7 +1685,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         names: &[&str],
         allow_shared: bool,
     ) -> Code {
-        let key = Key::original(id);
+        // A concrete shared snapshot can select the same local instance as
+        // a direct call. Keep the actual reference in the key for dispatch.
+        let key = if args.iter().all(|arg| arg.as_region().is_some()) {
+            Key::original(id)
+        } else {
+            if !allow_shared || !id.is_local() || args.has_escaping_bound_vars()
+                || args.has_non_region_param() || self.tcx.trait_of_assoc(id).is_some()
+                || !matches!(args.as_slice(), [arg] if arg.as_type()
+                    .is_some_and(|ty| self.program.types.snapshot_ref(ty)))
+                || track_caller(self.tcx, id)
+            {
+                return Err("unsupported function callback".into());
+            }
+            let key = self.call_key(id, args)?;
+            if key.is_original() || key.is_partial() {
+                return Err("unspecialized function callback".into());
+            }
+            key
+        };
         let sig = normalized_signature(self.tcx, key)?;
         // An iterator's item is available for the call, but a borrow of it
         // must not escape the iteration. Exclude interior mutation as well.
@@ -1695,7 +1713,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && crate::types::shared_str(sig.output());
         let shared = allow_shared && (!self.program.types.borrowed(sig.output()) || exported_text);
         if self.tcx.trait_of_assoc(id).is_some()
-            || args.iter().any(|arg| arg.as_region().is_none())
+            || (!key.is_original() && !shared)
             || sig.inputs().len() != names.len()
             || !sig.inputs().iter().all(|ty| {
                 (ty.is_primitive() && !wide_int(*ty))
@@ -1711,12 +1729,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("unsupported function callback".into());
         }
-        let function = self
-            .program
-            .functions
-            .get(&key)
-            .ok_or("function callback")?;
-        if !function.effects.mutable.is_empty() || function.loan_projection.is_some() {
+        let Some(function) = self.program.functions.get(&key) else {
+            if !key.is_original() && self.program.functions.contains_key(&Key::original(id)) {
+                self.request = Some(key);
+            }
+            return Err("function callback".into());
+        };
+        if !function.effects.mutable.is_empty() || function.loan_projection.is_some()
+            || (!key.is_original() && (!function.owned.is_empty()
+                || function.caller_context.is_some() || !function.effects.needs.is_empty()
+                || !function.effects.fails.is_empty()))
+        {
             return Err("unsupported function callback".into());
         }
         self.calls.push(Call {
