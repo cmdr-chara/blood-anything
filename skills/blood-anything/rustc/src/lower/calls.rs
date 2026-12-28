@@ -2737,13 +2737,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String))
     }
 
-    // A trait argument whose implementation is a local impl of a local
-    // trait for a local type can be forwarded when rustc trait selection
-    // proves the bound in the caller's environment: the emitted parametric
-    // witness impl then supplies the dispatch in Blood. Built-in semantics
+    // A trait argument whose implementation is the exact impl rustc trait
+    // selection proves in the caller environment can be forwarded when the
+    // parametric witness for that very impl is emittable. Built-in semantics
     // traits are never solver-proven: a custom Rust implementation can
-    // diverge from the Blood built-in, so those bounds must be proved by
-    // the dedicated structural rules.
+    // diverge from the Blood built-in, so those bounds must be proved by the
+    // dedicated structural rules. References never enter here: trait
+    // selection for them can pick a blanket reference impl the witness
+    // machinery does not cover.
     fn solver_proven_local_witness(&self, tr: DefId, arg: Ty<'tcx>) -> bool {
         use rustc_infer::infer::TyCtxtInferExt;
         use rustc_infer::traits::Obligation;
@@ -2751,9 +2752,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
 
         let tcx = self.tcx;
-        if !tr.is_local() {
-            return false;
-        }
         // A local trait can never be one of these core traits, but keep the
         // exclusion explicit: if the locality restriction is ever relaxed,
         // custom implementations of the built-in semantics traits must not
@@ -2771,39 +2769,40 @@ impl<'tcx> Lower<'_, 'tcx> {
         if excluded {
             return false;
         }
-        let ty::Adt(adt, _) = arg.peel_refs().kind() else {
+        let ty::Adt(..) = arg.kind() else {
             return false;
         };
-        if !adt.did().is_local() {
+        // The witness forwarding is only defined for the exact impl rustc
+        // selects for this argument; ambiguity or blanket shapes refuse.
+        if self.program.selected_parametric_impl(tr, arg).is_none() {
             return false;
         }
-        // The witness must be an impl this crate actually defines, so the
-        // emission scan can forward it. rustc coherence then guarantees the
-        // solver uses exactly that impl.
-        let registered = self
-            .program
-            .types
-            .all_trait_impls
-            .get(&tr)
-            .into_iter()
-            .flatten()
-            .any(|&imp| {
-                tcx.impl_trait_ref(imp)
-                    .instantiate_identity()
-                    .skip_normalization()
-                    .self_ty()
-                    .ty_adt_def()
-                    .is_some_and(|implementor| implementor.did() == adt.did())
-            });
-        if !registered {
-            return false;
+        // Trait parameters beyond Self: type and const parameters have no
+        // obligation shape this construction can express, so they are
+        // refused. Region parameters are erased in Blood and are supplied
+        // erased here, keeping the selection honest.
+        let generics = tcx.generics_of(tr);
+        let mut extra: Vec<ty::GenericArg> = Vec::new();
+        for param in &generics.own_params {
+            if param.name == rustc_span::kw::SelfUpper {
+                continue;
+            }
+            match param.kind {
+                ty::GenericParamDefKind::Lifetime => {
+                    extra.push(tcx.lifetimes.re_erased.into());
+                }
+                _ => return false,
+            }
         }
+        let mut trait_args = vec![arg.into()];
+        trait_args.extend(extra);
+        let trait_ref = ty::TraitRef::new(tcx, tr, tcx.mk_args(&trait_args));
         let infcx = tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
         let obligation = Obligation::new(
             tcx,
             ObligationCause::dummy(),
             tcx.param_env(self.id),
-            ty::TraitRef::new(tcx, tr, [arg]),
+            trait_ref,
         );
         if !infcx.predicate_must_hold_modulo_regions(&obligation) {
             return false;

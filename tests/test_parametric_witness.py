@@ -209,5 +209,32 @@ class ParametricWitness(unittest.TestCase):
         self.assertIn("impl<E> BaTrait_Deserializer<E> for I128Deserializer<E>", blood)
 
 
+    def test_where_clause_obligation_not_preservable(self):
+        # An impl whose parameters carry a real trait bound (E: Debug) is an
+        # obligation the unconditional Blood impl cannot preserve: no witness
+        # may be emitted and the dispatch must stay blocked.
+        source = BASE.replace(
+            "impl<E> Deserializer for I128Deserializer<E> {",
+            "impl<E: std::fmt::Debug> Deserializer for I128Deserializer<E> {",
+        )
+        report, blood = self.translate(source)
+        self.assertNotIn("impl<E> BaTrait_Deserializer<E> for I128Deserializer<E>", blood)
+        functions = {f["name"]: f["todo"] for f in report["functions"]}
+        self.assertIsNotNone(functions["visit_i128"])
+
+    def test_extra_type_param_trait_blocked(self):
+        # A trait with type parameters beyond Self cannot even construct the
+        # solver obligation shape honestly: the solver must not fire.
+        source = BASE.replace(
+            "pub trait Deserializer {",
+            "pub trait Deserializer<X = ()> {",
+        )
+        try:
+            report, blood = self.translate(source)
+        except subprocess.CalledProcessError:
+            self.skipTest("source shape rejected by rustc")
+        self.assertNotIn("impl<E> BaTrait_Deserializer", blood)
+
+
 if __name__ == "__main__":
     unittest.main()
