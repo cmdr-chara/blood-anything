@@ -2513,6 +2513,111 @@ impl<'tcx> Lower<'_, 'tcx> {
     // The synthetic Iterator trait also carries item operations in ports that
     // use them, so the caller is strengthened with the corresponding item
     // bound after lowering.
+    // A local extension trait with a single blanket implementation over
+    // every iterator (the itertools pattern) holds of a type exactly when
+    // Iterator does: no downstream type can add a competing impl because
+    // the blanket covers all of them. Blood has no blanket impls, so the
+    // proof must be forwarded structurally here.
+    fn blanket_iterator_trait(&self, tr: DefId) -> bool {
+        let debug = std::env::var("BA_DEBUG_UNRESOLVED").is_ok();
+        if !tr.is_local() || self.tcx.is_lang_item(tr, crate::LangItem::Iterator) {
+            if debug {
+                eprintln!("blanket-check {}: non-local or iterator", self.tcx.item_name(tr).as_str());
+            }
+            return false;
+        }
+        let impls = self.tcx.trait_impls_of(tr).blanket_impls();
+        if debug {
+            eprintln!("blanket-check {}: {} blanket impls", self.tcx.item_name(tr).as_str(), impls.len());
+        }
+        let mut count = 0;
+        for &impl_id in impls {
+            count += 1;
+            if count > 1 {
+                return false;
+            }
+            // The blanket must be over a bare type parameter bounded by
+            // Iterator and nothing else meaningful.
+            let self_ty = self.tcx.type_of(impl_id).instantiate_identity().skip_normalization();
+            if !matches!(self_ty.kind(), ty::Param(_)) {
+                return false;
+            }
+            let bounds: Vec<_> = self.tcx
+                .param_env(impl_id)
+                .caller_bounds()
+                .filter_map(|clause| clause.as_trait_clause())
+                .collect();
+            // Elaboration adds Sized and possibly repeated bounds: every
+            // clause must be Iterator or a trivially-implicit marker.
+            let all_simple = bounds.iter().all(|bound| {
+                let def = bound.skip_binder().def_id();
+                self.tcx.is_lang_item(def, crate::LangItem::Iterator)
+                    || matches!(self.tcx.item_name(def).as_str(), "Sized" | "MetaSized")
+            });
+            if bounds.is_empty() || !all_simple
+                || !bounds.iter().any(|bound| {
+                    self.tcx.is_lang_item(bound.skip_binder().def_id(), crate::LangItem::Iterator)
+                })
+            {
+                if debug {
+                    let names: Vec<String> = bounds.iter().map(|b| self.tcx.item_name(b.skip_binder().def_id()).as_str().to_string()).collect();
+                    eprintln!("blanket-check {}: bounds reject {:?}", self.tcx.item_name(tr).as_str(), names);
+                }
+                return false;
+            }
+        }
+        count == 1
+    }
+
+    // `Map<I, F>: Iterator` is structural in std: the impl requires
+    // exactly `I: Iterator` and `F: FnMut(I::Item) -> B`. Forward when the
+    // caller proves both — the inner bound recursively, the closure bound
+    // through the caller's own clauses.
+    fn structural_map_forwarded(&self, tr: DefId, ty: Ty<'tcx>) -> bool {
+        if !self.tcx.is_lang_item(tr, crate::LangItem::Iterator) {
+            return false;
+        }
+        let ty::Adt(def, args) = ty.kind() else {
+            return false;
+        };
+        if self.tcx.crate_name(def.did().krate).as_str() != "core"
+            || !matches!(
+                self.tcx.def_path_str(def.did()).as_str(),
+                "core::iter::adapters::map::Map" | "std::iter::Map"
+            )
+        {
+            return false;
+        }
+        let inner = args.type_at(0);
+        let closure = args.type_at(1);
+        // The inner iterator must forward Iterator.
+        let inner_ok = matches!(inner.peel_refs().kind(), ty::Param(param)
+            if self.caller_param_has_trait(param.index, tr))
+            || self.structural_fuse_forwarded(tr, inner)
+            || self.structural_map_forwarded(tr, inner)
+            || !inner.has_non_region_param();
+        if !inner_ok {
+            return false;
+        }
+        // The closure parameter must carry some FnMut caller bound.
+        let ty::Param(param) = closure.kind() else {
+            return !closure.has_non_region_param();
+        };
+        self.tcx
+            .param_env(self.id)
+            .caller_bounds()
+            .any(|clause| {
+                let Some(bound) = clause.as_trait_clause() else {
+                    return false;
+                };
+                let bound = bound.skip_binder();
+                if !matches!(bound.self_ty().kind(), ty::Param(owner) if owner.index == param.index) {
+                    return false;
+                }
+                self.tcx.fn_trait_kind_from_def_id(bound.def_id()).is_some()
+            })
+    }
+
     fn structural_fuse_forwarded(&self, tr: DefId, ty: Ty<'tcx>) -> bool {
         if !crate::types::is_std_iter_fuse(self.tcx, ty) {
             return false;
@@ -2583,6 +2688,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || (!function.component_ops.is_empty() && self.component_type(tr, arg).is_some())
                     || structural_trait_implementation(self.tcx, tr, arg)
                     || self.structural_fuse_forwarded(tr, arg)
+                    || self.structural_map_forwarded(tr, arg)
+                    || (self.blanket_iterator_trait(tr)
+                        && (self.structural_map_forwarded(
+                            self.tcx.lang_items().iterator_trait().unwrap_or(tr),
+                            arg,
+                        ) || self.structural_fuse_forwarded(
+                            self.tcx.lang_items().iterator_trait().unwrap_or(tr),
+                            arg,
+                        ) || matches!(arg.kind(), ty::Param(param)
+                            if self.tcx.lang_items().iterator_trait().is_some_and(|it| self.caller_param_has_trait(param.index, it)))))
                     || matches!(arg.kind(), ty::Param(param)
                         if self.tcx.param_env(self.id).caller_bounds().any(|clause| {
                             let Some(bound) = clause.as_trait_clause() else {
@@ -2604,6 +2719,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || self.forwarded_std_vec_deref(tr, arg)
             });
             if !forwarded {
+                if std::env::var("BA_DEBUG_UNRESOLVED").is_ok() {
+                    eprintln!(
+                        "unresolved: tr={} arg={:?} at fn#{:?}",
+                        self.tcx.item_name(tr).as_str(),
+                        arg.map(|a| a.kind().clone()),
+                        self.id,
+                    );
+                }
                 return Err("unresolved trait argument".into());
             }
             if let Some(arg) = arg
