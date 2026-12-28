@@ -32,6 +32,12 @@ pub fn message<'a>(args: fmt::Arguments<'a>) -> String { format!("{}", args) }
 pub fn padded<'a>(args: fmt::Arguments<'a>) -> String { format!("{:>12}", args) }
 pub fn debug<'a>(args: fmt::Arguments<'a>) -> String { format!("{:?}", args) }
 
+#[derive(Debug)]
+pub struct Fields<'a> {
+    pub message: fmt::Arguments<'a>,
+    pub detail: Option<fmt::Arguments<'a>>,
+}
+
 pub fn dynamic_hole(x: u32) -> Option<&'static str> {
     format_args!("{}", x).as_str()
 }
@@ -55,6 +61,9 @@ fn main() {
     println!("message={}", message(lit()));
     println!("padded={}", padded(lit()));
     println!("debug={}", debug(lit()));
+    println!("fields={:?}", Fields { message: lit(), detail: Some(empty()) });
+    let n = 17;
+    println!("dynamic={:?}", Fields { message: format_args!("x={n}"), detail: None });
 }
 '''
 
@@ -108,8 +117,13 @@ test "literal fmt arguments preserve as_str display and outer specs" {
     assert message(lit()) == "hité🦀"
     assert padded(lit()) == "hité🦀"
     assert debug(lit()) == "hité🦀"
+    let fields = Fields { message: lit(), detail: .Some(empty()) }
+    assert Fields__a__fmt_debug(fields) == "EXPECTED_FIELDS"
+    assert Fields__a__fmt_debug(fields) == "EXPECTED_FIELDS"
+    let dynamic = Fields { message: BaFmtArguments { text: "x=17", literal: .None }, detail: .None }
+    assert Fields__a__fmt_debug(dynamic) == "EXPECTED_DYNAMIC"
 }
-''')
+'''.replace("EXPECTED_FIELDS", values["fields"]).replace("EXPECTED_DYNAMIC", values["dynamic"]))
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             result = subprocess.run(
                 ["blood", "test", "--engine", "native", "--db", root / "test.db"],

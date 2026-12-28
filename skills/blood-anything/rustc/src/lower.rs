@@ -4878,8 +4878,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             // formatter width/alignment on the Arguments object itself is not
             // a padding operation over the whole message. Debug uses the same
             // message text for this type.
-            lines.push(format!("{buf}.push((({value}).text).clone())"));
-            return Ok(());
+            return self.fmt_debug_push_typed(buf, ty, value, lines);
         }
         let debug = ctor == FmtCtor::Debug;
         if let Some(spec) = spec {
@@ -5351,6 +5350,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Ok(());
         }
         if matches!(ty.kind(), ty::Param(_) | ty::Alias(..) | ty::Float(_))
+            || self.program.types.format_arguments(ty)
             || self.unix_debug_path(ty)
             || self.program.types.slice_iter_element(ty).is_some()
             || self.program.types.integer_range(ty)
@@ -5540,6 +5540,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         // Debug for every reference type forwards to its referent.
         let ty = ty.peel_refs();
         let ty = crate::types::nonzero_primitive(self.tcx, ty).unwrap_or(ty);
+        if self.program.types.format_arguments(ty) {
+            lines.push(format!("{buf}.push((({value}).text).clone())"));
+            return Ok(());
+        }
         if self.unix_debug_path(ty) {
             self.helper("baFmtDebugUnixPath");
             lines.push(format!("{buf}.push(baFmtDebugUnixPath(({value}).encoded[..]))"));
