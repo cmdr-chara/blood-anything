@@ -5045,13 +5045,25 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             return Err("machine partial return with unknown drop state".into());
         }
         let mutable_ref_return = matches!(machine_return.kind(), ty::Ref(_, _, hir::Mutability::Mut));
+        let copyish_return = self.lower.program.types.is_copy(machine_return_data)
+            || machine_return_data.is_unit()
+            || self.lower.program.types.cloneable_data(machine_return_data)
+            || self.lower.mir_partial_view_mirror(machine_return_data);
+        // A non-copy return the machine can render as a Blood type is moved
+        // through an option-encoded slot: writes wrap a freshly computed value
+        // in Some and the escape unwraps the slot once the loop is over. Blood
+        // proves the affine use because each write moves a fresh value and
+        // overwriting the slot drops only the previous payload, which MIR
+        // semantics guarantee is dead at that point.
+        let option_return = !mutable_ref_return
+            && !copyish_return
+            && machine_return_data == machine_return
+            && self.machine_local_type(machine_return).is_ok();
         if !mutable_ref_return
+            && !option_return
             && (self.machine_zero(machine_return).is_err()
                 || self.machine_local_type(machine_return).is_err()
-                || (!self.lower.program.types.is_copy(machine_return_data)
-                    && !machine_return_data.is_unit()
-                    && !self.lower.program.types.cloneable_data(machine_return_data)
-                    && !self.lower.mir_partial_view_mirror(machine_return_data)))
+                || !copyish_return)
         {
             return Err("machine return type".into());
         }
@@ -5061,6 +5073,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 continue;
             }
         }
+        let option_return_rendered = if option_return {
+            Some(self.machine_local_type(machine_return)?)
+        } else {
+            None
+        };
+        let option_return_slot = format!("baMa{}x{}", self.depth, mir::RETURN_PLACE.as_usize());
         let metadata_sources = self.slice_metadata_sources();
         for local in self.body.local_decls.indices() {
             if env.contains_key(&local) || metadata_sources.contains_key(&local) {
@@ -5074,6 +5092,26 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 || matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
                 || matches!(ty.kind(), ty::Closure(..))
             {
+                continue;
+            }
+            if option_return && local == mir::RETURN_PLACE {
+                let Ok(rendered) = self.machine_local_type(ty) else {
+                    continue;
+                };
+                let name = format!("baMa{}x{}", self.depth, local.as_usize());
+                declarations.push(format!(
+                    "let {name}: Option<{rendered}> = Option<{rendered}>.None"
+                ));
+                env.insert(
+                    local,
+                    MirValue {
+                        text: format!(
+                            "(match {name} {{ .Some(v) => v, .None => {{ assert false }} }})"
+                        ),
+                        ty,
+                        shape: MirShape::Plain,
+                    },
+                );
                 continue;
             }
             let Ok(zero) = self.machine_zero(ty) else {
@@ -5433,8 +5471,25 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                     slot.shape = value.shape.clone();
                                 }
                             }
-                            let slot = env[&dest.local].text.clone();
-                            lines.push(format!("{slot} = {}", value.text));
+                            if option_return && dest.local == mir::RETURN_PLACE {
+                                let rendered = option_return_rendered
+                                    .as_ref()
+                                    .expect("option return render");
+                                lines.push(format!(
+                                    "{option_return_slot} = Option<{rendered}>.Some({})",
+                                    value.text
+                                ));
+                                let text = format!(
+                                    "(match {option_return_slot} {{ .Some(v) => v, .None => {{ assert false }} }})"
+                                );
+                                env.insert(
+                                    dest.local,
+                                    MirValue { text, ty: value.ty, shape: value.shape.clone() },
+                                );
+                            } else {
+                                let slot = env[&dest.local].text.clone();
+                                lines.push(format!("{slot} = {}", value.text));
+                            }
                         } else {
                             let target = self.machine_place_target(*dest, &env)?;
                             lines.push(format!("{target} = {}", value.text));
@@ -5943,6 +5998,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             }
         } else if self.lower.program.types.is_copy(return_data) || return_data.is_unit() {
             result_name.clone()
+        } else if option_return {
+            // The slot is option-encoded: read the live value through the
+            // environment, which unwraps the slot or propagates a write
+            // expression. This is a move out of the machine, never a clone.
+            match env.get(&mir::RETURN_PLACE) {
+                Some(value) => value.text.clone(),
+                None => return Err("machine return place never written".into()),
+            }
         } else {
             // A clone, not a move: the machine loop reassigns the slot, so
             // Blood cannot prove single ownership of the variable.
