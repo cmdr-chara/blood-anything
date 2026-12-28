@@ -8409,8 +8409,6 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && self.iterator_method(source, "zip")
             && let Some(left_id) = self.check.type_dependent_def_id(left.hir_id)
             && self.inherent_slice_method(left_id, &["chunks_exact_mut"])
-            && let Some(right_id) = self.check.type_dependent_def_id(right.hir_id)
-            && self.inherent_slice_method(right_id, &["chunks_exact"])
             && let PatKind::Tuple([first, second], dots) = field.pat.kind
             && dots.as_opt_usize().is_none()
         {
@@ -8506,8 +8504,14 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             let (index_pat, chunk_pat) = if let Some((target, input, right)) = zipped_chunks {
                 let mut right_steps = Vec::new();
                 let mut right_item = current.clone();
-                let (other, _) =
-                    self.pipeline(right, true, &mut setup, &mut right_steps, &mut right_item)?;
+                let (other, _) = self.pipeline_mode(
+                    right,
+                    true,
+                    &mut setup,
+                    &mut right_steps,
+                    &mut right_item,
+                    true,
+                )?;
                 let other = self
                     .active_positional(&other, &mut right_steps)
                     .ok_or("chunk zip source")?;
