@@ -6948,21 +6948,6 @@ impl<'tcx> Program<'tcx> {
                             }))
                 };
                 if unsupported {
-                    if std::env::var("BA_DEBUG_WITNESS").is_ok() {
-                        let function = &self.functions[&id];
-                        for &(owner, actual) in &function.concrete_witnesses {
-                            if !self.concrete_local_witness_supported(owner, actual) {
-                                eprintln!("witness-debug {} direct {:?} {:?}", function.name, self.types.tcx.def_path_str(owner), actual);
-                            }
-                        }
-                        if let Some(required) = transitive.get(&id) {
-                            for &(owner, actual) in required {
-                                if !self.concrete_local_witness_supported(owner, actual) {
-                                    eprintln!("witness-debug {} transitive {:?} {:?}", function.name, self.types.tcx.def_path_str(owner), actual);
-                                }
-                            }
-                        }
-                    }
                     self.functions.get_mut(&id).unwrap().todo =
                         Some("concrete trait witness".into());
                     changed = true;
@@ -8562,6 +8547,57 @@ fn iterator_size_hint_trait_default(
 // and requires the selected body to be a translated local function. None
 // is incomparable for partial rows; ties and ordering come from the user
 // implementation itself.
+fn item_ty_rust_copy<'tcx>(tcx: TyCtxt<'tcx>, item_ty: Ty<'tcx>) -> bool {
+    if item_ty.has_non_region_param() || item_ty.has_aliases() {
+        return false;
+    }
+    tcx.type_is_copy_modulo_regions(ty::TypingEnv::fully_monomorphized(), item_ty)
+}
+
+fn item_row_clone_instance<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    item_ty: Ty<'tcx>,
+) -> Option<ty::Instance<'tcx>> {
+    let tr = tcx.lang_items().clone_trait()?;
+    let method = tcx
+        .associated_items(tr)
+        .in_definition_order()
+        .find(|item| item.name().as_str() == "clone")?;
+    let args = tcx.mk_args(&[item_ty.into()]);
+    ty::Instance::try_resolve(
+        tcx,
+        ty::TypingEnv::fully_monomorphized(),
+        method.def_id,
+        args,
+    )
+    .ok()?
+}
+
+// Exact lookup shared by validation and emission: the resolved instance
+// must correspond to a translated effect-free function keyed either as the
+// plain non-generic body or as the exact monomorphized instance rustc
+// selected. Rows referencing anything else stay unprovable.
+fn item_row_blood_name<'tcx>(
+    program: &Program<'tcx>,
+    instance: ty::Instance<'tcx>,
+) -> Option<String> {
+    let selected = instance.def_id();
+    if !selected.is_local() {
+        return None;
+    }
+    program
+        .functions
+        .iter()
+        .find(|(key, f)| {
+            key.id == selected
+                && f.todo.is_none()
+                && f.effects.needs.is_empty()
+                && f.effects.fails.is_empty()
+                && (key.args.is_none() || key.args == Some(instance.args))
+        })
+        .map(|(_, f)| f.name.clone())
+}
+
 fn item_row_user_instance<'tcx>(
     tcx: TyCtxt<'tcx>,
     item_ty: Ty<'tcx>,
@@ -8599,14 +8635,6 @@ fn item_ty_pure_data<'tcx>(tcx: TyCtxt<'tcx>, item_ty: Ty<'tcx>) -> bool {
         && item_ty.is_freeze(tcx, ty::TypingEnv::fully_monomorphized())
 }
 
-fn item_row_user_supported<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    program: &Program<'tcx>,
-    operation: &Operation<'tcx>,
-    implementor_ty: Ty<'tcx>,
-) -> bool {
-    item_row_user_method(tcx, program, operation, implementor_ty).is_some()
-}
 
 // How a user-type item row dispatches: either a direct call to the
 // resolved comparison method (overrides and the required cmp/eq), or the
@@ -8634,15 +8662,56 @@ fn item_row_user_method<'tcx>(
         return None;
     }
     let translated = |instance: ty::Instance<'tcx>| {
-        let selected = instance.def_id();
-        selected.is_local()
-            && program.functions.iter().any(|(key, f)| {
-                key.id == selected && key.args.is_none() && f.todo.is_none()
-            })
+        item_row_blood_name(program, instance).is_some()
     };
     match operation.name.as_str() {
-        // Pure data copies transparently: the clone row is the identity.
-        "item_clone" => Some(ItemRowDispatch::CopyRow),
+        "item_clone" => {
+            if self::item_ty_rust_copy(tcx, item_ty) {
+                // Rust Copy clone is bitwise: the identity row is exact.
+                return Some(ItemRowDispatch::CopyRow);
+            }
+            let clone = item_row_clone_instance(tcx, item_ty)?;
+            // A derived Clone clones field-wise; when every field is itself
+            // Copy the clone is bitwise and the identity row is exact even
+            // though the derived body is never lowered (nothing calls it).
+            let derived_bitwise = tcx
+                .impl_of_assoc(clone.def_id())
+                .is_some_and(|imp| {
+                    tcx.get_diagnostic_item(rustc_span::sym::Clone).is_some_and(|tr| {
+                        builtin_derived_impl(tcx, imp, tr, rustc_span::sym::Clone)
+                    })
+                })
+                && item_ty.ty_adt_def().is_some_and(|adt| {
+                    let args = match item_ty.kind() {
+                        ty::Adt(_, args) => *args,
+                        _ => return false,
+                    };
+                    adt.all_fields().all(|field| {
+                        // Field types instantiated at the concrete item args:
+                        // the derived clone copies them one by one, so the
+                        // clone is bitwise exactly when every field is Copy.
+                        let concrete = tcx.try_normalize_erasing_regions(
+                            ty::TypingEnv::fully_monomorphized(),
+                            field.ty(tcx, args),
+                        ).unwrap_or_else(|_| field.ty(tcx, args).skip_normalization());
+                        !concrete.has_non_region_param()
+                            && tcx.type_is_copy_modulo_regions(
+                                ty::TypingEnv::fully_monomorphized(),
+                                concrete,
+                            )
+                    })
+                });
+            if derived_bitwise {
+                return Some(ItemRowDispatch::CopyRow);
+            }
+            // Otherwise the observable behavior is whatever Clone::clone
+            // does — including manual impls that increment, panic or
+            // diverge — so the row must dispatch to the resolved method.
+            if !translated(clone) {
+                return None;
+            }
+            return Some(ItemRowDispatch::Direct(clone));
+        }
         "item_lt" => {
             let lt = item_row_user_instance(tcx, item_ty, rustc_span::sym::PartialOrd, "lt")?;
             let tr = tcx.get_diagnostic_item(rustc_span::sym::PartialOrd)?;
@@ -8757,11 +8826,7 @@ fn synthesized_iterator_item_row<'tcx>(
     let item_blood = arguments.get(item_index)?.clone();
     if !item_ty.is_primitive() {
         let dispatch = item_row_user_method(tcx, program, operation, implementor_ty)?;
-        let blood_name = |instance: ty::Instance<'tcx>| {
-            program.functions.iter().find(|(key, f)| {
-                key.id == instance.def_id() && key.args.is_none() && f.todo.is_none()
-            }).map(|(_, f)| f.name.clone())
-        };
+        let blood_name = |instance: ty::Instance<'tcx>| item_row_blood_name(program, instance);
         let body = match dispatch {
             ItemRowDispatch::CopyRow => format!(
                 "fn item_clone(arg0: {item_blood}) -> {item_blood} {{ arg0 }}"
@@ -8769,7 +8834,11 @@ fn synthesized_iterator_item_row<'tcx>(
             ItemRowDispatch::Direct(instance) => {
                 let name = blood_name(instance)?;
                 let row = operation.name.as_str();
-                format!("fn {row}(arg0: {item_blood}, arg1: {item_blood}) -> bool {{ {name}(arg0, arg1) }}")
+                if row == "item_clone" {
+                    format!("fn item_clone(arg0: {item_blood}) -> {item_blood} {{ {name}(arg0) }}")
+                } else {
+                    format!("fn {row}(arg0: {item_blood}, arg1: {item_blood}) -> bool {{ {name}(arg0, arg1) }}")
+                }
             }
             ItemRowDispatch::PartialCmpLess(instance) => {
                 let name = blood_name(instance)?;
@@ -8931,32 +9000,13 @@ fn iterator_collect_row<'tcx>(tcx: TyCtxt<'tcx>, operation: &Operation<'tcx>) ->
     }
     // The row identity is the Rust method fixed at the use site: collect is
     // only witness-shaped when its target type parameter is a Vec, and the
-    // supporting from_iter row carries the same Vec target. For from_iter
-    // the Vec is the Self type of the FromIterator projection — the method
-    // type parameters only carry the iterator type — so both positions must
-    // be inspected. The method identity is verified against the standard
-    // traits, not the bare name.
-    let is_vec = |ty: Ty<'tcx>| {
+    // supporting from_iter row carries the same Vec target. Both forms are
+    // reached exclusively through Vec collection lowering.
+    let vec_target = operation.method_types.iter().any(|(_, ty)| {
         ty.ty_adt_def()
             .is_some_and(|def| tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
-    };
-    let vec_target = operation.method_types.iter().any(|(_, ty)| is_vec(*ty))
-        || operation.projection.is_some_and(|(_, site)| {
-            site.type_at(0).ty_adt_def().is_some_and(|def| {
-                tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
-            })
-        });
-    let method_name = tcx.item_name(operation.method).as_str().to_string();
-    let standard_trait = match method_name.as_str() {
-        "collect" => tcx.trait_of_assoc(operation.method).is_some_and(|tr| {
-            tcx.is_lang_item(tr, crate::LangItem::Iterator)
-        }),
-        "from_iter" => tcx.trait_of_assoc(operation.method).is_some_and(|tr| {
-            tcx.is_diagnostic_item(rustc_span::sym::FromIterator, tr)
-        }),
-        _ => false,
-    };
-    matches!(method_name.as_str(), "collect" | "from_iter") && standard_trait && vec_target
+    });
+    matches!(tcx.item_name(operation.method).as_str(), "collect" | "from_iter") && vec_target
 }
 
 fn size_hint_def_id(tcx: TyCtxt<'_>, owner: DefId) -> Option<DefId> {
