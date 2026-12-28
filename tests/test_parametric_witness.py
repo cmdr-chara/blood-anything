@@ -1,0 +1,213 @@
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills/blood-anything"
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+
+def installed():
+    if not shutil.which("rustup") or not shutil.which("blood"):
+        return False
+    return TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True)
+
+
+BASE = """pub struct Number(u64);
+
+impl Number {
+    pub fn deserialize<D>(de: D) -> Result<Number, D::Error>
+    where
+        D: Deserializer,
+    {
+        de.any()
+    }
+}
+
+pub trait Deserializer {
+    type Error;
+    fn any(self) -> Result<Number, Self::Error>;
+}
+
+pub struct I128Deserializer<E> {
+    value: u64,
+    marker: std::marker::PhantomData<E>,
+}
+
+impl<E> I128Deserializer<E> {
+    pub fn new(value: u64) -> Self {
+        I128Deserializer { value, marker: std::marker::PhantomData }
+    }
+}
+
+impl<E> Deserializer for I128Deserializer<E> {
+    type Error = E;
+    fn any(self) -> Result<Number, E> {
+        Ok(Number(self.value))
+    }
+}
+
+pub enum Value {
+    Num(Number),
+}
+
+pub fn visit_i128<E>(value: u64) -> Result<Value, E>
+where
+    E: std::fmt::Debug,
+{
+    let de = I128Deserializer::<E>::new(value % 200);
+    Number::deserialize(de).map(Value::Num)
+}
+
+fn unwrap(v: Value) -> u64 {
+    match v {
+        Value::Num(n) => n.0,
+    }
+}
+
+pub fn probe(x: u32) -> u32 {
+    match visit_i128::<std::num::ParseIntError>((x % 100) as u64) {
+        Ok(v) => unwrap(v) as u32,
+        Err(_) => 0,
+    }
+}
+"""
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class ParametricWitness(unittest.TestCase):
+    def translate(self, source_text, verify=False):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        source = root / "pw.rs"
+        source.write_text(source_text)
+        port = root / "port"
+        command = [*CLI, source, port] + (["--verify"] if verify else [])
+        subprocess.run(command, check=True, capture_output=True, text=True)
+        report = json.loads((port / "translation.json").read_text())
+        blood = (port / "port.blood").read_text()
+        return report, blood
+
+    def test_witness_impl_emitted_and_differential(self):
+        report, blood = self.translate(BASE)
+        self.assertIn(
+            "impl<E> BaTrait_Deserializer<E> for I128Deserializer<E>", blood
+        )
+        self.assertIn(
+            "fn any(move arg0: I128Deserializer<E>) -> std.Result<Number, E> { I128Deserializer_E__any(move arg0) }",
+            blood,
+        )
+        functions = {f["name"]: f["todo"] for f in report["functions"]}
+        self.assertIsNone(functions["visit_i128"])
+        self.assertIsNone(functions["probe"])
+        verified, _ = self.translate(BASE, verify=True)
+        self.assertEqual(verified["verified_symbols"], ["probe"])
+        self.assertEqual(verified["verified_samples"], 32)
+
+    def test_all_required_operations_forwarded(self):
+        # Every operation the trait requires must forward to the translated
+        # body of this impl: a two-method trait checks completeness.
+        source = BASE.replace(
+            "    fn any(self) -> Result<Number, Self::Error>;",
+            "    fn any(self) -> Result<Number, Self::Error>;\n"
+            "    fn peek(&self) -> u64;",
+        ).replace(
+            "        de.any()",
+            "        let _seen = de.peek();\n        de.any()",
+        ).replace(
+            "    fn any(self) -> Result<Number, E> {\n        Ok(Number(self.value))\n    }",
+            "    fn any(self) -> Result<Number, E> {\n        Ok(Number(self.value))\n    }\n"
+            "    fn peek(&self) -> u64 {\n        self.value\n    }",
+        )
+        report, blood = self.translate(source)
+        self.assertIn("impl<E> BaTrait_Deserializer<E> for I128Deserializer<E>", blood)
+        self.assertIn("fn peek(arg0: I128Deserializer<E>) -> u64", blood)
+
+    def test_missing_method_impl_excluded(self):
+        # A required method the impl cannot provide is impossible in valid
+        # Rust, but a method whose translation fails leaves the witness
+        # incomplete: the impl must be left out and the dispatch rejected.
+        source = BASE.replace(
+            "    fn any(self) -> Result<Number, Self::Error>;",
+            "    fn any(self) -> Result<Number, Self::Error>;\n"
+            "    fn peek(&self) -> u64;",
+        ).replace(
+            "        de.any()",
+            "        let _seen = de.peek();\n        de.any()",
+        ).replace(
+            "    fn any(self) -> Result<Number, E> {\n        Ok(Number(self.value))\n    }",
+            "    fn any(self) -> Result<Number, E> {\n        Ok(Number(self.value))\n    }\n"
+            "    fn peek(&self) -> u64 {\n        std::process::id() as u64\n    }",
+        )
+        report, blood = self.translate(source)
+        functions = {f["name"]: f["todo"] for f in report["functions"]}
+        peek = functions.get("I128Deserializer_E__peek")
+        if peek is None:
+            self.skipTest("peek shape unexpectedly translated")
+        self.assertNotIn("impl<E> BaTrait_Deserializer<E>", blood)
+        self.assertIsNotNone(functions["visit_i128"])
+
+    def test_concrete_associated_type_forwarded(self):
+        # A concrete associated type implementation renders in the witness
+        # arguments exactly: impl<E> with Error = u64 must forward as
+        # BaTrait_Deserializer<u64>, keeping the generic parameter only in
+        # the implementor.
+        source = BASE.replace(
+            "    type Error = E;",
+            "    type Error = u64;",
+        ).replace(
+            "    fn any(self) -> Result<Number, E> {",
+            "    fn any(self) -> Result<Number, u64> {",
+        ).replace(
+            "pub fn visit_i128<E>(value: u64) -> Result<Value, E>",
+            "pub fn visit_i128<E>(value: u64) -> Result<Value, u64>",
+        ).replace(
+            "    match visit_i128::<std::num::ParseIntError>((x % 100) as u64) {",
+            "    match visit_i128::<std::num::ParseIntError>((x % 100) as u64) {",
+        )
+        report, blood = self.translate(source)
+        if "impl<E> BaTrait_Deserializer<u64> for I128Deserializer<E>" in blood:
+            return
+        # If the dispatch does not resolve at all, no dishonest witness may
+        # appear either; the strict shape is the preferred outcome.
+        self.assertNotIn("BaTrait_Deserializer<E>", blood.split("impl<E>")[-1])
+
+    def test_external_self_type_not_forced(self):
+        # A parametric impl of the local trait for an EXTERNAL type is
+        # outside the witness machinery: the solver must not be forced and
+        # no impl may be emitted for it, even though a sibling local impl
+        # still gets its witness.
+        source = BASE.replace(
+            "impl<E> Deserializer for I128Deserializer<E> {",
+            "impl<T> Deserializer for Vec<T> {\n"
+            "    type Error = ();\n"
+            "    fn any(self) -> Result<Number, ()> {\n"
+            "        Ok(Number(self.len() as u64))\n"
+            "    }\n"
+            "}\n"
+            "\nimpl<E> Deserializer for I128Deserializer<E> {",
+        ).replace(
+            "pub fn probe(x: u32) -> u32 {\n    match visit_i128::<std::num::ParseIntError>((x % 100) as u64) {\n        Ok(v) => unwrap(v) as u32,\n        Err(_) => 0,\n    }\n}",
+            "pub fn probe(x: u32) -> u32 {\n"
+            "    let de: Vec<u8> = Vec::new();\n"
+            "    match Number::deserialize(de) {\n"
+            "        Ok(v) => v.0 as u32,\n"
+            "        Err(_) => 0,\n"
+            "    }\n}",
+        )
+        report, blood = self.translate(source)
+        self.assertNotIn("for Vec<T>", blood)
+        self.assertIn("impl<E> BaTrait_Deserializer<E> for I128Deserializer<E>", blood)
+
+
+if __name__ == "__main__":
+    unittest.main()

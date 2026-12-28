@@ -2737,6 +2737,85 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String))
     }
 
+    // A trait argument whose implementation is a local impl of a local
+    // trait for a local type can be forwarded when rustc trait selection
+    // proves the bound in the caller's environment: the emitted parametric
+    // witness impl then supplies the dispatch in Blood. Built-in semantics
+    // traits are never solver-proven: a custom Rust implementation can
+    // diverge from the Blood built-in, so those bounds must be proved by
+    // the dedicated structural rules.
+    fn solver_proven_local_witness(&self, tr: DefId, arg: Ty<'tcx>) -> bool {
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+        let tcx = self.tcx;
+        if !tr.is_local() {
+            return false;
+        }
+        // A local trait can never be one of these core traits, but keep the
+        // exclusion explicit: if the locality restriction is ever relaxed,
+        // custom implementations of the built-in semantics traits must not
+        // become solver-proven forwardable.
+        let excluded = matches!(
+            tcx.def_path_str(tr).as_str(),
+            "core::cmp::Ord"
+                | "core::cmp::PartialOrd"
+                | "core::cmp::Eq"
+                | "core::cmp::PartialEq"
+                | "core::hash::Hash"
+                | "core::iter::Iterator"
+                | "core::clone::Clone"
+        ) || crate::types::exact_size_iterator(tcx) == Some(tr);
+        if excluded {
+            return false;
+        }
+        let ty::Adt(adt, _) = arg.peel_refs().kind() else {
+            return false;
+        };
+        if !adt.did().is_local() {
+            return false;
+        }
+        // The witness must be an impl this crate actually defines, so the
+        // emission scan can forward it. rustc coherence then guarantees the
+        // solver uses exactly that impl.
+        let registered = self
+            .program
+            .types
+            .all_trait_impls
+            .get(&tr)
+            .into_iter()
+            .flatten()
+            .any(|&imp| {
+                tcx.impl_trait_ref(imp)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .self_ty()
+                    .ty_adt_def()
+                    .is_some_and(|implementor| implementor.did() == adt.did())
+            });
+        if !registered {
+            return false;
+        }
+        let infcx = tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+        let obligation = Obligation::new(
+            tcx,
+            ObligationCause::dummy(),
+            tcx.param_env(self.id),
+            ty::TraitRef::new(tcx, tr, [arg]),
+        );
+        if !infcx.predicate_must_hold_modulo_regions(&obligation) {
+            return false;
+        }
+        // The forwarding is sound only when the parametric witness impl is
+        // emitted for this exact implementor. Record the obligation so the
+        // post-translation validation can revoke it when the impl cannot
+        // supply every exercised operation.
+        self.solver_witnesses.borrow_mut().push((tr, arg));
+        true
+    }
+
     fn check_ordering(&self, key: Key<'tcx>, args: ty::GenericArgsRef<'tcx>) -> Result<(), String> {
         let target = key.id;
         let Some(function) = self.program.functions.get(&key) else {
@@ -2780,6 +2859,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 && crate::types::trait_includes(self.tcx, bound.def_id(), tr)
                         }))
                     || self.forwarded_std_vec_deref(tr, arg)
+                    || self.solver_proven_local_witness(tr, arg)
             });
             if !forwarded {
                 return Err("unresolved trait argument".into());

@@ -234,6 +234,11 @@ pub struct Function<'tcx> {
     pub component_body: String,
     pub component_calls: HashSet<usize>,
     pub concrete_witnesses: Vec<(DefId, Ty<'tcx>)>,
+    // Trait bounds discharged during lowering by the solver against a local
+    // parametric impl. The witness is sound only when the impl is emitted,
+    // which the post-translation validation re-checks against every trait
+    // operation the port exercises.
+    pub solver_witnesses: Vec<(DefId, Ty<'tcx>)>,
     // rustc's track_caller context is explicit at the Blood boundary. This is
     // the appended parameter carrying the caller location, when required.
     pub caller_context: Option<usize>,
@@ -6386,6 +6391,97 @@ impl<'tcx> Program<'tcx> {
         true
     }
 
+    // A solver-proven forwarding is sound only when the parametric witness
+    // impl is emitted: the implementing impl must be local, shaped exactly
+    // like its own parameters, and supply a translated body for every trait
+    // operation the port exercises. This mirrors the emission scan; the two
+    // must agree or Blood would reject the missing impl.
+    fn parametric_witness_supported(&self, tr: DefId, arg: Ty<'tcx>) -> bool {
+        let tcx = self.types.tcx;
+        let ty::Adt(adt, _) = arg.peel_refs().kind() else {
+            return false;
+        };
+        let Some(&imp) = self
+            .types
+            .all_trait_impls
+            .get(&tr)
+            .into_iter()
+            .flatten()
+            .find(|&&imp| {
+                tcx.impl_trait_ref(imp)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .self_ty()
+                    .ty_adt_def()
+                    .is_some_and(|implementor| implementor.did() == adt.did())
+            })
+        else {
+            return false;
+        };
+        let imp_trait = tcx
+            .impl_trait_ref(imp)
+            .instantiate_identity()
+            .skip_normalization();
+        let self_ty = imp_trait.self_ty();
+        if !self_ty.has_non_region_param() {
+            // Concrete implementors are covered by the concrete witness
+            // validation; nothing is solver-proven for them here.
+            return true;
+        }
+        let ty::Adt(self_adt, adt_args) = self_ty.kind() else {
+            return false;
+        };
+        if !self_adt.did().is_local() {
+            return false;
+        }
+        let own_params: Vec<_> = tcx
+            .generics_of(imp)
+            .own_params
+            .iter()
+            .filter(|param| matches!(param.kind, ty::GenericParamDefKind::Type { .. }))
+            .collect();
+        if adt_args.len() != own_params.len()
+            || !adt_args.iter().zip(&own_params).all(|(a, param)| {
+                a.as_type().is_some_and(|ty| {
+                    matches!(ty.kind(), ty::Param(p) if p.index == param.index)
+                })
+            })
+        {
+            return false;
+        }
+        if self.types.blood(self_ty).is_err() {
+            return false;
+        }
+        for item in tcx
+            .associated_items(tr)
+            .in_definition_order()
+            .filter(|item| item.is_type())
+        {
+            if parametric_implemented_type(tcx, imp, item.def_id).is_none() {
+                return false;
+            }
+        }
+        let implementors = tcx.impl_item_implementor_ids(imp);
+        for f in self.functions.values() {
+            if f.todo.is_some() {
+                continue;
+            }
+            for op in &f.operations {
+                if op.owner != tr {
+                    continue;
+                }
+                let Some(&method) = implementors.get(&op.method) else {
+                    return false;
+                };
+                match self.functions.get(&Key::original(method)) {
+                    Some(function) if function.todo.is_none() => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
     fn validate_concrete_witnesses(
         &mut self,
         ids: &[Key<'tcx>],
@@ -6398,6 +6494,12 @@ impl<'tcx> Program<'tcx> {
                     let function = &self.functions[&id];
                     function.todo.is_none()
                         && (function
+                            .solver_witnesses
+                            .iter()
+                            .any(|&(owner, actual)| {
+                                !self.parametric_witness_supported(owner, actual)
+                            })
+                            || function
                             .concrete_witnesses
                             .iter()
                             .any(|&(owner, actual)| {
@@ -7901,6 +8003,31 @@ pub(crate) fn implemented_type<'tcx>(
     .filter(|ty| !ty.has_aliases())
 }
 
+// The parametric counterpart of `implemented_type` for a local impl whose
+// type arguments are exactly its own parameters in order: the associated
+// type implementation is read directly from the impl item, keeping the impl
+// parameters in place. Anything more elaborate (GATs, projections over the
+// parameters) is rejected.
+pub(crate) fn parametric_implemented_type<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    imp: DefId,
+    item: DefId,
+) -> Option<Ty<'tcx>> {
+    if !tcx.generics_of(item).own_params.is_empty() {
+        return None;
+    }
+    let implemented = tcx.impl_item_implementor_ids(imp).get(&item)?;
+    let assoc = tcx.opt_associated_item(*implemented)?;
+    if !assoc.is_type() {
+        return None;
+    }
+    Some(
+        tcx.type_of(assoc.def_id)
+            .instantiate_identity()
+            .skip_normalization(),
+    )
+}
+
 // `Fuse<I>` is a plain two-state adapter in core. Its Iterator behavior can
 // therefore be forwarded without assuming anything about the representation
 // of `I`. `cycle` is translated structurally at the call site instead: an
@@ -8658,6 +8785,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             lower.operations,
             lower.concrete_witnesses,
         );
+        let solver_witnesses = lower.solver_witnesses.into_inner();
         let methods = lower.state_methods;
         let loan_operations = lower.loan_operations;
         let component_calls = lower.component_calls;
@@ -8724,6 +8852,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         f.operations = operations;
         f.concrete_witnesses = concrete_witnesses;
+        f.solver_witnesses = solver_witnesses;
         f.todo = if projection_trait_conflict {
             Some("projected trait witness equality".into())
         } else {
@@ -10901,6 +11030,180 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             );
             if !definitions.contains(&definition) {
                 definitions.push(definition);
+            }
+        }
+        // Parametric local impls: a generic implementation of a local trait
+        // for a local type forwards every method to the translated body.
+        // Every operation must be implemented in this very impl and the
+        // forwarding must match the trait declaration exactly; otherwise the
+        // impl is left out and the validation keeps rejecting its use.
+        if id.is_local() && !operations.is_empty() {
+            'implementors: for &imp in program
+                .types
+                .all_trait_impls
+                .get(&id)
+                .into_iter()
+                .flatten()
+            {
+                let imp_trait = tcx
+                    .impl_trait_ref(imp)
+                    .instantiate_identity()
+                    .skip_normalization();
+                let self_ty = imp_trait.self_ty();
+                if !self_ty.has_non_region_param() {
+                    continue;
+                }
+                let ty::Adt(adt, adt_args) = self_ty.kind() else {
+                    continue;
+                };
+                if !adt.did().is_local() {
+                    continue;
+                }
+                // The impl type arguments must be exactly its own type
+                // parameters in order: a partial or reordered specialization
+                // cannot be expressed by this forwarding.
+                let own_params: Vec<_> = tcx
+                    .generics_of(imp)
+                    .own_params
+                    .iter()
+                    .filter(|param| matches!(param.kind, ty::GenericParamDefKind::Type { .. }))
+                    .collect();
+                if adt_args.len() != own_params.len()
+                    || !adt_args.iter().zip(&own_params).all(|(arg, param)| {
+                        arg.as_type().is_some_and(|ty| {
+                            matches!(ty.kind(), ty::Param(p) if p.index == param.index)
+                        })
+                    })
+                {
+                    continue;
+                }
+                let Ok(implementor) = program.types.blood(self_ty) else {
+                    continue;
+                };
+                // Associated type implementations rendered with the impl
+                // parameters in place, exactly like the concrete rows.
+                let mut arguments = Vec::new();
+                let mut supported = true;
+                for &item in &associated {
+                    let Some(implemented) = parametric_implemented_type(tcx, imp, item)
+                    else {
+                        supported = false;
+                        break;
+                    };
+                    match program.types.blood(implemented) {
+                        Ok(rendered) => arguments.push(rendered),
+                        Err(_) => {
+                            supported = false;
+                            break;
+                        }
+                    }
+                }
+                if !supported {
+                    continue;
+                }
+                let implementors = tcx.impl_item_implementor_ids(imp);
+                let mut methods = Vec::new();
+                let mut generic_names: Vec<String> = Vec::new();
+                for operation in operations.values() {
+                    if operation.constant || operation.projection.is_some() {
+                        supported = false;
+                        break;
+                    }
+                    let Some(&method) = implementors.get(&operation.method) else {
+                        supported = false;
+                        break;
+                    };
+                    let Some(function) = program.functions.get(&Key::original(method)) else {
+                        supported = false;
+                        break;
+                    };
+                    if function.todo.is_some() {
+                        supported = false;
+                        break;
+                    }
+                    if function.generics.len() != own_params.len() {
+                        supported = false;
+                        break;
+                    }
+                    if generic_names.is_empty() {
+                        generic_names = function
+                            .generics
+                            .iter()
+                            .map(|generic| {
+                                generic.split(':').next().unwrap_or("").trim().to_owned()
+                            })
+                            .collect();
+                    }
+                    let Some(inputs) = operation_input_parts(&operation.declaration) else {
+                        supported = false;
+                        break;
+                    };
+                    if inputs.len() != function.params.len() {
+                        supported = false;
+                        break;
+                    }
+                    let mut params = Vec::new();
+                    let mut forward = Vec::new();
+                    for (index, (mode, declared)) in inputs.iter().enumerate() {
+                        let rendered = concrete_operation_type(
+                            declared,
+                            tcx,
+                            &associated,
+                            &arguments,
+                            &[],
+                            &implementor,
+                        );
+                        if rendered.is_empty() {
+                            supported = false;
+                            break;
+                        }
+                        params.push(format!("{mode}arg{index}: {rendered}"));
+                        forward.push(format!("{mode}arg{index}"));
+                    }
+                    if !supported {
+                        break;
+                    }
+                    let result = concrete_operation_type(
+                        &operation.result,
+                        tcx,
+                        &associated,
+                        &arguments,
+                        &[],
+                        &implementor,
+                    );
+                    if result.is_empty() {
+                        supported = false;
+                        break;
+                    }
+                    methods.push(format!(
+                        "fn {}({}) -> {} {{ {}({}) }}",
+                        operation.name,
+                        params.join(", "),
+                        result,
+                        function.name,
+                        forward.join(", ")
+                    ));
+                }
+                if !supported || methods.len() != operations.len() {
+                    continue 'implementors;
+                }
+                let generics = if generic_names.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", generic_names.join(", "))
+                };
+                let witness_arguments = if arguments.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", arguments.join(", "))
+                };
+                let definition = format!(
+                    "impl{generics} {name}{witness_arguments} for {implementor} {{\n    {}\n}}",
+                    methods.join("\n    ")
+                );
+                if !definitions.contains(&definition) {
+                    definitions.push(definition);
+                }
             }
         }
     }
