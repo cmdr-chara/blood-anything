@@ -16465,6 +16465,86 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             return Ok(block(&lines));
         }
+        // Fallible exact vector reserve has the same invisible-capacity model as
+        // reserve, except its deterministic capacity overflow is data: Rust
+        // returns TryReserveError instead of panicking. Allocation failure is
+        // outside the allocator-success model used for reserve; the public
+        // CapacityOverflow case must remain exact. Generic element layouts
+        // stay conservative because a type-erased Blood generic has no size
+        // witness. Amortized try_reserve stays conservative because its growth
+        // capacity depends on the invisible current capacity.
+        if is(sym::Vec)
+            && name == "try_reserve_exact"
+            && adt.is_some_and(|def| def.krate == id.krate)
+            && tcx.trait_of_assoc(id).is_none()
+            && let ty::Adt(_, params) = ty.kind()
+            && self.program.types.global_allocator(params)
+        {
+            let [additional] = args else {
+                return Err("vector try_reserve argument".into());
+            };
+            let output_ty = self.check.expr_ty(e);
+            let ty::Adt(result_def, result_args) = output_ty.kind() else {
+                return Err("vector try_reserve output".into());
+            };
+            if !tcx.is_diagnostic_item(sym::Result, result_def.did()) || result_args.len() != 2 {
+                return Err("vector try_reserve output".into());
+            }
+            let error_ty = result_args.type_at(1);
+            let ty::Adt(error_def, error_args) = error_ty.kind() else {
+                return Err("vector try_reserve error".into());
+            };
+            let error_variant = error_def.non_enum_variant();
+            if error_variant.fields.len() != 1 {
+                return Err("vector try_reserve error".into());
+            }
+            let error_field = &error_variant.fields[rustc_abi::FieldIdx::ZERO];
+            let kind_ty = error_field.ty(tcx, error_args).skip_normalization();
+            let ty::Adt(kind_def, _) = kind_ty.kind() else {
+                return Err("vector try_reserve error kind".into());
+            };
+            if !kind_def.is_enum() {
+                return Err("vector try_reserve error kind".into());
+            }
+            let unit_variants: Vec<_> = kind_def
+                .variants()
+                .iter()
+                .filter(|variant| variant.fields.is_empty())
+                .collect();
+            let [capacity_variant] = unit_variants.as_slice() else {
+                return Err("vector try_reserve error kind".into());
+            };
+            let element = params.type_at(0);
+            let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            let Ok(layout) = tcx.layout_of(env.as_query_input(element)) else {
+                return Err("vector element layout".into());
+            };
+            let usize_max = u64::MAX >> (64 - tcx.data_layout.pointer_size().bits());
+            let size = layout.size.bytes();
+            let max_len = if size == 0 { usize_max } else { (usize_max / 2) / size };
+            let mut lines = Vec::new();
+            let place = self.vector_edit_place(receiver, &mut lines)?;
+            let len = self.unique_local(format!(
+                "baVecTryReserveLen{}",
+                additional.hir_id.local_id.as_u32()
+            ));
+            let amount = self.unique_local(format!(
+                "baVecTryReserve{}",
+                additional.hir_id.local_id.as_u32()
+            ));
+            let result = self.ty(output_ty)?;
+            let error = self.ty(error_ty)?;
+            let kind = self.ty(kind_ty)?;
+            let field = ident(error_field.name);
+            let capacity_variant = ident(capacity_variant.name);
+            lines.push(format!("let {len}: u64 = {place}.len()"));
+            lines.push(format!("let {amount}: u64 = {}", self.expr(additional)?));
+            lines.push(format!(
+                "if {amount} <= {max_len}u64 - {len} {{ {result}.Ok(()) }} else {{ {result}.Err({error} {{ {field}: {kind}.{capacity_variant} }}) }}"
+            ));
+            self.std_results.insert(e.hir_id);
+            return Ok(block(&lines));
+        }
         // Vector capacity is outside Blood's observable sequence model, so a
         // successful reserve lowers to no content mutation. Capacity overflow
         // is observable: alloc rejects a request above isize::MAX bytes before
