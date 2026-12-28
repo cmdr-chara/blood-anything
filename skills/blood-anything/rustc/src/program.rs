@@ -8520,7 +8520,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         } else {
             base
         };
-        types.names.insert(id, unique_name(base, &mut used));
+        // Chain iterator types never become named items: every use renders
+        // as the owned snapshot machine instead, so a declaration would be
+        // both dead and inconsistent with the machine representation.
+        if types.chain_iter(id).is_none() {
+            types.names.insert(id, unique_name(base, &mut used));
+        }
     }
     for &id in &data {
         if let Some(tree) = types.vector_tree(id, |name| unique_name(name, &mut used)) {

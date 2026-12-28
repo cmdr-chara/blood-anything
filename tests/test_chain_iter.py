@@ -1,0 +1,286 @@
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills/blood-anything"
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate"]
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+STACK_RS = r"""
+pub struct Stack<T> {
+    head: Link<T>,
+}
+
+type Link<T> = Option<Box<Node<T>>>;
+
+struct Node<T> {
+    elem: T,
+    next: Link<T>,
+}
+
+impl<T> Stack<T> {
+    pub fn new() -> Self {
+        Self { head: None }
+    }
+
+    pub fn push(&mut self, elem: T) {
+        let new_node = Box::new(Node {
+            elem,
+            next: self.head.take(),
+        });
+        self.head = Some(new_node);
+    }
+}
+
+impl<T> Drop for Stack<T> {
+    fn drop(&mut self) {
+        let mut cur_link = self.head.take();
+        while let Some(mut boxed_node) = cur_link {
+            cur_link = boxed_node.next.take();
+        }
+    }
+}
+
+pub struct Iter<'a, T> {
+    next: Option<&'a Node<T>>,
+}
+
+impl<T> Stack<T> {
+    pub fn iter(&self) -> Iter<'_, T> {
+        Iter {
+            next: self.head.as_deref(),
+        }
+    }
+}
+
+impl<'a, T> Iterator for Iter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next.map(|node| {
+            self.next = node.next.as_deref();
+            &node.elem
+        })
+    }
+}
+
+pub fn sum_stack(s: &Stack<u32>) -> u32 {
+    let mut total = 0;
+    for x in s.iter() {
+        total += x;
+    }
+    total
+}
+
+pub fn caller() -> u32 {
+    let mut s: Stack<u32> = Stack::new();
+    s.push(3);
+    s.push(5);
+    s.push(7);
+    sum_stack(&s)
+}
+
+pub fn sum_empty() -> u32 {
+    let s: Stack<u32> = Stack::new();
+    sum_stack(&s) + 1000
+}
+
+pub fn sum_two_cursors() -> u32 {
+    let mut s: Stack<u32> = Stack::new();
+    s.push(3);
+    s.push(5);
+    s.push(7);
+    let mut a = 0u32;
+    for x in s.iter() {
+        a += x;
+    }
+    let mut b = 0u32;
+    for y in s.iter() {
+        b += 2 * y;
+    }
+    a + b
+}
+
+pub fn sum_exhaustion() -> u32 {
+    let mut s: Stack<u32> = Stack::new();
+    s.push(4);
+    let mut it = s.iter();
+    let mut total = 0u32;
+    while let Some(x) = it.next() {
+        total += x;
+    }
+    if it.next().is_none() {
+        total += 100;
+    }
+    if it.next().is_none() {
+        total += 200;
+    }
+    total
+}
+"""
+
+NEGATIVE_INTERPOSED = r"""
+fn side_effect<T>(n: &Node<T>) -> &Node<T> {
+    panic!("side effect")
+}
+
+impl<'a, T> Iterator for Iter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next.map(|node| {
+            self.next = node.next.as_deref();
+            &side_effect(node).elem
+        })
+    }
+}
+"""
+
+NEGATIVE_INTERPOSED_DEREF = r"""
+impl<'a, T> Iterator for Iter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next.map(|node| {
+            self.next = node.next.as_deref();
+            &node.next.as_deref().unwrap().elem
+        })
+    }
+}
+"""
+
+
+def blood_env():
+    return {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"}
+
+
+def installed():
+    return shutil.which("blood") is not None and shutil.which("rustup") is not None
+
+
+def build_probe(tmp, name, lib_rs, oracle):
+    main = tmp / "main"
+    (main / "src").mkdir(parents=True)
+    (main / "Cargo.toml").write_text(
+        f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n\n'
+        f'[lib]\nname = "{name}"\npath = "src/lib.rs"\n'
+    )
+    (main / "src/lib.rs").write_text(lib_rs)
+    bin_src = main / "src/main.rs"
+    bin_src.write_text(oracle)
+    built = subprocess.run(
+        ["rustup", "run", TOOLCHAIN, "cargo", "build", "--quiet", "--offline"],
+        cwd=main, capture_output=True, text=True,
+    )
+    assert built.returncode == 0, built.stderr[-1500:]
+    run = subprocess.run([str(main / f"target/debug/{name}")], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    rows = {}
+    for line in run.stdout.splitlines():
+        label, _, value = line.partition(" ")
+        rows[label] = value
+    bin_src.unlink()
+    return main, rows
+
+
+@unittest.skipUnless(installed(), "blood/rustup missing")
+class ChainIter(unittest.TestCase):
+    def test_chain_iter_matches_rust(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ba-chainiter-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        oracle = (
+            'fn main() {\n'
+            '    println!("c {}", chainprobe::caller());\n'
+            '    println!("e {}", chainprobe::sum_empty());\n'
+            '    println!("t {}", chainprobe::sum_two_cursors());\n'
+            '    println!("x {}", chainprobe::sum_exhaustion());\n'
+            '}\n'
+        )
+        main, rows = build_probe(tmp, "chainprobe", STACK_RS, oracle)
+        port = tmp / "port"
+        result = subprocess.run(
+            [*CLI, str(main / "Cargo.toml"), str(port), "--rustc"],
+            capture_output=True, text=True, env=blood_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-1500:])
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        # The iterator machine itself must translate generically, and every
+        # consumer body with it.
+        self.assertIsNone(items["<Iter<'a, T> as std::iter::Iterator>::next"]["todo"])
+        for name in ["sum_stack", "caller", "sum_empty", "sum_two_cursors", "sum_exhaustion"]:
+            self.assertIsNone(items[name]["todo"], f"{name}: {items[name]['todo']}")
+        checked = subprocess.run(
+            ["blood", "check", "--json", "--all-errors", "--db", port / "check-db"],
+            cwd=port, capture_output=True, text=True, env=blood_env(),
+        )
+        reportc = json.loads(checked.stdout)
+        self.assertEqual(reportc["diagnostics"], [], checked.stdout[-1200:])
+        test = port / "chain_test.blood"
+        test.write_text(
+            "namespace baport\n\n"
+            'test "caller oracle" {\n'
+            f"    assert caller() == {rows['c']}u32\n"
+            "}\n\n"
+            'test "empty stack oracle" {\n'
+            f"    assert sum_empty() == {rows['e']}u32\n"
+            "}\n\n"
+            'test "two independent cursors oracle" {\n'
+            f"    assert sum_two_cursors() == {rows['t']}u32\n"
+            "}\n\n"
+            'test "exhaustion oracle" {\n'
+            f"    assert sum_exhaustion() == {rows['x']}u32\n"
+            "}\n"
+        )
+        native = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", port / "native-db", test.name],
+            cwd=port, capture_output=True, text=True, env=blood_env(),
+        )
+        output = native.stdout + native.stderr
+        self.assertEqual(native.returncode, 0, output[-2500:])
+        self.assertIn(
+            "picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0", output
+        )
+
+    def test_chain_iter_negatives_refuse(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ba-chainneg-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        head = STACK_RS[: STACK_RS.index("impl<'a, T> Iterator for Iter<'a, T> {")]
+        for label, impl_block in [
+            ("interposed panicking call", NEGATIVE_INTERPOSED),
+            ("interposed deref yield", NEGATIVE_INTERPOSED_DEREF),
+        ]:
+            sub = tmp / label.replace(" ", "_")
+            sub.mkdir()
+            lib = head + impl_block
+            (sub / "src").mkdir()
+            (sub / "Cargo.toml").write_text(
+                '[package]\nname = "negprobe"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                '[lib]\nname = "negprobe"\npath = "src/lib.rs"\n'
+            )
+            (sub / "src/lib.rs").write_text(lib)
+            port = sub / "port"
+            result = subprocess.run(
+                [*CLI, str(sub / "Cargo.toml"), str(port), "--rustc"],
+                capture_output=True, text=True, env=blood_env(),
+            )
+            self.assertEqual(result.returncode, 0, f"{label}: {result.stderr[-800:]}")
+            report = json.loads((port / "translation.json").read_text())
+            items = {f["rust"]: f for f in report["functions"]}
+            self.assertIsNotNone(
+                items["<Iter<'a, T> as std::iter::Iterator>::next"]["todo"],
+                f"{label} must refuse the machine",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

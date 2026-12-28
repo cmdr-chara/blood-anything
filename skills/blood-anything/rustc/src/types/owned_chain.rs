@@ -203,7 +203,9 @@ impl<'tcx> Types<'tcx> {
     // the head sits at the back, hence pop order is the iteration order.
     pub(crate) fn chain_iter(&self, id: DefId) -> Option<Chain<'tcx>> {
         let tcx = self.tcx;
-        if !id.is_local() {
+        if !id.is_local()
+            || !matches!(tcx.def_kind(id), DefKind::Struct)
+        {
             return None;
         }
         let adt = tcx.adt_def(id);
