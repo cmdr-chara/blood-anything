@@ -11527,29 +11527,19 @@ let {pair} = {value}[{at}].clone()
         index: &'tcx Expr<'tcx>,
         source: String,
     ) -> Code {
-        if let E::Call(fun, [lo, hi]) = index.kind
-            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
-            && self.tcx.is_lang_item(id, crate::LangItem::RangeInclusiveNew)
-            && self.check.expr_ty(lo) == self.tcx.types.usize
-            && self.check.expr_ty(hi) == self.tcx.types.usize
-        {
-            if !matches!(base.kind, E::Path(_)) {
+        if self.program.types.usize_range_inclusive(self.check.expr_ty(index)) {
+            // A plain owner can be read after evaluating the bounds, keeping
+            // the view tied to its lender. Never repeat a Deref witness call.
+            if !matches!(base.kind, E::Path(_))
+                || matches!(self.check.expr_ty(base).peel_refs().kind(), ty::Param(_))
+            {
                 return Err("inclusive slice base".into());
             }
-            let n = index.hir_id.local_id.as_u32();
-            let start = self.unique_local(format!("baSliceStart{n}"));
-            let end = self.unique_local(format!("baSliceEnd{n}"));
-            // A plain base has no evaluation effect, so delaying it until the
-            // slice expression preserves Rust's base-then-bounds order while
-            // keeping the borrowed view tied to the owner rather than to a
-            // block-local copy.
-            return Ok(block(&[
-                format!("let {start}: u64 = {}", self.expr(lo)?),
-                format!("let {end}: u64 = {}", self.expr(hi)?),
-                format!("assert {end} < {source}.len()"),
-                format!("assert {start} <= ({end}) + 1u64"),
-                format!("{source}[{start}..({end}) + 1u64]"),
-            ]));
+            let mut lines = Vec::new();
+            let (start, end, valid) = self.slice_bounds(&source, index, &mut lines)?;
+            lines.push(format!("assert {valid}"));
+            lines.push(format!("{source}[{start}..{end}]"));
+            return Ok(block(&lines));
         }
         let E::Struct(_, fields, hir::StructTailExpr::None) = index.kind else {
             let adjusted_base = self.check.expr_ty_adjusted(base);

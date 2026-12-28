@@ -125,7 +125,8 @@ class TranspositionEncrypt(unittest.TestCase):
             text=True,
         )
         self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
-        self.assertEqual(json.loads(check.stdout).get("diagnostics"), [])
+        self.assertTrue(json.loads(check.stdout)["ok"])
+        self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
         native = subprocess.run(
             ["blood", "--db", str(root / (test.stem + "-test-db")), "test", "--engine", "native", test.name],
             cwd=port,
@@ -135,8 +136,7 @@ class TranspositionEncrypt(unittest.TestCase):
         )
         self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
         output = native.stdout + native.stderr
-        self.assertIn("executed=1 passed=1 failed=0", output)
-        self.assertIn("refused=0", output)
+        self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", output)
 
     def test_remove_reverse_and_reference_sort_match_rust(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -188,7 +188,7 @@ class TranspositionEncrypt(unittest.TestCase):
             self.check_and_native(root, port, test)
 
     @unittest.skipUnless(REAL_SOURCE.is_file(), "requires the TheAlgorithms checkout")
-    def test_real_transposition_encrypt_matches_rust(self):
+    def test_real_transposition_matches_rust(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             real = REAL_SOURCE.read_text()
@@ -202,7 +202,8 @@ fn main() {
         ("spread", "ABCDEFG", vec![2usize, 0, 1]),
         ("documented", "THEQUICKBROWNFOX", vec![3usize, 0, 2, 1]),
     ] {
-        println!("{}:{}", name, hex(&encrypt(msg.to_string(), order)));
+        println!("{}:{}", name, hex(&encrypt(msg.to_string(), order.clone())));
+        println!("decode_{name}:{}", hex(&decrypt(msg.to_string(), order)));
     }
 }
 '''
@@ -213,7 +214,7 @@ fn main() {
             items = {item["rust"]: item for item in report["functions"]}
             self.assertIsNone(items["encrypt"]["todo"])
             self.assertIsNotNone(items["transposition"]["todo"])
-            self.assertIsNotNone(items["decrypt"]["todo"])
+            self.assertIsNone(items["decrypt"]["todo"])
 
             cases = [
                 ("single", '"ABC"', "[0u64]"),
@@ -224,6 +225,10 @@ fn main() {
                 f"assert encrypt({msg}, {order}) == {blood_text(rows[name])}"
                 for name, msg, order in cases
             ]
+            assertions.extend(
+                f"assert decrypt({msg}, {order}) == {blood_text(rows['decode_' + name])}"
+                for name, msg, order in cases
+            )
             test = port / "transposition_test.blood"
             test.write_text("namespace baport\n\ntest \"transposition encrypt\" {\n    " + "\n    ".join(assertions) + "\n}\n")
             self.check_and_native(root, port, test)

@@ -209,12 +209,24 @@ test "generic tail" {
 
     def test_reject_untracked_ranges(self):
         report = self.translate(r"""
+pub fn cells(a: &[std::cell::Cell<u8>]) -> bool { a.get(1..2).is_some() }
+""")
+        self.assertEqual(report["blocked"], 1)
+        self.differential(r"""
 pub fn stored(a: &[u8], r: std::ops::RangeInclusive<usize>) -> Option<&[u8]> {
     a.get(r)
 }
-pub fn cells(a: &[std::cell::Cell<u8>]) -> bool { a.get(1..2).is_some() }
+pub fn probe(x: u32) -> u32 {
+    let data = [3u8, 5, 7, 11];
+    let start = (x % 6) as usize;
+    let end = ((x / 6) % 6) as usize;
+    match stored(&data, start..=end) {
+        Some(slice) if !slice.is_empty() => slice.len() as u32 * 100 + slice[0] as u32,
+        Some(_) => 1,
+        None => 0,
+    }
+}
 """)
-        self.assertEqual(report["blocked"], 2)
 
     def test_stored_slice_bounds(self):
         self.differential(r"""

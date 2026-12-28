@@ -8414,6 +8414,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(can_hold_view(sig.output()) || can_store)
     }
 
+    fn subslice_or_alias(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<Option<(String, String, String)>, String> {
+        if let Some(alias) = self.mutable_range_alias(receiver) {
+            return Ok(Some((alias.base, alias.start, alias.end)));
+        }
+        self.subslice_dest(receiver, lines)
+    }
+
     fn rotation_place(&mut self, receiver: &'tcx Expr<'tcx>, lines: &mut Vec<String>) -> Code {
         let mut target = receiver;
         while let E::AddrOf(_, _, inner) | E::DropTemps(inner) = target.kind {
@@ -8444,7 +8455,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             .ok_or_else(|| "rotate of a non-place".into())
     }
 
-    fn slice_bounds(
+    pub(super) fn slice_bounds(
         &mut self,
         source_name: &str,
         range: &'tcx Expr<'tcx>,
@@ -8456,6 +8467,26 @@ impl<'tcx> Lower<'_, 'tcx> {
         let len = format!("{source_name}.len()");
         let (start, mut end, inclusive) = if let Some(bounds) = self.range_bounds(range, lines)? {
             bounds
+        } else if self.program.types.usize_range_inclusive(self.check.expr_ty(range)) {
+            // SliceIndex locates an exhausted range just past the last
+            // element. Check against the length before incrementing so
+            // usize::MAX is a failed lookup even for an exhausted range.
+            let held = self.unique_local(format!("baSliceRange{n}"));
+            let end = self.unique_local(format!("baSliceEnd{n}"));
+            let start = self.unique_local(format!("baSliceStart{n}"));
+            lines.push(format!(
+                "let {held}: {} = {}",
+                self.ty(self.check.expr_ty(range))?,
+                self.expr(range)?
+            ));
+            lines.push(format!(
+                "let {end}: u64 = if {held}.end < {len} {{ {held}.end + 1u64 }} else {{ {held}.end }}"
+            ));
+            lines.push(format!(
+                "let {start}: u64 = if {held}.exhausted {{ {end} }} else {{ {held}.start }}"
+            ));
+            let valid = format!("{held}.end < {len} && {start} <= {end}");
+            return Ok((start, end, valid));
         } else if self.range_full(range) {
             ("0u64".into(), len.clone(), false)
         } else if self.partial_range(range)
@@ -16502,7 +16533,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.push("()".into());
                 return Ok(block(&lines));
             }
-            if let Some((base, start, end)) = self.subslice_dest(receiver, &mut lines)? {
+            // Split aliases have no standalone Blood binding. Reuse the
+            // checked parent window only when writeback is a scalar copy.
+            let dest = if self.scalar_sequence_element(self.check.expr_ty(receiver)).is_some() {
+                self.subslice_or_alias(receiver, &mut lines)?
+            } else if self.mutable_range_alias(receiver).is_some() {
+                return Err("sort of a non-scalar split window".into());
+            } else {
+                self.subslice_dest(receiver, &mut lines)?
+            };
+            if let Some((base, start, end)) = dest {
                 // A Blood slice view is shared, so the ordered copy is
                 // written back element by element. Scalars copy bitwise, and
                 // the bounds have already been asserted above.
@@ -16721,14 +16761,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mut lines = Vec::new();
             // A subslice destination evaluates its bounds and panics before
             // the source argument, so the destination is resolved first.
-            let alias_subslice = self
-                .mutable_range_alias(receiver)
-                .map(|alias| (alias.base, alias.start, alias.end));
-            let subslice = if alias_subslice.is_some() {
-                alias_subslice
-            } else {
-                self.subslice_dest(receiver, &mut lines)?
-            };
+            let subslice = self.subslice_or_alias(receiver, &mut lines)?;
             let place = if subslice.is_none() {
                 match self.exclusive_place(receiver, &mut lines)? {
                     Some(place) => Some(place),
@@ -18836,7 +18869,34 @@ let {mapped}: {output_text} = {value}
         let (bounds, item) = match args {
             [item] => (None, item),
             [range, item] if name == "replace_range" => {
-                let (start, end, valid) = self.slice_bounds(&recv, range, &mut lines)?;
+                let (start, end, valid) = if self
+                    .program
+                    .types
+                    .usize_range_inclusive(self.check.expr_ty(range))
+                {
+                    // String::replace_range uses RangeBounds, not SliceIndex.
+                    // An exhausted inclusive range is empty at its original
+                    // start; otherwise its inclusive end is checked before
+                    // incrementing, exactly as core::slice::range requires.
+                    let n = range.hir_id.local_id.as_u32();
+                    let held = self.unique_local(format!("baReplaceRange{n}"));
+                    let end = self.unique_local(format!("baReplaceRangeEnd{n}"));
+                    let len = format!("{recv}.len()");
+                    lines.push(format!(
+                        "let {held}: {} = {}",
+                        self.ty(self.check.expr_ty(range))?,
+                        self.expr(range)?
+                    ));
+                    lines.push(format!(
+                        "let {end}: u64 = if {held}.exhausted {{ {held}.start }} else if {held}.end < {len} {{ {held}.end + 1u64 }} else {{ {held}.end }}"
+                    ));
+                    let valid = format!(
+                        "if {held}.exhausted {{ {held}.start <= {len} }} else {{ {held}.end < {len} && {held}.start <= {end} }}"
+                    );
+                    (format!("{held}.start"), end, valid)
+                } else {
+                    self.slice_bounds(&recv, range, &mut lines)?
+                };
                 (Some((start, end, Some(valid))), item)
             }
             [at, item] => {
