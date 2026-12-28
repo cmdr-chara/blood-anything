@@ -147,6 +147,65 @@ pub fn caller_scan_none() -> f64 {
     let data = [1.0f64, 2.0, 3.0, 4.0];
     scan_none_stops(data.iter()) as f64
 }
+
+// Count over a scan machine with a captured scalar factor and an early
+// None: captures ride in the machine tuple and the closure stops before
+// the source is exhausted.
+pub fn scan_count_captured<'a>(it: impl Iterator<Item = &'a f64>, factor: f64) -> usize {
+    it.scan(0.0f64, move |acc, x| {
+        *acc += x * factor;
+        if *acc > 10.0 { None } else { Some(*acc) }
+    })
+    .count()
+}
+
+pub fn caller_count_captured() -> f64 {
+    let data = [1.0f64, 2.0, 3.0, 4.0];
+    scan_count_captured(data.iter(), 2.0) as f64
+}
+
+// The same machine consumed by count in mutually exclusive branches: each
+// branch moves it exactly once along its own path, so no branch may see
+// any state or binding of the other's pull loop.
+pub fn scan_count_branches<'a>(it: impl Iterator<Item = &'a f64>, pick: bool) -> usize {
+    let machine = it.scan(0.0f64, |acc, x| {
+        *acc += x;
+        if *acc > 5.0 { None } else { Some(*acc) }
+    });
+    if pick { machine.count() } else { machine.count() }
+}
+
+pub fn caller_count_branches() -> f64 {
+    let data = [1.0f64, 2.0, 3.0, 4.0];
+    scan_count_branches(data.iter(), true) as f64
+}
+
+// A capture through a field projection cannot ride in the machine tuple:
+// copying the root would duplicate the whole struct, so the scan machine
+// is rejected outright.
+pub struct Scaled {
+    factor: f64,
+    extra: f64,
+}
+
+pub fn scan_capture_field_negative<'a>(it: impl Iterator<Item = &'a f64>) -> usize {
+    let s = Scaled { factor: 2.0, extra: 9.0 };
+    let _ = s.extra;
+    it.scan(0.0f64, move |acc, x| {
+        *acc += x * s.factor;
+        Some(*acc)
+    })
+    .count()
+}
+
+// The original offset shape: an advanced cursor stored in a local is not
+// a construction temporary, so the linear proof rejects it.
+pub fn caller_slice_offset_negative() -> f64 {
+    let data = [1.0f64, 2.0, 3.0, 4.0];
+    let mut it = data.iter();
+    it.next();
+    consume_refs(it)
+}
 """
 
 ORACLE = r"""
@@ -159,6 +218,8 @@ fn main() {
     println!("cen {}", implprobe::caller_enumerate());
     println!("cem {}", implprobe::caller_ema());
     println!("csn {}", implprobe::caller_scan_none());
+    println!("cc {}", implprobe::caller_count_captured());
+    println!("cb {}", implprobe::caller_count_branches());
     println!("cid {}", implprobe::caller_identity());
     println!("cfo {}", implprobe::consume_for_opaque());
     println!("coo {}", implprobe::consume_for_opaque_offset());
@@ -174,6 +235,8 @@ CALLS = [
     ("caller_enumerate", "cen"),
     ("caller_ema", "cem"),
     ("caller_scan_none", "csn"),
+    ("caller_count_captured", "cc"),
+    ("caller_count_branches", "cb"),
     ("caller_identity", "cid"),
     ("consume_for_opaque", "cfo"),
     ("consume_for_opaque_offset", "coo"),
@@ -228,9 +291,12 @@ class ImplIteratorWitness(unittest.TestCase):
         for name, _ in CALLS:
             self.assertIsNone(items[name]["todo"], f"{name}: {items[name]['todo']}")
         for name in ["consume_refs", "consume_generic", "relay", "enumerate_sum", "ema_like", "scan_none_stops", "identity",
-            "make_slice_iter_direct", "consume_for_opaque", "consume_for_opaque_offset"]:
+            "make_slice_iter_direct", "consume_for_opaque", "consume_for_opaque_offset",
+            "scan_count_captured", "scan_count_branches"]:
             self.assertIsNone(items[name]["todo"], f"{name}: {items[name]['todo']}")
         self.assertIn("moves", str(items["caller_slice_local_negative"]["todo"]))
+        self.assertIn("moves", str(items["caller_slice_offset_negative"]["todo"]))
+        self.assertIsNotNone(items["scan_capture_field_negative"]["todo"])
 
         tests = []
         for name, label in CALLS:

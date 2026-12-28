@@ -11241,16 +11241,30 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         {
             value = format!("move {value}");
         }
-        if let E::Path(ref path) = recv.kind
+        // Same scoped reseed as the collect machine: never leak the owned
+        // machine name into the caller's bindings past the pull construction.
+        let reseeded = if let E::Path(ref path) = recv.kind
             && let Res::Local(key) = self.check.qpath_res(path, recv.hir_id)
         {
-            self.bindings.insert(key, iterator.clone());
-        }
+            Some((key, self.bindings.insert(key, iterator.clone())))
+        } else {
+            None
+        };
         let next_id = self.tcx.lang_items().get(crate::LangItem::IteratorNext);
         let pull_result = match next_id {
             Some(next_id) => self.scan_terminal_place(recv, "next", &[], Some(next_id), Some(&iterator)),
             None => Ok(None),
         };
+        if let Some((key, saved)) = reseeded {
+            match saved {
+                Some(previous) => {
+                    self.bindings.insert(key, previous);
+                }
+                None => {
+                    self.bindings.remove(&key);
+                }
+            }
+        }
         let pull = pull_result?;
         let Some(pull) = pull else {
             return Ok(None);
@@ -11348,12 +11362,17 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 value = format!("move {value}");
             }
             // scan_terminal resolves the receiver place through the local
-            // bindings; reseed the source local to the owned machine first.
-            if let E::Path(ref path) = source.kind
+            // bindings; reseed the source local to the owned machine only
+            // for the pull construction, then restore: the binding must not
+            // leak into fallback paths or mutually exclusive branches,
+            // where the name would be out of scope.
+            let reseeded = if let E::Path(ref path) = source.kind
                 && let Res::Local(key) = self.check.qpath_res(path, source.hir_id)
             {
-                self.bindings.insert(key, iterator.clone());
-            }
+                Some((key, self.bindings.insert(key, iterator.clone())))
+            } else {
+                None
+            };
             let next_id = self.tcx.lang_items().get(crate::LangItem::IteratorNext);
             let pull_result = match next_id {
                 Some(next_id) => self.scan_terminal_place(
@@ -11365,6 +11384,16 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 ),
                 None => Ok(None),
             };
+            if let Some((key, saved)) = reseeded {
+                match saved {
+                    Some(previous) => {
+                        self.bindings.insert(key, previous);
+                    }
+                    None => {
+                        self.bindings.remove(&key);
+                    }
+                }
+            }
             let pull = pull_result?;
             let Some(pull) = pull else {
                 return Ok(None);
