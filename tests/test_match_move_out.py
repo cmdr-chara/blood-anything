@@ -74,6 +74,126 @@ fn main() {
 }
 """
 
+READS_EFFECTS = r"""
+pub struct Counting {
+    pub calls: u64,
+}
+
+impl Counting {
+    pub fn nextish(&mut self) -> Option<u64> {
+        self.calls += 1;
+        if self.calls <= 2 { Some(self.calls * 10) } else { None }
+    }
+}
+
+pub struct Mach {
+    pub peek: Option<Option<u64>>,
+    pub tick: u64,
+}
+
+impl Mach {
+    // Pure arms read the place mid-body: the reads must observe the
+    // original state (reconstructed), never the hole. The sibling field
+    // tick and the inner stateful counter check ordering and that no
+    // effect fires twice.
+    pub fn step(&mut self) -> Option<u64> {
+        self.tick += 1;
+        match &mut self.peek {
+            Some(item @ Some(_)) => item.take(),
+            Some(None) => {
+                let seen = if self.peek.is_some() { 10u64 } else { 20 };
+                self.peek = Some(None);
+                self.tick += 100;
+                Some(seen)
+            }
+            None => {
+                let seen = if self.peek.is_none() { 30u64 } else { 40 };
+                self.tick += 1000;
+                Some(seen)
+            }
+        }
+    }
+}
+
+pub fn drive() -> u64 {
+    let mut m = Mach { peek: Some(Some(7)), tick: 0 };
+    let mut s = 0u64;
+    for _ in 0..5 {
+        match m.step() {
+            Some(v) => s = s * 100 + v,
+            None => s = s * 100 + 99,
+        }
+    }
+    s * 100000 + m.tick
+}
+"""
+
+EFFECTS_ONCE = r"""
+pub struct Counting {
+    pub calls: u64,
+}
+
+impl Counting {
+    pub fn nextish(&mut self) -> Option<u64> {
+        self.calls += 1;
+        if self.calls <= 2 { Some(self.calls * 10) } else { None }
+    }
+}
+
+pub struct Mach {
+    pub peek: Option<Option<u64>>,
+    pub inner: Counting,
+}
+
+impl Mach {
+    pub fn step(&mut self) -> Option<u64> {
+        match &mut self.peek {
+            Some(item @ Some(_)) => item.take(),
+            Some(None) => {
+                let n = self.inner.nextish();
+                self.peek = Some(n);
+                n
+            }
+            None => {
+                self.peek = Some(None);
+                None
+            }
+        }
+    }
+}
+
+pub fn drive() -> u64 {
+    let mut m = Mach { peek: Some(Some(7)), inner: Counting { calls: 0 } };
+    let mut s = 0u64;
+    for _ in 0..6 {
+        match m.step() {
+            Some(v) => s = s * 100 + v,
+            None => s = s * 100 + 99,
+        }
+    }
+    s * 1000 + m.inner.calls
+}
+"""
+
+NON_TAKE_BINDING = r"""
+pub struct Mach {
+    pub peek: Option<Option<u64>>,
+}
+
+impl Mach {
+    pub fn step(&mut self) -> Option<u64> {
+        match &mut self.peek {
+            Some(item @ Some(_)) => item.take(),
+            Some(x) => {
+                let _ = x;
+                None
+            }
+            None => None,
+        }
+    }
+}
+"""
+
 EARLY_RETURN = r"""
 pub struct Mach {
     pub peek: Option<Option<u64>>,
@@ -251,6 +371,54 @@ test "early return pure arm" {
 """,
             2,
         )
+
+
+
+    def test_reads_observe_original_state(self):
+        # Reads of the place inside pure arms must observe the original
+        # state, and sibling effects must stay ordered: oracle encodes
+        # the sequence 7,10,10,10,10 and tick 405.
+        tail = '\nfn main() { println!("{}", drive()); }\n'
+        oracle = self.rust_oracle(READS_EFFECTS, tail).strip()
+        self.assertEqual(oracle, "71010101000405")
+        out = self.translate(READS_EFFECTS)
+        report = json.loads((out / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNone(items["Mach::step"]["todo"])
+        self.compare(
+            out,
+            """
+test "reads observe original state" {
+    assert(drive() == 71010101000405)
+}
+""",
+            1,
+        )
+
+    def test_effects_fire_exactly_once(self):
+        # The stateful inner counter makes a doubled or skipped call
+        # observable: the sequence 7,10,10,20,20,99 and exactly 3 calls.
+        tail = '\nfn main() { println!("{}", drive()); }\n'
+        oracle = self.rust_oracle(EFFECTS_ONCE, tail).strip()
+        self.assertEqual(oracle, "71010202099003")
+        out = self.translate(EFFECTS_ONCE)
+        self.compare(
+            out,
+            """
+test "effects fire exactly once" {
+    assert(drive() == 71010202099003)
+}
+""",
+            1,
+        )
+
+    def test_non_take_binding_refused(self):
+        # An arm binding the payload without taking it cannot be
+        # reconstructed: the translation is conservatively refused.
+        out = self.translate(NON_TAKE_BINDING)
+        report = json.loads((out / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNotNone(items["Mach::step"]["todo"])
 
 
 if __name__ == "__main__":
