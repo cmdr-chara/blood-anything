@@ -432,8 +432,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             value = tail;
         }
-        if let E::Match(_, _, src) = value.kind {
-        }
         let E::Match(scrutinee, arms, hir::MatchSource::Normal) = value.kind else {
             return None;
         };
@@ -459,13 +457,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return None;
             }
         }
-        // The head access is proven by this machine: register it so the
-        // use-scanning pass does not see an unproven chain field read.
-        self.chain_uses.insert(head_place.hir_id);
         // Arm order is fixed by the source shape: the empty case yields the
         // None constructor path exactly, the occupied case binds the node.
         let [none_arm, some_arm] = arms else { return None };
-        if !matches!(none_arm.body.kind, E::Path(_)) {
+        // A guard can run arbitrary effects before either arm, so even one
+        // that looks inert is unproven.
+        if none_arm.guard.is_some() || some_arm.guard.is_some() {
+            return None;
+        }
+        // The empty arm body must be the None variant constructor itself,
+        // resolved by rustc — a user constant or function merely returning
+        // Option is not the empty observation.
+        let E::Path(ref none_path) = none_arm.body.kind else {
+            return None;
+        };
+        let Res::Def(DefKind::Ctor(..), none_ctor) =
+            self.check.qpath_res(none_path, none_arm.body.hir_id)
+        else {
+            return None;
+        };
+        if !self.tcx.is_lang_item(self.tcx.parent(none_ctor), crate::LangItem::OptionNone) {
             return None;
         }
         // The occupied arm pattern is the Some variant itself carrying
@@ -473,10 +484,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         let PatKind::TupleStruct(some_qpath, [node_pat], _) = some_arm.pat.kind else {
             return None;
         };
-        if !matches!(
-            self.check.qpath_res(&some_qpath, some_arm.pat.hir_id),
-            Res::Def(DefKind::Ctor(..), _)
-        ) {
+        let Res::Def(DefKind::Ctor(..), some_pat_ctor) =
+            self.check.qpath_res(&some_qpath, some_arm.pat.hir_id)
+        else {
+            return None;
+        };
+        if !self.tcx.is_lang_item(self.tcx.parent(some_pat_ctor), crate::LangItem::OptionSome) {
             return None;
         }
         let PatKind::Binding(hir::BindingMode::NONE, node_hir, _, None) = node_pat.kind else {
@@ -490,10 +503,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         let E::Path(ref some_path) = callee.kind else {
             return None;
         };
-        let Res::Def(DefKind::Ctor(..), _) = self.check.qpath_res(some_path, callee.hir_id) else {
+        let Res::Def(DefKind::Ctor(..), some_out_ctor) =
+            self.check.qpath_res(some_path, callee.hir_id)
+        else {
             return None;
         };
-        let E::AddrOf(_, _, payload_inner) = payload_ref.kind else {
+        if !self.tcx.is_lang_item(self.tcx.parent(some_out_ctor), crate::LangItem::OptionSome) {
+            return None;
+        }
+        // The borrow must be shared: a mutable reborrow would expose
+        // mutation of the chain interior, never a read-only observation.
+        let E::AddrOf(_, hir::Mutability::Not, payload_inner) = payload_ref.kind else {
             return None;
         };
         let E::Field(payload_base, _) = payload_inner.kind else {
@@ -504,10 +524,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             let index = self.check.field_index(payload_inner.hir_id);
             if owner.non_enum_variant().fields[index].did != chain.payload
                 || local_path_binding(self.check.raw, payload_base) != Some(node_hir)
+                || !self.check.expr_adjustments(payload_inner).is_empty()
             {
                 return None;
             }
         }
+        // Every proof is concluded: only now does the head access register
+        // as a proven use, so a body that fails any later gate keeps the
+        // scan conservative.
+        self.chain_uses.insert(head_place.hir_id);
         let name = &self.program.functions[&self.key].params[0].0;
         let place = format!("{name}.{}", ident(self.tcx.item_name(chain.head)));
         Some(block(&[format!(

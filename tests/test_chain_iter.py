@@ -181,6 +181,37 @@ impl<'a, T> Iterator for Iter<'a, T> {
 }
 """
 
+NEGATIVE_PEEK_GUARD = r"""
+fn side() -> bool {
+    panic!("effect")
+}
+
+impl<T> Stack<T> {
+    pub fn peek(&self) -> Option<&T> {
+        match self.head.as_ref() {
+            None => None,
+            Some(node) if !side() => Some(&node.elem),
+            Some(_) => None,
+        }
+    }
+}
+"""
+
+NEGATIVE_PEEK_ALT = r"""
+fn fallback_none<T>() -> Option<T> {
+    None
+}
+
+impl<T> Stack<T> {
+    pub fn peek(&self) -> Option<&T> {
+        match self.head.as_ref() {
+            None => fallback_none(),
+            Some(node) => Some(&node.elem),
+        }
+    }
+}
+"""
+
 
 def blood_env():
     return {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"}
@@ -281,10 +312,16 @@ class ChainIter(unittest.TestCase):
     def test_chain_iter_negatives_refuse(self):
         tmp = Path(tempfile.mkdtemp(prefix="ba-chainneg-"))
         self.addCleanup(shutil.rmtree, tmp, True)
-        head = STACK_RS[: STACK_RS.index("impl<'a, T> Iterator for Iter<'a, T> {")]
+        # Negative probes replace the machinery from the peek impl onward:
+        # strip both inherent impl blocks so each case supplies its own.
+        # The combined inherent impl holds both peek and iter; negative probes
+        # drop it wholesale and supply their own pieces.
+        head = STACK_RS[: STACK_RS.index("impl<T> Stack<T> {\n    pub fn peek")]
         for label, impl_block in [
             ("interposed panicking call", NEGATIVE_INTERPOSED),
             ("interposed deref yield", NEGATIVE_INTERPOSED_DEREF),
+            ("peek guard with effects", NEGATIVE_PEEK_GUARD),
+            ("peek fallback path", NEGATIVE_PEEK_ALT),
         ]:
             sub = tmp / label.replace(" ", "_")
             sub.mkdir()
@@ -303,8 +340,13 @@ class ChainIter(unittest.TestCase):
             self.assertEqual(result.returncode, 0, f"{label}: {result.stderr[-800:]}")
             report = json.loads((port / "translation.json").read_text())
             items = {f["rust"]: f for f in report["functions"]}
+            target = (
+                "Stack::<T>::peek"
+                if label.startswith("peek")
+                else "<Iter<'a, T> as std::iter::Iterator>::next"
+            )
             self.assertIsNotNone(
-                items["<Iter<'a, T> as std::iter::Iterator>::next"]["todo"],
+                items[target]["todo"],
                 f"{label} must refuse the machine",
             )
 
