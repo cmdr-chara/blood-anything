@@ -1,4 +1,4 @@
-"""Shared method calls on an exclusive record field in a borrowed view."""
+"""Shared and mutable method calls on an exclusive field in a borrowed view."""
 
 import json
 import os
@@ -20,6 +20,8 @@ impl<T> Grid<T> {
         self.pitch - x
     }
     pub fn change(&mut self) { self.pitch += 1; }
+    pub fn direct(&mut self) -> &mut T { &mut self.pixels[0] }
+    pub fn store<'a>(&'a mut self, out: &mut Option<&'a T>) { *out = self.pixels.first(); }
     pub fn pixels(&self) -> &[T] { &self.pixels }
     pub fn publish<'a>(&'a self, out: &mut Option<&'a [T]>) { *out = Some(&self.pixels); }
 }
@@ -60,6 +62,11 @@ pub struct Local<'a> { pub plane: &'a mut Plane, pub n: u32 }
 pub fn local(b: &Local) -> u32 { b.plane.measure(b.n) }
 
 pub fn change(b: &mut Band) { b.grid.change(); }
+pub fn adjust<T: Copy>(b: &mut Band, tag: T) -> T { b.grid.change(); tag }
+pub fn first(b: &mut Band) -> u8 { adjust(b, 23) }
+pub fn second(b: &mut Band) -> u8 { first(b) }
+pub fn direct<'a>(b: &'a mut Band) -> &'a mut u16 { b.grid.direct() }
+pub fn store<'a>(b: &'a mut Band, out: &mut Option<&'a u16>) { b.grid.store(out); }
 pub fn leak<'a>(b: &'a Band) -> &'a [u16] { b.grid.pixels() }
 pub fn escape<'a>(b: &'a Band, out: &mut Option<&'a [u16]>) { b.grid.publish(out); }
 pub fn redirect<'a>(b: &mut Band<'a>, grid: &'a mut Grid<u16>) { b.grid = grid; }
@@ -109,9 +116,17 @@ fn main() {
         let continued = attempt(&mut b, false).unwrap();
         let mut plane = Plane { width: pitch };
         let alternate = local(&Local { plane: &mut plane, n: start });
+        assert_eq!((b.grid.pitch, b.grid.pixels[0]), (pitch, 41));
+        change(&mut b);
+        let changed = b.grid.pitch;
+        let mut tags = [0u8; 4];
+        tags[0] = adjust(&mut b, 23u8);
+        tags[1] = adjust(&mut b, 23u8);
+        tags[2] = first(&mut b);
+        tags[3] = second(&mut b);
+        assert_eq!(tags, [23; 4]);
         println!("{pitch} {start} {x} {tag} {value} {ticks} {result} {end} {alternate} \
-                  {after_stop} {continued} {}", b.start);
-        assert_eq!((grid.pitch, grid.pixels[0]), (pitch, 41));
+                  {after_stop} {continued} {} {changed} {} {}", b.start, b.grid.pitch, b.grid.pixels[0]);
     }
     assert!(std::panic::catch_unwind(|| {
         let mut grid = Grid { pitch: 1, pixels: vec![] };
@@ -161,9 +176,10 @@ class ExclusiveViewReads(unittest.TestCase):
         (self.root / "src/main.rs").write_text(ORACLE)
         todos = self.translate(manifest)
         for name in ("inspect", "inspect__u8", "caller", "observe", "literal", "shift", "shifted",
-                     "advance", "attempt", "Plane_measure", "local"):
+                     "advance", "attempt", "Plane_measure", "local", "change", "adjust",
+                     "adjust__u8", "first", "second"):
             self.assertIsNone(todos[name], name)
-        for name in ("change", "leak", "escape", "redirect", "consume", "make", "construct",
+        for name in ("direct", "store", "leak", "escape", "redirect", "consume", "make", "construct",
                      "hidden", "ambiguous", "guarded", "nested_drop", "indirect"):
             self.assertTrue(todos[name], name)
         rows = subprocess.check_output(["cargo", f"+{TOOLCHAIN}", "run", "--quiet"], cwd=self.root,
@@ -172,7 +188,7 @@ class ExclusiveViewReads(unittest.TestCase):
         cases = []
         for row in rows:
             (pitch, start, x, tag, value, ticks, result, end, alternate,
-             after_stop, continued, after_return) = row.split()
+             after_stop, continued, after_return, changed, final_pitch, pixel) = row.split()
             cases.append(f"""
 test "loan {pitch}" {{
     let grid = Ext_plane__Grid<u16> {{ pitch: {pitch}, pixels: [41] }}
@@ -188,6 +204,13 @@ test "loan {pitch}" {{
     b.start = {start}
     assert attempt(mut b, false) == Option<u32>.Some({continued}) && b.start == {after_return}
     assert b.grid.pitch == {pitch} && b.grid.pixels[0] == 41
+    change(mut b)
+    assert b.grid.pitch == {changed}
+    assert adjust<u8>(mut b, move 23u8) == 23
+    assert adjust__u8(mut b, 23) == 23
+    assert first(mut b) == 23
+    assert second(mut b) == 23
+    assert b.grid.pitch == {final_pitch} && b.grid.pixels[0] == {pixel}
     let p = LocalView {{ plane: Plane {{ width: {pitch} }}, n: {start} }}
     assert local(p) == {alternate} && Plane_measure(p.plane, {start}) == {alternate}
 }}
@@ -217,7 +240,7 @@ test "short grid" {
         todos = self.translate(checkout / "Cargo.toml")
         for sink in ("Row", "ColumnMut"):
             self.assertIsNone(todos[f"distance_transform__{sink}_____len"])
-            self.assertTrue(todos[f"distance_transform__{sink}_____put"])
+            self.assertIsNone(todos[f"distance_transform__{sink}_____put"])
         self.assertTrue(todos["euclidean_squared_distance_transform"])
 
         # Run the private Rust impls from the same pinned source as the translation.
@@ -241,7 +264,13 @@ fn main() {
         let mut image = Image::new(w, h);
         let row = Row { image: &mut image, row: 0 }.len();
         let col = ColumnMut { image: &mut image, column: 0 }.len();
-        println!("{w} {h} {row} {col}");
+        if w > 0 && h > 0 {
+            Row { image: &mut image, row: h - 1 }.put(0, 3.25);
+            ColumnMut { image: &mut image, column: w - 1 }.put(0, -2.5);
+        }
+        print!("{w} {h} {row} {col}");
+        for pixel in image.as_raw() { print!(" {pixel:?}"); }
+        println!();
     }
 }
 """)
@@ -250,8 +279,20 @@ fn main() {
         self.assertEqual(len(rows), 5)
         cases = []
         for row in rows:
-            width, height, horizontal, vertical = row.split()
+            width, height, horizontal, vertical, *pixels = row.split()
+            self.assertEqual(len(pixels), int(width) * int(height))
             data = ", ".join(["0.0"] * (int(width) * int(height)))
+            writes = ""
+            if pixels:
+                writes = f"""
+    r.row = {int(height) - 1}
+    distance_transform__Row_____put(mut r, 0, 3.25)
+    c.image = move r.image
+    c.column = {int(width) - 1}
+    distance_transform__ColumnMut_____put(mut c, 0, -2.5)
+"""
+                writes += "\n".join(f"    assert c.image.data[{i}] == {pixel}f64"
+                                    for i, pixel in enumerate(pixels))
             cases.append(f"""
 test "dimensions {width}x{height}" {{
     let image = Ext_image__ImageBuffer<Ext_image__Luma<f64>, Vec<f64>> {{
@@ -266,6 +307,7 @@ test "dimensions {width}x{height}" {{
     let c = ColumnMutView {{ image: move image, column: 0 }}
     assert distance_transform__Row_____len(r) == {horizontal}
     assert distance_transform__ColumnMut_____len(c) == {vertical}
+{writes}
 }}
 """)
         self.compare(cases)

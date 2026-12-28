@@ -1562,8 +1562,7 @@ impl<'tcx> Uses<'_, 'tcx> {
                             if matches!(
                                 check.expr_ty(base).kind(),
                                 ty::Ref(_, _, hir::Mutability::Mut)
-                            ) && target.ty_adt_def().is_some_and(|def| def.did().is_local())
-                                && self.reborrows_exclusive(parent, target)
+                            ) && self.reborrows_exclusive(parent, target)
                             {
                                 return Ok(());
                             }
@@ -1677,10 +1676,41 @@ impl<'tcx> Uses<'_, 'tcx> {
         let Some((_, hir::Node::Expr(next))) = parents.next() else {
             return false;
         };
-        if matches!(next.kind, E::MethodCall(_, recv, _, _) if recv.hir_id == field.hir_id) {
-            return !self.types.borrowed(check.expr_ty(next))
-                && matches!(check.expr_ty_adjusted(field).kind(), ty::Ref(_, inner, _) if *inner == target)
-                && self.borrowed_input(next, field.hir_id) == target.ty_adt_def().map(|d| d.did());
+        let Some(owner) = target.ty_adt_def() else {
+            return false;
+        };
+        if let E::MethodCall(_, recv, args, _) = next.kind
+            && recv.hir_id == field.hir_id
+        {
+            let ty::Ref(_, inner, mode) = *check.expr_ty_adjusted(field).kind() else {
+                return false;
+            };
+            if inner != target || self.types.borrowed(check.expr_ty(next)) {
+                return false;
+            }
+            if owner.did().is_local() {
+                return self.borrowed_input(next, field.hir_id) == Some(owner.did());
+            }
+            // Lend the complete external record directly to a resolved
+            // method. Mutable MIR lowering checks writes to the original
+            // place. Exclude borrowed arguments and escaping results here.
+            let Some(method) = check.type_dependent_def_id(next.hir_id) else {
+                return false;
+            };
+            let generics = check.node_args(next.hir_id);
+            return mode == hir::Mutability::Mut
+                && check.expr_ty(next).is_unit()
+                && !generics.has_non_region_param()
+                && target.is_freeze(tcx, self.env)
+                && self.types.snapshot_cloneable_data(target)
+                && !self.types.is_partial_view(target)
+                && args.iter().all(|arg| !self.types.borrowed(check.expr_ty_adjusted(arg)))
+                && matches!(ty::Instance::try_resolve(tcx, self.env, method, generics),
+                    Ok(Some(instance)) if !instance.def_id().is_local()
+                        && tcx.is_mir_available(instance.def_id()));
+        }
+        if !owner.did().is_local() {
+            return false;
         }
         let Some((_, hir::Node::Expr(borrow))) = parents.next() else {
             return false;
