@@ -1888,6 +1888,109 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Ok(true)
     }
 
+    // select_nth_unstable_by only promises a permutation partitioned around
+    // the selected index. A full stable sort is one valid refinement of that
+    // unspecified permutation when the comparator is read-only. Destructured
+    // mutable parts are symbolic disjoint windows over the sorted owner; the
+    // middle element is not representable as a separate Blood value yet, so
+    // it must be discarded.
+    fn mutable_select_nth_binding(
+        &mut self,
+        pat: &'tcx Pat<'tcx>,
+        init: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let E::MethodCall(_, receiver, [index, callback], _) = init.kind else {
+            return Ok(false);
+        };
+        let Some(id) = self.check.type_dependent_def_id(init.hir_id) else {
+            return Ok(false);
+        };
+        if !self.inherent_slice_method(id, &["select_nth_unstable_by"]) {
+            return Ok(false);
+        }
+        if self.check.expr_ty(index) != self.tcx.types.usize {
+            return Err("mutable select index".into());
+        }
+        let PatKind::Tuple([first, middle, last], dots) = pat.kind else {
+            return Err("mutable select tuple".into());
+        };
+        if dots.as_opt_usize().is_some() || !matches!(middle.kind, PatKind::Wild) {
+            return Err("mutable select tuple".into());
+        }
+        let mut keys = Vec::new();
+        for part in [first, last] {
+            match part.kind {
+                PatKind::Wild => keys.push(None),
+                PatKind::Binding(hir::BindingMode::NONE, key, _, None)
+                    if match self.check.instantiate(self.check.node_type(key)).kind() {
+                        ty::Ref(_, inner, hir::Mutability::Mut) => {
+                            matches!(inner.kind(), ty::Slice(_))
+                        }
+                        _ => false,
+                    } =>
+                {
+                    keys.push(Some(key));
+                }
+                _ => return Err("mutable select tuple binding".into()),
+            }
+        }
+        if !matches!(receiver.kind, E::Path(_)) {
+            return Err("computed mutable select owner".into());
+        }
+        if self.mutable_range_alias(receiver).is_some() {
+            return Err("mutable select owner".into());
+        }
+        let mut setup = Vec::new();
+        let Some(base) = self.exclusive_place(receiver, &mut setup)? else {
+            return Err("mutable select owner".into());
+        };
+        if !setup.is_empty() || self.contains_partial_slice(receiver) {
+            return Err("computed mutable select owner".into());
+        }
+        let window = MutableRangeAlias {
+            end: format!("{base}.len()"),
+            base,
+            start: "0u64".into(),
+        };
+        let len = window.length();
+        let MutableRangeAlias { base, start, end } = window;
+        let n = init.hir_id.local_id.as_u32();
+        let mid = self.unique_local(format!("baSelectMid{n}"));
+        lines.push(format!("let {mid}: u64 = {}", self.expr(index)?));
+        lines.push(format!("assert {mid} < {len}"));
+        if !self.transparent_select_comparator(callback) {
+            return Err("select comparator".into());
+        }
+        lines.push(self.sort_by(init, receiver, callback, false)?);
+        let split = if start == "0u64" {
+            mid.clone()
+        } else {
+            format!("({start} + {mid})")
+        };
+        if let Some(key) = keys[0] {
+            self.mutable_range_aliases.insert(
+                key,
+                MutableRangeAlias {
+                    base: base.clone(),
+                    start: start.clone(),
+                    end: split.clone(),
+                },
+            );
+        }
+        if let Some(key) = keys[1] {
+            self.mutable_range_aliases.insert(
+                key,
+                MutableRangeAlias {
+                    base,
+                    start: format!("({split} + 1u64)"),
+                    end,
+                },
+            );
+        }
+        Ok(true)
+    }
+
     // let (chunks, _) = slice.as_chunks::<N>(). Shared scalars cannot change
     // while the chunks are borrowed, so a grouped copy reads the same values.
     fn byte_chunks(
@@ -9225,6 +9328,12 @@ let {pair} = {value}[{at}].clone()
                     if let Some(init) = local.init
                         && local.els.is_none()
                         && self.mutable_split_at_binding(local.pat, init, &mut lines)?
+                    {
+                        continue;
+                    }
+                    if let Some(init) = local.init
+                        && local.els.is_none()
+                        && self.mutable_select_nth_binding(local.pat, init, &mut lines)?
                     {
                         continue;
                     }

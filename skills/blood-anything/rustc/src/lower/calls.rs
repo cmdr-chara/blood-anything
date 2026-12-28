@@ -4,6 +4,7 @@ use crate::program::strip_trivial_hir;
 use hir::def::DefKind;
 use rustc_middle::ty::TypeVisitableExt;
 use rustc_span::sym;
+use hir::intravisit::Visitor;
 
 struct MutableArrayConversion<'tcx> {
     base: &'tcx Expr<'tcx>,
@@ -9715,6 +9716,129 @@ impl<'tcx> Lower<'_, 'tcx> {
         captured.is_freeze(self.tcx, env) && !self.has_interior_borrow(captured)
     }
 
+    // A selection is refined to a stable ordering. That is only valid when
+    // the comparator cannot make the number or order of comparisons visible:
+    // captures are read-only, and the body is limited to transparent reads,
+    // primitive comparisons and pure primitive inherent operations.
+    pub(super) fn transparent_select_comparator(&self, callback: &'tcx Expr<'tcx>) -> bool {
+        let callback = match callback.kind {
+            E::Path(ref path)
+                if let Res::Local(key) = self.check.qpath_res(path, callback.hir_id)
+                    && let Some(&local) = self.local_closures.get(&key) =>
+            {
+                local
+            }
+            _ => callback,
+        };
+        let E::Closure(closure) = callback.kind else {
+            return false;
+        };
+        if !self
+            .tcx
+            .closure_captures(closure.def_id)
+            .iter()
+            .all(|c| self.read_only_sort_capture(c))
+        {
+            return false;
+        }
+        fn primitive(ty: Ty<'_>) -> bool {
+            let ty = ty.peel_refs();
+            ty.is_bool() || ty.is_char() || ty.is_numeric()
+        }
+        struct Scan<'a, 'b, 'tcx> {
+            tcx: TyCtxt<'tcx>,
+            check: &'b TypeckResults<'tcx>,
+            env: ty::TypingEnv<'tcx>,
+            valid: &'a mut bool,
+        }
+        impl<'a, 'tcx> Visitor<'tcx> for Scan<'a, '_, 'tcx> {
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                if let E::Path(ref path) = expr.kind
+                    && let Res::Def(DefKind::Static { .. }, key) =
+                        self.check.qpath_res(path, expr.hir_id)
+                {
+                    let static_ty = self.tcx.type_of(key).instantiate_identity();
+                    if self.tcx.is_mutable_static(key)
+                        || static_ty
+                            .skip_normalization()
+                            .walk()
+                            .filter_map(|part| part.as_type())
+                            .any(|part| !part.is_freeze(self.tcx, self.env))
+                    {
+                        *self.valid = false;
+                    }
+                }
+                match expr.kind {
+                    E::Assign(..) | E::AssignOp(..) | E::InlineAsm(_) => *self.valid = false,
+                    E::Unary(..) | E::Binary(..) if self.check.is_method_call(expr) => {
+                        *self.valid = false;
+                    }
+                    E::Index(base, _, _) => {
+                        let owner = self.check.expr_ty(base).peel_refs();
+                        let standard = owner.is_slice()
+                            || owner.is_array()
+                            || owner.ty_adt_def().is_some_and(|def| {
+                                self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                            });
+                        if !standard {
+                            *self.valid = false;
+                        }
+                    }
+                    E::MethodCall(segment, receiver, _, _) => {
+                        let Some(id) = self.check.type_dependent_def_id(expr.hir_id) else {
+                            *self.valid = false;
+                            intravisit::walk_expr(self, expr);
+                            return;
+                        };
+                        let owner = self.check.expr_ty(receiver).peel_refs();
+                        let primitive_cmp = segment.ident.as_str() == "cmp"
+                            && primitive(owner)
+                            && self.tcx.trait_of_assoc(id).is_some_and(|tr| {
+                                self.tcx.is_diagnostic_item(sym::Ord, tr)
+                            });
+                        let primitive_inherent = primitive(owner)
+                            && self.tcx.trait_of_assoc(id).is_none()
+                            && matches!(self.tcx.crate_name(id.krate).as_str(), "core" | "std");
+                        if !(primitive_cmp || primitive_inherent) {
+                            *self.valid = false;
+                        }
+                    }
+                    E::Call(fun, _) => {
+                        let primitive_static = match self.check.expr_ty(fun).kind() {
+                            ty::FnDef(id, _) => {
+                                self.tcx.trait_of_assoc(*id).is_none()
+                                    && matches!(self.tcx.crate_name(id.krate).as_str(), "core" | "std")
+                                    && self.tcx.impl_of_assoc(*id).is_some_and(|imp| {
+                                        primitive(self.tcx.type_of(imp).instantiate_identity().skip_normalization())
+                                    })
+                            }
+                            _ => false,
+                        };
+                        if !primitive_static {
+                            *self.valid = false;
+                        }
+                    }
+                    E::Struct(..) => {
+                        if matches!(self.check.expr_ty(expr).kind(), ty::Adt(def, _) if self.tcx.adt_destructor(def.did()).is_some()) {
+                            *self.valid = false;
+                        }
+                    }
+                    _ => {}
+                }
+                intravisit::walk_expr(self, expr);
+            }
+        }
+        let mut valid = true;
+        let mut scan = Scan {
+            tcx: self.tcx,
+            check: &self.check,
+            env: ty::TypingEnv::post_analysis(self.tcx, self.id),
+            valid: &mut valid,
+        };
+        scan.visit_expr(self.tcx.hir_body(closure.body).value);
+        valid
+    }
+
     // Sort a permutation of precomputed keys, then apply it in place.
     fn sort_by_key(
         &mut self,
@@ -9879,7 +10003,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(format!("sort_by(|baLeft: {ty}, baRight: {ty}| -> std.Ordering {{ {cmp} }})"))
     }
 
-    fn sort_by(
+    pub(super) fn sort_by(
         &mut self,
         e: &'tcx Expr<'tcx>,
         receiver: &'tcx Expr<'tcx>,
@@ -15974,6 +16098,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             if self.handwritten_clone(element) {
                 return Err("clone of a type with a handwritten Clone impl".into());
             }
+            if slice_copy
+                && let Some(alias) = self.mutable_range_alias(receiver)
+                && matches!(receiver.kind, E::Path(_))
+            {
+                return Ok(format!(
+                    "{}[{}..{}].to_vec()",
+                    alias.base, alias.start, alias.end
+                ));
+            }
             let source = match receiver.kind {
                 E::Index(base, index, _) if self.range_full(index) => {
                     self.partial_slice(base, index)?
@@ -16196,6 +16329,31 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && let Some(view) = self.mutable_subslice_view(receiver, &mut lines)?
             {
                 lines.push(format!("{view}.{sort}"));
+                lines.push("()".into());
+                return Ok(block(&lines));
+            }
+            if let Some(alias) = self.mutable_range_alias(receiver)
+                && matches!(receiver.kind, E::Path(_))
+            {
+                // A symbolic mutable window is already a checked division of
+                // its owner. Sorting a copy and writing it back elementwise
+                // preserves the window without materializing the slice.
+                let suffix = e.hir_id.local_id.as_u32();
+                let tmp = self.unique_local(format!("baSortTmp{suffix}"));
+                let at = self.unique_local(format!("baSortAt{suffix}"));
+                if self.handwritten_clone(elem) {
+                    return Err("sort of a type with a handwritten Clone impl".into());
+                }
+                let MutableRangeAlias { base, start, end } = alias;
+                lines.push(format!(
+                    "let {tmp}: Vec<{}> = {base}[{start}..{end}].to_vec()",
+                    self.ty(elem)?
+                ));
+                lines.push(format!("{tmp}.{sort}"));
+                lines.push(format!("let {at}: u64 = 0"));
+                lines.push(format!(
+                    "while {at} < {tmp}.len() {{ {base}[{start} + {at}] = {tmp}[{at}].clone(); {at} = {at} + 1 }}"
+                ));
                 lines.push("()".into());
                 return Ok(block(&lines));
             }
