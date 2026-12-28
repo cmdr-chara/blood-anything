@@ -53,6 +53,15 @@ enum MirShape<'tcx> {
         dereferenceable: bool,
     },
     ScalarConst(u128),
+    // Provenance of a slice length through the references and tuples that
+    // rustc expands for `assert_eq!`. The local is the shared slice parameter
+    // or temporary whose metadata produced this scalar.
+    SliceLen { source: mir::Local },
+    // Symbolic compiler layout constants used only inside raw-pointer
+    // validity proofs. They are not numeric Blood values; any observable use
+    // is rejected as an address-like unrepresentable shape.
+    AlignConst(Ty<'tcx>),
+    AlignMask(Ty<'tcx>),
     // Inclusive unsigned integer bounds proven from bitwise operations.
     // This is only machine-local reasoning metadata; rendering still uses text.
     ScalarRange { min: u128, max: u128 },
@@ -305,6 +314,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 min: *min,
                 max: *max,
             },
+            MirShape::SliceLen { source } => MirShape::SliceLen { source: *source },
             _ => MirShape::Plain,
         }
     }
@@ -495,12 +505,25 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
 
     fn shape_has_address(shape: &MirShape<'tcx>) -> bool {
         match shape {
-            MirShape::BoxAddress { .. } | MirShape::SliceAddress { .. } | MirShape::MutSliceAddress { .. } => true,
+            MirShape::BoxAddress { .. }
+            | MirShape::SliceAddress { .. }
+            | MirShape::MutSliceAddress { .. }
+            | MirShape::AlignConst(_)
+            | MirShape::AlignMask(_) => true,
             MirShape::Tuple(fields) => fields.iter().any(|field| Self::shape_has_address(&field.shape)),
             MirShape::Adt { fields, .. } => {
                 fields.iter().any(|field| Self::shape_has_address(&field.shape))
             }
             MirShape::FormatArgument(value) => Self::shape_has_address(&value.shape),
+            _ => false,
+        }
+    }
+
+    fn shape_has_layout_constant(shape: &MirShape<'tcx>) -> bool {
+        match shape {
+            MirShape::AlignConst(_) | MirShape::AlignMask(_) => true,
+            MirShape::Tuple(fields) => fields.iter().any(|field| Self::shape_has_layout_constant(&field.shape)),
+            MirShape::Adt { fields, .. } => fields.iter().any(|field| Self::shape_has_layout_constant(&field.shape)),
             _ => false,
         }
     }
@@ -608,6 +631,31 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         }
     }
 
+    // The only generic alignment constants mirrored symbolically are those
+    // inside a shared-slice-to-transparent-wrapper conversion body. Outside
+    // that shape there is no Blood representation for a type-dependent
+    // alignment, so const evaluation remains conservative.
+    fn transparent_slice_conversion_body(&self, wrapper: Ty<'tcx>) -> bool {
+        if self.body.arg_count != 1 {
+            return false;
+        }
+        let input = self.instantiate_ty(self.body.local_decls[mir::Local::from_usize(1)].ty);
+        let output = self.instantiate_ty(self.body.return_ty());
+        let (ty::Ref(_, input_inner, hir::Mutability::Not), ty::Ref(_, output_inner, hir::Mutability::Not)) =
+            (input.kind(), output.kind())
+        else {
+            return false;
+        };
+        if *output_inner != wrapper {
+            return false;
+        }
+        let ty::Slice(element) = input_inner.kind() else {
+            return false;
+        };
+        super::transparent::transparent_array(self.tcx(), wrapper)
+            .is_some_and(|layout| layout.element == *element)
+    }
+
     fn eval_constant(
         &mut self,
         constant: &mir::ConstOperand<'tcx>,
@@ -619,6 +667,16 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         if let mir::Const::Unevaluated(unevaluated, _) = konst {
             if let Ok(value) = tcx.const_eval_resolve(env, unevaluated, constant.span) {
                 return self.const_value(value, ty);
+            }
+            if tcx.is_lang_item(unevaluated.def, LangItem::AlignOf)
+                && let Some(wrapper) = unevaluated.args.iter().find_map(|arg| arg.as_type())
+                && self.transparent_slice_conversion_body(wrapper)
+            {
+                return Ok(MirValue {
+                    text: "()".into(),
+                    ty,
+                    shape: MirShape::AlignConst(wrapper),
+                });
             }
             return self.constant_operation(unevaluated.def, unevaluated.args, ty);
         }
@@ -735,7 +793,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 .map_err(|_| "mir promoted length bytes")?;
             let bits = self.lower.decode(bytes);
             let constant = self.scalar_const_value(*inner, bits)?;
-            return Ok(self.value(constant.text, ty));
+            return Ok(MirValue {
+                text: constant.text,
+                ty,
+                shape: constant.shape,
+            });
         }
         if wide_int(ty) {
             let bits = value
@@ -1402,8 +1464,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     | MirShape::FormattedText
                     | MirShape::FormatArgumentsText => Err("mir format projection".into()),
                     MirShape::DynConcrete { .. } => Err("mir trait object projection".into()),
+                    MirShape::AlignConst(_) | MirShape::AlignMask(_) => {
+                        Err("mir layout constant projection".into())
+                    }
                     MirShape::ScalarConst(_)
                     | MirShape::ScalarRange { .. }
+                    | MirShape::SliceLen { .. }
                     | MirShape::EnumTag { .. }
                     | MirShape::Diverging
                     | MirShape::Plain
@@ -1772,6 +1838,37 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 let (left_operand, right_operand) = &**operands;
                 let left = self.eval_operand(left_operand, env)?;
                 let right = self.eval_operand(right_operand, env)?;
+                if matches!(op, mir::BinOp::Sub)
+                    && let MirShape::AlignConst(wrapper) = left.shape
+                    && Self::scalar_const(&right.shape) == Some(1)
+                {
+                    return Ok(MirValue {
+                        text: "()".into(),
+                        ty: dest_ty,
+                        shape: MirShape::AlignMask(wrapper),
+                    });
+                }
+                if matches!(op, mir::BinOp::BitAnd) {
+                    for (address, mask) in [(&left, &right), (&right, &left)] {
+                        if let MirShape::SliceAddress { element, .. } = address.shape
+                            && let MirShape::AlignMask(wrapper) = mask.shape
+                            && let Some(layout) = super::transparent::transparent_array(self.tcx(), wrapper)
+                            && layout.element == element
+                        {
+                            return self.scalar_const_value(dest_ty, 0);
+                        }
+                    }
+                }
+                if Self::shape_has_address(&left.shape) || Self::shape_has_address(&right.shape) {
+                    // The only representable address arithmetic is the alignment
+                    // and null proof below; symbolic layout constants cannot
+                    // become integers.
+                    if matches!(left.shape, MirShape::AlignConst(_) | MirShape::AlignMask(_))
+                        || matches!(right.shape, MirShape::AlignConst(_) | MirShape::AlignMask(_))
+                    {
+                        return Err("mir observable layout constant".into());
+                    }
+                }
                 let left_address = Self::address_alignment(&left.shape);
                 let right_address = Self::address_alignment(&right.shape);
                 if left_address.is_some() || right_address.is_some() {
@@ -2031,6 +2128,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             mir::Rvalue::UnaryOp(mir::UnOp::PtrMetadata, operand) => {
                 // Slice/str metadata is exactly the length in Blood. For a
                 // proven subrange it is the range width, not the backing length.
+                let length_source = operand.place().and_then(|place| place.as_local());
                 let operand = self.eval_operand(operand, env)?;
                 if let MirShape::MutSliceAddress { start, end, .. } = &operand.shape {
                     return Ok(MirValue {
@@ -2045,7 +2143,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 return Ok(MirValue {
                     text: format!("{}.len()", operand.text),
                     ty: self.tcx().types.usize,
-                    shape: MirShape::Plain,
+                    shape: length_source
+                        .map(|source| MirShape::SliceLen { source })
+                        .unwrap_or(MirShape::Plain),
                 });
             }
             mir::Rvalue::UnaryOp(op, operand) => {
@@ -2227,10 +2327,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         })
                     }
                     mir::CastKind::PtrToPtr
-                        if let MirShape::SliceAddress { element, .. } = operand.shape
-                            && matches!(operand.ty.kind(), ty::RawPtr(src, hir::Mutability::Not) if *src == element)
+                        if let MirShape::SliceAddress { .. } = operand.shape
+                            && matches!(operand.ty.kind(), ty::RawPtr(_, hir::Mutability::Not))
                             && matches!(target.kind(), ty::RawPtr(_, hir::Mutability::Not)) =>
                     {
+                        // The shape is provenance for the original shared
+                        // element storage, not a proof that the current raw
+                        // pointee type is that element. Dereference re-checks
+                        // the final wrapper layout before copying it.
                         Ok(MirValue { ty: target, ..operand })
                     }
                     mir::CastKind::Transmute
@@ -3175,6 +3279,47 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         result
     }
 
+    // Recognize the boolean equality rustc expands for `assert_eq!(len, N)`.
+    // The scalar value itself is evaluated normally; this helper only keeps
+    // the slice-length provenance and the compared width so the successful
+    // branch can refine the slice shape.
+    fn slice_len_equality(
+        &mut self,
+        discr: &mir::Operand<'tcx>,
+        env: &HashMap<mir::Local, MirValue<'tcx>>,
+    ) -> Option<(mir::Local, u64)> {
+        let local = discr.place()?.as_local()?;
+        if self.body.local_decls[local].ty != self.tcx().types.bool || self.assignments(local) != 1 {
+            return None;
+        }
+        for data in self.body.basic_blocks.iter() {
+            for statement in &data.statements {
+                let mir::StatementKind::Assign(assign) = &statement.kind else {
+                    continue;
+                };
+                if assign.0.as_local() != Some(local) {
+                    continue;
+                }
+                let mir::Rvalue::BinaryOp(mir::BinOp::Eq, operands) = &assign.1 else {
+                    return None;
+                };
+                let (left_operand, right_operand) = &**operands;
+                let left = self.eval_operand(left_operand, env).ok()?;
+                let right = self.eval_operand(right_operand, env).ok()?;
+                for (length, width) in [(&left, &right), (&right, &left)] {
+                    if let MirShape::SliceLen { source } = length.shape
+                        && self.assignments(source) <= 1
+                        && let Some(bits) = Self::scalar_const(&width.shape)
+                    {
+                        return u64::try_from(bits).ok().map(|width| (source, width));
+                    }
+                }
+                return None;
+            }
+        }
+        None
+    }
+
     fn switch_expression(
         &mut self,
         discr: &mir::Operand<'tcx>,
@@ -3184,6 +3329,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         path: &mut HashSet<mir::BasicBlock>,
     ) -> Result<MirValue<'tcx>, String> {
         let length_of = self.slice_length_source(discr);
+        let length_equality = self.slice_len_equality(discr, env);
         let discr = self.eval_operand(discr, env)?;
         if self.fmt_tail
             && let Some(tag) = Self::scalar_const(&discr.shape)
@@ -3215,9 +3361,31 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             {
                 slice.shape = MirShape::FixedSlice(width);
             }
-            let else_env = env.clone();
+            let mut else_env = env.clone();
+            if let Some((source, width)) = length_equality {
+                let true_target = targets.target_for_value(1);
+                let branch_env = if true_target == target {
+                    &mut then_env
+                } else if true_target == otherwise {
+                    &mut else_env
+                } else {
+                    // A duplicated target is refined below through whichever
+                    // clone reaches it; no runtime behavior depends on the name.
+                    &mut else_env
+                };
+                if let Some(slice) = branch_env.get_mut(&source)
+                    && matches!(slice.shape, MirShape::Plain)
+                {
+                    slice.shape = MirShape::FixedSlice(width);
+                }
+            }
             let then = self.eval_block(target, then_env, gas, path)?;
             let otherwise = self.eval_block(otherwise, else_env, gas, path)?;
+            if Self::shape_has_layout_constant(&then.shape)
+                || Self::shape_has_layout_constant(&otherwise.shape)
+            {
+                return Err("mir layout constant branch".into());
+            }
             let shape = if self.fmt_tail {
                 match (&then.shape, &otherwise.shape) {
                     (MirShape::FormattedText, MirShape::FormattedText) => MirShape::FormattedText,
@@ -3310,6 +3478,11 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                 expr = Some(arm);
                 continue;
             };
+            if Self::shape_has_layout_constant(&arm.shape)
+                || Self::shape_has_layout_constant(&previous.shape)
+            {
+                return Err("mir layout constant branch".into());
+            }
             let shape = if self.fmt_tail {
                 match (&arm.shape, &previous.shape) {
                     (MirShape::FormattedText, MirShape::FormattedText) => MirShape::FormattedText,
@@ -3465,6 +3638,39 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         body.basic_blocks
             .indices()
             .any(|block| state.get(&block).copied().unwrap_or(0) == 0 && visit(body, block, &mut state))
+    }
+
+    // Prove the optional formatting payload of a primitive assertion is
+    // statically `None` in the current block. Cross-block dataflow remains
+    // conservative; this only recognizes the compiler-expanded assertion
+    // shape where `Option::<fmt::Arguments>::None` is materialized immediately
+    // before the diverging panic call.
+    fn local_option_none(&self, place: mir::Place<'tcx>, block: mir::BasicBlock) -> bool {
+        if !place.projection.is_empty() {
+            return false;
+        }
+        let ty = self.instantiate(self.body.local_decls[place.local].ty);
+        if !ty.ty_adt_def().is_some_and(|def| self.tcx().is_lang_item(def.did(), LangItem::Option)) {
+            return false;
+        }
+        for statement in self.body.basic_blocks[block].statements.iter().rev() {
+            let mir::StatementKind::Assign(assign) = &statement.kind else {
+                continue;
+            };
+            if assign.0.local != place.local {
+                continue;
+            }
+            if !assign.0.projection.is_empty() {
+                return false;
+            }
+            return matches!(
+                &assign.1,
+                mir::Rvalue::Aggregate(kind, operands)
+                    if operands.is_empty()
+                        && matches!(&**kind, mir::AggregateKind::Adt(_, variant, ..) if variant.as_usize() == 0)
+            );
+        }
+        false
     }
 
     fn terminal_panic_entry(&self, id: DefId, args: ty::GenericArgsRef<'tcx>) -> bool {
@@ -3755,12 +3961,40 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             mir::TerminatorKind::Assert {
                 cond,
                 expected,
+                msg,
                 target,
                 ..
             } => {
                 // Every MIR assert is a potential panic, even when the value
                 // is discarded later. Preserve that effect in nested calls.
                 self.has_bounds_check = true;
+                // A transparent array wrapper has exactly the alignment of its
+                // element. When rustc proves that a slice element pointer is
+                // reinterpreted as that wrapper, the compiler-inserted
+                // alignment validity check is therefore tautological for every
+                // defined execution. This matters for generic elements whose
+                // numeric alignment cannot be const-evaluated in the caller.
+                let mut transparent_alignment_proof = false;
+                if let mir::AssertMessage::MisalignedPointerDereference { required, found } = msg.as_ref()
+                    && *expected
+                    && let mir::Operand::Constant(required_const) = required
+                {
+                    let required_konst: mir::Const<'tcx> = self.instantiate(required_const.const_);
+                    if let mir::Const::Unevaluated(unevaluated, _) = required_konst
+                        && self.tcx().is_lang_item(unevaluated.def, LangItem::AlignOf)
+                        && let Some(wrapper) = unevaluated.args.iter().find_map(|arg| arg.as_type())
+                        && let Some(layout) = super::transparent::transparent_array(self.tcx(), wrapper)
+                        && let Ok(found_value) = self.eval_operand(found, &env)
+                        && let MirShape::SliceAddress { element, .. } = found_value.shape
+                    {
+                        transparent_alignment_proof = layout.element == element;
+                    }
+                }
+                if transparent_alignment_proof {
+                    let next = self.eval_block(*target, env, gas, path);
+                    path.remove(&start);
+                    return next;
+                }
                 let cond = match self.eval_operand(cond, &env) {
                     Ok(cond) => cond,
                     Err(error) => {
@@ -3808,8 +4042,16 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     let length_assertion = !id.is_local()
                         && self.tcx().def_path_str(id) == "core::panicking::assert_failed"
                         && nested_args.types().eq([self.tcx().types.usize; 2])
-                        && matches!(args.as_ref(), [_, _, _, message]
-                            if matches!(message.node, mir::Operand::Constant(_)));
+                        && match args.as_ref() {
+                            [_, _, _, message] if matches!(message.node, mir::Operand::Constant(_)) => true,
+                            [_, _, _, message] => match &message.node {
+                                mir::Operand::Move(place) | mir::Operand::Copy(place) => {
+                                    self.local_option_none(*place, start)
+                                }
+                                _ => false,
+                            },
+                            _ => false,
+                        };
                     if !length_assertion && !self.terminal_panic_entry(id, nested_args) {
                         return Err("mir diverging dependency call".into());
                     }
@@ -4027,17 +4269,23 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     && let MirShape::FixedSlice(width) = input.shape
                     && self.lower.inherent_slice_method(id, &["as_ptr"])
                     && let ty::Slice(element) = *input.ty.peel_refs().kind()
-                    && element.is_primitive()
-                    && !wide_int(element)
                     && !element.is_str()
+                    && self.tcx().type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(self.tcx(), self.lower.id),
+                        element,
+                    )
                     && matches!(self.local_ty(destination.local).kind(),
                         ty::RawPtr(inner, hir::Mutability::Not) if *inner == element)
                 {
-                    let layout = self
+                    // Alignment is only a conservative fact for address folding.
+                    // A generic element still has alignment at least one; the
+                    // transparent dereference proof itself uses repr equality,
+                    // not a numeric layout fact.
+                    let align = self
                         .tcx()
                         .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(element))
-                        .map_err(|_| "mir slice element layout")?;
-                    let align = layout.align.abi.bytes();
+                        .map(|layout| layout.align.abi.bytes())
+                        .unwrap_or(1);
                     MirValue {
                         ty: self.local_ty(destination.local),
                         text: input.text.clone(),
@@ -5811,6 +6059,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             _ => return_ty,
         };
 
+        if env
+            .get(&mir::RETURN_PLACE)
+            .is_some_and(|value| Self::shape_has_layout_constant(&value.shape))
+        {
+            return Err("machine observable layout constant".into());
+        }
         let mutable_reference_return = matches!(
             return_ty.kind(),
             ty::Ref(_, _, hir::Mutability::Mut)
