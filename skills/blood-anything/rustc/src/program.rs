@@ -2850,8 +2850,23 @@ fn loan_projection<'tcx>(
     key: Key<'tcx>,
     sig: ty::FnSig<'tcx>,
 ) -> Option<LoanProjection<'tcx>> {
+    loan_projection_depth(tcx, types, key, sig, 0)
+}
+
+// The forwarding probe recurses into the callee's own projection, which
+// may itself be a forward: the depth cap keeps cyclic forwards finite.
+fn loan_projection_depth<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    key: Key<'tcx>,
+    sig: ty::FnSig<'tcx>,
+    depth: usize,
+) -> Option<LoanProjection<'tcx>> {
+    if depth > 4 {
+        return None;
+    }
     loan_projection_core(tcx, types, key, sig)
-        .or_else(|| loan_forward_projection(tcx, types, key, sig))
+        .or_else(|| loan_forward_projection(tcx, types, key, sig, depth))
         .or_else(|| loan_insert_variant_projection(tcx, types, key, sig))
 }
 
@@ -3142,6 +3157,7 @@ fn loan_forward_projection<'tcx>(
     types: &Types<'tcx>,
     key: Key<'tcx>,
     _sig: ty::FnSig<'tcx>,
+    depth: usize,
 ) -> Option<LoanProjection<'tcx>> {
     if !key.id.is_local() {
         return None;
@@ -3213,7 +3229,8 @@ fn loan_forward_projection<'tcx>(
     if !callee.is_local() || tcx.hir_maybe_body_owned_by(callee.expect_local()).is_none() {
         return None;
     }
-    let projection = loan_projection_core(tcx, types, callee_key, callee_sig)?;
+    let projection = loan_projection_depth(tcx, types, callee_key, callee_sig, depth + 1);
+    let projection = projection?;
     // The forwarder must hand back exactly what the callee produces: a
     // different output type would mean the body adapts the loan, which the
     // transparent forward cannot represent.
@@ -3303,6 +3320,9 @@ fn loan_forward_projection<'tcx>(
         }
         LoanProjectionKind::EnumVariantKeyed(variant, key_id, param, field) => {
             LoanProjectionKind::EnumVariantKeyed(variant, key_id, positions.get(param).copied().flatten()?, field)
+        }
+        LoanProjectionKind::EnumVariantKeyedInsert(variant, key_id, param, field, default_id) => {
+            LoanProjectionKind::EnumVariantKeyedInsert(variant, key_id, positions.get(param).copied().flatten()?, field, default_id)
         }
         _ => return None,
     };
