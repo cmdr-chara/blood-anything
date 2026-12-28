@@ -10986,6 +10986,29 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .all(|f| types.owned_text(self.check.expr_ty_adjusted(f)))
     }
 
+    // Follow only a single, unconditional constructor expression. A return
+    // in an argument or a break to a labelled block could otherwise replace
+    // the final value with a different variant carrying a destructor.
+    fn inert_constructor_result(&self, key: Key<'tcx>, depth: u32) -> bool {
+        let Some(local) = key.id.as_local() else {
+            return false;
+        };
+        if !self.program.functions.contains_key(&key) || depth >= 8 {
+            return false;
+        }
+        let body = self.tcx.hir_body_owned_by(local).value;
+        let E::Block(block, None) = body.kind else {
+            return false;
+        };
+        let Some(tail) = block.expr else { return false };
+        if !block.stmts.is_empty()
+            || result_exits(body).iter().any(|&id| id != body.hir_id && id != tail.hir_id)
+        {
+            return false;
+        }
+        Lower::new(self.program, key).drop_inert_expr(tail, depth + 1)
+    }
+
     // Dropping an eagerly evaluated ok_or error in the Some arm must be
     // unobservable. A freshly constructed value is inert when its actual
     // leaves are scalar or statically empty, even if its type parameters
@@ -11003,13 +11026,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         while let E::DropTemps(inner) | E::Use(inner, _) = value.kind {
             value = inner;
         }
-        if let E::Block(block, _) = value.kind
+        if let E::Block(block, None) = value.kind
             && let Some(tail) = block.expr
         {
             value = tail;
         }
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        if let Some((payload, _)) = self.opaque_error_conversion(value) {
+            return !self.program.types.has_observable_drop(self.check.expr_ty(payload), env);
+        }
         match value.kind {
             E::Lit(_) => true,
+            E::Path(_) if depth > 0 && !self.program.types.borrowed(ty)
+                && !self.program.types.has_observable_drop(ty, env) => true,
             E::Path(ref path) => {
                 let Some(id) = self.check.qpath_res(path, value.hir_id).opt_def_id() else {
                     return false;
@@ -11019,10 +11048,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && matches!(self.check.expr_ty(value).kind(), ty::Adt(def, _)
                         if self.tcx.is_lang_item(def.did(), crate::LangItem::Option))
             }
+            E::MethodCall(_, receiver, [], _)
+                if self.check.type_dependent_def_id(value.hir_id)
+                    .and_then(|id| self.tcx.trait_of_assoc(id))
+                    .is_some_and(|tr| self.tcx.is_diagnostic_item(sym::Into, tr)) =>
+            {
+                let source = self.check.expr_ty_adjusted(receiver);
+                local_from_key(self.tcx, source, self.check.expr_ty(value))
+                    .is_some_and(|key| self.inert_constructor_result(key, depth))
+            }
             E::Call(callee, fields) => {
-                let ty::FnDef(id, _) = *self.check.expr_ty(callee).kind() else {
+                let ty::FnDef(id, args) = *self.check.expr_ty(callee).kind() else {
                     return false;
                 };
+                if id.is_local() && matches!(self.tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn)
+                    && self.tcx.trait_of_assoc(id).is_none()
+                {
+                    return self.specialization_key(id, args.skip_binder())
+                        .is_ok_and(|key| self.inert_constructor_result(key, depth));
+                }
                 if !matches!(self.tcx.def_kind(id), DefKind::Ctor(..)) {
                     return false;
                 }
@@ -12339,10 +12383,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    // The conversion `?` inserts before propagating a mismatched error:
-    // exactly one From impl must convert the source error type into the
-    // target. Only local, effect-free implementations can run; anything else
-    // stays an implicit conversion TODO.
     /// The unique local `From` conversion from `source` to `target`, when one
     /// exists and translates cleanly. Shared by the `?` conversion path and
     /// the witness-operation error bridge.
@@ -12364,48 +12404,50 @@ pub(super) fn scan_error_conversion<'tcx>(
     source: Ty<'tcx>,
     target: Ty<'tcx>,
 ) -> Option<(Key<'tcx>, String)> {
-    {
-        let from = tcx.get_diagnostic_item(sym::From)?;
-        let mut matches = Vec::new();
-        for imp in tcx.all_impls(from) {
-            let tref = tcx
-                .impl_trait_ref(imp)
-                .instantiate_identity()
-                .skip_normalization();
-            if tref.has_non_region_param() {
-                continue;
-            }
-            let pair: Vec<_> = tref.args.types().collect();
-            if pair.len() == 2
-                && tcx.erase_and_anonymize_regions(pair[0])
-                    == tcx.erase_and_anonymize_regions(target)
-                && tcx.erase_and_anonymize_regions(pair[1])
-                    == tcx.erase_and_anonymize_regions(source)
-            {
-                matches.push(imp);
-            }
+    let key = local_from_key(tcx, source, target)?;
+    let function = program.functions.get(&key)?;
+    (function.effects.fails.is_empty() && function.effects.needs.is_empty())
+        .then(|| (key, function.name.clone()))
+}
+
+// Share the exact From selection between Into emission and the proof
+// that an eager error can be discarded after a successful lookup.
+fn local_from_key<'tcx>(
+    tcx: ty::TyCtxt<'tcx>,
+    source: Ty<'tcx>,
+    target: Ty<'tcx>,
+) -> Option<Key<'tcx>> {
+    let from = tcx.get_diagnostic_item(sym::From)?;
+    let mut matches = Vec::new();
+    for imp in tcx.all_impls(from) {
+        let tref = tcx
+            .impl_trait_ref(imp)
+            .instantiate_identity()
+            .skip_normalization();
+        if tref.has_non_region_param() {
+            continue;
         }
-        let [imp] = matches[..] else {
-            return None;
-        };
-        let method = tcx
-            .associated_items(imp)
-            .in_definition_order()
-            .find(|item| item.name().as_str() == "from")?;
-        if !method.def_id.is_local() {
-            return None;
+        let pair: Vec<_> = tref.args.types().collect();
+        if pair.len() == 2
+            && tcx.erase_and_anonymize_regions(pair[0])
+                == tcx.erase_and_anonymize_regions(target)
+            && tcx.erase_and_anonymize_regions(pair[1])
+                == tcx.erase_and_anonymize_regions(source)
+        {
+            matches.push(imp);
         }
-        let key = Key::original(method.def_id);
-        let clean = program
-            .functions
-            .get(&key)
-            .filter(|function| {
-                function.effects.fails.is_empty() && function.effects.needs.is_empty()
-            })
-            .map(|function| function.name.clone());
-        let name = clean?;
-        Some((key, name))
     }
+    let [imp] = matches[..] else {
+        return None;
+    };
+    let method = tcx
+        .associated_items(imp)
+        .in_definition_order()
+        .find(|item| item.name().as_str() == "from")?;
+    if !method.def_id.is_local() {
+        return None;
+    }
+    Some(Key::original(method.def_id))
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
@@ -15570,50 +15612,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .trait_of_assoc(id)
                 .is_some_and(|tr| tcx.is_diagnostic_item(sym::Into, tr))
         {
-            let source = tcx.erase_and_anonymize_regions(self.check.expr_ty_adjusted(receiver));
-            let target_ty = tcx.erase_and_anonymize_regions(self.check.expr_ty(e));
-            if let Some(from_tr) = tcx.get_diagnostic_item(sym::From) {
-                let mut matches = Vec::new();
-                for imp in tcx.all_impls(from_tr) {
-                    let tref = tcx
-                        .impl_trait_ref(imp)
-                        .instantiate_identity()
-                        .skip_normalization();
-                    let pair = tref.args.types().collect::<Vec<_>>();
-                    if tref.has_non_region_param() || pair.len() != 2 {
-                        continue;
-                    }
-                    if tcx.erase_and_anonymize_regions(pair[0]) == target_ty
-                        && tcx.erase_and_anonymize_regions(pair[1]) == source
-                    {
-                        matches.push(imp);
-                    }
-                }
-                if matches.len() == 1 {
-                    if let Some(method) = tcx
-                        .associated_items(matches[0])
-                        .in_definition_order()
-                        .find(|item| item.name().as_str() == "from")
-                    {
-                        if method.def_id.is_local()
-                            && self
-                                .program
-                                .functions
-                                .contains_key(&Key::original(method.def_id))
-                        {
-                            let fname = self.program.functions[&Key::original(method.def_id)]
-                                .name
-                                .clone();
-                            let recv = self.expr(receiver)?;
-                            self.calls.push(crate::program::Call {
-                                target: Key::original(method.def_id),
-                                handles_error: false,
-                                origins: vec![None],
-                            });
-                            return Ok(format!("{fname}({recv})"));
-                        }
-                    }
-                }
+            let source = self.check.expr_ty_adjusted(receiver);
+            if let Some(target) = local_from_key(tcx, source, self.check.expr_ty(e))
+                && let Some(function) = self.program.functions.get(&target)
+            {
+                let fname = function.name.clone();
+                let recv = self.expr(receiver)?;
+                self.calls.push(crate::program::Call {
+                    target,
+                    handles_error: false,
+                    origins: vec![None],
+                });
+                return Ok(format!("{fname}({recv})"));
             }
         }
         // Clone::clone on representable data. A handwritten local impl is

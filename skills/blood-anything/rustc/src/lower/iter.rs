@@ -8177,7 +8177,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                         || peeled_key.is_char();
                     let copy_param = matches!(peeled_key.kind(), ty::Param(_))
                         && self.plain_copy_data(peeled_key);
-                    if !primitive && !copy_param {
+                    let tuple = matches!(key_ty.kind(), ty::Tuple(_))
+                        && super::tuple_orderable(key_ty);
+                    if !primitive && !copy_param && !tuple {
                         return Err("iterator key".into());
                     }
                     let best_key = self.unique_local(format!("baBestKey{n}"));

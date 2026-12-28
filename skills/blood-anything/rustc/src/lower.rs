@@ -602,6 +602,16 @@ fn block(lines: &[String]) -> String {
     format!("{{\n    {}\n}}", lines.join("\n").replace('\n', "\n    "))
 }
 
+// Blood orders tuples lexicographically like Rust for these scalar
+// representations. Wide integers use pairs of limbs instead.
+fn tuple_orderable(ty: Ty<'_>) -> bool {
+    if ty.is_unit() || ty.is_bool() || (ty.is_numeric() && !wide_int(ty)) {
+        return true;
+    }
+    matches!(ty.kind(), ty::Tuple(fields)
+        if !fields.is_empty() && fields.iter().all(|field| tuple_orderable(field)))
+}
+
 fn plain_name(value: &str) -> bool {
     value.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
         && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -13454,18 +13464,6 @@ let {pair} = {value}[{at}].clone()
                     && !both_textual
                     && !ordered
                 {
-                    // Blood orders tuples lexicographically with the same
-                    // primitive partial ordering as Rust. Admit only tuples
-                    // whose elements have the same representation in both
-                    // languages; in particular wide integers are pairs of
-                    // limbs here, not single ordered integers.
-                    fn tuple_orderable(ty: ty::Ty<'_>) -> bool {
-                        if ty.is_unit() || ty.is_bool() || (ty.is_numeric() && !wide_int(ty)) {
-                            return true;
-                        }
-                        matches!(ty.kind(), ty::Tuple(fields)
-                            if !fields.is_empty() && fields.iter().all(|field| tuple_orderable(field)))
-                    }
                     let tuple_left = left.peel_refs();
                     if matches!(op.node.as_str(), "<" | "<=" | ">" | ">=")
                         && tuple_left == right.peel_refs()

@@ -656,6 +656,52 @@ test "generic move-only ok_or_else" {
         self.assertEqual(native_data["executed"], 1)
         self.assertEqual(native_data["passed"], 1)
 
+    def test_eager_error_constructor_and_cached_tuple_key(self):
+        source = self.root / "eager.rs"
+        source.write_text("""
+use std::io;
+enum Failure { Io(io::Error), Invalid(u32) }
+struct Code(u32);
+fn invalid(code: u32) -> Failure { Failure::Invalid(code) }
+impl From<Code> for Failure {
+    fn from(value: Code) -> Self { invalid(value.0) }
+}
+fn select(values: Vec<u32>, count: &mut u32) -> Result<u32, Failure> {
+    values.into_iter().rev().max_by_key(|v| (*v % 3, *v % 2))
+        .ok_or(Code({ *count += 1; *count }).into())
+}
+pub fn probe(n: u32) -> u32 {
+    let values = if n == 0 { vec![] } else { vec![n, 5, 11, 2] };
+    let mut count = 40;
+    let value = match select(values, &mut count) {
+        Ok(v) => v,
+        Err(e) => match e { Failure::Invalid(v) => v, _ => 0 },
+    };
+    value ^ count
+}
+fn passthrough(e: io::Error) -> Failure { Failure::Io(e) }
+fn escape(e: io::Error, flag: bool) -> Failure {
+    Failure::Invalid(if flag { return Failure::Io(e) } else { 0 })
+}
+fn labelled(e: io::Error, flag: bool) -> Failure {
+    'out: { if flag { break 'out Failure::Io(e); } Failure::Invalid(0) }
+}
+fn opaque(o: Option<u32>, e: io::Error) -> Result<u32, Failure> {
+    o.ok_or(passthrough(e))
+}
+fn early(o: Option<u32>, e: io::Error, flag: bool) -> Result<u32, Failure> {
+    o.ok_or(escape(e, flag))
+}
+fn jump(o: Option<u32>, e: io::Error, flag: bool) -> Result<u32, Failure> {
+    o.ok_or(labelled(e, flag))
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        for name in ["opaque", "early", "jump"]:
+            self.assertEqual(items[name]["todo"], "non-cloneable or borrowed ok_or", name)
+        self.assertIsNone(items["select"]["todo"])
+        self.assertIn("probe", report["verified_symbols"])
+
     def test_reject_opaque_errors_and_mutable_payloads(self):
         source = self.root / "invalid_io.rs"
         source.write_text("""
