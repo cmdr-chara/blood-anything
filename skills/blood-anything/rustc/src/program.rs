@@ -7574,6 +7574,11 @@ fn affine_params_single_use(tcx: TyCtxt<'_>, id: DefId) -> bool {
     // because nothing on this path has forced the optimized body yet.
     use rustc_middle::mir;
     let mir_steal = tcx.mir_drops_elaborated_and_const_checked(local);
+    if mir_steal.is_stolen() {
+        // The optimized body has consumed the query and rewrites moves of
+        // type parameters as copies, so no transfer proof is possible.
+        return false;
+    }
     let mir_body = &*mir_steal.borrow();
     if mir_body.arg_count != sig.inputs().len() {
         return false;

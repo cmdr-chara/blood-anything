@@ -794,6 +794,23 @@ fn trait_has_impl_collision(tcx: TyCtxt<'_>, tr: DefId) -> bool {
 // competing or overriding impl for the covered types, so each call selects
 // the provided body. Anything else — no impl, several impls, a concrete or
 // partially concrete implementor — leaves the dispatch genuinely open.
+// A trait whose only implementation in the whole crate graph is a single
+// blanket over a bare type parameter can never have a concrete witness
+// impl: every covered type dispatches through the blanket. The only blood
+// witness possible is forwarding to the monomorphic instances of the
+// default bodies, which requires the concrete dispatch chain to exist.
+pub fn unique_blanket_trait(tcx: TyCtxt<'_>, tr: DefId) -> bool {
+    let mut impls = tcx.all_impls(tr);
+    let Some(imp) = impls.next() else {
+        return false;
+    };
+    if impls.next().is_some() {
+        return false;
+    }
+    let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+    matches!(self_ty.kind(), ty::Param(_))
+}
+
 pub fn unique_blanket_dispatch(tcx: TyCtxt<'_>, tr: DefId, method: DefId) -> bool {
     let mut impls = tcx.all_impls(tr);
     let Some(imp) = impls.next() else {
