@@ -57,6 +57,10 @@ enum MirShape<'tcx> {
     // rustc expands for `assert_eq!`. The local is the shared slice parameter
     // or temporary whose metadata produced this scalar.
     SliceLen { source: mir::Local },
+    // Evidence captured when a boolean equality was evaluated: one operand
+    // was the length of a stable shared slice and the other this width. The
+    // boolean text remains the runtime comparison; this is only branchproof metadata.
+    SliceLenEq { source: mir::Local, width: u64 },
     // Symbolic compiler layout constants used only inside raw-pointer
     // validity proofs. They are not numeric Blood values; any observable use
     // is rejected as an address-like unrepresentable shape.
@@ -525,6 +529,54 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             MirShape::Tuple(fields) => fields.iter().any(|field| Self::shape_has_layout_constant(&field.shape)),
             MirShape::Adt { fields, .. } => fields.iter().any(|field| Self::shape_has_layout_constant(&field.shape)),
             _ => false,
+        }
+    }
+
+    // Length provenance refers to MIR locals of the body that produced it.
+    // Erase that proof metadata at an inline boundary while keeping the value:
+    // the caller may still use the scalar or aggregate, just never the proof.
+    fn strip_slice_len_provenance(shape: &MirShape<'tcx>) -> MirShape<'tcx> {
+        match shape {
+            MirShape::SliceLen { .. } | MirShape::SliceLenEq { .. } => MirShape::Plain,
+            MirShape::Tuple(fields) => MirShape::Tuple(
+                fields
+                    .iter()
+                    .map(|field| MirValue {
+                        shape: Self::strip_slice_len_provenance(&field.shape),
+                        ..field.clone()
+                    })
+                    .collect(),
+            ),
+            MirShape::Adt { variant, fields } => MirShape::Adt {
+                variant: *variant,
+                fields: fields
+                    .iter()
+                    .map(|field| MirValue {
+                        shape: Self::strip_slice_len_provenance(&field.shape),
+                        ..field.clone()
+                    })
+                    .collect(),
+            },
+            MirShape::FormatArgument(value) => MirShape::FormatArgument(Box::new(MirValue {
+                shape: Self::strip_slice_len_provenance(&value.shape),
+                ..(**value).clone()
+            })),
+            MirShape::FormatArgumentDebug(value) => MirShape::FormatArgumentDebug(Box::new(MirValue {
+                shape: Self::strip_slice_len_provenance(&value.shape),
+                ..(**value).clone()
+            })),
+            MirShape::Closure(id, args, captures) => MirShape::Closure(
+                *id,
+                *args,
+                captures
+                    .iter()
+                    .map(|capture| MirValue {
+                        shape: Self::strip_slice_len_provenance(&capture.shape),
+                        ..capture.clone()
+                    })
+                    .collect(),
+            ),
+            _ => shape.clone(),
         }
     }
 
@@ -1470,6 +1522,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     MirShape::ScalarConst(_)
                     | MirShape::ScalarRange { .. }
                     | MirShape::SliceLen { .. }
+                    | MirShape::SliceLenEq { .. }
                     | MirShape::EnumTag { .. }
                     | MirShape::Diverging
                     | MirShape::Plain
@@ -1838,6 +1891,22 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 let (left_operand, right_operand) = &**operands;
                 let left = self.eval_operand(left_operand, env)?;
                 let right = self.eval_operand(right_operand, env)?;
+                let slice_len_eq = if matches!(op, mir::BinOp::Eq) {
+                    [(&left, &right), (&right, &left)]
+                        .into_iter()
+                        .find_map(|(length, width)| {
+                            if let MirShape::SliceLen { source } = length.shape
+                                && self.shared_slice_source_local(source).is_some()
+                                && let Some(bits) = Self::scalar_const(&width.shape)
+                            {
+                                u64::try_from(bits).ok().map(|width| (source, width))
+                            } else {
+                                None
+                            }
+                        })
+                } else {
+                    None
+                };
                 if matches!(op, mir::BinOp::Sub)
                     && let MirShape::AlignConst(wrapper) = left.shape
                     && Self::scalar_const(&right.shape) == Some(1)
@@ -2122,13 +2191,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 let mut result = self.value(format!("({} {operator} {rhs})", left.text), dest_ty);
                 if let Some((min, max)) = bitand_range {
                     result.shape = MirShape::ScalarRange { min, max };
+                } else if let Some((source, width)) = slice_len_eq {
+                    result.shape = MirShape::SliceLenEq { source, width };
                 }
                 Ok(result)
             }
             mir::Rvalue::UnaryOp(mir::UnOp::PtrMetadata, operand) => {
                 // Slice/str metadata is exactly the length in Blood. For a
                 // proven subrange it is the range width, not the backing length.
-                let length_source = operand.place().and_then(|place| place.as_local());
+                let length_source = operand
+                    .place()
+                    .and_then(|place| place.as_local())
+                    .and_then(|local| self.shared_slice_source_local(local));
                 let operand = self.eval_operand(operand, env)?;
                 if let MirShape::MutSliceAddress { start, end, .. } = &operand.shape {
                     return Ok(MirValue {
@@ -3238,8 +3312,104 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         )))
     }
 
-    // Follow the discriminant back to metadata of a single-assignment
-    // slice. A different binding or a later overwrite proves no length.
+    // Resolve a shared-slice local through the immutable reborrows and copies
+    // rustc inserts around inherent slice calls. The returned local is stable
+    // for the whole body: exactly one whole write, with parameters counting as
+    // their single initial write. Unknown constructions still prove the local
+    // itself stable; reborrow/copy links are followed only when they are exact.
+    fn shared_slice_source_local(&self, start: mir::Local) -> Option<mir::Local> {
+        let mut current = start;
+        for _ in 0..16 {
+            if self.assignments(current) != 1 || !crate::types::shared_slice(self.local_ty(current)) {
+                return None;
+            }
+            if current.as_usize() != 0 && current.as_usize() <= self.body.arg_count {
+                return Some(current);
+            }
+            let mut assignment = None;
+            for data in self.body.basic_blocks.iter() {
+                for statement in &data.statements {
+                    let mir::StatementKind::Assign(assign) = &statement.kind else {
+                        continue;
+                    };
+                    if assign.0.as_local() == Some(current) {
+                        assignment = Some(&assign.1);
+                        break;
+                    }
+                    if assignment.is_some() {
+                        break;
+                    }
+                }
+                if assignment.is_some() {
+                    break;
+                }
+            }
+            let next = match assignment {
+                Some(mir::Rvalue::Use(mir::Operand::Copy(place) | mir::Operand::Move(place), _))
+                    if place.projection.is_empty() =>
+                {
+                    Some(place.local)
+                }
+                Some(mir::Rvalue::Ref(_, mir::BorrowKind::Shared, place))
+                    if place.projection.as_slice() == [mir::PlaceElem::Deref] =>
+                {
+                    Some(place.local)
+                }
+                _ => None,
+            };
+            match next {
+                Some(next) if next != current => current = next,
+                _ => return Some(current),
+            }
+        }
+        None
+    }
+
+    fn operand_shared_slice_source(&self, operand: &mir::Operand<'tcx>) -> Option<mir::Local> {
+        let place = operand.place()?;
+        if !place.projection.is_empty() {
+            return None;
+        }
+        self.shared_slice_source_local(place.as_local()?)
+    }
+
+    // Validate that a boolean switch operand is the single Eq assignment in
+    // this body. This deliberately does not evaluate the Eq operands again:
+    // the shape attached while evaluating that assignment is the evidence.
+    fn current_eq_assignment(&self, local: mir::Local) -> bool {
+        let mut current = local;
+        for _ in 0..16 {
+            if self.body.local_decls[current].ty != self.tcx().types.bool || self.assignments(current) != 1 {
+                return false;
+            }
+            let mut assignment = None;
+            for data in self.body.basic_blocks.iter() {
+                for statement in &data.statements {
+                    let mir::StatementKind::Assign(assign) = &statement.kind else {
+                        continue;
+                    };
+                    if assign.0.as_local() == Some(current) {
+                        assignment = Some(&assign.1);
+                        break;
+                    }
+                }
+                if assignment.is_some() {
+                    break;
+                }
+            }
+            match assignment {
+                Some(mir::Rvalue::BinaryOp(mir::BinOp::Eq, _)) => return true,
+                Some(mir::Rvalue::Use(mir::Operand::Copy(place) | mir::Operand::Move(place), _))
+                    if place.projection.is_empty() && place.local != current =>
+                {
+                    current = place.local;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn slice_length_source(&self, discr: &mir::Operand<'tcx>) -> Option<mir::Local> {
         let local = discr.place()?.as_local()?;
         if self.body.local_decls[local].ty != self.tcx().types.usize || self.assignments(local) != 1 {
@@ -3279,47 +3449,6 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         result
     }
 
-    // Recognize the boolean equality rustc expands for `assert_eq!(len, N)`.
-    // The scalar value itself is evaluated normally; this helper only keeps
-    // the slice-length provenance and the compared width so the successful
-    // branch can refine the slice shape.
-    fn slice_len_equality(
-        &mut self,
-        discr: &mir::Operand<'tcx>,
-        env: &HashMap<mir::Local, MirValue<'tcx>>,
-    ) -> Option<(mir::Local, u64)> {
-        let local = discr.place()?.as_local()?;
-        if self.body.local_decls[local].ty != self.tcx().types.bool || self.assignments(local) != 1 {
-            return None;
-        }
-        for data in self.body.basic_blocks.iter() {
-            for statement in &data.statements {
-                let mir::StatementKind::Assign(assign) = &statement.kind else {
-                    continue;
-                };
-                if assign.0.as_local() != Some(local) {
-                    continue;
-                }
-                let mir::Rvalue::BinaryOp(mir::BinOp::Eq, operands) = &assign.1 else {
-                    return None;
-                };
-                let (left_operand, right_operand) = &**operands;
-                let left = self.eval_operand(left_operand, env).ok()?;
-                let right = self.eval_operand(right_operand, env).ok()?;
-                for (length, width) in [(&left, &right), (&right, &left)] {
-                    if let MirShape::SliceLen { source } = length.shape
-                        && self.assignments(source) <= 1
-                        && let Some(bits) = Self::scalar_const(&width.shape)
-                    {
-                        return u64::try_from(bits).ok().map(|width| (source, width));
-                    }
-                }
-                return None;
-            }
-        }
-        None
-    }
-
     fn switch_expression(
         &mut self,
         discr: &mir::Operand<'tcx>,
@@ -3329,8 +3458,18 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         path: &mut HashSet<mir::BasicBlock>,
     ) -> Result<MirValue<'tcx>, String> {
         let length_of = self.slice_length_source(discr);
-        let length_equality = self.slice_len_equality(discr, env);
-        let discr = self.eval_operand(discr, env)?;
+        let discr_operand = discr;
+        let discr = self.eval_operand(discr_operand, env)?;
+        let length_equality = if let MirShape::SliceLenEq { source, width } = &discr.shape {
+            let stable_discr = discr_operand
+                .place()
+                .and_then(|place| place.as_local())
+                .is_some_and(|local| self.current_eq_assignment(local));
+            (stable_discr && self.shared_slice_source_local(*source).is_some())
+                .then_some((*source, *width))
+        } else {
+            None
+        };
         if self.fmt_tail
             && let Some(tag) = Self::scalar_const(&discr.shape)
         {
@@ -3362,18 +3501,19 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                 slice.shape = MirShape::FixedSlice(width);
             }
             let mut else_env = env.clone();
-            if let Some((source, width)) = length_equality {
-                let true_target = targets.target_for_value(1);
-                let branch_env = if true_target == target {
-                    &mut then_env
-                } else if true_target == otherwise {
-                    &mut else_env
+            if let Some((source, width)) = length_equality
+                && target != otherwise
+                && cases.len() == 1
+            {
+                let branch_env = if cases[0].0 == 1 {
+                    Some(&mut then_env)
+                } else if cases[0].0 == 0 {
+                    Some(&mut else_env)
                 } else {
-                    // A duplicated target is refined below through whichever
-                    // clone reaches it; no runtime behavior depends on the name.
-                    &mut else_env
+                    None
                 };
-                if let Some(slice) = branch_env.get_mut(&source)
+                if let Some(branch_env) = branch_env
+                    && let Some(slice) = branch_env.get_mut(&source)
                     && matches!(slice.shape, MirShape::Plain)
                 {
                     slice.shape = MirShape::FixedSlice(width);
@@ -3691,7 +3831,8 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         ]
         .iter()
         .any(|sym| self.tcx().is_diagnostic_item(*sym, id));
-        let lang_entry = self.tcx().is_lang_item(id, LangItem::PanicFmt)
+        let lang_entry = self.tcx().is_lang_item(id, LangItem::Panic)
+            || self.tcx().is_lang_item(id, LangItem::PanicFmt)
             || self.tcx().is_lang_item(id, LangItem::ConstPanicFmt);
         (panic_entry || lang_entry) && sig.output().is_never()
     }
@@ -4482,7 +4623,18 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                 ) || self.tcx().is_lang_item(id, LangItem::TryTraitBranch)
                     || self.tcx().is_lang_item(id, LangItem::TryTraitFromResidual))
                 {
-                    self.machine_call(id, nested_args, inputs, self.local_ty(destination.local))?
+                    let length_source = if self.tcx().item_name(id).as_str() == "len"
+                        && let [argument] = args.as_ref()
+                    {
+                        self.operand_shared_slice_source(&argument.node)
+                    } else {
+                        None
+                    };
+                    let mut value = self.machine_call(id, nested_args, inputs, self.local_ty(destination.local))?;
+                    if let Some(source) = length_source {
+                        value.shape = MirShape::SliceLen { source };
+                    }
+                    value
                 } else if let Some(value) = self.transparent_handle_deref(
                     id,
                     nested_args,
@@ -8850,6 +9002,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                 }
             };
+        let mut result = result;
+        result.shape = MirInline::strip_slice_len_provenance(&result.shape);
         if MirInline::shape_has_address(&result.shape)
             || MirInline::shape_has_erased_dyn(&result.shape)
         {
