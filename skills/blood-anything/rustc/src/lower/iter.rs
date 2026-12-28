@@ -1760,6 +1760,60 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some((format!("{place}[{index}]"), format!("{place}.len()"))))
     }
 
+    // A direct mutable slice iterator has no per-item iterator effects:
+    // it is exactly an ordered write-through scan of fixed positions. The
+    // reversed adapter is the same scan from the last position to the
+    // first. Keep symbolic split windows indexed into their owner instead
+    // of materializing either half.
+    fn mutable_slice_for_each(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        recv: &'tcx Expr<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        if !self.iterator_method(e, "for_each") {
+            return Ok(None);
+        }
+        let mut iter = recv;
+        let mut reversed = false;
+        if self.iterator_method(recv, "rev") {
+            let E::MethodCall(_, inner, [], _) = recv.kind else {
+                return Ok(None);
+            };
+            reversed = true;
+            iter = inner;
+        }
+        let E::MethodCall(_, place, [], _) = iter.kind else {
+            return Ok(None);
+        };
+        let Some(id) = self.check.type_dependent_def_id(iter.hir_id) else {
+            return Ok(None);
+        };
+        if !self.inherent_slice_method(id, &["iter_mut"]) {
+            return Ok(None);
+        }
+        let n = e.hir_id.local_id.as_u32();
+        let index = self.unique_local(format!("baMutIterIndex{n}"));
+        let mut setup = Vec::new();
+        let Ok(Some((access, len))) = self.mutable_iteration_place(place, &mut setup, &index) else {
+            // Autoderef can select slice::iter_mut for a custom image or
+            // buffer owner. The general iterator pipeline already covers
+            // those overloaded receivers, so leave them to it.
+            return Ok(None);
+        };
+        let body = self.iterator_callback(callback, &[&access], &mut setup)?;
+        if reversed {
+            setup.push(format!("let {index}: u64 = {len}"));
+            setup.push(format!(
+                "while {index} > 0 {}",
+                block(&[format!("{index} -= 1"), body])
+            ));
+        } else {
+            setup.push(format!("for {index} in 0..{len} {}", block(&[body])));
+        }
+        Ok(Some(block(&setup)))
+    }
+
     fn owned_array_input(&self, expr: &Expr<'tcx>) -> Option<usize> {
         self.owned_arrays.get(&self.expr_local(expr)?).copied()
     }
@@ -6047,6 +6101,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             setup.push(format!("let {len}: u64 = {source_place}.len() / {width}"));
             setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
             return Ok(block(&setup));
+        }
+        if let ("for_each", [callback]) = (name, args)
+            && let Some(value) = self.mutable_slice_for_each(e, recv, callback)?
+        {
+            return Ok(value);
         }
         if let ("find", [predicate]) = (name, args)
             && let Some(value) = self.reborrowed_enumerate_find(e, recv, predicate)?
