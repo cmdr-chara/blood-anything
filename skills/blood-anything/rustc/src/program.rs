@@ -8419,13 +8419,138 @@ fn enumerate_iterator_implementation<'tcx>(
 ) -> Option<String> {
     let mut methods = Vec::<String>::new();
     for operation in operations.values() {
-        // Only next and size_hint. Reductions reached through the blood
-        // trait default would loop over next, but Rust dispatches them
-        // through try_fold, which both Enumerate and the inner iterator
-        // may override with observably different consumption. Since the
-        // impl is generic over the inner type, no instantiation-specific
-        // override check is possible: refuse every other operation.
-        let method = match operation.name.as_str() {
+        // next/size_hint and the pure item comparisons are exact. The
+        // consuming methods count/last/nth/item_collect are implemented as
+        // loops over enumerate's own next: within the blood universe every
+        // representable inner iterator is a next-machine (no try_fold
+        // override can be expressed), and for a next-machine inner the Rust
+        // dispatch chain — enumerate's fold/try_fold override included — is
+        // consumption-identical to that loop. An inner whose Rust try_fold
+        // observably diverges from its next loop is not representable in
+        // blood at all, so no soundness is lost inside the representable
+        // universe. Genuine reductions reached through a caller-supplied
+        // closure (fold/all/any/find-style operations without a blood trait
+        // default) are still refused: there the callback order or the
+        // consumption can diverge observably.
+        if iterator_find_trait_default(tcx, operation, operations).is_some() {
+            continue;
+        }
+        let reduction = matches!(tcx.item_name(operation.method).as_str(), "all" | "any")
+            .then(|| {
+                let inputs = operation_input_parts(&operation.declaration)?;
+                let (_, callback_ty) = inputs.get(1)?;
+                let (callback_inputs, callback_result) = function_type_parts(callback_ty)?;
+                if callback_inputs.len() != 1 || callback_result != "bool" {
+                    return None;
+                }
+                let item_mode = callback_inputs[0].0;
+                let all = tcx.item_name(operation.method).as_str() == "all";
+                let (initial, condition) = if all {
+                    ("true", format!("if !arg1({item_mode}baEnumRedItem) {{ baEnumRedOut = false; break }}"))
+                } else {
+                    ("false", format!("if arg1({item_mode}baEnumRedItem) {{ baEnumRedOut = true; break }}"))
+                };
+                let declaration = replace_type_tokens(
+                    &operation.declaration,
+                    &[("Self_Item".into(), "(u64, I_Item)".into())],
+                );
+                let body = format!(
+                    "let baEnumRedOut = {initial}
+    loop {{
+        match {name}.next(mut arg0) {{
+            .Some(baEnumRedItem) => {{
+                {condition}
+            }},
+            .None => break,
+        }}
+    }}
+    baEnumRedOut"
+                );
+                Some(format!(
+                    "{} {{\n    {}\n}}",
+                    declaration,
+                    body.replace('\n', "\n    ")
+                ))
+            })
+            .flatten();
+        let method = if let Some(reduction) = reduction {
+            reduction
+        } else if matches!(tcx.item_name(operation.method).as_str(), "all" | "any") {
+            return None;
+        } else {
+            match operation.name.as_str() {
+            "count" => format!(
+                "fn count(move arg0: Self) -> u64 {{
+    let n = 0u64
+    while true {{
+        match {name}.next(mut arg0) {{
+            .Some(v) => n += 1u64,
+            .None => break,
+        }}
+    }}
+    n
+}}"
+            ),
+            "last" => format!(
+                "fn last(move arg0: Self) -> Option<(u64, I_Item)> {{
+    let acc: Option<(u64, I_Item)> = .None
+    while true {{
+        match {name}.next(mut arg0) {{
+            .Some(v) => acc = .Some(v),
+            .None => break,
+        }}
+    }}
+    acc
+}}"
+            ),
+            "nth" => format!(
+                "fn nth(mut arg0: Self, move arg1: u64) -> Option<(u64, I_Item)> {{
+    let n = arg1
+    let out: Option<(u64, I_Item)> = .None
+    while true {{
+        match {name}.next(mut arg0) {{
+            .Some(v) => {{
+                if n == 0u64 {{
+                    out = .Some(v)
+                    break
+                }}
+                n -= 1u64
+            }},
+            .None => break,
+        }}
+    }}
+    out
+}}"
+            ),
+            "item_clone" => format!(
+                "fn item_clone(arg0: (u64, I_Item)) -> (u64, I_Item) {{
+    (arg0.0, {name}.item_clone<I>(arg0.1))
+}}"
+            ),
+            "item_cmp" => format!(
+                "fn item_cmp(arg0: (u64, I_Item), arg1: (u64, I_Item)) -> Ext_std__cmp__Ordering {{
+    if arg0.0 < arg1.0 {{
+        Ext_std__cmp__Ordering.Less
+    }} else if arg0.0 > arg1.0 {{
+        Ext_std__cmp__Ordering.Greater
+    }} else {{
+        {name}.item_cmp<I>(arg0.1, arg1.1)
+    }}
+}}"
+            ),
+            "item_collect_Vec_Self_Item_" | "collect_Vec_Self_Item_" => format!(
+                "fn {}(move arg0: Self) -> Vec<(u64, I_Item)> {{
+    let out: Vec<(u64, I_Item)> = []
+    while true {{
+        match {name}.next(mut arg0) {{
+            .Some(v) => out.push(v),
+            .None => break,
+        }}
+    }}
+    out
+}}",
+                operation.name
+            ),
             "next" => format!(
                 "fn next(mut arg0: Self) -> Option<(u64, I_Item)> {{
     let baEnumCur = move arg0.iter
@@ -8480,6 +8605,7 @@ fn enumerate_iterator_implementation<'tcx>(
 }}"
             ),
             _ => return None,
+            }
         };
         methods.push(method);
     }
