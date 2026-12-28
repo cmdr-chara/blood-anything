@@ -471,7 +471,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         id: hir::def_id::DefId,
         name: &str,
     ) -> Result<Option<String>, String> {
-        if !args.is_empty() || !matches!(name, "next" | "next_back" | "size_hint" | "len") {
+        if !args.is_empty() {
+            return Ok(None);
+        }
+        let cursor_ty = self.check.expr_ty(receiver).peel_refs();
+        // IntoIter stores only the unconsumed elements. Its inherent as_slice
+        // borrows exactly that range, even after alternating next/next_back.
+        if name == "as_slice"
+            && let Some(item) = self.program.types.vec_into_iter_item(cursor_ty)
+            && self.tcx.trait_of_assoc(id).is_none()
+            && self.tcx.crate_name(id.krate).as_str() == "alloc"
+            && shared_ref_to(self.check.expr_ty(e), Ty::new_slice(self.tcx, item))
+            && self.expr_local(receiver).is_some()
+        {
+            return Ok(Some(format!("{}[..]", self.expr(receiver)?)));
+        }
+        if !matches!(name, "next" | "next_back" | "size_hint" | "len") {
             return Ok(None);
         }
         let Some(owner) = self.tcx.trait_of_assoc(id) else {
@@ -493,7 +508,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if !expected {
             return Ok(None);
         }
-        let cursor_ty = self.check.expr_ty(receiver).peel_refs();
         let (item, direct_vec) = if let Some(item) = self.program.types.sequence_cursor_item(cursor_ty) {
             (item, false)
         } else if let Some(item) = self.program.types.vec_into_iter_item(cursor_ty)

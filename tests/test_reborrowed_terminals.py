@@ -243,7 +243,7 @@ fn main() {
 """
 
 REAL_ORACLE = r"""
-use itertools::Itertools;
+use itertools::{Itertools, PeekingNext};
 
 #[derive(Clone, Copy)]
 struct Key(u64);
@@ -272,6 +272,13 @@ fn encode(result: Result<Key, itertools::AllEqualValueError<Key>>) -> u64 {
     }
 }
 fn main() {
+    let mut it = vec![4u32, 7].into_iter();
+    assert_eq!(it.peeking_next(|x| *x == 7), None);
+    assert_eq!(it.as_slice(), &[4, 7]);
+    assert_eq!(it.peeking_next(|x| *x == 4), Some(4));
+    assert_eq!(it.as_slice(), &[7]);
+    assert_eq!(it.peeking_next(|x| *x == 7), Some(7));
+    assert_eq!(it.peeking_next(|_| panic!("empty")), None);
     let mut forward_all = KeyStream { index: 0, end: 3, descending: false };
     let fa = forward_all.all_equal();
     let fa_next = forward_all.next().map(|k| k.0).unwrap_or(99);
@@ -297,7 +304,7 @@ pub struct Key { field0: u64 }
 @derive(Copy)
 pub struct KeyStream { index: u64, end: u64, descending: bool }
 
-fn key_step(mut arg0: KeyStream) -> Option<Key> {
+priv fn key_step(mut arg0: KeyStream) -> Option<Key> {
     if arg0.index >= arg0.end {
         Option<Key>.None
     } else {
@@ -472,7 +479,7 @@ test "direct reborrowed terminals keep default try_fold witnesses" {
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
 
     @unittest.skipUnless((CHECKOUT / "Cargo.toml").is_file(), "requires the pinned itertools checkout")
-    def test_itertools_all_equal_and_value_direct_generic(self):
+    def test_itertools_all_equal_and_peeking_next_direct_generic(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "oracle/src").mkdir(parents=True)
@@ -506,6 +513,21 @@ test "direct reborrowed terminals keep default try_fold witnesses" {
                 "namespace baport\n"
                 + REAL_WITNESS
                 + r'''
+priv fn is_four(x: u32) -> bool { x == 4u32 }
+priv fn is_seven(x: u32) -> bool { x == 7u32 }
+priv fn unexpected(x: u32) -> bool { assert false }
+
+test "peeking_next consumes only the accepted front element" {
+    let it = [4u32, 7u32].to_vec()
+    assert std__vec__IntoIter_T__peeking_next<u32>(mut it, is_seven) == Option<u32>.None
+    assert it.len() == 2 && it[0] == 4 && it[1] == 7
+    assert std__vec__IntoIter_T__peeking_next<u32>(mut it, is_four) == Option<u32>.Some(4u32)
+    assert it.len() == 1 && it[0] == 7
+    assert std__vec__IntoIter_T__peeking_next<u32>(mut it, is_seven) == Option<u32>.Some(7u32)
+    assert it.is_empty()
+    assert std__vec__IntoIter_T__peeking_next<u32>(mut it, unexpected) == Option<u32>.None
+}
+
 test "real itertools all_equal and all_equal_value" {
     assert all_equal<Key, KeyStream>(mut KeyStream { index: 0u64, end: 3u64, descending: false }) == true
     assert all_equal<Key, KeyStream>(mut KeyStream { index: 0u64, end: 3u64, descending: true }) == false
@@ -520,7 +542,7 @@ test "real itertools all_equal and all_equal_value" {
             )
             native, check = run_native_and_check(port, test)
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
+            self.assertIn("listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0", native.stdout)
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
 

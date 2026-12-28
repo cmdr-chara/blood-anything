@@ -59,6 +59,20 @@ pub fn owned_back(n: u32) -> u32 {
     first + last + it.len() as u32
 }
 
+pub fn front<T: Copy>(it: &std::vec::IntoIter<T>) -> Option<T> {
+    it.as_slice().first().copied()
+}
+
+pub fn remaining(n: u32) -> u32 {
+    let mut it = vec![n, n + 1, n + 2].into_iter();
+    let before = front(&it).unwrap();
+    it.next();
+    it.next_back();
+    let middle = front(&it).unwrap();
+    let last = it.next().unwrap();
+    before + middle + last + front(&it).unwrap_or(17)
+}
+
 pub fn shared(n: u32) -> u32 {
     let values = vec![n + 2, n + 4, n + 8];
     let mut seq = RefSeq::new(&values);
@@ -119,12 +133,13 @@ pub fn drop_slice(values: &[Dropper]) -> u32 {
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((port / "translation.json").read_text())
-            self.assertEqual(report["verified_samples"], 128)
+            self.assertEqual(report["verified_samples"], 160)
             items = {item["name"]: item for item in report["functions"]}
             for name in [
                 "OwnedSeq_T__new", "OwnedSeq_T__next_value", "OwnedSeq_T__hint",
                 "RefSeq__a__new", "RefSeq__a__next_value", "RefSeq__a__hint",
                 "owned", "owned_back", "shared", "shared_slice_into_iter", "generic_owned",
+                "front", "remaining",
             ]:
                 self.assertIsNone(items[name]["todo"], name)
             for name in ["manual_clone_slice", "cell_slice", "drop_slice"]:
@@ -132,6 +147,11 @@ pub fn drop_slice(values: &[Dropper]) -> u32 {
 
             (port / "generic_test.blood").write_text("""namespace baport
 test "direct generic sequence cursor" {
+    let cursor = [5u32, 8u32].to_vec()
+    assert front<u32>(cursor) == Option<u32>.Some(5u32)
+    assert front__u32(cursor) == Option<u32>.Some(5u32)
+    assert cursor.len() == 2
+    assert remaining(3u32) == 28u32
     assert generic_owned<Vec<u32>>([[1u32], [2u32, 3u32]], 0) == 14
     assert generic_owned<u32>([4u32, 5u32], 1) == 15
 }
