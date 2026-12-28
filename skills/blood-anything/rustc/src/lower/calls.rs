@@ -2130,6 +2130,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Adt(def, params) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
                 scalar(params.type_at(0))
             }
+            // An owned Vec cursor over scalars is as bounded as the Vec it
+            // wraps: the backing store cannot grow through instantiation.
+            _ if self
+                .program
+                .types
+                .vec_into_iter_item(t)
+                .is_some_and(scalar) =>
+            {
+                true
+            }
             // A dependency implementation of a projected bound may
             // itself be generic. Resolve that instance in rustc when its
             // arguments are all scalars rather than asking Blood for an
@@ -4124,7 +4134,34 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
         }
-        if key.args.is_none()
+        // Instances of a function whose generic signature never lowered
+        // were not pre-validated through the original key: the move gates
+        // must run for them even on the instance key.
+        let unvalidated_instance = key.args.is_some()
+            && self
+                .program
+                .functions
+                .get(&Key::original(key.id))
+                .is_some_and(|original| original.todo.is_some());
+        // A vec cursor passed into an unvalidated instance must still be a
+        // pure construction temporary: anything else observes storage that
+        // survives the call, which the erased machine cannot alias.
+        if unvalidated_instance {
+            for &arg in args {
+                let actual = self.check.expr_ty_adjusted(arg).peel_refs();
+                if self
+                    .program
+                    .types
+                    .vec_into_iter_item(actual)
+                    .is_some_and(|item| item.is_numeric() || item.is_bool())
+                    && !(matches!(arg.kind, E::Call(..) | E::MethodCall(..))
+                        && self.check.expr_ty_adjusted(arg) == actual)
+                {
+                    return Err("generic argument that moves".into());
+                }
+            }
+        }
+        if (key.args.is_none() || unvalidated_instance)
             && let Some(args) = instantiation
         {
             for &index in &function.copies {
@@ -4168,7 +4205,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 };
                 let actual =
                     param_substitution(input, whole_actual, param.index).unwrap_or(whole_actual);
-                if key.args.is_none()
+                if (key.args.is_none() || unvalidated_instance)
                     && function
                         .generics
                         .iter()
@@ -14283,19 +14320,67 @@ impl<'tcx> Lower<'_, 'tcx> {
             // enumerate() over a slice cursor stores the count beside the
             // snapshot, matching core's Enumerate machine state.
             let mut enumerated = false;
+            let mut vec_backed = false;
             let iter_call = if let E::MethodCall(segment, enum_recv, [], _) = iter_call.kind
                 && segment.ident.as_str() == "enumerate"
                 && self
                     .program
                     .types
                     .enumerate_inner(source_ty)
-                    .is_some_and(|inner| self.program.types.slice_iter_element(inner).is_some())
+                    .is_some_and(|inner| {
+                        self.program.types.slice_iter_element(inner).is_some()
+                            || self.program.types.vec_into_iter_item(inner).is_some()
+                    })
             {
                 enumerated = true;
+                vec_backed = self
+                    .program
+                    .types
+                    .enumerate_inner(source_ty)
+                    .is_some_and(|inner| self.program.types.vec_into_iter_item(inner).is_some());
                 enum_recv
             } else {
                 iter_call
             };
+            // A vec::IntoIter source is its backing Vec by representation:
+            // the constructor value is the owned remainder and pulls consume
+            // it in place from the front, exactly like core's cursor.
+            if vec_backed && enumerated {
+                let ty::Adt(_, scan_args) = scan_ty.kind() else {
+                    return Err("scan value".into());
+                };
+                if scan_args
+                    .type_at(0)
+                    .walk()
+                    .any(|part| {
+                        part.as_type().is_some_and(|part| {
+                            self.program
+                                .types
+                                .vec_into_iter_item(part)
+                                .is_some_and(|item| !(item.is_numeric() || item.is_bool()))
+                        })
+                    })
+                {
+                    return Err("scan vec element".into());
+                }
+                let code = format!("({}, 0u64)", self.expr(iter_call)?);
+                let mut out = format!("({code}, {}", self.expr(init)?);
+                if let ty::Closure(closure_did, _) = *scan_args.type_at(2).kind()
+                    && let Some(closure_local) = closure_did.as_local()
+                {
+                    for capture in self.tcx.closure_captures(closure_local).iter() {
+                        let key = capture.get_root_variable();
+                        let source = self
+                            .bindings
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_else(|| self.local_name(key));
+                        out.push_str(&format!(", {source}"));
+                    }
+                }
+                out.push(')');
+                return Ok(out);
+            }
             if let E::MethodCall(_, data, [], _) = iter_call.kind
                 && let Some(code) = self.slice_iter_snapshot(iter_call, data)?
             {

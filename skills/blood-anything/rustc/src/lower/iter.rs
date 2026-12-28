@@ -6062,7 +6062,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // update it performs is visible to the next pull either way. The closure
     // is resolved statically from the scan type, so no environment needs to
     // be stored in the representation.
-    fn scan_terminal(
+    pub(super) fn scan_terminal(
         &mut self,
         recv: &'tcx Expr<'tcx>,
         name: &str,
@@ -6077,7 +6077,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(method) = method else {
             return Ok(None);
         };
-        if !self.tcx.is_lang_item(method, crate::LangItem::IteratorNext) {
+    if !self.tcx.is_lang_item(method, crate::LangItem::IteratorNext) {
             return Ok(None);
         }
         let recv_ty = crate::types::reveal_local_iterators_deep(
@@ -6129,7 +6129,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             .types
             .enumerate_inner(source_ty)
             .filter(|inner| self.program.types.slice_iter_element(*inner).is_some());
-        if self.program.types.slice_iter_element(source_ty).is_none() && enumerated_inner.is_none() {
+        // Enumerate over a vec::IntoIter backing Vec is the owned machine
+        // pair (remaining Vec, count); scalar elements only, matching the
+        // construction gate.
+        let enumerated_vec = self
+            .program
+            .types
+            .enumerate_inner(source_ty)
+            .and_then(|inner| self.program.types.vec_into_iter_item(inner))
+            .filter(|item| item.is_numeric() || item.is_bool());
+        if self.program.types.slice_iter_element(source_ty).is_none()
+            && enumerated_inner.is_none()
+            && enumerated_vec.is_none()
+        {
             return Ok(None);
         }
         let n = recv.hir_id.local_id.as_u32();
@@ -6145,6 +6157,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             enumerated_inner
                 .and_then(|inner| self.program.types.slice_iter_element(inner))
         });
+        let element = element.or(enumerated_vec);
         let Some(element) = element else {
             return Ok(None);
         };
@@ -6159,7 +6172,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         let data = format!("{cursor_root}.0");
         let pulled = self.unique_local(format!("baScanPulled{n}"));
         let value = self.unique_local(format!("baScanElem{n}"));
-        if enumerated_inner.is_some() {
+        if enumerated_vec.is_some() {
+            // The backing Vec is consumed in place from the front, exactly
+            // like core's cursor advancing; the enumerate count advances
+            // only when the inner iterator produced an element.
+            let count = format!("{place}.0.1");
+            let vec = format!("{place}.0.0");
+            let pair = self.unique_local(format!("baScanPair{n}"));
+            let index = self.unique_local(format!("baScanIndex{n}"));
+            lines.push(format!(
+                "let {pulled}: Option<(u64, {item})> = if {vec}.len() == 0 {{ Option<(u64, {item})>.None }} else {{ let {index}: u64 = {count}
+    let {value}: {item} = match (try {vec}.remove(0)) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}
+    {count} += 1
+    let {pair}: (u64, {item}) = ({index}, {value})
+    Option<(u64, {item})>.Some({pair}) }}"
+            ));
+        } else if enumerated_inner.is_some() {
             // core's Enumerate yields (count, item) and advances the count
             // only when the inner iterator produced an element.
             let count = format!("{place}.0.1");
@@ -9370,6 +9398,59 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 body = block(&[body, format!("if {flag} {{ break }}")]);
             }
             setup.push(format!("for {binder} in {source} {body}"));
+            return Ok(block(&setup));
+        }
+        // A scan state machine consumed by a for loop is the desugared
+        // next-pull loop: bind the machine tuple once, then let scan_terminal
+        // decompose every pull statically. Exhaustion breaks without any
+        // closure work, exactly like core.
+        let scan_source_ty = crate::types::reveal_local_iterators_deep(
+            self.tcx,
+            self.check.expr_ty(source),
+            0,
+        );
+        if self.program.types.scan_parts(scan_source_ty).is_some()
+            && self.program.types.blood(scan_source_ty).is_ok()
+        {
+            let PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, iter_key, _, None) =
+                outer.pat.kind
+            else {
+                return Err("scan iterator binding".into());
+            };
+            let mut setup = Vec::new();
+            let machine = self.unique_local(format!("baScanFor{}", head.hir_id.local_id.as_u32()));
+            setup.push(format!(
+                "let {machine}: {} = {}",
+                self.ty(scan_source_ty)?,
+                self.expr(source)?
+            ));
+            self.bindings.insert(iter_key, machine.clone());
+            let pulled = self.unique_local(format!("baScanPulled{}", head.hir_id.local_id.as_u32()));
+            let value = self.unique_local(format!("baScanValue{}", head.hir_id.local_id.as_u32()));
+            let mut steps = Vec::new();
+            self.bind_pattern(field.pat, &value, &mut steps)?;
+            steps.push(self.loop_body(head.hir_id, false, some.body)?);
+            let body = block(&steps);
+            let some_arm = format!("{{ {body} }}");
+            // The desugared next is a plain UFCS call to Iterator::next,
+            // which never reaches the method-call terminals. Invoke the
+            // scan decomposition directly on its receiver.
+            let E::Call(next_fun, [next_recv]) = scrutinee.kind else {
+                return Err("scan for next".into());
+            };
+            let next_method = match self.check.expr_ty(next_fun).kind() {
+                ty::FnDef(id, _) => Some(*id),
+                _ => None,
+            };
+            let Some(pull) =
+                self.scan_terminal(next_recv, "next", &[], next_method)?
+            else {
+                return Err("scan for pull".into());
+            };
+            setup.push(format!(
+                "while true {{ let {pulled} = {pull}
+    match {pulled} {{ .Some({value}) => {some_arm}, .None => break }} }}"
+            ));
             return Ok(block(&setup));
         }
         let binder = self.unique_local(format!("baItem{}", head.hir_id.local_id.as_u32()));

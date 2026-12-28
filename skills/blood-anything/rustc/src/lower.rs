@@ -9974,7 +9974,23 @@ let {pair} = {value}[{at}].clone()
                                 // Construct its Chars at the immediately following use.
                                 let text = self.direct_chars_receiver(init)
                                     .is_some_and(|recv| self.expr_local(recv).is_some());
-                                adapter || text || self.parallel_slice_owner(init).is_some()
+                                // A scan whose machine is representable is
+                                // an owned value, not a lazy pipeline: the
+                                // constructor renders the machine tuple and
+                                // pulls re-inline the closure statically.
+                                let scan_value = name.as_str() == "scan"
+                                    && self
+                                        .program
+                                        .types
+                                        .scan_parts(crate::types::reveal_local_iterators_deep(
+                                            self.tcx,
+                                            self.check.expr_ty(init),
+                                            0,
+                                        ))
+                                        .is_some();
+                                (adapter && !scan_value)
+                                    || text
+                                    || self.parallel_slice_owner(init).is_some()
                             })
                         && match b.stmts.get(statement_index + 1).map(|next| next.kind) {
                             Some(StmtKind::Let(next)) => next.init,
