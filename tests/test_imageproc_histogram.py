@@ -65,6 +65,11 @@ class ImageprocHistogram(unittest.TestCase):
                 "slide_right",
                 "histogram",
                 "cumulative_histogram",
+                "percentile",
+                "otsu_level",
+                "kapur_level",
+                "match_histogram",
+                "match_histogram_mut",
                 "filter__bilateral__GaussianEuclideanColorDistance_color_distance",
             ]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
@@ -83,7 +88,8 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
 use imageproc::definitions::Image;
 use imageproc::image::{GenericImageView, Luma, Pixel};
 use imageproc::filter::bilateral::{ColorDistance, GaussianEuclideanColorDistance};
-use imageproc::stats::{cumulative_histogram, histogram};
+use imageproc::contrast::{kapur_level, match_histogram, match_histogram_mut, otsu_level};
+use imageproc::stats::{cumulative_histogram, histogram, percentile};
 use std::cmp::{max, min};
 
 ''' + hist_set + '\n' + windows + r'''
@@ -92,11 +98,44 @@ fn blood_bytes(image: &Image<Luma<u8>>) -> String {
     image.as_raw().iter().map(|value| format!("{value}u8")).collect::<Vec<_>>().join(", ")
 }
 
+fn contrast_case(index: usize, values: Vec<u8>, target: &Image<Luma<u8>>) {
+    let mut input = Image::<Luma<u8>>::from_raw(values.len() as u32, 1, values).unwrap();
+    println!("test \"grayscale statistics and matching {index}\" {{");
+    for (name, image) in [("input", &input), ("target", target)] {
+        println!(
+            "    let {name} = Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> {{ width: {}u32, height: {}u32, _phantom: (), color: Ext_image__metadata__cicp__CicpRgb {{ primaries: .SRgb, transfer: .Bt709, luminance: .Constant }}, data: [{}] }}",
+            image.width(), image.height(), blood_bytes(image)
+        );
+    }
+    println!("    assert otsu_level(input) == {}u8", otsu_level(&input));
+    println!("    provide {{ BaFfi }} {{ assert kapur_level(input) == {}u8 }}", kapur_level(&input));
+    for p in [0, 1, 25, 50, 75, 99, 100] {
+        println!("    assert percentile(input, {p}u8) == {}u8", percentile(&input, p));
+    }
+    let matched = match_histogram(&input, target);
+    println!("    let matched = match_histogram(input, target)");
+    println!("    assert matched.width == {}u32", matched.width());
+    println!("    assert matched.height == {}u32", matched.height());
+    println!("    assert matched.data == [{}]", blood_bytes(&matched));
+    println!("    assert input.data == [{}]", blood_bytes(&input));
+    match_histogram_mut(&mut input, target);
+    println!("    match_histogram_mut(mut input, target)");
+    println!("    assert input.data == [{}]", blood_bytes(&input));
+    println!("    assert target.data == [{}]", blood_bytes(target));
+    println!("}}");
+}
+
 fn main() {
     let image = Image::<Luma<u8>>::from_fn(4, 3, |x, y| {
         Luma([((x * 47 + y * 29 + x * y * 11 + 5) % 251) as u8])
     });
     println!("namespace baport");
+    for (index, values) in [
+        vec![0], vec![255; 5], vec![0, 255], vec![1, 2, 2, 2, 220, 221],
+        vec![3, 80, 20, 255, 0, 80, 20, 80], (0..=255).collect()
+    ].into_iter().enumerate() {
+        contrast_case(index, values, &image);
+    }
     println!("test \u{22}histset and channel histograms\u{22} {{");
     println!(
         "    let image: Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> = Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> {{ width: 4u32, height: 3u32, _phantom: (), color: Ext_image__metadata__cicp__CicpRgb {{ primaries: .SRgb, transfer: .Bt709, luminance: .Constant }}, data: [{}] }}",
@@ -105,6 +144,8 @@ fn main() {
 
     let hist = histogram(&image);
     println!("    let public_hist = histogram<Ext_image__Luma<u8>>(image)");
+    println!("    let concrete_hist = histogram__image__Luma_u8_(image)");
+    println!("    assert concrete_hist.channels == public_hist.channels");
     println!("    assert public_hist.channels.len() == {}", hist.channels.len());
     for value in 0..=255u8 {
         println!(
@@ -114,6 +155,8 @@ fn main() {
     }
     let cumulative = cumulative_histogram(&image);
     println!("    let public_cumulative = cumulative_histogram<Ext_image__Luma<u8>>(image)");
+    println!("    let concrete_cumulative = cumulative_histogram__image__Luma_u8_(image)");
+    println!("    assert concrete_cumulative.channels == public_cumulative.channels");
     for value in 0..=255u8 {
         println!(
             "    assert public_cumulative.channels[0][{}] == {}u32",
@@ -196,7 +239,7 @@ fn main() {
             output = native.stdout + native.stderr
             self.assertEqual(native.returncode, 0, output[-2500:])
             self.assertIn(
-                "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0",
+                "ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0",
                 output,
             )
 

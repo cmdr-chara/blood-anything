@@ -2153,7 +2153,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && self.program.types.is_copy(t)
                     && (projected_output.is_some_and(|output| {
                         output.walk().filter_map(|part| part.as_type()).any(projects_from_actual)
-                    }) || projected_conversion() || self.indexed_slice_owner(target, args, t))
+                    }) || projected_conversion() || self.indexed_slice_owner(target, args, t)
+                        || super::transparent::transparent_array(self.tcx, t)
+                            .is_some_and(|layout| scalar(layout.element)))
             }
             ty::Adt(def, params) if def.did().is_local() && !params.is_empty() => {
                 (params.iter().all(|p| p.as_type().is_some_and(scalar))
