@@ -613,6 +613,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Ok(())
             }
             PatKind::Wild => Ok(()),
+            PatKind::Slice(parts, None, []) => {
+                let ty::Array(element, len) = ty.peel_refs().kind() else {
+                    return Err("iterator array pattern type".into());
+                };
+                let Some(width) = crate::types::array_len(self.tcx, *len) else {
+                    return Err("iterator array pattern width".into());
+                };
+                if width as usize != parts.len() || !self.closed_copy(*element) {
+                    return Err("iterator array pattern payload".into());
+                }
+                for (position, part) in parts.iter().enumerate() {
+                    self.bind_pattern(part, &format!("{base}[{position}]"), locals)?;
+                }
+                Ok(())
+            }
             PatKind::Tuple(parts, dots) => {
                 let ty::Tuple(fields) = ty.peel_refs().kind() else {
                     return Err("iterator tuple pattern type".into());

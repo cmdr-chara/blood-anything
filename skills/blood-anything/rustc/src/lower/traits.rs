@@ -3116,7 +3116,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 let mapped = self.program.types.signature_type(input)?;
                 params.push(format!("move arg0: {mapped}"));
-                values.push(format!("move {payload}"));
+                let instantiated_sig = tcx.instantiate_bound_regions_with_erased(
+                    tcx.fn_sig(method).instantiate(tcx, site).skip_normalization(),
+                );
+                let input_ty = instantiated_sig.inputs()[0];
+                if matches!(input_ty.kind(), ty::Param(_))
+                    && self.tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                        input_ty,
+                    )
+                {
+                    let copy = self.tcx.lang_items().copy_trait().ok_or("Copy trait")?;
+                    self.propagated_refs
+                        .borrow_mut()
+                        .push(ty::TraitRef::new(self.tcx, copy, [input_ty]));
+                    let witness = crate::types::trait_name(self.tcx, copy);
+                    values.push(format!("move {witness}.copy_value({payload})"));
+                } else {
+                    values.push(format!("move {payload}"));
+                }
             }
         }
         if self.overwritten_argument(args) {
