@@ -3330,6 +3330,141 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // exact observable behavior. Only the shapes whose reconstruction is
     // static are rewritable: a `take` on a nested Option payload, or arms
     // whose pattern binds nothing.
+    // Constructor pattern whose payload parts are all plain bindings:
+    // the owned pattern text, the reconstruction using those bindings,
+    // and the binding HirIds for use scanning. Anything nested or
+    // wildcarded is out of the rewritable slice because the state could
+    // not be rebuilt.
+    fn move_out_use_pattern(
+        &mut self,
+        pat: &'tcx Pat<'tcx>,
+    ) -> Result<Option<(String, String, Vec<hir::HirId>)>, String> {
+        let miss = Ok(None);
+        let PatKind::TupleStruct(ref path, parts, _) = pat.kind else {
+            return miss;
+        };
+        if parts.is_empty() {
+            return miss;
+        }
+        let Some(variant) = self
+            .check
+            .qpath_res(path, pat.hir_id)
+            .opt_def_id()
+            .map(|id| ident(self.tcx.item_name(id)))
+        else {
+            return miss;
+        };
+        let mut names = Vec::new();
+        let mut ids = Vec::new();
+        for part in parts {
+            let PatKind::Binding(_, key, _, None) = part.kind else {
+                return miss;
+            };
+            names.push(self.local_name(key));
+            ids.push(key);
+        }
+        let inner = names.join(", ");
+        Ok(Some((
+            format!(".{variant}({inner})"),
+            format!(".{variant}({inner})"),
+            ids,
+        )))
+    }
+
+    // Does the expression reference any of the given local bindings?
+    fn expr_uses_bindings(&self, e: &'tcx Expr<'tcx>, bindings: &[hir::HirId]) -> bool {
+        struct Scan<'a, 'b> {
+            check: &'a Checked<'b>,
+            bindings: &'a [hir::HirId],
+            found: bool,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for Scan<'_, 'tcx> {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                if self.found {
+                    return;
+                }
+                if let E::Path(ref path) = e.kind
+                    && let Res::Local(id) = self.check.qpath_res(path, e.hir_id)
+                    && self.bindings.contains(&id)
+                {
+                    self.found = true;
+                    return;
+                }
+                intravisit::walk_expr(self, e);
+            }
+        }
+        let mut scan = Scan {
+            check: &self.check,
+            bindings,
+            found: false,
+        };
+        intravisit::Visitor::visit_expr(&mut scan, e);
+        scan.found
+    }
+
+    // Lower the body of a use-binding arm with the write-back of the
+    // reconstructed state placed exactly after the last binding use. The
+    // rewritable slice is the flatten shape: the uses are confined to the
+    // scrutinee of the tail match (or if), so the scrutinee becomes a
+    // block that evaluates it, writes the place back, and yields the
+    // value; everything after the write-back — direct writes, returns —
+    // then observes exactly the state Rust would produce.
+    fn move_out_use_body(
+        &mut self,
+        body: &'tcx Expr<'tcx>,
+        place: &str,
+        reconstruction: &str,
+        bindings: &[hir::HirId],
+    ) -> Result<Option<String>, String> {
+        let miss = Ok(None);
+        if !self.expr_uses_bindings(body, bindings) {
+            return miss;
+        }
+        match body.kind {
+            E::Block(hir_block, _) => {
+                // Leading statements are out of the slice: the flatten
+                // shape carries the whole machine in the tail.
+                if !hir_block.stmts.is_empty() {
+                    return miss;
+                }
+                let Some(tail) = hir_block.expr else {
+                    return miss;
+                };
+                self.move_out_use_body(tail, place, reconstruction, bindings)
+            }
+            E::Match(scrutinee, nested_arms, _) => {
+                if !self.expr_uses_bindings(scrutinee, bindings) {
+                    return miss;
+                }
+                for nested in nested_arms {
+                    if self.expr_uses_bindings(nested.body, bindings) {
+                        return miss;
+                    }
+                    if nested.guard.is_some() {
+                        return miss;
+                    }
+                }
+                let scrutinee_text = self.expr(scrutinee)?;
+                let serial = scrutinee.hir_id.local_id.as_u32();
+                let held = self.unique_local(format!("baMoUse{serial}"));
+                let wrapped = block(&[
+                    format!("let {held} = {scrutinee_text}"),
+                    format!("{place} = {reconstruction}"),
+                    held.clone(),
+                ]);
+                let mut arm_texts = Vec::new();
+                for nested in nested_arms {
+                    let pattern = self.pattern(nested.pat)?;
+                    let nested_body = self.expr(nested.body)?;
+                    arm_texts.push(format!("{pattern} => {nested_body},"));
+                }
+                let arms_text = block(&arm_texts);
+                Ok(Some(format!("match {wrapped} {arms_text}")))
+            }
+            _ => miss,
+        }
+    }
+
     fn move_out_match(
         &mut self,
         head: &'tcx Expr<'tcx>,
@@ -3345,14 +3480,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return miss;
         }
         // The trigger: at least one arm mutates through a payload binding
-        // (`binding.take()`), which no other lowering can represent.
+        // (`binding.take()`) or binds a constructor payload for use, which
+        // no other lowering can represent.
         let has_take = arms.iter().any(|arm| {
             matches!(arm.body.kind, E::MethodCall(segment, receiver, [], _)
                 if segment.ident.name.as_str() == "take"
                     && matches!(receiver.kind, E::Path(..))
                     && matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, _, hir::Mutability::Mut)))
         });
-        if !has_take {
+        let has_use_binding = arms.iter().any(|arm| self.pattern_binds(arm.pat));
+        if !has_take && !has_use_binding {
             return miss;
         }
         let scrutinee_place = match head.kind {
@@ -3398,10 +3535,24 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 lowered.push(format!("{pattern} => {body}"));
                 continue;
             }
-            // Other arms must bind nothing and carry no payload wildcards:
-            // the reconstruction is the constant form of the pattern, which
+            // Arms binding constructor payloads for use are rewritten
+            // with the write-back after the last binding use.
+            if self.pattern_binds(arm.pat) {
+                let Some((pattern, reconstruction, ids)) = self.move_out_use_pattern(arm.pat)?
+                else {
+                    return miss;
+                };
+                let Some(body) = self.move_out_use_body(arm.body, &place, &reconstruction, &ids)?
+                else {
+                    return miss;
+                };
+                lowered.push(format!("{pattern} => {body}"));
+                continue;
+            }
+            // Other arms must carry no payload wildcards: the
+            // reconstruction is the constant form of the pattern, which
             // doubles as the exact state value.
-            if self.pattern_binds(arm.pat) || self.pattern_has_payload_wildcard(arm.pat) {
+            if self.pattern_has_payload_wildcard(arm.pat) {
                 return miss;
             }
             let pattern = self.pattern(arm.pat)?;
