@@ -123,6 +123,72 @@ fn main() {
         )
         self.assertIn("listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0", native)
 
+    def test_owned_collection_preserves_distinct_equal_items(self):
+        source = """
+pub struct Token { pub key: u32, pub serial: u32 }
+impl PartialEq for Token {
+    fn eq(&self, other: &Self) -> bool { self.key == other.key }
+}
+impl Eq for Token {}
+impl PartialOrd for Token {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+}
+impl Ord for Token {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering { self.key.cmp(&other.key) }
+}
+pub struct Stream { pub at: u32, pub end: u32 }
+impl Iterator for Stream {
+    type Item = Token;
+    fn next(&mut self) -> Option<Token> {
+        if self.at >= self.end { return None; }
+        self.at += 1;
+        Some(Token { key: self.at % 3, serial: self.at })
+    }
+}
+pub fn gather<I: Iterator>(it: I) -> Vec<I::Item> { Vec::from_iter(it) }
+pub fn local(it: Stream) -> Vec<Token> { gather(it) }
+pub fn outer(it: Stream) -> Vec<Token> { local(it) }
+pub fn ordered<I: Iterator>(it: I) -> Vec<I::Item> where I::Item: Ord {
+    let mut items = Vec::from_iter(it);
+    items.sort_unstable();
+    items
+}
+pub fn distinct_ties(it: Stream) -> Vec<Token> { ordered(it) }
+"""
+        port, report = self.translate(source)
+        blocked = {f["name"]: f["todo"] for f in report["functions"]}
+        for name in ["gather", "local", "outer"]:
+            self.assertIsNone(blocked[name], name)
+        self.assertIn("trait requirement", blocked["distinct_ties"])
+        oracle = port.parent / "tokens.rs"
+        oracle.write_text(source + r'''
+fn main() {
+    for (at, end) in [(0, 0), (3, 3), (1, 2), (0, 9), (7, 83)] {
+        let expected = outer(Stream { at, end });
+        println!("test \"owned records {at} {end}\" {{");
+        for (i, f) in ["gather<Token, Stream>", "local", "outer"].iter().enumerate() {
+            println!("    let actual{i} = {f}(move Stream {{ at: {at}, end: {end} }})");
+            println!("    assert actual{i}.len() == {}", expected.len());
+            for (j, token) in expected.iter().enumerate() {
+                println!("    assert actual{i}[{j}].key == {}", token.key);
+                println!("    assert actual{i}[{j}].serial == {}", token.serial);
+            }
+        }
+        println!("}}");
+    }
+}
+''')
+        exe = port.parent / "tokens"
+        subprocess.run(["rustc", "--edition=2021", oracle, "-o", exe], check=True)
+        reference = subprocess.check_output([exe], text=True)
+        (port / "tokens_test.blood").write_text("namespace baport\n" + reference)
+        native = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", port.parent / "native"],
+            cwd=port, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
+            text=True, stderr=subprocess.STDOUT,
+        )
+        self.assertIn("listed=0 picked=5 executed=5 passed=5 failed=0 skipped=0 refused=0", native)
+
     def test_generic_order_and_mutable_ranges(self):
         port, report = self.translate("""
 pub fn stable<T: Ord>(a: &mut [T]) { a.sort(); }
