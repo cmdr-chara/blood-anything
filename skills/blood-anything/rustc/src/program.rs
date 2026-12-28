@@ -550,6 +550,7 @@ fn callable<'tcx>(
     let is_param = |t: ty::Ty<'tcx>| matches!(t.kind(), ty::Param(p) if p.index == param.index);
     let mut inputs = None;
     let mut output = None;
+    let mut raw_output = None;
     let mut kinds = Vec::new();
     for clause in tcx.param_env(id).caller_bounds() {
         if let Some(bound) = clause.as_trait_clause()
@@ -563,11 +564,12 @@ fn callable<'tcx>(
             kinds.push(tcx.fn_trait_kind_from_def_id(bound.def_id()).unwrap());
             inputs = Some(bound.trait_ref.args.type_at(1));
         }
-        if let Some(bound) = clause.as_projection_clause()
-            && let bound = tcx.instantiate_bound_regions_with_erased(bound)
-            && is_param(bound.projection_term.self_ty())
-            && tcx.is_lang_item(tcx.parent(bound.def_id()), crate::LangItem::FnOnce)
+        if let Some(raw_bound) = clause.as_projection_clause()
+            && is_param(raw_bound.skip_binder().projection_term.self_ty())
+            && tcx.is_lang_item(tcx.parent(raw_bound.skip_binder().def_id()), crate::LangItem::FnOnce)
         {
+            raw_output = Some(raw_bound.map_bound(|bound| bound.term));
+            let bound = tcx.instantiate_bound_regions_with_erased(raw_bound);
             output = bound.term.as_type();
         }
     }
@@ -592,18 +594,59 @@ fn callable<'tcx>(
     while let ty::Ref(_, inner, hir::Mutability::Not) = output.kind() {
         output = *inner;
     }
+    // The snapshot representation is exact only for immutable data: a
+    // pointee with interior mutability could be mutated through the shared
+    // reference, and copying would freeze the value at the snapshot. The
+    // same applies to inputs passed to the callback.
+    let env = ty::TypingEnv::post_analysis(tcx, id);
+    // Type parameters cannot be proven Freeze generically; the concrete
+    // substitution is governed by the instantiation-time checks, exactly as
+    // for Copy. Concrete types must be Freeze: interior mutability behind a
+    // shared reference would freeze at the snapshot copy.
+    let freeze = |ty: ty::Ty<'tcx>| {
+        ty.peel_refs()
+            .walk()
+            .filter_map(|part| part.as_type())
+            .filter(|inner| !matches!(inner.kind(), ty::Ref(..) | ty::Param(_)))
+            .all(|inner| inner.is_freeze(tcx, env))
+    };
+    // Before erasure, every shared reference in the output must be tied to
+    // the higher-ranked binder or to static data: any other region could
+    // name caller state the snapshot representation cannot track.
+    struct OutputRegions {
+        ok: bool,
+    }
+    impl<'tcx> ty::TypeVisitor<ty::TyCtxt<'tcx>> for OutputRegions {
+        type Result = ();
+        fn visit_region(&mut self, region: ty::Region<'tcx>) {
+            if !matches!(
+                region.kind(),
+                ty::ReBound(..) | ty::ReStatic | ty::ReLateParam(_) | ty::ReErased
+            ) {
+                self.ok = false;
+            }
+        }
+    }
+    let regions_ok = raw_output.is_none_or(|raw| {
+        let mut scan = OutputRegions { ok: true };
+        ty::TypeVisitable::visit_with(&raw, &mut scan);
+        scan.ok
+    });
     let input_ok = |ty: ty::Ty<'tcx>| {
         let inner = ty.peel_refs();
         !crate::types::wide_int(inner)
             && !ty.has_escaping_bound_vars()
             && !inner.has_escaping_bound_vars()
             && !matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+            && freeze(ty)
     };
     // A Result cannot cross Blood's fail channel inside a function value,
     // so it travels as a std.Result value; the snapshot representation owns
     // any shared references inside the success type.
     let fallible = result_parts(tcx, output).is_some();
     if inputs.iter().any(|ty| !input_ok(*ty))
+        || !regions_ok
+        || !freeze(output)
         || (!fallible && types.borrowed(output) && !static_factory)
     {
         if kinds.contains(&ty::ClosureKind::Fn) {

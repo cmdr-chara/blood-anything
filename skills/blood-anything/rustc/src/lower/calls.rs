@@ -3953,7 +3953,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 } else {
                     self.program.types.is_copy(actual)
                 };
-                if !copy {
+                // An unsized substitution exists only behind a reference in
+                // Rust, so it never moves by value regardless of Copy.
+                let sized = actual.is_sized(
+                    self.tcx,
+                    ty::TypingEnv::post_analysis(self.tcx, self.id),
+                );
+                if !copy && sized {
                     return Err("generic argument that moves".into());
                 }
             }
@@ -3995,7 +4001,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                         self.program.types.is_copy(actual)
                     })
                 {
-                    return Err("generic argument that moves".into());
+                    // An unsized substitution never moves by value: it can
+                    // only exist behind a reference in Rust.
+                    let sized = actual.is_sized(
+                        self.tcx,
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                    );
+                    if sized {
+                        return Err("generic argument that moves".into());
+                    }
                 }
             }
         }

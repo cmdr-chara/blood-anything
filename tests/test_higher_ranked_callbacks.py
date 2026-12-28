@@ -132,7 +132,7 @@ where
 }
 
 pub fn probe(x: u32) -> u32 {
-    apply(check, &(x % 10))
+    apply(check, &(x % 200))
 }
 """)
         self.assertIsNone(todos["apply"])
@@ -151,7 +151,7 @@ where
 }
 
 pub fn probe(x: u32) -> u32 {
-    apply(|v: &u32| if *v < 50 { Ok(v) } else { Err(()) }, &(x % 10))
+    apply(|v: &u32| if *v < 50 { Ok(v) } else { Err(()) }, &(x % 200))
 }
 """)
         self.assertIsNone(todos["apply"])
@@ -175,6 +175,53 @@ pub fn apply<F: FnOnce(&u32) -> u32>(f: F, x: &u32) -> u32 {
 
 pub fn probe(x: u32) -> u32 {
     apply(evil, &(x % 10))
+}
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos.get("probe"))
+
+    def test_interior_mutability_input_rejected(self):
+        # A shared reference to interior-mutability data cannot snapshot:
+        # mutations through the cell would be lost at the copy boundary.
+        todos = self.verify_fallible("""
+use std::cell::Cell;
+
+fn read_cell(c: &Cell<u32>) -> u32 {
+    c.set(c.get() + 1);
+    c.get()
+}
+
+pub fn apply<F: FnOnce(&Cell<u32>) -> u32>(f: F, x: &Cell<u32>) -> u32 {
+    f(x)
+}
+
+pub fn probe(x: u32) -> u32 {
+    let c = Cell::new(x % 200);
+    apply(read_cell, &c)
+}
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos.get("probe"))
+
+    def test_interior_mutability_output_rejected(self):
+        todos = self.verify_fallible("""
+use std::cell::Cell;
+
+fn leak<'f>(x: &'f u32, cell: &'f Cell<u32>) -> &'f Cell<u32> {
+    let _ = x;
+    cell
+}
+
+pub fn apply<'f, F>(f: F, x: &'f u32, cell: &'f Cell<u32>) -> u32
+where
+    F: FnOnce(&'f u32, &'f Cell<u32>) -> &'f Cell<u32>,
+{
+    f(x, cell).get()
+}
+
+pub fn probe(x: u32) -> u32 {
+    let c = Cell::new(7u32);
+    apply(leak, &(x % 200), &c)
 }
 """)
         assert todos is not None
