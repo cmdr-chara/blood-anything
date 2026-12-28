@@ -77,6 +77,20 @@ pub fn zip_inspect_log(a: &[u32], b: &[u32], log: &mut Vec<u32>) {
 pub fn zip_skip_log(a: &[u32], b: &[u32], log: &mut Vec<u32>) {
     for (_x, _y) in a.iter().map(|v| { log.push(*v); *v }).zip(b.iter()).skip(1) {}
 }
+pub fn zip_bare_right(a: &[u32], b: &[u32]) -> u32 {
+    let mut sum = 0u32;
+    for (x, y) in a.iter().zip(b) {
+        sum += x + y;
+    }
+    sum
+}
+pub fn zip_bare_owned(a: &[u32], b: Vec<u32>) -> u32 {
+    let mut sum = 0u32;
+    for (x, y) in a.iter().zip(b) {
+        sum += x + y;
+    }
+    sum
+}
 pub fn zip_order(a: &[u32], b: &[u32], log: &mut Vec<u32>) {
     for (_x, _y) in a
         .iter()
@@ -105,6 +119,14 @@ pub fn zip_order_skip(a: &[u32], b: &[u32], log: &mut Vec<u32>) {
         .zip(b.iter())
         .skip(1)
     {}
+}
+pub fn zip_lazy_log(a: &[u32], b: &[u32], log: &mut Vec<u32>) {
+    let zipped_left = a.iter().map(|v| { log.push(*v); *v });
+    for (_x, _y) in zipped_left.zip(b.iter()) {}
+}
+pub fn zip_lazy_rev_log(a: &[u32], b: &[u32], log: &mut Vec<u32>) {
+    let reversed_left = a.iter().rev().map(|v| { log.push(*v); *v });
+    for (_x, _y) in reversed_left.zip(b.iter()) {}
 }
 pub fn zip_rev_log(a: &[u32], b: &[u32], log: &mut Vec<u32>) {
     for (_x, _y) in a.iter().map(|v| { log.push(*v); *v }).zip(b.iter()).rev() {}
@@ -198,6 +220,8 @@ fn main() {
     assert_eq!(right_out, [11, 22, 0]);
     assert_eq!(app::nested_sum_caller_two(&[1], &[2], &[3]), 6);
     assert_eq!(app::cloned_zip(&[1, 2], &[10, 20]), 33);
+    assert_eq!(app::zip_bare_right(&[1, 2, 3], &[10, 20]), 33);
+    assert_eq!(app::zip_bare_owned(&[1, 2, 3], vec![10, 20]), 33);
     let mut log = Vec::new();
     app::zip_left_log(&[1, 9], &[10], &mut log);
     assert_eq!(log, [1]);
@@ -207,6 +231,9 @@ fn main() {
     let mut log = Vec::new();
     app::zip_right_log(&[1, 9], &[10], &mut log);
     assert_eq!(log, [10]);
+    let mut log = Vec::new();
+    app::zip_lazy_rev_log(&[1, 9], &[10], &mut log);
+    assert_eq!(log, [9, 1]);
     let mut log = Vec::new();
     app::zip_inspect_log(&[1, 9], &[10], &mut log);
     assert_eq!(log, [1, 9]);
@@ -257,6 +284,8 @@ class NestedZipInto(unittest.TestCase):
             self.assertIsNone(functions["nested_sum_caller_one"]["todo"])
             self.assertIsNone(functions["nested_sum_caller_two"]["todo"])
             self.assertIsNone(functions["cloned_zip"]["todo"])
+            self.assertIsNone(functions["zip_bare_right"]["todo"])
+            self.assertIsNone(functions["zip_bare_owned"]["todo"])
             self.assertIsNotNone(functions["cloned_odd_zip"]["todo"])
             self.assertIsNotNone(functions["nested_rev"]["todo"])
             for positive in [
@@ -276,6 +305,8 @@ class NestedZipInto(unittest.TestCase):
                 "zip_inspect_log",
                 "zip_inspect_panic",
                 "zip_rev_log",
+                "zip_lazy_log",
+                "zip_lazy_rev_log",
                 "nested_right_vec",
             ]:
                 self.assertIsNotNone(functions[blocked]["todo"], blocked)
@@ -287,6 +318,13 @@ class NestedZipInto(unittest.TestCase):
 
             blood = (port / "port.blood").read_text()
             self.assertIn("(baItem4).to_u64()", blood)
+            left_body = blood.split("pub fn zip_left_log", 1)[1].split("\npub fn", 1)[0]
+            right_body = blood.split("pub fn zip_right_log", 1)[1].split("\npub fn", 1)[0]
+            nested_body = blood.split("pub fn nested_order", 1)[1].split("\npub fn", 1)[0]
+            self.assertLess(left_body.index("log.push"), left_body.index("= b["))
+            self.assertLess(right_body.index("= a["), right_body.index("log.push"))
+            self.assertLess(nested_body.index("log.push"), nested_body.index("= b["))
+            self.assertLess(nested_body.index("= b["), nested_body.index("= c["))
             blood += r'''
 impl BaTrait_std_convert_Into<u64> for u32 {
     fn into_T(move arg0: Self) -> u64 { arg0.to_u64() }
@@ -333,6 +371,8 @@ test "nested zip and primitive into" {
     assert nested_sum_caller_one([1u32], [2u32], [3u32]) == 6u32
     assert nested_sum_caller_two([1u32], [2u32], [3u32]) == 6u32
     assert cloned_zip([1u32, 2u32], [10u32, 20u32]) == 33u32
+    assert zip_bare_right([1u32, 2u32, 3u32], [10u32, 20u32]) == 33u32
+    assert zip_bare_owned([1u32, 2u32, 3u32], [10u32, 20u32]) == 33u32
     let left_effects: Vec<u32> = []
     zip_left_log([1u32, 9u32], [10u32], mut left_effects)
     assert left_effects.len() == 1u64

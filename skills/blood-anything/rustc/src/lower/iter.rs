@@ -4207,8 +4207,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                         return Ok((values, !direct_chars));
                     }
                     ("zip", [other]) => {
-                        let positional_random_access = self.positional_zip_chain_random_access(recv)
+                        let left_random_access = self.positional_zip_chain_random_access(recv);
+                        let positional_random_access = left_random_access
                             && self.positional_zip_chain_random_access(other);
+                        let padded_left_exact = left_random_access
+                            || self.positional_zip_chain_callback_free(recv);
                         let left_positional = self.pipeline_positions.get(&source).cloned();
                         self.seal_positions(&source, steps);
                         let left_ordinal = left_positional
@@ -4225,7 +4228,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         // An infinite right side never terminates the zip. The
                         // final None is therefore produced by the left side and
                         // cannot run an extra right callback.
-                        if let Some(ordinal) = left_ordinal.as_ref().or(nested_zip.as_ref())
+                        if padded_left_exact
+                            && let Some(ordinal) = left_ordinal.as_ref().or(nested_zip.as_ref())
                             && source.starts_with("0..")
                             && !steps.iter().any(|s| s.contains("continue") || s.contains("break"))
                             && let Some(value) = self.padded_zip_item(other, ordinal, setup)?
@@ -5975,6 +5979,20 @@ impl<'tcx> Lower<'_, 'tcx> {
     fn positional_zip_chain_random_access(&mut self, expr: &'tcx Expr<'tcx>) -> bool {
         let mut cursor = expr;
         loop {
+            if let E::Path(ref path) = cursor.kind
+                && let Res::Local(key) = self.check.qpath_res(path, cursor.hir_id)
+            {
+                if let Some(init) = self.lazy_iterators.get(&key) {
+                    cursor = init;
+                    continue;
+                }
+                let container = self.check.expr_ty(cursor).peel_refs();
+                return match container.kind() {
+                    ty::Array(..) | ty::Slice(_) => true,
+                    ty::Adt(def, _) => self.tcx.is_diagnostic_item(sym::Vec, def.did()),
+                    _ => false,
+                };
+            }
             match cursor.kind {
                 E::Use(inner, _) | E::DropTemps(inner) => cursor = inner,
                 E::MethodCall(segment, receiver, args, _) => {
@@ -5998,18 +6016,74 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ) {
                         return false;
                     }
-                    if self.iterator_method(cursor, name) {
-                        match name {
-                            "map" | "copied" | "cloned" | "skip" | "enumerate" | "fuse" => {}
-                            "zip" => {
-                                if !args.first().is_some_and(|other| {
-                                    self.positional_zip_chain_random_access(other)
-                                }) {
-                                    return false;
-                                }
-                            }
-                            _ => return false,
+                    if !self.iterator_method(cursor, name) {
+                        if name == "into_iter" {
+                            cursor = receiver;
+                            continue;
                         }
+                        return true;
+                    }
+                    match name {
+                        "map" | "copied" | "cloned" | "skip" | "enumerate" | "fuse" => {}
+                        "zip" => {
+                            if !args.first().is_some_and(|other| {
+                                self.positional_zip_chain_random_access(other)
+                            }) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                    cursor = receiver;
+                }
+                _ => return true,
+            }
+        }
+    }
+
+    // Positional arithmetic for non-random-access adapters such as rev or
+    // step_by reproduces their values, but not user work performed while
+    // pulling skipped or excess elements. Such a chain may be indexed only
+    // when it has no user callback whose execution count could be observed.
+    fn positional_zip_chain_callback_free(&mut self, expr: &'tcx Expr<'tcx>) -> bool {
+        let mut cursor = expr;
+        loop {
+            if let E::Path(ref path) = cursor.kind
+                && let Res::Local(key) = self.check.qpath_res(path, cursor.hir_id)
+            {
+                if let Some(init) = self.lazy_iterators.get(&key) {
+                    cursor = init;
+                    continue;
+                }
+                let container = self.check.expr_ty(cursor).peel_refs();
+                return match container.kind() {
+                    ty::Array(..) | ty::Slice(_) => true,
+                    ty::Adt(def, _) => self.tcx.is_diagnostic_item(sym::Vec, def.did()),
+                    _ => false,
+                };
+            }
+            match cursor.kind {
+                E::Use(inner, _) | E::DropTemps(inner) => cursor = inner,
+                E::MethodCall(segment, receiver, args, _) => {
+                    let name = segment.ident.as_str();
+                    if !self.iterator_method(cursor, name) {
+                        if name == "into_iter" {
+                            cursor = receiver;
+                            continue;
+                        }
+                        return true;
+                    }
+                    match name {
+                        "copied" | "skip" | "enumerate" | "fuse" | "rev" | "take"
+                        | "step_by" => {}
+                        "zip" => {
+                            if !args.first().is_some_and(|other| {
+                                self.positional_zip_chain_callback_free(other)
+                            }) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
                     }
                     cursor = receiver;
                 }

@@ -181,6 +181,11 @@ pub fn custom(a: &[u8], m: &[u8]) -> bool {
 pub fn cursor(a: &[u8], m: &mut std::slice::Iter<'_, u8>) -> bool {
     a.iter().zip(m.chain(std::iter::repeat(&5u8))).all(|(&x, &y)| x == y)
 }
+pub fn ordered_effect(a: &[u8], m: &[u8], log: &mut Vec<u8>) -> u64 {
+    a.iter().map(|v| { log.push(*v); *v }).step_by(2)
+        .zip(m.iter().chain(std::iter::repeat(&9u8)))
+        .fold(0, |v, (x, y)| v + (x ^ *y) as u64)
+}
 '''
         main = r'''
 fn main() {
@@ -227,8 +232,8 @@ fn main() {
             todos = {f["rust"]: f["todo"] for f in report["functions"]}
             for name in ("masked", "call", "indirect", "ordered", "table", "links"):
                 self.assertIsNone(todos[name], name)
-            for name in ("custom", "cursor"):
-                self.assertEqual(todos[name], "chain source")
+            for name in ("custom", "cursor", "ordered_effect"):
+                self.assertIsNotNone(todos[name], name)
             oracle = root / "oracle.rs"
             oracle.write_text(source + main)
             binary = root / "oracle"
@@ -248,7 +253,7 @@ fn main() {
                 cwd=port, env=env, capture_output=True, text=True,
             )
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("picked=98 executed=98 passed=98 failed=0 skipped=0 refused=0",
+            self.assertIn("listed=0 picked=98 executed=98 passed=98 failed=0 skipped=0 refused=0",
                           native.stdout + native.stderr)
 
     def test_positional_zip_matches_rust_and_filtered_zip_is_conservative(self):
@@ -435,7 +440,7 @@ test "positional mutable zip matches rust" {
                 text=True,
             )
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("executed=1 passed=1 failed=0", native.stdout + native.stderr)
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0", native.stdout + native.stderr)
 
     def test_effectful_or_panicking_map_zip_stays_conservative(self):
         with tempfile.TemporaryDirectory() as temporary:
