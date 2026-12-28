@@ -3322,6 +3322,125 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // evaluated once each in tuple order, matching the macro. A non-
     // primitive operand could use a diverging user PartialEq, and any other
     // deviation from the shape is not an assertion.
+    // A cross-type equality on a projection (`next == expected` where the
+    // peeled sides differ in type) selects PartialEq with distinct Self and
+    // Rhs. Blood admits a single PartialEq instance per self type, so the
+    // cross comparison cannot ride the shared witness: it dispatches through
+    // a distinct trait carrying Rhs as its only parameter. Same-type uses
+    // never enter here — the peeled sides are equal — so the unparameterized
+    // witness is preserved exactly.
+    fn cross_projection_equality(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        op: &str,
+        x: &'tcx Expr<'tcx>,
+        y: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let miss = Ok(None);
+        let tcx = self.tcx;
+        // `ne` is independently overridable in Rust: only `==` delegates
+        // exactly to the witnessed comparison.
+        if op != "==" {
+            return miss;
+        }
+        let Some(method) = self.check.type_dependent_def_id(e.hir_id) else {
+            return miss;
+        };
+        let Some(owner) = tcx.trait_of_assoc(method) else {
+            return miss;
+        };
+        if !tcx.is_lang_item(owner, crate::LangItem::PartialEq)
+            || tcx.item_name(method).as_str() != "eq"
+        {
+            return miss;
+        }
+        // The == operator on two shared references instantiates the
+        // reference blanket impl, whose only behavior is delegating to the
+        // pointee comparison, peeling exactly one layer per side in
+        // lockstep. Asymmetric layers are different instantiations and can
+        // never reach the projection bound.
+        let mut lhs_ty = self.check.expr_ty(x);
+        let mut rhs_ty = self.check.expr_ty(y);
+        while matches!(lhs_ty.kind(), ty::Ref(_, _, hir::Mutability::Not))
+            && matches!(rhs_ty.kind(), ty::Ref(_, _, hir::Mutability::Not))
+        {
+            let ty::Ref(_, lhs_inner, _) = lhs_ty.kind() else { unreachable!() };
+            let ty::Ref(_, rhs_inner, _) = rhs_ty.kind() else { unreachable!() };
+            lhs_ty = *lhs_inner;
+            rhs_ty = *rhs_inner;
+        }
+        if lhs_ty == rhs_ty {
+            return miss;
+        }
+        // The dispatching side must be a projection on a type parameter of
+        // this very function: that is the only implementor a cross witness
+        // can represent in the signature.
+        let ty::Alias(_, alias) = lhs_ty.kind() else {
+            return miss;
+        };
+        if !matches!(alias.kind, ty::AliasTyKind::Projection { .. }) {
+            return miss;
+        }
+        if !matches!(alias.args.type_at(0).kind(), ty::Param(_)) {
+            return miss;
+        }
+        // The function's own clause must place exactly this instantiation
+        // on the projection. The bound is canonical as written and is never
+        // peeled: it is the witness the caller supplies.
+        let verified = tcx.param_env(self.id).caller_bounds().any(|clause| {
+            let Some(bound) = clause.as_trait_clause() else {
+                return false;
+            };
+            let bound = bound.skip_binder();
+            if bound.def_id() != owner {
+                return false;
+            }
+            let self_matches = matches!(
+                bound.self_ty().peel_refs().kind(),
+                ty::Alias(_, self_alias)
+                    if self_alias.kind == alias.kind && self_alias.args == alias.args
+            );
+            if !self_matches {
+                return false;
+            }
+            let args = bound.trait_ref.args;
+            args.len() == tcx.generics_of(owner).count()
+                && args.len() >= 2
+                && args.type_at(1).peel_refs() == rhs_ty.peel_refs()
+        });
+        if !verified {
+            return miss;
+        }
+        // The binop autorefs each operand once for the eq calling
+        // convention: exactly one shared borrow is the inherent shape.
+        // Anything else changes the value semantics and cannot dispatch here.
+        let single_autoref = |operand: &'tcx Expr<'tcx>| {
+            let adjustments = self.check.expr_adjustments(operand);
+            adjustments.len() <= 1
+                && adjustments.iter().all(|adjustment| {
+                    matches!(adjustment.kind, Adjust::Borrow(_))
+                        && adjustment.target.is_ref()
+                        && matches!(
+                            adjustment.target.kind(),
+                            ty::Ref(_, _, hir::Mutability::Not)
+                        )
+                })
+        };
+        if !single_autoref(x) || !single_autoref(y) {
+            return miss;
+        }
+        let lhs = self.expr(x)?;
+        let rhs = self.expr(y)?;
+        let witness = tcx.mk_args(&[lhs_ty.into(), rhs_ty.into()]);
+        self.method_witnesses
+            .push((rustc_span::Symbol::intern("BaCrossPartialEq"), witness));
+        self.program.types.witness_declarations.borrow_mut().insert(
+            "BaCrossPartialEq".into(),
+            "pub trait BaCrossPartialEq<Rhs> {\n    fn eq(arg0: Self, arg1: Rhs) -> bool\n}".into(),
+        );
+        Ok(Some(format!("(BaCrossPartialEq.eq({lhs}, {rhs}))")))
+    }
+
     fn assert_macro_comparison(
         &mut self,
         head: &'tcx Expr<'tcx>,
@@ -12144,6 +12263,9 @@ let {pair} = {value}[{at}].clone()
             }
             E::Binary(op, x, y) => {
                 let left = self.check.expr_ty(x);
+                if let Some(code) = self.cross_projection_equality(e, op.node.as_str(), x, y)? {
+                    return Ok(code);
+                }
                 if op.node == hir::BinOpKind::Div
                     && left == ty
                     && left == self.check.expr_ty(y)

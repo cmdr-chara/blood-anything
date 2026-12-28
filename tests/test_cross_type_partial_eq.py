@@ -207,17 +207,27 @@ class CrossTypePartialEq(unittest.TestCase):
         out = self.translate(CROSS)
         report = json.loads((out / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
-        # The parameterized-encoding experiment drifted every same-type
-        # signature and collided with Blood's one-impl-per-trait-type
-        # coherence (u32: PartialEq<Expect> versus u32: PartialEq<u32> on
-        # the real port), so it was reverted: the cross-type comparison is
-        # conservatively refused until a distinct targeted witness lands,
-        # while the same-type trait keeps its exact pre-existing shape.
-        self.assertEqual(items["Pk::<I>::next_if_eq"]["todo"], "generic trait operation argument")
+        # The cross comparison dispatches through the distinct targeted
+        # witness trait: the same-type trait keeps its exact unparameterized
+        # shape (no drift, no coherence collision), while the cross
+        # instantiation rides BaCrossPartialEq<Rhs>.
+        self.assertIsNone(items["Pk::<I>::next_if_eq"]["todo"])
         self.assertIsNone(items["Pk::<I>::next_if"]["todo"])
+        self.assertIsNone(items["drive"]["todo"])
         self.assertIsNone(items["<Price as std::cmp::PartialEq<u64>>::eq"]["todo"])
         port = (out / "port.blood").read_text()
-        self.assertNotIn("PartialEq<Rhs>", port)
+        self.assertNotIn("BaTrait_std_cmp_PartialEq<", port)
+        self.assertIn("pub trait BaCrossPartialEq<Rhs>", port)
+        signature = next(
+            line for line in port.splitlines() if "fn Pk_I__next_if_eq<" in line
+        )
+        self.assertIn("I_Item: BaCrossPartialEq<T>", signature)
+        self.assertNotIn("BaTrait_std_cmp_PartialEq", signature)
+        # The concrete specialization dispatches to the real impl directly.
+        concrete = next(
+            line for line in port.splitlines() if "next_if_eq__Wheel_u64" in line and "=>" in line or "Price_eq(next, expected)" in line
+        )
+        self.assertIn("Price_eq(next, expected)", concrete)
         # Positive control in the same crate: same-type equality keeps the
         # exact unparameterized witness shape it had before the experiment.
         control = self.translate(
@@ -228,15 +238,60 @@ class CrossTypePartialEq(unittest.TestCase):
         self.assertNotIn("PartialEq<u64> for u64", control_port)
 
     def test_generic_direct_with_handwritten_witness(self):
-        # Redesign validation target, currently refused: the direction is
-        # observable (the shifted non-symmetric impl only exists as
-        # Price: PartialEq<u64>), the rust oracle is 509960 and the
-        # witness-driven native execution must reproduce hit, miss and
-        # pushback exactly once the distinct cross-type witness lands.
+        # The direction is observable (the shifted non-symmetric impl only
+        # exists as Price: PartialEq<u64>), the rust oracle is 509960 and
+        # the witness-driven native execution reproduces hit, miss and
+        # pushback exactly, for the concrete drive, the direct generic
+        # invocation and the indirect chain.
+        oracle = self.rust_oracle(CROSS, ORACLE_MAIN).strip()
+        self.assertEqual(oracle, "509960")
         out = self.translate(CROSS)
         report = json.loads((out / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
-        self.assertIsNotNone(items["Pk::<I>::next_if_eq"]["todo"])
+        self.assertIsNone(items["Pk::<I>::next_if_eq"]["todo"])
+        self.compare(
+            out,
+            """
+impl BaCrossPartialEq<u64> for Price {
+    fn eq(arg0: Self, arg1: u64) -> bool { Price_eq(arg0, arg1) }
+}
+
+pub fn drive_generic<I_Item: BaCrossPartialEq<T>, I: Copy + BaTrait_std_iter_Iterator<I_Item>, T: Copy>(mut p: Pk<I, I_Item>, e1: T, e2: T, e3: T) -> u64 {
+    let s: u64 = 0
+    if Pk_I__next_if_eq<I_Item, I, T>(mut p, e1) is .Some(_) {
+        s = ((s * 100) + 50)
+    } else {
+        s = ((s * 100) + 99)
+    }
+    if Pk_I__next_if_eq<I_Item, I, T>(mut p, e2) is .Some(_) {
+        s = ((s * 100) + 50)
+    } else {
+        s = ((s * 100) + 99)
+    }
+    if Pk_I__next_if_eq<I_Item, I, T>(mut p, e3) is .Some(_) {
+        s = ((s * 100) + 50)
+    } else {
+        s = ((s * 100) + 99)
+    }
+    s
+}
+
+test "concrete drive oracle" {
+    assert drive() == 509960u64
+}
+
+test "generic direct oracle" {
+    let p: Pk<Wheel, Price> = Pk<Wheel, Price> { iter: Wheel { index: 0, end: 3 }, buf: [] }
+    assert drive_generic<Price, Wheel, u64>(mut p, 1u64, 10u64, 11u64) == 509950u64
+}
+
+test "empty never probes" {
+    let p: Pk<Wheel, Price> = Pk<Wheel, Price> { iter: Wheel { index: 0, end: 0 }, buf: [] }
+    assert drive_generic<Price, Wheel, u64>(mut p, 1u64, 1u64, 1u64) == 999999u64
+}
+""",
+            3,
+        )
 
     def test_homonymous_distinct_projections_blocked(self):
         # <I as Iterator>::Item and <I as Flavor>::Item share the owner-assoc
@@ -299,12 +354,20 @@ class CrossTypePartialEq(unittest.TestCase):
         out = self.translate(ADVERSARIAL)
         report = json.loads((out / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
-        # With two distinct concrete instantiations of PartialEq on the
-        # same implementor, the crate-wide multi-instance gate disables
-        # the parameter encoding and the generic is conservatively
-        # refused: a wrong dispatch to the opposite impl would be a
-        # soundness bug, so blocking is the required outcome here.
-        self.assertIsNotNone(items["Pk::<I>::next_if_eq"]["todo"])
+        # The generic body is sound regardless of the crate's other
+        # impls: its only witness obligation is the clause instantiation
+        # I::Item: PartialEq<T>, so it translates with the distinct
+        # witness. The concrete caller T = &u64 is conservatively
+        # refused -- concrete method-witness resolution is not yet
+        # implemented -- rather than risking a wrong dispatch to the
+        # opposite impl, which would be a soundness bug.
+        self.assertIsNone(items["Pk::<I>::next_if_eq"]["todo"])
+        self.assertIsNotNone(items["drive"]["todo"])
+        port = (out / "port.blood").read_text()
+        signature = next(
+            line for line in port.splitlines() if "fn Pk_I__next_if_eq<" in line
+        )
+        self.assertIn("I_Item: BaCrossPartialEq<T>", signature)
 
 
     def test_effects_invocation_schedule(self):
