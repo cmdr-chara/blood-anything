@@ -5481,20 +5481,30 @@ impl<'tcx> Lower<'_, 'tcx> {
                     // trait bound this instantiation exercises: the rows can
                     // only ever be needed where a concrete use exists, and
                     // rustc has already proven each of these instantiations.
-                    let mut lifted_traits: HashMap<DefId, Vec<String>> = HashMap::new();
+                    let mut lifted_traits: HashMap<DefId, Vec<(String, u32)>> = HashMap::new();
                     for operation in &function.operations {
-                        let lifted: Vec<String> = operation
+                        // Identity, not names: a lifted entry carries the
+                        // caller-scoped type parameter itself, so the callee
+                        // substitution is positional whatever the callee
+                        // named its own parameters.
+                        let lifted: Vec<(String, u32)> = operation
                             .method_types
                             .iter()
-                            .filter(|(_, ty)| matches!(ty.kind(), ty::Param(_)))
-                            .map(|(name, _)| name.clone())
+                            .filter_map(|(name, ty)| {
+                                if let ty::Param(param) = ty.kind() {
+                                    Some((name.clone(), param.index))
+                                } else {
+                                    None
+                                }
+                            })
                             .collect();
                         if !lifted.is_empty() {
-                            lifted_traits.entry(operation.owner).or_insert(lifted.clone());
+                            lifted_traits.entry(operation.owner).or_insert(lifted);
                         }
                     }
                     for (witness_trait, lifted) in lifted_traits {
                         let mut implementor_index = None;
+                        let mut ambiguous = false;
                         for clause in self.tcx.param_env(key.id).caller_bounds() {
                             let Some(bound) = clause.as_trait_clause() else {
                                 continue;
@@ -5504,8 +5514,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 continue;
                             }
                             if let ty::Param(param) = tr.self_ty().kind() {
+                                if implementor_index.is_some_and(|index| index != param.index) {
+                                    // Two different parameters bound to the
+                                    // same trait cannot share one witness
+                                    // resolution; no collection is sound here.
+                                    ambiguous = true;
+                                }
                                 implementor_index = Some(param.index);
                             }
+                        }
+                        if ambiguous {
+                            continue;
                         }
                         let Some(implementor_index) = implementor_index else {
                             continue;
@@ -5515,7 +5534,51 @@ impl<'tcx> Lower<'_, 'tcx> {
                         };
                         if implementor.has_non_region_param() {
                             // A parametric implementor carries the bound
-                            // upward: no resolution happens inside this body.
+                            // upward: record the exact caller-term type that
+                            // flows into each lifted slot, so the signature
+                            // completion is positional rustc identity rather
+                            // than name inference. The seed belongs to the
+                            // caller whose body is being lowered.
+                            let ty::Param(implementor_param) = implementor.kind() else {
+                                continue;
+                            };
+                            let mut seed_vector = Vec::new();
+                            let mut seed_supported = true;
+                            for (_, index) in &lifted {
+                                let Some(actual) = actual_types.get(index) else {
+                                    seed_supported = false;
+                                    break;
+                                };
+                                let Ok(rendered) = self.ty(*actual) else {
+                                    seed_supported = false;
+                                    break;
+                                };
+                                seed_vector.push(rendered);
+                            }
+                            if seed_supported {
+                                // Canonical positional order, exactly like the
+                                // trait declaration.
+                                let mut ordered: Vec<(String, String)> = lifted
+                                    .iter()
+                                    .map(|(name, _)| name.clone())
+                                    .zip(seed_vector)
+                                    .collect();
+                                ordered.sort();
+                                let seed_vector: Vec<String> = ordered
+                                    .into_iter()
+                                    .map(|(_, rendered)| rendered)
+                                    .collect();
+                                let owner_name = crate::types::type_param_name(
+                                    implementor_param.name,
+                                    implementor_param.index,
+                                );
+                                self.program
+                                    .lifted_bound_seeds
+                                    .borrow_mut()
+                                    .entry(self.key)
+                                    .or_default()
+                                    .push((owner_name.clone(), witness_trait, seed_vector.clone()));
+                            }
                             continue;
                         }
                         // Blood resolves witnesses eagerly inside generic
@@ -5524,27 +5587,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                         // typecheck, however the rows are shaped. The call
                         // itself is unrepresentable; concrete uses are
                         // covered by the fully monomorphic instances.
-                        if vector_is_formal(self.tcx, key.id, &lifted, &actual_types) {
+                        if lifted
+                            .iter()
+                            .any(|(_, index)| match actual_types.get(index) {
+                                Some(actual) => actual.has_non_region_param(),
+                                None => true,
+                            })
+                        {
                             return Err("concrete witness at a formal lifted parameter".into());
                         }
                         let Ok(implementor_name) = self.program.types.blood(*implementor) else {
                             continue;
                         };
-                        let callee_generics = self.tcx.generics_of(key.id);
                         let mut vector = Vec::new();
                         let mut vector_supported = true;
-                        for lifted_name in &lifted {
-                            let Some(param) = (0..callee_generics.count())
-                                .map(|i| callee_generics.param_at(i, self.tcx))
-                                .find(|param| {
-                                    crate::types::type_param_name(param.name, param.index)
-                                        == *lifted_name
-                                })
-                            else {
-                                vector_supported = false;
-                                break;
-                            };
-                            let Some(actual) = actual_types.get(&param.index) else {
+                        for (_, index) in &lifted {
+                            let Some(actual) = actual_types.get(index) else {
                                 vector_supported = false;
                                 break;
                             };
@@ -5561,11 +5619,35 @@ impl<'tcx> Lower<'_, 'tcx> {
                         if !vector_supported {
                             continue;
                         }
+                        // The vector is ordered by the canonical parameter
+                        // names, exactly like the synthetic trait declaration.
+                        let mut ordered: Vec<(String, String)> = lifted
+                            .iter()
+                            .map(|(name, _)| name.clone())
+                            .zip(vector)
+                            .collect();
+                        ordered.sort();
+                        let vector: Vec<String> =
+                            ordered.into_iter().map(|(_, rendered)| rendered).collect();
                         let mut collected = self.program.lifted_instantiations.borrow_mut();
-                        let entry = collected
-                            .entry((witness_trait, implementor_name))
-                            .or_insert_with(|| (*implementor, BTreeSet::new()));
-                        entry.1.insert(vector);
+                        // Blood cannot tell two implementors apart when their
+                        // rendered names coincide: distinct Rust types mapping
+                        // to one name poison the entry instead of merging.
+                        let key_pair = (witness_trait, implementor_name);
+                        let erased = self.tcx.erase_and_anonymize_regions(*implementor);
+                        if let Some((existing, vectors, poisoned)) = collected.get_mut(&key_pair) {
+                            if self.tcx.erase_and_anonymize_regions(*existing) == erased {
+                                vectors.insert(vector);
+                            } else {
+                                vectors.clear();
+                                *poisoned = true;
+                            }
+                        } else {
+                            collected.insert(
+                                key_pair,
+                                (*implementor, BTreeSet::from([vector]), false),
+                            );
+                        }
                     }
                 }
             }
@@ -20348,27 +20430,3 @@ pub(super) fn ascii_ranges(value: &str, predicate: fn(&u8) -> bool) -> String {
     tests.join(" || ")
 }
 
-// True when any lifted parameter of the callee instantiates to a type that
-// is still parametric in the caller.
-fn vector_is_formal<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    callee: DefId,
-    lifted: &[String],
-    actual_types: &HashMap<u32, Ty<'tcx>>,
-) -> bool {
-    let callee_generics = tcx.generics_of(callee);
-    for lifted_name in lifted {
-        let Some(param) = (0..callee_generics.count())
-            .map(|i| callee_generics.param_at(i, tcx))
-            .find(|param| crate::types::type_param_name(param.name, param.index) == *lifted_name)
-        else {
-            return true;
-        };
-        match actual_types.get(&param.index) {
-            Some(actual) if !actual.has_non_region_param() => {}
-            Some(_) => return true,
-            None => return true,
-        }
-    }
-    false
-}

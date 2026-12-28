@@ -227,6 +227,10 @@ pub struct Function<'tcx> {
     // std::io::Read parameters received as the bytes a bridge has read.
     pub readers: HashSet<u32>,
     pub operations: Vec<Operation<'tcx>>,
+    // Lifted witness arguments for the bounds this signature declares, in
+    // the function's own terms: (implementor owner, trait, positional
+    // arguments), exactly as recorded at the call sites inside the body.
+    pub lifted_bound_seeds: Vec<(String, DefId, Vec<String>)>,
     // Concrete local trait witnesses required by generic instantiations in
     // this body. Validation waits until every candidate method body exists.
     pub component_ops: Vec<crate::lower::ComponentOp>,
@@ -275,75 +279,185 @@ pub struct Function<'tcx> {
 }
 
 
-// Trait bounds in a function signature are written before the body lowers,
-// so they cannot mention method type arguments that only the operations
-// reveal. Once the operations are known, every bound mentioning the
-// synthetic trait is completed with the lifted parameters in declaration
-// order: the same criterion the trait emission uses, shared by construction.
+// Method parameters lifted onto a synthetic trait complete the witness
+// bounds in every generic signature. Positions, not spellings: the trait
+// parameters are the Rust trait's own type parameters, then the associated
+// type projections, then the lifted method parameters in canonical order,
+// so the missing slots are exactly the trailing positions. Two formal
+// slots legitimately sharing one substitution are both filled, and a bound
+// whose existing argument count does not even cover the unlifted positions
+// is left untouched for the downstream check to refuse.
+fn lifted_param_order<'tcx>(operations: &[Operation<'tcx>]) -> Vec<String> {
+    let mut names: Vec<String> = operations
+        .iter()
+        .flat_map(|operation| {
+            operation.method_types.iter().filter_map(|(name, ty)| {
+                matches!(ty.kind(), ty::Param(_)).then(|| name.clone())
+            })
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 fn generics_with_lifted_bounds<'tcx>(
     tcx: TyCtxt<'tcx>,
     generics: &[String],
     operations: &[Operation<'tcx>],
+    seeds: &[(String, DefId, Vec<String>)],
 ) -> Vec<String> {
-    let mut lifted: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for operation in operations {
-        let mut types: Vec<(&String, &Ty)> = Vec::new();
-        for (method_key, actual) in &operation.method_types {
-            if actual.has_non_region_param()
-                && matches!(actual.kind(), ty::Param(_))
-                && !types.iter().any(|(existing, _)| existing.as_str() == method_key.as_str())
-            {
-                types.push((method_key, actual));
+    // Split a type-argument list at top-level commas, angle-bracket aware.
+    fn split_top_level(args: &str) -> Vec<&str> {
+        let mut parts = Vec::new();
+        let mut start = 0usize;
+        let mut depth = 0usize;
+        for (index, ch) in args.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    parts.push(&args[start..index]);
+                    start = index + 1;
+                }
+                _ => {}
             }
         }
-        if types.is_empty() {
-            continue;
+        parts.push(&args[start..]);
+        parts
+    }
+    fn bound_close(text: &str, args_start: usize) -> Option<usize> {
+        let mut depth = 1usize;
+        for (offset, ch) in text[args_start..].char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(args_start + offset);
+                    }
+                }
+                _ => {}
+            }
         }
-        let name = trait_name(tcx, operation.owner);
-        let entry = lifted.entry(name).or_default();
-        for (_, actual) in types {
-            let ty::Param(param) = actual.kind() else {
-                continue;
-            };
-            let rendered = crate::types::type_param_name(param.name, param.index);
-            if !entry.contains(&rendered) {
-                entry.push(rendered);
+        None
+    }
+    // Completion plans keyed by (implementor owner, trait name): the seeds
+    // recorded at the call sites carry the exact caller-term substitution.
+    // Two seeds disagreeing on the same bound are an ambiguity no positional
+    // rule can resolve, so the bound is left incomplete and the artifact
+    // refuses downstream rather than picking one.
+    let mut plans: BTreeMap<(String, String), Option<Vec<String>>> = BTreeMap::new();
+    for (owner, tr, vector) in seeds {
+        let name = trait_name(tcx, *tr);
+        let key = (owner.clone(), name);
+        match plans.get_mut(&key) {
+            Some(existing) => {
+                if existing.as_ref() != Some(vector) {
+                    *existing = None;
+                }
+            }
+            None => {
+                plans.insert(key, Some(vector.clone()));
             }
         }
     }
-    if lifted.is_empty() {
+    // Bounds written from the function's own operations (the standalone
+    // generic itself) name the function's own canonical parameters.
+    let mut own_lifted: BTreeMap<String, (DefId, Vec<String>)> = BTreeMap::new();
+    for operation in operations {
+        let order = lifted_param_order(std::slice::from_ref(operation));
+        if order.is_empty() {
+            continue;
+        }
+        let entry = own_lifted
+            .entry(trait_name(tcx, operation.owner))
+            .or_insert_with(|| (operation.owner, Vec::new()));
+        for param in order {
+            if !entry.1.contains(&param) {
+                entry.1.push(param);
+            }
+        }
+        entry.1.sort();
+        entry.1.dedup();
+    }
+    if plans.is_empty() && own_lifted.is_empty() {
         return generics.to_vec();
     }
     generics
         .iter()
         .map(|generic| {
-            for (name, types) in &lifted {
-                let needle = format!("{name}<");
-                if let Some(at) = generic.find(&needle) {
-                    let insert_at = at + needle.len();
-                    let head = &generic[..insert_at];
-                    let tail = &generic[insert_at..];
-                    if let Some(close) = tail.find('>') {
-                        let existing = &tail[..close];
-                        let missing: Vec<_> = types
-                            .iter()
-                            .filter(|ty| !existing.split(',').map(|part| part.trim()).any(|part| part == ty.as_str()))
-                            .collect();
-                        if !missing.is_empty() {
-                            let addition = missing
-                                .iter()
-                                .map(|ty| ty.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            return format!(
-                                "{head}{existing}, {addition}{}",
-                                &tail[close..]
-                            );
+            let head = generic.split(':').next().unwrap_or("").trim().to_string();
+            let mut result = generic.clone();
+            // Several lifted bounds can share one generic entry; complete
+            // each in place. Seeds take precedence by rustc identity; the
+            // function's own canonical names cover the standalone case.
+            let mut completions: Vec<(String, DefId, Vec<String>)> = Vec::new();
+            for ((owner, name), vector) in &plans {
+                if *owner == head {
+                    if let Some(vector) = vector {
+                        let tr = own_lifted
+                            .get(name)
+                            .map(|(tr, _)| *tr)
+                            .or_else(|| {
+                                seeds
+                                    .iter()
+                                    .find(|(_, tr, _)| trait_name(tcx, *tr) == *name)
+                                    .map(|(_, tr, _)| *tr)
+                            });
+                        if let Some(tr) = tr {
+                            completions.push((name.clone(), tr, vector.clone()));
                         }
                     }
                 }
             }
-            generic.clone()
+            for (name, (tr, params)) in &own_lifted {
+                if completions.iter().any(|(existing, _, _)| existing == name) {
+                    continue;
+                }
+                completions.push((name.clone(), *tr, params.clone()));
+            }
+            for (name, owner, params) in completions {
+                let needle = format!("{name}<");
+                let Some(at) = result.find(&needle) else {
+                    continue;
+                };
+                let args_start = at + needle.len();
+                let Some(close) = bound_close(&result, args_start) else {
+                    continue;
+                };
+                let existing_text = &result[args_start..close];
+                let existing = if existing_text.trim().is_empty() {
+                    0
+                } else {
+                    split_top_level(existing_text).len()
+                };
+                let unlifted = tcx
+                    .generics_of(owner)
+                    .own_params
+                    .iter()
+                    .filter(|param| {
+                        matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                            && param.name != rustc_span::kw::SelfUpper
+                    })
+                    .count()
+                    + associated_types(tcx, owner).len();
+                if existing < unlifted {
+                    continue;
+                }
+                let filled = existing - unlifted;
+                if filled >= params.len() {
+                    continue;
+                }
+                let addition = params[filled..].join(", ");
+                let separator = if existing == 0 { "" } else { ", " };
+                result = format!(
+                    "{}{separator}{addition}{}",
+                    &result[..close],
+                    &result[close..]
+                );
+            }
+            result
         })
         .collect()
 }
@@ -5685,7 +5799,7 @@ impl<'tcx> Function<'tcx> {
         } else {
             self.generics.clone()
         };
-        generics = generics_with_lifted_bounds(tcx, &generics, &self.operations);
+        generics = generics_with_lifted_bounds(tcx, &generics, &self.operations, &self.lifted_bound_seeds);
         if self.operations.is_empty() {
             for operation in &self.loan_operations {
                 operation.relax_receiver(&mut generics);
@@ -5807,7 +5921,7 @@ impl<'tcx> Function<'tcx> {
                 }
                 let mut head2 = format!("{vis} fn {}", self.name);
                 if !self.generics.is_empty() {
-                    head2.push_str(&format!("<{}>", generics_with_lifted_bounds(tcx, &self.generics, &self.operations).join(", ")));
+                    head2.push_str(&format!("<{}>", generics_with_lifted_bounds(tcx, &self.generics, &self.operations, &self.lifted_bound_seeds).join(", ")));
                 }
                 head2.push_str(&format!("({args2})"));
                 if self.output != "()" {
@@ -5903,7 +6017,15 @@ pub struct Program<'tcx> {
     // only source of witness rows for lifted operations, because rustc
     // proves each instantiation by monomorphizing it.
     pub lifted_instantiations: std::cell::RefCell<
-        HashMap<(DefId, String), (Ty<'tcx>, BTreeSet<Vec<String>>)>,
+        HashMap<(DefId, String), (Ty<'tcx>, BTreeSet<Vec<String>>, bool)>,
+    >,
+    // Witness bound completions recorded at the call sites themselves, in
+    // caller terms: (implementor owner name, trait, positional lifted
+    // arguments). The call substitution is the only place where the rustc
+    // identity of what flows into each lifted slot is known; inferring it
+    // from names anywhere downstream cannot survive renaming or reordering.
+    pub lifted_bound_seeds: std::cell::RefCell<
+        HashMap<Key<'tcx>, Vec<(String, DefId, Vec<String>)>>,
     >,
 }
 
@@ -6553,9 +6675,17 @@ impl<'tcx> Program<'tcx> {
                 {
                     return false;
                 }
-                return covered
+                if covered
                     .iter()
-                    .any(|ty| tcx.erase_and_anonymize_regions(*ty) == erased);
+                    .any(|ty| tcx.erase_and_anonymize_regions(*ty) == erased)
+                {
+                    return true;
+                }
+                // No row, no conflict: concrete instances resolve and
+                // inline the rustc-selected method bodies directly, so a
+                // fully concrete use needs no witness row at all. Rows are
+                // the encoding only for the surviving generic bodies —
+                // fall through to the ordinary concrete-impl validation.
             }
         }
         if tcx.lang_items().iterator_trait() == Some(owner)
@@ -7480,10 +7610,14 @@ impl<'tcx> Program<'tcx> {
         let mut rows = Vec::new();
         let mut conflicted = Vec::new();
         let mut covered = Vec::new();
-        for ((owner, implementor), (implementor_ty, vectors)) in
+        for ((owner, implementor), (implementor_ty, vectors, poisoned)) in
             self.lifted_instantiations.borrow().iter()
         {
             if *owner != tr {
+                continue;
+            }
+            if *poisoned {
+                conflicted.push(*implementor_ty);
                 continue;
             }
             if vectors.len() > 1 {
@@ -7674,6 +7808,12 @@ impl<'tcx> Program<'tcx> {
                             }))
                 };
                 if unsupported {
+                    if std::env::var("BA_DEBUG_LIFTED").is_ok() {
+                        let f = &self.functions[&id];
+                        eprintln!("cw-fail {:?}: solver={:?} concrete={:?} transitive={:?}",
+                            id, f.solver_witnesses, f.concrete_witnesses,
+                            transitive.get(&id));
+                    }
                     self.functions.get_mut(&id).unwrap().todo =
                         Some("concrete trait witness".into());
                     changed = true;
@@ -9787,6 +9927,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         cross_impls: std::cell::RefCell::new(Vec::new()),
         failed_instances: std::cell::RefCell::new(HashSet::new()),
         lifted_instantiations: std::cell::RefCell::new(HashMap::new()),
+        lifted_bound_seeds: std::cell::RefCell::new(HashMap::new()),
         global_names: used,
     };
     for &key in &ids {
@@ -10569,6 +10710,56 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     bound = format!("{bound}<{}>", arguments.join(", "));
                 }
             }
+            // A trait whose operations lift method-level parameters carries
+            // associated types positionally before those parameters. The
+            // caller proves the implementor's bound, so the projections
+            // normalize in the caller's environment exactly like the
+            // IntoIterator case; the lifted slots are then completed
+            // positionally when the signature is assembled.
+            if let Witness::Trait(tr) = kind
+                && writable
+                && !tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tr)
+                // The iterator families have their own witness machinery
+                // above: their method-level accumulators (try_fold's B)
+                // are body-local existentials, never caller-provable bound
+                // arguments, and double-processing Item corrupts the arity.
+                && !tcx.is_lang_item(tr, crate::LangItem::Iterator)
+                && !(tcx.crate_name(tr.krate).as_str() == "core"
+                    && tcx.item_name(tr).as_str() == "DoubleEndedIterator")
+                && program.functions.values().any(|f| {
+                    f.todo.is_none()
+                        && f.operations.iter().any(|op| {
+                            op.owner == tr
+                                && op.method_types
+                                    .iter()
+                                    .any(|(_, ty)| matches!(ty.kind(), ty::Param(_)))
+                        })
+                })
+            {
+                let mut arguments = Vec::new();
+                for item in associated_types(tcx, tr) {
+                    let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, [self_ty]);
+                    let normalized = tcx
+                        .try_normalize_erasing_regions(
+                            ty::TypingEnv::post_analysis(tcx, key.id),
+                            ty::Unnormalized::new_wip(projection),
+                        )
+                        .unwrap_or(projection);
+                    let Ok(value) = propagation_type_string(tcx, &program.types, normalized)
+                    else {
+                        writable = false;
+                        break;
+                    };
+                    if normalized.has_non_region_param() && !heads.contains(&value) {
+                        writable = false;
+                        break;
+                    };
+                    arguments.push(value);
+                }
+                if writable && !arguments.is_empty() {
+                    bound = format!("{bound}<{}>", arguments.join(", "));
+                }
+            }
             if let Witness::Trait(tr) = kind
                 && writable && tcx.fn_trait_kind_from_def_id(tr).is_some()
             {
@@ -11033,6 +11224,132 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     for (caller, required) in concrete_witnesses {
         transitive_witnesses.entry(caller).or_default().extend(required);
     }
+    // Concrete lifted witness rows are collected here, after every body
+    // has been lowered: the callee operation lists are complete, so the
+    // collection cannot depend on the order lowering happened to pick.
+    // The substitution at each recorded call carries the same rustc
+    // positional identity the in-lowering hook uses for the seeds.
+    {
+        let mut collected_rows: Vec<(DefId, String, Ty, Vec<String>)> = Vec::new();
+        for (caller_key, f) in &program.functions {
+            if f.todo.is_some() {
+                continue;
+            }
+            for call in &f.calls {
+                let Some(args) = call.target.args else {
+                    continue;
+                };
+                let callee = &program.functions[&call.target];
+                if callee.todo.is_some() {
+                    continue;
+                }
+                let mut lifted_traits: HashMap<DefId, Vec<(String, u32)>> = HashMap::new();
+                for operation in &callee.operations {
+                    let lifted: Vec<(String, u32)> = operation
+                        .method_types
+                        .iter()
+                        .filter_map(|(name, ty)| {
+                            if let ty::Param(param) = ty.kind() {
+                                Some((name.clone(), param.index))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if !lifted.is_empty() {
+                        lifted_traits.entry(operation.owner).or_insert(lifted);
+                    }
+                }
+                for (witness_trait, lifted) in lifted_traits {
+                    let mut implementor_index = None;
+                    let mut ambiguous = false;
+                    for clause in tcx.param_env(call.target.id).caller_bounds() {
+                        let Some(bound) = clause.as_trait_clause() else {
+                            continue;
+                        };
+                        let bound = bound.skip_binder();
+                        if bound.trait_ref.def_id != witness_trait {
+                            continue;
+                        }
+                        if let ty::Param(param) = bound.trait_ref.args.type_at(0).kind() {
+                            if implementor_index.is_some_and(|index| index != param.index) {
+                                ambiguous = true;
+                                break;
+                            }
+                            implementor_index = Some(param.index);
+                        }
+                    }
+                    let Some(implementor_index) = implementor_index.filter(|_| !ambiguous)
+                    else {
+                        continue;
+                    };
+                    let Some(implementor) = args
+                        .get(implementor_index as usize)
+                        .and_then(|arg| arg.as_type())
+                    else {
+                        continue;
+                    };
+                    if implementor.has_non_region_param() {
+                        continue;
+                    }
+                    if lifted.iter().any(|(_, index)| match args.get(*index as usize).and_then(|arg| arg.as_type()) {
+                        Some(actual) => actual.has_non_region_param(),
+                        None => true,
+                    }) {
+                        continue;
+                    }
+                    let Ok(implementor_name) = program.types.blood(implementor) else {
+                        continue;
+                    };
+                    let mut vector = Vec::new();
+                    let mut vector_supported = true;
+                    for (_, index) in &lifted {
+                        let Some(actual) = args.get(*index as usize).and_then(|arg| arg.as_type()) else {
+                            vector_supported = false;
+                            break;
+                        };
+                        let Ok(rendered) = program.types.blood(actual) else {
+                            vector_supported = false;
+                            break;
+                        };
+                        vector.push(rendered);
+                    }
+                    if !vector_supported {
+                        continue;
+                    }
+                    let mut ordered: Vec<(String, String)> = lifted
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .zip(vector)
+                        .collect();
+                    ordered.sort();
+                    let vector: Vec<String> = ordered.into_iter().map(|(_, rendered)| rendered).collect();
+                    collected_rows.push((witness_trait, implementor_name, implementor, vector));
+                }
+            }
+            let _ = caller_key;
+        }
+        if std::env::var("BA_DEBUG_LIFTED").is_ok() {
+            eprintln!("postpass rows: {:?}", collected_rows);
+        }
+        let mut registry = program.lifted_instantiations.borrow_mut();
+        for (witness_trait, implementor_name, implementor, vector) in collected_rows {
+            let key_pair = (witness_trait, implementor_name);
+            let erased = tcx.erase_and_anonymize_regions(implementor);
+            if let Some((existing, vectors, poisoned)) = registry.get_mut(&key_pair) {
+                if tcx.erase_and_anonymize_regions(*existing) == erased {
+                    vectors.insert(vector);
+                } else {
+                    vectors.clear();
+                    *poisoned = true;
+                }
+            } else {
+                let mut vectors = BTreeSet::new();
+                vectors.insert(vector);
+                registry.insert(key_pair, (implementor, vectors, false));
+            }
+        }
+    }
     program.validate_concrete_witnesses(&ids, &transitive_witnesses);
     crate::lower::emit_state_methods(&mut program, &ids, &mut definitions);
     program.propagate(&ids);
@@ -11160,6 +11477,17 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             ensure_generic_bound(&mut f.generics, &root, &bound);
         }
     }
+    // Seeds recorded during lowering belong to the surviving record of
+    // their owner even when the body was lowered again through retries or
+    // instance requests: drain them only once lowering has fully settled.
+    let drained_seeds: HashMap<Key, Vec<(String, DefId, Vec<String>)>> =
+        program.lifted_bound_seeds.borrow_mut().drain().collect();
+    for (seed_key, seeds) in drained_seeds {
+        if let Some(f) = program.functions.get_mut(&seed_key) {
+            f.lifted_bound_seeds.extend(seeds);
+        }
+    }
+
     let mut items = Vec::new();
     let mut derived = Vec::new();
     let mut instances = Vec::new();
@@ -11327,11 +11655,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         // lifted to shared parameters of the synthetic trait: the operation
         // declaration names the method's canonical parameter, so the trait
         // must bind exactly that name for the dispatch to typecheck.
-        for operation in operations.values() {
-            for (method_key, actual) in &operation.method_types {
-                if actual.has_non_region_param() && !params.contains(method_key) {
-                    params.push(method_key.clone());
-                }
+        let lifted_order = lifted_param_order(&operations.values().cloned().collect::<Vec<_>>());
+        for method_key in lifted_order {
+            if !params.contains(&method_key) {
+                params.push(method_key);
             }
         }
         let nested = operations.values().find_map(|op| {
