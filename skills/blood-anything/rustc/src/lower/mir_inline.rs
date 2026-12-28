@@ -8617,6 +8617,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ty::Ref(_, _, hir::Mutability::Mut) => false,
                     ty::Ref(_, _, hir::Mutability::Not) => !self.program.types.snapshot_ref(*input),
                     _ if input.has_escaping_bound_vars() => true,
+                    // Type parameters and opaque iterator composites are
+                    // affine Blood values already: binding them once at the
+                    // inline entry preserves the caller's move semantics,
+                    // since MIR consumes a by-value parameter at most once
+                    // per path by construction.
+                    _ if matches!(input.kind(), ty::Param(_)) => false,
                     _ => {
                         !self.program.types.is_copy(*input)
                             && !self.program.types.cloneable_data(*input)
