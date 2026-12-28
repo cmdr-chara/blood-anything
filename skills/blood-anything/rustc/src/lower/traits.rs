@@ -1452,8 +1452,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             .contains(&(tr, param.index))
     }
 
-    fn iterator_primitive(&mut self, owner: DefId, method: DefId, name: &str) {
+    pub(super) fn iterator_primitive(&mut self, owner: DefId, method: DefId, name: &str) {
         let (access, result) = match name {
+            "len" => ("", "u64"),
             "size_hint" => ("", "(u64, Option<u64>)"),
             "next" | "next_back" => ("mut ", "Option<Self_Item>"),
             _ => unreachable!(),

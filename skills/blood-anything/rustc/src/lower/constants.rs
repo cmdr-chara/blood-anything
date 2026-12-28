@@ -409,6 +409,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         .then_some(element)
     }
 
+    // Inline tables need a common backing type for slice fields of different
+    // lengths. Keep the storage alive for the whole loop, not just one row.
+    pub(super) fn owned_table_type(&self, array: Ty<'tcx>) -> Result<Option<String>, String> {
+        let ty::Array(row, length) = *array.kind() else {
+            return Ok(None);
+        };
+        let ty::Tuple(fields) = row.kind() else {
+            return Ok(None);
+        };
+        if !fields.iter().any(|field| self.table_element(field).is_some()) {
+            return Ok(None);
+        }
+        let length = length.try_to_target_usize(self.tcx).ok_or("table length")?;
+        let fields = fields.iter().map(|field| {
+            if let Some(element) = self.table_element(field) {
+                Ok(format!("Vec<{}>", self.ty(element)?))
+            } else {
+                self.ty(field)
+            }
+        }).collect::<Result<Vec<_>, String>>()?;
+        let comma = if fields.len() == 1 { "," } else { "" };
+        Ok(Some(format!("[({}{comma}); {length}]", fields.join(", "))))
+    }
+
     // A unit variant value carries no owned payload even when other variants
     // of its type do. Duplicating that tag cannot run a destructor, move heap
     // ownership or observe an address in Blood's reference-erased semantics,

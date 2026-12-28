@@ -1542,12 +1542,32 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     let reverse = terminal.as_str() == "rfind"
                         && self.tcx.crate_name(tr.krate).as_str() == "core"
                         && self.tcx.item_name(tr).as_str() == "DoubleEndedIterator";
+                    let mut reverse_cursor = None;
                     if forward && terminal.as_str() == "find_map"
                         && let Some((base, owner, _)) =
                             crate::types::reversed_reborrow(self.tcx, self.check, method, receiver)
-                        && let ty::Param(param) = self.check.expr_ty(base).peel_refs().kind()
+                    {
+                        if let ty::Param(param) = self.check.expr_ty(base).peel_refs().kind() {
+                            self.uses.insert((owner, param.index));
+                            self.iterator_cursors.insert(param.index);
+                        } else {
+                            reverse_cursor = Some((base, owner));
+                        }
+                    } else if terminal.as_str() == "rfold"
+                        && self.tcx.crate_name(tr.krate).as_str() == "core"
+                        && self.tcx.item_name(tr).as_str() == "DoubleEndedIterator"
+                    {
+                        reverse_cursor = Some((receiver, tr));
+                    }
+                    if let Some((base, owner)) = reverse_cursor
+                        && let Some(inner) = crate::types::enumerate_cursor_inner(
+                            self.tcx, self.check.expr_ty(base).peel_refs(),
+                        )
+                        && let ty::Param(param) = inner.kind()
+                        && let Some(exact) = crate::types::exact_size_iterator(self.tcx)
                     {
                         self.uses.insert((owner, param.index));
+                        self.uses.insert((exact, param.index));
                         self.iterator_cursors.insert(param.index);
                     }
                     if (forward || reverse)
@@ -8159,6 +8179,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 let std_iterator =
                     tcx.is_lang_item(tr.def_id, crate::LangItem::Iterator) || double_ended;
                 let concrete_local_iterator = (std_iterator
+                    || Some(tr.def_id) == crate::types::exact_size_iterator(tcx)
                     || tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tr.def_id))
                     && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty());
                 let concrete_local_deref = tcx.lang_items().deref_trait() == Some(tr.def_id)

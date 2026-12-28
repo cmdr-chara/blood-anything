@@ -210,6 +210,20 @@ struct MutableArrayChunk {
     source: String,
     width: u64,
     at: String,
+    offset: Option<String>,
+}
+
+impl MutableArrayChunk {
+    fn lane(&self, index: u64) -> String {
+        let mut position = format!("{} * {}", self.at, self.width);
+        if let Some(offset) = &self.offset {
+            position = format!("({offset}) + ({position})");
+        }
+        if index != 0 {
+            position.push_str(&format!(" + {index}"));
+        }
+        format!("{}[{position}]", self.source)
+    }
 }
 
 #[derive(Clone)]
@@ -2333,6 +2347,32 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Some((base, width, *element))
     }
 
+    // Fixed-array chunks of a mutable slice are flattened into their owner.
+    // A contiguous subslice contributes its scalar offset; chunk ordinals stay
+    // relative to the beginning of that view, exactly as in Rust.
+    fn mutable_array_chunk_owner(
+        &mut self,
+        base: &'tcx Expr<'tcx>,
+    ) -> Result<Option<(String, String, Option<String>)>, String> {
+        // Lazy iterators can be consumed several statements after construction.
+        // Only use subslice bounds already evaluated at the binding site.
+        if let Some(key) = self.expr_local(base)
+            && let Some(alias) = self.mutable_range_aliases.get(&key)
+        {
+            let len = alias.length();
+            return Ok(Some((alias.base.clone(), len, Some(alias.start.clone()))));
+        }
+        let mut place_setup = Vec::new();
+        let Some(place) = self.exclusive_place(base, &mut place_setup)? else {
+            return Ok(None);
+        };
+        if !place_setup.is_empty() || self.contains_partial_slice(base) {
+            return Err("computed mutable array chunks place".into());
+        }
+        let len = format!("{place}.len()");
+        Ok(Some((place, len, None)))
+    }
+
     fn mutable_array_chunk_local(&self, expr: &Expr<'tcx>) -> Option<MutableArrayChunk> {
         let mut cursor = expr;
         while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
@@ -2358,34 +2398,37 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let Some(view) = self.mutable_array_chunk_local(expr) else {
             return Ok(None);
         };
-        let E::Lit(lit) = index.kind else {
-            return Err("computed mutable array chunk index".into());
+        let at = match index.kind {
+            E::Lit(lit) => match lit.node {
+                LitKind::Int(at, _) => at.get(),
+                _ => return Err("mutable array chunk index".into()),
+            },
+            E::Path(ref path) => {
+                let Res::Local(key) = self.check.qpath_res(path, index.hir_id) else {
+                    return Err("computed mutable array chunk index".into());
+                };
+                let Some(bound) = self.bindings.get(&key) else {
+                    return Err("computed mutable array chunk index".into());
+                };
+                let Some(digits) = bound.strip_suffix("u64") else {
+                    return Err("computed mutable array chunk index".into());
+                };
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("computed mutable array chunk index".into());
+                }
+                digits.parse::<u128>().map_err(|_| "mutable array chunk index".to_string())?
+            }
+            _ => return Err("computed mutable array chunk index".into()),
         };
-        let LitKind::Int(at, _) = lit.node else {
-            return Err("mutable array chunk index".into());
-        };
-        let at = at.get();
         if at >= u128::from(view.width) {
             return Err("mutable array chunk index".into());
         }
-        let position = if at == 0 {
-            format!("{} * {}", view.at, view.width)
-        } else {
-            format!("{} * {} + {at}", view.at, view.width)
-        };
-        Ok(Some(format!("{}[{position}]", view.source)))
+        Ok(Some(view.lane(at as u64)))
     }
 
     fn mutable_array_chunk_value(&self, view: &MutableArrayChunk) -> String {
         let elements = (0..view.width)
-            .map(|i| {
-                let position = if i == 0 {
-                    format!("{} * {}", view.at, view.width)
-                } else {
-                    format!("{} * {} + {i}", view.at, view.width)
-                };
-                format!("{}[{position}]", view.source)
-            })
+            .map(|i| view.lane(i))
             .collect::<Vec<_>>()
             .join(", ");
         format!("[{elements}]")
@@ -9503,27 +9546,35 @@ let {pair} = {value}[{at}].clone()
                         self.chars_snapshots.insert(key);
                         continue;
                     }
-                    // A grouped slice iterator constructor has no effect and
-                    // its owner cannot be mutated while the borrow is live.
-                    // Delaying that constructor to its single use is therefore
-                    // exact even when another independent iterator is built in
-                    // between.
+                    // A shared iterator borrows the slice, not the binding that
+                    // holds its descriptor. Capture unstable receivers now so
+                    // a later reassignment cannot redirect the iterator.
                     if let Some(init) = local.init
                         && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
                             local.pat.kind
                         && local.els.is_none()
                         && let E::MethodCall(_, recv, [], _) = init.kind
-                        && self
-                            .check
-                            .type_dependent_def_id(init.hir_id)
-                            .is_some_and(|id| {
-                                matches!(self.tcx.item_name(id).as_str(), "iter" | "iter_mut")
-                                    && (self.direct_array_chunks_parts(recv).is_some()
-                                        || self.direct_mutable_array_chunks_parts(init).is_some())
-                            })
+                        && let Some(id) = self.check.type_dependent_def_id(init.hir_id)
+                        && self.inherent_slice_method(id, &["iter", "iter_mut"])
                     {
-                        self.lazy_iterators.insert(key, init);
-                        continue;
+                        let shared = self.direct_array_chunks_parts(recv);
+                        if shared.is_some() || self.direct_mutable_array_chunks_parts(init).is_some() {
+                            if let Some((base, _, element, _)) = shared
+                                && !self.local_field_place(base)
+                            {
+                                let source = self.unique_local(format!(
+                                    "baChunksSource{}", key.local_id.as_u32()
+                                ));
+                                lines.push(format!(
+                                    "let {source}: [{}] = {}",
+                                    self.ty(element)?,
+                                    self.expr(base)?
+                                ));
+                                self.expr_substitutions.insert(base.hir_id, source);
+                            }
+                            self.lazy_iterators.insert(key, init);
+                            continue;
+                        }
                     }
                     if let Some(init) = local.init
                         && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
@@ -9555,15 +9606,11 @@ let {pair} = {value}[{at}].clone()
                                         | "filter_map"
                                         | "flatten"
                                 );
-                                let grouped = matches!(name.as_str(), "iter" | "iter_mut")
-                                    && matches!(init.kind, E::MethodCall(_, recv, [], _)
-                                        if self.direct_array_chunks_parts(recv).is_some()
-                                            || self.direct_mutable_array_chunks_parts(init).is_some());
                                 // A local str or String has no evaluation effects.
                                 // Construct its Chars at the immediately following use.
                                 let text = self.direct_chars_receiver(init)
                                     .is_some_and(|recv| self.expr_local(recv).is_some());
-                                adapter || grouped || text || self.parallel_slice_owner(init).is_some()
+                                adapter || text || self.parallel_slice_owner(init).is_some()
                             })
                         && match b.stmts.get(statement_index + 1).map(|next| next.kind) {
                             Some(StmtKind::Let(next)) => next.init,
@@ -12676,12 +12723,7 @@ let {pair} = {value}[{at}].clone()
                     let array_ty = self.ty(self.check.expr_ty(x))?;
                     let mut lines = vec![format!("let {rhs}: {array_ty} = {}", self.value(y)?)];
                     for i in 0..view.width {
-                        let position = if i == 0 {
-                            format!("{} * {}", view.at, view.width)
-                        } else {
-                            format!("{} * {} + {i}", view.at, view.width)
-                        };
-                        lines.push(format!("{}[{position}] = {rhs}[{i}]", view.source));
+                        lines.push(format!("{} = {rhs}[{i}]", view.lane(i)));
                     }
                     return Ok(block(&lines));
                 }

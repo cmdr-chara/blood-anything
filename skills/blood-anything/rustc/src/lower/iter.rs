@@ -1511,7 +1511,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && let E::MethodCall(_, receiver, [.., callback], _) = parent.kind
                 && callback.hir_id == closure_id
                 && ((self.iterator_method(parent, "find_map")
-                    && self.enumerated_cursor(receiver).is_some())
+                    && (self.enumerated_cursor(receiver).is_some()
+                        || self.check.type_dependent_def_id(parent.hir_id)
+                            .and_then(|id| self.reverse_enumerated_cursor(id, receiver)).is_some()))
                     || (body.params.last().is_some_and(|p| p.pat.hir_id == pattern.hir_id)
                         && self.enumerated_fold(parent, receiver).is_some()))
             {
@@ -1951,6 +1953,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let ty = self.check.expr_ty(recv);
         let borrowed = self.check.expr_ty_adjusted(recv).is_ref();
+        if let E::AddrOf(_, hir::Mutability::Not, table) = recv.kind
+            && let E::Path(ref path) = table.kind
+            && matches!(self.check.qpath_res(path, table.hir_id),
+                Res::Def(DefKind::Const | DefKind::Static { .. }, _))
+            && let Some(storage) = self.owned_table_type(self.check.expr_ty(table))?
+        {
+            let name = self.unique_local(format!("baTable{}", table.hir_id.local_id.as_u32()));
+            setup.push(format!("let {name}: {storage} = {}", self.expr(table)?));
+            return Ok(name);
+        }
         // A plain loop can evaluate its borrow directly, even for adj[v].
         // Iterating an owned Copy array still needs an independent snapshot.
         // Give literal elements (including tuple fields) a typed slot.
@@ -2269,6 +2281,58 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         lines.push(result);
         Ok(Some(block(&lines)))
+    }
+
+    fn repeat_value(&self, call: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+        if let E::Call(fun, [value]) = call.kind
+            && matches!(fun.kind, E::Path(_))
+            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+            && !id.is_local()
+            && self.tcx.crate_name(id.krate).as_str() == "core"
+            && matches!(
+                self.tcx.def_path_str(id).as_str(),
+                "core::iter::repeat" | "std::iter::repeat"
+            )
+        {
+            return Some(value);
+        }
+        None
+    }
+
+    // A repeated shared scalar after a slice makes the right side of a zip
+    // inexhaustible. Capture both operands in order, including the fallback
+    // even when the left iterator is empty.
+    fn padded_zip_item(
+        &mut self,
+        other: &'tcx Expr<'tcx>,
+        ordinal: &str,
+        setup: &mut Vec<String>,
+    ) -> Result<Option<String>, String> {
+        if let E::MethodCall(_, prefix, [tail], _) = other.kind
+            && self.iterator_method(other, "chain")
+            && let E::MethodCall(_, data, [], _) = prefix.kind
+            && let Some(id) = self.check.type_dependent_def_id(prefix.hir_id)
+            && self.inherent_slice_method(id, &["iter"])
+            && let ty::Slice(element) = *self.check.expr_ty(data).peel_refs().kind()
+            && element.is_primitive()
+            && !wide_int(element)
+            && let Some(value) = self.repeat_value(tail)
+            && let ty::Ref(_, inner, hir::Mutability::Not) = *self.check.expr_ty(value).kind()
+            && inner == element
+            && self.check.expr_adjustments(value).is_empty()
+        {
+            let source = self.collection(data, true, setup)?;
+            let default = self.unique_local("baZipDefault".into());
+            setup.push(format!(
+                "let {default}: {} = {}",
+                self.ty(element)?,
+                self.expr(value)?
+            ));
+            return Ok(Some(format!(
+                "if {ordinal} < {source}.len() {{ {source}[{ordinal}] }} else {{ {default} }}"
+            )));
+        }
+        Ok(None)
     }
 
     fn direct_chain(
@@ -2939,14 +3003,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .trait_of_assoc(id)
                     .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Iterator))
                 && let [count] = args
-                && let E::Call(fun, [value]) = recv.kind
-                && let ty::FnDef(repeat_id, _) = *self.check.expr_ty(fun).kind()
-                && !repeat_id.is_local()
-                && self.tcx.crate_name(repeat_id.krate).as_str() == "core"
-                && matches!(
-                    self.tcx.def_path_str(repeat_id).as_str(),
-                    "core::iter::repeat" | "std::iter::repeat"
-                )
+                && let Some(value) = self.repeat_value(recv)
             {
                 let element_ty = self.check.expr_ty(value);
                 let scalar = element_ty.is_primitive() && !wide_int(element_ty);
@@ -3536,6 +3593,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let child_prefer_indexed = (prefer_indexed
                     || matches!(op.as_str(), "step_by" | "take" | "skip" | "rev" | "zip"))
                     && op.as_str() != "flat_map";
+                // An inner zip builds one pair per loop ordinal. Save the ordinal
+                // before lowering replaces it with the pair binding.
+                let nested_zip = (op.as_str() == "zip" && self.iterator_method(recv, "zip"))
+                    .then(|| item.clone());
                 let (mut source, indexable) = self.pipeline_mode(
                     recv,
                     before_args,
@@ -4012,6 +4073,23 @@ impl<'tcx> Lower<'_, 'tcx> {
                                     .get(&source)
                                     .map(|sealed| sealed.ordinal.clone())
                             });
+                        // The infinite suffix never shortens the left iterator.
+                        // Keep its steps intact and index the prefix by the loop
+                        // ordinal, even for a reversed or strided left input.
+                        if let Some(ordinal) = left_ordinal.as_ref().or(nested_zip.as_ref())
+                            && source.starts_with("0..")
+                            && !steps.iter().any(|s| s.contains("continue") || s.contains("break"))
+                            && let Some(value) = self.padded_zip_item(other, ordinal, setup)?
+                        {
+                            self.sealed_positions.remove(&source);
+                            let pair = self.unique_local(format!(
+                                "baZipPair{}",
+                                x.hir_id.local_id.as_u32()
+                            ));
+                            steps.push(format!("let {pair} = ({item}, {value})"));
+                            *item = pair;
+                            return Ok((source, false));
+                        }
                         if let Some(ordinal) = left_ordinal
                             && let Some(left_len) = source.strip_prefix("0..")
                             && !steps
@@ -4634,7 +4712,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // The adapter is already constructed. Its fold delegates to the
     // underlying fold starting at the current count, even after a partial read.
     fn enumerated_fold(&self, call: &Expr<'tcx>, recv: &Expr<'tcx>) -> Option<Ty<'tcx>> {
-        if !self.iterator_method(call, "fold") || !self.moved_field(recv) {
+        if !self.fold_terminal(call) || !self.moved_field(recv) {
             return None;
         }
         self.enumerated_inner(self.check.expr_ty(recv))
@@ -4827,6 +4905,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             || matches!(self.tcx.item_name(terminal).as_str(), "rfind" | "rfold");
         let recv = reborrow.map_or(recv, |(base, _, _)| base);
         let receiver_ty = self.check.expr_ty_adjusted(recv);
+        if reborrow.is_some() && self.program.types.enumerate_inner(receiver_ty.peel_refs()).is_some() {
+            return Ok(None);
+        }
         let cursor = match *receiver_ty.kind() {
             ty::Ref(_, inner, hir::Mutability::Mut) if self.iterator_cursor_place(terminal, recv) => Some(inner),
             ty::Param(_) if matches!(self.tcx.item_name(terminal).as_str(), "fold" | "rfold") => {
@@ -4940,6 +5021,72 @@ impl<'tcx> Lower<'_, 'tcx> {
         steps.push(format!("{place}.count += 1"));
         *item = pair;
         Ok(Some(format!("{witness}.next(mut {place}.iter)")))
+    }
+
+    fn reverse_enumerated_cursor(
+        &self,
+        terminal: DefId,
+        recv: &'tcx Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, DefId, Ty<'tcx>)> {
+        let (base, owner, _) =
+            crate::types::reversed_reborrow(self.tcx, &self.check, terminal, recv)?;
+        if !self.iterator_cursor_place(terminal, base) {
+            return None;
+        }
+        Some((base, owner, self.enumerated_cursor(base)?))
+    }
+
+    // Enumerate reads len once before either reverse reduction. Backward
+    // consumption leaves count untouched, including on short-circuit.
+    fn poll_reverse_enumerated_cursor(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        inner: Ty<'tcx>,
+        owner: DefId,
+        terminal: DefId,
+        before_poll: &mut Vec<String>,
+        steps: &mut Vec<String>,
+        item: &mut String,
+    ) -> Result<Option<String>, String> {
+        let tcx = self.tcx;
+        let exact = crate::types::exact_size_iterator(tcx).ok_or("ExactSizeIterator")?;
+        let method = |tr: DefId, name: &str| {
+            tcx.associated_items(tr).in_definition_order()
+                .find(|item| item.name().as_str() == name)
+                .map(|item| item.def_id)
+                .ok_or("reverse iterator method")
+        };
+        let try_rfold = method(owner, "try_rfold")?;
+        let consuming = tcx.item_name(terminal).as_str() == "rfold";
+        if let ty::Param(param) = inner.kind() {
+            self.default_reductions.insert((try_rfold, param.index));
+            if consuming {
+                self.default_reductions.insert((terminal, param.index));
+            }
+            for tr in [owner, exact] {
+                self.propagated_refs.borrow_mut().push(ty::TraitRef::new(tcx, tr, [inner]));
+            }
+        } else {
+            let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            if traits::iterator_method_overridden(tcx, env, try_rfold, inner)
+                || consuming && traits::iterator_method_overridden(tcx, env, terminal, inner)
+            {
+                return Err("reverse iterator reduction witness".into());
+            }
+            self.concrete_witnesses.extend([(owner, inner), (exact, inner)]);
+        }
+        self.iterator_primitive(owner, method(owner, "next_back")?, "next_back");
+        self.iterator_primitive(exact, method(exact, "len")?, "len");
+        let place = self.expr(recv)?;
+        let total = self.unique_local("baEnumerateTotal".into());
+        let pair = self.unique_local("baEnumerated".into());
+        let size = crate::types::trait_name(tcx, exact);
+        let witness = crate::types::trait_name(tcx, owner);
+        before_poll.push(format!("let {total}: u64 = {place}.count + {size}.len({place}.iter)"));
+        steps.push(format!("{total} -= 1"));
+        steps.push(format!("let {pair} = ({total}, {item})"));
+        *item = pair;
+        Ok(Some(format!("{witness}.next_back(mut {place}.iter)")))
     }
 
     // Enumerate::fold forwards to the underlying fold. The equivalent
@@ -6984,13 +7131,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let ("for_each", [callback]) = (name, args)
             && let Some((base, width, _)) = self.direct_mutable_array_chunks_parts(recv)
         {
-            let mut place_setup = Vec::new();
-            let Some(source_place) = self.exclusive_place(base, &mut place_setup)? else {
+            let Some((source_place, source_len, source_offset)) =
+                self.mutable_array_chunk_owner(base)?
+            else {
                 return Err("mutable array chunks place".into());
             };
-            if !place_setup.is_empty() || self.contains_partial_slice(base) {
-                return Err("computed mutable array chunks place".into());
-            }
             let callback_expr = match callback.kind {
                 E::Path(ref path)
                     if let Res::Local(path_key) = self.check.qpath_res(path, callback.hir_id)
@@ -7022,13 +7167,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                     source: source_place.clone(),
                     width,
                     at: binder.clone(),
+                    offset: source_offset,
                 },
             );
             let lowered = self.iterator_callback(callback, &[&binder], &mut setup);
             self.mutable_array_chunks.remove(&key);
             steps.push(lowered?);
             let len = self.unique_local(format!("baMutChunksLen{n}"));
-            setup.push(format!("let {len}: u64 = {source_place}.len() / {width}"));
+            setup.push(format!("let {len}: u64 = {source_len} / {width}"));
             setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
             return Ok(block(&setup));
         }
@@ -7065,6 +7211,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let hash_rule = if self.order_free_chain(recv) { hash_rule } else { 0 };
         self.hash_reduce = hash_rule;
         let mut opaque_loop = None;
+        let mut before_poll = Vec::new();
         let result_collect = name == "collect" && result_parts(self.tcx, out).is_some();
         // Prove propagation before the pipeline consumes lazy iterator aliases.
         let result_try_operands = if result_collect {
@@ -7086,7 +7233,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             && (self.enumerated_fold(e, recv).is_some()
                 || self.resolved(id, self.check.node_args(e.hir_id)).0 == id)
         {
-            if let Some(inner) = self.enumerated_fold(e, recv) {
+            if let Some((base, owner, inner)) = self.reverse_enumerated_cursor(id, recv) {
+                self.poll_reverse_enumerated_cursor(base, inner, owner, id, &mut before_poll, &mut steps, &mut item)
+            } else if name == "rfold" && let Some(inner) = self.enumerated_fold(e, recv) {
+                let owner = self.tcx.trait_of_assoc(id).ok_or("DoubleEndedIterator")?;
+                self.poll_reverse_enumerated_cursor(recv, inner, owner, id, &mut before_poll, &mut steps, &mut item)
+            } else if let Some(inner) = self.enumerated_fold(e, recv) {
                 self.poll_enumerated_cursor(recv, inner, id, &mut steps, &mut item)
             } else if name == "find_map"
                 && self.iterator_cursor_place(id, recv)
@@ -8006,6 +8158,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         steps.push(update);
         setup.push(format!("let {acc}: {acc_ty} = {init}"));
         setup.extend(captures);
+        setup.extend(before_poll);
         let result = if let Some((outer, field)) = collect_wrap {
             format!("{outer} {{ {field}: {acc} }}")
         } else if let Some(error_blood) = collect_string_result.as_ref() {
@@ -8603,6 +8756,207 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         true
     }
 
+    fn const_usize_expr(&self, expr: &Expr<'tcx>) -> Option<u128> {
+        if let E::Lit(lit) = expr.kind
+            && let LitKind::Int(value, _) = lit.node
+        {
+            return Some(value.get());
+        }
+        let E::Path(ref path) = expr.kind else {
+            return None;
+        };
+        if let Res::Def(DefKind::ConstParam, id) = self.check.qpath_res(path, expr.hir_id) {
+            if self.check.expr_ty(expr) != self.tcx.types.usize {
+                return None;
+            }
+            let index = self
+                .tcx
+                .generics_of(self.id)
+                .param_def_id_to_index(self.tcx, id)?;
+            let value = self
+                .key
+                .args?
+                .get(index as usize)
+                .and_then(|arg| arg.as_const())
+                .and_then(|c| c.try_to_value())?;
+            if value.ty != self.tcx.types.usize {
+                return None;
+            }
+            return value
+                .try_to_bits(self.tcx, ty::TypingEnv::fully_monomorphized())
+                .map(u128::from);
+        }
+        let Res::Def(DefKind::Const | DefKind::AssocConst, id) =
+            self.check.qpath_res(path, expr.hir_id)
+        else {
+            return None;
+        };
+        if self.check.expr_ty(expr) != self.tcx.types.usize {
+            return None;
+        }
+        let args = self.check.node_args(expr.hir_id);
+        if args.len() != self.tcx.generics_of(id).count()
+            || args.has_non_region_param()
+            || args.has_escaping_bound_vars()
+        {
+            return None;
+        }
+        let constant = rustc_middle::mir::UnevaluatedConst::new(id, args);
+        let value = self
+            .tcx
+            .const_eval_resolve(
+                ty::TypingEnv::fully_monomorphized(),
+                constant,
+                expr.span,
+            )
+            .ok()?;
+        value
+            .try_to_bits(rustc_abi::Size::from_bits(self.tcx.data_layout.pointer_size().bits()))
+            .map(u128::from)
+    }
+
+    fn const_exclusive_usize_range(&self, expr: &Expr<'tcx>) -> Option<(u128, u128)> {
+        if !matches!(self.check.expr_ty(expr).kind(), ty::Adt(def, args)
+            if self.tcx.is_lang_item(def.did(), crate::LangItem::Range)
+                && args.type_at(0) == self.tcx.types.usize)
+        {
+            return None;
+        }
+        let E::Struct(_, fields, hir::StructTailExpr::None) = expr.kind else {
+            return None;
+        };
+        let mut start = None;
+        let mut end = None;
+        for field in fields {
+            let value = self.const_usize_expr(field.expr)?;
+            match field.ident.name.as_str() {
+                "start" => start = Some(value),
+                "end" => end = Some(value),
+                _ => return None,
+            }
+        }
+        Some((start?, end?))
+    }
+
+    fn uses_mutable_array_chunk_index(&self, body: &'tcx Expr<'tcx>, key: hir::HirId) -> bool {
+        struct Scan<'a, 'b, 'tcx> {
+            lower: &'a Lower<'b, 'tcx>,
+            key: hir::HirId,
+            found: bool,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for Scan<'_, '_, 'tcx> {
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                if let E::Index(base, index, _) = expr.kind
+                    && let E::Path(ref path) = index.kind
+                    && self.lower.check.qpath_res(path, index.hir_id) == Res::Local(self.key)
+                    && self.lower.mutable_array_chunk_local(base).is_some()
+                {
+                    self.found = true;
+                    return;
+                }
+                intravisit::walk_expr(self, expr);
+            }
+        }
+        let mut scan = Scan {
+            lower: self,
+            key,
+            found: false,
+        };
+        scan.visit_expr(body);
+        scan.found
+    }
+
+    fn loop_control_free(body: &Expr<'tcx>) -> bool {
+        struct Scan {
+            depth: usize,
+            bad: bool,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for Scan {
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                match expr.kind {
+                    E::Closure(_) => return,
+                    E::Loop(..) => {
+                        self.depth += 1;
+                        intravisit::walk_expr(self, expr);
+                        self.depth -= 1;
+                        return;
+                    }
+                    E::Break(..) | E::Continue(_) if self.depth == 0 => {
+                        self.bad = true;
+                        return;
+                    }
+                    _ => {}
+                }
+                intravisit::walk_expr(self, expr);
+            }
+        }
+        let mut scan = Scan { depth: 0, bad: false };
+        scan.visit_expr(body);
+        !scan.bad
+    }
+
+    // Flatten a left-associative zip tree whose leaves are fixed-size chunk
+    // iterators. Exactly one leaf may be mutable; the others are shared. The
+    // constructors are effect-free once their owners are proven stable, so the
+    // whole chain can be scanned at one ordinal without materializing cursors.
+    fn fixed_chunk_zip_parts(
+        &self,
+        source: &'tcx Expr<'tcx>,
+        pat: &'tcx Pat<'tcx>,
+        mutable: &mut Option<(&'tcx Expr<'tcx>, u64, &'tcx Pat<'tcx>, Option<hir::HirId>)>,
+        shared: &mut Vec<(&'tcx Expr<'tcx>, &'tcx Pat<'tcx>)>,
+    ) -> bool {
+        if let E::MethodCall(_, left, [right], _) = source.kind
+            && self.iterator_method(source, "zip")
+            && let PatKind::Tuple([first, second], dots) = pat.kind
+            && dots.as_opt_usize().is_none()
+        {
+            return self.fixed_chunk_zip_parts(left, first, mutable, shared)
+                && self.fixed_chunk_zip_parts(right, second, mutable, shared);
+        }
+        let mut expr = source;
+        let mut lazy_key = None;
+        if let E::Path(ref path) = source.kind
+            && let Res::Local(key) = self.check.qpath_res(path, source.hir_id)
+            && let Some(&init) = self.lazy_iterators.get(&key)
+        {
+            expr = init;
+            lazy_key = Some(key);
+        }
+        let E::MethodCall(_, receiver, [], _) = expr.kind else {
+            return false;
+        };
+        let Some(method) = self.check.type_dependent_def_id(expr.hir_id) else {
+            return false;
+        };
+        if self.tcx.crate_name(method.krate).as_str() != "core" {
+            return false;
+        }
+        match self.tcx.item_name(method).as_str() {
+            "iter_mut" => {
+                if mutable.is_some() {
+                    return false;
+                }
+                let Some((base, width, _)) = self.direct_mutable_array_chunks_parts(expr) else {
+                    return false;
+                };
+                *mutable = Some((base, width, pat, lazy_key));
+                true
+            }
+            "iter" => {
+                let Some((base, _, _, _)) = self.direct_array_chunks_parts(receiver) else {
+                    return false;
+                };
+                if self.expr_local(base).is_none() {
+                    return false;
+                }
+                shared.push((source, pat));
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn zip_length(
         &mut self,
         source: &'tcx Expr<'tcx>,
@@ -8722,6 +9076,30 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             steps.push(self.loop_body(head.hir_id, false, some.body)?);
             setup.push(format!("while !{pending}.is_empty() {}", block(&steps)));
             return Ok(block(&setup));
+        }
+        // Tiny monomorphic index ranges are exact straight-line repetition
+        // when no control edge can leave the loop early. This exposes fixed
+        // chunk lanes as literal places without changing effect order.
+        if let Some((start, end)) = self.const_exclusive_usize_range(source)
+            && start <= end
+            && end - start <= 8
+            && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = field.pat.kind
+            && self.check.instantiate(self.check.node_type(key)) == self.tcx.types.usize
+            && self.uses_mutable_array_chunk_index(some.body, key)
+            && Self::loop_control_free(some.body)
+        {
+            let mut unrolled = Vec::new();
+            for value in start..end {
+                let old = self.bindings.insert(key, format!("{value}u64"));
+                let lowered = self.labeled(head.hir_id, false, |this| this.expr(some.body));
+                if let Some(old) = old {
+                    self.bindings.insert(key, old);
+                } else {
+                    self.bindings.remove(&key);
+                }
+                unrolled.push(lowered?);
+            }
+            return Ok(block(&unrolled));
         }
         // A Blood mut iterator keeps the array borrowed, preventing an
         // immediate clone of its enclosing payload. Index scalar fields
@@ -8941,6 +9319,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                             source: view.source,
                             width,
                             at: current.clone(),
+                            offset: None,
                         },
                     );
                 } else if let Some(view) = tail_view {
@@ -9539,6 +9918,73 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
             return Ok(block(&setup));
         }
+        let mut fixed_mutable = None;
+        let mut fixed_shared = Vec::new();
+        if self.fixed_chunk_zip_parts(zip_source, field.pat, &mut fixed_mutable, &mut fixed_shared)
+            && let Some((base, width, mutable_pat, lazy_key)) = fixed_mutable
+            && fixed_shared.len() > 1
+        {
+            if let Some(lazy_key) = lazy_key {
+                self.lazy_iterators.remove(&lazy_key);
+            }
+            let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = mutable_pat.kind else {
+                return Err("mutable array chunk zip pattern".into());
+            };
+            if !matches!(
+                self.check.instantiate(self.check.node_type(key)).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            ) {
+                return Err("mutable array chunk zip pattern".into());
+            }
+            let Some((source_place, chunk_count, chunk_offset)) =
+                self.mutable_array_chunk_owner(base)?
+            else {
+                return Err("mutable array chunks place".into());
+            };
+            let chunk_len = self.unique_local(format!(
+                "baZipChunksLen{}",
+                source.hir_id.local_id.as_u32()
+            ));
+            setup.push(format!("let {chunk_len}: u64 = {chunk_count} / {width}"));
+            let mut length = chunk_len;
+            for (leaf, leaf_pat) in fixed_shared {
+                let mut leaf_steps = Vec::new();
+                let mut leaf_item = item.clone();
+                let (leaf_source, _) = self.pipeline_mode(
+                    leaf,
+                    true,
+                    &mut setup,
+                    &mut leaf_steps,
+                    &mut leaf_item,
+                    true,
+                )?;
+                let Some(positional) = self.active_positional(&leaf_source, &mut leaf_steps)
+                else {
+                    return Err("zip iterable".into());
+                };
+                steps.extend(leaf_steps);
+                self.bind_pattern(leaf_pat, &leaf_item, &mut steps)?;
+                length = self.zip_length(leaf, &length, &positional.len, None, &mut setup)?;
+            }
+            if let Some(limit) = zip_take {
+                let limit_value = self.expr(limit)?;
+                setup.push(format!("if {limit_value} < {length} {{ {length} = {limit_value} }}"));
+            }
+            self.mutable_array_chunks.insert(
+                key,
+                crate::lower::MutableArrayChunk {
+                    source: source_place,
+                    width,
+                    at: binder.clone(),
+                    offset: chunk_offset,
+                },
+            );
+            let lowered = self.labeled(head.hir_id, false, |this| this.expr(some.body));
+            self.mutable_array_chunks.remove(&key);
+            steps.push(lowered?);
+            setup.push(format!("for {binder} in 0..{length} {}", block(&steps)));
+            return Ok(block(&setup));
+        }
         if let E::MethodCall(zip, left, [right], _) = zip_source.kind
             && zip.ident.name.as_str() == "zip"
             && self.iterator_method(zip_source, "zip")
@@ -9582,13 +10028,11 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 ) {
                     return Err("mutable array chunk zip pattern".into());
                 }
-                let mut place_setup = Vec::new();
-                let Some(source_place) = self.exclusive_place(base, &mut place_setup)? else {
+                let Some((source_place, source_len, source_offset)) =
+                    self.mutable_array_chunk_owner(base)?
+                else {
                     return Err("mutable array chunks place".into());
                 };
-                if !place_setup.is_empty() || self.contains_partial_slice(base) {
-                    return Err("computed mutable array chunks place".into());
-                }
                 let mut other_steps = Vec::new();
                 let (other_source, indexable) =
                     self.pipeline(other, true, &mut setup, &mut other_steps, &mut item)?;
@@ -9610,6 +10054,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         source: source_place.clone(),
                         width,
                         at: binder.clone(),
+                        offset: source_offset,
                     },
                 );
                 self.bind_pattern(other_pat, &other_value, &mut steps)?;
@@ -9619,7 +10064,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 let chunk_len =
                     self.unique_local(format!("baZipChunksLen{}", source.hir_id.local_id.as_u32()));
                 setup.push(format!(
-                    "let {chunk_len}: u64 = {source_place}.len() / {width}"
+                    "let {chunk_len}: u64 = {source_len} / {width}"
                 ));
                 let other_len = positional_other
                     .map(|positional| positional.len)

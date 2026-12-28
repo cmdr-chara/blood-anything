@@ -663,7 +663,7 @@ pub(crate) fn reversed_reborrow<'tcx>(
     if [terminal, rev_method].iter().any(|&m| tcx.trait_of_assoc(m) != Some(iterator))
         || tcx.item_name(terminal).as_str() != "find_map"
         || tcx.item_name(rev_method).as_str() != "rev"
-        || !matches!(cursor.kind(), ty::Param(_))
+        || !(matches!(cursor.kind(), ty::Param(_)) || enumerate_cursor_inner(tcx, cursor).is_some())
         || !(check.expr_ty(base) == cursor || mutable_cursor(check.expr_ty(base)))
         || !mutable_cursor(check.expr_ty_adjusted(base))
         || !mutable_cursor(check.expr_ty(borrow))
@@ -672,6 +672,10 @@ pub(crate) fn reversed_reborrow<'tcx>(
         return None;
     }
     Some((base, reverse_iterator_trait(tcx, rev_method)?, by_ref))
+}
+
+pub(crate) fn exact_size_iterator(tcx: TyCtxt<'_>) -> Option<DefId> {
+    iter_export(tcx, "ExactSizeIterator")
 }
 
 // A wrapper returning Once<T> may still run arbitrary code before returning.
