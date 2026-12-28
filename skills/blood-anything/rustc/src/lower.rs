@@ -1554,6 +1554,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         let base_place = if let Some(view) = self.mutable_subslice_view(base, lines)? {
             view
+        } else if let E::Unary(UnOp::Deref, owner) = base.kind
+            && base_ty.is_slice()
+            && let E::Path(ref path) = owner.kind
+            && let Some(field) = self.deref_vec_field(self.check.expr_ty(owner), true)
+        {
+            // Keep the write on the original Vec through the explicit DerefMut.
+            format!("{}.{field}", self.path(owner, path)?)
         } else if let Some(place) = self.exclusive_place(base, lines)? {
             place
         } else {

@@ -20,7 +20,7 @@ use imageproc::{
         overlay_mut, replace, replace_mut,
     },
     drawing::{flood_fill, flood_fill_mut},
-    geometric_transformations::{rotate180, rotate180_mut, rotate270, rotate90},
+    geometric_transformations::{rotate180, rotate180_mut, rotate270, rotate90, translate, Border},
     image::{GrayImage, ImageBuffer, Luma, Pixel, Rgb, RgbImage},
     seam_carving::{find_vertical_seam, remove_vertical_seam},
 };
@@ -56,6 +56,15 @@ fn check<P: Pixel<Subpixel = u8> + PartialEq>(img: &Image<P>, patch: &Image<P>, 
     }
     emit("rotate90", &rotate90(img));
     emit("rotate270", &rotate270(img));
+    for (dx, dy, mode, border) in [
+        (0, 0, "Wrap", Border::Wrap),
+        (1, -1, "Replicate", Border::Replicate),
+        (-1, 1, "Constant", Border::Constant(fill)),
+        (7, 0, "Constant", Border::Constant(fill)),
+        (-6, -8, "Wrap", Border::Wrap),
+    ] {
+        emit(&format!("translate:{dx}:{dy}:{mode}"), &translate(img, (dx, dy), border));
+    }
     let mut copy = img.clone();
     replace_mut(&mut copy, patch, x, y);
     emit("replace_mut", &copy);
@@ -149,7 +158,15 @@ def tests_from_rust(results):
         call = f"{name}<u8, {pixel}>"
         extra = ""
         base = name.removesuffix("_mut")
-        if base in ("replace", "overlay"):
+        if name.startswith("translate:"):
+            _, dx, dy, mode = name.split(":")
+            call = f"translate<u8, {pixel}>"
+            border = f"Border<{pixel}>.{mode}"
+            if mode == "Constant":
+                fill = [234] if pixel == gray else [234, 127, 36]
+                border += f"({pixel} {{ field0: [{u8_vec(fill)}] }})"
+            extra = f", ({dx}i32, {dy}i32), move {border}"
+        elif base in ("replace", "overlay"):
             extra = f", {patch}, {x}u32, {y}u32"
         elif base == "flood_fill":
             fill = [234] if pixel == gray else [234, 127, 36]
@@ -205,4 +222,4 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
                 ["blood", "--db", root / "native.db", "test", "--engine", "native", "views.blood"],
                 cwd=port, env=env, text=True,
             )
-            self.assertIn("picked=174 executed=174 passed=174 failed=0 skipped=0 refused=0", native)
+            self.assertIn("picked=234 executed=234 passed=234 failed=0 skipped=0 refused=0", native)

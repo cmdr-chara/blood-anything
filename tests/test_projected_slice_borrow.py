@@ -68,6 +68,10 @@ impl DerefMut for Shift {
     fn deref_mut(&mut self) -> &mut Self::Target { self.calls += 1; &mut self.data[1..] }
 }
 pub fn shifted(b: &mut Store<u8, Shift>) { b.deref_mut()[0] = 9; }
+pub fn shifted_copy(mut b: Shift) -> Shift {
+    (*b)[0..1].copy_from_slice(&[9]);
+    b
+}
 pub fn shifted_len(b: &Shift) -> usize { b.len() }
 pub fn shifted_empty(b: &Store<u8, Shift>) -> bool { b.is_empty() }
 
@@ -153,7 +157,8 @@ class ProjectedSliceBorrow(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             todos = {f["name"] for f in report["functions"] if f["todo"]}
             self.assertEqual(todos, {
-                "shifted", "shifted_len", "shifted_empty", "unknown", "not_copy", "other_region", "effect",
+                "shifted", "shifted_copy", "shifted_len", "shifted_empty",
+                "unknown", "not_copy", "other_region", "effect",
             })
 
             source.write_text(LIB + ORACLE)
