@@ -1451,16 +1451,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    // `peek().is_some/is_none()` observes only presence. Evaluate the exact
-    // state-fill protocol of `Peekable::peek` without materializing the
-    // interior reference that Blood cannot represent.
-    pub(crate) fn peekable_peek_observer(
+    // Presence checks need no payload. An immediate Some binding observes
+    // a bitwise copy, leaving the original in the cache even on rejection.
+    pub(super) fn peekable_peek(
         &mut self,
         receiver: &'tcx Expr<'tcx>,
-        observer_id: DefId,
-        observer: &str,
+        observer: Option<(DefId, &str)>,
     ) -> Option<Code> {
-        if !matches!(observer, "is_some" | "is_none") {
+        if !matches!(observer, None | Some((_, "is_some" | "is_none"))) {
             return None;
         }
         let E::MethodCall(_, peek_receiver, [], _) = receiver.kind else {
@@ -1470,9 +1468,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         let peek = self.check.type_dependent_def_id(receiver.hir_id)?;
         let iterator = tcx.lang_items().iterator_trait()?;
         if peek.krate != iterator.krate
-            || observer_id.krate != iterator.krate
+            || observer.is_some_and(|(id, _)| {
+                id.krate != iterator.krate || tcx.trait_of_assoc(id).is_some()
+            })
             || tcx.trait_of_assoc(peek).is_some()
-            || tcx.trait_of_assoc(observer_id).is_some()
             || tcx.item_name(peek).as_str() != "peek"
         {
             return None;
@@ -1506,6 +1505,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         let call = self.peekable_next_call(iterator, next.def_id, &owner_name, &place, inner_raw_ty, serial, &result_ty);
         let stored = self.unique_local(format!("baPeekStored{serial}"));
         let out = self.unique_local(format!("baPeekOut{serial}"));
+        let Some((_, observer)) = observer else {
+            let copy = self.copy_witness(projected).ok()?;
+            let value = self.unique_local(format!("baPeekValue{serial}"));
+            let snapshot = self.unique_local(format!("baPeekSnapshot{serial}"));
+            return Some(Ok(format!(
+                "{{
+    let {out}: {result_ty} = match move {place}.peeked {{
+        .Some({stored}) => {{ {place}.peeked = .None; {stored} }},
+        .None => {{ {place}.peeked = .None; {call} }},
+    }}
+    match {out} {{
+        .Some({value}) => {{
+            let {snapshot} = {copy}.copy_value({value})
+            {place}.peeked = .Some(.Some({value}))
+            {result_ty}.Some({snapshot})
+        }},
+        .None => {{
+            {place}.peeked = .Some(.None)
+            {result_ty}.None
+        }},
+    }}
+}}"
+            )));
+        };
         let present = self.unique_local(format!("baPeekPresent{serial}"));
         let answer = |value: &str| {
             if observer == "is_some" {

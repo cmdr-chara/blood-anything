@@ -13677,6 +13677,13 @@ let {pair} = {value}[{at}].clone()
                 if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
                     return Err("conditional Result binding".into());
                 }
+                // Only the immediate Some(binding) may observe the copied
+                // payload. Other patterns still require a representable loan.
+                if let Some(key) = self.some_binding(local.pat)
+                    && let Some(snapshot) = self.peekable_peek(local.init, None)
+                {
+                    return Ok(format!("{} is .Some({})", snapshot?, self.local_name(key)));
+                }
                 let pattern = self.pattern(local.pat)?;
                 if !self.take_pattern_guards().is_empty() {
                     return Err("conditional constant pattern".into());

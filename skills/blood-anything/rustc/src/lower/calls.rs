@@ -13748,7 +13748,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(code);
         }
         if args.is_empty()
-            && let Some(code) = self.peekable_peek_observer(receiver, id, name)
+            && let Some(code) = self.peekable_peek(receiver, Some((id, name)))
         {
             return code;
         }
