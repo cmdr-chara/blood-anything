@@ -5682,6 +5682,11 @@ pub struct Program<'tcx> {
     // half-open tuple representation: (trait, implementor, item, default reductions).
     pub std_range_iterator_impls:
         std::cell::RefCell<Vec<(DefId, String, String, bool)>>,
+    // Concrete slice cursor implementors whose Iterator representation is the
+    // immutable snapshot tuple (Vec<T>, (start, end)): pulling advances the
+    // half-open window exactly like core's slice::Iter.
+    pub std_slice_cursor_iterator_impls:
+        std::cell::RefCell<Vec<(DefId, String, String)>>,
     // Dependency-crate impls required by concrete instantiations:
     // (trait, impl block, self type).
     pub cross_impls:
@@ -6331,6 +6336,25 @@ impl<'tcx> Program<'tcx> {
                 .flat_map(|f| &f.operations)
                 .filter(|op| op.owner == owner)
                 .all(|op| self.range_iterator_operation_supported(op, item, *reductions));
+        }
+        if self.types.tcx.lang_items().iterator_trait() == Some(owner)
+            && self.types.slice_iter_element(actual).is_some()
+        {
+            let Ok(implementor) = self.types.blood(actual) else {
+                return false;
+            };
+            let cursors = self.std_slice_cursor_iterator_impls.borrow();
+            if !cursors.iter().any(|(_, name, _)| *name == implementor) {
+                return false;
+            }
+            // Only next is synthesized for slice cursors: any other operation
+            // would have to reproduce core's default exactly, which the
+            // registration side rejects before reaching here.
+            return self.functions.values()
+                .filter(|f| f.todo.is_none())
+                .flat_map(|f| &f.operations)
+                .filter(|op| op.owner == owner)
+                .all(|op| self.types.tcx.is_lang_item(op.method, crate::LangItem::IteratorNext));
         }
         let Some((imp, implementor_ty)) = self.concrete_local_witness(owner, actual) else {
             if tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, owner)
@@ -8490,6 +8514,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         std_deref_impls: std::cell::RefCell::new(Vec::new()),
         std_to_string_impls: std::cell::RefCell::new(Vec::new()),
         std_range_iterator_impls: std::cell::RefCell::new(Vec::new()),
+        std_slice_cursor_iterator_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
         global_names: used,
     };
@@ -10258,6 +10283,35 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     "impl {name}<{item}> for {implementor} {{\n    {}\n}}",
                     methods.join("\n    ")
                 ));
+            }
+            let mut seen_cursors = std::collections::HashSet::new();
+            for (owner, implementor, item) in program.std_slice_cursor_iterator_impls.borrow().iter() {
+                if *owner != id || !seen_cursors.insert((implementor.clone(), item.clone())) {
+                    continue;
+                }
+                // core's slice::Iter::next on a shared slice cannot observe
+                // mutation because the snapshot was taken at construction:
+                // pulling copies the element at the front of the half-open
+                // window and advances the start exactly once.
+                let next = format!(
+                    "fn next(mut arg0: Self) -> Option<{item}> {{
+        if arg0.1.0 >= arg0.1.1 {{
+            Option<{item}>.None
+        }} else {{
+            let baCursorValue: {item} = (arg0.0)[arg0.1.0]
+            arg0.1.0 += 1
+            Option<{item}>.Some(baCursorValue)
+        }}
+    }}"
+                );
+                if operations.is_empty() {
+                    definitions.push(format!("impl {name}<{item}> for {implementor} {{}}"));
+                } else {
+                    definitions.push(format!(
+                        "impl {name}<{item}> for {implementor} {{\n    {}\n}}",
+                        next
+                    ));
+                }
             }
         }
         if tcx.is_diagnostic_item(rustc_span::sym::Into, id)

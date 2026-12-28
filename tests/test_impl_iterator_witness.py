@@ -1,0 +1,201 @@
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills/blood-anything"
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate"]
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+LIB_RS = r"""
+pub fn consume_refs<'a>(mut it: impl Iterator<Item = &'a f64>) -> f64 {
+    let mut total = 0.0;
+    while let Some(x) = it.next() {
+        total += *x;
+    }
+    total
+}
+
+pub fn consume_generic<'a, I: Iterator<Item = &'a f64>>(mut it: I) -> f64 {
+    let mut total = 0.0;
+    while let Some(x) = it.next() {
+        total += *x;
+    }
+    total
+}
+
+pub fn caller_slice() -> f64 {
+    let data = [1.0f64, 2.0, 3.0];
+    consume_refs(data.iter())
+}
+
+pub fn caller_slice_offset() -> f64 {
+    let data = [1.0f64, 2.0, 3.0, 4.0];
+    let mut it = data.iter();
+    it.next();
+    consume_refs(it)
+}
+
+pub fn caller_indirect() -> f64 {
+    relay() + 100.0
+}
+
+fn relay() -> f64 {
+    let data = [5.0f64, 6.0];
+    consume_refs(data.iter())
+}
+
+pub fn caller_generic_direct() -> f64 {
+    let data = [7.0f64, 8.0];
+    consume_generic::<std::slice::Iter<'_, f64>>(data.iter())
+}
+
+pub fn caller_empty() -> f64 {
+    let data: [f64; 0] = [];
+    consume_refs(data.iter())
+}
+"""
+
+ORACLE = r"""
+fn main() {
+    println!("cs {}", implprobe::caller_slice());
+    println!("co {}", implprobe::caller_slice_offset());
+    println!("ci {}", implprobe::caller_indirect());
+    println!("cg {}", implprobe::caller_generic_direct());
+    println!("ce {}", implprobe::caller_empty());
+}
+"""
+
+CALLS = [
+    ("caller_slice", "cs"),
+    ("caller_slice_offset", "co"),
+    ("caller_indirect", "ci"),
+    ("caller_generic_direct", "cg"),
+    ("caller_empty", "ce"),
+]
+
+
+def installed():
+    return shutil.which("blood") and shutil.which("rustup")
+
+
+def blood_env():
+    return {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"}
+
+
+@unittest.skipUnless(installed(), "blood/rustup missing")
+class ImplIteratorWitness(unittest.TestCase):
+    def test_slice_cursor_witness_matches_rust(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ba-implwit-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        main = tmp / "main"
+        (main / "src").mkdir(parents=True)
+        (main / "Cargo.toml").write_text(
+            '[package]\nname = "implprobe"\nversion = "0.1.0"\nedition = "2021"\n\n'
+            '[lib]\nname = "implprobe"\npath = "src/lib.rs"\n'
+        )
+        (main / "src/lib.rs").write_text(LIB_RS)
+        bin_src = main / "src/main.rs"
+        bin_src.write_text(ORACLE)
+        built = subprocess.run(
+            ["rustup", "run", TOOLCHAIN, "cargo", "build", "--quiet", "--offline"],
+            cwd=main, capture_output=True, text=True,
+        )
+        self.assertEqual(built.returncode, 0, built.stderr[-1500:])
+        run = subprocess.run(
+            [str(main / "target/debug/implprobe")], capture_output=True, text=True,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        rows = {}
+        for line in run.stdout.splitlines():
+            label, _, value = line.partition(" ")
+            rows[label] = value
+        bin_src.unlink()
+
+        port = tmp / "port"
+        result = subprocess.run(
+            [*CLI, str(main / "Cargo.toml"), str(port), "--rustc"],
+            capture_output=True, text=True, env=blood_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-1500:])
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        for name, _ in CALLS:
+            self.assertIsNone(items[name]["todo"], f"{name}: {items[name]['todo']}")
+        for name in ["consume_refs", "consume_generic", "relay"]:
+            self.assertIsNone(items[name]["todo"], f"{name}: {items[name]['todo']}")
+
+        tests = []
+        for name, label in CALLS:
+            tests.append(f"""
+test "witness {name}" {{
+    assert {name}() == {rows[label]}f64
+}}
+""")
+        test = port / "witness_test.blood"
+        test.write_text("namespace baport\n" + "\n".join(tests))
+        env = blood_env()
+        checked = subprocess.run(
+            ["blood", "check", "--json", "--all-errors", "--db", port / "check-db"],
+            cwd=port, capture_output=True, text=True, env=env,
+        )
+        reportc = json.loads(checked.stdout)
+        self.assertEqual(checked.returncode, 0, checked.stdout[-1500:] + checked.stderr[-800:])
+        self.assertEqual(reportc["diagnostics"], [])
+        count = len(tests)
+        native = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", port / "native-db", test.name],
+            cwd=port, capture_output=True, text=True, env=env,
+        )
+        output = native.stdout + native.stderr
+        self.assertEqual(native.returncode, 0, output[-2500:])
+        self.assertIn(
+            f"picked={count} executed={count} passed={count} failed=0 skipped=0 refused=0", output
+        )
+
+    def test_non_copy_element_rejected(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ba-implneg-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        main = tmp / "main"
+        (main / "src").mkdir(parents=True)
+        (main / "Cargo.toml").write_text(
+            '[package]\nname = "implneg"\nversion = "0.1.0"\nedition = "2021"\n\n'
+            '[lib]\nname = "implneg"\npath = "src/lib.rs"\n'
+        )
+        (main / "src/lib.rs").write_text(r"""
+pub fn consume_strings<'a>(mut it: impl Iterator<Item = &'a String>) -> usize {
+    let mut total = 0usize;
+    while let Some(x) = it.next() {
+        total += x.len();
+    }
+    total
+}
+
+pub fn caller_string() -> usize {
+    let data = [String::from("ab")];
+    consume_strings(data.iter())
+}
+""")
+        port = tmp / "port"
+        result = subprocess.run(
+            [*CLI, str(main / "Cargo.toml"), str(port), "--rustc"],
+            capture_output=True, text=True, env=blood_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-1500:])
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        # String does not copy out of the snapshot exactly: the witness stays
+        # conservative instead of duplicating heap data.
+        self.assertIsNotNone(items["caller_string"]["todo"])
+
+
+if __name__ == "__main__":
+    unittest.main()

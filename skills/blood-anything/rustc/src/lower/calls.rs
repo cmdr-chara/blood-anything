@@ -4260,6 +4260,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                         self.concrete_witnesses.push((owner, actual));
                         continue;
                     }
+                    if self.register_std_slice_cursor_iterator_impl(owner, actual, &function.operations)? {
+                        self.concrete_witnesses.push((owner, actual));
+                        continue;
+                    }
                     if self.tcx.is_lang_item(owner, LangItem::Clone) && local
                         && self.program.concrete_local_witness(owner, actual).is_some()
                     {
@@ -13359,6 +13363,48 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let entry = (owner, implementor, item, reductions_safe);
         let mut impls = self.program.std_range_iterator_impls.borrow_mut();
+        if !impls.contains(&entry) {
+            impls.push(entry);
+        }
+        Ok(true)
+    }
+
+    // A slice cursor passed as an Iterator witness pulls through its owned
+    // snapshot tuple. The element must copy out of the backing vector exactly
+    // as core's slice::Iter copies it out of the shared slice, and the only
+    // synthesized operation is next: reductions and size hints would have to
+    // reproduce core's defaults for every case before being admissible.
+    fn register_std_slice_cursor_iterator_impl(
+        &mut self,
+        owner: rustc_span::def_id::DefId,
+        actual: rustc_middle::ty::Ty<'tcx>,
+        required_operations: &[crate::lower::Operation<'tcx>],
+    ) -> Result<bool, String> {
+        if self.tcx.lang_items().iterator_trait() != Some(owner) {
+            return Ok(false);
+        }
+        let Some(element) = self.program.types.slice_iter_element(actual) else {
+            return Ok(false);
+        };
+        if element.has_non_region_param()
+            || crate::lower::wide_int(element)
+            || !self.program.types.is_copy(element)
+        {
+            return Ok(false);
+        }
+        let Ok(item) = self.program.types.blood(element) else {
+            return Ok(false);
+        };
+        let Ok(implementor) = self.program.types.blood(actual) else {
+            return Ok(false);
+        };
+        if required_operations.iter().filter(|op| op.owner == owner).any(|op| {
+            !self.tcx.is_lang_item(op.method, crate::LangItem::IteratorNext)
+        }) {
+            return Err("slice cursor Iterator operation witness".into());
+        }
+        let entry = (owner, implementor, item);
+        let mut impls = self.program.std_slice_cursor_iterator_impls.borrow_mut();
         if !impls.contains(&entry) {
             impls.push(entry);
         }
