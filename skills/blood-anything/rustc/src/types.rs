@@ -833,7 +833,12 @@ pub fn encodes_trait_type_parameters(tcx: TyCtxt<'_>, tr: DefId) -> bool {
             )
         })
     };
+    // PartialEq is parameterized over Rhs in Rust with a default of Self.
+    // Encoding the parameter is faithful for the same-type uses as well:
+    // the witness instantiation with Rhs = Self is exactly the same-type
+    // comparison, and cross-type obligations keep their own instantiation.
     (tr.is_local()
+        || tcx.is_lang_item(tr, crate::LangItem::PartialEq)
         || tcx.is_diagnostic_item(rustc_span::sym::From, tr)
         || tcx.is_diagnostic_item(rustc_span::sym::Into, tr)
         || returns_trait_parameter())

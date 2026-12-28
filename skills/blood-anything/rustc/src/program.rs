@@ -4769,6 +4769,26 @@ impl<'tcx> Function<'tcx> {
                     }
                 }
                 let mut bounds: Vec<_> = bound_pairs.drain(..).map(|(_, text)| text).collect();
+                // Blood names each trait once per parameter, so distinct
+                // instantiations of the same parameterized trait cannot
+                // coexist. Only a unique instantiation is representable;
+                // otherwise every instantiation of the trait stays out,
+                // exactly as before parameterized witness bounds.
+                let mut instantiation_counts: HashMap<DefId, usize> = HashMap::new();
+                for clause in tcx.param_env(id).caller_bounds() {
+                    let Some(bound) = clause.as_trait_clause() else {
+                        continue;
+                    };
+                    let bound = bound.skip_binder();
+                    if matches!(
+                        bound.self_ty().kind(),
+                        ty::Alias(_, alias)
+                            if matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if def_id == item)
+                                && matches!(alias.args.type_at(0).kind(), ty::Param(p) if p.index == param.index)
+                    ) {
+                        *instantiation_counts.entry(bound.def_id()).or_default() += 1;
+                    }
+                }
                 for clause in tcx.param_env(id).caller_bounds() {
                     let Some(bound) = clause.as_trait_clause() else {
                         continue;
@@ -4781,6 +4801,7 @@ impl<'tcx> Function<'tcx> {
                             if matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if def_id == item)
                                 && matches!(alias.args.type_at(0).kind(), ty::Param(p) if p.index == param.index)
                     ) || marker_or_auto_trait(tcx, nested)
+                        || instantiation_counts.get(&nested).copied().unwrap_or(0) != 1
                         || (tcx.is_lang_item(nested, crate::LangItem::Clone)
                             && ((tcx.is_lang_item(owner, crate::LangItem::Iterator)
                                 && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, item))
@@ -4791,13 +4812,37 @@ impl<'tcx> Function<'tcx> {
                         || tcx.is_diagnostic_item(rustc_span::sym::Debug, nested)
                         || tcx.is_lang_item(nested, crate::LangItem::Copy)
                         || tcx.fn_trait_kind_from_def_id(nested).is_some()
-                        || tcx.generics_of(nested).count() != 1
+                        || (tcx.generics_of(nested).count() != 1
+                            && !(tcx.generics_of(nested).count() == 2
+                                && types.encodes_trait_type_parameters(nested)
+                                && bound.trait_ref.args.get(1).and_then(|arg| arg.as_type()).is_some_and(|actual| {
+                                    matches!(actual.peel_refs().kind(), ty::Param(_))
+                                        || types.signature_type(actual).is_ok()
+                                })))
                         || !associated_types(tcx, nested).is_empty()
                     {
                         continue;
                     }
                     self.nested_traits.insert(nested);
-                    bounds.push(trait_name(tcx, nested));
+                    if tcx.generics_of(nested).count() == 2
+                        && let Some(actual) = bound.trait_ref.args.get(1).and_then(|arg| arg.as_type())
+                    {
+                        // A parameterized witness bound such as
+                        // `I::Item: PartialEq<T>` keeps its type argument:
+                        // the cross-type instantiation is a different Rust
+                        // impl from the same-type one, so collapsing the
+                        // argument would dispatch to the wrong operation.
+                        let rendered = if let ty::Param(actual_param) = actual.peel_refs().kind() {
+                            type_param_name(actual_param.name, actual_param.index)
+                        } else {
+                            types.signature_type(actual).unwrap_or_else(|_| ident(
+                                tcx.generics_of(nested).own_params[1].name,
+                            ))
+                        };
+                        bounds.push(format!("{}<{rendered}>", trait_name(tcx, nested)));
+                    } else {
+                        bounds.push(trait_name(tcx, nested));
+                    }
                 }
                 bounds.sort();
                 bounds.dedup();

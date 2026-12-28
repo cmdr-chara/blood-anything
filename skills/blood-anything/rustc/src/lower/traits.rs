@@ -2902,7 +2902,73 @@ impl<'tcx> Lower<'_, 'tcx> {
                             _ => left == right,
                         }
                     };
-                    let direct_projection_bound = payload.is_some()
+                    // A genuinely cross-type trait use on the projection
+                    // cannot dispatch through the projection owner's witness:
+                    // that witness has no type parameter for the other side.
+                    // When the function's own clause places exactly this
+                    // instantiation on the projection and the signature
+                    // carries the matching witness bound, the operation
+                    // dispatches on the projection implementor directly.
+                    // Same-type uses keep the owner-witness forwarding.
+                    let cross_projection_bound = self.program.types.encodes_trait_type_parameters(tr)
+                        && site.len() > 1
+                        && tcx.param_env(self.id).caller_bounds().any(|clause| {
+                            let Some(bound) = clause.as_trait_clause() else {
+                                return false;
+                            };
+                            let bound = bound.skip_binder();
+                            if bound.def_id() != tr {
+                                return false;
+                            }
+                            let self_matches = match bound.self_ty().peel_refs().kind() {
+                                ty::Alias(_, self_alias) => {
+                                    self_alias.kind == alias.kind && self_alias.args == alias.args
+                                }
+                                _ => false,
+                            };
+                            if !self_matches {
+                                return false;
+                            }
+                            // The == operator on two shared references
+                            // instantiates the reference blanket impl, whose
+                            // only behavior is delegating to the pointee
+                            // comparison. Comparing the peeled types is
+                            // therefore exact for shared-reference layers.
+                            let args = bound.trait_ref.args;
+                            args.len() == tcx.generics_of(tr).count()
+                                && args.iter().zip(site.iter()).all(|(bound, actual)| {
+                                    match (bound.as_type(), actual.as_type()) {
+                                        (Some(bound), Some(actual)) => {
+                                            let peel_shared = |ty: Ty<'tcx>| {
+                                                let mut out = ty;
+                                                while let ty::Ref(_, inner, hir::Mutability::Not) = *out.kind() {
+                                                    out = inner;
+                                                }
+                                                out
+                                            };
+                                            rigid_alias_eq(peel_shared(bound), peel_shared(actual))
+                                        }
+                                        _ => bound == actual,
+                                    }
+                                })
+                        })
+                        && site.type_at(1).peel_refs() != receiver_ty.peel_refs()
+                        && {
+                            let witness = crate::types::trait_name(tcx, tr);
+                            function.generics.iter().any(|generic| {
+                                let Some((generic_name, bounds)) = generic.split_once(':') else {
+                                    return false;
+                                };
+                                generic_name.trim() == name
+                                    && bounds.split('+').any(|bound| {
+                                        let bound = bound.trim();
+                                        bound.strip_prefix(&witness).is_some_and(|rest| {
+                                            rest.trim_start().starts_with('<')
+                                        })
+                                    })
+                            })
+                        };
+                    let direct_projection_bound = cross_projection_bound || payload.is_some()
                         && ty::GenericArgs::identity_for_item(tcx, assoc).len() == 1
                         && tcx.explicit_item_bounds(assoc).iter_instantiated_copied(
                             tcx,
