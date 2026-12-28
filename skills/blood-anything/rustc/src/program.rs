@@ -8577,6 +8577,70 @@ fn item_row_clone_instance<'tcx>(
 // must correspond to a translated effect-free function keyed either as the
 // plain non-generic body or as the exact monomorphized instance rustc
 // selected. Rows referencing anything else stay unprovable.
+// Recursive proof that cloning a value is the identity: Copy alone does
+// NOT prove it — a type can implement Copy and still carry a manual Clone
+// that increments, panics or diverges, and a derived Clone on the parent
+// invokes the field's manual clone. The proof therefore resolves the
+// actual Clone::clone rustc selects at every level: the core copy-clone
+// blanket means the clone is bitwise, a builtin derive reduces to the
+// fields, anything else is user code whose behavior is the behavior.
+fn clone_is_identity<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: usize) -> bool {
+    if depth > 8 || ty.has_non_region_param() || ty.has_aliases() {
+        return false;
+    }
+    // Rust primitives and the plain scalar copies clone bitwise through
+    // the same core blanket; treating them here keeps the recursion from
+    // depending on std internals for non-ADT leaves.
+    if ty.is_primitive() || matches!(ty.kind(), ty::Bool | ty::Char) {
+        return true;
+    }
+    let Some(clone) = item_row_clone_instance(tcx, ty) else {
+        return false;
+    };
+    let selected = clone.def_id();
+    let Some(imp) = tcx.impl_of_assoc(selected) else {
+        return false;
+    };
+    // The core copy-clone blanket — bare parameter self type — means the
+    // clone is bitwise regardless of the implementing crate.
+    let copy_blanket = {
+        let kind = tcx
+            .impl_trait_ref(imp)
+            .instantiate_identity()
+            .skip_normalization()
+            .self_ty()
+            .kind();
+        matches!(kind, ty::Param(_))
+    };
+    if copy_blanket {
+        return true;
+    }
+    // A builtin derive — in any crate, standard library types included —
+    // clones field-wise and reduces to the fields recursively.
+    let derived = tcx.get_diagnostic_item(rustc_span::sym::Clone).is_some_and(|tr| {
+        builtin_derived_impl(tcx, imp, tr, rustc_span::sym::Clone)
+    });
+    if !derived {
+        return false;
+    }
+    let Some(adt) = ty.ty_adt_def() else {
+        return false;
+    };
+    let args = match ty.kind() {
+        ty::Adt(_, args) => *args,
+        _ => return false,
+    };
+    adt.all_fields().all(|field| {
+        let concrete = tcx
+            .try_normalize_erasing_regions(
+                ty::TypingEnv::fully_monomorphized(),
+                field.ty(tcx, args),
+            )
+            .unwrap_or_else(|_| field.ty(tcx, args).skip_normalization());
+        clone_is_identity(tcx, concrete, depth + 1)
+    })
+}
+
 fn item_row_blood_name<'tcx>(
     program: &Program<'tcx>,
     instance: ty::Instance<'tcx>,
@@ -8666,47 +8730,15 @@ fn item_row_user_method<'tcx>(
     };
     match operation.name.as_str() {
         "item_clone" => {
-            if self::item_ty_rust_copy(tcx, item_ty) {
-                // Rust Copy clone is bitwise: the identity row is exact.
-                return Some(ItemRowDispatch::CopyRow);
-            }
-            let clone = item_row_clone_instance(tcx, item_ty)?;
-            // A derived Clone clones field-wise; when every field is itself
-            // Copy the clone is bitwise and the identity row is exact even
-            // though the derived body is never lowered (nothing calls it).
-            let derived_bitwise = tcx
-                .impl_of_assoc(clone.def_id())
-                .is_some_and(|imp| {
-                    tcx.get_diagnostic_item(rustc_span::sym::Clone).is_some_and(|tr| {
-                        builtin_derived_impl(tcx, imp, tr, rustc_span::sym::Clone)
-                    })
-                })
-                && item_ty.ty_adt_def().is_some_and(|adt| {
-                    let args = match item_ty.kind() {
-                        ty::Adt(_, args) => *args,
-                        _ => return false,
-                    };
-                    adt.all_fields().all(|field| {
-                        // Field types instantiated at the concrete item args:
-                        // the derived clone copies them one by one, so the
-                        // clone is bitwise exactly when every field is Copy.
-                        let concrete = tcx.try_normalize_erasing_regions(
-                            ty::TypingEnv::fully_monomorphized(),
-                            field.ty(tcx, args),
-                        ).unwrap_or_else(|_| field.ty(tcx, args).skip_normalization());
-                        !concrete.has_non_region_param()
-                            && tcx.type_is_copy_modulo_regions(
-                                ty::TypingEnv::fully_monomorphized(),
-                                concrete,
-                            )
-                    })
-                });
-            if derived_bitwise {
+            if clone_is_identity(tcx, item_ty, 0) {
+                // The resolved clone is the bitwise copy at every level:
+                // the identity row is exact.
                 return Some(ItemRowDispatch::CopyRow);
             }
             // Otherwise the observable behavior is whatever Clone::clone
             // does — including manual impls that increment, panic or
             // diverge — so the row must dispatch to the resolved method.
+            let clone = item_row_clone_instance(tcx, item_ty)?;
             if !translated(clone) {
                 return None;
             }
