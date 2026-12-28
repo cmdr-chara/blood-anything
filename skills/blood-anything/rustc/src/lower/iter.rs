@@ -5665,12 +5665,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("mutable zip binding".into());
         };
         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-        let ty::Slice(element) = *self.check.expr_ty(source).peel_refs().kind() else {
+        let source_ty = self.check.expr_ty(source);
+        let (element, owned_vec) = if let ty::Slice(element) = *source_ty.peel_refs().kind() {
+            (element, false)
+        } else if let ty::Adt(def, args) = source_ty.kind()
+            && self.tcx.is_diagnostic_item(sym::Vec, def.did())
+        {
+            (args.type_at(0), true)
+        } else {
             return Err("mutable zip shared slice".into());
         };
-        if dots.as_opt_usize().is_some()
-            || !matches!(right.kind, PatKind::Ref(inner, ..)
+        let right_binding = if owned_vec {
+            matches!(right.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None))
+        } else {
+            matches!(right.kind, PatKind::Ref(inner, ..)
                 if matches!(inner.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None)))
+        };
+        if dots.as_opt_usize().is_some()
+            || !right_binding
+            || owned_vec && !element.is_primitive()
             || !matches!(self.check.pat_ty(left).kind(), ty::Ref(_, item, hir::Mutability::Mut)
                 if self.tcx.type_is_copy_modulo_regions(env, *item))
             || !self.tcx.type_is_copy_modulo_regions(env, element)
@@ -6075,7 +6088,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.iterator_method(e, "for_each")
             && let E::MethodCall(_, left, [right], _) = recv.kind
             && self.iterator_method(recv, "zip")
-            && crate::types::shared_slice(self.check.expr_ty(right))
+            && (crate::types::shared_slice(self.check.expr_ty(right))
+                || matches!(self.check.expr_ty(right).kind(), ty::Adt(def, args)
+                    if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                        && args.type_at(0).is_primitive()
+                        && !crate::types::wide_int(args.type_at(0))))
             && let E::MethodCall(_, target, [], _) = left.kind
             && matches!(self.check.expr_ty(target).peel_refs().kind(), ty::Slice(_) | ty::Array(..))
             && crate::types::mutable_slice(self.check.expr_ty_adjusted(target))

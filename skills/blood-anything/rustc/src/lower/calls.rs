@@ -16603,6 +16603,49 @@ impl<'tcx> Lower<'_, 'tcx> {
         if name == "as_bytes" && args.is_empty() && text && tcx.trait_of_assoc(id).is_none() {
             return self.expr(receiver);
         }
+        if name == "repeat"
+            && let [count] = args
+            && self.inherent_slice_method(id, &["repeat"])
+            && let ty::Slice(element) = self.check.expr_ty(receiver).peel_refs().kind()
+        {
+            // alloc::slice::repeat copies Copy elements bitwise. The length
+            // multiplication is checked before allocation; the source and
+            // repetition count are each evaluated once, in argument order.
+            if !element.is_primitive() || wide_int(*element) {
+                return Err("slice repeat element".into());
+            }
+            let element_ty = self.ty(*element)?;
+            let suffix = e.hir_id.local_id.as_u32();
+            let source = self.unique_local(format!("baRepeatSource{suffix}"));
+            let repetitions = self.unique_local(format!("baRepeatCount{suffix}"));
+            let capacity = self.unique_local(format!("baRepeatCapacity{suffix}"));
+            let owned = self.unique_local(format!("baRepeatOwned{suffix}"));
+            let sequence = self.unique_local(format!("baRepeatSequence{suffix}"));
+            let out = self.unique_local(format!("baRepeatOut{suffix}"));
+            let round = self.unique_local(format!("baRepeatRound{suffix}"));
+            let at = self.unique_local(format!("baRepeatAt{suffix}"));
+            let max_usize = (1u128 << tcx.data_layout.pointer_size().bits()) - 1;
+            return Ok(block(&[
+                format!("let {source} = {}", self.expr(receiver)?),
+                format!(
+                    "let {owned}: Vec<{element_ty}> = {{ let {sequence}: [{element_ty}] = {source}\n    {sequence}.to_vec() }}"
+                ),
+                format!("let {repetitions}: u64 = {}", self.expr(count)?),
+                format!(
+                    "assert {owned}.len() == 0 || {repetitions} <= {max_usize}u64 / {owned}.len()"
+                ),
+                format!("let {capacity}: u64 = {owned}.len() * {repetitions}"),
+                format!("let {out}: Vec<{element_ty}> = Vec.with_capacity<{element_ty}>({capacity})"),
+                format!(
+                    "for {round} in 0..{repetitions} {}",
+                    block(&[format!(
+                        "for {at} in 0..{owned}.len() {}",
+                        block(&[format!("{out}.push({owned}[{at}])")])
+                    )])
+                ),
+                out,
+            ]));
+        }
         if text
             && name == "repeat"
             && let [count] = args
