@@ -52,8 +52,11 @@ class AffineSingleUseTest(unittest.TestCase):
         line = next(l for l in self.port.split("\n") if l.startswith("pub fn mm_neg_capture<"))
         self.assertIn("Copy", line)
 
-    def test_loop_use_keeps_copy(self):
-        line = next(l for l in self.port.split("\n") if l.startswith("pub fn mm_neg_loop<"))
+    def test_wildcard_match_use_keeps_copy(self):
+        # A match with a wildcard arm never moves the scrutinee (MIR shows
+        # only the drop): a parameter used only that way is not consumed,
+        # so the proof must refuse and the Copy bound stays.
+        line = next(l for l in self.port.split("\n") if l.startswith("pub fn mm_neg_wildcard<"))
         self.assertIn("Copy", line)
 
 
