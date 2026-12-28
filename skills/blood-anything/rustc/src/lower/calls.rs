@@ -3113,7 +3113,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("unsupported function callback".into());
             }
-            let sig = self.tcx.fn_sig(id).instantiate_identity().skip_binder();
+            // Instantiate the higher-ranked binder away: copy queries and
+            // the rendering below cannot handle escaping bound regions.
+            let sig = self.tcx.instantiate_bound_regions_with_erased(
+                self.tcx
+                    .fn_sig(id)
+                    .instantiate_identity()
+                    .skip_normalization(),
+            );
             let inputs = sig.inputs();
             let mismatch = expected_moves.is_some_and(|moves| {
                 moves
@@ -3121,7 +3128,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .enumerate()
                     .take(inputs.len())
                     .any(|(index, consume)| {
-                        *consume && self.program.types.is_copy(inputs[index].peel_refs())
+                        *consume
+                            && self.program.types.is_copy(
+                                self.tcx
+                                    .erase_and_anonymize_regions(inputs[index])
+                                    .peel_refs(),
+                            )
                     })
             });
             if !mismatch && function.error.is_none() {
@@ -3130,6 +3142,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mut parameters = Vec::new();
             let mut forwarded = Vec::new();
             for (index, ty) in inputs.iter().enumerate() {
+                // The callback signature may carry the higher-ranked
+                // binder's regions; copy queries need them erased.
+                let ty = &self.tcx.erase_and_anonymize_regions(*ty);
                 let name = format!("baCallback{index}");
                 let consume = expected_moves
                     .and_then(|moves| moves.get(index).copied())
@@ -3143,8 +3158,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                     name
                 } else if function.owned.contains(&index) {
                     format!("move {name}")
-                } else {
+                } else if self.program.types.is_copy(ty.peel_refs()) {
                     name
+                } else {
+                    // A non-Copy argument whose data flows into the result
+                    // would violate the closure contract: the result may not
+                    // hold data tied to a parameter the closure does not
+                    // move. Cloning at the forward site hands the callee a
+                    // fresh owned value, which is exact for immutable
+                    // snapshot data.
+                    format!("{name}.clone()")
                 });
             }
             if function.error.is_some() {
