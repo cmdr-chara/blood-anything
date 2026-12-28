@@ -13,7 +13,13 @@ import tempfile
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-CLONES = pathlib.Path.home() / "repos" / "clones" / "itertools"
+CLONES = pathlib.Path(os.environ.get(
+    "BA_ITERTOOLS_CHECKOUT",
+    next((str(candidate) for candidate in [
+        REPO.parent / "clones" / "itertools",
+        pathlib.Path.home() / "repos" / "clones" / "itertools",
+    ] if (candidate / "Cargo.toml").is_file()), ""),
+))
 
 BAWIT = '''
 #[derive(Clone)]
@@ -145,6 +151,7 @@ fn main() {
         println!("px {} {}", len, itertools::bawit::pmm_x_drive(len));
         println!("ox {} {}", len, itertools::bawit::pmm_ox_drive(len));
     }
+    println!("xc 0 {}", itertools::bawit::X(42).clone().0);
 }
 '''
 
@@ -174,10 +181,7 @@ class NcItemPositionMinmaxTest(unittest.TestCase):
         holder = tempfile.TemporaryDirectory(prefix="ba-ncitem-")
         self.addCleanup(holder.cleanup)
         work = pathlib.Path(holder.name) / "crate"
-        shutil.copytree(CLONES, work)
-        for stale in (work / "target",):
-            if stale.exists():
-                shutil.rmtree(stale)
+        shutil.copytree(CLONES, work, ignore=shutil.ignore_patterns("target"))
         (work / "src" / "bawit.rs").write_text(BAWIT)
         lib = work / "src" / "lib.rs"
         text = lib.read_text()
@@ -196,7 +200,15 @@ class NcItemPositionMinmaxTest(unittest.TestCase):
         for line in oracle_run.stdout.strip().splitlines():
             prefix, length, value = line.split()
             oracle[(prefix, int(length))] = int(value)
-        self.assertEqual(len(oracle), 20)
+        expected_keys = {
+            (prefix, length)
+            for prefix in ("ni", "nr", "px", "ox")
+            for length in (0, 1, 3, 5, 6)
+        } | {("xc", 0)}
+        self.assertEqual(set(oracle), expected_keys)
+        self.assertEqual(len(oracle), 21)
+        # The manual clone increments: rust oracle for X(42).clone().0 is 43.
+        self.assertEqual(oracle[("xc", 0)], 43)
         # The divergent lt override must flip positions relative to natural
         # ordering: this is what makes the selection test non-vacuous.
         self.assertNotEqual(oracle[("nr", 3)], oracle[("ni", 3)])
@@ -221,10 +233,11 @@ class NcItemPositionMinmaxTest(unittest.TestCase):
         # Derived-over-manual must refuse: the derived clone body is never
         # lowered, so no exact row exists for OuterX.
         self.assertIn("TODO bawit::pmm_ox", port)
+        self.assertNotIn("impl BaTrait_std_iter_Iterator<OuterX>", port)
 
         tests = []
         for (prefix, length), value in sorted(oracle.items()):
-            if prefix == "ox":
+            if prefix in ("ox", "xc"):
                 continue
             expr = "(0 - 1)" if value == -1 else str(value)
             fn = {"ni": "pmm_ni", "nr": "pmm_nr", "px": "pmm_x"}[prefix]
@@ -235,6 +248,13 @@ class NcItemPositionMinmaxTest(unittest.TestCase):
             tests.append(
                 f'test "{prefix} generic direct {length}" {{\n    assert {fn}_generic(move {item_ty} {{ pos: 0, len: {length} }}) == {expr}\n}}'
             )
+        tests.append(
+            'test "x item_clone row direct" {\n'
+            '    let cloned: X = BaTrait_std_iter_Iterator.item_clone<XIt>(X { field0: 42 })\n'
+            '    assert cloned.field0 == 43\n'
+            '}'
+        )
+        self.assertEqual(len(tests), 31)
         with open(target / "port.blood", "a") as handle:
             handle.write("\n" + "\n".join(tests) + "\n")
 
@@ -250,13 +270,18 @@ class NcItemPositionMinmaxTest(unittest.TestCase):
         )
         self.assertEqual(native.returncode, 0, native.stderr[-500:] + native.stdout[-500:])
         summary = native.stdout.strip().splitlines()[-1]
+        listed = int(re.search(r"listed=(\d+)", summary).group(1))
+        picked = int(re.search(r"picked=(\d+)", summary).group(1))
         executed = int(re.search(r"executed=(\d+)", summary).group(1))
         passed = int(re.search(r"passed=(\d+)", summary).group(1))
         failed = int(re.search(r"failed=(\d+)", summary).group(1))
         skipped = int(re.search(r"skipped=(\d+)", summary).group(1))
         refused = int(re.search(r"refused=(\d+)", summary).group(1))
-        self.assertEqual((executed, passed, failed, skipped, refused),
-                         (len(tests), len(tests), 0, 0, 0), summary)
+        # blood 0.0.23 prints listed=0 without a name filter; the picked,
+        # executed and passed counters must cover every generated test.
+        self.assertEqual((picked, executed, passed, failed, skipped, refused),
+                         (31, 31, 31, 0, 0, 0), summary)
+        self.assertIsNotNone(re.search(r"listed=\d+", summary))
 
 
 if __name__ == "__main__":
