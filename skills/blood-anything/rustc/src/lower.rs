@@ -38,6 +38,20 @@ mod vector_tree;
 mod wide;
 mod wide_division;
 
+pub(crate) fn debug_sequence(buf: &str, value: &str, at: &str, item: &str) -> String {
+    format!(
+        "{{ let {at}: u64 = 0u64
+{buf}.push(\"[\")
+while {at} < {value}.len() {{
+if {at} != 0u64 {{ {buf}.push(\", \") }}
+{item}
+{at} = {at} + 1u64
+}}
+{buf}.push(\"]\")
+}}"
+    )
+}
+
 // Cargo verifies the release tree. Check that the actual definition comes
 // from that same source file, including the hash rustc saw at compile time.
 fn verified_definition(
@@ -5280,18 +5294,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let result = self.fmt_debug_push_typed(buf, element, item, &mut inner);
         self.local_names.borrow_mut().used.remove(&at);
         result?;
-        lines.push(format!(
-            "{{ let {at}: u64 = 0u64
-{buf}.push(\"[\")
-while {at} < {value}.len() {{
-if {at} != 0u64 {{ {buf}.push(\", \") }}
-{}
-{at} = {at} + 1u64
-}}
-{buf}.push(\"]\")
-}}",
-            inner.join("\n")
-        ));
+        lines.push(debug_sequence(buf, &value, &at, &inner.join("\n")));
         Ok(())
     }
 

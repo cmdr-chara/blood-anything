@@ -8875,6 +8875,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     // for cycles, and reject only callers still acquiring new requirements.
     let mut unwritable: HashSet<Key> = HashSet::new();
     let mut debug_floats = HashSet::new();
+    let mut debug_vectors = BTreeSet::new();
     let mut concrete_witnesses: HashMap<Key, Vec<(DefId, Ty)>> = HashMap::new();
     let limit = edge_list.len().max(64);
     for round in 0..=limit {
@@ -8919,11 +8920,18 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         ).unwrap_or(input);
                         concrete_witnesses.entry(*caller).or_default().push((tr, cursor));
                     }
-                    // Only emit float formatting helpers for precisions
-                    // requested by a concrete Debug instantiation.
+                    // A concrete Vec uses the same sequence representation
+                    // as direct Debug. Only forward to scalar witnesses
+                    // already emitted for every Debug instantiation.
                     if tcx.is_diagnostic_item(rustc_span::sym::Debug, tr) {
                         if let ty::Float(width @ (ty::FloatTy::F32 | ty::FloatTy::F64)) = *input.kind() {
                             debug_floats.insert(width);
+                        } else if let Some(element) = program.types.vec_element(input)
+                            && (element.is_bool() || (element.is_integral() && !crate::types::wide_int(element)))
+                            && let Ok(vector) = program.types.blood(input)
+                            && program.functions[caller].calls.iter().any(|call| call.target == *callee)
+                        {
+                            debug_vectors.insert(vector);
                         } else if !input.is_bool()
                             && (!input.is_integral() || crate::types::wide_int(input))
                             && program.functions[caller].calls.iter().any(|call| call.target == *callee)
@@ -11123,6 +11131,17 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 "impl {name} for {scalar} {{ fn debug_text(value: Self) -> str {{
     let text = \"\".clone()
     std.text.push_{target}(mut text, {value})
+    text
+}} }}"
+            ));
+        }
+        for vector in debug_vectors {
+            let item = format!("text.push({name}.debug_text(value[at]))");
+            let sequence = crate::lower::debug_sequence("text", "value", "at", &item);
+            definitions.push(format!(
+                "impl {name} for {vector} {{ fn debug_text(value: Self) -> str {{
+    let text = \"\".clone()
+    {sequence}
     text
 }} }}"
             ));

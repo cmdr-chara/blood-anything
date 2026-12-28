@@ -705,6 +705,15 @@ test "missing upper bound traps" {
             source.write_text(r'''
 #[derive(Debug)]
 pub struct Record<T> { pub item: T, pub previous: Option<T> }
+#[derive(Debug)]
+pub struct Parts<T, U>(pub T, pub U);
+#[derive(Debug)]
+pub struct Wrapper<T>(pub Parts<T, Vec<i32>>, pub Parts<T, Vec<bool>>);
+#[derive(Debug)]
+pub struct Bad<T>(pub Parts<T, Vec<std::cell::Cell<i32>>>);
+pub fn read<T: core::fmt::Debug>(w: &Wrapper<T>) -> String { format!("{w:?}") }
+pub fn direct(w: &Wrapper<u32>) -> String { read(w) }
+pub fn relay(w: &Wrapper<u32>) -> String { direct(w) }
 pub fn show<T: core::fmt::Debug>(x: &T) -> String { format!("{:?}", x) }
 pub fn forward<T: core::fmt::Debug>(x: &T) -> String { show(x) }
 pub fn number(x: i32) -> String { forward(&x) }
@@ -714,6 +723,10 @@ pub fn float(x: f32) -> String { forward(&x) }
 pub fn double(x: f64) -> String { forward(&x) }
 ''')
             subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            self.assertRegex(
+                (port / "port.blood").read_text(),
+                r"// TODO <Bad<T> as std::fmt::Debug>::fmt .*unsupported Debug witness",
+            )
             runner = root / "main.rs"
             runner.write_text(source.read_text() + r'''
 fn main() {
@@ -723,10 +736,12 @@ fn main() {
     println!("{}", show(&u64::MAX));
     println!("{}", float(2.0));
     println!("{}", double(1e16));
+    let w = Wrapper(Parts(17u32, vec![i32::MIN, 0, i32::MAX]), Parts(42, vec![false, true]));
+    println!("{}", relay(&w));
 }
 ''')
             subprocess.run(["rustc", runner, "-o", root / "runner"], check=True)
-            integer, boolean, record, unsigned, floating, exponent = map(
+            integer, boolean, record, unsigned, floating, exponent, wrapper = map(
                 blood_string, subprocess.check_output([root / "runner"], text=True).splitlines()
             )
             (port / "behavior.blood").write_text(f'''namespace baport
@@ -755,6 +770,17 @@ test "generic debug and concrete dispatch" {{
     assert Record_T__fmt_debug<i32>(entry) == {record}
     assert Record_T__fmt_debug__i32(entry) == {record}
     assert record(-23i32) == {record}
+    let w = Wrapper<u32> {{
+        field0: Parts<u32, Vec<i32>> {{ field0: 17, field1: [low, 0, 2147483647] }},
+        field1: Parts<u32, Vec<bool>> {{ field0: 42, field1: [false, true] }}
+    }}
+    assert Wrapper_T__fmt_debug<u32>(w) == {wrapper}
+    assert Wrapper_T__fmt_debug__u32(w) == {wrapper}
+    assert read<u32>(w) == {wrapper}
+    assert read__u32(w) == {wrapper}
+    assert direct(w) == {wrapper}
+    assert relay(w) == {wrapper}
+    assert show<Vec<i32>>([]) == "[]"
 }}
 ''')
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
