@@ -315,7 +315,7 @@ test "ordered leaf removal" {
 """)
             self.check_and_native(root, port, test)
 
-    def test_recursive_dictionary_stays_blocked(self):
+    def test_recursive_dictionary_links_and_round_trips(self):
         real = CHECKOUT / "src/general/huffman_encoding.rs"
         if not real.exists():
             self.skipTest("TheAlgorithms checkout unavailable")
@@ -327,9 +327,30 @@ test "ordered leaf removal" {
             self.translate(source, port)
             report = json.loads((port / "translation.json").read_text())
             items = {item["rust"]: item for item in report["functions"]}
-            # The full record includes a recursive generic node, which
-            # Blood cannot link even for a concrete instantiation.
-            self.assertTrue(items["huffman_encoding::HuffmanDictionary::<T>::encode"]["todo"])
+            build = items["huffman_encoding::HuffmanDictionary::<T>::new"]
+            encode = items["huffman_encoding::HuffmanDictionary::<T>::encode"]
+            decode = items["huffman_encoding::HuffmanEncoding::decode"]
+            for method in (build, encode, decode):
+                self.assertIsNone(method["todo"], method)
+            # Instantiate the generic dictionary in a second file. Checking
+            # the declarations alone missed the recursive layout at link time.
+            test = port / "dictionary_test.blood"
+            test.write_text(f"""namespace baport
+test "dictionary with two leaves" {{
+    let weights: Vec<(u32, u64)> = [(3, 1), (7, 2)]
+    match {build['name']}<u32>(weights[..]) {{
+        .None => {{ assert false }},
+        .Some(dict) => {{
+            let input: Vec<u32> = [7, 3, 7, 7]
+            let encoded = {encode['name']}<u32>(dict, input[..])
+            assert encoded.num_bits == 4u64
+            assert encoded.data[0] == 13u64
+            assert {decode['name']}<u32>(encoded, dict).unwrap_or([]) == input
+        }},
+    }}
+}}
+""")
+            self.check_and_native(root, port, test)
 
 
 if __name__ == "__main__":
