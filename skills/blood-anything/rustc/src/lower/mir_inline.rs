@@ -2522,7 +2522,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 self.machine_duplicated_text(&values[1])?
                             )
                         } else if def.is_struct() {
-                            if tuple_struct {
+                            // An aggregate holding a closure field can never
+                            // materialize: closures have no Blood text. The
+                            // value stays virtual — fieldwise in the shape
+                            // with empty text — and only dissolution consumers
+                            // (adapter next fusion) may read it. Any other use
+                            // fails at the materialization point, soundly.
+                            let virtual_closure = self.machine
+                                && values.iter().any(|value| matches!(value.shape, MirShape::Closure(..)));
+                            if virtual_closure {
+                                String::new()
+                            } else if tuple_struct {
                                 let mut fields = Vec::new();
                                 for value in &values {
                                     fields.push(self.machine_duplicated_text(value)?);
@@ -5384,7 +5394,25 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                     slot.shape = value.shape.clone();
                                 }
                             }
-                            let slot = env[&dest.local].text.clone();
+                            // A virtual aggregate (closure-bearing adapter)
+                            // never touches Blood storage: it lives purely in
+                            // the environment for dissolution consumers. The
+                            // local is single-assignment by construction of
+                            // the consumer MIR, and any reassignment or loop
+                            // re-entry use is rejected rather than emitted.
+                            if value.text.is_empty()
+                                && matches!(value.shape, MirShape::Adt { .. } | MirShape::Tuple(_))
+                            {
+                                if self.assignments(dest.local) != 1 {
+                                    return Err("machine reassigned virtual aggregate".into());
+                                }
+                                env.insert(dest.local, value);
+                                continue;
+                            }
+                            let Some(slot_value) = env.get(&dest.local) else {
+                                return Err("machine undeclared local write".into());
+                            };
+                            let slot = slot_value.text.clone();
                             lines.push(format!("{slot} = {}", value.text));
                         } else {
                             let target = self.machine_place_target(*dest, &env)?;
