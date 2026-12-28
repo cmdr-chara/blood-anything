@@ -3482,13 +3482,35 @@ impl<'tcx> Types<'tcx> {
         let ty::Adt(def, args) = ty.kind() else {
             return None;
         };
-        (matches!(
+        if matches!(
             self.tcx.crate_name(def.did().krate).as_str(),
             "alloc" | "std"
         ) && matches!(
             self.tcx.def_path_str(def.did()).as_str(),
             "alloc::vec::IntoIter" | "std::vec::IntoIter"
-        ) && self.global_allocator(args))
+        ) && self.global_allocator(args)
+        {
+            return Some(args.type_at(0));
+        }
+        self.array_into_iter_item(ty)
+    }
+
+    // `array::IntoIter<T, N>` owns its remaining elements exactly like the
+    // vector cursor: both implement TrustedRandomAccessNoCoerce in core, so
+    // every consuming operation observes the same sequence. Construction
+    // copies the array into the backing Vec once, which is only exact for
+    // Copy elements and is gated there.
+    pub fn array_into_iter_item(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        (matches!(
+            self.tcx.crate_name(def.did().krate).as_str(),
+            "core" | "alloc" | "std"
+        ) && matches!(
+            self.tcx.def_path_str(def.did()).as_str(),
+            "core::array::IntoIter" | "std::array::IntoIter" | "core::array::iter::IntoIter"
+        ))
         .then(|| args.type_at(0))
     }
 

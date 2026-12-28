@@ -2211,6 +2211,31 @@ impl<'tcx> Lower<'_, 'tcx> {
                 };
                 return Some(Ok(value));
             }
+            // `[T; N]::into_iter()` owns the array elements in order. The
+            // cursor representation is the backing Vec, so construction
+            // copies the array once into a vector. Copying is exact only
+            // when every element is Copy in the caller: the source array
+            // stays bit-identical, no user code runs, and the element order
+            // is preserved. Non-Copy elements would need a partial move out
+            // of the array that this representation cannot express.
+            if self
+                .tcx
+                .is_diagnostic_item(rustc_span::sym::IntoIterator, tr)
+                && self.tcx.item_name(method).as_str() == "into_iter"
+                && let Some(element) = self
+                    .program
+                    .types
+                    .array_into_iter_item(self.check.expr_ty(e).peel_refs())
+                && let ty::Array(array_element, _) =
+                    self.check.expr_ty(receiver).peel_refs().kind()
+                && *array_element == element
+            {
+                if !self.program.types.is_copy(element) {
+                    return Some(Err("array into_iter element".into()));
+                }
+                let value = self.direct_value(receiver).ok()?;
+                return Some(Ok(format!("{value}[0..].to_vec()")));
+            }
             if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
                 && matches!(
                     self.tcx.item_name(method).as_str(),
