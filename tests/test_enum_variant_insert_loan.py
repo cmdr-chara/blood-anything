@@ -289,6 +289,114 @@ pub fn probe(x: u32) -> u32 {
         self.assertIsNone(todos["insert_with"])
         self.assertIsNone(todos["probe"])
 
+    def test_negative_key_transform_in_wrapper(self):
+        # `key.into().to_uppercase()` stores a different key than the caller
+        # writeback locates: the conversion chain must be content-preserving
+        # all the way down, and the rejection propagates to the caller.
+        todos = self.verify("""
+use std::collections::BTreeMap;
+use std::collections::btree_map::{Entry as EntryImpl, OccupiedEntry as OccImpl, VacantEntry as VacImpl};
+
+pub enum Value { Null, Object(Map), N(u32) }
+
+pub struct Map {
+    map: BTreeMap<String, Value>,
+}
+impl Map {
+    pub fn new() -> Self { Map { map: BTreeMap::new() } }
+    pub fn entry<S>(&mut self, key: S) -> Entry<'_>
+    where S: Into<String> {
+        match self.map.entry(key.into().to_uppercase()) {
+            EntryImpl::Vacant(vacant) => Entry::Vacant(VacantEntry { vacant }),
+            EntryImpl::Occupied(occupied) => Entry::Occupied(OccupiedEntry { occupied }),
+        }
+    }
+}
+
+pub enum Entry<'a> {
+    Vacant(VacantEntry<'a>),
+    Occupied(OccupiedEntry<'a>),
+}
+pub struct VacantEntry<'a> { vacant: VacImpl<'a, String, Value> }
+pub struct OccupiedEntry<'a> { occupied: OccImpl<'a, String, Value> }
+
+impl<'a> VacantEntry<'a> {
+    pub fn insert(self, value: Value) -> &'a mut Value { self.vacant.insert(value) }
+}
+impl<'a> OccupiedEntry<'a> {
+    pub fn into_mut(self) -> &'a mut Value { self.occupied.into_mut() }
+}
+impl<'a> Entry<'a> {
+    pub fn or_insert(self, default: Value) -> &'a mut Value {
+        match self {
+            Entry::Vacant(entry) => entry.insert(default),
+            Entry::Occupied(entry) => entry.into_mut(),
+        }
+    }
+}
+
+fn index_or_insert<'a>(key: &str, v: &'a mut Value) -> &'a mut Value {
+    match v {
+        Value::Object(map) => map.entry(key.to_owned()).or_insert(Value::Null),
+        _ => panic!("cannot access key in JSON"),
+    }
+}
+
+fn insert_with(v: &mut Value, key: &str, with: u32) {
+    let slot = index_or_insert(key, v);
+    *slot = Value::N(with);
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos["index_or_insert"])
+        self.assertIsNotNone(todos["insert_with"])
+
+    def test_negative_returning_arm_not_panic(self):
+        # `return v` is never-typed but hands the caller a value the copy-out
+        # never wrote back: only the panic machinery may diverge an arm.
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+
+pub fn obj_insert<'a>(v: &'a mut Val, key: &str) -> &'a mut Val {
+    match v {
+        Val::Obj(map) => map.entry(key.to_owned()).or_insert(Val::N(0)),
+        _ => return v,
+    }
+}
+
+fn insert_with(v: &mut Val, key: &str, with: u32) {
+    let loan = obj_insert(v, key);
+    *loan = Val::N(with);
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos["obj_insert"])
+        self.assertIsNotNone(todos["insert_with"])
+
+    def test_negative_looping_arm_not_panic(self):
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+
+pub fn obj_insert<'a>(v: &'a mut Val, key: &str) -> &'a mut Val {
+    match v {
+        Val::Obj(map) => map.entry(key.to_owned()).or_insert(Val::N(0)),
+        _ => loop {},
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos["obj_insert"])
+
     def test_negative_insert_result_escapes(self):
         """The entry itself escaping into a variable is not the immediate
         composition and stays rejected."""
@@ -351,6 +459,117 @@ pub fn probe(x: u32) -> u32 { x }
 """)
         assert todos is not None
         self.assertIsNotNone(todos["obj_lenient"])
+
+    def test_usize_indexed_panic_loan(self):
+        """The `vec.get_mut(i).unwrap_or_else(|| panic!(..len capture..))` shape
+        of usize indexing: no insertion, the panic closure may only capture
+        inert reads, writeback reinserts the mutated element. Method-call and
+        indirect callers verified against Rust."""
+        todos = self.verify("""
+pub enum Val { Null, Arr(Vec<Val>), N(u32) }
+
+trait Index {
+    fn idx_insert<'v>(&self, v: &'v mut Val) -> &'v mut Val;
+}
+
+impl Index for usize {
+    fn idx_insert<'v>(&self, v: &'v mut Val) -> &'v mut Val {
+        match v {
+            Val::Arr(vec) => {
+                let len = vec.len();
+                vec.get_mut(*self).unwrap_or_else(|| {
+                    panic!("cannot access index {} of array of length {}", self, len)
+                })
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+}
+
+fn insert_at(v: &mut Val, at: usize, with: u32) {
+    let slot = at.idx_insert(v);
+    *slot = Val::N(with);
+}
+
+fn total(v: &Val) -> u32 {
+    match v {
+        Val::Arr(items) => items.iter().map(|it| match it { Val::N(n) => *n, _ => 0 }).sum(),
+        _ => 0,
+    }
+}
+
+pub fn probe(x: u32) -> u32 {
+    let mut owner = Val::Arr(vec![Val::N(1), Val::N(2), Val::N(3)]);
+    insert_at(&mut owner, 0, 100);
+    let a = total(&owner);
+    insert_at(&mut owner, 2, x % 13 + 1);
+    let b = total(&owner);
+    insert_at(&mut owner, 1, 7);
+    let c = total(&owner);
+    a * 1000000 + b * 1000 + c
+}
+""")
+        assert todos is not None
+        self.assertIsNone(todos["usize_idx_insert"])
+        self.assertIsNone(todos["insert_at"])
+        self.assertIsNone(todos["probe"])
+
+    def test_negative_usize_closure_user_call(self):
+        todos = self.verify("""
+pub enum Val { Null, Arr(Vec<Val>), N(u32) }
+
+fn describe(v: &u32) -> u32 { *v }
+
+pub fn idx_lenient<'a>(v: &'a mut Val, at: usize) -> &'a mut Val {
+    match v {
+        Val::Arr(vec) => vec.get_mut(at).unwrap_or_else(|| {
+            panic!("missing {}", describe(&1))
+        }),
+        _ => panic!("wrong variant"),
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos["idx_lenient"])
+
+    def test_negative_usize_computed_index(self):
+        todos = self.verify("""
+pub enum Val { Null, Arr(Vec<Val>), N(u32) }
+
+pub fn idx_shifted<'a>(v: &'a mut Val, at: usize) -> &'a mut Val {
+    match v {
+        Val::Arr(vec) => vec.get_mut(at + 1).unwrap_or_else(|| panic!("missing")),
+        _ => panic!("wrong variant"),
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos["idx_shifted"])
+
+    def test_negative_usize_index_insertion(self):
+        # An insert into the vector inside the arm is not the get-or-panic
+        # shape: the writeback could not place it.
+        todos = self.verify("""
+pub enum Val { Null, Arr(Vec<Val>), N(u32) }
+
+pub fn idx_grow<'a>(v: &'a mut Val, at: usize) -> &'a mut Val {
+    match v {
+        Val::Arr(vec) => {
+            vec.push(Val::N(0));
+            vec.get_mut(at).unwrap_or_else(|| panic!("missing"))
+        }
+        _ => panic!("wrong variant"),
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        assert todos is not None
+        self.assertIsNotNone(todos["idx_grow"])
 
 
 if __name__ == "__main__":

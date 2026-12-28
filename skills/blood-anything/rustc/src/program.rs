@@ -126,6 +126,12 @@ pub enum LoanProjectionKind {
     // The last component is the default expression, evaluated exactly once
     // where Rust evaluates it.
     EnumVariantKeyedInsert(String, hir::HirId, usize, Option<String>, hir::HirId),
+    // `match owner { Variant(vec) => vec.get_mut(index).unwrap_or_else(||
+    // panic!(..)), _ => panic!(..) }`: the indexed copy-out where a missing
+    // element diverges instead of producing None. The extraction probes the
+    // index and asserts false on a miss, which matches because the loan
+    // only exists when the element was there.
+    EnumVariantIndexedOrPanic(String, hir::HirId, usize),
     // A one-element slice into the owner's vector. The caller writes
     // through it directly, even when several vectors can supply the loan.
     Indexed(hir::HirId),
@@ -2965,6 +2971,212 @@ fn owner_variant_replacement<'tcx>(
     Some((variant, replacement))
 }
 
+// Every expression in the tree must stay inside the panic machinery:
+// constructors are inert values, but any other call could publish through
+// shared state before the process aborts, which the diverging extraction
+// arm (a bare `assert false`) would not reproduce.
+fn panic_purity<'tcx>(tcx: TyCtxt<'tcx>, check: &TypeckResults<'tcx>, expr: &'tcx hir::Expr<'tcx>) -> bool {
+    struct Scan<'a, 'tcx> {
+        check: &'a TypeckResults<'tcx>,
+        tcx: TyCtxt<'tcx>,
+        violation: bool,
+    }
+    impl<'tcx> hir::intravisit::Visitor<'tcx> for Scan<'_, 'tcx> {
+        fn visit_expr(&mut self, e: &'tcx hir::Expr<'tcx>) {
+            // The never type covers every diverging control flow, but only
+            // the panic machinery matches the extraction's `assert false`:
+            // a return hands the caller a value the copy-out never wrote
+            // back, a loop can hang where Rust neither traps nor returns,
+            // and break or continue escapes the match entirely.
+            if matches!(
+                e.kind,
+                hir::ExprKind::Loop(..)
+                    | hir::ExprKind::Ret(..)
+                    | hir::ExprKind::Break(..)
+                    | hir::ExprKind::Continue(..)
+            ) {
+                self.violation = true;
+            }
+            let mut cursor = e;
+            while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = cursor.kind {
+                cursor = inner;
+            }
+            let resolved = match cursor.kind {
+                hir::ExprKind::MethodCall(..) => self.check.type_dependent_def_id(cursor.hir_id),
+                hir::ExprKind::Call(fun, _) => match self.check.expr_ty(fun).kind() {
+                    ty::FnDef(id, _) => Some(*id),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(id) = resolved {
+                if matches!(self.tcx.def_kind(id), DefKind::Ctor(..)) {
+                    hir::intravisit::walk_expr(self, e);
+                    return;
+                }
+                let path = self.tcx.def_path_str(id);
+                let panic_machinery = path.starts_with("core::panicking")
+                    || path.starts_with("std::panicking")
+                    || path.starts_with("core::panic")
+                    || path.starts_with("std::rt::panic")
+                    || path.starts_with("core::fmt")
+                    || path.starts_with("std::fmt");
+                if !panic_machinery {
+                    self.violation = true;
+                }
+            }
+            hir::intravisit::walk_expr(self, e);
+        }
+    }
+    let mut scan = Scan { check, tcx, violation: false };
+    hir::intravisit::Visitor::visit_expr(&mut scan, expr);
+    !scan.violation
+}
+
+// The arm shape `Variant(vec) => { <inert lets> vec.get_mut(index)
+// .unwrap_or_else(|| panic!(..)) }`: an indexed probe whose miss diverges.
+// Leading statements may only be inert bindings of zero-argument inherent
+// slice reads on the probe vector or plain literals and parameter paths:
+// their values can only flow into the panic message, which is unobservable.
+fn loan_indexed_panic_variant_binding<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    check: &TypeckResults<'tcx>,
+    arm: &hir::Arm<'tcx>,
+    owner: Ty<'tcx>,
+    fn_body: &hir::Body<'tcx>,
+) -> Option<(String, hir::HirId, usize)> {
+    if arm.guard.is_some() {
+        return None;
+    }
+    let PatKind::TupleStruct(ref path, [inner], dots) = arm.pat.kind else {
+        return None;
+    };
+    if dots.as_opt_usize().is_some() {
+        return None;
+    }
+    let PatKind::Binding(_, key, _, None) = inner.kind else {
+        return None;
+    };
+    let binding_ty = check.node_type(key);
+    let ty::Ref(_, vec_ty, hir::Mutability::Mut) = binding_ty.kind() else {
+        return None;
+    };
+    let ty::Adt(vec_def, vec_args) = vec_ty.kind() else {
+        return None;
+    };
+    if !tcx.is_diagnostic_item(rustc_span::sym::Vec, vec_def.did())
+        || !types.global_allocator(vec_args)
+        || vec_args.type_at(0) != owner
+    {
+        return None;
+    }
+    let Res::Def(DefKind::Ctor(..), ctor) = check.qpath_res(path, arm.pat.hir_id) else {
+        return None;
+    };
+    let variant_did = tcx.parent(ctor);
+    if tcx.def_kind(variant_did) != DefKind::Variant {
+        return None;
+    }
+    // The arm body is a block whose leading statements are inert lets and
+    // whose tail is the unwrap_or_else probe.
+    let mut body = arm.body;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = body.kind {
+        body = inner;
+    }
+    let mut tail = body;
+    if let hir::ExprKind::Block(block, _) = body.kind {
+        for stmt in block.stmts {
+            let inert = match stmt.kind {
+                hir::StmtKind::Let(let_stmt) => {
+                    let init = match let_stmt.init {
+                        Some(init) => init,
+                        None => return None,
+                    };
+                    let mut cursor = init;
+                    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = cursor.kind {
+                        cursor = inner;
+                    }
+                    match cursor.kind {
+                        // len-style reads: zero-argument inherent methods on
+                        // the probe vector itself.
+                        hir::ExprKind::MethodCall(_, receiver, [], _) => {
+                            let lenient_read = check.type_dependent_def_id(cursor.hir_id).is_some_and(|m| {
+                                (inherent_slice_method(tcx, m, &["len", "capacity", "is_empty"])
+                                    || (!m.is_local()
+                                        && matches!(tcx.crate_name(m.krate).as_str(), "alloc" | "core" | "std")
+                                        && tcx.trait_of_assoc(m).is_none()
+                                        && tcx.opt_item_name(m).is_some_and(|name| matches!(name.as_str(), "len" | "capacity" | "is_empty"))
+                                        && tcx.impl_of_assoc(m).is_some_and(|imp| {
+                                            matches!(tcx.type_of(imp).instantiate_identity().skip_normalization().kind(),
+                                                ty::Adt(def, _) if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
+                                        })))
+                            });
+                            lenient_read && loan_path_local(check, receiver) == Some(key)
+                        }
+                        hir::ExprKind::Lit(_) => true,
+                        hir::ExprKind::Path(_) => true,
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            if !inert {
+                return None;
+            }
+        }
+        tail = block.expr?;
+    }
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = tail.kind {
+        tail = inner;
+    }
+    // `receiver.unwrap_or_else(closure)` with the std Option combinator.
+    let hir::ExprKind::MethodCall(_, unwrap_receiver, [closure], _) = tail.kind else {
+        return None;
+    };
+    let Some(unwrap) = check.type_dependent_def_id(tail.hir_id) else {
+        return None;
+    };
+    let unwrap_path = tcx.def_path_str(unwrap);
+    if !unwrap_path.ends_with("unwrap_or_else") {
+        return None;
+    }
+    if !matches!(tcx.crate_name(unwrap.krate).as_str(), "core" | "alloc" | "std") {
+        return None;
+    }
+    // The closure body must be pure panic machinery; captures are reads of
+    // inert values, which the formatting may use but never observe back.
+    let hir::ExprKind::Closure(closure) = closure.kind else {
+        return None;
+    };
+    let closure_body = tcx.hir_body(closure.body);
+    if !panic_purity(tcx, tcx.typeck(closure_body.id().hir_id.owner.def_id), closure_body.value) {
+        return None;
+    }
+    // The receiver is the indexed get_mut probe on the vec binding.
+    let mut probe = unwrap_receiver;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = probe.kind {
+        probe = inner;
+    }
+    let hir::ExprKind::MethodCall(_, receiver, [index], _) = probe.kind else {
+        return None;
+    };
+    if !check.expr_ty(index).is_usize() {
+        return None;
+    }
+    let Some(method) = check.type_dependent_def_id(probe.hir_id) else {
+        return None;
+    };
+    if !inherent_slice_method(tcx, method, &["get_mut"]) {
+        return None;
+    }
+    if loan_path_local(check, receiver) != Some(key) {
+        return None;
+    }
+    let param = loan_param_position(check, index, fn_body)?;
+    Some((ident(tcx.item_name(variant_did)), index.hir_id, param))
+}
+
 // A body like the tree-map keyed insertion loans: `match owner` where one
 // variant arm probes with `entry(key).or_insert(default)` and every other
 // arm diverges. The output is the non-optional exclusive reference, so the
@@ -3073,6 +3285,16 @@ fn loan_insert_variant_projection<'tcx>(
             ));
             continue;
         }
+        if let Some((name, index_id, param)) =
+            loan_indexed_panic_variant_binding(tcx, types, check, arm, owner, body)
+        {
+            if found.is_some() {
+                return None;
+            }
+            insert_arms += 1;
+            found = Some(LoanProjectionKind::EnumVariantIndexedOrPanic(name, index_id, param));
+            continue;
+        }
         // Every other arm must diverge through the panic machinery: since it
         // never returns, no writeback is ever owed for it, but it must carry
         // no observable effect of its own. The panic formatting itself is
@@ -3083,49 +3305,8 @@ fn loan_insert_variant_projection<'tcx>(
         if !check.expr_ty(arm.body).is_never() {
             return None;
         }
-        struct PanicPurity<'a, 'tcx> {
-            check: &'a TypeckResults<'tcx>,
-            tcx: TyCtxt<'tcx>,
-            violation: bool,
-        }
-        impl<'tcx> hir::intravisit::Visitor<'tcx> for PanicPurity<'_, 'tcx> {
-            fn visit_expr(&mut self, e: &'tcx hir::Expr<'tcx>) {
-                let mut cursor = e;
-                while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = cursor.kind {
-                    cursor = inner;
-                }
-                let resolved = match cursor.kind {
-                    hir::ExprKind::MethodCall(..) => self.check.type_dependent_def_id(cursor.hir_id),
-                    hir::ExprKind::Call(fun, _) => match self.check.expr_ty(fun).kind() {
-                        ty::FnDef(id, _) => Some(*id),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some(id) = resolved {
-                    // Constructor applications build inert values; only
-                    // real computation can publish an effect.
-                    if matches!(self.tcx.def_kind(id), DefKind::Ctor(..)) {
-                        hir::intravisit::walk_expr(self, e);
-                        return;
-                    }
-                    let path = self.tcx.def_path_str(id);
-                    let panic_machinery = path.starts_with("core::panicking")
-                        || path.starts_with("std::panicking")
-                        || path.starts_with("core::panic")
-                        || path.starts_with("std::rt::panic")
-                        || path.starts_with("core::fmt")
-                        || path.starts_with("std::fmt");
-                    if !panic_machinery {
-                        self.violation = true;
-                    }
-                }
-                hir::intravisit::walk_expr(self, e);
-            }
-        }
-        let mut purity = PanicPurity { check, tcx, violation: false };
-        hir::intravisit::Visitor::visit_expr(&mut purity, arm.body);
-        if purity.violation {
+        let purity_violation = !panic_purity(tcx, check, arm.body);
+        if purity_violation {
             return None;
         }
     }
@@ -3317,6 +3498,9 @@ fn loan_forward_projection<'tcx>(
     let kind = match projection.kind {
         LoanProjectionKind::EnumVariantIndexed(variant, index, param) => {
             LoanProjectionKind::EnumVariantIndexed(variant, index, positions.get(param).copied().flatten()?)
+        }
+        LoanProjectionKind::EnumVariantIndexedOrPanic(variant, index, param) => {
+            LoanProjectionKind::EnumVariantIndexedOrPanic(variant, index, positions.get(param).copied().flatten()?)
         }
         LoanProjectionKind::EnumVariantKeyed(variant, key_id, param, field) => {
             LoanProjectionKind::EnumVariantKeyed(variant, key_id, positions.get(param).copied().flatten()?, field)
@@ -3960,6 +4144,44 @@ fn forwards_to_entry_leaf<'tcx>(
     forwards_to_entry_leaf(tcx, callee, depth + 1)
 }
 
+// The key expression inside an entry forward or rebind must derive from
+// the key parameter through content-preserving conversions only. The
+// caller-side proof restricts keys to the standard string types, whose
+// Clone, ToOwned and Into/From implementations are sealed to the standard
+// library by the orphan rules; anything else can rewrite the key the probe
+// stores relative to the one the writeback locates the pair by.
+fn sealed_key_chain<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    expr: &'tcx hir::Expr<'tcx>,
+    key_binding: hir::HirId,
+) -> bool {
+    let mut cursor = expr;
+    loop {
+        while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = cursor.kind {
+            cursor = inner;
+        }
+        if let hir::ExprKind::MethodCall(_, inner_receiver, [], _) = cursor.kind {
+            let Some(method) = check.type_dependent_def_id(cursor.hir_id) else {
+                return false;
+            };
+            let sealed = tcx.trait_of_assoc(method).is_some_and(|tr| {
+                tcx.is_lang_item(tr, crate::LangItem::Clone)
+                    || tcx.def_path_str(tr).ends_with("borrow::ToOwned")
+                    || tcx.def_path_str(tr).ends_with("convert::Into")
+                    || tcx.def_path_str(tr).ends_with("convert::From")
+            });
+            if !sealed {
+                return false;
+            }
+            cursor = inner_receiver;
+            continue;
+        }
+        break;
+    }
+    loan_path_local(check, cursor) == Some(key_binding)
+}
+
 // A rebinding entry method: the body is a match on the inner map's own
 // btree entry probe, with each arm constructing one variant of the output
 // enum around the entry binding unchanged. The key argument must derive
@@ -4063,18 +4285,7 @@ fn rebinding_tree_entry<'tcx>(
         Some(PatKind::Binding(_, binding, _, None)) => binding,
         _ => return false,
     };
-    let mut key_cursor = entry_key;
-    loop {
-        while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = key_cursor.kind {
-            key_cursor = inner;
-        }
-        if let hir::ExprKind::MethodCall(_, inner_receiver, [], _) = key_cursor.kind {
-            key_cursor = inner_receiver;
-            continue;
-        }
-        break;
-    }
-    if loan_path_local(check, key_cursor) != Some(key_binding) {
+    if !sealed_key_chain(tcx, check, entry_key, key_binding) {
         return false;
     }
     // Every arm constructs a variant around the entry binding unchanged.
@@ -4406,13 +4617,43 @@ fn forwarding_tree_entry<'tcx>(
     while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = tail.kind {
         tail = inner;
     }
-    // The body is a match on the inner entry enum rebuilding the wrapper
-    // variants, or a direct forward. Both shapes bottom out at the standard
-    // entry probe with the key unchanged.
-    let mut probes = 0u32;
-    let mut scan = TreeEntryProbeScan { check: &check, tcx, probes: &mut probes };
-    hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
-    probes > 0
+    // The whole body is exactly the inner map's own entry probe through
+    // the single field of the receiver, with the key behind content-
+    // preserving conversions of the key parameter only. The rebinding
+    // match shape is covered separately; a body that does anything else —
+    // including transforming the key before probing — is neither shape.
+    let hir::ExprKind::MethodCall(_, receiver, [entry_key], _) = tail.kind else {
+        return false;
+    };
+    let Some(probe) = check.type_dependent_def_id(tail.hir_id) else {
+        return false;
+    };
+    if !inherent_tree_entry(tcx, probe) {
+        return false;
+    }
+    let self_binding = match body.params.first().map(|param| param.pat.kind) {
+        Some(PatKind::Binding(_, binding, _, None)) => binding,
+        _ => return false,
+    };
+    let mut cursor = receiver;
+    loop {
+        while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = cursor.kind {
+            cursor = inner;
+        }
+        if let hir::ExprKind::Field(inner, _) = cursor.kind {
+            cursor = inner;
+            continue;
+        }
+        break;
+    }
+    if loan_path_local(check, cursor) != Some(self_binding) {
+        return false;
+    }
+    let key_binding = match body.params.get(1).map(|param| param.pat.kind) {
+        Some(PatKind::Binding(_, binding, _, None)) => binding,
+        _ => return false,
+    };
+    sealed_key_chain(tcx, check, entry_key, key_binding)
 }
 
 struct TreeEntryProbeScan<'a, 'tcx> {
@@ -7598,6 +7839,7 @@ impl<'tcx> Program<'tcx> {
                         loan.kind,
                         LoanProjectionKind::Field(_) | LoanProjectionKind::EnumVariant(_)
                             | LoanProjectionKind::EnumVariantIndexed(..)
+                            | LoanProjectionKind::EnumVariantIndexedOrPanic(..)
                             | LoanProjectionKind::EnumVariantKeyed(..)
                             | LoanProjectionKind::EnumVariantKeyedInsert(..)
                             | LoanProjectionKind::OptionalField(_)

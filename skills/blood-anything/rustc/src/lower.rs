@@ -5712,7 +5712,8 @@ let {pair} = {value}[{at}].clone()
             crate::program::LoanProjectionKind::EnumVariant(variant) => {
                 format!("{owner_place} = .{variant}({payload})")
             }
-            crate::program::LoanProjectionKind::EnumVariantIndexed(variant, _, _) => {
+            crate::program::LoanProjectionKind::EnumVariantIndexed(variant, _, _)
+            | crate::program::LoanProjectionKind::EnumVariantIndexedOrPanic(variant, _, _) => {
                 let Some(index) = caller_index else {
                     return String::new();
                 };
@@ -5813,6 +5814,7 @@ let {pair} = {value}[{at}].clone()
                 loan.kind,
                 crate::program::LoanProjectionKind::OptionalField(_)
                     | crate::program::LoanProjectionKind::EnumVariantKeyedInsert(..)
+                    | crate::program::LoanProjectionKind::EnumVariantIndexedOrPanic(..)
             ) || self.check.expr_ty_adjusted(owner).peel_refs() != self.check.expr_ty(owner).peel_refs()
             {
                 return Ok(false);
@@ -10415,6 +10417,21 @@ let {pair} = {value}[{at}].clone()
                 let idx_local = self.unique_local(format!("baLoanIdx{}", index_id.local_id.as_u32()));
                 Ok(block(&[format!(
                     "match {owner} {{ .{variant} {{ field0: baLoanVec }} => {{ let {idx_local}: u64 = {index}; if {idx_local} < baLoanVec.len() {{ {option}.Some([(baLoanVec[{idx_local}]).clone(), ({owner}).clone()]) }} else {{ {option}.None }} }}, _ => {option}.None }}"
+                )]))
+            }
+            crate::program::LoanProjectionKind::EnumVariantIndexedOrPanic(variant, index_id, _) => {
+                let payload_ty = self.ty(loan.payload)?;
+                let index_expr = match self.tcx.hir_node(*index_id) {
+                    hir::Node::Expr(expr) => expr,
+                    _ => return Err("loan index expression".into()),
+                };
+                let index = self.expr(index_expr)?;
+                let idx_local = self.unique_local(format!("baLoanIdx{}", index_id.local_id.as_u32()));
+                // The miss diverges in Rust through the panic machinery, so
+                // the extraction asserts false exactly where the borrow
+                // would never have existed.
+                Ok(block(&[format!(
+                    "match {owner} {{ .{variant} {{ field0: baLoanVec }} => {{ let {idx_local}: u64 = {index}; if {idx_local} < baLoanVec.len() {{ [(baLoanVec[{idx_local}]).clone(), ({owner}).clone()] }} else {{ assert false }} }}, _ => {{ assert false }} }}"
                 )]))
             }
             crate::program::LoanProjectionKind::EnumVariantKeyed(variant, key_id, _, field) => {
