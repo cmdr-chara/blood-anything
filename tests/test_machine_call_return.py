@@ -17,17 +17,101 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CLI = [sys.executable, str(ROOT / "skills/blood-anything/scripts/ba.py"), "translate", "--rustc"]
 
-DEP = 'pub struct Wrap<T> {\n    pub value: T,\n    pub tag: u32,\n}\n\npub fn make_wrap<T>(v: T, tag: u32) -> Wrap<T> {\n    Wrap { value: v, tag }\n}\n\npub fn build_ext<T>(n: u32, seed: T) -> Wrap<T>\nwhere\n    T: Copy,\n{\n    let mut out = Wrap { value: seed, tag: 0 };\n    for (a, b) in (0..=n).zip(0..=n) {\n        if a == 1 {\n            continue;\n        }\n        if a == 5 {\n            break;\n        }\n        out.tag += a + b;\n    }\n    out\n}\n\npub fn build_ext_call<T>(n: u32, seed: T) -> Wrap<T>\nwhere\n    T: Copy,\n{\n    let mut total = 0u32;\n    for (a, b) in (0..=n).zip(0..=n) {\n        total += a + b;\n        if total > 10 {\n            return make_wrap(seed, total);\n        }\n    }\n    make_wrap(seed, total + 1)\n}\n\npub fn build_ext_result<T, E>(n: u32, seed: T, err: E) -> Result<Wrap<T>, E>\nwhere\n    T: Copy,\n{\n    let mut total = 0u32;\n    for (a, b) in (0..=n).zip(0..=n) {\n        if a == 2 {\n            continue;\n        }\n        total += a + b;\n    }\n    if total > 20 {\n        return Err(err);\n    }\n    Ok(Wrap { value: seed, tag: total })\n}\n\n'
+DEP = """
+pub struct Wrap<T> {
+    pub value: T,
+    pub tag: u32,
+}
 
-APP = 'pub fn use_ext(n: u32) -> u32 {\n    let w = ewdep::build_ext(n, 100u32);\n    w.tag + w.value\n}\n\npub fn use_ext_call(n: u32) -> u32 {\n    let w = ewdep::build_ext_call(n, 7u32);\n    w.tag + w.value\n}\n\npub fn use_ext_result(n: u32) -> u32 {\n    match ewdep::build_ext_result(n, 50u32, 9000u32) {\n        Ok(w) => w.tag + w.value,\n        Err(e) => e,\n    }\n}\n\n'
+pub fn make_wrap<T>(v: T, tag: u32) -> Wrap<T> {
+    Wrap { value: v, tag }
+}
 
-MAIN = 'fn main() {\n    for n in [0u32, 3, 9] {\n        println!("{} {} {}", ewapp::use_ext(n), ewapp::use_ext_call(n), ewapp::use_ext_result(n));\n    }\n}\n'
+pub fn build_ext<T>(n: u32, seed: T) -> Wrap<T>
+where
+    T: Copy,
+{
+    let mut out = Wrap { value: seed, tag: 0 };
+    for (a, b) in (0..=n).zip(0..=n) {
+        if a == 1 {
+            continue;
+        }
+        if a == 5 {
+            break;
+        }
+        out.tag += a + b;
+    }
+    out
+}
+
+pub fn build_ext_call<T>(n: u32, seed: T) -> Wrap<T>
+where
+    T: Copy,
+{
+    let mut total = 0u32;
+    for (a, b) in (0..=n).zip(0..=n) {
+        total += a + b;
+        if total > 10 {
+            return make_wrap(seed, total);
+        }
+    }
+    make_wrap(seed, total + 1)
+}
+
+pub fn build_ext_result<T, E>(n: u32, seed: T, err: E) -> Result<Wrap<T>, E>
+where
+    T: Copy,
+{
+    let mut total = 0u32;
+    for (a, b) in (0..=n).zip(0..=n) {
+        if a == 2 {
+            continue;
+        }
+        total += a + b;
+    }
+    if total > 20 {
+        return Err(err);
+    }
+    Ok(Wrap { value: seed, tag: total })
+}
+"""
+
+APP = """
+pub fn use_ext(n: u32) -> u32 {
+    let w = ewdep::build_ext(n, 100u32);
+    w.tag + w.value
+}
+
+pub fn use_ext_call(n: u32) -> u32 {
+    let w = ewdep::build_ext_call(n, 7u32);
+    w.tag + w.value
+}
+
+pub fn use_ext_result(n: u32) -> u32 {
+    match ewdep::build_ext_result(n, 50u32, 9000u32) {
+        Ok(w) => w.tag + w.value,
+        Err(e) => e,
+    }
+}
+"""
+
+MAIN = """
+fn main() {
+    for n in [0u32, 3, 9] {
+        println!("{} {} {}", ewapp::use_ext(n), ewapp::use_ext_call(n), ewapp::use_ext_result(n));
+    }
+}
+"""
+
+ORACLE_ROWS = [0, 3, 9]
+
 
 def body_of(port, name):
     start = port.find(f"pub fn {name}(")
     assert start >= 0, f"{name} missing"
-    nxt = port.find("\npub fn ", start + 10)
-    return port[start:nxt if nxt > 0 else len(port)]
+    end = port.find("\n}\n", start)
+    assert end > 0, f"{name} body unterminated"
+    return port[start:end]
 
 
 class MachineCallReturn(unittest.TestCase):
@@ -43,7 +127,7 @@ class MachineCallReturn(unittest.TestCase):
         (dep / "src" / "lib.rs").write_text(DEP)
         (app / "Cargo.toml").write_text(
             '[package]\nname = "ewapp"\nversion = "0.1.0"\nedition = "2021"\n'
-            '\n[dependencies]\newdep = { path = "../dep" }\n'
+            "\n[dependencies]\newdep = { path = \"../dep\" }\n"
         )
         (app / "src" / "lib.rs").write_text(APP)
         (app / "src" / "main.rs").write_text(MAIN)
@@ -53,15 +137,25 @@ class MachineCallReturn(unittest.TestCase):
     def translate(self, tmp):
         root, app = self.build(tmp)
         out = root / "out"
-        subprocess.run(CLI + [str(app / "Cargo.toml"), str(out)], capture_output=True, timeout=280)
+        run = subprocess.run(
+            CLI + [str(app / "Cargo.toml"), str(out)], capture_output=True, timeout=280
+        )
+        self.assertEqual(run.returncode, 0, f"translation failed: {run.stderr[-300:]}")
+        self.assertTrue((out / "translation.json").exists())
         return out
 
-    def oracle(self, tmp):
+    def oracle(self):
+        run = subprocess.run(
+            ["cargo", "run", "--quiet"], capture_output=True, cwd=self.app_dir, timeout=280
+        )
+        self.assertEqual(run.returncode, 0, f"cargo oracle failed: {run.stderr[-300:]}")
         rows = {}
-        run = subprocess.run(["cargo", "run", "--quiet"], capture_output=True, cwd=self.app_dir, timeout=280)
-        for n, line in zip([0, 3, 9], run.stdout.decode().strip().splitlines()):
-            u, c, r = line.split()
-            rows[n] = (int(u), int(c), int(r))
+        lines = run.stdout.decode().strip().splitlines()
+        self.assertEqual(len(lines), len(ORACLE_ROWS), "cargo oracle row count")
+        for n, line in zip(ORACLE_ROWS, lines):
+            parts = line.split()
+            self.assertEqual(len(parts), 3, f"cargo oracle row shape: {line!r}")
+            rows[n] = tuple(int(part) for part in parts)
         return rows
 
     def test_machine_loop_inside_use_ext_call_body(self):
@@ -69,13 +163,7 @@ class MachineCallReturn(unittest.TestCase):
             out = self.translate(tmp)
             port = (out / "port.blood").read_text()
             body = body_of(port, "use_ext_call")
-            # The machine dispatch loop belongs to this exact body, not to a
-            # sibling function.
             self.assertIn("baMbb", body)
-            # The machine return place of the inlined callee is declared in
-            # this body. With a concretely zeroable non-copy type it is a
-            # zero-initialised slot, not the option-encoded transport: the
-            # distinction must stay visible in the emitted code.
             zero_slot = re.search(r"let baMa\d+x0: Ext_ewdep__Wrap<u32> = Ext_ewdep__Wrap", body)
             option_slot = re.search(r"let baMa\d+x0: Option<Ext_ewdep__Wrap", body)
             self.assertIsNotNone(zero_slot, "expected a zero-initialised non-copy return slot")
@@ -84,14 +172,18 @@ class MachineCallReturn(unittest.TestCase):
     def test_differential_oracle_runtime(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = self.translate(tmp)
-            oracle = self.oracle(tmp)
-            self.assertEqual(sorted(oracle), [0, 3, 9])
+            oracle = self.oracle()
             lines = []
-            for n, (u, c, r) in sorted(oracle.items()):
+            for n in ORACLE_ROWS:
+                u, c, r = oracle[n]
                 lines.append(f"assert use_ext({n}u32) == {u}u32")
                 lines.append(f"assert use_ext_call({n}u32) == {c}u32")
                 lines.append(f"assert use_ext_result({n}u32) == {r}u32")
-            test = "namespace baport\n\ntest \"machine_call_return\" {\n    " + "\n    ".join(lines) + "\n}\n"
+            test = (
+                "namespace baport\n\ntest \"machine_call_return\" {\n    "
+                + "\n    ".join(lines)
+                + "\n}\n"
+            )
             (out / "mct.blood").write_text(test)
             env = dict(os.environ)
             env["BLOOD_NO_VERDICT_CACHE"] = "1"
@@ -100,10 +192,16 @@ class MachineCallReturn(unittest.TestCase):
                  str(Path(tmp) / "dbt"), "mct.blood"],
                 capture_output=True, cwd=out, timeout=280, env=env,
             )
+            self.assertEqual(run.returncode, 0, f"blood test failed: {run.stderr[-200:]} {run.stdout[-200:]}")
             result = json.loads(run.stdout.decode().strip().splitlines()[-1])
+            self.assertEqual(result["listed"], 0)
+            self.assertEqual(result["picked"], 1)
             self.assertEqual(result["executed"], 1)
             self.assertEqual(result["passed"], 1)
+            self.assertEqual(result["cached"], 0)
             self.assertEqual(result["failed"], 0)
+            self.assertEqual(result["skipped"], 0)
+            self.assertEqual(result["refused"], 0)
 
 
 if __name__ == "__main__":
