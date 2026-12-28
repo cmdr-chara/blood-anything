@@ -6849,6 +6849,32 @@ impl<'tcx> Program<'tcx> {
     // exactly the impl proved by rustc, its shape, its associated types and
     // every exercised operation forwarding to a translated body with a
     // compatible ABI and effects.
+    // Positional correspondence between the type parameters of a trait
+    // method and of its impl method: Rust lets the impl rename them, so
+    // names can never identify a parameter - only the position among the
+    // type parameters can. Returns the trait-side canonical key (as used
+    // in operation method_types) for the impl-side parameter at
+    // `impl_index`, or None when the correspondence does not hold.
+    pub(crate) fn positional_method_key(
+        tcx: TyCtxt<'tcx>,
+        trait_method: DefId,
+        impl_method: DefId,
+        impl_index: u32,
+    ) -> Option<String> {
+        let type_params = |method: DefId| -> Vec<&ty::GenericParamDef> {
+            tcx.generics_of(method)
+                .own_params
+                .iter()
+                .filter(|param| matches!(param.kind, ty::GenericParamDefKind::Type { .. }))
+                .collect()
+        };
+        let impl_params = type_params(impl_method);
+        let position = impl_params.iter().position(|param| param.index == impl_index)?;
+        let trait_params = type_params(trait_method);
+        let param = trait_params.get(position)?;
+        Some(crate::types::type_param_name(param.name, param.index))
+    }
+
     // Row coherence at the rustc type level, never at the rendered
     // text: Blood cannot express a witness parametric in a variable the
     // implementor does not carry, so a use-site-concrete method parameter
@@ -6895,17 +6921,17 @@ impl<'tcx> Program<'tcx> {
             // Does this parameter instantiate concretely at the use site?
             // A parametric instantiation stays formal in the row and the
             // bound is declared there instead.
-            let canonical = tcx
-                .generics_of(method)
-                .own_params
-                .iter()
-                .find(|param| param.index == self_param.index)
-                .map(|param| crate::types::type_param_name(param.name, param.index));
-            let instantiation = canonical.and_then(|name| {
+            let instantiation = Self::positional_method_key(
+                tcx,
+                operation.method,
+                method,
+                self_param.index,
+            )
+            .and_then(|key| {
                 operation
                     .method_types
                     .iter()
-                    .find(|(n, _)| *n == name)
+                    .find(|(n, _)| *n == key)
                     .map(|(_, ty)| *ty)
             });
             let concrete = match instantiation {
@@ -7921,8 +7947,16 @@ impl<'tcx> Program<'tcx> {
                     if !matches!(param.kind, ty::GenericParamDefKind::Type { .. }) {
                         continue;
                     }
-                    let canonical = crate::types::type_param_name(param.name, param.index);
-                    let Some(position) = lifted_order.iter().position(|n| *n == canonical)
+                    let Some(key) = Self::positional_method_key(
+                        tcx,
+                        operation.method,
+                        target,
+                        param.index,
+                    ) else {
+                        row_supported = false;
+                        break;
+                    };
+                    let Some(position) = lifted_order.iter().position(|n| *n == key)
                     else {
                         row_supported = false;
                         break;
@@ -12846,12 +12880,27 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         .iter()
                         .filter(|(_, ty)| matches!(ty.kind(), ty::Param(_)))
                         .filter_map(|(name, _)| {
+                            // The method_types keys are trait-side canonical
+                            // names; the impl may have renamed the parameter,
+                            // so resolve positionally and never by name.
+                            let trait_params: Vec<&ty::GenericParamDef> = tcx
+                                .generics_of(operation.method)
+                                .own_params
+                                .iter()
+                                .filter(|param| {
+                                    matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                                })
+                                .collect();
+                            let position = trait_params.iter().position(|param| {
+                                crate::types::type_param_name(param.name, param.index) == *name
+                            })?;
                             method_generics
                                 .own_params
                                 .iter()
-                                .find(|param| {
-                                    crate::types::type_param_name(param.name, param.index) == *name
+                                .filter(|param| {
+                                    matches!(param.kind, ty::GenericParamDefKind::Type { .. })
                                 })
+                                .nth(position)
                                 .map(|param| param.index)
                         })
                         .collect();

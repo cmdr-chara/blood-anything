@@ -147,6 +147,110 @@ class LiftedWitnessPositional(unittest.TestCase):
             self.assertEqual(result["skipped"], 0)
             self.assertEqual(result["refused"], 0)
 
+
+RENAMED = """
+use std::fmt;
+
+pub struct E1;
+impl fmt::Display for E1 {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("e1") }
+}
+
+// Mirror of the serde Visitor shape: an associated type plus a
+// method-level error parameter the impl renames (E -> W). Positional
+// identity must carry the substitution regardless of the impl-side name.
+pub trait Vis {
+    type Value;
+    fn visit<E>(&self, v: u64) -> Result<Self::Value, E>;
+}
+pub struct NumVis;
+impl Vis for NumVis {
+    type Value = u64;
+    fn visit<W>(&self, v: u64) -> Result<u64, W> { Ok(v % 11) }
+}
+
+pub fn drive<E, V: Vis<Value = u64>>(x: u64, vis: V) -> Result<u64, E> {
+    vis.visit::<E>(x)
+}
+pub fn use_drive(x: u32) -> u32 {
+    match drive::<E1, NumVis>((x % 100) as u64, NumVis) {
+        Ok(v) => (v % 50) as u32,
+        Err(_) => 0,
+    }
+}
+"""
+
+RENAMED_MAIN = """
+fn main() {
+    for x in [0u32, 1, 3, 7, 50, 99, 255, 4294967295] {
+        println!("ud {} {}", x, rsapp::use_drive(x));
+    }
+}
+"""
+
+
+class RenamedImplParams(unittest.TestCase):
+    def run_diff(self, lib, main, entries, tmp):
+        app = Path(tmp) / "app"
+        (app / "src").mkdir(parents=True)
+        (app / "Cargo.toml").write_text(
+            '[package]\nname = "rsapp"\nversion = "0.1.0"\nedition = "2021"\n'
+        )
+        (app / "src" / "lib.rs").write_text(lib)
+        (app / "src" / "main.rs").write_text(main)
+        cargo = subprocess.run(
+            ["cargo", "run", "--release", "--quiet"],
+            cwd=app, capture_output=True,
+        )
+        self.assertEqual(cargo.returncode, 0, cargo.stderr.decode()[-300:])
+        oracle = {}
+        for line in cargo.stdout.decode().splitlines():
+            tag, x, v = line.split()
+            oracle.setdefault(tag, []).append((int(x), int(v)))
+        out = Path(tmp) / "out"
+        translate = subprocess.run(
+            CLI + [str(app / "Cargo.toml"), str(out)],
+            capture_output=True,
+        )
+        self.assertEqual(translate.returncode, 0, translate.stderr.decode()[-300:])
+        port = (out / "port.blood").read_text()
+        lines = ["namespace baport", 'test "diff" {']
+        missing = []
+        for tag, fn in entries:
+            if f"pub fn {fn}" not in port:
+                missing.append(fn)
+                continue
+            for x, v in oracle[tag]:
+                lines.append(f"    assert {fn}({x}u32) == {v}u32")
+        lines.append("}")
+        self.assertEqual(missing, [], f"bodies not translated: {missing}")
+        (out / "diff.blood").write_text("\n".join(lines) + "\n")
+        db = Path(tmp) / "db"
+        run = subprocess.run(
+            ["blood", "test", "--engine", "native", "--json", "--db", str(db), "diff.blood"],
+            cwd=out, capture_output=True,
+            env={"PATH": str(Path.home() / ".local/ba-tools") + ":/usr/bin:/bin",
+                 "BLOOD_NO_VERDICT_CACHE": "1"},
+        )
+        self.assertEqual(run.returncode, 0, f"blood test failed: {run.stderr[-200:]}")
+        result = json.loads(run.stdout.decode().strip().splitlines()[-1])
+        self.assertEqual(result["listed"], 0)
+        self.assertEqual(result["picked"], 1)
+        self.assertEqual(result["executed"], 1)
+        self.assertEqual(result["passed"], 1)
+        self.assertEqual(result["cached"], 0)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(result["skipped"], 0)
+        self.assertEqual(result["refused"], 0)
+
+    def test_renamed_and_homonym(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_diff(
+                RENAMED, RENAMED_MAIN,
+                [("ud", "use_drive")], tmp,
+            )
+
+
 DUO = """
 use std::fmt;
 
