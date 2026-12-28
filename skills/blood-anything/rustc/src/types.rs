@@ -3310,10 +3310,15 @@ impl<'tcx> Types<'tcx> {
                 // allocation: their drop glue is inert deallocation with the
                 // global allocator, exactly like Vec itself. Blood has no
                 // allocation model, so the release is unobservable.
+                // Only the owning iterator qualifies: vec::IntoIter consumes
+                // the vector wholly, so its drop glue is pure deallocation of
+                // the backing storage. Drain is excluded deliberately — its
+                // drop moves the unyielded tail back into the source vector,
+                // which is observable even for trivially droppable elements.
                 let standard_vec_iter = matches!(tcx.crate_name(def.did().krate).as_str(), "alloc" | "std")
                     && matches!(
                         tcx.def_path_str(def.did()).as_str(),
-                        "alloc::vec::into_iter::IntoIter" | "alloc::vec::drain::Drain" | "std::vec::IntoIter" | "std::vec::Drain"
+                        "alloc::vec::into_iter::IntoIter" | "std::vec::IntoIter"
                     );
                 if standard_vec_iter {
                     return !self.global_allocator(args)
@@ -3345,9 +3350,6 @@ impl<'tcx> Types<'tcx> {
                         &nested_seen,
                     )
                 });
-                if hit && std::env::var("BA_TRACE_INLINE").is_ok() {
-                    eprintln!("trace-drop-adt {} dtor={}", tcx.def_path_str(def.did()), def.has_dtor(tcx));
-                }
                 hit
             }
             ty::Tuple(elems) => elems
@@ -3356,12 +3358,7 @@ impl<'tcx> Types<'tcx> {
             ty::Array(elem, _) | ty::Slice(elem) => {
                 self.observable_drop_seen(*elem, env, &nested_seen)
             }
-            _ => {
-                if std::env::var("BA_TRACE_INLINE").is_ok() {
-                    eprintln!("trace-drop-catchall {ty}");
-                }
-                true
-            }
+            _ => true,
         }
     }
 
