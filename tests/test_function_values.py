@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -111,16 +112,36 @@ pub fn result_question(x: u32) -> Result<u32, u32> {
         self.assertIn("unsupported closure capture", items["owned_capture"]["todo"])
         self.assertIn("try operator in function closure", items["result_question"]["todo"])
 
-    def test_result_returning_function_parameter_stays_todo(self):
+    def test_result_returning_function_parameter(self):
         source = self.root / "fallible.rs"
         source.write_text("""
 fn pick(n: u32) -> Result<u32, u32> { if n > 5 { Err(n) } else { Ok(n) } }
-fn apply<F: Fn(u32) -> Result<u32, u32>>(f: F, x: u32) -> Result<u32, u32> { Ok(f(x)? + 1) }
+pub fn apply<F: Fn(u32) -> Result<u32, u32>>(f: F, x: u32) -> Result<u32, u32> { Ok(f(x)? + 1) }
 pub fn results(x: u32) -> u32 { match apply(|v| pick(v), x) { Ok(v) => v, Err(e) => e } }
 """)
         out = self.root / "fallible_port"
-        report = self.translate(source, out)
+        report = self.translate(source, out, "--verify", "--edges")
         items = {item["rust"]: item for item in report["functions"]}
-        self.assertTrue(items["apply"]["todo"])
-        self.assertTrue(items["results"]["todo"])
-        subprocess.run(["blood", "check"], cwd=out, check=True)
+        self.assertIsNone(items["apply"]["todo"])
+        self.assertIsNone(items["results"]["todo"])
+        self.assertEqual(report["verified_symbols"], ["results"])
+        self.assertEqual(report["verified_samples"], 32)
+        (out / "fallible_test.blood").write_text("""
+namespace baport
+test "Fn returns a Result value before propagation" {
+    let ok = try apply({ (x: u32) -> std.Result<u32, u32> => std.Result<u32, u32>.Ok(x) }, 5u32)
+    assert match ok { .Ok(n) => n == 6u32, .Err(_) => false }
+    let err = try apply({ (x: u32) -> std.Result<u32, u32> => std.Result<u32, u32>.Err(x) }, 6u32)
+    assert match err { .Ok(_) => false, .Err(e) => e.value == 6u32 }
+}
+""")
+        check = subprocess.check_output(
+            ["blood", "check", "--json", "--all-errors", "--db", self.root / "check.db"], cwd=out,
+        )
+        self.assertEqual(json.loads(check)["diagnostics"], [])
+        native = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=out, text=True, stderr=subprocess.STDOUT,
+            env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
+        )
+        self.assertIn("picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native)
