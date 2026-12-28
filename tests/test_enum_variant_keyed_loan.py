@@ -265,6 +265,44 @@ pub fn probe(x: u32) -> u32 {
         self.assertIsNone(todos["obj_get_mut"])
         self.assertIsNone(todos["probe"])
 
+    def test_forwarding_extra_param_transparent(self):
+        """An extra parameter forwarded unchanged composes fine: it never
+        touches the loan machinery because the inner extraction consumes it
+        inside the forwarder body."""
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+
+pub fn obj_probe<'a>(v: &'a mut Val, key: &str, strict: bool) -> Option<&'a mut Val> {
+    match v {
+        Val::Obj(map) => map.get_mut(key),
+        _ => None,
+    }
+}
+
+pub fn forward_strict<'a>(v: &'a mut Val, key: &str, strict: bool) -> Option<&'a mut Val> {
+    obj_probe(v, key, strict)
+}
+
+pub fn probe(x: u32) -> u32 {
+    let mut inner = BTreeMap::new();
+    inner.insert("k".to_string(), Val::N(x % 13));
+    let mut outer = Val::Obj(inner);
+    let hit = match forward_strict(&mut outer, "k", x % 2 == 0) {
+        Some(leaf) => { *leaf = Val::N(7); 1u32 } ,
+        None => 0u32,
+    };
+    let total = match outer {
+        Val::Obj(map) => map.values().map(|it| match it { Val::N(n) => *n, _ => 0 }).sum::<u32>(),
+        _ => 0,
+    };
+    hit * 100 + total
+}
+""")
+        self.assertIsNone(todos["forward_strict"])
+        self.assertIsNone(todos["probe"])
+
     def test_negative_forwarding_computed_extra_arg(self):
         """A forwarder passing a computed or literal argument into the
         callee beyond owner and key is an effect the loan rewrite cannot
