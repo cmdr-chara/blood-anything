@@ -749,9 +749,34 @@ fn trait_requirement_shapes(tcx: TyCtxt<'_>, tr: DefId) -> (bool, bool) {
 }
 
 pub fn encodes_trait_type_parameters(tcx: TyCtxt<'_>, tr: DefId) -> bool {
+    let trait_type_parameter_in_output = || {
+        let parameter_indices: Vec<u32> = tcx
+            .generics_of(tr)
+            .own_params
+            .iter()
+            .filter(|param| {
+                matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                    && param.name != rustc_span::kw::SelfUpper
+            })
+            .map(|param| param.index)
+            .collect();
+        !parameter_indices.is_empty()
+            && tcx.associated_items(tr).in_definition_order().any(|item| {
+                matches!(item.kind, ty::AssocKind::Fn { .. })
+                    && matches!(
+                        tcx.fn_sig(item.def_id)
+                            .instantiate_identity()
+                            .skip_binder()
+                            .output()
+                            .kind(),
+                        ty::Param(param) if parameter_indices.contains(&param.index)
+                    )
+            })
+    };
     (tr.is_local()
         || tcx.is_diagnostic_item(rustc_span::sym::From, tr)
-        || tcx.is_diagnostic_item(rustc_span::sym::Into, tr))
+        || tcx.is_diagnostic_item(rustc_span::sym::Into, tr)
+        || trait_type_parameter_in_output())
         && {
         let (multi_instance, parametric) = trait_requirement_shapes(tcx, tr);
         !multi_instance || parametric

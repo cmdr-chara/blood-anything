@@ -4443,6 +4443,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ty::FnPtr(..) | ty::FnDef(..)
                 )
             {
+                // Rust Copy is bitwise even when a type also has a custom
+                // Clone implementation. Preserve that distinction for a
+                // generic owned argument: moving the place would consume the
+                // caller-visible local in Blood, while Clone would run the
+                // wrong operation.
+                if matches!(arg.kind, E::Path(_) | E::Field(..))
+                    && matches!(actual.kind(), ty::Param(_))
+                    && self.tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                        actual,
+                    )
+                {
+                    let copy = self.tcx.lang_items().copy_trait().ok_or("Copy trait")?;
+                    self.propagated_refs
+                        .borrow_mut()
+                        .push(ty::TraitRef::new(self.tcx, copy, [actual]));
+                    let witness = crate::types::trait_name(self.tcx, copy);
+                    value = format!("{witness}.copy_value({value})");
+                }
                 // A closure literal or a function value is already a fresh
                 // value: blood refuses a redundant move prefix on it.
                 if matches!(arg.kind, E::Path(_) | E::Field(..))
