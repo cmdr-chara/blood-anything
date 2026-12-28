@@ -581,6 +581,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         return Err("machine move of type parameter".into());
                     }
                     if !self.lower.program.types.cloneable_data(copy_ty)
+                        && !self.lower.program.types.linear_copy_data(copy_ty)
                         && !self.lower.mir_partial_view_mirror(copy_ty)
                     {
                         return Err(format!("machine noncopy operand {copy_ty}"));
@@ -4945,15 +4946,21 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             return Err("machine partial return with unknown drop state".into());
         }
         let mutable_ref_return = matches!(machine_return.kind(), ty::Ref(_, _, hir::Mutability::Mut));
-        if !mutable_ref_return
-            && (self.machine_zero(machine_return).is_err()
-                || self.machine_local_type(machine_return).is_err()
-                || (!self.lower.program.types.is_copy(machine_return_data)
-                    && !machine_return_data.is_unit()
-                    && !self.lower.program.types.cloneable_data(machine_return_data)
-                    && !self.lower.mir_partial_view_mirror(machine_return_data)))
-        {
-            return Err("machine return type".into());
+        if !mutable_ref_return {
+            if let Err(zero) = self.machine_zero(machine_return) {
+                return Err(format!("machine return zero: {zero}"));
+            }
+            if let Err(local) = self.machine_local_type(machine_return) {
+                return Err(format!("machine return local: {local}"));
+            }
+            if !self.lower.program.types.is_copy(machine_return_data)
+                && !machine_return_data.is_unit()
+                && !self.lower.program.types.cloneable_data(machine_return_data)
+                && !self.lower.program.types.linear_copy_data(machine_return_data)
+                && !self.lower.mir_partial_view_mirror(machine_return_data)
+            {
+                return Err("machine return type cloneable".into());
+            }
         }
         for local in self.body.local_decls.iter() {
             let ty = self.instantiate_ty(local.ty);

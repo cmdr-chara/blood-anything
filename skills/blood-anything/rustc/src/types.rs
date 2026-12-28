@@ -1887,6 +1887,74 @@ impl<'tcx> Types<'tcx> {
         }
     }
 
+    // MIR moves of non-Copy data are linear: rustc forbids reading the source
+    // place or keeping live borrows across the move, so a bitwise Blood copy
+    // of the destination cannot be observed through the original. Interior
+    // mutability copies exactly because either the mutation happens inside the
+    // unique live copy or the borrow that could observe it would have blocked
+    // the move itself. The residual semantic gap is destruction: Blood never
+    // runs destructors, so a user-defined Drop implementation anywhere in the
+    // tree could observe effects this model cannot represent. Drop glue alone
+    // is memory reuse, which Blood's runtime already handles. Types whose
+    // values carry hidden environments or no structural representation at all
+    // stay rejected.
+    pub fn linear_copy_data(&self, ty: Ty<'tcx>) -> bool {
+        self.linear_copy_data_at(ty, 0, &mut Vec::new())
+    }
+
+    fn linear_copy_data_at(&self, ty: Ty<'tcx>, depth: u32, visiting: &mut Vec<Ty<'tcx>>) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        if visiting.contains(&ty) {
+            return true;
+        }
+        visiting.push(ty);
+        let result = self.linear_copy_data_inner(ty, depth, visiting);
+        visiting.pop();
+        result
+    }
+
+    fn linear_copy_data_inner(&self, ty: Ty<'tcx>, depth: u32, visiting: &mut Vec<Ty<'tcx>>) -> bool {
+        if let Some(normal) = self.normalized_alias(ty) {
+            return self.linear_copy_data_at(normal, depth, visiting);
+        }
+        let tcx = self.tcx;
+        match ty.kind() {
+            ty::Bool
+            | ty::Char
+            | ty::Int(_)
+            | ty::Uint(_)
+            | ty::Float(_)
+            | ty::Str
+            | ty::Never
+            | ty::RawPtr(..)
+            | ty::FnPtr(..)
+            | ty::FnDef(..) => true,
+            ty::Tuple(fields) => fields
+                .iter()
+                .all(|field| self.linear_copy_data_at(field, depth + 1, visiting)),
+            ty::Array(inner, _) | ty::Slice(inner) => {
+                self.linear_copy_data_at(*inner, depth + 1, visiting)
+            }
+            ty::Ref(_, inner, _) => self.linear_copy_data_at(*inner, depth + 1, visiting),
+            ty::Adt(def, args) => {
+                if def.is_union() || def.destructor(tcx).is_some() {
+                    return false;
+                }
+                def.is_phantom_data()
+                    || def.all_fields().all(|field| {
+                        let field_ty = tcx
+                            .type_of(field.did)
+                            .instantiate(tcx, args)
+                            .skip_normalization();
+                        self.linear_copy_data_at(field_ty, depth + 1, visiting)
+                    })
+            }
+            _ => false,
+        }
+    }
+
     // A shared slice is already a Blood view. Other immutable cloneable data
     // can leave its original scope as a value snapshot without changing what
     // safe Rust code can observe. Elements containing interior mutability are

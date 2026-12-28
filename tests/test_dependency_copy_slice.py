@@ -63,6 +63,38 @@ impl Buffer {
     }
 }
 
+#[derive(Debug)]
+pub struct StrErr {
+    pub msg: String,
+    pub code: u8,
+}
+
+impl Buffer {
+    pub fn copy_str_err(&mut self, other: &Buffer, x: u32, note: String) -> Result<(), StrErr> {
+        if x >= self.width {
+            return Err(StrErr { msg: note, code: x as u8 });
+        }
+        let n = other.data.len().min(self.data.len());
+        self.data[..n].copy_from_slice(&other.data[..n]);
+        Ok(())
+    }
+    pub fn copy_drop(&mut self, other: &Buffer) -> Result<(), DropErr> {
+        if self.width == 0 {
+            return Err(DropErr(1));
+        }
+        let n = other.data.len().min(self.data.len());
+        self.data[..n].copy_from_slice(&other.data[..n]);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub struct DropErr(pub u8);
+
+impl Drop for DropErr {
+    fn drop(&mut self) {}
+}
+
 pub struct PairBuffer {
     pub data: Vec<(u8, u8)>,
 }
@@ -109,6 +141,14 @@ pub fn indirect_copy(out: &mut Buffer, src: &Buffer) -> bool {
 pub fn pair_copy(out: &mut depimg::PairBuffer, src: &depimg::PairBuffer) {
     out.copy_pairs(src);
 }
+
+pub fn copy_or_err_str(out: &mut Buffer, src: &Buffer, note: String) -> bool {
+    out.copy_str_err(src, 0, note).is_ok()
+}
+
+pub fn copy_or_err_drop(out: &mut Buffer, src: &Buffer) -> bool {
+    out.copy_drop(src).is_ok()
+}
 """
 
 ORACLE_MAIN = r"""
@@ -149,6 +189,12 @@ fn main() {
     let mut ind_out = buffer(&[0, 0, 0]);
     println!("ind {}", mainprobe::indirect_copy(&mut ind_out, &src));
     println!("indd {:?}", ind_out.data);
+    let mut lin_out = buffer(&[0, 0, 0]);
+    println!("lin {}", mainprobe::copy_or_err_str(&mut lin_out, &src, "n".to_string()));
+    println!("lind {:?}", lin_out.data);
+    let mut linw_out = buffer(&[0, 0, 0]);
+    println!("linw {}", mainprobe::copy_or_err_str(&mut linw_out, &short, "w".to_string()));
+    println!("linwd {:?}", linw_out.data);
 }
 """
 
@@ -202,8 +248,11 @@ class DependencyCopySlice(unittest.TestCase):
         report = json.loads((port / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
         for name in ["copy_or_err", "range_copy", "tail_copy", "empty_copy",
-                     "twice_copy", "full_copy", "indirect_copy"]:
+                     "twice_copy", "full_copy", "indirect_copy", "copy_or_err_str"]:
             self.assertIsNone(items[name]["todo"], f"{name}: {items[name]['todo']}")
+        # A custom Drop implementation anywhere in the error tree makes
+        # destruction observable, so linear copies stay rejected there.
+        self.assertIsNotNone(items["copy_or_err_drop"]["todo"])
         # Non-primitive elements cannot use the bitwise machine copy: the
         # Clone-free requirement is enforced conservatively.
         self.assertIsNotNone(items["pair_copy"]["todo"])
@@ -286,6 +335,22 @@ test "indirect caller" {{
     let src = {buf('[7, 8, 9]')}
     assert indirect_copy(mut out, src) == {rows['ind']}
     assert out.data == {vec(rows['indd'])}
+}}
+""")
+        tests.append(f"""
+test "linear copy success writes" {{
+    let out = {buf('[0, 0, 0]')}
+    let src = {buf('[7, 8, 9]')}
+    assert copy_or_err_str(mut out, src, "n") == {rows['lin']}
+    assert out.data == {vec(rows['lind'])}
+}}
+""")
+        tests.append(f"""
+test "linear copy short source" {{
+    let out = {buf('[0, 0, 0]')}
+    let src = {buf('[5]')}
+    assert copy_or_err_str(mut out, src, "w") == {rows['linw']}
+    assert out.data == {vec(rows['linwd'])}
 }}
 """)
         test = port / "depcopy_test.blood"
