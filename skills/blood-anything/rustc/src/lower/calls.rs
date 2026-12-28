@@ -3929,6 +3929,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.invoke_instantiated(key, args, payload, None, None, None)
     }
 
+    // A vec::IntoIter passed as a temporary is moved exactly once: rustc
+    // moves temporaries into the call by construction, so the erased
+    // bitwise copies along the callee's linear MIR moves are unobservable.
+    // A path to a local could be read again after the call and is
+    // rejected. Elements must be numeric or boolean scalars: the std Drop
+    // of vec::IntoIter then performs no observable work beyond the
+    // deallocation Blood never models, and no double use, cycle or
+    // user destructor can exist inside the representation.
+    fn linear_vec_cursor_argument(&self, actual: Ty<'tcx>, arg: &'tcx Expr<'tcx>) -> bool {
+        let Some(element) = self.program.types.vec_into_iter_item(actual) else {
+            return false;
+        };
+        if !(element.is_numeric() || element.is_bool()) {
+            return false;
+        }
+        !matches!(arg.kind, E::Path(_))
+    }
+
     pub(super) fn invoke_instantiated(
         &mut self,
         key: Key<'tcx>,
@@ -4058,6 +4076,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Only the parameters marked Copy in the generated signature need
         // copyable substitutions. In particular, Self::Item: Copy says
         // nothing about Self. Use rustc's indices, which include lifetimes.
+        let hir_args = args;
         if key.args.is_none()
             && let Some(args) = instantiation
         {
@@ -4071,7 +4090,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 } else {
                     self.program.types.is_copy(actual)
                 };
-                if !copy {
+                // The rustc generic indices do not map directly onto the
+                // argument expressions, so the temporary linearity proof
+                // looks the argument up by its exact type: vector cursor
+                // types are distinct per element, and a second argument of
+                // the same type passed through a path is still rejected
+                // because that path fails its own check.
+                let linear = hir_args.iter().any(|arg| {
+                    !matches!(arg.kind, E::Path(_))
+                        && self.check.expr_ty_adjusted(arg).peel_refs() == actual
+                        && self.linear_vec_cursor_argument(actual, arg)
+                });
+                if !copy && !linear {
                     return Err("generic argument that moves".into());
                 }
             }
@@ -4112,6 +4142,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     } else {
                         self.program.types.is_copy(actual)
                     })
+                    && !self.linear_vec_cursor_argument(actual, arg)
                 {
                     return Err("generic argument that moves".into());
                 }
