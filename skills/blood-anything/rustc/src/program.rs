@@ -4223,12 +4223,6 @@ impl<'tcx> Function<'tcx> {
                     });
                     let mut bounds = String::new();
                     if copy_bound || self.legacy_copy {
-                        if std::env::var("BA_DEBUG_COPY").is_ok() {
-                            eprintln!(
-                                "copy insert: {} param {} copy_bound={} legacy={}",
-                                self.name, param.index, copy_bound, self.legacy_copy
-                            );
-                        }
                         self.copies.insert(param.index);
                         bounds.push_str("Copy");
                     } else {
@@ -7813,6 +7807,118 @@ fn synthesized_into_implementations<'tcx>(
     definitions
 }
 
+// Blood copies generic parameters implicitly, so a body moving a non-Copy
+// affine value is exact only when nothing can observe a duplicate. The
+// demonstrated shape is strict: every function argument whose type is a
+// type parameter without a Rust Copy bound must be a plain binding used
+// exactly once in the whole body — never inside a loop (the use could
+// repeat), never inside a closure (a capture), never through a field or
+// tuple projection (a partial move), and never borrowed either way more
+// than that single time. Anything outside this shape keeps the legacy
+// Copy fallback.
+fn affine_params_single_use(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    if !id.is_local() {
+        return false;
+    }
+    let local = id.expect_local();
+    let body = tcx.hir_body_owned_by(local);
+    let check = tcx.typeck(local);
+    let copy_trait = tcx.lang_items().copy_trait();
+    let mut tracked: HashMap<hir::HirId, u32> = HashMap::new();
+    let mut uncopyable_params = HashSet::new();
+    for param in body.params {
+        let hir::PatKind::Binding(_, pat_hir_id, _, _) = param.pat.kind else {
+            continue;
+        };
+        let ty = check.node_type(pat_hir_id);
+        let ty::Param(param_ty) = ty.kind() else {
+            continue;
+        };
+        uncopyable_params.insert(param_ty.index);
+        let has_copy = copy_trait.is_some_and(|copy| {
+            tcx.param_env(id).caller_bounds().any(|clause| {
+                let Some(bound) = clause.as_trait_clause() else {
+                    return false;
+                };
+                let tr = bound.skip_binder();
+                matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param_ty.index)
+                    && tr.def_id() == copy
+            })
+        });
+        if !has_copy {
+            tracked.insert(pat_hir_id, param_ty.index);
+        }
+    }
+    if tracked.is_empty() {
+        return false;
+    }
+    struct UseScan<'a> {
+        tracked: HashMap<hir::HirId, u32>,
+        check: &'a TypeckResults<'a>,
+        uses: HashMap<hir::HirId, usize>,
+        bad: bool,
+        depth: usize,
+    }
+    impl<'tcx> hir::intravisit::Visitor<'tcx> for UseScan<'_> {
+        fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+            match expr.kind {
+                ExprKind::Loop(_, _, _, _) | ExprKind::Closure(_) => {
+                    self.depth += 1;
+                    hir::intravisit::walk_expr(self, expr);
+                    self.depth -= 1;
+                    return;
+                }
+                ExprKind::Field(base, _) => {
+                    if let ExprKind::Path(ref path) = base.kind {
+                        if let Res::Local(local) = self.check.qpath_res(path, base.hir_id) {
+                            if self.tracked.contains_key(&local) {
+                                self.bad = true;
+                            }
+                        }
+                    }
+                    hir::intravisit::walk_expr(self, expr);
+                    return;
+                }
+                ExprKind::Path(ref path) => {
+                    if let Res::Local(local) = self.check.qpath_res(path, expr.hir_id) {
+                        if self.tracked.contains_key(&local) {
+                            *self.uses.entry(local).or_default() += 1;
+                            if self.depth != 0 {
+                                self.bad = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            hir::intravisit::walk_expr(self, expr);
+        }
+    }
+    let all_tracked = tracked.clone();
+    let mut scan = UseScan {
+        tracked: tracked.clone(),
+        check,
+        uses: HashMap::new(),
+        bad: false,
+        depth: 0,
+    };
+    hir::intravisit::Visitor::visit_body(&mut scan, body);
+    if scan.bad {
+        return false;
+    }
+    // Every tracked binding must be used exactly once, and every type
+    // parameter of the function that lacks a Rust Copy bound must be
+    // covered by one such binding: an untracked generic could still be
+    // copied through containers or other arguments.
+    let generics = tcx.generics_of(id);
+    let all_covered = generics.own_params.iter().filter(|param| {
+        matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+    }).all(|param| !uncopyable_params.contains(&param.index) || tracked.values().any(|&index| index == param.index));
+    all_covered
+        && all_tracked.keys().all(|local| scan.uses.get(local).copied().unwrap_or(0) == 1)
+}
+
+
 // Provided methods of a trait whose dispatch is statically unique (one
 // blanket over a bare parameter, no override inside the blanket — see
 // unique_blanket_dispatch) still need a witness implementation in blood
@@ -9715,9 +9821,6 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         f.todo = f
             .signature(&program.types, key, &mut errors, required_traits(key.id))
             .err();
-        if std::env::var("BA_DEBUG_COPY").is_ok() && f.todo.is_some() && f.copy_relaxed {
-            eprintln!("copy_relaxed first failure: {} -> {:?}", f.name, f.todo);
-        }
         if f.todo.is_some() && f.copy_relaxed {
             let name = f.name.clone();
             f = Function {
@@ -9773,19 +9876,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     )
                     .is_some()
             });
-        if (lowered.0.is_err() || (trait_risk && std::env::var("BA_NO_TRAIT_RISK").is_err()))
+        if (lowered.0.is_err()
+            || (trait_risk && !affine_params_single_use(tcx, id.id)))
             && program.functions[&id].copy_relaxed
             && lowered.1.request.is_none()
             && !lowered.1.fatal
         {
-            if std::env::var("BA_DEBUG_COPY").is_ok() {
-                eprintln!(
-                    "copy_relaxed body failure: {} -> err={:?} trait_risk={}",
-                    program.functions[&id].name,
-                    lowered.0.as_ref().err(),
-                    trait_risk
-                );
-            }
             drop(lowered.1);
             let name = program.functions[&id].name.clone();
             let mut retry = Function {
