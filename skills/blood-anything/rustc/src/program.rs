@@ -4902,6 +4902,42 @@ impl<'tcx> Function<'tcx> {
     // A local bound like R: Transform<I::Item> can reuse the earlier
     // witness for I. Match the rustc parameter and associated item, since
     // unrelated traits can both declare a type with the same name.
+    // Composite trait type arguments such as Vec<T> are representable in a
+    // witness when every nested type is value data in the caller's generic
+    // scope. References, raw pointers, closures and opaque types are not
+    // witness ABI data; projections must already have a symbolic Blood name.
+    fn structural_trait_type_argument(&self, types: &Types<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+        match ty.kind() {
+            ty::Bool
+            | ty::Char
+            | ty::Int(_)
+            | ty::Uint(_)
+            | ty::Float(_)
+            | ty::Str
+            | ty::Param(_) => true,
+            ty::Array(inner, _) | ty::Slice(inner) => {
+                self.structural_trait_type_argument(types, *inner)
+            }
+            ty::Tuple(fields) => fields
+                .iter()
+                .all(|field| self.structural_trait_type_argument(types, field)),
+            ty::Adt(_, args) => args
+                .types()
+                .all(|inner| self.structural_trait_type_argument(types, inner)),
+            ty::Alias(_, _) => self.blood_with_current_projections(types, ty).is_ok(),
+            _ => false,
+        }
+    }
+
+    fn encodable_trait_type_argument(
+        &self,
+        types: &Types<'tcx>,
+        argument: ty::Ty<'tcx>,
+    ) -> bool {
+        self.structural_trait_type_argument(types, argument)
+            && self.blood_with_current_projections(types, argument).is_ok()
+    }
+
     fn projected_trait_argument(
         &self,
         types: &Types<'tcx>,
@@ -5272,6 +5308,7 @@ impl<'tcx> Function<'tcx> {
                                 && !matches!(ty.kind(), ty::Param(_))
                                 && !iterator_item(ty)
                                 && self.projected_trait_argument(types, owner, ty).is_none()
+                                && !self.encodable_trait_type_argument(types, ty)
                         }
                         None => arg.as_region().is_none(),
                     })
