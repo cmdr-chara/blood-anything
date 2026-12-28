@@ -2507,6 +2507,34 @@ fn direct_tail<'a, 'tcx>(expr: &'a hir::Expr<'tcx>) -> Option<&'a hir::Expr<'tcx
     Some(tail)
 }
 
+// A chunk is a view into the original backing slice. Its lifetime in Rust
+// belongs to the cursor's data, independent of the short mutable reborrow.
+// Blood can express the narrower loan on a direct parameter projection.
+fn chunk_view_input<'tcx>(tcx: TyCtxt<'tcx>, body: &hir::Body<'tcx>) -> Option<usize> {
+    let tail = direct_tail(body.value)?;
+    let hir::ExprKind::MethodCall(_, receiver, [], _) = tail.kind else {
+        return None;
+    };
+    let check = tcx.typeck_body(body.id());
+    let def = check.expr_ty(receiver).peel_refs().ty_adt_def()?;
+    if !crate::types::is_chunks_exact(tcx, def.did()) {
+        return None;
+    }
+    let method = check.type_dependent_def_id(tail.hir_id)?;
+    let owner = tcx.trait_of_assoc(method)?;
+    match tcx.item_name(method).as_str() {
+        "next" if tcx.is_lang_item(owner, crate::LangItem::Iterator) => {}
+        "next_back" if tcx.crate_name(owner.krate).as_str() == "core"
+            && tcx.item_name(owner).as_str() == "DoubleEndedIterator" => {}
+        _ => return None,
+    }
+    body.params.iter().position(|param| {
+        matches!(param.pat.kind, PatKind::Binding(_, root, _, None)
+            if matches!(check.node_type(param.pat.hir_id).kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                && loan_field_path(check, receiver, root).is_some())
+    })
+}
+
 // Only the builtin array-to-slice coercion on a direct receiver field
 // is transparent. A user Deref or even a prologue may have side effects.
 pub(crate) fn projected_slice_field(tcx: TyCtxt<'_>, method: DefId) -> Option<String> {
@@ -4033,6 +4061,15 @@ impl<'tcx> Function<'tcx> {
             self.params.push((name, "BaLocation".into()));
         }
         let mut output = sig.output();
+        if let ty::Adt(def, args) = output.kind()
+            && tcx.is_lang_item(def.did(), crate::LangItem::Option)
+            && crate::types::shared_slice(args.type_at(0))
+            && let Some(input) = chunk_view_input(tcx, body)
+        {
+            self.shared_view_input = Some(input);
+            self.output = types.signature_type(output)?;
+            return Ok(());
+        }
         // Constructing a shared reference field copies its snapshot.
         // Forwarding a whole owned parameter just transfers that snapshot.
         if self.copy_relaxed

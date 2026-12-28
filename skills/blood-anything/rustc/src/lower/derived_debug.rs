@@ -139,7 +139,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ));
             }
             let mut field = format!("{bind}.{field_name}");
-            if !by_view {
+            if field_name == "v"
+                && let Some(def) = ty.ty_adt_def()
+                && crate::types::is_chunks_exact(self.tcx, def.did())
+            {
+                field = format!("{field}[{bind}.front..{bind}.back]");
+            } else if !by_view {
                 field.push_str(".clone()");
             }
             self.fmt_debug_push_typed(buf, *field_ty, field, lines)?;

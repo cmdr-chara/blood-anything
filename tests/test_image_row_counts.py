@@ -1,4 +1,4 @@
-"""Compare row construction and four row-count observers against pinned image."""
+"""Compare row construction, traversal and counts against pinned image."""
 
 import json
 import os
@@ -18,9 +18,12 @@ fn main() {
         ($pixel:ident, $channel:ty, $channels:expr) => {{
             let data = (1..=6 * $channels).map(|v| v as $channel).collect::<Vec<_>>();
             let image = ImageBuffer::<$pixel<$channel>, _>::from_raw(3, 2, data).unwrap();
-            let rows = image.rows();
+            let mut rows = image.rows();
             print!("{} {} {}", stringify!($pixel), stringify!($channel), rows.len());
-            for pixel in rows.flatten() {
+            let first = rows.next().unwrap();
+            let last = rows.next_back().unwrap();
+            assert!(rows.next().is_none() && rows.next_back().is_none());
+            for pixel in first.iter().chain(last) {
                 for value in pixel.0 { print!(" {value}"); }
             }
             println!();
@@ -62,7 +65,8 @@ def constructor_case(line):
     cases = []
     for suffix in (f"<{item}>", f"__color__{pixel}_{channel}_"):
         checks = [
-            f"    assert rows.pixels.v[{i // channels}].field0[{i % channels}] == {value}{channel}"
+            f"    assert {'first' if i < 3 * channels else 'last'}[{i // channels % 3}]"
+            f".field0[{i % channels}] == {value}{channel}"
             for i, value in enumerate(expected)
         ]
         cases.append(f"""
@@ -73,7 +77,16 @@ test "construct rows {suffix}" {{
     assert rows.pixels.chunk_size == 3u64
     assert rows.pixels.rem.len() == 0u64
     assert rows.pixels.v.len() == 6u64
-{chr(10).join(checks)}
+    let first = images__buffer__Rows__a__P__next{suffix}(mut rows) ?? data[..0]
+    assert first.len() == 3u64
+{chr(10).join(checks[:3 * channels])}
+    assert images__buffer__Rows__a__P__len<{item}>(rows) == 1u64
+    let last = images__buffer__Rows__a__P__next_back<{item}>(mut rows) ?? data[..0]
+    assert last.len() == 3u64
+{chr(10).join(checks[3 * channels:])}
+    assert images__buffer__Rows__a__P__len<{item}>(rows) == 0u64
+    assert (images__buffer__Rows__a__P__next{suffix}(mut rows) ?? data[..1]).len() == 1u64
+    assert (images__buffer__Rows__a__P__next_back<{item}>(mut rows) ?? data[..1]).len() == 1u64
 }}
 """)
     return "".join(cases)
@@ -81,13 +94,22 @@ test "construct rows {suffix}" {{
 
 def row_case(line):
     width, height, step, length, low, high, count, first, last = map(int, line.split())
-    pixels = width * max(0, height - step)
+    pixels = width * height
+    advances = []
+    for index in range(step):
+        method = "next" if index % 2 == 0 else "next_back"
+        size = width if index < height else 0
+        advances.append(
+            f"    assert (images__buffer__Rows__a__P__{method}<Luma<u8>>(mut rows)"
+            f" ?? data[..0]).len() == {size}u64"
+        )
     return f"""
 test "remaining rows {width} by {height} after {step}" {{
     let data = [Luma<u8> {{ field0: [0u8] }}; {max(1, pixels)}]
     let rows = images__buffer__Rows__a__P__with_image<Luma<u8>>(
-        data[..{pixels}], {width}u32, {max(0, height - step)}u32
+        data[..{pixels}], {width}u32, {height}u32
     )
+{chr(10).join(advances)}
     assert rows.pixels.chunk_size == {max(1, width)}u64
     assert images__buffer__Rows__a__P__len<Luma<u8>>(rows) == {length}u64
     assert images__buffer__Rows__a__P__size_hint<Luma<u8>>(rows) == ({low}u64, Option<u64>.Some({high}u64))

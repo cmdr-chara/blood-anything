@@ -36,6 +36,12 @@ pub fn observe<T>(c: &ChunksExact<T>) -> (usize, (usize, Option<usize>)) {
 pub fn caller(c: &ChunksExact<u8>) -> (usize, (usize, Option<usize>)) {
     observe(c)
 }
+pub fn pop<'a, T>(c: &mut ChunksExact<'a, T>) -> Option<&'a [T]> {
+    c.next_back()
+}
+pub fn pop_byte<'a>(c: &mut ChunksExact<'a, u8>) -> Option<&'a [u8]> {
+    pop(c)
+}
 """
         oracle = """
 fn main() {
@@ -44,9 +50,10 @@ fn main() {
     let mut chunks = build(&data, 2);
     for _ in 0..3 {
         let (n, (lo, hi)) = caller(&chunks);
-        println!("{n} {lo} {} {}", hi.unwrap(), chunks.remainder()[0]);
+        let next = pop_byte(&mut chunks).unwrap_or_default();
+        println!("{n} {lo} {} {} {} {} {}", hi.unwrap(), chunks.remainder()[0],
+                 next.len(), next.first().unwrap_or(&0), next.last().unwrap_or(&0));
         assert_eq!(chunks.remainder(), &[3]);
-        chunks.next_back();
     }
 }
 """
@@ -62,7 +69,12 @@ fn main() {
             self.assertEqual(len(rows), 3)
             cases = ["namespace baport"]
             for step, line in enumerate(rows):
-                n, low, high, remainder = line.split()
+                n, low, high, remainder, size, first, last = line.split()
+                pop = ("pop<u8>", "pop__u8", "pop_byte")[step]
+                prior = "\n".join(["    assert (pop_byte(mut c) ?? values[..0]).len() == 2u64"] * step)
+                contents = ""
+                if int(size):
+                    contents = f"    assert part[0] == {first}u8 && part[1] == {last}u8"
                 cases.append(f"""
 test "chunks after {step} backward steps" {{
     let values = [2u8, 8u8, 7u8, 5u8, 3u8]
@@ -70,11 +82,15 @@ test "chunks after {step} backward steps" {{
     assert c.v.len() == 4u64
     assert c.rem.len() == 1u64
     assert c.rem[0] == {remainder}u8
-    c.v = values[..{4 - 2 * step}]
+{prior}
     let expected = ({n}u64, ({low}u64, Option<u64>.Some({high}u64)))
     assert observe<u8>(c) == expected
     assert observe__u8(c) == expected
     assert caller(c) == expected
+    let part = {pop}(mut c) ?? values[..0]
+    assert part.len() == {size}u64
+{contents}
+    assert c.rem[0] == {remainder}u8
 }}
 """)
             (port / "chunks_test.blood").write_text("\n".join(cases))

@@ -372,7 +372,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 format!("let {end} = {data}.len() - {data}.len() % {size}"),
             ];
             let result = format!(
-                "{cursor} {{ v: {data}[..{end}], rem: {data}[{end}..], chunk_size: {size} }}"
+                "{cursor} {{ v: {data}[..{end}], rem: {data}[{end}..], chunk_size: {size}, front: 0u64, back: {end} }}"
             );
             return Ok(Some(with_setup(setup, result)));
         }
@@ -530,21 +530,42 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if !expected {
             return Ok(None);
         }
-        // ChunksExact keeps the incomplete tail in rem. Only v contributes
-        // to the remaining length after advancing from either end.
-        if matches!(name, "len" | "size_hint")
-            && let ty::Adt(def, _) = cursor_ty.kind()
-            && self.tcx.crate_name(def.did().krate).as_str() == "core"
-            && matches!(
-                self.tcx.def_path_str(def.did()).as_str(),
-                "std::slice::ChunksExact" | "core::slice::ChunksExact"
-            )
+        // The remaining whole chunks occupy v[front..back]. The incomplete
+        // tail stays in rem even when the cursor is exhausted.
+        if let ty::Adt(def, _) = cursor_ty.kind()
+            && crate::types::is_chunks_exact(self.tcx, def.did())
             && self.check.node_args(e.hir_id).type_at(0) == cursor_ty
         {
             let serial = e.hir_id.local_id.as_u32();
+            if matches!(name, "next" | "next_back") {
+                let mut lines = Vec::new();
+                let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+                    return Ok(None);
+                };
+                let result = self.ty(self.check.expr_ty(e))?;
+                let start = self.unique_local(format!("baChunkFront{serial}"));
+                let end = self.unique_local(format!("baChunkBack{serial}"));
+                lines.push(format!("let {start} = {place}.front"));
+                lines.push(format!("let {end} = {place}.back"));
+                let (advance, range) = if name == "next" {
+                    (
+                        format!("{place}.front = {start} + {place}.chunk_size"),
+                        format!("{start}..{place}.front"),
+                    )
+                } else {
+                    (
+                        format!("{place}.back = {end} - {place}.chunk_size"),
+                        format!("{place}.back..{end}"),
+                    )
+                };
+                let value = format!(
+                    "if {start} == {end} {{ {result}.None }} else {{\n    {advance}\n    {result}.Some({place}.v[{range}])\n}}"
+                );
+                return Ok(Some(with_setup(lines, value)));
+            }
             let chunks = self.unique_local(format!("baChunks{serial}"));
             let mut lines = vec![format!("let {chunks} = {}", self.expr(receiver)?)];
-            let len = format!("({chunks}.v.len() / {chunks}.chunk_size)");
+            let len = format!("(({chunks}.back - {chunks}.front) / {chunks}.chunk_size)");
             if name == "len" {
                 return Ok(Some(with_setup(lines, len)));
             }

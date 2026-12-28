@@ -53,6 +53,14 @@ pub fn uninhabited_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: usize) -> bo
     }
 }
 
+pub fn is_chunks_exact(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    tcx.crate_name(id.krate).as_str() == "core"
+        && matches!(
+            tcx.def_path_str(id).as_str(),
+            "std::slice::ChunksExact" | "core::slice::ChunksExact"
+        )
+}
+
 pub fn std_iter_adaptor(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<&'static str> {
     let def = ty.ty_adt_def()?;
     if !matches!(tcx.crate_name(def.did().krate).as_str(), "core" | "std") {
@@ -3808,6 +3816,13 @@ impl<'tcx> Types<'tcx> {
         } else {
             self.external_name(id)
         };
+        // Keep the backing slice fixed. Blood can borrow the returned chunk
+        // after advancing the offsets without rewriting a live view.
+        if is_chunks_exact(tcx, id) {
+            return Ok(format!(
+                "pub struct {name}<T> {{ v: [T], rem: [T], chunk_size: u64, front: u64, back: u64 }}"
+            ));
+        }
         if let Some(impls) = self.implementations.get(&id) {
             let variants = impls
                 .iter()
