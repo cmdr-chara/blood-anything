@@ -12,6 +12,7 @@ from test_imageproc_mir_oracle import CLI, IMAGEPROC, ROOT, installed
 
 WITNESS = '''
 impl BaTrait_std_clone_Clone for Ext_image__Luma<u8> {
+    fn clone_from(mut target: Self, source: Self) -> () { target = source }
     fn clone_op(p: Self) -> Self { p }
 }
 impl BaTrait_image_Pixel<u8> for Ext_image__Luma<u8> {

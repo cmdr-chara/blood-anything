@@ -2239,7 +2239,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return false;
                 }
                 if !owner.is_local() {
-                    return wide_int(ty) && self.tcx.is_diagnostic_item(sym::From, owner);
+                    // A generic implementation in a dependency has no Blood
+                    // witness row, but rustc resolves it exactly in a concrete
+                    // instance. Keep the instance finite and representable:
+                    // only concrete Copy dependency structs over scalars use
+                    // this path, just like the corresponding local-trait case.
+                    return (wide_int(ty) && self.tcx.is_diagnostic_item(sym::From, owner))
+                        || matches!(ty.kind(), ty::Adt(def, params)
+                            if !def.did().is_local()
+                                && def.is_struct()
+                                && !params.is_empty()
+                                && params.iter().all(|p| p.as_type().is_some_and(scalar))
+                                && self.program.types.is_copy(ty));
                 }
                 match ty.kind() {
                     ty::Ref(_, inner, hir::Mutability::Not) => scalar(*inner),
