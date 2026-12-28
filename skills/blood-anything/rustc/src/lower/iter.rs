@@ -6186,6 +6186,32 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(value) = self.integer_range_terminal(recv, name, args)? {
             return Ok(value);
         }
+        // A local opaque iterator hides one concrete state type. For a direct
+        // `next`, resolve the Iterator method against that revealed type and
+        // use the external MIR interpreter before trying to materialize the
+        // opaque value as a collection pipeline. This is ordinary rustc trait
+        // resolution; adapters inside the state machine still lower only when
+        // their exact standard state transitions are representable.
+        if name == "next"
+            && args.is_empty()
+            && let Some(method) = self.check.type_dependent_def_id(e.hir_id)
+        {
+            let raw_receiver_ty = self.check.expr_ty(recv);
+            let iterator_ty = crate::types::reveal_local_iterators_deep(self.tcx, raw_receiver_ty, 0);
+            let standard_adaptor = crate::types::std_iter_adaptor(self.tcx, iterator_ty).is_some();
+            if (iterator_ty != raw_receiver_ty || standard_adaptor)
+                && !matches!(iterator_ty.kind(), ty::Ref(..) | ty::Dynamic(..) | ty::Alias(..))
+            {
+                let next_args = self.tcx.mk_args(&[iterator_ty.into()]);
+                let (target, types) = self.resolved(method, next_args);
+                if target != method
+                    && !target.is_local()
+                    && let Ok(Some(code)) = self.external_mir_mut_call(target, types, e, &[recv])
+                {
+                    return Ok(code);
+                }
+            }
+        }
         if let Some(value) = self.owned_vec_rfold(e, recv, name, args)? {
             return Ok(value);
         }
@@ -6268,6 +6294,48 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut item = binder.clone();
         let mut steps = Vec::new();
         let mut setup = Vec::new();
+        if let ("collect", []) = (name, args)
+            && self
+                .check
+                .expr_ty(e)
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+            && let E::MethodCall(_, outer, [], _) = recv.kind
+            && self.iterator_method(recv, "flatten")
+        {
+            // Collect consumes the whole flatten iterator. For rows that are
+            // vectors of char, walking each row before the next outer row is
+            // exactly the flatten order, and String::from_iter<char> appends
+            // each Unicode scalar. Borrowed rows are immutable snapshots in
+            // the pipeline representation, so copying their scalar elements
+            // does not observe the erased reference.
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            let row = recv_item(self.tcx, env, self.check.expr_ty(outer))
+                .ok_or("flatten row")?;
+            let row = row.peel_refs();
+            let ty::Adt(row_def, row_args) = row.kind() else {
+                return Err("flatten row type".into());
+            };
+            if !self.tcx.is_diagnostic_item(sym::Vec, row_def.did())
+                || !self.program.types.global_allocator(row_args)
+                || !matches!(row_args.type_at(0).kind(), ty::Char)
+            {
+                return Err("flatten row item".into());
+            }
+            let (source, _) = self.pipeline(outer, true, &mut setup, &mut steps, &mut item)?;
+            self.seal_positions(&source, &mut steps);
+            let row_name = self.unique_local(format!("baFlattenRow{n}"));
+            let index = self.unique_local(format!("baFlattenAt{n}"));
+            let acc = self.unique_local(format!("baFlatString{n}"));
+            steps.push(format!("let {row_name}: Vec<u32> = ({item}).clone()"));
+            steps.push(format!(
+                "for {index} in 0..{row_name}.len() {{ std.text.push_scalar(mut {acc}, {row_name}[{index}]) }}"
+            ));
+            setup.push(format!("let {acc}: str = \"\""));
+            setup.push(format!("for {binder} in {source} {}", block(&steps)));
+            setup.push(acc);
+            return Ok(block(&setup));
+        }
         if let ("collect", []) = (name, args)
             && self
                 .check
@@ -9489,7 +9557,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         let PatKind::Binding(hir::BindingMode::MUT, iter_key, _, None) = outer.pat.kind else {
             return Err("machine for iterator binding".into());
         };
-        let iterator_ty = crate::types::reveal_local_iterator(self.tcx, self.check.expr_ty(head));
+        let iterator_ty = crate::types::reveal_local_iterators_deep(self.tcx, self.check.expr_ty(head), 0);
         if matches!(iterator_ty.kind(), ty::Ref(..) | ty::Dynamic(..) | ty::Alias(..)) {
             return Err("machine for iterator type".into());
         }
@@ -9507,7 +9575,8 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             // against the concrete Self type and inline the mutable receiver
             // body. This is ordinary trait resolution, not a shape match.
             let mut inlined_next = None;
-            if iterator_ty != self.check.expr_ty(head)
+            let standard_machine = crate::types::std_iter_adaptor(self.tcx, iterator_ty).is_some();
+            if (iterator_ty != self.check.expr_ty(head) || standard_machine)
                 && let E::Call(fun, [receiver]) = scrutinee.kind
                 && let E::Path(ref path) = fun.kind
                 && let Res::Def(_, next_id) = self.check.qpath_res(path, fun.hir_id)

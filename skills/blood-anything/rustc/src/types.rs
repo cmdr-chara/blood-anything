@@ -68,6 +68,8 @@ pub fn std_iter_adaptor(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<&'static str> {
         "std::iter::Enumerate" | "core::iter::Enumerate" => Some("enumerate"),
         "std::iter::Skip" | "core::iter::Skip" => Some("skip"),
         "std::iter::Take" | "core::iter::Take" => Some("take"),
+        "std::iter::Zip" | "core::iter::Zip" | "std::iter::adapters::zip::Zip"
+        | "core::iter::adapters::zip::Zip" => Some("zip"),
         _ => None,
     }
 }
@@ -170,6 +172,51 @@ pub fn reveal_local_iterator<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> 
         tcx.type_of(def_id).instantiate(tcx, alias.args).skip_normalization()
     } else {
         ty
+    }
+}
+
+// Opaque iterators are often nested inside a concrete standard adapter
+// (`Take<impl Iterator>` or `Zip<_, impl Iterator>`). Revealing only the
+// outer type leaves rustc trait resolution stuck at the opaque Self type.
+// Rebuild the ordinary type constructors here while replacing every local
+// opaque iterator leaf by its single hidden state type. Region erasure is
+// irrelevant to this operation; non-type arguments are preserved unchanged.
+pub fn reveal_local_iterators_deep<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: usize) -> Ty<'tcx> {
+    if depth > 16 {
+        return ty;
+    }
+    let revealed = reveal_local_iterator(tcx, ty);
+    if revealed != ty {
+        return reveal_local_iterators_deep(tcx, revealed, depth + 1);
+    }
+    match ty.kind() {
+        ty::Adt(def, args) => {
+            if !args.iter().any(|arg| arg.as_type().is_some_and(|part| part.has_aliases())) {
+                return ty;
+            }
+            let changed = tcx.mk_args_from_iter(args.iter().map(|arg| {
+                if let Some(part) = arg.as_type() {
+                    reveal_local_iterators_deep(tcx, part, depth + 1).into()
+                } else {
+                    arg
+                }
+            }));
+            Ty::new_adt(tcx, *def, changed)
+        }
+        ty::Ref(region, inner, mutable) => Ty::new_ref(
+            tcx,
+            *region,
+            reveal_local_iterators_deep(tcx, *inner, depth + 1),
+            *mutable,
+        ),
+        ty::Tuple(parts) => Ty::new_tup(
+            tcx,
+            &parts
+                .iter()
+                .map(|part| reveal_local_iterators_deep(tcx, part, depth + 1))
+                .collect::<Vec<_>>(),
+        ),
+        _ => ty,
     }
 }
 
@@ -2636,6 +2683,11 @@ impl<'tcx> Types<'tcx> {
                 if tcx.is_diagnostic_item(sym::Cell, id) && args.type_at(0).is_primitive() {
                     return self.blood(args.type_at(0));
                 }
+                if self.chars_iterator(ty) {
+                    // Chars is a finite scan of immutable text: the source
+                    // string plus the byte cursor used by core's iterator.
+                    return Ok("(str, u64)".into());
+                }
                 if let Some(element) = self.slice_iter_element(ty) {
                     if wide_int(element) || !self.slice_snapshot_element(element) {
                         return Err(format!("slice iterator element {element}"));
@@ -3131,6 +3183,16 @@ impl<'tcx> Types<'tcx> {
             }
             _ => None,
         }
+    }
+
+    pub fn chars_iterator(&self, ty: Ty<'tcx>) -> bool {
+        ty.ty_adt_def().is_some_and(|def| {
+            self.tcx.crate_name(def.did().krate).as_str() == "core"
+                && matches!(
+                    self.tcx.def_path_str(def.did()).as_str(),
+                    "core::str::iter::Chars" | "std::str::Chars"
+                )
+        })
     }
 
     pub fn slice_iter_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {

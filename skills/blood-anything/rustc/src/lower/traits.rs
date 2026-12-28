@@ -1178,10 +1178,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Option<Code> {
-        let output = self.check.expr_ty(e).peel_refs();
+        let output = crate::types::reveal_local_iterators_deep(
+            self.tcx,
+            self.check.expr_ty(e).peel_refs(),
+            0,
+        );
         let adaptor = crate::types::std_iter_adaptor(self.tcx, output)?;
         if matches!(adaptor, "cycle" | "fuse" | "enumerate" | "peekable" | "cloned") != args.is_empty()
-            || matches!(adaptor, "chain" | "skip" | "take") != (args.len() == 1)
+            || matches!(adaptor, "chain" | "skip" | "take" | "zip") != (args.len() == 1)
         {
             return None;
         }
@@ -1229,8 +1233,75 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             None
         };
+        let zip_input = if adaptor == "zip" {
+            let other = &args[0];
+            let other_ty = crate::types::reveal_local_iterators_deep(
+                self.tcx,
+                self.check.expr_ty(other).peel_refs(),
+                0,
+            );
+            let ty::Adt(_, output_args) = output.kind() else {
+                return None;
+            };
+            if output_args.len() != 2
+                || crate::types::reveal_local_iterators_deep(self.tcx, output_args.type_at(1), 0) != other_ty
+            {
+                return None;
+            }
+            // The random-access specialization changes both construction and
+            // pulling. These core types have no TrustedRandomAccess impl in
+            // core; because the trait and implementor are both upstream, the
+            // orphan rules make a downstream impl impossible. Their Zip therefore
+            // uses the default state (index/len unused) and default next.
+            let definite_default = |part: Ty<'tcx>| {
+                if matches!(
+                    crate::types::std_iter_adaptor(self.tcx, part),
+                    Some("chain" | "cycle" | "rev" | "take")
+                ) {
+                    return true;
+                }
+                part.ty_adt_def().is_some_and(|def| {
+                    self.tcx.crate_name(def.did().krate).as_str() == "core"
+                        && matches!(
+                            self.tcx.def_path_str(def.did()).as_str(),
+                            "core::str::iter::Chars" | "std::str::Chars"
+                        )
+                })
+            };
+            let left = crate::types::reveal_local_iterators_deep(
+                self.tcx,
+                output_args.type_at(0),
+                0,
+            );
+            if !definite_default(left) && !definite_default(other_ty) {
+                return None;
+            }
+            let other_value = self.direct_value(other).ok()?;
+            let other_value = if matches!(other.kind, E::Path(_) | E::Field(..))
+                && !self.program.types.is_copy(other_ty)
+            {
+                format!("move {other_value}")
+            } else {
+                other_value
+            };
+            Some(other_value)
+        } else {
+            None
+        };
         let input = self.check.expr_ty(receiver).peel_refs();
-        let value = self.direct_value(receiver).ok()?;
+        let chars_value = if adaptor == "zip" {
+            self.direct_chars_receiver(receiver).and_then(|text_expr| {
+                let input = self.expr(text_expr).ok()?;
+                Some(format!("(({input})[0..].clone(), 0u64)"))
+            })
+        } else {
+            None
+        };
+        let value = if let Some(chars_value) = chars_value {
+            chars_value
+        } else {
+            self.direct_value(receiver).ok()?
+        };
         let value = if matches!(receiver.kind, E::Path(_) | E::Field(..))
             && !self.program.types.is_copy(input)
         {
@@ -1255,6 +1326,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             "chain" => {
                 let other = chained_input?;
                 format!("a: .Some({value}), b: .Some({other})")
+            }
+            "zip" => {
+                let other = zip_input?;
+                format!("a: {value}, b: {other}, index: 0, len: 0")
             }
             "cloned" => format!("it: {value}"),
             "fuse" => format!("iter: .Some({value})"),
@@ -2024,7 +2099,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
                 && matches!(
                     self.tcx.item_name(method).as_str(),
-                    "chain" | "cycle" | "fuse" | "enumerate" | "skip" | "take" | "peekable" | "cloned"
+                    "chain" | "cycle" | "fuse" | "enumerate" | "skip" | "take" | "peekable" | "cloned" | "zip"
                 )
                 && let Some(code) = self.iterator_constructor(e, receiver, args)
             {

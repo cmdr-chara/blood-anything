@@ -14749,7 +14749,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }) {
             let raw_args = self.check.node_args(e.hir_id);
             let self_ty = raw_args.type_at(0);
-            let hidden = crate::types::reveal_local_iterator(tcx, self_ty);
+            let hidden = crate::types::reveal_local_iterators_deep(tcx, self_ty, 0);
             let iterator_args = if hidden == self_ty {
                 raw_args
             } else {

@@ -167,9 +167,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         };
         // Even a closed type can project through an opaque impl Iterator.
         // Keep unresolved aliases for the caller's rejection checks.
-        self.tcx()
+        let normalized = self
+            .tcx()
             .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(ty))
-            .unwrap_or(ty)
+            .unwrap_or(ty);
+        crate::types::reveal_local_iterators_deep(self.tcx(), normalized, 0)
     }
 
     fn instantiate_ty(&self, value: Ty<'tcx>) -> Ty<'tcx> {
@@ -6329,6 +6331,182 @@ if {old} < ({place}).1 {{
         }))
     }
 
+    // Numeric states of the standard range adapters are owned, inert cursors.
+    // Chain's Option fields are part of the iterator state, so copying the
+    // active cursor out, advancing it, and writing the reconstructed Option
+    // back is exactly `and_then_or_clear`: the primary side is cleared only
+    // after it is observed exhausted, while the secondary side is not fused.
+    // Rev swaps the direction of the inner double-ended cursor. Only unsigned
+    // integer ranges are leaves; other iterators remain for the generic MIR
+    // machinery or conservative rejection.
+    fn numeric_chain_item(&self, ty: Ty<'tcx>, depth: usize) -> Option<Ty<'tcx>> {
+        if depth > 8 {
+            return None;
+        }
+        if self.lower.program.types.integer_range(ty) {
+            let ty::Adt(_, args) = ty.kind() else { return None };
+            let item = args.type_at(0);
+            return matches!(item.kind(), ty::Uint(_)).then_some(item);
+        }
+        let ty::Adt(_, args) = ty.kind() else { return None };
+        match crate::types::std_iter_adaptor(self.tcx(), ty)? {
+            "rev" | "cycle" => self.numeric_chain_item(args.type_at(0), depth + 1),
+            "chain" => {
+                let left = self.numeric_chain_item(args.type_at(0), depth + 1)?;
+                let right = self.numeric_chain_item(args.type_at(1), depth + 1)?;
+                (left == right).then_some(left)
+            }
+            _ => None,
+        }
+    }
+
+    fn numeric_chain_step(
+        &mut self,
+        ty: Ty<'tcx>,
+        place: &str,
+        back: bool,
+        depth: usize,
+    ) -> Result<Option<String>, String> {
+        if depth > 8 {
+            return Ok(None);
+        }
+        let Some(item_ty) = self.numeric_chain_item(ty, depth) else {
+            return Ok(None);
+        };
+        let item = self.lower.ty(item_ty)?;
+        if self.lower.program.types.integer_range(ty) {
+            let value = format!("baMachineRangeValue{}x{}", self.depth, depth);
+            let step = if back {
+                format!(
+                    "if {place}.0 >= {place}.1 {{ Option<{item}>.None }} else {{ {place}.1 -= 1\n    Option<{item}>.Some({place}.1) }}"
+                )
+            } else {
+                format!(
+                    "if {place}.0 >= {place}.1 {{ Option<{item}>.None }} else {{ let {value}: {item} = {place}.0\n    {place}.0 += 1\n    Option<{item}>.Some({value}) }}"
+                )
+            };
+            return Ok(Some(step));
+        }
+        let ty::Adt(_, args) = ty.kind() else { return Ok(None) };
+        match crate::types::std_iter_adaptor(self.tcx(), ty) {
+            Some("rev") => self.numeric_chain_step(
+                args.type_at(0),
+                &format!("({place}).iter"),
+                !back,
+                depth + 1,
+            ),
+            Some("chain") => {
+                let (primary, secondary) = if back { ("b", "a") } else { ("a", "b") };
+                let primary_ty = args.type_at(usize::from(back));
+                let secondary_ty = args.type_at(usize::from(!back));
+                let primary_rendered = self.lower.ty(primary_ty)?;
+                let secondary_rendered = self.lower.ty(secondary_ty)?;
+                let primary_option = Self::constructor_path(&format!("Option<{primary_rendered}>"));
+                let secondary_option = Self::constructor_path(&format!("Option<{secondary_rendered}>"));
+                let n = format!("{}x{}", self.depth, depth);
+                let out = format!("baChainOut{n}");
+                let primary_state = format!("baChainPrimary{n}");
+                let primary_input = format!("baChainPrimaryInput{n}");
+                let primary_result = format!("baChainPrimaryResult{n}");
+                let secondary_state = format!("baChainSecondary{n}");
+                let secondary_input = format!("baChainSecondaryInput{n}");
+                let secondary_result = format!("baChainSecondaryResult{n}");
+                let Some(primary_step) = self.numeric_chain_step(
+                    primary_ty,
+                    &primary_state,
+                    back,
+                    depth + 1,
+                )? else {
+                    return Ok(None);
+                };
+                let Some(secondary_step) = self.numeric_chain_step(
+                    secondary_ty,
+                    &secondary_state,
+                    back,
+                    depth + 1,
+                )? else {
+                    return Ok(None);
+                };
+                Ok(Some(format!(
+                    "{{ let {out}: Option<{item}> = .None
+match ({place}).{primary} {{
+  .Some({primary_input}) => {{
+    let {primary_state}: {primary_rendered} = {primary_input}
+    let {primary_result}: Option<{item}> = {primary_step}
+    ({place}).{primary} = (match {primary_result} {{ .Some(_) => {primary_option}.Some({primary_state}), .None => {primary_option}.None }})
+    {out} = {primary_result}
+  }}
+  .None => {{}}
+}}
+if (match {out} {{ .None => (0i64), .Some(_) => (1i64) }}) == (0i64) {{
+  match ({place}).{secondary} {{
+    .Some({secondary_input}) => {{
+      let {secondary_state}: {secondary_rendered} = {secondary_input}
+      let {secondary_result}: Option<{item}> = {secondary_step}
+      ({place}).{secondary} = {secondary_option}.Some({secondary_state})
+      {out} = {secondary_result}
+    }}
+    .None => {{}}
+  }}
+}}
+{out} }}"
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    // Intercept the concrete standard adapter `next` implementation before
+    // entering its MIR. This is not a user-shape match: the receiver type
+    // itself is core::iter::Chain/Rev and the leaf operation is the lang-item
+    // integer Range step. The generated state transitions are the exact std
+    // implementations cited above.
+    fn machine_numeric_chain_next(
+        &mut self,
+        method: rustc_span::def_id::DefId,
+        inputs: &[MirValue<'tcx>],
+        dest_ty: Ty<'tcx>,
+    ) -> Result<Option<MirValue<'tcx>>, String> {
+        let is_next = self
+            .tcx()
+            .opt_associated_item(method)
+            .and_then(|item| item.trait_item_def_id())
+            .is_some_and(|item| self.tcx().is_lang_item(item, LangItem::IteratorNext));
+        if !is_next || inputs.len() != 1 {
+            return Ok(None);
+        }
+        let receiver_ty = inputs[0].ty.peel_refs();
+        let Some(item_ty) = self.numeric_chain_item(receiver_ty, 0) else {
+            return Ok(None);
+        };
+        if self.lower.program.types.integer_range(receiver_ty) {
+            return Ok(None);
+        }
+        if !matches!(inputs[0].shape, MirShape::MutablePlace) {
+            return Err("machine numeric chain receiver is not a stable place".into());
+        }
+        let Some(option_def) = dest_ty.ty_adt_def() else {
+            return Err("machine numeric chain output".into());
+        };
+        if !self.tcx().is_lang_item(option_def.did(), LangItem::Option) {
+            return Err("machine numeric chain output type".into());
+        }
+        let ty::Adt(_, option_args) = dest_ty.kind() else {
+            return Err("machine numeric chain option".into());
+        };
+        if option_args.type_at(0) != item_ty {
+            return Err("machine numeric chain item type".into());
+        }
+        let Some(text) = self.numeric_chain_step(receiver_ty, &inputs[0].text, false, 0)? else {
+            return Ok(None);
+        };
+        Ok(Some(MirValue {
+            text,
+            ty: dest_ty,
+            shape: MirShape::Plain,
+        }))
+    }
+
     // Copy alone does not make Clone inert. For a projected repeat
     // element require a bound on that exact projection whose entire
     // implementation set consists of primitive numbers.
@@ -7392,6 +7570,9 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             return Ok(operation);
         }
         let (resolved, resolved_args) = self.lower.resolved(id, nested_args);
+        if let Some(next) = self.machine_numeric_chain_next(resolved, &inputs, dest_ty)? {
+            return Ok(next);
+        }
         if let Some(next) = self.machine_range_next(resolved, &inputs, dest_ty)? {
             return Ok(next);
         }
@@ -7823,7 +8004,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let mut lines = Vec::new();
         let raw_receiver_ty = self.check.expr_ty(hir_args[0]);
-        let receiver_ty = crate::types::reveal_local_iterator(self.tcx, raw_receiver_ty);
+        let receiver_ty = crate::types::reveal_local_iterators_deep(self.tcx, raw_receiver_ty, 0);
         let temporary_receiver = receiver_ty != raw_receiver_ty
             && !receiver_ty.is_ref()
             && !hir_args[0].is_syntactic_place_expr()
