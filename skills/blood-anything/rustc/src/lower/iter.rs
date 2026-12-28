@@ -91,7 +91,44 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             matches!(path.res, Res::Local(id) if id == key)
         }
-        if !tail_loop(body) {
+        fn tail_loop_after_prefix(e: &Expr<'_>) -> bool {
+            let e = strip(e);
+            if loop_expression(e) {
+                return true;
+            }
+            let E::Block(block, None) = e.kind else {
+                return false;
+            };
+            if let Some(tail) = block.expr {
+                return tail_loop_after_prefix(tail);
+            }
+            let Some((last, _)) = block.stmts.split_last() else {
+                return false;
+            };
+            match last.kind {
+                StmtKind::Expr(e) | StmtKind::Semi(e) => tail_loop_after_prefix(e),
+                _ => false,
+            }
+        }
+        fn loop_count(e: &Expr<'_>) -> usize {
+            struct Count(usize);
+            impl<'tcx> intravisit::Visitor<'tcx> for Count {
+                fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                    if matches!(e.kind, E::Loop(..)) {
+                        self.0 += 1;
+                    }
+                    intravisit::walk_expr(self, e);
+                }
+            }
+            let mut count = Count(0);
+            intravisit::Visitor::visit_expr(&mut count, e);
+            count.0
+        }
+        // Earlier statements in the outer iteration do not affect the flag
+        // encoding when the single inner loop is the tail of that iteration.
+        // With several loops a non-tail loop could otherwise be mistaken for
+        // the tail one, so retain the stricter shape there.
+        if !tail_loop(body) && !(loop_count(body) == 1 && tail_loop_after_prefix(body)) {
             return false;
         }
         let mut scan = Scan { target, depth: 0, valid: true };
@@ -7047,6 +7084,116 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ty_adt_def()
                 .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()))
         {
+            // Collecting a mapped slice::chunk_by consumes every row. Emit
+            // the same lazy scan: the predicate for the following row is
+            // evaluated only after the mapper for the preceding row. Rows
+            // remain shared subslices of the source, so borrowed elements
+            // are not detached and no clone implementation is observed.
+            if let E::MethodCall(_, chunked, [mapper], _) = recv.kind
+                && self.iterator_method(recv, "map")
+                && let E::MethodCall(_, slice, [predicate], _) = chunked.kind
+                && self
+                    .check
+                    .type_dependent_def_id(chunked.hir_id)
+                    .is_some_and(|id| self.inherent_slice_method(id, &["chunk_by"]))
+            {
+                let source_ty = self.check.expr_ty(slice).peel_refs();
+                let element = match source_ty.kind() {
+                    ty::Slice(element) | ty::Array(element, _) => Some(*element),
+                    ty::Adt(def, args)
+                        if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                            && self.program.types.global_allocator(args) =>
+                    {
+                        Some(args.type_at(0))
+                    }
+                    _ => None,
+                }
+                .ok_or("chunk_by source")?;
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                if wide_int(element)
+                    || !self.tcx.type_is_copy_modulo_regions(env, element)
+                    || !self.plain_copy_data(element)
+                {
+                    return Err("chunk_by element".into());
+                }
+                let generic = matches!(element.kind(), ty::Param(_) | ty::Alias(..));
+                let witness = generic.then(|| self.copy_witness(element)).transpose()?;
+                if generic {
+                    // The predicate receives references in Rust, while Blood passes
+                    // erased values. That bitwise copy is exact only when no
+                    // interior mutability can be reached through the value.
+                    let freeze = self.tcx.lang_items().freeze_trait().ok_or("Freeze trait")?;
+                    self.propagated_refs
+                        .borrow_mut()
+                        .push(ty::TraitRef::new(self.tcx, freeze, [element]));
+                }
+                let element_blood = self.ty(element)?;
+                let result_blood = self.ty(self.check.expr_ty(e))?;
+                let source_blood = self.ty(source_ty)?;
+                let mut source_name = self.unique_local(format!("baChunkBySource{n}"));
+                let row = self.unique_local(format!("baChunkByRow{n}"));
+                let mapped = self.unique_local(format!("baChunkByMapped{n}"));
+                let position = self.unique_local(format!("baChunkByPos{n}"));
+                let start = self.unique_local(format!("baChunkByStart{n}"));
+                let end = self.unique_local(format!("baChunkByEnd{n}"));
+                let left = self.unique_local(format!("baChunkByLeft{n}"));
+                let right = self.unique_local(format!("baChunkByRight{n}"));
+                let decision = self.unique_local(format!("baChunkByDecision{n}"));
+                let source_expression = self.expr(slice)?;
+                if crate::program::local_path_binding(
+                    &self.check,
+                    crate::program::strip_trivial_hir(slice),
+                )
+                .is_some()
+                {
+                    // A shared slice place can be read repeatedly without
+                    // re-evaluating user code. Keeping its original name also
+                    // preserves the non-owning provenance needed when the
+                    // owner is iterated again after the collect.
+                    source_name = source_expression;
+                } else {
+                    setup.push(format!("let {source_name}: {source_blood} = {source_expression}"));
+                }
+                setup.push(format!("let {acc}: {result_blood} = []"));
+                setup.push(format!("let {position}: u64 = 0"));
+                let read = |index: String| {
+                    let read = format!("{source_name}[{index}]");
+                    if let Some(witness) = &witness {
+                        format!("{witness}.copy_value({read})")
+                    } else {
+                        read
+                    }
+                };
+                let predicate_value = self.iterator_callback(
+                    predicate,
+                    &[&left, &right],
+                    &mut setup,
+                )?;
+                let mapped_value = self.iterator_callback(mapper, &[&row], &mut setup)?;
+                let scan = block(&[
+                    format!("let {start}: u64 = {position}"),
+                    format!("let {end}: u64 = {start} + 1"),
+                    format!(
+                        "while {end} < {source_name}.len() {}",
+                        block(&[
+                            format!(
+                                "let {left}: {element_blood} = {}",
+                                read(format!("{end} - 1"))
+                            ),
+                            format!("let {right}: {element_blood} = {}", read(end.clone())),
+                            format!("let {decision}: bool = {predicate_value}"),
+                            format!("if {decision} {{ {end} += 1 }} else {{ break }}"),
+                        ])
+                    ),
+                    format!("let {row}: [{element_blood}] = {source_name}[{start}..{end}]"),
+                    format!("let {mapped} = {mapped_value}"),
+                    format!("{acc}.push({mapped})"),
+                    format!("{position} = {end}"),
+                ]);
+                setup.push(format!("while {position} < {source_name}.len() {scan}"));
+                setup.push(acc);
+                return Ok(block(&setup));
+            }
             // Only the actual Some constructor is effect-free. A general
             // mapper can inspect captures, mutate state, or panic.
             let (source, wrap_some) = if let E::MethodCall(_, input, [mapper], _) = recv.kind
@@ -9232,7 +9379,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             let ty::Ref(_, data, hir::Mutability::Not) = self.check.expr_ty(source).kind() else {
                 return Err("labeled for loop".into());
             };
-            if !matches!(data.kind(), ty::Array(elem, _) | ty::Slice(elem) if elem.is_primitive())
+            if !matches!(data.kind(), ty::Array(elem, _) | ty::Slice(elem) if self.plain_copy_data(*elem))
                 || !self.sole_loop_labeled_breaks(some.body, outer.body.hir_id)
             {
                 return Err("labeled for loop".into());
@@ -10742,6 +10889,84 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 );
                 setup.push(format!("while true {}", block(&[iteration])));
                 return Ok(block(&setup));
+            }
+        }
+        // A shared slice/vector loop copies each `Copy` element at the point
+        // of use. Indexing the owner preserves shared access instead of
+        // moving a value out of backing storage that another row view can
+        // still observe.
+        if for_label.is_none()
+            && matches!(
+                field.pat.kind,
+                PatKind::Wild
+                    | PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, _, _, None)
+            )
+            && let ty::Ref(_, shared, hir::Mutability::Not) = self.check.expr_ty(source).kind()
+        {
+            let shared = shared.peel_refs();
+            let element = match shared.kind() {
+                ty::Slice(element) | ty::Array(element, _) => Some(*element),
+                ty::Adt(def, args)
+                    if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                        && self.program.types.global_allocator(args) =>
+                {
+                    Some(args.type_at(0))
+                }
+                _ => None,
+            };
+            if let Some(element) = element {
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                if !wide_int(element)
+                    && self.tcx.type_is_copy_modulo_regions(env, element)
+                    && self.plain_copy_data(element)
+                {
+                    let generic = matches!(element.kind(), ty::Param(_) | ty::Alias(..));
+                    let witness = generic.then(|| self.copy_witness(element)).transpose()?;
+                    if generic {
+                        let freeze = self.tcx.lang_items().freeze_trait().ok_or("Freeze trait")?;
+                        self.propagated_refs
+                            .borrow_mut()
+                            .push(ty::TraitRef::new(self.tcx, freeze, [element]));
+                    }
+                    let owner_expression = self.expr(source)?;
+                    let mut owner_place = crate::program::strip_trivial_hir(source);
+                    while let E::AddrOf(_, hir::Mutability::Not, inner) = owner_place.kind {
+                        owner_place = crate::program::strip_trivial_hir(inner);
+                    }
+                    let owner = if crate::program::local_path_binding(&self.check, owner_place)
+                        .is_some()
+                    {
+                        owner_expression
+                    } else {
+                        let owner = self.unique_local(format!(
+                            "baSharedOwner{}",
+                            head.hir_id.local_id.as_u32()
+                        ));
+                        setup.push(format!(
+                            "let {owner}: {} = {owner_expression}",
+                            self.ty(shared)?
+                        ));
+                        owner
+                    };
+                    let index = self.unique_local(format!(
+                        "baSharedAt{}",
+                        head.hir_id.local_id.as_u32()
+                    ));
+                    let access = format!("{owner}[{index}]");
+                    let access = if let Some(witness) = &witness {
+                        format!("{witness}.copy_value({access})")
+                    } else {
+                        access
+                    };
+                    steps.push(format!("let {binder}: {} = {access}", self.ty(element)?));
+                    self.bind_pattern(field.pat, &binder, &mut steps)?;
+                    steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
+                    setup.push(format!(
+                        "for {index} in 0u64..{owner}.len() {}",
+                        block(&steps)
+                    ));
+                    return Ok(block(&setup));
+                }
             }
         }
         // Only direct shared iteration visits the whole set without running
