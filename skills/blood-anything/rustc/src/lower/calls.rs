@@ -2526,6 +2526,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             return fields.len() >= 2
                 && fields.iter().all(|field| !wide_int(field) && self.blood_ordered(field));
         }
+        // Shared references order through their referent. The vector
+        // representation snapshots immutable referent data, so recursively
+        // use exactly the ordering of that data rather than the pointer.
+        if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
+            && self.program.types.snapshot_cloneable_data(*inner)
+        {
+            return self.blood_ordered(*inner);
+        }
         matches!(ty.kind(), ty::Param(p)
             if self.program.functions[&self.key].ordered.contains(&p.index))
             || ty.is_integral()
