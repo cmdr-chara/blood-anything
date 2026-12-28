@@ -430,6 +430,23 @@ impl<'a> Iterator for Cursor<'a, u16> {
 """
 
 
+CONDITIONAL_IMPL = r"""
+impl<'a, T> Iterator for Iter<'a, T>
+where
+    T: Copy,
+{
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next.map(|node| {
+            self.next = node.next.as_deref();
+            &node.elem
+        })
+    }
+}
+"""
+
+
 def blood_env():
     return {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"}
 
@@ -530,6 +547,7 @@ class ChainIter(unittest.TestCase):
             ("interposed panicking call", NEGATIVE_INTERPOSED),
             ("interposed deref yield", NEGATIVE_INTERPOSED_DEREF),
             ("drop on the cursor", NEGATIVE_DROP),
+            ("conditional copy predicate", CONDITIONAL_IMPL),
         ]:
             sub = tmp / label.replace(" ", "_")
             sub.mkdir()

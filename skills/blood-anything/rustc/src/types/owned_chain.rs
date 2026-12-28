@@ -300,6 +300,27 @@ impl<'tcx> Types<'tcx> {
                 // machine element is no longer unique.
                 return None;
             }
+            // Predicates on the impl itself (a conditional Iterator impl)
+            // mean whole instantiations of the cursor may not iterate at
+            // all; the type-level machine cannot assume them.
+            // Outlives clauses are region arithmetic the erased machine
+            // ignores. A trait clause the cursor type does not itself
+            // require makes iteration conditional: whole instantiations of
+            // the cursor would not iterate, so the machine cannot exist.
+            let adt_clauses = tcx.explicit_clauses_of(id).clauses;
+            if tcx
+                .explicit_clauses_of(impl_id)
+                .clauses
+                .iter()
+                .any(|(clause, _)| {
+                    matches!(clause.kind().skip_binder(), ty::ClauseKind::Trait(_))
+                        && !adt_clauses
+                            .iter()
+                            .any(|(adt_clause, _)| adt_clause.kind() == clause.kind())
+                })
+            {
+                return None;
+            }
             if owner_impl.replace(impl_id).is_some() {
                 return None;
             }
