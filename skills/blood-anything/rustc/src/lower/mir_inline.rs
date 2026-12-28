@@ -4910,6 +4910,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 .cloned()
                 .ok_or_else(|| format!("uninitialized mir local _{}", place.local.as_usize()))?
         };
+        // A read-back match expression is a value, never a write target: the
+        // option-encoded return place rejects projection writes here rather
+        // than emitting invalid Blood.
+        if !place.projection.is_empty() && base.text.starts_with("(match ") {
+            return Err("machine encoded place projection write".into());
+        }
         if let [mir::PlaceElem::Deref, mir::PlaceElem::Field(field, field_ty)] =
             place.projection.as_slice()
             && let ty::Ref(_, inner, hir::Mutability::Mut) = base.ty.kind()
@@ -5079,6 +5085,20 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             None
         };
         let option_return_slot = format!("baMa{}x{}", self.depth, mir::RETURN_PLACE.as_usize());
+        // Every write to the option-encoded return place goes through this
+        // encoding: the slot takes the freshly computed value wrapped in Some
+        // and the environment always reads it back through the unwrap match,
+        // so no path can use the match expression as an assignment target.
+        let option_return_write = |value_text: &str| -> Option<(String, String)> {
+            let rendered = option_return_rendered.as_ref()?;
+            let unwrap = format!(
+                "(match {option_return_slot} {{ .Some(v) => v, .None => {{ assert false }} }})"
+            );
+            Some((
+                format!("{option_return_slot} = Option<{rendered}>.Some({value_text})"),
+                unwrap,
+            ))
+        };
         let metadata_sources = self.slice_metadata_sources();
         for local in self.body.local_decls.indices() {
             if env.contains_key(&local) || metadata_sources.contains_key(&local) {
@@ -5472,19 +5492,13 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 }
                             }
                             if option_return && dest.local == mir::RETURN_PLACE {
-                                let rendered = option_return_rendered
-                                    .as_ref()
-                                    .expect("option return render");
-                                lines.push(format!(
-                                    "{option_return_slot} = Option<{rendered}>.Some({})",
-                                    value.text
-                                ));
-                                let text = format!(
-                                    "(match {option_return_slot} {{ .Some(v) => v, .None => {{ assert false }} }})"
-                                );
+                                let Some((store, unwrap)) = option_return_write(&value.text) else {
+                                    return Err("machine return store encoding".into());
+                                };
+                                lines.push(store);
                                 env.insert(
                                     dest.local,
-                                    MirValue { text, ty: value.ty, shape: value.shape.clone() },
+                                    MirValue { text: unwrap, ty: value.ty, shape: value.shape.clone() },
                                 );
                             } else {
                                 let slot = env[&dest.local].text.clone();
@@ -5751,7 +5765,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             let target_text = self.machine_place_target(*destination, &env)?;
                             lines.push(format!("{target_text} = {}", value.text));
                         } else if let Some(slot) = env.get(&destination.local) {
-                            lines.push(format!("{} = {}", slot.text, value.text));
+                            if option_return && destination.local == mir::RETURN_PLACE {
+                                let Some((store, unwrap)) = option_return_write(&value.text) else {
+                                    return Err("machine return store encoding".into());
+                                };
+                                lines.push(store);
+                                env.insert(
+                                    destination.local,
+                                    MirValue { text: unwrap, ty: value.ty, shape: value.shape.clone() },
+                                );
+                            } else {
+                                lines.push(format!("{} = {}", slot.text, value.text));
+                            }
                         } else {
                             if self.assignments(destination.local) != 1 {
                                 return Err("machine reassigned opaque call result".into());
@@ -5918,8 +5943,19 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 slot.shape = value.shape.clone();
                             }
                         }
-                        let slot = env[&destination.local].text.clone();
-                        lines.push(format!("{slot} = {}", value.text));
+                        if option_return && destination.local == mir::RETURN_PLACE {
+                            let Some((store, unwrap)) = option_return_write(&value.text) else {
+                                return Err("machine return store encoding".into());
+                            };
+                            lines.push(store);
+                            env.insert(
+                                destination.local,
+                                MirValue { text: unwrap, ty: value.ty, shape: value.shape.clone() },
+                            );
+                        } else {
+                            let slot = env[&destination.local].text.clone();
+                            lines.push(format!("{slot} = {}", value.text));
+                        }
                     } else {
                         if self.assignments(destination.local) != 1 {
                             return Err("machine reassigned opaque call result".into());
