@@ -1071,10 +1071,7 @@ pub fn nonzero_primitive<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tc
     let ty::Adt(def, args) = ty.kind() else {
         return None;
     };
-    if def.did().krate == tcx.lang_items().clone_fn()?.krate
-        && matches!(tcx.def_path_str(def.did()).as_str(), "std::num::NonZero" | "core::num::NonZero")
-        && args.type_at(0).is_integral()
-    {
+    if tcx.is_diagnostic_item(rustc_span::sym::NonZero, def.did()) && args.type_at(0).is_integral() {
         return Some(args.type_at(0));
     }
     None
