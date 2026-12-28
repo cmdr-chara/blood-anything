@@ -120,6 +120,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             closure_refs: RefCell::default(),
             // All non-Copy values here are indices. A MIR move transfers the
             // index without cloning the underlying Rust value.
+            option_return_slot: None,
             machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),

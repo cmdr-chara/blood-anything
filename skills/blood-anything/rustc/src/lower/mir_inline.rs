@@ -132,6 +132,7 @@ struct MirInline<'a, 'b, 'tcx> {
     // Machine mode only: a borrow of a closure is the receiver of a standard
     // closure trait call. It has no Blood place, so track the borrowed closure local.
     closure_refs: std::cell::RefCell<HashMap<mir::Local, mir::Local>>,
+    option_return_slot: Option<(String, String)>,
     machine: bool,
     has_bounds_check: bool,
     // Follow only a statically determined path to an infallible tail write.
@@ -168,6 +169,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             alias_shapes: Default::default(),
             closures: Default::default(),
             closure_refs: Default::default(),
+            option_return_slot: None,
             machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
@@ -3487,6 +3489,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             alias_shapes: Default::default(),
             closures: Default::default(),
             closure_refs: Default::default(),
+            option_return_slot: None,
             machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
@@ -4374,7 +4377,8 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                         alias_shapes: std::cell::RefCell::new(HashMap::new()),
                         closures: std::cell::RefCell::new(HashMap::new()),
                         closure_refs: std::cell::RefCell::new(HashMap::new()),
-                        machine: false,
+                        option_return_slot: None,
+            machine: false,
                         has_bounds_check: false,
                         enum_constraints: Vec::new(),
                         fmt_tail: nested_fmt_tail,
@@ -4910,11 +4914,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 .cloned()
                 .ok_or_else(|| format!("uninitialized mir local _{}", place.local.as_usize()))?
         };
-        // A read-back match expression is a value, never a write target: the
-        // option-encoded return place rejects projection writes here rather
-        // than emitting invalid Blood.
-        if !place.projection.is_empty() && base.text.starts_with("(match ") {
-            return Err("machine encoded place projection write".into());
+        // A projection write through the option-encoded return place has no
+        // sound encoding: the slot is Some-wrap written as a whole or not at
+        // all. Reject structurally rather than emitting invalid Blood.
+        if !place.projection.is_empty()
+            && place.local == mir::RETURN_PLACE
+            && self.option_return_slot.is_some()
+        {
+            return Err("machine encoded return projection write".into());
         }
         if let [mir::PlaceElem::Deref, mir::PlaceElem::Field(field, field_ty)] =
             place.projection.as_slice()
@@ -5089,6 +5096,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         // encoding: the slot takes the freshly computed value wrapped in Some
         // and the environment always reads it back through the unwrap match,
         // so no path can use the match expression as an assignment target.
+        // The structural marker lives on the evaluator so shared helpers such
+        // as machine_place_target reject projection writes they cannot encode.
+        self.option_return_slot = option_return_rendered
+            .clone()
+            .map(|rendered| (option_return_slot.clone(), rendered));
         let option_return_write = |value_text: &str| -> Option<(String, String)> {
             let rendered = option_return_rendered.as_ref()?;
             let unwrap = format!(
@@ -6270,6 +6282,7 @@ else "
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
+            option_return_slot: None,
             machine: true,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
@@ -7883,6 +7896,7 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
+            option_return_slot: None,
             machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
@@ -7913,6 +7927,7 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
+            option_return_slot: None,
             machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
@@ -8072,6 +8087,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
+            option_return_slot: None,
             machine: true,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
@@ -8237,7 +8253,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 alias_shapes: std::cell::RefCell::new(HashMap::new()),
                 closures: std::cell::RefCell::new(HashMap::new()),
                 closure_refs: std::cell::RefCell::new(HashMap::new()),
-                machine: false,
+                option_return_slot: None,
+            machine: false,
                 has_bounds_check: false,
                 enum_constraints: Vec::new(),
                 fmt_tail: false,
@@ -8271,7 +8288,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 alias_shapes: std::cell::RefCell::new(HashMap::new()),
                 closures: std::cell::RefCell::new(HashMap::new()),
                 closure_refs: std::cell::RefCell::new(HashMap::new()),
-                machine: false,
+                option_return_slot: None,
+            machine: false,
                 has_bounds_check: false,
                 enum_constraints: Vec::new(),
                 fmt_tail: false,
@@ -8345,6 +8363,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
+            option_return_slot: None,
             machine: true,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
@@ -8400,6 +8419,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             alias_shapes: RefCell::default(),
             closures: RefCell::default(),
             closure_refs: RefCell::default(),
+            option_return_slot: None,
             machine: true,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
@@ -8568,6 +8588,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
+            option_return_slot: None,
             machine: true,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
@@ -8644,6 +8665,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
+            option_return_slot: None,
             machine: false,
             has_bounds_check: false,
             enum_constraints: enum_allowed
@@ -9018,7 +9040,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         alias_shapes: std::cell::RefCell::new(HashMap::new()),
                         closures: std::cell::RefCell::new(HashMap::new()),
                         closure_refs: std::cell::RefCell::new(HashMap::new()),
-                        machine: true,
+                        option_return_slot: None,
+            machine: true,
                         has_bounds_check: false,
                         enum_constraints: Vec::new(),
                         fmt_tail: false,

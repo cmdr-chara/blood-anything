@@ -413,6 +413,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
+            option_return_slot: None,
             machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
