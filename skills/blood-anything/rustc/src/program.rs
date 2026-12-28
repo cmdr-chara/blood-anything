@@ -1554,15 +1554,26 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     // representation, so the inner parameter carries the
                     // witness requirement even though the method resolves
                     // on the standard adapter.
-                    if forward
+                    let enumerate_terminal = forward
+                        || (Some(tr) == self.tcx.lang_items().iterator_trait()
+                            && terminal.as_str() == "fold");
+                    if enumerate_terminal
                         && matches!(receiver.kind, hir::ExprKind::Path(_) | hir::ExprKind::Field(..))
-                        && let ty::Ref(_, enum_ty, hir::Mutability::Mut) =
-                            self.check.expr_ty_adjusted(receiver).kind()
-                        && let Some(inner) = crate::types::enumerate_cursor_inner(self.tcx, *enum_ty)
-                        && let ty::Param(param) = inner.kind()
                     {
-                        self.uses.insert((tr, param.index));
-                        self.iterator_cursors.insert(param.index);
+                        let adjusted = self.check.expr_ty_adjusted(receiver);
+                        let enum_ty = match adjusted.kind() {
+                            ty::Ref(_, inner, hir::Mutability::Mut) => Some(*inner),
+                            _ if !adjusted.is_ref() => Some(adjusted),
+                            _ => None,
+                        };
+                        if let Some(enum_ty) = enum_ty
+                            && let Some(inner) =
+                                crate::types::enumerate_cursor_inner(self.tcx, enum_ty)
+                            && let ty::Param(param) = inner.kind()
+                        {
+                            self.uses.insert((tr, param.index));
+                            self.iterator_cursors.insert(param.index);
+                        }
                     }
                     if Some(tr) == self.tcx.lang_items().iterator_trait()
                         && matches!(self.tcx.item_name(method).as_str(), "min_by" | "max_by")

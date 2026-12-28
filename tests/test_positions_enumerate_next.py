@@ -39,6 +39,19 @@ where
         let f = &mut self.f;
         self.iter.find_map(|(count, val)| if f(val) { Some(count) } else { None })
     }
+
+    pub fn fold_pos<B, G>(self, init: B, mut func: G) -> B
+    where
+        G: FnMut(B, usize) -> B,
+    {
+        let mut f = self.f;
+        self.iter.fold(init, |mut acc, (count, val)| {
+            if f(val) {
+                acc = func(acc, count);
+            }
+            acc
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -65,12 +78,20 @@ pub fn drive(end: u64) -> u64 {
     }
     s
 }
+
+pub fn drive_fold(end: u64) -> u64 {
+    let p = Pos { iter: Wheel { index: 0, end }.enumerate(), f: |x: u64| x > 2 };
+    p.fold_pos(7u64, |acc: u64, count| acc * 100 + count as u64)
+}
 """
 
 ORACLE_TAIL = r"""
 fn main() {
     for end in [0u64, 2, 5, 9] {
         println!("{end}:{}", drive(end));
+    }
+    for end in [0u64, 5] {
+        println!("fold{end}:{}", drive_fold(end));
     }
 }
 """
@@ -282,12 +303,15 @@ class PositionsEnumerateNext(unittest.TestCase):
 
     def test_cursor_next_direct_generic(self):
         lines = self.rust_oracle(STANDALONE, ORACLE_TAIL).splitlines()
-        oracle = dict(line.split(":", 1) for line in lines)
+        oracle = dict(line.split(":", 1) for line in lines[:4])
+        folds = dict(line.split(":", 1) for line in lines[4:])
+        self.assertEqual(folds, {"fold0": "7", "fold5": "7020304"})
         self.assertEqual(oracle, {"0": "99999999", "2": "99999999", "5": "2030499", "9": "2030405"})
         out = self.translate(STANDALONE)
         report = json.loads((out / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
         self.assertIsNone(items["Pos::<I, F>::next_pos"]["todo"])
+        self.assertIsNone(items["Pos::<I, F>::fold_pos"]["todo"])
         answers = {0: None, 2: None, 5: None, 9: None}
         # oracle digits: each poll contributes two digits (position or 99)
         expected = {}
@@ -311,7 +335,18 @@ test "positions end {end}" {{
     assert s == {expected[end]}u64
 }}
 """)
-        self.compare(out, WITNESS_GT + "\n".join(tests), 4)
+        for end, expect in [("0", "7"), ("5", "7020304")]:
+            tests.append(f"""
+test "fold end {end}" {{
+    let p = Pos<Wheel, GtTwo> {{
+        iter: Ext_std__iter__Enumerate<Wheel> {{ iter: Wheel {{ index: 0, end: {end} }}, count: 0 }},
+        f: GtTwo {{}}
+    }}
+    let r = Pos_I__F__fold_pos<u64, Wheel, GtTwo, u64>(move p, move 7u64, {{ (move acc: u64, count: u64) -> u64 => acc * 100 + count }})
+    assert r == {expect}u64
+}}
+""")
+        self.compare(out, WITNESS_GT + "\n".join(tests), 6)
 
     def test_override_rejected(self):
         # Concrete callers cannot instantiate the FnMut witness at all
@@ -374,6 +409,17 @@ test "positions end {end}" {{
                 "match adaptors__Positions_I__F__next<u64, Wheel, GtTwo>(mut p) { .Some(i) => s = s * 100 + i, .None => s = s * 100 + 99 }"
                 for _ in range(4)
             )
+            for end, expect in [("5", "7020304"), ("2", "7")]:
+                tests.append(f"""
+test "real positions fold end {end}" {{
+    let p = Positions<Wheel, GtTwo> {{
+        iter: Ext_std__iter__Enumerate<Wheel> {{ iter: Wheel {{ index: 0, end: {end} }}, count: 0 }},
+        f: GtTwo {{}}
+    }}
+    let r = adaptors__Positions_I__F__fold<u64, Wheel, GtTwo, u64>(move p, move 7u64, {{ (move acc: u64, count: u64) -> u64 => acc * 100 + count }})
+    assert r == {expect}u64
+}}
+""")
             tests.append(f"""
 test "real positions" {{
     let p = Positions<Wheel, GtTwo> {{
@@ -385,4 +431,4 @@ test "real positions" {{
     assert s == 2030499u64
 }}
 """)
-            self.compare(port, WITNESS_WHEEL + "\n" + WITNESS_GT + "\n".join(tests), 1)
+            self.compare(port, WITNESS_WHEEL + "\n" + WITNESS_GT + "\n".join(tests), 3)

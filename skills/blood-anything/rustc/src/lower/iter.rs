@@ -4636,11 +4636,40 @@ impl<'tcx> Lower<'_, 'tcx> {
         // exact when that reduction is the default. The count lives in
         // the cursor itself, so it persists across polls and terminals
         // exactly like the standard state.
+        let adjusted = self.check.expr_ty_adjusted(recv);
+        // A consuming terminal like fold moves the owned cursor into the
+        // frame, where it is a mutable local place; a borrowing terminal
+        // reborrows it. Both erase to the same mutable slot here.
+        let enum_ty = match adjusted.kind() {
+            ty::Ref(_, inner, hir::Mutability::Mut) => Some(*inner),
+            _ if !adjusted.is_ref() && self.check.expr_adjustments(recv).is_empty() => {
+                Some(adjusted)
+            }
+            _ => None,
+        };
+        // The receiver type is the standard adapter, never a bare
+        // parameter, so it cannot erase to a shared sequence view: a
+        // stable path or an owned field of a local struct is always a
+        // proven mutable owned cursor in this representation.
+        let enumerate_place = match recv.kind {
+            E::Path(_) => true,
+            E::Field(base, _) => {
+                self.expr_local(base).is_some()
+                    && self.check.expr_ty(base).peel_refs()
+                        == self.check.expr_ty_adjusted(base).peel_refs()
+                    && self
+                        .check
+                        .expr_ty(base)
+                        .peel_refs()
+                        .ty_adt_def()
+                        .is_some_and(|def| def.is_struct())
+            }
+            _ => false,
+        };
         if !reverse
-            && self.iterator_cursor_place(terminal, recv)
-            && let ty::Ref(_, enum_ty, hir::Mutability::Mut) =
-                self.check.expr_ty_adjusted(recv).kind()
-            && let Some(inner) = self.program.types.enumerate_inner(*enum_ty)
+            && enumerate_place
+            && let Some(enum_ty) = enum_ty
+            && let Some(inner) = self.program.types.enumerate_inner(enum_ty)
             && let ty::Param(param) = inner.kind()
         {
             let Some(next) = self.tcx.lang_items().get(crate::LangItem::IteratorNext) else {
@@ -4672,6 +4701,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             let call = call.replacen(&cursor, &inner_cursor, 1);
             self.default_reductions.insert((reduction, param.index));
+            // Enumerate overrides fold itself, delegating to the inner
+            // fold with a count-wrapping closure. The simulated loop is
+            // exact for it only when the inner fold is the default too:
+            // a custom inner fold may observe items differently from a
+            // plain next loop.
+            if self.tcx.item_name(terminal).as_str() == "fold" {
+                let fold = self
+                    .tcx
+                    .associated_items(iterator)
+                    .in_definition_order()
+                    .find(|method| method.name().as_str() == "fold")
+                    .map(|method| method.def_id)
+                    .ok_or("iterator fold")?;
+                self.default_reductions.insert((fold, param.index));
+            }
             let n = recv.hir_id.local_id.as_u32();
             let pair = self.unique_local(format!("baEnumerated{n}"));
             steps.push(format!("let {pair} = ({place}.count, {item})"));
@@ -6792,11 +6836,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // Keep callable parameters on the trait dispatch path so custom
         // terminals receive the callback unchanged.
-        let direct_opaque = if matches!(name, "all" | "any" | "find" | "find_map" | "rfind" | "try_fold")
+        // A consuming fold on an Enumerate cursor enters the same polling
+        // pipeline as the borrowing terminals. Other shapes keep their
+        // established paths, so bare parametric cursors are unaffected.
+        let enumerate_fold = name == "fold"
+            && (matches!(recv.kind, E::Path(_) | E::Field(..)))
+            && match self.check.expr_ty_adjusted(recv).kind() {
+                ty::Ref(_, inner, hir::Mutability::Mut) => Some(*inner),
+                ty::Adt(..) => Some(self.check.expr_ty_adjusted(recv)),
+                _ => None,
+            }
+            .and_then(|ty| crate::types::enumerate_cursor_inner(self.tcx, ty))
+            .is_some_and(|inner| matches!(inner.kind(), ty::Param(_)));
+        let direct_opaque = if (matches!(name, "all" | "any" | "find" | "find_map" | "rfind" | "try_fold")
+            || enumerate_fold)
             && let Some(id) = self.check.type_dependent_def_id(e.hir_id)
             && (!self.iterator_cursor_place(id, recv)
                 || args.last().is_some_and(|arg| matches!(arg.kind, E::Closure(_))))
-            && self.resolved(id, self.check.node_args(e.hir_id)).0 == id
+            && (enumerate_fold
+                || self.resolved(id, self.check.node_args(e.hir_id)).0 == id)
         {
             self.direct_opaque_iterator_pipeline(id, recv, &mut setup, &mut steps, &mut item)
         } else if matches!(name, "max_by" | "min_by") {
