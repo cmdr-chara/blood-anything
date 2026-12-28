@@ -3752,7 +3752,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             let projected = owner == tr
                 && has_owner_projection(tcx, owner, implementor, sig.output());
-            if owner == tr && tcx.is_lang_item(method, crate::LangItem::IteratorNext) {
+            if tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, owner)
+                && tcx.is_lang_item(method, crate::LangItem::IteratorNext)
+                && projection.is_some_and(|assoc| {
+                    tcx.parent(assoc) == owner && tcx.item_name(assoc).as_str() == "IntoIter"
+                })
+            {
+                // The composite IntoIterator witness polls Self::IntoIter and
+                // yields Self::Item. Caller equalities must not monomorphize
+                // the shared trait row: different opaque sources in one
+                // package may yield different item types.
+                let item = tcx
+                    .associated_items(owner)
+                    .in_definition_order()
+                    .find(|item| item.name().as_str() == "Item")
+                    .map(|item| item.def_id)
+                    .ok_or("IntoIterator::Item")?;
+                format!("Option<{}>", projection_name(tcx, "Self", item))
+            } else if owner == tr && tcx.is_lang_item(method, crate::LangItem::IteratorNext) {
                 // A caller can equate Item with an unrelated trait projection.
                 // Keep next's Option<Self::Item> in the iterator declaration.
                 let item = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)

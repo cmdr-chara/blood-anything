@@ -2784,7 +2784,11 @@ impl<'tcx> Types<'tcx> {
             ty::Alias(_, alias)
                 if let ty::AliasTyKind::Projection { def_id } = alias.kind
                     && let ty::Param(owner) = alias.args.type_at(0).kind()
-                    && let name = projection_name(tcx, owner.name, def_id) =>
+                    && let name = projection_name(
+                        tcx,
+                        projection_owner_name(owner.name, owner.index),
+                        def_id,
+                    ) =>
             {
                 if let Some((_, substituted)) = self
                     .projection_substitutions
