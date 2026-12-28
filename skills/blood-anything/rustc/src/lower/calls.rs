@@ -4379,6 +4379,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         caller_site: Option<rustc_span::Span>,
     ) -> Code {
         let key = self.array_view_key(key, args, instantiation)?;
+        if self.program.failed_instances.borrow().contains(&key) {
+            // Stable negative decision: as absent as before the seeding
+            // existed, but never seeded again.
+            return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
+        }
         let Some(function) = self.program.functions.get(&key) else {
             if !key.is_original() && self.program.functions.contains_key(&Key::original(key.id)) {
                 // A concrete Result may need a different error wrapper, and a
@@ -4386,6 +4391,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // variant. Resume this body once that signature is available.
                 self.request = Some(key);
             } else if !key.id.is_local()
+                && !self.program.failed_instances.borrow().contains(&key)
                 && key.args.is_some_and(|args| {
                     args.iter().all(|arg| {
                         arg.as_region().is_some()
@@ -18499,6 +18505,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 if let Some(code) = self.external_mir_mut_call(target, types, e, &all)? {
                     return Ok(code);
+                }
+                if types.len() == tcx.generics_of(target).count()
+                    && types.iter().all(|arg| {
+                        arg.as_region().is_some()
+                            || arg
+                                .as_type()
+                                .is_some_and(|ty| !ty.has_non_region_param() && !ty.is_closure())
+                    })
+                    && tcx.is_mir_available(target)
+                    && tcx.intrinsic(target).is_none()
+                {
+                    let key = Key {
+                        id: target,
+                        args: Some(tcx.erase_and_anonymize_regions(types)),
+                        array_views: 0,
+                    };
+                    if !self.program.failed_instances.borrow().contains(&key) {
+                        return self
+                            .invoke_instantiated(key, &all, None, Some(types), None, Some(e.span));
+                    }
                 }
             }
             return Err(format!("method {}", tcx.def_path_str(id)));

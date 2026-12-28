@@ -5787,6 +5787,11 @@ pub struct Program<'tcx> {
     // (trait, impl block, self type).
     pub cross_impls:
         std::cell::RefCell<Vec<(rustc_span::def_id::DefId, rustc_span::def_id::DefId, String)>>,
+    // External instance keys whose standalone rendering failed. The decision
+    // is stable for the whole translation: requesting one again must not
+    // re-seed it, or callers with a valid pre-existing fallback would be
+    // captured by a key that can never succeed.
+    pub failed_instances: std::cell::RefCell<HashSet<Key<'tcx>>>,
 }
 
 const REPEATED_BOUND: &str = "two instances of one parameterized trait";
@@ -9044,6 +9049,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         std_to_string_impls: std::cell::RefCell::new(Vec::new()),
         std_range_iterator_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
+        failed_instances: std::cell::RefCell::new(HashSet::new()),
         global_names: used,
     };
     for &key in &ids {
@@ -9085,6 +9091,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     }
     type Requirement<'tcx> = (Witness, ty::GenericArgsRef<'tcx>);
     let mut seed_map: HashMap<Key, Vec<Requirement<'_>>> = HashMap::new();
+    // Instance key -> bodies whose lowering requested it. When the instance
+    // rendering fails the key is removed and exactly these dependents are
+    // lowered again so their pre-existing fallbacks apply.
+    let mut requesters: HashMap<Key, Vec<Key>> = HashMap::new();
     let mut hidden_format_traits = HashSet::new();
     let mut owned_slice_users = HashSet::new();
     let mut edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
@@ -9131,6 +9141,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         let (body, lower) = lowered;
         if let Some(key) = lower.request {
+            if program.failed_instances.borrow().contains(&key) {
+                // Stable negative decision: never seed again. The body keeps
+                // its failure from this pass.
+                cursor += 1;
+                continue;
+            }
+            requesters.entry(key).or_default().push(id);
             let mut stem = program
                 .types
                 .names
@@ -9165,6 +9182,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             } else {
                 Some("specialization recursion limit".into())
             };
+            if f.todo.is_some()
+                && f.todo.as_deref() != Some("specialization recursion limit")
+                && !key.id.is_local()
+            {
+                // The signature itself is not representable, so no pass can
+                // ever render this instance. Mark the stable negative
+                // decision now: the very next lowering already treats the
+                // key as absent and no caller can ever capture it.
+                program.failed_instances.borrow_mut().insert(key);
+            }
             program.functions.insert(key, f);
             depths.push(depth);
             ids.push(key);
@@ -9291,6 +9318,39 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         };
         f.effects = effects;
         f.calls = calls;
+        let failed_requested_instance = f.todo.is_some()
+            && !id.id.is_local()
+            && requesters.contains_key(&id);
+        let depth = depths[cursor];
+        if failed_requested_instance {
+            // The standalone instance cannot render. Its mere presence
+            // captures resolution ahead of the inlining and iterator paths
+            // that served these callers before, so remove it entirely, record
+            // the stable negative decision and lower every dependent again:
+            // callers whose fallback was valid recover, the rest fail again
+            // without re-seeding. Direct and mutual recursion terminate
+            // because the negative set grows monotonically.
+            program.failed_instances.borrow_mut().insert(id);
+            let mut requeue: Vec<Key> = requesters.remove(&id).unwrap_or_default();
+            for (&key, function) in program.functions.iter() {
+                if key != id
+                    && function.calls.iter().any(|call| call.target == id)
+                    && !requeue.contains(&key)
+                {
+                    requeue.push(key);
+                }
+            }
+            for key in requeue {
+                if key == id {
+                    continue;
+                }
+                if let Some(requester) = program.functions.get_mut(&key) {
+                    requester.todo = None;
+                }
+                ids.push(key);
+                depths.push(depth);
+            }
+        }
         cursor += 1;
         // Exact witness needs seed external impl methods: when the solver
         // proved a forwarding for an implementor whose selected impl is
@@ -9354,6 +9414,32 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             program.functions.insert(key, f);
             depths.push(0);
             ids.push(key);
+        }
+    }
+
+    // Failed external instances are absent for resolution but were carried
+    // as TODO entries through the worklist so dependent bookkeeping stayed
+    // consistent. Before the cross-function passes, drop them everywhere at
+    // once: no caller admits them any more, so no edge or seed can refer to
+    // them meaningfully.
+    {
+        // Requeued keys were appended while their original worklist entry is
+        // still present; emit every key once.
+        let mut seen = HashSet::new();
+        ids.retain(|key| seen.insert(*key));
+        let failed = program.failed_instances.borrow();
+        if !failed.is_empty() {
+            ids.retain(|key| !failed.contains(key));
+            seed_map.retain(|key, _| !failed.contains(key));
+            edge_list.retain(|(caller, callee, _)| {
+                !failed.contains(caller) && !failed.contains(callee)
+            });
+            composite_edge_list.retain(|(caller, callee, _)| {
+                !failed.contains(caller) && !failed.contains(callee)
+            });
+            fused_items.retain(|(key, _)| !failed.contains(key));
+            owned_slice_users.retain(|key| !failed.contains(key));
+            program.functions.retain(|key, _| !failed.contains(key));
         }
     }
 
