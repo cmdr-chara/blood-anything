@@ -20,10 +20,11 @@ use imageproc::{
         overlay_mut, replace, replace_mut,
     },
     drawing::{flood_fill, flood_fill_mut},
-    filter::{gaussian_blur_f32, horizontal_filter, separable_filter, separable_filter_equal,
+    filter::{filter, gaussian_blur_f32, horizontal_filter, separable_filter, separable_filter_equal,
              vertical_filter},
     geometric_transformations::{rotate180, rotate180_mut, rotate270, rotate90, translate, Border},
     image::{GrayImage, ImageBuffer, Luma, Pixel, Rgb, RgbImage},
+    kernel::Kernel,
     seam_carving::{find_vertical_seam, remove_vertical_seam},
 };
 
@@ -41,6 +42,14 @@ fn emit<P: Pixel<Subpixel = u8>>(name: &str, img: &Image<P>) {
 
 fn check<P: Pixel<Subpixel = u8> + PartialEq>(img: &Image<P>, patch: &Image<P>, fill: P) {
     emit("input", img);
+    let weights = [0.25f32, -0.5, 0.75, 1.0];
+    let mut calls = 0u32;
+    let filtered: Image<P> = filter(img, Kernel::new(&weights, 2, 2), |v| {
+        calls += 1;
+        (v + (calls % 19) as f32) as u8
+    });
+    assert_eq!(calls as usize, img.as_raw().len());
+    emit("filter", &filtered);
     emit("patch", patch);
     let (width, height) = img.dimensions();
     let (x, y) = (width / 2, height / 2);
@@ -90,7 +99,17 @@ fn check<P: Pixel<Subpixel = u8> + PartialEq>(img: &Image<P>, patch: &Image<P>, 
 }
 
 fn main() {
-    if std::env::args().nth(1).is_some() {
+    if let Some(case) = std::env::args().nth(1) {
+        if case == "callback" {
+            let gray = GrayImage::from_raw(3, 1, vec![7, 11, 13]).unwrap();
+            let mut calls = 0;
+            let _: GrayImage = filter(&gray, Kernel::new(&[1.0f32], 1, 1), |v| {
+                calls += 1;
+                assert!(calls != 2 || v != 11.0, "second callback");
+                v as u8
+            });
+            return;
+        }
         let gray = GrayImage::new(0, 0);
         let _ = separable_filter(&gray, &[], &[0.0f32, 1.0, -2.0, 0.5]);
         return;
@@ -118,15 +137,6 @@ fn main() {
 
 
 FILTER_WITNESSES = """
-impl BaView_BaTrait_image_Pixel_from_slice_mut_BaTrait_image_Pixel_channels_mut<u8> for Ext_image__Luma<u8> {
-    fn reborrow(mut data: [u8], range: (u64, u64), tag: Option<Self>) -> (u64, u64) {
-        assert range.1 == range.0 + 1u64 && range.1 <= data.len()
-        range
-    }
-}
-impl BaOwned_BaTrait_image_Pixel_channels<u8> for Ext_image__Luma<u8> {
-    fn snapshot(p: Self) -> Vec<u8> { [p.field0[0]] }
-}
 impl BaTrait_std_convert_Into<f32> for u8 {
     fn into_T(move x: Self) -> f32 { x.to_f32() }
 }
@@ -141,10 +151,20 @@ impl BaTrait_definitions_Clamp<f32> for u8 {
 
 
 def view_witness(pixel, channels):
+    reads = ", ".join(f"p.field0[{i}]" for i in range(channels))
     writes = "\n".join(
         f"        data[start + {i}u64] = value.field0[{i}]" for i in range(channels)
     )
     return f"""
+impl BaView_BaTrait_image_Pixel_from_slice_mut_BaTrait_image_Pixel_channels_mut<u8> for {pixel} {{
+    fn reborrow(mut data: [u8], range: (u64, u64), tag: Option<Self>) -> (u64, u64) {{
+        assert range.1 == range.0 + {channels}u64 && range.1 <= data.len()
+        range
+    }}
+}}
+impl BaOwned_BaTrait_image_Pixel_channels<u8> for {pixel} {{
+    fn snapshot(p: Self) -> Vec<u8> {{ [{reads}] }}
+}}
 impl BaTrait_std_cmp_PartialEq for {pixel} {{
     fn eq(a: Self, b: Self) -> bool {{ a.field0 == b.field0 }}
 }}
@@ -219,6 +239,17 @@ def tests_from_rust(results):
                 extra += ", v"
         elif name == "gaussian_blur_f32":
             extra = ", 1.0f32"
+        elif name == "filter":
+            tests.extend([
+                "    let weights: Vec<f32> = [0.25f32, -0.5f32, 0.75f32, 1.0f32]",
+                "    let k = kernel__Kernel__a__K__new<f32>(weights, 2u32, 2u32)",
+                "    let calls = 0u32",
+            ])
+            call = f"filter<u8, {pixel}, f32, u8, {pixel}>"
+            extra = """, move k, { v =>
+        calls = calls + 1u32
+        BaTrait_definitions_Clamp.clamp_T<u8>(move (v + (calls % 19u32).to_f32()))
+    }"""
         if name.endswith("_mut"):
             tests.append(f"    {call}(mut image{extra})")
             actual = "image"
@@ -227,6 +258,8 @@ def tests_from_rust(results):
             if name == "gaussian_blur_f32":
                 expression = f"provide {{ BaFfi }} {{ {expression} }}"
             tests.append(f"    let result = {expression}")
+            if name == "filter":
+                tests.append(f"    assert calls == {len(values)}u32")
             tests.append(f"    let original: Vec<u8> = [{u8_vec(values)}]")
             tests.append("    assert image.data == original")
             actual = "result"
@@ -271,14 +304,42 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
                 ["blood", "--db", root / "native.db", "test", "--engine", "native", "views.blood"],
                 cwd=port, env=env, text=True,
             )
-            self.assertIn("listed=0 picked=264 executed=264 passed=264 failed=0 skipped=0 refused=0", native)
+            self.assertIn("listed=0 picked=276 executed=276 passed=276 failed=0 skipped=0 refused=0", native)
+
+            rust = subprocess.run(
+                ["cargo", "run", "--quiet", "--", "callback"], cwd=root, text=True, capture_output=True,
+            )
+            self.assertNotEqual(rust.returncode, 0)
+            self.assertIn("second callback", rust.stderr)
+            pixel = "Ext_image__Luma<u8>"
+            (port / "callback_test.blood").write_text(f"""namespace baport
+test "trap at the second callback" {{
+    let src = {image_value(pixel, 3, 1, [7, 11, 13])}
+    let weights: Vec<f32> = [1.0f32]
+    let k = kernel__Kernel__a__K__new<f32>(weights, 1u32, 1u32)
+    let calls = 0u32
+    let result = filter<u8, {pixel}, f32, u8, {pixel}>(src, move k, {{ v =>
+        calls = calls + 1u32
+        assert calls != 2u32 || v != 11.0f32
+        v.to_u8()
+    }})
+    assert result.width == 3
+}}
+""")
+            trap = subprocess.run(
+                ["blood", "--db", root / "callback.db", "test", "--engine", "native", "callback_test.blood"],
+                cwd=port, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            self.assertNotEqual(trap.returncode, 0)
+            self.assertIn("listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0", trap.stdout)
+            self.assertIn("assert failed in baport:baport.trap at the second callback", trap.stdout)
+            self.assertIn("1.10000000e+01 == 1.10000000e+01", trap.stdout)
 
             rust = subprocess.run(
                 ["cargo", "run", "--quiet", "--", "mismatch"], cwd=root, text=True, capture_output=True,
             )
             self.assertNotEqual(rust.returncode, 0)
             self.assertIn("the two 1D kernels must be the same length", rust.stderr)
-            pixel = "Ext_image__Luma<u8>"
             for mode, callee in [
                 ("generic", f"separable_filter<u8, {pixel}, f32>"),
                 ("instance", "separable_filter__image__Luma_u8__f32"),

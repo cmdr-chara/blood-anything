@@ -46,6 +46,42 @@ impl<'tcx> Visitor<'tcx> for Uses {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // The mutable zip lowering indexes both owners directly. Only expose a
+    // projected right side when its item is used solely as a write destination.
+    fn projected_zip_writes(&self, outer: &'tcx hir::Arm<'tcx>) -> bool {
+        let E::Loop(block, None, LoopSource::ForLoop, _) = outer.body.kind else {
+            return false;
+        };
+        let Ok((_, some)) = Self::for_loop_step(block) else { return false };
+        let PatKind::Struct(_, [field], _) = some.pat.kind else { return false };
+        let PatKind::Tuple([first, second], dots) = field.pat.kind else { return false };
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = second.kind else {
+            return false;
+        };
+        let E::Block(body, None) = some.body.kind else { return false };
+        if !matches!(first.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None))
+            || dots.as_opt_usize().is_some() || body.expr.is_some()
+        {
+            return false;
+        }
+        let mut other_uses = Uses::default();
+        let mut written = false;
+        for statement in body.stmts {
+            if let StmtKind::Semi(expr) = statement.kind
+                && let E::Assign(place, value, _) = expr.kind
+                && let E::Unary(UnOp::Deref, pointer) = place.kind
+                && self.expr_local(pointer) == Some(key)
+                && self.check.expr_adjustments(pointer).is_empty()
+            {
+                written = true;
+                other_uses.visit_expr(value);
+            } else {
+                other_uses.visit_stmt(statement);
+            }
+        }
+        written && !other_uses.escape && !other_uses.keys.contains(&key)
+    }
+
     // Keep both calls on the original allocation. The inner method's
     // MIR supplies the checked range. The outer method must project that
     // range through a transparent field or an explicit trait requirement.
@@ -79,16 +115,31 @@ impl<'tcx> Lower<'_, 'tcx> {
         // The short-lived projection can be loaned to one local consumer.
         // Do not allow storage, capture, rebinding or a borrowed result.
         let Some(root) = self.place_root(source) else { return Ok(None) };
-        let Some(next) = block.stmts.get(index + 1) else { return Ok(None) };
-        let (StmtKind::Semi(call) | StmtKind::Expr(call)) = next.kind else {
-            return Ok(None);
+        let next = match block.stmts.get(index + 1).map(|stmt| stmt.kind) {
+            Some(StmtKind::Semi(call) | StmtKind::Expr(call)) => call,
+            None if let Some(tail) = block.expr => tail,
+            _ => return Ok(None),
         };
-        let E::Call(callee, arguments) = call.kind else { return Ok(None) };
-        if !matches!(self.check.expr_ty(callee).kind(), ty::FnDef(id, _) if id.is_local())
-            || !self.check.expr_ty(call).is_unit()
-            || !arguments.iter().any(|arg| self.expr_local(arg) == Some(key))
-            || !self.single_local_use(block, key)
-        {
+        let next = match next.kind {
+            E::DropTemps(inner) => inner,
+            _ => next,
+        };
+        let consumed = match next.kind {
+            E::Call(callee, arguments) => {
+                matches!(self.check.expr_ty(callee).kind(), ty::FnDef(id, _) if id.is_local())
+                    && arguments.iter().any(|arg| self.expr_local(arg) == Some(key))
+            }
+            E::Match(head, [outer], MatchSource::ForLoopDesugar)
+                if let E::Call(_, [zip]) = head.kind
+                    && let E::MethodCall(_, left, [right], _) = zip.kind
+                    && self.iterator_method(zip, "zip")
+                    && self.mutable_zip_leaf_place(left).is_some() =>
+            {
+                self.expr_local(right) == Some(key) && self.projected_zip_writes(outer)
+            }
+            _ => false,
+        };
+        if !consumed || !self.check.expr_ty(next).is_unit() || !self.single_local_use(block, key) {
             return Ok(None);
         }
         let resolve = |expr: &Expr<'tcx>| {

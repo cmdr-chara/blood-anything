@@ -9044,13 +9044,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         let E::Loop(block, None, LoopSource::ForLoop, _) = outer.body.kind else {
             return (false, 0);
         };
-        let [stmt] = block.stmts else {
-            return (false, 0);
-        };
-        let StmtKind::Expr(next) = stmt.kind else {
-            return (false, 0);
-        };
-        let E::Match(_, [_, some], MatchSource::ForLoopDesugar) = next.kind else {
+        let Ok((_, some)) = Self::for_loop_step(block) else {
             return (false, 0);
         };
         if !self.ordered_iter_source(source, outputs, 0) {
@@ -9403,7 +9397,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         !scan.bad
     }
 
-    fn mutable_zip_leaf_place(&self, expr: &Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+    pub(super) fn mutable_zip_leaf_place(&self, expr: &Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
         if self.direct_mutable_array_chunks_parts(expr).is_some() {
             return None;
         }
@@ -9535,6 +9529,21 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         Ok(len)
     }
 
+    pub(super) fn for_loop_step(
+        block: &'tcx hir::Block<'tcx>,
+    ) -> Result<(&'tcx Expr<'tcx>, &'tcx hir::Arm<'tcx>), String> {
+        let [stmt] = block.stmts else {
+            return Err("for statements".into());
+        };
+        let StmtKind::Expr(next) = stmt.kind else {
+            return Err("for next".into());
+        };
+        let E::Match(scrutinee, [_, some], MatchSource::ForLoopDesugar) = next.kind else {
+            return Err("for arms".into());
+        };
+        Ok((scrutinee, some))
+    }
+
     pub(super) fn for_loop(
         &mut self,
         head: &'tcx Expr<'tcx>,
@@ -9551,15 +9560,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         let E::Loop(b, for_label, LoopSource::ForLoop, _) = outer.body.kind else {
             return Err("for loop".into());
         };
-        let [stmt] = b.stmts else {
-            return Err("for statements".into());
-        };
-        let StmtKind::Expr(next) = stmt.kind else {
-            return Err("for next".into());
-        };
-        let E::Match(scrutinee, [_, some], MatchSource::ForLoopDesugar) = next.kind else {
-            return Err("for arms".into());
-        };
+        let (scrutinee, some) = Self::for_loop_step(b)?;
         let PatKind::Struct(_, [field], _) = some.pat.kind else {
             return Err("for pattern".into());
         };

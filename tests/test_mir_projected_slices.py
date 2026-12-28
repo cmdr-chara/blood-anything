@@ -113,6 +113,31 @@ pub fn update(mut b: Buffer, i: usize, v: u8) -> Buffer {
     write(a, v);
     b
 }
+pub fn zipped(mut b: Buffer, i: usize, mut src: Vec<u8>) -> Buffer {
+    let a = b.at(i).values();
+    for (value, dest) in src.iter_mut().zip(a) {
+        *dest = *value;
+    }
+    b
+}
+pub fn save_item(mut b: Buffer, i: usize, mut src: Vec<u8>) -> Buffer {
+    let mut saved = None;
+    let a = b.at(i).values();
+    for (value, dest) in src.iter_mut().zip(a) {
+        *dest = *value;
+        saved = Some(dest);
+    }
+    if let Some(dest) = saved { *dest = 99; }
+    b
+}
+pub fn capture_item(mut b: Buffer, i: usize, mut src: Vec<u8>) -> Buffer {
+    let a = b.at(i).values();
+    for (value, dest) in src.iter_mut().zip(a) {
+        let mut assign = || *dest = *value;
+        assign();
+    }
+    b
+}
 pub fn twice(mut b: Buffer, i: usize, v: u8) -> Buffer {
     let a = b.at(i).values();
     write(a, v);
@@ -137,27 +162,37 @@ pub fn capture(mut b: Buffer, i: usize, v: u8) -> Buffer {
     b
 }
 """
-        self.assertCountEqual(self.translate(dependency, app), ["twice", "delayed", "shift", "capture"])
+        self.assertCountEqual(
+            self.translate(dependency, app),
+            ["twice", "delayed", "shift", "capture", "save_item", "capture_item"],
+        )
         (self.app / "src/main.rs").write_text("""
 fn main() {
     for i in 0..=2 {
         let b = viewdep::Buffer { data: vec![3, 5, 7, 9, 11] };
         println!("{:?}", viewapp::update(b, i, 40).data);
+        let b = viewdep::Buffer { data: vec![3, 5, 7, 9, 11] };
+        println!("{:?}", viewapp::zipped(b, i, vec![42; i+1]).data);
     }
 }
 """)
         results = subprocess.check_output(
             ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"], cwd=self.app, text=True,
         ).splitlines()
-        self.assertEqual(len(results), 3)
+        self.assertEqual(len(results), 6)
         tests = ["namespace baport"]
-        for i, expected in enumerate(results):
+        for i, (expected, zipped) in enumerate(zip(results[::2], results[1::2])):
             tests.append(f"""
 test "array at offset {i}" {{
     let b = Ext_viewdep__Buffer {{ data: [3, 5, 7, 9, 11] }}
     let actual = update(move b, {i}, 40)
     let expected: Vec<u8> = {expected}
     assert actual.data == expected
+    let owner = Ext_viewdep__Buffer {{ data: [3, 5, 7, 9, 11] }}
+    let src: Vec<u8> = {[42] * (i + 1)}
+    let written = zipped(move owner, {i}, move src)
+    let wanted: Vec<u8> = {zipped}
+    assert written.data == wanted
 }}""")
         (self.port / "array_test.blood").write_text("\n".join(tests))
         native = subprocess.check_output(

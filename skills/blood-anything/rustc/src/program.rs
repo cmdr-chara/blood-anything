@@ -528,6 +528,7 @@ fn callable<'tcx>(
     types: &Types<'tcx>,
     id: DefId,
     param: &ty::GenericParamDef,
+    direct: bool,
 ) -> Result<Option<Callable>, String> {
     let tcx = types.tcx;
     let is_param = |t: ty::Ty<'tcx>| matches!(t.kind(), ty::Param(p) if p.index == param.index);
@@ -646,6 +647,12 @@ fn callable<'tcx>(
                     if matches!(target.kind(), ty::Param(p) if p.index == 0)))
         && types.is_copy(output)
         && inputs.iter().all(|ty| !ty.is_ref() && types.is_copy(*ty));
+    // A by-value callback used only as a callee keeps one state slot for
+    // every invocation. Copy arguments and results cannot retain that slot.
+    let owned_copy_callback = direct && kinds.contains(&ty::ClosureKind::FnMut)
+        && matches!(output.kind(), ty::Alias(..))
+        && tcx.type_is_copy_modulo_regions(env, output)
+        && inputs.iter().all(|&ty| !ty.is_ref() && tcx.type_is_copy_modulo_regions(env, ty));
     let callable_type = |ty: ty::Ty<'tcx>| {
         // An associated projection uses the same synthetic type as the
         // witness that the signature scan declares for this function.
@@ -673,7 +680,7 @@ fn callable<'tcx>(
             // callback object is forwarded without duplicating its state: either
             // the copied-receiver shape with Copy inputs/result, or the exact
             // same Copy projection throughout the callback signature.
-            let generalized = kinds.contains(&ty::ClosureKind::Fn)
+            let generalized = kinds.contains(&ty::ClosureKind::Fn) || owned_copy_callback
                 || ((mutable_receiver || exact_copy_projection_callback)
                     && kinds.contains(&ty::ClosureKind::FnMut));
             if legacy || generalized {
@@ -738,18 +745,24 @@ fn whole_parameter(sig: ty::FnSig<'_>, index: u32) -> bool {
         && !within(sig.output())
 }
 
+#[derive(PartialEq)]
+enum CallbackUse {
+    Direct,
+    Forwarded,
+}
+
 fn callable_parameter<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &hir::Body<'tcx>,
     sig: ty::FnSig<'tcx>,
     index: u32,
-) -> bool {
+) -> Option<CallbackUse> {
     if sig.output().walk().filter_map(|arg| arg.as_type()).any(
         |t| matches!(t.kind(), ty::Param(p) if p.index == index),
     ) {
-        return false;
+        return None;
     }
-    let (invoked, stored) = callback_uses(tcx, body, index);
+    let (invoked, stored, direct) = callback_uses(tcx, body, index);
     // Invocation can erase a callback object received as `self` or `&mut
     // self`, but not one nested inside an ADT input: that parameter is still
     // needed to name the containing type even when a BaFn* witness calls it.
@@ -757,19 +770,35 @@ fn callable_parameter<'tcx>(
     let within = |t: Ty<'_>| t.walk().filter_map(|arg| arg.as_type()).any(is);
     let receiver_parameter = sig.inputs().iter().any(|&t| is(t.peel_refs()))
         && sig.inputs().iter().all(|&t| is(t.peel_refs()) || !within(t));
-    !stored && (whole_parameter(sig, index) || (invoked && receiver_parameter))
+    if stored {
+        return None;
+    }
+    if whole_parameter(sig, index) {
+        return Some(if invoked && direct { CallbackUse::Direct } else { CallbackUse::Forwarded });
+    }
+    (invoked && receiver_parameter).then_some(CallbackUse::Forwarded)
 }
 
-fn callback_uses<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> (bool, bool) {
+fn callback_uses<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> (bool, bool, bool) {
     struct Scan<'a, 'tcx> {
         tcx: TyCtxt<'tcx>,
         check: &'a TypeckResults<'tcx>,
         index: u32,
         found: bool,
         stored: bool,
+        direct: bool,
     }
     impl<'tcx> hir::intravisit::Visitor<'tcx> for Scan<'_, 'tcx> {
         fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+            if let ty::Param(param) = self.check.expr_ty(expr).kind()
+                && param.index == self.index
+                && !(matches!(expr.kind, ExprKind::Path(_))
+                    && matches!(self.tcx.parent_hir_node(expr.hir_id),
+                        hir::Node::Expr(parent) if matches!(parent.kind,
+                            ExprKind::Call(fun, _) if fun.hir_id == expr.hir_id)))
+            {
+                self.direct = false;
+            }
             if let hir::ExprKind::Call(fun, args) = expr.kind {
                 if let ty::Param(param) = self.check.expr_ty(fun).peel_refs().kind()
                     && param.index == self.index
@@ -811,8 +840,10 @@ fn callback_uses<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> (bool
                     index: self.index,
                     found: false,
                     stored: false,
+                    direct: true,
                 };
                 hir::intravisit::Visitor::visit_expr(&mut nested, body.value);
+                self.direct &= nested.direct && !nested.found;
                 self.found |= nested.found;
                 self.stored |= nested.stored;
             }
@@ -826,9 +857,10 @@ fn callback_uses<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> (bool
         index,
         found: false,
         stored: false,
+        direct: true,
     };
     hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
-    (scan.found, scan.stored)
+    (scan.found, scan.stored, scan.direct)
 }
 
 fn stream<'tcx>(
@@ -2195,7 +2227,7 @@ fn needed_trait_uses<'tcx>(
             let ty::Param(callback) = receiver.kind() else {
                 continue;
             };
-            if !callable_parameter(tcx, body, sig, callback.index) {
+            if callable_parameter(tcx, body, sig, callback.index).is_none() {
                 continue;
             }
             for part in signature_ty.walk().filter_map(|arg| arg.as_type()) {
@@ -3952,8 +3984,8 @@ impl<'tcx> Function<'tcx> {
                         !matches!(args.type_at(i).kind(), ty::Param(p) if p.index == param.index)
                     }) => (),
                 ty::GenericParamDefKind::Type { .. }
-                    if callable_parameter(tcx, body, sig, param.index)
-                        && let Some(callable) = callable(self, types, id, param)? =>
+                    if let Some(usage) = callable_parameter(tcx, body, sig, param.index)
+                        && let Some(callable) = callable(self, types, id, param, usage == CallbackUse::Direct)? =>
                 {
                     self.callables.insert(param.index, callable);
                 }
