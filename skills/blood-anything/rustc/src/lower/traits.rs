@@ -2947,6 +2947,28 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
+    // Only an immediate autoref of an owned associated iterator may
+    // borrow a fresh local. An indexed place or a dereference could need
+    // writeback, and a borrowed result could outlive the temporary.
+    fn owned_iterator_receiver(
+        &self,
+        receiver: &Expr<'tcx>,
+        expected: Ty<'tcx>,
+        output: Ty<'tcx>,
+    ) -> bool {
+        let actual = self.check.expr_ty(receiver);
+        matches!(receiver.kind, E::MethodCall(_, _, [], _))
+            && self.check.type_dependent_def_id(receiver.hir_id)
+                .is_some_and(|id| self.tcx.is_lang_item(id, crate::LangItem::IntoIterIntoIter))
+            && projected_into_iter(self.tcx, actual)
+            && matches!(expected.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if *inner == actual)
+            && matches!(self.check.expr_adjustments(receiver), [borrow]
+                if matches!(borrow.kind, Adjust::Borrow(ty::adjustment::AutoBorrow::Ref(..)))
+                    && borrow.target == expected)
+            && (matches!(output.kind(), ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_))
+                || matches!(output.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String)))
+    }
+
     pub(super) fn lower_operation(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -3625,7 +3647,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let mut lowered: Vec<Option<String>> = vec![None; args.len()];
         let mut copied_elements = HashSet::new();
-        let mut view_binding = None;
+        let mut receiver_binding = None;
         if site_override.is_none()
             && let Some((reader, target)) = self.projected_deref_read(e)
             && reader == tr
@@ -3635,12 +3657,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ok_or("missing deref witness")?;
             let name = self.unique_local(format!("baView{}", e.hir_id.local_id.as_u32()));
             let target = self.ty(target)?;
-            view_binding = Some(format!("let {name}: view {target} = {view}"));
+            receiver_binding = Some(format!("let {name}: view {target} = {view}"));
             projection_implementor = Some(target);
             lowered[0] = Some(name);
         }
         let compound_assign =
-            view_binding.is_none() && tcx.item_name(method).as_str().ends_with("_assign");
+            receiver_binding.is_none() && tcx.item_name(method).as_str().ends_with("_assign");
         let mut byte_buffer_args = Vec::new();
         if compound_assign && args.len() == 2 {
             lowered[1] = Some(self.direct_value(args[1])?);
@@ -3649,7 +3671,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             for (index, arg) in args
                 .iter()
                 .enumerate()
-                .skip(usize::from(view_binding.is_some()))
+                .skip(usize::from(receiver_binding.is_some()))
             {
                 let mut function_arg: &'tcx Expr<'tcx> = *arg;
                 while let E::Use(inner, _) | E::DropTemps(inner) = function_arg.kind {
@@ -3970,6 +3992,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mode = match ty.kind() {
                 _ if shared_input && index == 1 => "",
                 ty::Ref(_, _, hir::Mutability::Mut) if place => "mut ",
+                // Bind the cursor once before evaluating later arguments.
+                ty::Ref(_, _, hir::Mutability::Mut)
+                    if index == 0
+                        && method_has_receiver
+                        && receiver_binding.is_none()
+                        && site_override.is_none()
+                        && !compound_assign
+                        && matches!(e.kind, E::MethodCall(..))
+                        && self.owned_iterator_receiver(arg, ty, sig.output()) =>
+                {
+                    let local = self.unique_local(format!("baCursor{}", arg.hir_id.local_id.as_u32()));
+                    receiver_binding = Some(format!("let {local} = {value}"));
+                    value = local;
+                    "mut "
+                }
                 ty::Ref(_, _, hir::Mutability::Mut) => {
                     return Err("trait operation receiver".into());
                 }
@@ -4663,7 +4700,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 format!("{owner_name}.{name}({})", values.join(", "))
             };
-        if let Some(binding) = view_binding {
+        if let Some(binding) = receiver_binding {
             call = format!("{{ {binding}; {call} }}");
         }
         if let Some((rhs, value)) = compound_rhs {

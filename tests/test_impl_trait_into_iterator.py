@@ -109,13 +109,121 @@ fn main() {
 '''
 
 
+TEMPORARY = r'''
+pub trait Read {
+    fn sample(&mut self, scale: u64) -> u64;
+}
+pub struct Source {
+    start: u64,
+}
+pub struct Cursor {
+    at: u64,
+}
+impl Iterator for Cursor {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        let n = self.at;
+        self.at += 1;
+        Some(n)
+    }
+}
+impl IntoIterator for Source {
+    type Item = u64;
+    type IntoIter = Cursor;
+    fn into_iter(self) -> Cursor {
+        Cursor { at: self.start + 3 }
+    }
+}
+impl Read for Cursor {
+    fn sample(&mut self, scale: u64) -> u64 {
+        self.at += scale;
+        self.at
+    }
+}
+pub fn consume<I: IntoIterator<Item = u64>>(s: I, n: u64) -> u64
+where
+    I::IntoIter: Read,
+{
+    s.into_iter().sample(n)
+}
+pub fn direct(s: Source, n: u64) -> u64 {
+    consume(s, n)
+}
+pub fn indirect(s: Source, n: u64) -> u64 {
+    direct(s, n)
+}
+#[derive(Copy, Clone)]
+pub struct CopySource {
+    start: u64,
+}
+impl IntoIterator for CopySource {
+    type Item = u64;
+    type IntoIter = Cursor;
+    fn into_iter(self) -> Cursor {
+        Cursor { at: self.start + 6 }
+    }
+}
+pub fn concrete(s: CopySource, n: u64) -> u64 {
+    consume(s, n)
+}
+pub fn outer(s: CopySource, n: u64) -> u64 {
+    concrete(s, n)
+}
+pub trait Probe {
+    fn peek(&mut self) -> &'static u64;
+}
+pub fn borrowed<I: IntoIterator<Item = u64>>(s: I) -> &'static u64
+where
+    I::IntoIter: Probe,
+{
+    s.into_iter().peek()
+}
+pub fn indexed<I: Iterator<Item = u64> + Read>(s: &mut [I], n: u64) -> u64 {
+    s[0].sample(n)
+}
+'''
+
+TEMPORARY_ORACLE = r'''
+fn main() {
+    println!("namespace baport");
+    println!("test \"borrow fresh projected cursor\" {{");
+    for (start, n) in [(0u64, 0u64), (11, 42), (u64::MAX - 10, 4)] {
+        let owned = indirect(Source { start }, n);
+        let copied = outer(CopySource { start }, n);
+        for call in ["consume<Cursor, Source>", "direct", "indirect"] {
+            println!("    assert {call}(move Source {{ start: {start}u64 }}, {n}u64) == {owned}u64");
+        }
+        for call in ["consume<Cursor, CopySource>", "consume__CopySource", "concrete", "outer"] {
+            println!("    assert {call}(CopySource {{ start: {start}u64 }}, {n}u64) == {copied}u64");
+        }
+    }
+    println!("}}");
+}
+'''
+
+
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class ImplTraitIntoIterator(unittest.TestCase):
     def test_mixed_opaque_items_share_symbolic_witness(self):
+        generated, todos = self.run_oracle(SOURCE, ORACLE)
+        for name in ("pack_impl", "sum_impl", "pack_generic", "call_bool", "call_byte", "call_generic"):
+            self.assertIsNone(todos[name], name)
+        self.assertEqual(todos["count_mutable"], "borrowed trait operation result")
+        self.assertIn("fn into_iter_next(mut arg0: Self_IntoIter) -> Option<Self_Item>", generated)
+
+    def test_mutable_call_on_owned_projected_cursor(self):
+        generated, todos = self.run_oracle(TEMPORARY, TEMPORARY_ORACLE)
+        body = generated.split("pub fn consume<", 1)[1].split("\n}", 1)[0]
+        self.assertEqual(body.count(".into_iter(move s)"), 1)
+        self.assertIn(".into_iter_sample<I>(mut ", body)
+        for name in ("borrowed", "indexed"):
+            self.assertEqual(todos[name], "trait operation receiver")
+
+    def run_oracle(self, rust, main):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             oracle_source = root / "oracle.rs"
-            oracle_source.write_text(SOURCE + ORACLE)
+            oracle_source.write_text(rust + main)
             oracle_binary = root / "oracle"
             subprocess.run(
                 ["rustc", "+" + TOOLCHAIN, "--edition=2024", oracle_source, "-o", oracle_binary],
@@ -125,20 +233,13 @@ class ImplTraitIntoIterator(unittest.TestCase):
             oracle = subprocess.run([oracle_binary], check=True, capture_output=True, text=True)
 
             source = root / "input.rs"
-            source.write_text(SOURCE)
+            source.write_text(rust)
             port = root / "port"
             translated = subprocess.run([*CLI, source, port], capture_output=True, text=True)
             self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
             report = json.loads((port / "translation.json").read_text())
             todos = {item["name"]: item["todo"] for item in report["functions"]}
-            for name in ("pack_impl", "sum_impl", "pack_generic", "call_bool", "call_byte", "call_generic"):
-                self.assertIsNone(todos[name], name)
-            self.assertEqual(todos["count_mutable"], "borrowed trait operation result")
             generated = (port / "port.blood").read_text()
-            self.assertIn(
-                "fn into_iter_next(mut arg0: Self_IntoIter) -> Option<Self_Item>",
-                generated,
-            )
             with (port / "impl_trait_test.blood").open("w") as output:
                 output.write("namespace baport\n")
                 output.write(oracle.stdout.split("namespace baport\n", 1)[1])
@@ -167,6 +268,7 @@ class ImplTraitIntoIterator(unittest.TestCase):
                 "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0",
                 output,
             )
+            return generated, todos
 
 
 if __name__ == "__main__":

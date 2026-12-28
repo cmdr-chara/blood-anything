@@ -153,6 +153,7 @@ impl BaTrait_std_iter_Iterator<u64> for HintInner {
 impl BaTrait_std_iter_IntoIterator<u64, HintInner> for HintOuter {
     fn into_iter(move arg0: Self) -> HintInner { arg0.inner }
     fn into_iter_intersperse(move arg0: HintInner, move arg1: u64) -> IntersperseWith<HintInner, IntersperseElementSimple<u64>, u64> { assert false }
+    fn into_iter_join(mut arg0: HintInner, sep: str) -> str { assert false }
     fn into_iter_max(move arg0: HintInner) -> Option<u64> { assert false }
     fn into_iter_min(move arg0: HintInner) -> Option<u64> { assert false }
     fn into_iter_next(mut arg0: HintInner) -> Option<u64> { BaTrait_std_iter_Iterator.next(mut arg0) }

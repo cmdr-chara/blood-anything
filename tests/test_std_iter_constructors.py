@@ -120,6 +120,7 @@ impl BaTrait_std_iter_IntoIterator<u64, LeftIt> for LeftIn {
             peek: Option<Option<u64>>.None,
         }
     }
+    fn into_iter_join(mut arg0: LeftIt, sep: str) -> str { assert false }
     fn into_iter_max(move arg0: LeftIt) -> Option<u64> { if arg0.done { Option<u64>.None } else { Option<u64>.Some(arg0.tag) } }
     fn into_iter_min(move arg0: LeftIt) -> Option<u64> { if arg0.done { Option<u64>.None } else { Option<u64>.Some(arg0.tag) } }
     fn into_iter_next(mut arg0: LeftIt) -> Option<u64> { BaTrait_std_iter_Iterator.next(mut arg0) }
@@ -137,6 +138,7 @@ impl BaTrait_std_iter_IntoIterator<u64, RightIt> for RightIn {
             peek: Option<Option<u64>>.None,
         }
     }
+    fn into_iter_join(mut arg0: RightIt, sep: str) -> str { assert false }
     fn into_iter_max(move arg0: RightIt) -> Option<u64> { if arg0.done { Option<u64>.None } else { Option<u64>.Some(arg0.tag) } }
     fn into_iter_min(move arg0: RightIt) -> Option<u64> { if arg0.done { Option<u64>.None } else { Option<u64>.Some(arg0.tag) } }
     fn into_iter_next(mut arg0: RightIt) -> Option<u64> { BaTrait_std_iter_Iterator.next(mut arg0) }

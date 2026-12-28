@@ -202,6 +202,7 @@ impl BaTrait_std_iter_IntoIterator<u64, Nums> for Nums {
     fn into_iter_intersperse(move arg0: Nums, move arg1: u64) -> IntersperseWith<Nums, IntersperseElementSimple<u64>, u64> {
         assert false
     }
+    fn into_iter_join(mut arg0: Nums, sep: str) -> str { assert false }
     fn into_iter_max(move arg0: Nums) -> Option<u64> { .None }
     fn into_iter_min(move arg0: Nums) -> Option<u64> { .None }
     fn into_iter_next(mut arg0: Nums) -> Option<u64> {

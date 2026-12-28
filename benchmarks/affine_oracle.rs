@@ -1257,6 +1257,7 @@ fn main() {
 }
 
 fn into_iter_intersperse_witness(name: &str, item: &str) {
+    println!("    fn into_iter_join(mut arg0: {name}, sep: str) -> str {{ assert false }}");
     println!("    fn into_iter_intersperse(move arg0: {name}, move arg1: {item}) -> IntersperseWith<{name}, IntersperseElementSimple<{item}>, {item}> {{");
     println!("        IntersperseWith<{name}, IntersperseElementSimple<{item}>, {item}> {{ peek: Option<Option<{item}>>.None, iter: Ext_std__iter__Fuse<{name}> {{ iter: Option<{name}>.Some(arg0) }}, element: IntersperseElementSimple<{item}> {{ field0: arg1 }} }}
     }}");

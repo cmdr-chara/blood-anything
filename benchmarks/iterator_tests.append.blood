@@ -351,6 +351,7 @@ impl baport.BaTrait_std_iter_IntoIterator<i32, ScalarProbe> for ScalarProbe {
     }
     fn into_iter_next(mut arg0: ScalarProbe) -> Option<i32> { baport.BaTrait_std_iter_Iterator.next(mut arg0) }
     fn into_iter(move arg0: Self) -> ScalarProbe { arg0 }
+    fn into_iter_join(mut arg0: ScalarProbe, sep: str) -> str { assert false }
     fn into_iter_max(move arg0: ScalarProbe) -> Option<i32> {
         let rest = arg0
         match baport.BaTrait_std_iter_Iterator.next(mut rest) {
@@ -691,6 +692,7 @@ impl baport.BaTrait_std_iter_IntoIterator<i32, RangeProbe> for RangeProbe {
     fn into_iter_next(mut arg0: RangeProbe) -> Option<i32> {
         baport.BaTrait_std_iter_Iterator.next(mut arg0)
     }
+    fn into_iter_join(mut arg0: RangeProbe, sep: str) -> str { assert false }
     fn into_iter_max(move arg0: RangeProbe) -> Option<i32> {
         let rest = arg0
         match baport.BaTrait_std_iter_Iterator.next(mut rest) {
@@ -1773,6 +1775,7 @@ impl baport.BaTrait_std_iter_IntoIterator<i32, UnfusedProbe> for UnfusedProbe {
     fn into_iter_next(mut arg0: UnfusedProbe) -> Option<i32> {
         baport.BaTrait_std_iter_Iterator.next(mut arg0)
     }
+    fn into_iter_join(mut arg0: UnfusedProbe, sep: str) -> str { assert false }
     fn into_iter_max(move arg0: UnfusedProbe) -> Option<i32> {
         let rest = arg0
         match baport.BaTrait_std_iter_Iterator.next(mut rest) {

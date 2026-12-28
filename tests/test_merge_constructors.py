@@ -120,6 +120,7 @@ impl BaTrait_std_iter_IntoIterator<u64, Wheel> for Wheel {
             peek: Option<Option<u64>>.None,
         }
     }
+    fn into_iter_join(mut arg0: Wheel, sep: str) -> str { assert false }
     fn into_iter_max(move arg0: Wheel) -> Option<u64> {
         if arg0.next >= arg0.end { Option<u64>.None } else { Option<u64>.Some(arg0.end - 1u64) }
     }
@@ -141,6 +142,7 @@ impl BaTrait_std_iter_IntoIterator<u64, Wheel> for Start {
             peek: Option<Option<u64>>.None,
         }
     }
+    fn into_iter_join(mut arg0: Wheel, sep: str) -> str { assert false }
     fn into_iter_max(move arg0: Wheel) -> Option<u64> {
         if arg0.next >= arg0.end { Option<u64>.None } else { Option<u64>.Some(arg0.end - 1u64) }
     }
