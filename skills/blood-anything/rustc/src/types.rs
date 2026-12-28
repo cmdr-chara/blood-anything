@@ -3112,6 +3112,12 @@ impl<'tcx> Types<'tcx> {
                 && !wide_int(args.type_at(0)))
     }
 
+    pub fn usize_range_inclusive(&self, ty: Ty<'tcx>) -> bool {
+        matches!(ty.kind(), ty::Adt(def, args)
+            if self.tcx.is_lang_item(def.did(), crate::LangItem::RangeInclusiveStruct)
+                && args.type_at(0) == self.tcx.types.usize)
+    }
+
     pub fn tree_map_parts(&self, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, Ty<'tcx>)> {
         let ty::Adt(def, args) = ty.kind() else {
             return None;

@@ -11282,6 +11282,33 @@ let {pair} = {value}[{at}].clone()
             let adjusted_base = self.check.expr_ty_adjusted(base);
             let view_base = crate::types::shared_slice(self.check.expr_ty(base))
                 || matches!(adjusted_base.peel_refs().kind(), ty::Slice(_));
+            if self
+                .program
+                .types
+                .usize_range_inclusive(self.check.expr_ty(index))
+            {
+                let n = index.hir_id.local_id.as_u32();
+                let range = self.unique_local(format!("baRangeInclusive{n}"));
+                let start = self.unique_local(format!("baRangeInclusiveStart{n}"));
+                let end = self.unique_local(format!("baRangeInclusiveEnd{n}"));
+                // SliceIndex for RangeInclusive checks the inclusive end before
+                // incrementing it. An exhausted iterator yields the empty slice
+                // at that incremented end; otherwise the original start is used.
+                return Ok(block(&[
+                    format!(
+                        "let {range}: {} = {}",
+                        self.ty(self.check.expr_ty(index))?,
+                        self.expr(index)?
+                    ),
+                    format!("assert {range}.end < {source}.len()"),
+                    format!("let {end}: u64 = {range}.end + 1u64"),
+                    format!(
+                        "let {start}: u64 = if {range}.exhausted {{ {end} }} else {{ {range}.start }}"
+                    ),
+                    format!("assert {start} <= {end}"),
+                    format!("{source}[{start}..{end}]"),
+                ]));
+            }
             if view_base && self.program.types.integer_range(self.check.expr_ty(index)) {
                 let n = index.hir_id.local_id.as_u32();
                 let source_name = self.unique_local(format!("baSlice{n}"));

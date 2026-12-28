@@ -18345,7 +18345,34 @@ let {mapped}: {output_text} = {value}
         let (bounds, item) = match args {
             [item] => (None, item),
             [range, item] if name == "replace_range" => {
-                let (start, end, valid) = self.slice_bounds(&recv, range, &mut lines)?;
+                let (start, end, valid) = if self
+                    .program
+                    .types
+                    .usize_range_inclusive(self.check.expr_ty(range))
+                {
+                    // String::replace_range uses RangeBounds, not SliceIndex.
+                    // An exhausted inclusive range is empty at its original
+                    // start; otherwise its inclusive end is checked before
+                    // incrementing, exactly as core::slice::range requires.
+                    let n = range.hir_id.local_id.as_u32();
+                    let held = self.unique_local(format!("baReplaceRange{n}"));
+                    let end = self.unique_local(format!("baReplaceRangeEnd{n}"));
+                    let len = format!("{recv}.len()");
+                    lines.push(format!(
+                        "let {held}: {} = {}",
+                        self.ty(self.check.expr_ty(range))?,
+                        self.expr(range)?
+                    ));
+                    lines.push(format!(
+                        "let {end}: u64 = if {held}.exhausted {{ {held}.start }} else if {held}.end < {len} {{ {held}.end + 1u64 }} else {{ {held}.end }}"
+                    ));
+                    let valid = format!(
+                        "if {held}.exhausted {{ {held}.start <= {len} }} else {{ {held}.end < {len} && {held}.start <= {end} }}"
+                    );
+                    (format!("{held}.start"), end, valid)
+                } else {
+                    self.slice_bounds(&recv, range, &mut lines)?
+                };
                 (Some((start, end, Some(valid))), item)
             }
             [at, item] => {
