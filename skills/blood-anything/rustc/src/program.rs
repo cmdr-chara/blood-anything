@@ -6842,7 +6842,7 @@ impl<'tcx> Program<'tcx> {
                 }
                 continue;
             }
-            if synthesized_iterator_item_row_supported(tcx, operation, implementor_ty) {
+            if synthesized_iterator_item_row_supported(tcx, self, operation, implementor_ty) {
                 continue;
             }
             let key = self.witness_key(operation, imp, implementor_ty);
@@ -6948,6 +6948,21 @@ impl<'tcx> Program<'tcx> {
                             }))
                 };
                 if unsupported {
+                    if std::env::var("BA_DEBUG_WITNESS").is_ok() {
+                        let function = &self.functions[&id];
+                        for &(owner, actual) in &function.concrete_witnesses {
+                            if !self.concrete_local_witness_supported(owner, actual) {
+                                eprintln!("witness-debug {} direct {:?} {:?}", function.name, self.types.tcx.def_path_str(owner), actual);
+                            }
+                        }
+                        if let Some(required) = transitive.get(&id) {
+                            for &(owner, actual) in required {
+                                if !self.concrete_local_witness_supported(owner, actual) {
+                                    eprintln!("witness-debug {} transitive {:?} {:?}", function.name, self.types.tcx.def_path_str(owner), actual);
+                                }
+                            }
+                        }
+                    }
                     self.functions.get_mut(&id).unwrap().todo =
                         Some("concrete trait witness".into());
                     changed = true;
@@ -8540,6 +8555,150 @@ fn iterator_size_hint_trait_default(
 // emission and validation. Restricted to scalar integers, bool and char:
 // float comparisons diverge on NaN through the primitive three-way form,
 // and wide integers are emulated pairs whose primitive ordering is wrong.
+// User-type item comparison rows: the item is pure data (no Drop glue, no
+// interior mutability), so copying operands into the comparison cannot
+// diverge from the borrows Rust performs. Every row resolves the method
+// rustc actually selects on the concrete item type — overrides included —
+// and requires the selected body to be a translated local function. None
+// is incomparable for partial rows; ties and ordering come from the user
+// implementation itself.
+fn item_row_user_instance<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    item_ty: Ty<'tcx>,
+    diagnostic: rustc_span::Symbol,
+    method_name: &str,
+) -> Option<ty::Instance<'tcx>> {
+    let tr = tcx.get_diagnostic_item(diagnostic)?;
+    let method = tcx
+        .associated_items(tr)
+        .in_definition_order()
+        .find(|item| item.name().as_str() == method_name)?;
+    // PartialOrd and PartialEq carry the Rhs parameter fixed to Self;
+    // Ord has no further type parameters. The arity must match the
+    // trait generics exactly.
+    let arity = tcx.generics_of(tr).count();
+    let args = tcx.mk_args_from_iter((0..arity).map(|_| ty::GenericArg::from(item_ty)));
+    ty::Instance::try_resolve(
+        tcx,
+        ty::TypingEnv::fully_monomorphized(),
+        method.def_id,
+        args,
+    )
+    .ok()?
+}
+
+fn item_ty_pure_data<'tcx>(tcx: TyCtxt<'tcx>, item_ty: Ty<'tcx>) -> bool {
+    // Queries in a fully monomorphized environment are only meaningful on
+    // concrete types: residual parameters or aliases would record delayed
+    // bugs, so they stay outside the provable shape.
+    if item_ty.has_non_region_param() || item_ty.has_aliases() {
+        return false;
+    }
+    item_ty.ty_adt_def().is_some()
+        && !item_ty.needs_drop(tcx, ty::TypingEnv::fully_monomorphized())
+        && item_ty.is_freeze(tcx, ty::TypingEnv::fully_monomorphized())
+}
+
+fn item_row_user_supported<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    program: &Program<'tcx>,
+    operation: &Operation<'tcx>,
+    implementor_ty: Ty<'tcx>,
+) -> bool {
+    item_row_user_method(tcx, program, operation, implementor_ty).is_some()
+}
+
+// How a user-type item row dispatches: either a direct call to the
+// resolved comparison method (overrides and the required cmp/eq), or the
+// lt default delegating to partial_cmp with None treated as incomparable,
+// or the ne default negating eq.
+enum ItemRowDispatch<'tcx> {
+    Direct(ty::Instance<'tcx>),
+    PartialCmpLess(ty::Instance<'tcx>),
+    NegatedEq(ty::Instance<'tcx>),
+    CopyRow,
+}
+
+fn item_row_user_method<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    program: &Program<'tcx>,
+    operation: &Operation<'tcx>,
+    implementor_ty: Ty<'tcx>,
+) -> Option<ItemRowDispatch<'tcx>> {
+    if !tcx.is_lang_item(operation.owner, crate::LangItem::Iterator) {
+        return None;
+    }
+    let item = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)?;
+    let item_ty = implemented_type(tcx, implementor_ty, item)?;
+    if !item_ty_pure_data(tcx, item_ty) {
+        return None;
+    }
+    let translated = |instance: ty::Instance<'tcx>| {
+        let selected = instance.def_id();
+        selected.is_local()
+            && program.functions.iter().any(|(key, f)| {
+                key.id == selected && key.args.is_none() && f.todo.is_none()
+            })
+    };
+    match operation.name.as_str() {
+        // Pure data copies transparently: the clone row is the identity.
+        "item_clone" => Some(ItemRowDispatch::CopyRow),
+        "item_lt" => {
+            let lt = item_row_user_instance(tcx, item_ty, rustc_span::sym::PartialOrd, "lt")?;
+            let tr = tcx.get_diagnostic_item(rustc_span::sym::PartialOrd)?;
+            let lt_default = tcx
+                .associated_items(tr)
+                .in_definition_order()
+                .find(|item| item.name().as_str() == "lt")?
+                .def_id;
+            if lt.def_id() == lt_default {
+                // The default delegates to partial_cmp: resolve it and
+                // require a translated local body.
+                let cmp = item_row_user_instance(tcx, item_ty, rustc_span::sym::PartialOrd, "partial_cmp")?;
+                if !translated(cmp) {
+                    return None;
+                }
+                Some(ItemRowDispatch::PartialCmpLess(cmp))
+            } else {
+                if !translated(lt) {
+                    return None;
+                }
+                Some(ItemRowDispatch::Direct(lt))
+            }
+        }
+        "item_cmp" => {
+            let cmp = item_row_user_instance(tcx, item_ty, rustc_span::sym::Ord, "cmp")?;
+            if !translated(cmp) {
+                return None;
+            }
+            Some(ItemRowDispatch::Direct(cmp))
+        }
+        "item_eq" | "item_ne" => {
+            let row_method = if operation.name.as_str() == "item_eq" { "eq" } else { "ne" };
+            let resolved = item_row_user_instance(tcx, item_ty, rustc_span::sym::PartialEq, row_method)?;
+            let tr = tcx.get_diagnostic_item(rustc_span::sym::PartialEq)?;
+            let default = tcx
+                .associated_items(tr)
+                .in_definition_order()
+                .find(|item| item.name().as_str() == row_method)?
+                .def_id;
+            if resolved.def_id() == default && row_method == "ne" {
+                let eq = item_row_user_instance(tcx, item_ty, rustc_span::sym::PartialEq, "eq")?;
+                if !translated(eq) {
+                    return None;
+                }
+                Some(ItemRowDispatch::NegatedEq(eq))
+            } else {
+                if !translated(resolved) {
+                    return None;
+                }
+                Some(ItemRowDispatch::Direct(resolved))
+            }
+        }
+        _ => None,
+    }
+}
+
 fn item_row_applicable<'tcx>(
     tcx: TyCtxt<'tcx>,
     operation: &Operation<'tcx>,
@@ -8568,14 +8727,17 @@ fn item_row_applicable<'tcx>(
 // without building the method text.
 fn synthesized_iterator_item_row_supported<'tcx>(
     tcx: TyCtxt<'tcx>,
+    program: &Program<'tcx>,
     operation: &Operation<'tcx>,
     implementor_ty: Ty<'tcx>,
 ) -> bool {
     item_row_applicable(tcx, operation, implementor_ty)
+        || item_row_user_method(tcx, program, operation, implementor_ty).is_some()
 }
 
 fn synthesized_iterator_item_row<'tcx>(
     tcx: TyCtxt<'tcx>,
+    program: &Program<'tcx>,
     operation: &Operation<'tcx>,
     implementor_ty: Ty<'tcx>,
     associated: &[DefId],
@@ -8584,16 +8746,55 @@ fn synthesized_iterator_item_row<'tcx>(
     if !tcx.is_lang_item(operation.owner, crate::LangItem::Iterator) {
         return None;
     }
-    if !item_row_applicable(tcx, operation, implementor_ty) {
+    if !item_row_applicable(tcx, operation, implementor_ty)
+        && item_row_user_method(tcx, program, operation, implementor_ty).is_none()
+    {
         return None;
     }
     let item = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)?;
     let item_index = associated.iter().position(|&assoc| assoc == item)?;
     let item_ty = implemented_type(tcx, implementor_ty, item)?;
-    if !item_ty.is_primitive() {
-        return None;
-    }
     let item_blood = arguments.get(item_index)?.clone();
+    if !item_ty.is_primitive() {
+        let dispatch = item_row_user_method(tcx, program, operation, implementor_ty)?;
+        let blood_name = |instance: ty::Instance<'tcx>| {
+            program.functions.iter().find(|(key, f)| {
+                key.id == instance.def_id() && key.args.is_none() && f.todo.is_none()
+            }).map(|(_, f)| f.name.clone())
+        };
+        let body = match dispatch {
+            ItemRowDispatch::CopyRow => format!(
+                "fn item_clone(arg0: {item_blood}) -> {item_blood} {{ arg0 }}"
+            ),
+            ItemRowDispatch::Direct(instance) => {
+                let name = blood_name(instance)?;
+                let row = operation.name.as_str();
+                format!("fn {row}(arg0: {item_blood}, arg1: {item_blood}) -> bool {{ {name}(arg0, arg1) }}")
+            }
+            ItemRowDispatch::PartialCmpLess(instance) => {
+                let name = blood_name(instance)?;
+                format!(
+                    "fn item_lt(arg0: {item_blood}, arg1: {item_blood}) -> bool {{ match {name}(arg0, arg1) {{ .Some(.Less) => true, _ => false }} }}"
+                )
+            }
+            ItemRowDispatch::NegatedEq(instance) => {
+                let name = blood_name(instance)?;
+                format!(
+                    "fn item_ne(arg0: {item_blood}, arg1: {item_blood}) -> bool {{ !({name}(arg0, arg1)) }}"
+                )
+            }
+        };
+        // item_cmp returns an Ordering, not a bool: fix the Direct shape.
+        if operation.name.as_str() == "item_cmp"
+            && let ItemRowDispatch::Direct(instance) = dispatch
+        {
+            let name = blood_name(instance)?;
+            return Some(format!(
+                "fn item_cmp(arg0: {item_blood}, arg1: {item_blood}) -> Ext_std__cmp__Ordering {{ {name}(arg0, arg1) }}"
+            ));
+        }
+        return Some(body);
+    }
     let body = match operation.name.as_str() {
         "item_clone" => format!(
             "fn item_clone(arg0: {item_blood}) -> {item_blood} {{ arg0 }}"
@@ -8730,13 +8931,32 @@ fn iterator_collect_row<'tcx>(tcx: TyCtxt<'tcx>, operation: &Operation<'tcx>) ->
     }
     // The row identity is the Rust method fixed at the use site: collect is
     // only witness-shaped when its target type parameter is a Vec, and the
-    // supporting from_iter row carries the same Vec target. Both forms are
-    // reached exclusively through Vec collection lowering.
-    let vec_target = operation.method_types.iter().any(|(_, ty)| {
+    // supporting from_iter row carries the same Vec target. For from_iter
+    // the Vec is the Self type of the FromIterator projection — the method
+    // type parameters only carry the iterator type — so both positions must
+    // be inspected. The method identity is verified against the standard
+    // traits, not the bare name.
+    let is_vec = |ty: Ty<'tcx>| {
         ty.ty_adt_def()
             .is_some_and(|def| tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
-    });
-    matches!(tcx.item_name(operation.method).as_str(), "collect" | "from_iter") && vec_target
+    };
+    let vec_target = operation.method_types.iter().any(|(_, ty)| is_vec(*ty))
+        || operation.projection.is_some_and(|(_, site)| {
+            site.type_at(0).ty_adt_def().is_some_and(|def| {
+                tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+            })
+        });
+    let method_name = tcx.item_name(operation.method).as_str().to_string();
+    let standard_trait = match method_name.as_str() {
+        "collect" => tcx.trait_of_assoc(operation.method).is_some_and(|tr| {
+            tcx.is_lang_item(tr, crate::LangItem::Iterator)
+        }),
+        "from_iter" => tcx.trait_of_assoc(operation.method).is_some_and(|tr| {
+            tcx.is_diagnostic_item(rustc_span::sym::FromIterator, tr)
+        }),
+        _ => false,
+    };
+    matches!(method_name.as_str(), "collect" | "from_iter") && standard_trait && vec_target
 }
 
 fn size_hint_def_id(tcx: TyCtxt<'_>, owner: DefId) -> Option<DefId> {
@@ -12135,6 +12355,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 }
                 if let Some(method) = synthesized_iterator_item_row(
                     tcx,
+                    &program,
                     operation,
                     implementor_ty,
                     &associated,
