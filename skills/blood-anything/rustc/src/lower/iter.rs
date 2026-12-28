@@ -6055,6 +6055,13 @@ impl<'tcx> Lower<'_, 'tcx> {
     // update it performs is visible to the next pull either way. The closure
     // is resolved statically from the scan type, so no environment needs to
     // be stored in the representation.
+    // A pull of a scan state machine. core's Scan::next is exactly
+    // `let a = self.iter.next()?; (self.f)(&mut self.state, a)`: the closure
+    // is never invoked when the source is exhausted, its result is yielded
+    // verbatim even when None (the machine is not fused), and the state
+    // update it performs is visible to the next pull either way. The closure
+    // is resolved statically from the scan type, so no environment needs to
+    // be stored in the representation.
     fn scan_terminal(
         &mut self,
         recv: &'tcx Expr<'tcx>,
@@ -6081,7 +6088,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some((source_ty, state_ty)) = self.program.types.scan_parts(recv_ty) else {
             return Ok(None);
         };
-        if !self.program.types.is_copy(state_ty) {
+        // The erased machine copies the state field bitwise on every move,
+        // so the state must be plain owned data: shared references are Copy
+        // in Rust, yet copying one would alias memory the machine does not
+        // own, and mutable references are observable through the original.
+        if !self.program.types.is_copy(state_ty) || self.program.types.borrowed(state_ty) {
             return Ok(None);
         }
         let ty::Adt(_, scan_args) = recv_ty.kind() else {
@@ -6110,6 +6121,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let E::Closure(closure) = closure_expr.kind else {
             return Ok(None);
         };
+        let _ = closure;
         if self.program.types.slice_iter_element(source_ty).is_none() {
             return Ok(None);
         }
@@ -6135,10 +6147,6 @@ impl<'tcx> Lower<'_, 'tcx> {
     {start} += 1
     Option<{item}>.Some({value}) }}"
         ));
-        // The closure runs only inside the Some arm, never on exhaustion.
-        // Its state parameter is the scan tuple's owned state field, so the
-        // writeback through reference erasure updates the machine exactly,
-        // including pulls whose result is None.
         // The yield type is the closure's Option payload, never the source
         // element: scan maps through the state machine.
         let closure_parts = scan_args.type_at(2);
@@ -6159,15 +6167,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         let yield_item = self.ty(yield_ty)?;
         let output = self.unique_local(format!("baScanOut{n}"));
         let state_place = format!("{place}.1");
-        let mut setup = Vec::new();
         // The closure is typechecked inside its own body owner, which is the
         // scan constructor's body, never the consumer's. Lower it with that
-        // owner's results; the swap is scoped to this one inline.
-        let closure_root = self
-            .tcx
-            .typeck_root_def_id(closure_did)
-            .expect_local();
-        if closure_root != self.id.expect_local() {
+        // owner's results; the original results are restored on every path,
+        // including a failed inline.
+        let closure_root = self.tcx.typeck_root_def_id(closure_did).expect_local();
+        let names = [state_place.as_str(), value.as_str()];
+        let mut setup = Vec::new();
+        let lowered = if closure_root == self.id.expect_local() {
+            self.closure(closure_expr, &names, &mut setup)
+        } else {
             let saved = std::mem::replace(
                 &mut self.check,
                 Checked {
@@ -6176,38 +6185,23 @@ impl<'tcx> Lower<'_, 'tcx> {
                     args: None,
                 },
             );
-            let lowered = self.closure(
-                closure_expr,
-                &[&state_place.clone(), &value.clone()],
-                &mut setup,
-            );
+            let lowered = self.closure(closure_expr, &names, &mut setup);
             self.check = saved;
-            let inlined = lowered;
-            let Ok(inlined) = inlined else {
-                return Err(inlined.err().unwrap_or_else(|| "scan closure".into()));
-            };
-            for line in setup {
-                lines.push(line);
-            }
-            lines.push(format!(
-                "let {output}: Option<{yield_item}> = match {pulled} {{ .Some({value}) => {inlined}, .None => Option<{yield_item}>.None }}"
-            ));
-            lines.push(output);
-            return Ok(Some(block(&lines)));
-        }
-        let inlined = self.closure(
-            closure_expr,
-            &[&state_place.clone(), &value.clone()],
-            &mut setup,
-        );
-        let Ok(inlined) = inlined else {
-            return Err(inlined.err().unwrap_or_else(|| "scan closure".into()));
+            lowered
         };
+        let inlined = lowered.map_err(|e| if e.is_empty() { "scan closure".into() } else { e })?;
+        // The closure runs only inside the Some arm, never on exhaustion:
+        // every setup line and the inlined body stay inside the match arm so
+        // an exhausted source performs no closure work at all. The state
+        // parameter is the scan tuple's owned state field, so the writeback
+        // through reference erasure updates the machine exactly, including
+        // pulls whose result is None.
+        let mut arm = String::new();
         for line in setup {
-            lines.push(line);
+            arm.push_str(&format!(" {line}"));
         }
         lines.push(format!(
-            "let {output}: Option<{yield_item}> = match {pulled} {{ .Some({value}) => {inlined}, .None => Option<{yield_item}>.None }}"
+            "let {output}: Option<{yield_item}> = match {pulled} {{ .Some({value}) => {{{arm} {inlined} }}, .None => Option<{yield_item}>.None }}"
         ));
         lines.push(output);
         Ok(Some(block(&lines)))
