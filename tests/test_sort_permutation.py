@@ -21,6 +21,108 @@ class SortPermutationTest(unittest.TestCase):
         subprocess.run(["blood", "check"], cwd=port, check=True)
         return port, json.loads((port / "translation.json").read_text())
 
+    def test_ordered_iterator_items(self):
+        source = """
+pub fn stable<I: Iterator>(it: I) -> std::vec::IntoIter<I::Item> where I::Item: Ord {
+    let mut values = Vec::from_iter(it);
+    values.sort();
+    values.into_iter()
+}
+pub fn unstable<I: Iterator>(it: I) -> std::vec::IntoIter<I::Item> where I::Item: Ord {
+    let mut values = Vec::from_iter(it);
+    values.sort_unstable();
+    values.into_iter()
+}
+#[derive(Clone, Copy)]
+pub struct Feed { pub at: u32, pub end: u32 }
+impl Iterator for Feed {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.at >= self.end { return None; }
+        self.at += 1;
+        Some(((self.at * 13) % 9) as i32 - 5)
+    }
+}
+pub fn direct(it: Feed) -> std::vec::IntoIter<i32> { stable(it) }
+pub fn indirect(it: Feed) -> std::vec::IntoIter<i32> { direct(it) }
+pub fn fast(it: Feed) -> std::vec::IntoIter<i32> { unstable(it) }
+pub fn fast_outer(it: Feed) -> std::vec::IntoIter<i32> { fast(it) }
+pub struct Owned { pub feed: Feed }
+impl Iterator for Owned {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> { self.feed.next() }
+}
+pub fn once(it: Owned) -> std::vec::IntoIter<i32> { stable(it) }
+pub fn outer(it: Owned) -> std::vec::IntoIter<i32> { once(it) }
+pub struct Poison { pub at: u32 }
+impl Iterator for Poison {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        self.at += 1;
+        if self.at <= 4 { Some(1) } else { None }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) { panic!("observable hint") }
+}
+pub fn relay<I: Iterator>(it: I) -> std::vec::IntoIter<I::Item> where I::Item: Ord { stable(it) }
+pub fn poison(it: Poison) -> std::vec::IntoIter<i32> { relay(it) }
+pub fn indirect_poison(it: Poison) -> std::vec::IntoIter<i32> { poison(it) }
+pub fn reborrow<I: Iterator<Item=i32>>(it: &mut I) -> std::vec::IntoIter<i32> { stable(it) }
+pub fn wrapped<I: Iterator<Item=i32>>(it: I) -> std::vec::IntoIter<i32> { stable(it.fuse()) }
+pub fn indexed<I: Iterator>(it: I) -> std::vec::IntoIter<(usize, I::Item)>
+where I::Item: Ord { stable(it.enumerate()) }
+"""
+        port, report = self.translate(source)
+        blocked = {f["name"]: f["todo"] for f in report["functions"]}
+        for name in ["poison", "reborrow", "wrapped"]:
+            self.assertEqual(blocked[name], "concrete trait witness")
+        self.assertIn("poison", blocked["indirect_poison"])
+        self.assertTrue(blocked["indexed"])
+        for name in ["stable", "unstable", "direct", "indirect", "fast", "fast_outer", "relay", "once", "outer"]:
+            self.assertIsNone(blocked[name], name)
+        self.assertEqual(
+            {f["name"] for f in report["instances"] if f["todo"] is None},
+            {"stable__Feed", "unstable__Feed"},
+        )
+        oracle = port.parent / "reference.rs"
+        oracle.write_text(source + r'''
+fn main() {
+    assert!(std::panic::catch_unwind(|| indirect_poison(Poison { at: 0 })).is_err());
+    for at in [0, 1, 5, 20] {
+        for end in [0, 1, 2, 9, 17, 32, 65] {
+            let it = Feed { at, end };
+            let expected = indirect(it).collect::<Vec<_>>();
+            assert_eq!(fast_outer(it).collect::<Vec<_>>(), expected);
+            assert_eq!(outer(Owned { feed: it }).collect::<Vec<_>>(), expected);
+            println!("test \"remaining items {at} {end}\" {{");
+            println!("    let want: Vec<i32> = {expected:?}");
+            println!("    let input = Feed {{ at: {at}, end: {end} }}");
+            for f in ["stable", "unstable", "relay"] {
+                println!("    assert {f}<i32, Feed>(move Feed {{ at: {at}, end: {end} }}) == want");
+            }
+            for f in ["stable__Feed", "unstable__Feed", "direct", "indirect", "fast", "fast_outer"] {
+                println!("    assert {f}(input) == want");
+            }
+            for f in ["stable<i32, Owned>", "unstable<i32, Owned>", "once", "outer"] {
+                println!("    assert {f}(move Owned {{ feed: input }}) == want");
+            }
+            println!("}}");
+        }
+    }
+}
+''')
+        exe = port.parent / "reference"
+        subprocess.run(["rustc", "--edition=2021", oracle, "-o", exe], check=True)
+        reference = subprocess.run([exe], check=True, capture_output=True, text=True)
+        self.assertIn("observable hint", reference.stderr)
+        (port / "iterator_test.blood").write_text("namespace baport\n" + reference.stdout)
+        subprocess.run(["blood", "check", "--db", port.parent / "check"], cwd=port, check=True)
+        native = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", port.parent / "native"],
+            cwd=port, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
+            text=True, stderr=subprocess.STDOUT,
+        )
+        self.assertIn("listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0", native)
+
     def test_generic_order_and_mutable_ranges(self):
         port, report = self.translate("""
 pub fn stable<T: Ord>(a: &mut [T]) { a.sort(); }

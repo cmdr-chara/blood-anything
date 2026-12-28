@@ -6613,17 +6613,50 @@ impl<'tcx> Lower<'_, 'tcx> {
         if tcx.is_intrinsic(id, sym::discriminant_value) && args.len() == 1 {
             return self.enum_discriminant(&args[0]);
         }
-        if args.len() == 1
-            && tcx.item_name(id).as_str() == "from_iter"
-            && tcx.trait_of_assoc(id).is_some_and(|tr| {
-                matches!(
-                    tcx.def_path_str(tr).as_str(),
-                    "core::iter::traits::collect::FromIterator" | "core::iter::FromIterator" | "std::iter::FromIterator"
-                )
-            })
-            && self.program.types.tree_map(self.check.expr_ty(e))
-        {
-            return self.ordered_map_consume(e, None, &args[0]);
+        if args.len() == 1 && crate::program::from_iterator_method(tcx, id) {
+            let output = self.check.expr_ty(e);
+            if self.program.types.tree_map(output) {
+                return self.ordered_map_consume(e, None, &args[0]);
+            }
+            if let Some(iterator) = crate::program::vec_from_iterator(
+                tcx, self.id, self.check.raw.expr_ty(&args[0]), self.check.raw.expr_ty(e),
+            ) {
+                // The blanket IntoIterator impl returns I itself. Vec may query
+                // size_hint repeatedly while growing, so require its inert default.
+                let hint = tcx.associated_items(iterator).in_definition_order()
+                    .find(|item| item.name().as_str() == "size_hint")
+                    .ok_or("Iterator::size_hint")?;
+                let actual = self.check.expr_ty(&args[0]);
+                if let ty::Param(p) = actual.kind() {
+                    self.default_reductions.insert((hint.def_id, p.index));
+                } else {
+                    let env = ty::TypingEnv::post_analysis(tcx, self.id);
+                    if actual.has_non_region_param()
+                        || super::traits::iterator_method_overridden(tcx, env, hint.def_id, actual)
+                    {
+                        return Err("unproven FromIterator size hint".into());
+                    }
+                    self.concrete_witnesses.push((iterator, actual));
+                }
+                let next = tcx.lang_items().get(LangItem::IteratorNext).ok_or("Iterator::next")?;
+                let witness = self.iterator_next_witness(iterator, next);
+                let cursor = self.unique_local("baFromIter".into());
+                let values = self.unique_local("baCollected".into());
+                let item = self.unique_local("baElement".into());
+                let source = self.expr(&args[0])?;
+                let transfer = if self.program.types.is_copy(actual) { "" } else { "move " };
+                let ty = self.ty(output)?;
+                return Ok(block(&[
+                    format!("let {cursor} = {transfer}{source}"),
+                    format!("let {values}: {ty} = []"),
+                    Self::opaque_loop(
+                        &format!("move {witness}.next(mut {cursor})"),
+                        &item,
+                        &[format!("{values}.push(move {item})")],
+                    ),
+                    format!("move {values}"),
+                ]));
+            }
         }
         // A direct import is identified by its linker symbol, C calling
         // convention and entire signature. A local Rust function with the
@@ -17294,7 +17327,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 _ => None,
             }
         {
-            let sort = if !wide_int(elem)
+            let sort = if let ty::Alias(_, alias) = elem.kind()
+                && let ty::AliasTyKind::Projection { def_id } = alias.kind
+                && tcx.is_diagnostic_item(sym::IteratorItem, def_id)
+                && let Some(ord) = tcx.get_diagnostic_item(sym::Ord)
+                && self.trait_bound_proven(ord, elem)
+            {
+                self.method_witnesses.push((sym::Ord, tcx.mk_args(&[elem.into()])));
+                "sort()".to_string()
+            } else if !wide_int(elem)
                 && (self.blood_ordered(elem) || elem.peel_refs().is_str())
             {
                 "sort()".to_string()

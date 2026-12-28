@@ -1692,8 +1692,9 @@ pub fn itertools() {
     println!("        if arg0.at >= 2 {{ Option<u32>.None }} else {{ let i = arg0.at\n        arg0.at += 1\n        Option<u32>.Some(arg0.values[i]) }}");
     println!("    }}");
     println!("    fn into_iter_rev(move arg0: PairIter) -> Ext_std__iter__Rev<PairIter> {{ Ext_std__iter__Rev<PairIter> {{ iter: arg0 }} }}");
-    println!("{}", "    fn into_iter_sorted(move arg0: PairIter) -> Vec<u32> { if arg0.at >= 2 { [] } else if arg0.at == 1 { [arg0.values[1]] } else if arg0.values[0] <= arg0.values[1] { [arg0.values[0], arg0.values[1]] } else { [arg0.values[1], arg0.values[0]] } }");
-    println!("{}", "    fn into_iter_sorted_unstable(move arg0: PairIter) -> Vec<u32> { if arg0.at >= 2 { [] } else if arg0.at == 1 { [arg0.values[1]] } else if arg0.values[0] <= arg0.values[1] { [arg0.values[0], arg0.values[1]] } else { [arg0.values[1], arg0.values[0]] } }");
+    for method in ["sorted", "sorted_unstable"] {
+        println!("    fn into_iter_{method}(move arg0: PairIter) -> Vec<u32> {{ {method}_2<u32, PairIter>(move arg0) }}");
+    }
     println!("}}");
     println!("impl BaTrait_std_iter_Iterator<u32> for PairIter {{");
     println!("    fn item_eq(a: u32, b: u32) -> bool {{ a == b }}");
@@ -1737,6 +1738,21 @@ pub fn itertools() {
             let expected = itertools::join(source, sep);
             println!("    let src{at}_{index} = PairIter {{ values: [0u32, 4294967295u32], at: {at} }}");
             println!("    assert join<u32, PairIter, PairIter>(move src{at}_{index}, {sep:?}) == {expected:?}");
+        }
+    }
+    println!("}}");
+    println!("test \"sorting consumes the remaining iterator\" {{");
+    for (case, values) in [[u32::MAX, 0], [7, 7], [2, 13]].into_iter().enumerate() {
+        for at in 0..=2 {
+            let source = PairIter { values, at };
+            let expected = source.clone().sorted().collect_vec();
+            assert_eq!(expected, source.sorted_unstable().collect_vec());
+            println!("    let expected{case}_{at}: Vec<u32> = {expected:?}");
+            for method in ["sorted", "sorted_unstable"] {
+                let input = format!("PairIter {{ values: {values:?}, at: {at} }}");
+                println!("    assert {method}_2<u32, PairIter>(move {input}) == expected{case}_{at}");
+                println!("    assert {method}<u32, PairIter, PairIter>(move {input}) == expected{case}_{at}");
+            }
         }
     }
     println!("}}");

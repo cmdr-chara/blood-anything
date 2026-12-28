@@ -1234,6 +1234,27 @@ pub(crate) fn integer_from_bound<'tcx>(
     (bounds.next()? == source && bounds.all(|other| other == source)).then_some(tr)
 }
 
+pub(crate) fn from_iterator_method(tcx: TyCtxt<'_>, method: DefId) -> bool {
+    tcx.item_name(method).as_str() == "from_iter"
+        && tcx.trait_of_assoc(method)
+            .is_some_and(|tr| tcx.is_diagnostic_item(rustc_span::sym::FromIterator, tr))
+}
+
+// For I: Iterator the blanket IntoIterator implementation is the identity.
+// The use scan and lowering must choose the same cursor and witness.
+pub(crate) fn vec_from_iterator<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner: DefId,
+    input: Ty<'tcx>,
+    output: Ty<'tcx>,
+) -> Option<DefId> {
+    let iterator = tcx.lang_items().iterator_trait()?;
+    (matches!(input.kind(), ty::Param(_))
+        && tcx.is_diagnostic_item(rustc_span::sym::Vec, output.ty_adt_def()?.did())
+        && Function::implied_trait(tcx, owner, iterator, input))
+        .then_some(iterator)
+}
+
 pub(crate) fn repeated_vec_element<'tcx>(
     tcx: TyCtxt<'tcx>,
     method: DefId,
@@ -1966,18 +1987,15 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     // an IntoIterator. Even when rustc resolves a concrete
                     // external implementation, lowering that consumption needs
                     // the input iterator witness and its associated state.
-                    if self.tcx.item_name(method).as_str() == "from_iter"
-                        && self.tcx.trait_of_assoc(method).is_some_and(|tr| {
-                            matches!(
-                                self.tcx.def_path_str(tr).as_str(),
-                                "core::iter::traits::collect::FromIterator" | "core::iter::FromIterator" | "std::iter::FromIterator"
-                            )
-                        })
+                    if from_iterator_method(self.tcx, method)
                         && let [input] = call_args
                         && let ty::Param(param) = self.check.expr_ty(input).kind()
                         && let Some(into_iter) = self.tcx.get_diagnostic_item(rustc_span::sym::IntoIterator)
                     {
-                        self.uses.insert((into_iter, param.index));
+                        let owner = vec_from_iterator(
+                            self.tcx, self.owner, self.check.expr_ty(input), self.check.expr_ty(expr),
+                        ).unwrap_or(into_iter);
+                        self.uses.insert((owner, param.index));
                     }
                     if self.tcx.crate_name(method.krate).as_str() == "core"
                         && self
@@ -8923,9 +8941,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 let instantiated = ty::EarlyBinder::bind(tcx, requirement)
                     .instantiate(tcx, args)
                     .skip_normalization();
-                // The integer witness is selected on the actual Item, not
+                // The scalar witness is selected on the actual Item, not
                 // the syntactic <ConcreteCursor as Iterator>::Item alias.
-                let instantiated = if matches!(kind, Witness::Method(name) if name.as_str() == "BaDisplayText") {
+                let instantiated = if matches!(kind, Witness::Method(name) if matches!(name.as_str(), "BaDisplayText" | "Ord")) {
                     tcx.try_normalize_erasing_regions(
                         ty::TypingEnv::post_analysis(tcx, caller.id),
                         ty::Unnormalized::new_wip(instantiated),
@@ -9059,7 +9077,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             // A concrete self type needs no propagation: the witness is
             // resolved against the concrete implementations of the program.
             if !self_ty.has_non_region_param() {
-                if matches!(kind, Witness::Method(name) if name.as_str() == "BaDisplayText")
+                if matches!(kind, Witness::Method(name) if matches!(name.as_str(), "BaDisplayText" | "Ord"))
                     && (self_ty.is_bool() || (self_ty.is_integral() && !crate::types::wide_int(self_ty)))
                 {
                     continue;
@@ -9703,8 +9721,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             else {
                 continue;
             };
+            // A composite cursor such as Fuse<I> cannot forward this
+            // obligation as if its size_hint were the default on I.
+            let size_hint = tcx.def_kind(owner) == DefKind::AssocFn
+                && tcx.item_name(owner).as_str() == "size_hint";
             if !actual.has_non_region_param()
-                || (tcx.is_lang_item(owner, crate::LangItem::FusedIterator)
+                || ((tcx.is_lang_item(owner, crate::LangItem::FusedIterator) || size_hint)
                     && !matches!(actual.kind(), ty::Param(_)))
             {
                 transitive_witnesses
