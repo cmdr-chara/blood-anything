@@ -322,6 +322,24 @@ pub fn optional(n: u32) -> u32 {
     for x in xs { acc = acc.wrapping_mul(31).wrapping_add(x); }
     acc
 }
+pub fn prefix(n: u32) -> u32 {
+    let data = [1u8, 1, 0, 1, 1];
+    let mut calls = 0;
+    let size = data.iter().take_while(|&&v| {
+        calls += 1;
+        assert!(calls <= 3);
+        v == 1
+    }).skip((n % 3) as usize).take((n % 5) as usize).count();
+    calls * 10 + size as u32
+}
+pub fn interior(data: &[std::cell::Cell<u8>]) -> usize {
+    data.iter().take_while(|v| { v.set(0); true }).count()
+}
+pub fn remaining(data: &[u8]) -> usize {
+    let mut it = data.iter();
+    it.by_ref().take_while(|&&v| v == 1).count();
+    it.len()
+}
 pub fn offsets(n: u32) -> u32 {
     let mut acc = n;
     for (i, c) in "aé中𐍈z".char_indices() {
@@ -340,10 +358,12 @@ pub fn offsets(n: u32) -> u32 {
             report = json.loads((port / "translation.json").read_text())
             self.assertCountEqual(
                 report["verified_symbols"],
-                ["wrapped", "chunks", "repeated", "repeated_infinite", "repeated_infinite_literal", "repeated_infinite_owned", "repeated_n_owned", "custom_repeat_take", "optional", "offsets"],
+                ["wrapped", "chunks", "repeated", "repeated_infinite", "repeated_infinite_literal", "repeated_infinite_owned", "repeated_n_owned", "custom_repeat_take", "optional", "prefix", "offsets"],
             )
-            self.assertEqual(report["verified_samples"], 400)
+            self.assertEqual(report["verified_samples"], 440)
             functions = {item["name"]: item for item in report["functions"]}
+            self.assertEqual(functions["interior"]["todo"], "take_while item")
+            self.assertIn("borrowed slice cursor", functions["remaining"]["todo"])
             for name in ["repeated_infinite_wide", "repeated_infinite_odd_clone", "repeated_infinite_drop", "repeated_infinite_cell"]:
                 self.assertTrue(functions[name]["todo"], name)
 

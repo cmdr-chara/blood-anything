@@ -3837,6 +3837,24 @@ impl<'tcx> Lower<'_, 'tcx> {
                             self.iterator_callback(f, &[item], setup)?
                         ));
                     }
+                    ("take_while", [f]) => {
+                        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                        let element = recv_item(self.tcx, env, self.check.expr_ty(recv))
+                            .ok_or("take_while item")?;
+                        if self.has_interior_borrow(element)
+                            || self.type_contains_drop(element)
+                            || !self.tcx.type_is_copy_modulo_regions(env, element)
+                        {
+                            return Err("take_while item".into());
+                        }
+                        // Downstream skip/take cannot bypass the predicate. The
+                        // first rejected item ends the whole consuming loop.
+                        self.seal_positions(&source, steps);
+                        steps.push(format!(
+                            "if !({}) {{ break }}",
+                            self.iterator_callback(f, &[item], setup)?
+                        ));
+                    }
                     ("scan", [init, f]) => {
                         self.seal_positions(&source, steps);
                         let E::Closure(closure) = f.kind else {
