@@ -7109,7 +7109,7 @@ impl<'tcx> Program<'tcx> {
                         && pattern_args.iter().zip(actual_args.iter()).all(|(p, a)| {
                             match (p.as_type(), a.as_type()) {
                                 (Some(p), Some(a)) => unify(p, a, bindings),
-                                (None, None) => true,
+                                (None, None) => p == a,
                                 _ => false,
                             }
                         })
@@ -7152,6 +7152,20 @@ impl<'tcx> Program<'tcx> {
             }
         }
         let impl_args = tcx.mk_args(&impl_args_vec);
+        // The binding is exact only when the impl self type rebuilt with it
+        // is the actual implementor: constant arguments and every non-type
+        // position the structural unification cannot see must compare here.
+        let reconstructed = ty::EarlyBinder::bind(tcx, self_ty)
+            .instantiate(tcx, impl_args)
+            .skip_normalization();
+        let env = ty::TypingEnv::fully_monomorphized();
+        let normalized = tcx
+            .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(reconstructed))
+            .unwrap_or(reconstructed);
+        let actual_erased = tcx.erase_and_anonymize_regions(actual);
+        if tcx.erase_and_anonymize_regions(normalized) != actual_erased {
+            return None;
+        }
         let implementors = tcx.impl_item_implementor_ids(imp);
         let &method = implementors.get(&operation.method)?;
         let parent_count = tcx.generics_of(method).parent_count;
