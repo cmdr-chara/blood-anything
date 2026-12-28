@@ -16606,6 +16606,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if let E::Index(base, index, _) = source_expr.kind
                     && self.range_full(index)
                 {
+                    if !self.builtin_full_slice_index(base, index) {
+                        return Err("copy_from_slice overloaded source".into());
+                    }
                     source_expr = base;
                 }
                 let suffix = e.hir_id.local_id.as_u32();
@@ -16728,6 +16731,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             if let E::Index(base, index, _) = source_expr.kind
                 && self.range_full(index)
             {
+                if !self.builtin_full_slice_index(base, index) {
+                    return Err("copy_from_slice overloaded source".into());
+                }
                 source_expr = base;
             }
             lines.push(format!("let {src} = {}", self.expr(source_expr)?));

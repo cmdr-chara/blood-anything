@@ -48,6 +48,34 @@ pub fn fill_then_iter(row_buffer: &mut [u8]) {
     }
 }
 
+
+pub fn explicit_full_source(dst: &mut [u8], src: &[[u8; 2]]) {
+    let dst = dst.as_chunks_mut::<2>().0;
+    dst[..].copy_from_slice(&src[..]);
+}
+
+pub struct Sneaky {
+    data: Vec<[u8; 2]>,
+}
+
+impl std::ops::Index<std::ops::RangeFull> for Sneaky {
+    type Output = [[u8; 2]];
+
+    fn index(&self, index: std::ops::RangeFull) -> &Self::Output {
+        let _ = index;
+        &self.data[1..]
+    }
+}
+
+pub fn overloaded_source_negative(dst: &mut [u8], owner: &Sneaky) {
+    let dst = dst.as_chunks_mut::<2>().0;
+    dst[..].copy_from_slice(&owner[..]);
+}
+
+pub fn overloaded_standard_negative(dst: &mut [[u8; 2]], owner: &Sneaky) {
+    dst.copy_from_slice(&owner[..]);
+}
+
 pub fn wide_negative(image: &[u128], row_buffer: &mut [u128], width: usize) {
     let image = image.as_chunks::<2>().0;
     let row_buffer = row_buffer.as_chunks_mut::<2>().0;
@@ -102,6 +130,16 @@ fn main() {
     for (index, value) in actual16.iter().enumerate() {
         println!("    assert row16[{index}] == {value}u16");
     }
+    let explicit_src: Vec<[u8; 2]> = vec![[4u8, 5], [6, 7]];
+    let mut explicit_dst = vec![0u8; 4];
+    explicit_full_source(&mut explicit_dst, &explicit_src);
+    println!("    let explicitsrc: Vec<[u8; 2]> = [[4u8, 5u8], [6u8, 7u8]]");
+    println!("    let explicitdst: Vec<u8> = [0u8, 0u8, 0u8, 0u8]");
+    println!("    explicit_full_source(mut explicitdst[..], explicitsrc)");
+    for (index, value) in explicit_dst.iter().enumerate() {
+        println!("    assert explicitdst[{index}] == {value}u8");
+    }
+
     let mut mixed = vec![9u8; 8];
     fill_then_iter(&mut mixed);
     println!("    let mixedrow: Vec<u8> = [{}]", u8s(&vec![9u8; 8]));
@@ -140,9 +178,21 @@ class FixedArrayChunkRanges(unittest.TestCase):
             self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["arena3", "arena3_caller", "tail_fill2", "fill_then_iter"]:
+            for name in [
+                "arena3",
+                "arena3_caller",
+                "tail_fill2",
+                "fill_then_iter",
+                "explicit_full_source",
+            ]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
             self.assertEqual(items["wide_negative"]["todo"], "method core::slice::<impl [T]>::as_chunks")
+            for name in ["overloaded_source_negative", "overloaded_standard_negative"]:
+                self.assertEqual(
+                    items[name]["todo"],
+                    "copy_from_slice overloaded source",
+                    name,
+                )
 
             (root / "oracle.rs").write_text(LIB + ORACLE)
             subprocess.run(["rustc", "--edition=2021", "oracle.rs"], cwd=root, check=True)

@@ -1696,17 +1696,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         lines: &mut Vec<String>,
     ) -> Result<Option<(MutableChunkedView, String, String)>, String> {
         let mut target = expr;
-        while let E::AddrOf(_, _, inner) | E::DropTemps(inner) = target.kind {
+        while let E::AddrOf(_, _, inner) | E::DropTemps(inner) | E::Use(inner, _) = target.kind {
             target = inner;
         }
         let E::Index(base, index, _) = target.kind else {
             return Ok(None);
         };
-        let direct_range = matches!(index.kind, E::Struct(_, _, hir::StructTailExpr::None))
+        let direct_range = self.range_full(index)
+            || matches!(index.kind, E::Struct(_, _, hir::StructTailExpr::None))
             || matches!(index.kind, E::Call(fun, [_, _])
                 if matches!(*self.check.expr_ty(fun).kind(), ty::FnDef(id, _)
                     if self.tcx.is_lang_item(id, crate::LangItem::RangeInclusiveNew)));
-        if !self.partial_range(index) || !direct_range {
+        if !(self.partial_range(index) || self.range_full(index)) || !direct_range {
             return Ok(None);
         }
         let Some(view) = self.mutable_array_view(base) else {
@@ -11356,6 +11357,26 @@ let {pair} = {value}[{at}].clone()
                 ty::Adt(def, _) => self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()),
                 _ => false,
             }
+    }
+
+    pub(super) fn builtin_full_slice_index(
+        &self,
+        base: &'tcx Expr<'tcx>,
+        index: &'tcx Expr<'tcx>,
+    ) -> bool {
+        if !self.range_full(index) {
+            return false;
+        }
+        match self.check.expr_ty(base).peel_refs().kind() {
+            ty::Slice(_) | ty::Array(..) => true,
+            ty::Adt(def, args) if def.is_box() => {
+                self.program.types.global_allocator(args) && args.type_at(0).is_slice()
+            }
+            ty::Adt(def, _) => self
+                .tcx
+                .is_diagnostic_item(rustc_span::sym::Vec, def.did()),
+            _ => false,
+        }
     }
 
     // A shared slice snapshot and a copied Box<[T; N]> both support
