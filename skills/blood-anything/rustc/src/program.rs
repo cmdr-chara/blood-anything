@@ -1,6 +1,6 @@
 use crate::lower::{Lower, Operation};
 use crate::types::{
-    Code, Types, array_len, associated_types, encodes_trait_type_parameters, ident, projection_copy,
+    Code, Types, array_len, associated_types, ident, projection_copy,
     projection_name, projection_owner_name, result_parts, trait_name, type_param_name, wide_int,
 };
 use hir::{
@@ -594,6 +594,7 @@ fn callable<'tcx>(
         };
         if let ty::Alias(_, alias) = inner.kind()
             && let ty::AliasTyKind::Projection { def_id } = alias.kind
+            && !tcx.is_impl_trait_in_trait(def_id)
             && let ty::Param(owner) = alias.args.type_at(0).kind()
         {
             let legacy = ty.is_ref()
@@ -1231,7 +1232,9 @@ impl<'tcx> TraitUseScan<'_, 'tcx> {
     }
 
     fn record_nested_projection(&mut self, receiver: Ty<'tcx>, owner: Option<DefId>) {
-        if let Some((mut path, index)) = NestedProjection::from_type(receiver) {
+        if let Some((mut path, index)) = NestedProjection::from_type(receiver)
+            && !crate::types::contains_opaque_trait_return(self.tcx, receiver)
+        {
             path.owner = owner;
             self.uses
                 .insert((self.tcx.parent(path.prefix.unwrap_or(path.first)), index));
@@ -2231,6 +2234,7 @@ fn projection_item_bounds<'tcx>(
                 };
                 mapped = if let ty::Alias(_, alias) = term.kind()
                     && let ty::AliasTyKind::Projection { def_id: term_item } = alias.kind
+                    && !tcx.is_impl_trait_in_trait(term_item)
                     && let ty::Param(owner_param) = alias.args.type_at(0).kind()
                 {
                     if owner_param.index == param.index && tcx.parent(term_item) == owner {
@@ -2372,6 +2376,7 @@ fn propagation_type_string<'tcx>(
         ty::Param(param) => Ok(type_param_name(param.name, param.index)),
         ty::Alias(_, alias)
             if let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
+                && !tcx.is_impl_trait_in_trait(assoc)
                 && let ty::Param(owner_param) = alias.args.type_at(0).kind() =>
         {
             Ok(projection_name(
@@ -3174,6 +3179,9 @@ impl<'tcx> Function<'tcx> {
             Some(ty::TypingEnv::post_analysis(tcx, id))
         });
         let mut sig = normalized_signature(tcx, key)?;
+        if crate::types::contains_opaque_trait_return(tcx, sig.output()) {
+            return Err("opaque trait method return".into());
+        }
         if let Some(field) = reference_field::prove(tcx, key.id) {
             let element = if let Some(args) = key.args {
                 let ty::Ref(_, referent, mode) = *args.type_at(0).kind() else {
@@ -3273,7 +3281,7 @@ impl<'tcx> Function<'tcx> {
         let needed_traits = &uses.direct;
         let generics = tcx.generics_of(id);
         self.repeated_bound =
-            key.args.is_none() && crate::types::repeated_parameterized_bound(tcx, id);
+            key.args.is_none() && crate::types::repeated_parameterized_bound(types, id);
         if self.repeated_bound && (tcx.def_kind(id) != DefKind::Fn || generics.count() != 1) {
             return Err(REPEATED_BOUND.into());
         }
@@ -3498,7 +3506,11 @@ impl<'tcx> Function<'tcx> {
                 continue;
             };
             let owner = tcx.parent(bound.def_id());
-            if !self.traits.contains(&(owner, implementation.index)) {
+            // A default method may have a compiler-generated equality
+            // for its opaque return. It declares no witness parameter.
+            if tcx.is_impl_trait_in_trait(bound.def_id())
+                || !self.traits.contains(&(owner, implementation.index))
+            {
                 continue;
             }
             let to = projection_name(
@@ -3542,6 +3554,7 @@ impl<'tcx> Function<'tcx> {
                 }
                 Some(ty::Alias(_, alias))
                     if let ty::AliasTyKind::Projection { def_id: term_item } = alias.kind
+                        && !tcx.is_impl_trait_in_trait(term_item)
                         && let ty::Param(target_implementation) = alias.args.type_at(0).kind() =>
                 {
                     let from = projection_name(
@@ -3962,6 +3975,19 @@ impl<'tcx> Function<'tcx> {
             self.params.push((name, "BaLocation".into()));
         }
         let mut output = sig.output();
+        // A shared reference field becomes an owned snapshot. Rust can
+        // return it for any T, but copying that snapshot needs T: Copy.
+        if self.copy_relaxed
+            && let ty::Adt(def, args) = output.kind()
+            && def.did().is_local()
+            && def.all_fields().any(|field| {
+                let field_ty = field.ty(tcx, args).skip_normalization();
+                matches!(field_ty.kind(), ty::Ref(_, inner, hir::Mutability::Not)
+                    if matches!(inner.kind(), ty::Param(p) if !self.copies.contains(&p.index)))
+            })
+        {
+            return Err("owned snapshot of borrowed parameter".into());
+        }
         if let Some(view) = &self.field_slice && view_loan.is_none() {
             self.shared_view_input = Some(0);
             self.error_value = view.fallible();
@@ -4387,7 +4413,8 @@ impl<'tcx> Function<'tcx> {
             return None;
         };
         if !owner.is_local()
-            || !encodes_trait_type_parameters(tcx, owner)
+            || tcx.is_impl_trait_in_trait(def_id)
+            || !types.encodes_trait_type_parameters(owner)
             || alias.args.len() != 1
         {
             return None;
@@ -4419,6 +4446,7 @@ impl<'tcx> Function<'tcx> {
             };
             let bound = bound.skip_binder();
             if !is_param(bound.projection_term.self_ty())
+                || tcx.is_impl_trait_in_trait(bound.def_id())
                 || !crate::types::trait_includes(tcx, owner, tcx.parent(bound.def_id()))
             {
                 continue;
@@ -4447,6 +4475,7 @@ impl<'tcx> Function<'tcx> {
             }
             let symbolic = if let ty::Alias(_, alias) = term.peel_refs().kind()
                 && let ty::AliasTyKind::Projection { def_id: item } = alias.kind
+                && !tcx.is_impl_trait_in_trait(item)
                 && let ty::Param(owner_param) = alias.args.type_at(0).kind()
             {
                 let name = projection_name(
@@ -4502,7 +4531,7 @@ impl<'tcx> Function<'tcx> {
         });
         let mut arguments = Vec::new();
         for formal in &tcx.generics_of(owner).own_params {
-            if !encodes_trait_type_parameters(tcx, owner)
+            if !types.encodes_trait_type_parameters(owner)
                 || !matches!(formal.kind, ty::GenericParamDefKind::Type { .. })
                 || formal.name == rustc_span::kw::SelfUpper
             {
@@ -4720,7 +4749,7 @@ impl<'tcx> Function<'tcx> {
                 owner.is_local()
                     && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)
                     && self.traits.contains(&(tcx.parent(def_id), iter.index))
-                    && encodes_trait_type_parameters(tcx, owner)
+                    && types.encodes_trait_type_parameters(owner)
                     && self.blood_with_current_projections(types, ty).is_ok()
             };
 
@@ -5598,7 +5627,7 @@ impl<'tcx> Program<'tcx> {
         let tcx = self.types.tcx;
         if tcx.lang_items().iterator_trait() == Some(owner)
             && crate::types::is_std_iter_fuse(tcx, actual)
-            && let ty::Adt(_, args) = actual.kind()
+            && let ty::Adt(def, args) = actual.kind()
         {
             let operations = self.functions.values()
                 .filter(|f| f.todo.is_none())
@@ -5606,7 +5635,8 @@ impl<'tcx> Program<'tcx> {
                 .filter(|op| op.owner == owner)
                 .map(|op| (op.name.clone(), op.clone()))
                 .collect();
-            return fuse_iterator_implementation(tcx, &trait_name(tcx, owner), &operations).is_some()
+            let fuse = self.types.external_name(def.did());
+            return fuse_iterator_implementation(tcx, &trait_name(tcx, owner), &fuse, &operations).is_some()
                 && self.concrete_local_witness_supported(owner, args.type_at(0));
         }
         if (tcx.is_diagnostic_item(rustc_span::sym::Borrow, owner)
@@ -6090,11 +6120,11 @@ fn replace_type_tokens(text: &str, replacements: &[(String, String)]) -> String 
     out
 }
 
-fn trait_type_parameters(tcx: TyCtxt<'_>, id: DefId) -> Vec<String> {
-    if !encodes_trait_type_parameters(tcx, id) {
+fn trait_type_parameters(types: &Types<'_>, id: DefId) -> Vec<String> {
+    if !types.encodes_trait_type_parameters(id) {
         return Vec::new();
     }
-    tcx.generics_of(id)
+    types.tcx.generics_of(id)
         .own_params
         .iter()
         .filter(|param| {
@@ -7204,8 +7234,10 @@ pub(crate) fn fuse_reduction_loop(
 fn fuse_iterator_implementation<'tcx>(
     tcx: TyCtxt<'tcx>,
     name: &str,
+    fuse: &str,
     operations: &BTreeMap<String, Operation<'tcx>>,
 ) -> Option<String> {
+    let clone = trait_name(tcx, tcx.lang_items().clone_trait()?);
     let mut methods = Vec::<String>::new();
     for operation in operations.values() {
         if iterator_find_trait_default(tcx, operation, operations).is_some() {
@@ -7256,10 +7288,9 @@ fn fuse_iterator_implementation<'tcx>(
     }}
 }}"
                 ),
-                "item_clone" => "fn item_clone(arg0: I_Item) -> I_Item {
-    BaTrait_std_clone_Clone.clone_op(arg0)
-}"
-                .into(),
+                "item_clone" => format!("fn item_clone(arg0: I_Item) -> I_Item {{
+    {clone}.clone_op(arg0)
+}}"),
                 "item_cmp" => format!(
                     "fn item_cmp(arg0: I_Item, arg1: I_Item) -> Ext_std__cmp__Ordering {{
     {name}.item_cmp<I>(arg0, arg1)
@@ -7336,10 +7367,9 @@ fn fuse_iterator_implementation<'tcx>(
     Ext_std__iter__Enumerate<Self> { iter: arg0, count: 0 }
 }"
                 .into(),
-                "fuse" => "fn fuse(move arg0: Self) -> Ext_std__iter__Fuse<Self> {
-    Ext_std__iter__Fuse<Self> { iter: .Some(arg0) }
-}"
-                .into(),
+                "fuse" => format!("fn fuse(move arg0: Self) -> {fuse}<Self> {{
+    {fuse}<Self> {{ iter: .Some(arg0) }}
+}}"),
                 "skip" => "fn skip(move arg0: Self, move arg1: u64) -> Ext_std__iter__Skip<Self> {
     Ext_std__iter__Skip<Self> { iter: arg0, n: arg1 }
 }"
@@ -7357,12 +7387,12 @@ fn fuse_iterator_implementation<'tcx>(
         .values()
         .any(|operation| operation.name == "item_clone")
     {
-        "I_Item: BaTrait_std_clone_Clone"
+        format!("I_Item: {clone}")
     } else {
-        "I_Item"
+        "I_Item".to_owned()
     };
     Some(format!(
-        "impl<{item_param}, I: {name}<I_Item>> {name}<I_Item> for Ext_std__iter__Fuse<I> {{
+        "impl<{item_param}, I: {name}<I_Item>> {name}<I_Item> for {fuse}<I> {{
     {}
 }}",
         methods.join("\n    ")
@@ -7371,32 +7401,34 @@ fn fuse_iterator_implementation<'tcx>(
 
 // Cloning Fuse clones the live inner iterator when one remains. A fused-out
 // adapter stays fused out.
-fn fuse_clone_implementation(operations: &BTreeMap<String, Operation>) -> Option<String> {
+fn fuse_clone_implementation(
+    name: &str,
+    fuse: &str,
+    operations: &BTreeMap<String, Operation>,
+) -> Option<String> {
     let mut methods = Vec::<String>::new();
     for operation in operations.values() {
         let method = match operation.name.as_str() {
-            "clone_op" => "fn clone_op(arg0: Self) -> Self {
-    Ext_std__iter__Fuse<I> {
-        iter: match arg0.iter {
-            .Some(inner) => .Some(BaTrait_std_clone_Clone.clone_op(inner)),
+            "clone_op" => format!("fn clone_op(arg0: Self) -> Self {{
+    {fuse}<I> {{
+        iter: match arg0.iter {{
+            .Some(inner) => .Some({name}.clone_op(inner)),
             .None => .None,
-        },
-    }
-}"
-            .into(),
+        }},
+    }}
+}}"),
             // Fuse derives Clone and inherits Clone::clone_from, which
             // assigns a fresh clone even when both iterators are live.
             "clone_from" if operations.contains_key("clone_op") =>
-                "fn clone_from(mut arg0: Self, arg1: Self) -> () {
-    arg0 = BaTrait_std_clone_Clone.clone_op(arg1)
-}"
-                .into(),
+                format!("fn clone_from(mut arg0: Self, arg1: Self) -> () {{
+    arg0 = {name}.clone_op(arg1)
+}}"),
             _ => return None,
         };
         methods.push(method);
     }
     Some(format!(
-        "impl<I: BaTrait_std_clone_Clone> BaTrait_std_clone_Clone for Ext_std__iter__Fuse<I> {{
+        "impl<I: {name}> {name} for {fuse}<I> {{
     {}
 }}",
         methods.join("\n    ")
@@ -7470,6 +7502,7 @@ fn libm_service() -> String {
 
 pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace>) -> Value {
     let mut types = Types {
+        parameterized_traits: Default::default(),
         vector_trees: HashMap::new(),
         tcx,
         owned_chains: HashMap::new(),
@@ -8112,6 +8145,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 ty::Param(param) => Some(type_param_name(param.name, param.index)),
                 ty::Alias(_, alias)
                     if let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
+                        && !tcx.is_impl_trait_in_trait(assoc)
                         && let ty::Param(owner_param) = alias.args.type_at(0).kind() =>
                 {
                     Some(projection_name(
@@ -8126,7 +8160,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 .as_ref()
                 .is_some_and(|name| heads.iter().any(|head| head == name));
             let (mut bound, parameterized) = match kind {
-                Witness::Trait(tr) => (trait_name(tcx, tr), encodes_trait_type_parameters(tcx, tr)),
+                Witness::Trait(tr) => (trait_name(tcx, tr), program.types.encodes_trait_type_parameters(tr)),
                 Witness::Method(name) => (name.to_string(), true),
             };
             // Standard iterator witnesses encode the inherited Item as a
@@ -8963,18 +8997,21 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             .entry(trait_name(tcx, clone))
             .or_insert_with(|| (clone, BTreeMap::new()));
     }
-    let fuse_type_used = program
+    // rustc can render the same external type through core or std.
+    let fuse_type = program
         .types
         .external_definitions
         .borrow()
         .keys()
-        .any(|id| {
+        .copied()
+        .find(|id| {
             matches!(tcx.crate_name(id.krate).as_str(), "core" | "std")
                 && matches!(
                     tcx.def_path_str(*id).as_str(),
                     "core::iter::Fuse" | "std::iter::Fuse"
                 )
-        });
+        })
+        .map(|id| program.types.external_name(id));
     for (name, (id, operations)) in traits {
         let associated = associated_types(tcx, id);
         let mut params: Vec<_> = tcx
@@ -8982,7 +9019,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             .own_params
             .iter()
             .filter(|param| {
-                encodes_trait_type_parameters(tcx, id)
+                program.types.encodes_trait_type_parameters(id)
                     && matches!(param.kind, ty::GenericParamDefKind::Type { .. })
                     && param.name != rustc_span::kw::SelfUpper
             })
@@ -9158,7 +9195,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 }
                 let mut methods = Vec::new();
                 let arguments = vec![implementor.to_owned(); associated.len()];
-                let trait_substitutions: Vec<_> = trait_type_parameters(tcx, id)
+                let trait_substitutions: Vec<_> = trait_type_parameters(&program.types, id)
                     .into_iter()
                     .map(|name| (name, implementor.to_owned()))
                     .collect();
@@ -9349,15 +9386,15 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         if tcx.crate_name(id.krate).as_str() == "core"
             && tcx.is_lang_item(id, crate::LangItem::Iterator)
-            && fuse_type_used
-            && let Some(implementation) = fuse_iterator_implementation(tcx, &name, &operations)
+            && let Some(fuse) = &fuse_type
+            && let Some(implementation) = fuse_iterator_implementation(tcx, &name, fuse, &operations)
         {
             definitions.push(implementation);
         }
         if tcx.crate_name(id.krate).as_str() == "core"
             && tcx.is_lang_item(id, crate::LangItem::Clone)
-            && fuse_type_used
-            && let Some(implementation) = fuse_clone_implementation(&operations)
+            && let Some(fuse) = &fuse_type
+            && let Some(implementation) = fuse_clone_implementation(&name, fuse, &operations)
         {
             definitions.push(implementation);
         }
@@ -9552,7 +9589,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let mut trait_substitutions = Vec::new();
             let mut trait_arguments_supported = true;
             for formal in &tcx.generics_of(id).own_params {
-                if !encodes_trait_type_parameters(tcx, id)
+                if !program.types.encodes_trait_type_parameters(id)
                     || !matches!(formal.kind, ty::GenericParamDefKind::Type { .. })
                     || formal.name == rustc_span::kw::SelfUpper
                 {
@@ -9791,7 +9828,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         tcx.impl_item_implementor_ids(imp)
                             .contains_key(&try_fold.def_id)
                     });
-                if try_fold_overridden && fuse_type_used {
+                if try_fold_overridden && fuse_type.is_some() {
                     supported = false;
                     break;
                 }

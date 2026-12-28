@@ -1391,6 +1391,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                     format!("({}).field0", value.text)
                                 }
                                 ty::Tuple(_) => format!("({}).{}", value.text, field.as_usize()),
+                                ty::Adt(def, _) if self.tcx().is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
+                                    // A Blood vector exposes no Rust storage fields.
+                                    return Err("mir vector storage field".into());
+                                }
                                 ty::Adt(def, _) => {
                                     let variant = def.non_enum_variant();
                                     if let Some(included) = self.partial_view_field_inclusion(

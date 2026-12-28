@@ -10346,6 +10346,16 @@ let {pair} = {value}[{at}].clone()
             && !self.check.expr_ty(expr).is_never()
             && !option_none
         {
+            let source = self.check.expr_ty(expr).peel_refs();
+            let target = self.check.expr_ty_adjusted(expr).peel_refs();
+            if target.is_adt()
+                && source != target
+                && self.check.expr_adjustments(expr).iter().any(|adj| {
+                    matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_)))
+                })
+            {
+                return Err("overloaded snapshot dereference".into());
+            }
             if function.snapshot_borrows
                 && let ty::Ref(_, inner, hir::Mutability::Not) =
                     self.check.expr_ty_adjusted(expr).kind()
@@ -11283,6 +11293,13 @@ let {pair} = {value}[{at}].clone()
         if let E::Field(base, _) = e.kind
             && crate::types::loan_wrapper_inner(self.tcx, self.check.expr_ty(base).peel_refs()).is_some()
         {
+            // An overloaded dereference can select a field on a different
+            // object. Only the wrapper's own field is the loan itself.
+            if self.check.expr_adjustments(base).iter().any(|adj| {
+                matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_)))
+            }) {
+                return Err("overloaded loan wrapper field".into());
+            }
             return self.expr(base);
         }
         if let E::Path(ref path) = e.kind
@@ -13632,6 +13649,15 @@ let {pair} = {value}[{at}].clone()
                 self.map_err_block(head, receiver, conversion)
             }
             E::Match(head, arms, MatchSource::Normal) => {
+                // A unit pattern covers every possible value. Blood rejects
+                // a following fallback even if rustc only warns about it.
+                if self.check.expr_ty(head).is_unit()
+                    && arms.len() > 1
+                    && arms[0].guard.is_none()
+                    && matches!(arms[0].pat.kind, PatKind::Tuple([], _))
+                {
+                    return Err("unreachable unit match fallback".into());
+                }
                 if let Some(code) = self.finite_partition(head, arms) {
                     return code;
                 }

@@ -684,7 +684,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         };
         if !self.program.functions[&self.key].traits.contains(&(owner, param.index))
-            || !crate::types::encodes_trait_type_parameters(tcx, owner)
+            || !self.program.types.encodes_trait_type_parameters(owner)
         {
             return None;
         }

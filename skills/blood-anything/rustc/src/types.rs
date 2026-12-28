@@ -651,7 +651,8 @@ fn trait_has_impl_collision(tcx: TyCtxt<'_>, tr: DefId) -> bool {
 
 // Blood accepts one implementation of a trait per type, so a parameter bound
 // by `Tr<A> + Tr<B>` has no witness while the trait keeps its parameters.
-pub fn repeated_parameterized_bound(tcx: TyCtxt<'_>, id: DefId) -> bool {
+pub fn repeated_parameterized_bound(types: &Types<'_>, id: DefId) -> bool {
+    let tcx = types.tcx;
     let mut bounds: Vec<(u32, DefId, Vec<String>)> = Vec::new();
     let mut current = Some(id);
     while let Some(item) = current {
@@ -659,7 +660,7 @@ pub fn repeated_parameterized_bound(tcx: TyCtxt<'_>, id: DefId) -> bool {
         for (clause, _) in explicit.clauses {
             if let Some(bound) = clause.as_trait_clause().map(|bound| bound.skip_binder())
                 && let ty::Param(param) = bound.self_ty().kind()
-                && encodes_trait_type_parameters(tcx, bound.def_id())
+                && types.encodes_trait_type_parameters(bound.def_id())
             {
                 let arguments = bound
                     .trait_ref
@@ -752,17 +753,35 @@ pub fn encodes_trait_type_parameters(tcx: TyCtxt<'_>, tr: DefId) -> bool {
     (tr.is_local()
         || tcx.is_diagnostic_item(rustc_span::sym::From, tr)
         || tcx.is_diagnostic_item(rustc_span::sym::Into, tr))
-        && {
-        let (multi_instance, parametric) = trait_requirement_shapes(tcx, tr);
-        !multi_instance || parametric
-    }
+        // With only Self there is exactly one (empty) argument tuple.
+        && (tcx.generics_of(tr).count() == 1 || {
+            let (multi_instance, parametric) = trait_requirement_shapes(tcx, tr);
+            !multi_instance || parametric
+        })
+}
+
+fn opaque_trait_return(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
+    matches!(ty.kind(), ty::Alias(_, alias)
+        if matches!(alias.kind, ty::AliasTyKind::Projection { def_id }
+            if tcx.is_impl_trait_in_trait(def_id)))
+}
+
+pub fn contains_opaque_trait_return(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
+    ty.has_aliases()
+        && ty.walk().filter_map(|arg| arg.as_type()).any(|part| opaque_trait_return(tcx, part))
 }
 
 pub fn associated_types(tcx: TyCtxt<'_>, tr: DefId) -> Vec<DefId> {
     fn direct(tcx: TyCtxt<'_>, tr: DefId) -> Vec<DefId> {
         tcx.associated_items(tr)
             .in_definition_order()
-            .filter(|item| item.is_type() && tcx.generics_of(item.def_id).own_params.is_empty())
+            // rustc also lists opaque returns of trait methods as associated
+            // types. They have no name and cannot be Blood witness parameters.
+            .filter(|item| {
+                item.is_type()
+                    && !item.is_impl_trait_in_trait()
+                    && tcx.generics_of(item.def_id).own_params.is_empty()
+            })
             .map(|item| item.def_id)
             .collect()
     }
@@ -951,6 +970,7 @@ pub(crate) fn replace_type_token(ty: &str, token: &str, replacement: &str) -> St
 }
 
 pub struct Types<'tcx> {
+    pub parameterized_traits: RefCell<HashMap<DefId, bool>>,
     pub vector_trees: HashMap<DefId, VectorTree>,
     pub owned_chains: HashMap<DefId, owned_chain::Chain<'tcx>>,
     pub views: HashMap<DefId, views::View>,
@@ -989,6 +1009,15 @@ pub struct Types<'tcx> {
 }
 
 impl<'tcx> Types<'tcx> {
+    // Signature inference revisits the same trait for many functions and
+    // instances. Its witness shape depends only on this crate's rustc data.
+    pub fn encodes_trait_type_parameters(&self, tr: DefId) -> bool {
+        *self.parameterized_traits
+            .borrow_mut()
+            .entry(tr)
+            .or_insert_with(|| encodes_trait_type_parameters(self.tcx, tr))
+    }
+
     // A private trait cannot gain downstream implementations. When every
     // implementation rustc resolves in this crate is concrete, positive and
     // Copy, a type parameter known to implement that trait is Copy too. This
@@ -2756,6 +2785,7 @@ impl<'tcx> Types<'tcx> {
                 Ok(name)
             }
             ty::Dynamic(..) => self.name(dynamic(ty).ok_or("auto trait object")?),
+            ty::Alias(..) if opaque_trait_return(tcx, ty) => Err("opaque trait method return".into()),
             ty::Alias(_, alias)
                 if let ty::AliasTyKind::Projection { def_id } = alias.kind
                     && let ty::Param(owner) = alias.args.type_at(0).kind()
@@ -3434,6 +3464,9 @@ impl<'tcx> Types<'tcx> {
         let mut result: Vec<Ty<'tcx>> = Vec::new();
         let collect = |part: Ty<'tcx>, result: &mut Vec<Ty<'tcx>>| {
             let part = reduce_std_iter_adapter_item_projection(tcx, part);
+            if opaque_trait_return(tcx, part) {
+                return;
+            }
             let ty::Alias(_, alias) = part.kind() else {
                 return;
             };
@@ -3814,6 +3847,14 @@ impl<'tcx> Types<'tcx> {
                 } else {
                     self.field_type(ty)?
                 };
+                // Const-parametric arrays stored as Vec lose Rust's Copy
+                // contract. Do not advertise a structural copy for them.
+                if copy
+                    && let ty::Array(_, len) = ty.kind()
+                    && matches!(len.kind(), ty::ConstKind::Param(_))
+                {
+                    return Err(format!("copy array stored as vector {}.{}", name, field.name));
+                }
                 fields.push(format!("{}: {storage}", ident(field.name)));
             }
             let fields = fields.join(", ");

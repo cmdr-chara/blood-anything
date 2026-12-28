@@ -1,7 +1,7 @@
 use super::*;
 use crate::program::NestedProjection;
 use crate::types::{
-    encodes_trait_type_parameters, projection_name, projection_owner_name, result_parts,
+    Types, projection_name, projection_owner_name, result_parts,
     trait_includes, trait_name, type_param_name,
 };
 use rustc_middle::ty::{TypeFoldable, TypeVisitableExt};
@@ -208,15 +208,16 @@ fn numeric_literal(expr: &Expr<'_>) -> bool {
 // takes the witness parameter S, even if the caller named it differently.
 // Recover the slot from the declaration, rejecting ambiguous substitutions.
 fn projected_from_source<'tcx>(
-    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
     tr: DefId,
     site: ty::GenericArgsRef<'tcx>,
     assoc: DefId,
 ) -> Option<String> {
+    let tcx = types.tcx;
     let owner = tcx.parent(assoc);
     if !tcx.is_diagnostic_item(rustc_span::sym::From, tr)
         || !owner.is_local()
-        || !encodes_trait_type_parameters(tcx, owner)
+        || !types.encodes_trait_type_parameters(owner)
         || !tcx.generics_of(assoc).own_params.is_empty()
     {
         return None;
@@ -487,11 +488,12 @@ pub(crate) fn iterator_try_fold_overridden<'tcx>(
 // Outer. The source parameter can have another name and rustc index at
 // each call, so neither belongs in the shared witness signature.
 fn projection_from_parameter<'tcx>(
-    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
     owner: DefId,
     target: Ty<'tcx>,
     source: Ty<'tcx>,
 ) -> Option<String> {
+    let tcx = types.tcx;
     let ty::Alias(_, alias) = target.kind() else {
         return None;
     };
@@ -500,7 +502,7 @@ fn projection_from_parameter<'tcx>(
     };
     if tcx.parent(def_id) != owner
         || !tcx.generics_of(def_id).own_params.is_empty()
-        || !encodes_trait_type_parameters(tcx, owner)
+        || !types.encodes_trait_type_parameters(owner)
         || !matches!(source.kind(), ty::Param(_))
         || source == alias.args.type_at(0)
     {
@@ -1057,6 +1059,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         let function = &self.program.functions[&self.key];
         let type_param = |param: ty::ParamTy| type_param_name(param.name, param.index);
         let raw_ty = tcx.type_of(id).instantiate(tcx, args).skip_normalization();
+        if crate::types::contains_opaque_trait_return(tcx, self_ty)
+            || crate::types::contains_opaque_trait_return(tcx, raw_ty)
+        {
+            return Err("opaque trait method return".into());
+        }
         if self.component_ops.is_some() {
             return self.component_arg(id, self_ty, ComponentKind::Constant);
         }
@@ -2143,7 +2150,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let parameter = site[1].as_type()?;
         let env = ty::TypingEnv::post_analysis(tcx, self.id);
         if !matches!(parameter.kind(), ty::Param(_))
-            || !encodes_trait_type_parameters(tcx, tr)
+            || !self.program.types.encodes_trait_type_parameters(tr)
             || !tcx.type_is_copy_modulo_regions(env, parameter)
             || (into && !tcx.type_is_copy_modulo_regions(env, site.type_at(0)))
         {
@@ -2279,7 +2286,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !matches!(expr.kind, E::Path(_))
             || !tr.is_local()
             || !tcx.generics_of(method).own_params.is_empty()
-            || !encodes_trait_type_parameters(tcx, tr)
+            || !self.program.types.encodes_trait_type_parameters(tr)
             || track_caller(tcx, method)
         {
             return None;
@@ -2590,6 +2597,11 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         let site = site_override.unwrap_or_else(|| self.check.node_args(e.hir_id));
         let tcx = self.tcx;
+        // The receiver itself can be an anonymous projection when calls
+        // are chained. Check it before deriving witness parameter names.
+        if site.types().any(|arg| crate::types::contains_opaque_trait_return(tcx, arg)) {
+            return Err("opaque trait method return".into());
+        }
         // Local trait implementations can observe the Rust caller, but their
         // generated witness operations have no parameter for its location.
         // Dependency operations use the external provider's own contract.
@@ -2719,7 +2731,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let projected_bound = if tr.is_local()
             && method_has_receiver
             && !method_own_generics
-            && encodes_trait_type_parameters(tcx, tr)
+            && self.program.types.encodes_trait_type_parameters(tr)
             && crate::types::associated_types(tcx, tr).is_empty()
             && projected_into_iter(tcx, site.type_at(0))
             && site.len() > 1
@@ -2746,6 +2758,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
             && let ty::Param(param) = alias.args.type_at(0).kind()
         {
+            if tcx.is_impl_trait_in_trait(assoc) {
+                return Err("opaque trait method return".into());
+            }
             let outer = tcx.parent(assoc);
             let function = &self.program.functions[&self.key];
             if tcx.def_kind(outer) == hir::def::DefKind::Trait
@@ -2773,7 +2788,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             // would issue the operation on I's witness instead.
             let direct_receiver = method_has_receiver
                 && tr.is_local()
-                && encodes_trait_type_parameters(tcx, tr)
+                && self.program.types.encodes_trait_type_parameters(tr)
                 && matches!(
                     site.type_at(0).kind(),
                     ty::Param(p) if function.traits.contains(&(tr, p.index))
@@ -2800,7 +2815,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && let Some(receiver) = site.first().and_then(|arg| arg.as_type())
                 && let ty::Param(param) = receiver.kind()
                 && function.traits.contains(&(tr, param.index))
-                && encodes_trait_type_parameters(tcx, tr)
+                && self.program.types.encodes_trait_type_parameters(tr)
             {
                 tcx.generics_of(tr).count()
             } else {
@@ -2844,7 +2859,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
         }
-        let projected_from = projection.and_then(|assoc| projected_from_source(tcx, tr, site, assoc));
+        let projected_from = projection
+            .and_then(|assoc| projected_from_source(&self.program.types, tr, site, assoc));
         let implementor = site
             .iter()
             .find_map(|arg| arg.as_type())
@@ -2864,13 +2880,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(target) = projection_type
             && implementor == Some(target)
         {
-            projection_from_parameter(tcx, owner, target, site.type_at(1))
+            projection_from_parameter(&self.program.types, owner, target, site.type_at(1))
         } else {
             None
         };
         let formal_trait_parameter = |index: usize| {
             owner == tr
-                && encodes_trait_type_parameters(tcx, tr)
+                && self.program.types.encodes_trait_type_parameters(tr)
                 && index < parents
                 && index != 0
                 && identity.get(index).and_then(|arg| arg.as_type()).is_some_and(|ty| {
@@ -2901,7 +2917,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             .instantiate(tcx, declaration_mixed)
             .skip_normalization();
         let declaration_sig = tcx.instantiate_bound_regions_with_erased(declaration_sig);
-        let trait_args = if owner == tr && encodes_trait_type_parameters(tcx, tr) {
+        // The witness cannot name the hidden return type, including when
+        // it is nested inside another type or the caller discards it.
+        if crate::types::contains_opaque_trait_return(tcx, declaration_sig.output()) {
+            return Err("opaque trait method return".into());
+        }
+        let trait_args = if owner == tr && self.program.types.encodes_trait_type_parameters(tr) {
             site.iter()
                 .take(parents)
                 .skip(1)
@@ -2963,7 +2984,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             if !matches!(receiver.kind(), ty::Param(param)
                 if self.program.functions[&self.key].traits.contains(&(tr, param.index)))
-                || !encodes_trait_type_parameters(tcx, tr)
+                || !self.program.types.encodes_trait_type_parameters(tr)
                 || !method_has_receiver
                 || method_own_generics
                 || !matches!(identity_sig.inputs(), [_, arg] if *arg == identity.type_at(1))
@@ -3734,7 +3755,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             let projected = owner == tr
                 && has_owner_projection(tcx, owner, implementor, sig.output());
-            if owner == tr && tcx.is_lang_item(method, crate::LangItem::IteratorNext) {
+            if tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, owner)
+                && tcx.is_lang_item(method, crate::LangItem::IteratorNext)
+                && projection_type.is_some_and(|ty| projected_into_iter(tcx, ty))
+            {
+                // IntoIterator requires IntoIter: Iterator<Item = Self::Item>.
+                // A concrete equality from this caller is not the shared ABI.
+                "Option<Self_Item>".into()
+            } else if owner == tr && tcx.is_lang_item(method, crate::LangItem::IteratorNext) {
                 // A caller can equate Item with an unrelated trait projection.
                 // Keep next's Option<Self::Item> in the iterator declaration.
                 let item = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)
@@ -3743,7 +3771,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else if projected
                 && owner.is_local()
                 && !method_own_generics
-                && encodes_trait_type_parameters(tcx, owner)
+                && self.program.types.encodes_trait_type_parameters(owner)
                 && matches!(declaration_sig.output().kind(), ty::Tuple(_))
                 && !self.nested_implementor(sig.output(), implementor)
             {
@@ -4143,7 +4171,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let local = self.unique_local(format!("baTrait{}", e.hir_id.local_id.as_u32()));
             let mut annotated = result.clone();
             for item in tcx.associated_items(owner).in_definition_order() {
-                if matches!(item.kind, ty::AssocKind::Type { .. }) {
+                if item.is_type() && !item.is_impl_trait_in_trait() {
                     annotated = replace_type_token(
                         &annotated,
                         &projection_name(tcx, "Self", item.def_id),

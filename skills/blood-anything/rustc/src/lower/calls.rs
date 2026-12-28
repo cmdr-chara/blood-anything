@@ -2478,7 +2478,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // The alternative trait shape requires a distinct operation for
         // each destination. Identity alone cannot implement those methods.
-        found && crate::types::encodes_trait_type_parameters(tcx, owner)
+        found && self.program.types.encodes_trait_type_parameters(owner)
     }
 
     pub(crate) fn caller_param_has_trait(&self, index: u32, tr: DefId) -> bool {
@@ -2542,6 +2542,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(function) = self.program.functions.get(&key) else {
             return Ok(());
         };
+        // An opaque result passed on to a generic function has no named
+        // projection for forwarding bounds (even when it implements Copy).
+        if args.types().any(|arg| crate::types::contains_opaque_trait_return(self.tcx, arg)) {
+            return Err("opaque trait method return".into());
+        }
         self.propagation_edges.borrow_mut().push((target, args));
         for &(tr, index) in &function.traits {
             let arg = args.get(index as usize).and_then(|a| a.as_type());
@@ -4642,10 +4647,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                     {
                         let projection = if let ty::Alias(_, alias) = implementor.kind()
                             && let ty::AliasTyKind::Projection { def_id: into_iter } = alias.kind
-                            && self.tcx.item_name(into_iter).as_str() == "IntoIter"
                             && self
                                 .tcx
                                 .is_diagnostic_item(sym::IntoIterator, self.tcx.parent(into_iter))
+                            && self.tcx.item_name(into_iter).as_str() == "IntoIter"
                             && let Some(item_assoc) = self
                                 .tcx
                                 .associated_items(self.tcx.parent(into_iter))
@@ -5764,10 +5769,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .traits
                 .contains(&(iterator, param.index)),
             ty::Alias(_, alias) if let ty::AliasTyKind::Projection { def_id } = alias.kind => {
-                self.tcx.item_name(def_id).as_str() == "IntoIter"
-                    && self
-                        .tcx
-                        .is_diagnostic_item(sym::IntoIterator, self.tcx.parent(def_id))
+                self.tcx.is_diagnostic_item(sym::IntoIterator, self.tcx.parent(def_id))
+                    && self.tcx.item_name(def_id).as_str() == "IntoIter"
             }
             _ => false,
         };
