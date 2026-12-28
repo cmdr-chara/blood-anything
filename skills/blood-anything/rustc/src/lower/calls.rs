@@ -14213,9 +14213,30 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 receiver
             };
+            // enumerate() over a slice cursor stores the count beside the
+            // snapshot, matching core's Enumerate machine state.
+            let mut enumerated = false;
+            let iter_call = if let E::MethodCall(segment, enum_recv, [], _) = iter_call.kind
+                && segment.ident.as_str() == "enumerate"
+                && self
+                    .program
+                    .types
+                    .enumerate_inner(source_ty)
+                    .is_some_and(|inner| self.program.types.slice_iter_element(inner).is_some())
+            {
+                enumerated = true;
+                enum_recv
+            } else {
+                iter_call
+            };
             if let E::MethodCall(_, data, [], _) = iter_call.kind
                 && let Some(code) = self.slice_iter_snapshot(iter_call, data)?
             {
+                let code = if enumerated {
+                    format!("({code}, 0u64)")
+                } else {
+                    code
+                };
                 // Scalar captures move into the machine tuple in capture
                 // order, copied once at construction exactly like core
                 // moving them into the closure object.

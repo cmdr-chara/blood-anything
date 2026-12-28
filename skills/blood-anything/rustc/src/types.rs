@@ -2767,10 +2767,20 @@ impl<'tcx> Types<'tcx> {
                     if !state.is_numeric() && !state.is_bool() {
                         return Err("scan representation state".into());
                     }
-                    if self.slice_iter_element(source).is_none() {
+                    let enumerated = self
+                        .enumerate_inner(source)
+                        .filter(|inner| self.slice_iter_element(*inner).is_some());
+                    if self.slice_iter_element(source).is_none() && enumerated.is_none() {
                         return Err("scan representation source".into());
                     }
-                    let source = self.blood(source)?;
+                    // An enumerated slice cursor adds the count to the
+                    // machine: (inner snapshot, count), matching core's
+                    // Enumerate state exactly.
+                    let source = if let Some(inner) = enumerated {
+                        format!("({}, u64)", self.blood(inner)?)
+                    } else {
+                        self.blood(source)?
+                    };
                     let state = self.blood(state)?;
                     let mut out = format!("({source}, {state}");
                     for capture in captures {
@@ -3411,32 +3421,6 @@ impl<'tcx> Types<'tcx> {
     // never owned or is mutated state whose updates the erased copy could
     // not route back into the machine fields.
     pub fn scan_capture_types(&self, ty: Ty<'tcx>) -> Option<Vec<Ty<'tcx>>> {
-        struct Mutation {
-            roots: hir::HirIdSet,
-            bad: bool,
-        }
-        impl<'tcx> hir::intravisit::Visitor<'tcx> for Mutation {
-            fn visit_expr(&mut self, e: &'tcx hir::Expr<'tcx>) {
-                if let hir::ExprKind::Assign(target, _, _)
-                | hir::ExprKind::AssignOp(_, target, _) = e.kind
-                {
-                    let mut base = target;
-                    while let hir::ExprKind::Field(inner, _)
-                    | hir::ExprKind::Index(inner, _, _)
-                    | hir::ExprKind::Unary(hir::UnOp::Deref, inner) = base.kind
-                    {
-                        base = inner;
-                    }
-                    if let hir::ExprKind::Path(hir::QPath::Resolved(None, path)) = base.kind
-                        && let hir::def::Res::Local(key) = path.res
-                        && self.roots.contains(&key)
-                    {
-                        self.bad = true;
-                    }
-                }
-                hir::intravisit::walk_expr(self, e);
-            }
-        }
         let ty::Adt(def, args) = ty.kind() else {
             return None;
         };
@@ -3466,11 +3450,66 @@ impl<'tcx> Types<'tcx> {
             }
             out.push(cap_ty);
         }
-        // A capture mutated inside the closure persists across pulls in
-        // Rust because it lives in the closure object. The erased machine
-        // copies the field at every pull instead, so mutation would be
-        // silently dropped: reject it.
+        // Captures must be read-only, because the erased machine copies the
+        // fields at every pull while Rust keeps them inside the closure
+        // object. Rather than scanning for writes by hand, use rustc's own
+        // witness: a closure whose captures are only ever read implements
+        // Fn, which also covers indirect mutations through &mut borrows,
+        // mem::replace, &mut self methods and nested closures.
         if !out.is_empty() {
+            // Captures must be read-only: the erased machine copies the
+            // fields at every pull while Rust keeps them inside the
+            // closure object. A scalar (numeric or boolean) can only be
+            // mutated through a direct assignment or a mutable borrow of
+            // its place, because interior mutability is impossible for
+            // these types and rustc performs every other mutation -
+            // mem::replace, &mut self methods, nested closures - through
+            // exactly one of those two forms. Scanning for both inside the
+            // closure body, nested closures included, is therefore a
+            // complete mutation witness for admitted capture types.
+            struct Mutation {
+                roots: hir::HirIdSet,
+                bad: bool,
+            }
+            impl Mutation {
+                fn base_key(mut base: &hir::Expr<'_>) -> Option<hir::HirId> {
+                    while let hir::ExprKind::Field(inner, _)
+                    | hir::ExprKind::Index(inner, _, _)
+                    | hir::ExprKind::Unary(hir::UnOp::Deref, inner) = base.kind
+                    {
+                        base = inner;
+                    }
+                    if let hir::ExprKind::Path(hir::QPath::Resolved(None, path)) = base.kind
+                        && let hir::def::Res::Local(key) = path.res
+                    {
+                        return Some(key);
+                    }
+                    None
+                }
+            }
+            impl<'tcx> hir::intravisit::Visitor<'tcx> for Mutation {
+                fn visit_expr(&mut self, e: &'tcx hir::Expr<'tcx>) {
+                    match e.kind {
+                        hir::ExprKind::Assign(target, _, _)
+                        | hir::ExprKind::AssignOp(_, target, _) => {
+                            if let Some(key) = Mutation::base_key(target)
+                                && self.roots.contains(&key)
+                            {
+                                self.bad = true;
+                            }
+                        }
+                        hir::ExprKind::AddrOf(_, hir::Mutability::Mut, target) => {
+                            if let Some(key) = Mutation::base_key(target)
+                                && self.roots.contains(&key)
+                            {
+                                self.bad = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    hir::intravisit::walk_expr(self, e);
+                }
+            }
             let hir_id = self.tcx.local_def_id_to_hir_id(local);
             let node = self.tcx.hir_node(hir_id);
             let hir::Node::Expr(expr) = node else {

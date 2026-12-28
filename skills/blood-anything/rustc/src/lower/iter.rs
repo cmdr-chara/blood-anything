@@ -6122,7 +6122,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         };
         let _ = closure;
-        if self.program.types.slice_iter_element(source_ty).is_none() {
+        // The source is either a bare slice cursor or an enumerated one:
+        // enumerate adds the count to the machine tuple, matching core.
+        let enumerated_inner = self
+            .program
+            .types
+            .enumerate_inner(source_ty)
+            .filter(|inner| self.program.types.slice_iter_element(*inner).is_some());
+        if self.program.types.slice_iter_element(source_ty).is_none() && enumerated_inner.is_none() {
             return Ok(None);
         }
         let n = recv.hir_id.local_id.as_u32();
@@ -6133,20 +6140,46 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Pull the inner slice cursor exactly like slice_terminal: the
         // snapshot is immutable and owned, so copying the front element is
         // the shared read rustc performs.
-        let Some(element) = self.program.types.slice_iter_element(source_ty) else {
+        let bare = self.program.types.slice_iter_element(source_ty);
+        let element = bare.or_else(|| {
+            enumerated_inner
+                .and_then(|inner| self.program.types.slice_iter_element(inner))
+        });
+        let Some(element) = element else {
             return Ok(None);
         };
         let item = self.ty(element)?;
-        let start = format!("{place}.0.1.0");
-        let end = format!("{place}.0.1.1");
-        let data = format!("{place}.0.0");
+        let cursor_root = if enumerated_inner.is_some() {
+            format!("{place}.0.0")
+        } else {
+            format!("{place}.0")
+        };
+        let start = format!("{cursor_root}.1.0");
+        let end = format!("{cursor_root}.1.1");
+        let data = format!("{cursor_root}.0");
         let pulled = self.unique_local(format!("baScanPulled{n}"));
         let value = self.unique_local(format!("baScanElem{n}"));
-        lines.push(format!(
-            "let {pulled}: Option<{item}> = if {start} >= {end} {{ Option<{item}>.None }} else {{ let {value}: {item} = ({data})[{start}]
+        if enumerated_inner.is_some() {
+            // core's Enumerate yields (count, item) and advances the count
+            // only when the inner iterator produced an element.
+            let count = format!("{place}.0.1");
+            let pair = self.unique_local(format!("baScanPair{n}"));
+            let index = self.unique_local(format!("baScanIndex{n}"));
+            lines.push(format!(
+                "let {pulled}: Option<(u64, {item})> = if {start} >= {end} {{ Option<(u64, {item})>.None }} else {{ let {index}: u64 = {count}
+    let {value}: {item} = ({data})[{start}]
+    {start} += 1
+    {count} += 1
+    let {pair}: (u64, {item}) = ({index}, {value})
+    Option<(u64, {item})>.Some({pair}) }}"
+            ));
+        } else {
+            lines.push(format!(
+                "let {pulled}: Option<{item}> = if {start} >= {end} {{ Option<{item}>.None }} else {{ let {value}: {item} = ({data})[{start}]
     {start} += 1
     Option<{item}>.Some({value}) }}"
-        ));
+            ));
+        }
         // The yield type is the closure's Option payload, never the source
         // element: scan maps through the state machine.
         let closure_parts = scan_args.type_at(2);

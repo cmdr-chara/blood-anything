@@ -77,6 +77,25 @@ pub fn capture_relay() -> f64 {
     a * 10.0 + b
 }
 
+pub fn enum_scan() -> f64 {
+    let data = [2.0f64, 5.0, 3.0];
+    let window: usize = 2;
+    let alpha = 0.5f64;
+    let mut it = data.iter().enumerate().scan(0.0f64, move |ma, (i, x)| {
+        *ma = if i <= window {
+            f64::midpoint(*ma, *x)
+        } else {
+            alpha * *x + (1.0 - alpha) * *ma
+        };
+        Some(*ma)
+    });
+    let mut total = 0.0;
+    while let Some(v) = it.next() {
+        total += v;
+    }
+    total
+}
+
 pub fn collision_two_closures() -> f64 {
     let data = [1.0f64, 2.0, 3.0];
     let mut add = data.iter().scan(0.0f64, |acc, x| {
@@ -105,10 +124,10 @@ def oracle():
         )
         (root / "src" / "lib.rs").write_text(LIB)
         main = (
-            'fn main() { println!("{}|{}|{}|{}|{}|{}", scanor::consume_scan_while(),'
+            'fn main() { println!("{}|{}|{}|{}|{}|{}|{}", scanor::consume_scan_while(),'
             " scanor::scan_resume_after_none(), scanor::scan_first_only(),"
             ' scanor::collision_two_closures(), scanor::consume_weighted(),'
-            ' scanor::capture_relay()); }\n'
+            ' scanor::capture_relay(), scanor::enum_scan()); }\n'
         )
         (root / "src" / "main.rs").write_text(main)
         out = subprocess.run(
@@ -139,9 +158,9 @@ class ScanValue(unittest.TestCase):
             blocked = {f["rust"]: f["todo"] for f in data["functions"] if f["todo"]}
             for wanted in ["make_scan", "consume_scan_while", "scan_resume_after_none",
                            "scan_first_only", "collision_two_closures",
-                           "make_weighted", "consume_weighted", "capture_relay"]:
+                           "make_weighted", "consume_weighted", "capture_relay", "enum_scan"]:
                 self.assertNotIn(wanted, blocked, blocked.get(wanted))
-            wh, resume, first, coll, weighted, relay = vals
+            wh, resume, first, coll, weighted, relay, enum_total = vals
             test = target / "scan_test.blood"
             test.write_text(
                 "namespace baport\n\n"
@@ -157,6 +176,8 @@ class ScanValue(unittest.TestCase):
                 f"    assert r == {weighted}f64 }}\n"
                 'test "capture same body" { let r: f64 = capture_relay()\n'
                 f"    assert r == {relay}f64 }}\n"
+                'test "enumerate scan" { let r: f64 = enum_scan()\n'
+                f"    assert r == {enum_total}f64 }}\n"
             )
             out = subprocess.run(
                 ["blood", "test", "--engine", "native", "--db", str(root / "db"),
@@ -165,7 +186,7 @@ class ScanValue(unittest.TestCase):
                 env={"PATH": "/tmp/blood-tools:/usr/bin:/bin",
                      "BLOOD_NO_VERDICT_CACHE": "1"},
             )
-            self.assertIn("executed=6 passed=6 failed=0 skipped=0 refused=0", out.stdout + out.stderr)
+            self.assertIn("executed=7 passed=7 failed=0 skipped=0 refused=0", out.stdout + out.stderr)
 
 
 if __name__ == "__main__":
