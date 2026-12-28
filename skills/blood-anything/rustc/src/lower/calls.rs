@@ -4212,6 +4212,29 @@ impl<'tcx> Lower<'_, 'tcx> {
                         return Err("local trait witness".into());
                     }
                     self.concrete_witnesses.push((owner, actual));
+                    if self.program.concrete_local_witness(owner, actual).is_none()
+                        && crate::types::unique_blanket_trait(self.tcx, owner)
+                        && key.args.is_none()
+                    {
+                        // No concrete impl exists anywhere and the single
+                        // blanket covers every type: the only possible blood
+                        // witness forwards to the monomorphic instances of
+                        // the default bodies. Those exist only when the
+                        // concrete dispatch chain is built, so seed the
+                        // instance of this very callee and lower the body
+                        // again once it is available; the retried lowering
+                        // resolves the chain concretely and the witness
+                        // requirement disappears.
+                        let seed = Key {
+                            id: key.id,
+                            args: Some(instantiation),
+                            array_views: 0,
+                        };
+                        if !self.program.functions.contains_key(&seed) {
+                            self.request = Some(seed);
+                            return Err("unique blanket instance seed".into());
+                        }
+                    }
                 }
                 if self.tcx.is_diagnostic_item(sym::IntoIterator, owner)
                     && !actual.has_non_region_param()

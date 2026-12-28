@@ -6367,6 +6367,9 @@ impl<'tcx> Program<'tcx> {
                 .all(|op| self.range_iterator_operation_supported(op, item, *reductions));
         }
         let Some((imp, implementor_ty)) = self.concrete_local_witness(owner, actual) else {
+            if crate::types::unique_blanket_trait(tcx, owner) && !actual.has_non_region_param() {
+                return self.unique_blanket_forwarding_supported(owner, actual);
+            }
             if tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, owner)
                 && self
                     .functions
@@ -6457,6 +6460,73 @@ impl<'tcx> Program<'tcx> {
                 .get(&key)
                 .is_some_and(|target| target.supports_operation(operation))
             {
+                return false;
+            }
+        }
+        true
+    }
+
+    // A trait whose only implementation is a single blanket over a bare
+    // parameter has no concrete witness impl to look up, yet a witness
+    // exists in blood exactly when the forwarding emission can write it:
+    // every demanded row must have a monomorphic instance of the trait
+    // default body for this implementor — instance existence being the
+    // rustc proof of the blanket predicates — in the demonstrated
+    // one-argument move-receiver shape, with rustc resolution confirming
+    // the default and no hidden effects. This mirrors
+    // synthesized_blanket_trait_forwarding; both must change together.
+    fn unique_blanket_forwarding_supported(&self, tr: DefId, actual: Ty<'tcx>) -> bool {
+        let tcx = self.types.tcx;
+        let erased = tcx.erase_and_anonymize_regions(actual);
+        let operations: BTreeMap<String, Operation> = self
+            .functions
+            .values()
+            .filter(|f| f.todo.is_none())
+            .flat_map(|f| &f.operations)
+            .filter(|op| op.owner == tr)
+            .map(|op| (op.name.clone(), op.clone()))
+            .collect();
+        if operations.is_empty() {
+            return false;
+        }
+        for operation in operations.values() {
+            if !crate::types::unique_blanket_dispatch(tcx, tr, operation.method) {
+                return false;
+            }
+            if operation.arg_count != 1 || !operation.declaration.contains("(move arg0: Self)") {
+                return false;
+            }
+            let mut found = false;
+            let mut multiplicity = 0usize;
+            for (key, f) in &self.functions {
+                if key.id != operation.method || key.args.is_none() || f.todo.is_some() {
+                    continue;
+                }
+                let args = key.args.unwrap();
+                if args.has_non_region_param() {
+                    continue;
+                }
+                if tcx.erase_and_anonymize_regions(args.type_at(0)) != erased {
+                    continue;
+                }
+                if !f.effects.needs.is_empty() || !f.effects.fails.is_empty() {
+                    continue;
+                }
+                let Ok(Some(instance)) = ty::Instance::try_resolve(
+                    tcx,
+                    ty::TypingEnv::fully_monomorphized(),
+                    operation.method,
+                    args,
+                ) else {
+                    continue;
+                };
+                if instance.def_id() != operation.method {
+                    continue;
+                }
+                multiplicity += 1;
+                found = true;
+            }
+            if !found || multiplicity != 1 {
                 return false;
             }
         }
