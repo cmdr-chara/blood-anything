@@ -7855,8 +7855,20 @@ fn synthesized_blanket_trait_forwarding<'tcx>(
             if key.id != operation.method || key.args.is_none() || f.todo.is_some() {
                 continue;
             }
+            // Instances keyed with any residual parameter anywhere in the
+            // arguments — not only in the receiver — cannot be resolved in
+            // a fully monomorphized environment.
+            if key.args.unwrap().has_non_region_param() {
+                continue;
+            }
             let implementor_ty = key.args.unwrap().type_at(0);
             if implementor_ty.has_non_region_param() {
+                continue;
+            }
+            // The forwarding row declares no services or fail channels:
+            // an instance needing either would hide effects the trait
+            // contract does not carry, so it is outside the proven shape.
+            if !f.effects.needs.is_empty() || !f.effects.fails.is_empty() {
                 continue;
             }
             // rustc resolution on the concrete implementor must confirm
@@ -7912,10 +7924,14 @@ fn synthesized_blanket_trait_forwarding<'tcx>(
         if colliding.contains(&implementor) {
             continue;
         }
+        // Two instances of a single operation — possible when the method
+        // has its own type parameters fixed differently at two use sites —
+        // collapse in the map below. Require exact multiplicity, not only
+        // row coverage, so nothing is silently overwritten.
+        if rows.len() != operations.len() {
+            continue;
+        }
         let row_map: BTreeMap<String, String> = rows.into_iter().collect();
-        // Duplicate row names from distinct methods collapse in the map:
-        // the count check below then fails and the impl is skipped, which
-        // is the conservative direction.
         if row_map.len() != operations.len()
             || operations.keys().any(|row| !row_map.contains_key(row))
         {
@@ -7929,11 +7945,18 @@ fn synthesized_blanket_trait_forwarding<'tcx>(
         let mut trait_args: Vec<String> = Vec::new();
         let mut failed = false;
         for assoc in &associated {
-            if tcx.generics_of(tcx.parent(*assoc)).own_params.iter().filter(|param| {
-                matches!(param.kind, ty::GenericParamDefKind::Type { .. })
-                    && param.name != rustc_span::kw::SelfUpper
-            }).count() != 0
-            {
+            // A projection is provable with one type argument only when
+            // the parent trait carries no further type, const or lifetime
+            // parameters of its own: any of them would have to appear in
+            // the projection arguments and cannot be recovered here.
+            if tcx.generics_of(tcx.parent(*assoc)).own_params.iter().any(|param| {
+                match param.kind {
+                    ty::GenericParamDefKind::Type { .. } => {
+                        param.name != rustc_span::kw::SelfUpper
+                    }
+                    ty::GenericParamDefKind::Lifetime | ty::GenericParamDefKind::Const { .. } => true,
+                }
+            }) {
                 failed = true;
                 break;
             }
