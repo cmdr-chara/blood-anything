@@ -103,5 +103,47 @@ class VecLoanMutationRefusalTest(unittest.TestCase):
         key = [k for k in body if "mutate_through_view" in k][0]
         self.assertEqual(body[key], "vector loan payload mutation", body[key])
 
+INDIRECT_SRC = """
+use std::collections::VecDeque;
+use std::cell::Cell;
+pub struct It { c: Cell<u32> }
+impl It {
+    pub fn bump(&self) { self.c.set(self.c.get() + 1) }
+}
+pub fn touch(x: &It) { x.bump() }
+pub struct MP {
+    buf: VecDeque<It>,
+}
+impl MP {
+    pub fn via_helper(&mut self) {
+        if let Some(r) = self.buf.front() {
+            touch(r);
+        }
+    }
+    pub fn via_alias(&mut self) {
+        if let Some(r) = self.buf.front() {
+            let y = r;
+            y.bump();
+        }
+    }
+    pub fn via_nested_closure(&mut self) {
+        if let Some(r) = self.buf.front() {
+            let f = || r.bump();
+            f();
+        }
+    }
+}
+"""
+
+
+class VecLoanIndirectMutationTest(unittest.TestCase):
+    def test_indirect_mutations_refused(self):
+        data, _ = translate(INDIRECT_SRC)
+        body = {f["rust"].split("(")[0]: f["todo"] for f in data["functions"]}
+        for name in ("via_helper", "via_alias", "via_nested_closure"):
+            key = [k for k in body if name in k][0]
+            self.assertEqual(body[key], "vector loan payload mutation", (name, body[key]))
+
+
 if __name__ == "__main__":
     unittest.main()
