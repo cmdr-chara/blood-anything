@@ -2918,6 +2918,37 @@ impl<'tcx> Lower<'_, 'tcx> {
                 };
                 return Ok((format!("0..{len}"), false));
             }
+            // `<[T]>::repeat(count)` concatenates count copies of an immutable
+            // slice. Evaluate the receiver before count, then build that finite
+            // vector in row order. Restricting to primitive Copy elements makes
+            // indexed reads exact for both by-value and by-reference consumers.
+            if op.as_str() == "repeat"
+                && args.len() == 1
+                && self.inherent_slice_method(id, &["repeat"])
+            {
+                let owner = self.check.expr_ty(recv).peel_refs();
+                let ty::Slice(element) = *owner.kind() else {
+                    return Err("repeat slice owner".into());
+                };
+                if !element.is_primitive() || wide_int(element) || element.is_str() {
+                    return Err("repeat slice element".into());
+                }
+                let source = self.collection(recv, true, setup)?;
+                let count = self.expr(&args[0])?;
+                let n = x.hir_id.local_id.as_u32();
+                let times = self.unique_local(format!("baRepeatTimes{n}"));
+                let capacity = self.unique_local(format!("baRepeatCapacity{n}"));
+                let output = self.unique_local(format!("baRepeatSlice{n}"));
+                let outer = self.unique_local(format!("baRepeatOuter{n}"));
+                let value = self.unique_local(format!("baRepeatItem{n}"));
+                setup.push(format!("let {times}: u64 = {count}"));
+                setup.push(format!("let {capacity}: u64 = {source}.len() * {times}"));
+                setup.push(format!("let {output}: Vec<{}> = []", self.ty(element)?));
+                setup.push(format!(
+                    "for {outer} in 0..{times} {{ for {value} in {source} {{ {output}.push({value}) }} }}"
+                ));
+                return Ok((output, true));
+            }
             if args.is_empty()
                 && self.inherent_slice_method(id, &["iter", "iter_mut"])
                 && let E::Path(ref path) = recv.kind
@@ -6086,12 +6117,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("mutable zip binding".into());
         };
         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-        let ty::Slice(element) = *self.check.expr_ty(source).peel_refs().kind() else {
+        let source_owned_vec = matches!(self.check.expr_ty(source).kind(), ty::Adt(def, _)
+            if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                && !self.check.expr_ty_adjusted(source).is_ref());
+        let element = if source_owned_vec {
+            let ty::Adt(_, args) = self.check.expr_ty(source).kind() else {
+                return Err("mutable zip shared slice".into());
+            };
+            args.type_at(0)
+        } else if let ty::Slice(element) = *self.check.expr_ty(source).peel_refs().kind() {
+            element
+        } else {
             return Err("mutable zip shared slice".into());
         };
+        let right_binding = matches!(right.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None));
+        let right_reference = matches!(right.kind, PatKind::Ref(inner, ..)
+            if matches!(inner.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None)));
         if dots.as_opt_usize().is_some()
-            || !matches!(right.kind, PatKind::Ref(inner, ..)
-                if matches!(inner.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None)))
+            || !(if source_owned_vec { right_binding } else { right_reference })
             || !matches!(self.check.pat_ty(left).kind(), ty::Ref(_, item, hir::Mutability::Mut)
                 if self.tcx.type_is_copy_modulo_regions(env, *item))
             || !self.tcx.type_is_copy_modulo_regions(env, element)
@@ -6133,7 +6176,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let mut setup = Vec::new();
         let place = self.exclusive_place(target, &mut setup)?.ok_or("mutable zip place")?;
-        let other = if matches!(element.kind(), ty::Alias(..)) && matches!(source.kind, E::MethodCall(..)) {
+        let other = if source_owned_vec {
+            let mut source_steps = Vec::new();
+            let mut source_item = self.unique_local("baZipSourceItem".into());
+            let (other, indexable) = self.pipeline_mode(
+                source, true, &mut setup, &mut source_steps, &mut source_item, true,
+            )?;
+            if !indexable || !source_steps.is_empty() {
+                return Err("mutable zip owned source".into());
+            }
+            other
+        } else if matches!(element.kind(), ty::Alias(..)) && matches!(source.kind, E::MethodCall(..)) {
             self.projected_slice_snapshot(source, element, &mut setup)?
         } else {
             let other = self.unique_local("baZipSource".into());
@@ -6143,7 +6196,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         let len = self.zip_length(zip, &format!("{place}.len()"), &format!("{other}.len()"), None, &mut setup)?;
         let index = self.unique_local("baZipIndex".into());
         let slot = format!("{place}[{index}]");
-        let item = format!("{other}[{index}]");
+        let raw_item = format!("{other}[{index}]");
+        let item = if source_owned_vec && matches!(element.kind(), ty::Param(_) | ty::Alias(..)) {
+            // Blood cannot move a generic element out of vector storage.
+            // Rust Copy is bitwise even when the type also implements Clone
+            // by hand, so read it through the explicit Copy witness instead.
+            let copy = self.tcx.lang_items().copy_trait().ok_or("Copy trait")?;
+            self.propagated_refs
+                .borrow_mut()
+                .push(ty::TraitRef::new(self.tcx, copy, [element]));
+            format!(
+                "{}.copy_value({raw_item})",
+                crate::types::trait_name(self.tcx, copy)
+            )
+        } else {
+            raw_item
+        };
         let step = self.inline_iterator_closure(
             closure,
             [(left, slot.as_str()), (right, item.as_str())],
@@ -6502,7 +6570,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.iterator_method(e, "for_each")
             && let E::MethodCall(_, left, [right], _) = recv.kind
             && self.iterator_method(recv, "zip")
-            && crate::types::shared_slice(self.check.expr_ty(right))
+            && (crate::types::shared_slice(self.check.expr_ty(right))
+                || matches!(self.check.expr_ty(right).kind(), ty::Adt(def, _)
+                    if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                        && !self.check.expr_ty_adjusted(right).is_ref()))
             && let E::MethodCall(_, target, [], _) = left.kind
             && matches!(self.check.expr_ty(target).peel_refs().kind(), ty::Slice(_) | ty::Array(..))
             && crate::types::mutable_slice(self.check.expr_ty_adjusted(target))
