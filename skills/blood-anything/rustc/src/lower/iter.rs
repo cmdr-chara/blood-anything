@@ -5950,14 +5950,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         };
         let source_ty = self.check.expr_ty(receiver).peel_refs();
-        if matches!(element.kind(), ty::Param(_)) && source_ty.is_slice() {
+        let vector = self.program.types.vec_element(source_ty) == Some(element);
+        if let ty::Param(param) = element.kind()
+            && (source_ty.is_slice() || vector)
+        {
             let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-            if !self.tcx.type_is_copy_modulo_regions(env, element) {
+            if !self.tcx.type_is_copy_modulo_regions(env, element)
+                && !(vector && self.program.functions[&self.key].copies.contains(&param.index))
+            {
                 return Ok(None);
             }
             self.copy_witness(element)?;
             let element_ty = self.ty(element)?;
-            let source = self.expr(receiver)?;
+            let mut source = self.expr(receiver)?;
+            if vector {
+                source = format!("({source})[..]");
+            }
             return Ok(Some(format!("baSliceCursor<{element_ty}>({source})")));
         }
         if wide_int(element) || !self.program.types.slice_snapshot_element(element) {

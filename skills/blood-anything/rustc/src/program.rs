@@ -9261,6 +9261,19 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 continue;
             }
             if writable {
+                // A detached copy requires both the operation witness and
+                // Blood's Copy bound. Record the latter before rechecking
+                // callers, even when they precede the callee in source order.
+                // Otherwise the late legacy retry discards the witness.
+                if let Witness::Trait(tr) = kind
+                    && Some(tr) == tcx.lang_items().copy_trait()
+                    && let ty::Param(param) = self_ty.kind()
+                {
+                    let f = program.functions.get_mut(key).unwrap();
+                    if f.copies.insert(param.index) {
+                        ensure_generic_bound(&mut f.generics, owner.as_ref().unwrap(), "Copy");
+                    }
+                }
                 writes.push((*key, owner.unwrap(), bound));
             } else {
                 unwritable.insert(*key);

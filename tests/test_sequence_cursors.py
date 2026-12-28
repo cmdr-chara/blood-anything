@@ -42,6 +42,22 @@ pub fn cloned_back<T: Clone>(c: &mut Iter<'_, T>) -> Option<T> {
 }
 pub fn generic_snapshot<T: Copy>(c: &[T]) -> Iter<'_, T> { c.iter() }
 pub fn snapshot_bytes(c: &[u8]) -> Iter<'_, u8> { generic_snapshot(c) }
+pub struct Bucket<T> { pub values: Vec<T> }
+pub fn relay<T>(c: &Bucket<T>) -> Iter<'_, T> { c.scan() }
+impl<T> Bucket<T> {
+    pub fn scan(&self) -> Iter<'_, T> { self.values.iter() }
+}
+pub fn bytes(c: &Bucket<u8>) -> Iter<'_, u8> { relay(c) }
+pub fn outer(c: &Bucket<u8>) -> Iter<'_, u8> { bytes(c) }
+pub fn cells(c: &Bucket<std::cell::Cell<u8>>) {
+    for v in c.scan() { v.set(99) }
+}
+pub struct Loud(pub u8);
+impl Clone for Loud { fn clone(&self) -> Self { panic!() } }
+pub fn loud(c: &Bucket<Loud>) -> Iter<'_, Loud> { c.scan() }
+pub fn refs<'a>(c: &'a Bucket<&'a std::cell::Cell<u8>>) -> Iter<'a, &'a std::cell::Cell<u8>> {
+    c.scan()
+}
 pub fn duplicate<'a, T: Copy>(c: &Iter<'a, T>) -> Iter<'a, T> { c.clone() }
 pub fn duplicate_bytes<'a>(c: &Iter<'a, u8>) -> Iter<'a, u8> { duplicate(c) }
 pub fn cloned_snapshot<T: Clone>(c: &[T]) -> Iter<'_, T> { c.iter() }
@@ -50,12 +66,17 @@ pub fn no_copy<'a, T>(c: &mut Iter<'a, T>) -> Option<&'a T> { c.next() }
         oracle = """
 fn main() {
     let mut c = snapshot_bytes(&[11u8, 3, 0, 7, 5]);
+    let bucket = Bucket { values: vec![11u8, 3, 0, 7, 5] };
+    let mut from_vec = outer(&bucket);
     for _ in 0..4 {
+        assert_eq!(c.as_slice(), from_vec.as_slice());
         let mut copy = duplicate_bytes(&c);
         let first = front_byte(&mut copy);
         assert_eq!(first, front_byte(&mut duplicate_bytes(&c)));
         println!("{first:?}");
-        for value in [front_byte(&mut c), back_byte(&mut c)] {
+        let pair = [front_byte(&mut c), back_byte(&mut c)];
+        assert_eq!(pair, [front_byte(&mut from_vec), back_byte(&mut from_vec)]);
+        for value in pair {
             println!("{value:?}");
         }
         println!("{}", show_bytes(&c));
@@ -70,21 +91,26 @@ fn main() {
             subprocess.run([*CLI, rust, port], check=True, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
             blocked = {f["rust"] for f in report["functions"] if f["todo"]}
-            self.assertEqual(blocked, {"cloned_back", "cloned_snapshot", "no_copy"})
+            self.assertEqual(blocked, {"cloned_back", "cloned_snapshot", "no_copy",
+                                       "cells", "loud", "refs"})
             rust.write_text(source + oracle)
             subprocess.run(["rustc", "+" + TOOLCHAIN, rust, "-o", root / "oracle"], check=True)
             expected = subprocess.check_output([root / "oracle"], text=True).splitlines()
             self.assertEqual(len(expected), 16)
             cases = ["namespace baport"]
             for front, back, show, snapshot, duplicate in [
-                ("read_front<u8>", "read_back<u8>", "show<u8>", "generic_snapshot<u8>", "duplicate<u8>"),
-                ("read_front__u8", "read_back__u8", "show__u8", "generic_snapshot__u8", "duplicate__u8"),
-                ("front_byte", "back_byte", "show_bytes", "snapshot_bytes", "duplicate_bytes"),
+                ("read_front<u8>", "read_back<u8>", "show<u8>", "generic_snapshot<u8>(data[..])", "duplicate<u8>"),
+                ("read_front__u8", "read_back__u8", "show__u8", "generic_snapshot__u8(data[..])", "duplicate__u8"),
+                ("front_byte", "back_byte", "show_bytes", "snapshot_bytes(data[..])", "duplicate_bytes"),
+                *(("front_byte", "back_byte", "show_bytes",
+                   f"{call}(Bucket<u8> {{ values: move data }})", "duplicate_bytes")
+                  for call in ("Bucket_T__scan<u8>", "Bucket_T__scan__u8", "relay<u8>", "relay__u8",
+                               "bytes", "outer")),
             ]:
                 cases.extend([
-                    f'test "alternating {front} and {back}" {{',
+                    f'test "alternating reads from {snapshot}" {{',
                     "    let data: Vec<u8> = [11u8, 3u8, 0u8, 7u8, 5u8]",
-                    f"    let c = {snapshot}(data[..])",
+                    f"    let c = {snapshot}",
                 ])
                 for index in range(0, len(expected), 4):
                     cloned, first, last, remaining = expected[index:index + 4]
@@ -108,7 +134,7 @@ fn main() {
                 ["blood", "test", "--engine", "native", "--db", root / "native.db"],
                 cwd=port, env=env, stderr=subprocess.STDOUT, text=True,
             )
-            self.assertIn("picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0", run)
+            self.assertIn("listed=0 picked=9 executed=9 passed=9 failed=0 skipped=0 refused=0", run)
 
     def test_exact_chunk_observers_exclude_remainder(self):
         source = """

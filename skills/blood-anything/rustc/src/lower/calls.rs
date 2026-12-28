@@ -4133,6 +4133,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Only the parameters marked Copy in the generated signature need
         // copyable substitutions. In particular, Self::Item: Copy says
         // nothing about Self. Use rustc's indices, which include lifetimes.
+        let caller = &self.program.functions[&self.key];
+        let copy_argument = |actual: Ty<'tcx>| {
+            matches!(actual.kind(), ty::Param(param) if caller.copies.contains(&param.index))
+                || (caller.legacy_copy && actual.has_non_region_param())
+                || self.program.types.is_copy(actual)
+        };
         if key.args.is_none()
             && let Some(args) = instantiation
         {
@@ -4141,12 +4147,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .get(index as usize)
                     .and_then(|arg| arg.as_type())
                     .ok_or("unresolved copy argument")?;
-                let copy = if self.program.functions[&self.key].legacy_copy {
-                    actual.has_non_region_param() || self.program.types.is_copy(actual)
-                } else {
-                    self.program.types.is_copy(actual)
-                };
-                if !copy {
+                if !copy_argument(actual) {
                     return Err("generic argument that moves".into());
                 }
             }
@@ -4182,11 +4183,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .generics
                         .iter()
                         .any(|generic| generic.starts_with(&format!("{name}: Copy")))
-                    && !(if self.program.functions[&self.key].legacy_copy {
-                        actual.has_non_region_param() || self.program.types.is_copy(actual)
-                    } else {
-                        self.program.types.is_copy(actual)
-                    })
+                    && !copy_argument(actual)
                 {
                     return Err("generic argument that moves".into());
                 }
