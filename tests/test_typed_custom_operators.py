@@ -68,11 +68,24 @@ pub fn point_real(n: i32) -> i32 {
 }
 """)
         report, items = self.translate(source, self.root / "port", "--verify", "--edges")
-        # The derived Debug impl is attempted but float fields stay TODO; derived
-        # implementations are reported separately from the function inventory.
+        # Derived implementations are reported separately from source bodies.
         self.assertEqual(report["blocked"], 0)
         derived = {item["name"]: item for item in report["derived"]}
-        self.assertEqual(derived["Point_fmt_debug"]["todo"], "fmt debug value")
+        self.assertIsNone(derived["Point_fmt_debug"]["todo"])
+        port = self.root / "port"
+        (port / "point_test.blood").write_text("""namespace baport
+test "derived Point preserves floating coordinates" {
+    let p = Point_new(-0.0, 1.25)
+    assert Point_fmt_debug(p) == "Point { x: -0.0, y: 1.25 }"
+}
+""")
+        result = subprocess.check_output(
+            ["blood", "test", "point_test.blood", "--engine", "native",
+             "--db", self.root / "point.db"],
+            cwd=port, text=True, stderr=subprocess.STDOUT,
+            env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
+        )
+        self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", result)
         self.assertEqual(report["verified_symbols"], ["point_real"])
         self.assertEqual(report["verified_samples"], 32)
         self.assertIsNone(items["Point_consecutive_orientation"]["todo"])
