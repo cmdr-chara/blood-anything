@@ -6287,15 +6287,20 @@ impl<'tcx> Program<'tcx> {
             && crate::types::is_std_iter_fuse(tcx, actual)
             && let ty::Adt(def, args) = actual.kind()
         {
-            let operations = self.functions.values()
+            let operations: BTreeMap<String, Operation> = self.functions.values()
                 .filter(|f| f.todo.is_none())
                 .flat_map(|f| &f.operations)
                 .filter(|op| op.owner == owner)
                 .map(|op| (op.name.clone(), op.clone()))
                 .collect();
             let fuse = self.types.external_name(def.did());
+            let collect_exact = !operations
+                .values()
+                .any(|operation| iterator_collect_row(tcx, operation))
+                || collect_size_hint_exact(self, owner, actual, 0);
             return fuse_iterator_implementation(tcx, &trait_name(tcx, owner), &fuse, &operations).is_some()
-                && self.concrete_local_witness_supported(owner, args.type_at(0));
+                && self.concrete_local_witness_supported(owner, args.type_at(0))
+                && collect_exact;
         }
         if tcx.lang_items().iterator_trait() == Some(owner)
             && let Some(inner) = crate::types::enumerate_cursor_inner(tcx, actual)
@@ -6310,7 +6315,11 @@ impl<'tcx> Program<'tcx> {
             let enumerate = self.types.external_name(def.did());
             let generatable = enumerate_iterator_implementation(tcx, &trait_name(tcx, owner), &enumerate, &operations).is_some();
             let rec = self.concrete_local_witness_supported(owner, args.type_at(0));
-            return generatable && rec;
+            let collect_exact = !operations
+                .values()
+                .any(|operation| iterator_collect_row(tcx, operation))
+                || collect_size_hint_exact(self, owner, actual, 0);
+            return generatable && rec && collect_exact;
         }
         if (tcx.is_diagnostic_item(rustc_span::sym::Borrow, owner)
             || tcx.is_diagnostic_item(rustc_span::sym::BorrowMut, owner))
@@ -6419,6 +6428,12 @@ impl<'tcx> Program<'tcx> {
                     return false;
                 }
                 if terminal_default && iterator_terminal_chain_overridden(tcx, imp, operation.owner) {
+                    return false;
+                }
+                if terminal_default
+                    && iterator_collect_row(tcx, operation)
+                    && !collect_size_hint_exact(self, owner, implementor_ty, 0)
+                {
                     return false;
                 }
                 continue;
@@ -7604,9 +7619,11 @@ fn iterator_size_hint_trait_default(
 // operations; the index-free rows carry no iteration state, so no dispatch
 // chain is involved. Non-primitive items stay unsupported here — user-type
 // comparisons need the type's own witness resolution.
-// Validation-side mirror of the item row synthesis: same applicability
-// without building the method text.
-fn synthesized_iterator_item_row_supported<'tcx>(
+// Shared applicability predicate for the item row synthesis, used by both
+// emission and validation. Restricted to scalar integers, bool and char:
+// float comparisons diverge on NaN through the primitive three-way form,
+// and wide integers are emulated pairs whose primitive ordering is wrong.
+fn item_row_applicable<'tcx>(
     tcx: TyCtxt<'tcx>,
     operation: &Operation<'tcx>,
     implementor_ty: Ty<'tcx>,
@@ -7622,7 +7639,22 @@ fn synthesized_iterator_item_row_supported<'tcx>(
     let Some(item) = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem) else {
         return false;
     };
-    implemented_type(tcx, implementor_ty, item).is_some_and(|ty| ty.is_primitive())
+    implemented_type(tcx, implementor_ty, item).is_some_and(|ty| {
+        matches!(
+            ty.kind(),
+            ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char
+        ) && !crate::types::wide_int(ty)
+    })
+}
+
+// Validation-side mirror of the item row synthesis: same applicability
+// without building the method text.
+fn synthesized_iterator_item_row_supported<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    operation: &Operation<'tcx>,
+    implementor_ty: Ty<'tcx>,
+) -> bool {
+    item_row_applicable(tcx, operation, implementor_ty)
 }
 
 fn synthesized_iterator_item_row<'tcx>(
@@ -7635,10 +7667,7 @@ fn synthesized_iterator_item_row<'tcx>(
     if !tcx.is_lang_item(operation.owner, crate::LangItem::Iterator) {
         return None;
     }
-    if !matches!(
-        operation.name.as_str(),
-        "item_clone" | "item_cmp" | "item_eq" | "item_ne" | "item_lt"
-    ) {
+    if !item_row_applicable(tcx, operation, implementor_ty) {
         return None;
     }
     let item = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)?;
@@ -7770,6 +7799,64 @@ fn iterator_terminal_trait_default(
 // The terminal trait defaults are exact only for implementors overriding
 // none of the dispatch-chain members. nth delegates through advance_by,
 // count and last through fold, and all three reach try_fold.
+
+// collect rows mirror Vec::from_iter, which calls size_hint after the first
+// successful next and again inside the extend loop a number of times that
+// depends on intentionally unspecified capacity behavior. The synthesized
+// next-loop is therefore exact only when size_hint has no observable
+// effects: the pure trait default, external standard iterators whose
+// arithmetic size hints are effect-free, and adapters whose only effects
+// are the inner iterator's, resolved recursively.
+fn iterator_collect_row<'tcx>(tcx: TyCtxt<'tcx>, operation: &Operation<'tcx>) -> bool {
+    tcx.is_lang_item(operation.owner, crate::LangItem::Iterator)
+        && (operation.name.starts_with("item_collect") || operation.name.starts_with("item_from_iter"))
+}
+
+fn size_hint_def_id(tcx: TyCtxt<'_>, owner: DefId) -> Option<DefId> {
+    tcx.associated_items(owner)
+        .in_definition_order()
+        .find(|item| item.name().as_str() == "size_hint")
+        .map(|item| item.def_id)
+}
+
+fn collect_size_hint_exact<'tcx>(
+    program: &Program<'tcx>,
+    owner: DefId,
+    implementor_ty: Ty<'tcx>,
+    depth: usize,
+) -> bool {
+    let tcx = program.types.tcx;
+    if depth > 8 {
+        return false;
+    }
+    // Adapters forward size_hint to the inner iterator: exactness reduces
+    // to the inner type, recursively.
+    if let Some(inner) = crate::types::enumerate_cursor_inner(tcx, implementor_ty) {
+        return collect_size_hint_exact(program, owner, inner, depth + 1);
+    }
+    if crate::types::is_std_iter_fuse(tcx, implementor_ty)
+        && let ty::Adt(_, args) = implementor_ty.kind()
+    {
+        return collect_size_hint_exact(program, owner, args.type_at(0), depth + 1);
+    }
+    // External standard iterators are synthesized with effect-free
+    // arithmetic size hints.
+    if !implementor_ty
+        .peel_refs()
+        .ty_adt_def()
+        .is_some_and(|def| def.did().is_local())
+    {
+        return true;
+    }
+    let Some((imp, _)) = program.concrete_local_witness(owner, implementor_ty) else {
+        return false;
+    };
+    let Some(size_hint) = size_hint_def_id(tcx, owner) else {
+        return false;
+    };
+    !tcx.impl_item_implementor_ids(imp).contains_key(&size_hint)
+}
+
 fn iterator_terminal_chain_overridden(
     tcx: TyCtxt<'_>,
     imp: DefId,
@@ -10977,6 +11064,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         .contains_key(&operation.method)
                 {
                     if iterator_terminal_chain_overridden(tcx, imp, operation.owner) {
+                        supported = false;
+                        break;
+                    }
+                    if iterator_collect_row(tcx, operation)
+                        && !collect_size_hint_exact(&program, operation.owner, implementor_ty, 0)
+                    {
                         supported = false;
                         break;
                     }
