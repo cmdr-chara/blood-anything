@@ -6895,22 +6895,21 @@ if (match {out} {{ .None => (0i64), .Some(_) => (1i64) }}) == (0i64) {{
                 !Self::shape_has_address(&input.shape)
                     || matches!(input.shape, MirShape::MutSliceAddress { .. })
             });
-        let plain_callee = self.tcx().intrinsic(id).is_none()
-            && !self.tcx().is_lang_item(id, LangItem::TryTraitBranch)
-            && !self.tcx().is_lang_item(id, LangItem::TryTraitFromResidual)
-            && matches!(
-                self.tcx().def_kind(id),
-                hir::def::DefKind::Fn | hir::def::DefKind::AssocFn
-            )
-            && self.tcx().is_mir_available(id)
-            && !self.tcx().is_diagnostic_item(sym::Vec, id);
         if inputs
             .iter()
             .any(|input| Self::shape_has_address(&input.shape))
             && !mutable_view_return
-            && !(view_inputs_only && plain_callee)
         {
-            return Err("machine observable address call".into());
+            // A borrow crossing a call is only meaningful if the callee body
+            // itself is expanded here: inside the expansion there is no
+            // boundary, and writes decompose onto the caller backing. No
+            // special handler and no positional fallback may ever observe
+            // the address, so this path returns directly.
+            if !view_inputs_only {
+                return Err("machine observable address call".into());
+            }
+            let (resolved, resolved_args) = self.lower.resolved(id, nested_args);
+            return self.expand_call_nested(resolved, resolved_args, inputs, dest_ty);
         }
         if let Some(value) = self.option_cursor_call(id, nested_args, &inputs, dest_ty)? {
             return Ok(value);
@@ -7655,6 +7654,20 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
         if let Some(next) = self.machine_range_next(resolved, &inputs, dest_ty)? {
             return Ok(next);
         }
+        self.expand_call_nested(resolved, resolved_args, inputs, dest_ty)
+    }
+
+    // Inline expansion of a plain call: validation, the positional
+    // self-recursion fast path, and the structured-then-machine nested
+    // evaluation. This is the only way a borrow-shaped input may cross:
+    // inside the expansion there is no boundary.
+    fn expand_call_nested(
+        &mut self,
+        resolved: rustc_span::def_id::DefId,
+        resolved_args: ty::GenericArgsRef<'tcx>,
+        inputs: Vec<MirValue<'tcx>>,
+        dest_ty: Ty<'tcx>,
+    ) -> Result<MirValue<'tcx>, String> {
         // Local helpers can cross this boundary by value only. A reference
         // or a destructor requires the caller's normal alias and drop tracking.
         if resolved.is_local()

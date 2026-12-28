@@ -81,6 +81,30 @@ pub fn fill_call_indirect<T: Copy>(v: u8, tag: T) -> u8 {
     write_head(buf, v);
     arr[0]
 }
+
+fn take_view(buf: &mut [u8]) -> &mut [u8] {
+    buf
+}
+
+pub fn fill_view_return<T: Copy>(v: u8, tag: T) -> u8 {
+    let mut arr = [0u8; 58];
+    {
+        let buf = take_view(&mut arr);
+        buf[0] = v;
+    }
+    arr[0]
+}
+
+pub fn fill_two_disjoint<T: Copy>(v: u8, tag: T) -> u8 {
+    let mut arr = [0u8; 58];
+    write_head(&mut arr, v);
+    write_head(&mut arr, v + 1);
+    arr[0]
+}
+
+pub fn fill_nested_caller<T: Copy>(v: u8, tag: T) -> u8 {
+    fill_call(v, tag) + 1
+}
 '''
 
 APP_MUT = '''
@@ -102,6 +126,18 @@ pub fn probe_call(x: u32) -> u32 {
 
 pub fn probe_indirect(x: u32) -> u32 {
     gxdep::fill_call_indirect((x % 100) as u8, 0u8) as u32
+}
+
+pub fn probe_view_return(x: u32) -> u32 {
+    gxdep::fill_view_return((x % 100) as u8, 0u8) as u32
+}
+
+pub fn probe_disjoint(x: u32) -> u32 {
+    gxdep::fill_two_disjoint((x % 100) as u8, 0u8) as u32
+}
+
+pub fn probe_two_levels(x: u32) -> u32 {
+    gxdep::fill_nested_caller((x % 100) as u8, 0u8) as u32
 }
 '''
 
@@ -264,6 +300,10 @@ class ExternalInstance(unittest.TestCase):
                 "    assert probe_call(123u32) == 23u32\n"
                 "    assert probe_indirect(7u32) == 7u32\n"
                 "    assert probe_indirect(250u32) == 50u32\n"
+                "    assert probe_view_return(99u32) == 99u32\n"
+                "    assert probe_disjoint(10u32) == 11u32\n"
+                "    assert probe_disjoint(0u32) == 1u32\n"
+                "    assert probe_two_levels(42u32) == 43u32\n"
                 "}\n"
             )
             run = subprocess.run(
