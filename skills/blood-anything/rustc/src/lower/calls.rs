@@ -4390,6 +4390,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                         true
                     }
                 });
+            if index == 1 && function.format_object.is_some() {
+                if bound_args.is_some() {
+                    return Err("bound format object".into());
+                }
+                let caller = &self.program.functions[&self.key];
+                let Some(crate::program::FormatObject::Forward(key)) = caller.format_object else {
+                    values.push(self.format_object_argument(arg)?);
+                    continue;
+                };
+                if self.expr_local(arg) != Some(key)
+                    || !crate::program::object_reborrow(self.check.expr_adjustments(arg))
+                    || self.tcx.erase_and_anonymize_regions(self.check.expr_ty(arg))
+                        != self.tcx.erase_and_anonymize_regions(self.check.expr_ty_adjusted(arg))
+                {
+                    return Err("format object adjustment".into());
+                }
+                self.forwarded_format_args.insert(arg.hir_id);
+                values.push(caller.params[1].0.clone());
+                continue;
+            }
             let mut value = if let Some(&binding) = bound_args.and_then(|args| args.get(index)) {
                 binding.to_owned()
             } else if index == 0
@@ -4477,6 +4497,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                     value = local;
                 }
                 value = format!("mut {value}");
+            } else if index == 0
+                && function.format_object == Some(crate::program::FormatObject::Render)
+                && matches!(arg.kind, E::Path(_) | E::Field(..) | E::Index(..))
+            {
+                // The render body consumes its Copy input. Its representation
+                // may own strings, even when the caller only borrows it.
+                value = format!("move ({value}).clone()");
             } else if function.owned.contains(&index)
                 && matches!(declared.get(index).map(|ty| ty.kind()), Some(ty::Param(param))
                     if borrowed_text.contains(&param.index))
@@ -8110,7 +8137,8 @@ impl<'tcx> Lower<'_, 'tcx> {
     fn inline_dynamic_argument(&self, target: DefId, arg: &'tcx Expr<'tcx>) -> bool {
         crate::types::dynamic(self.check.expr_ty_adjusted(arg)).is_some()
             && self.program.functions.get(&Key::original(target)).is_none_or(|f| {
-                f.todo.is_some() || (f.shared_operation.is_some() && self.key.args.is_some())
+                f.todo.is_some() || f.format_object.is_some()
+                    || (f.shared_operation.is_some() && self.key.args.is_some())
             })
     }
 

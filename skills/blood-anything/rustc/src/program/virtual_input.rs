@@ -12,6 +12,48 @@ pub(crate) fn builtin_reborrow(adjustments: &[Adjustment<'_>]) -> bool {
     })
 }
 
+pub(crate) fn object_reborrow(adjustments: &[Adjustment<'_>]) -> bool {
+    match adjustments {
+        [prefix @ .., last] if matches!(last.kind, Adjust::Pointer(PointerCoercion::Unsize)) =>
+            builtin_reborrow(prefix),
+        _ => builtin_reborrow(adjustments),
+    }
+}
+
+// The signature only proposes a representation. The body must still prove
+// the Display delegation and account for every use of the erased parameter.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum FormatObject {
+    Render,
+    Forward(hir::HirId),
+}
+
+pub(super) fn format_object<'tcx>(
+    types: &Types<'tcx>,
+    id: DefId,
+    body: &'tcx hir::Body<'tcx>,
+    sig: ty::FnSig<'tcx>,
+) -> Option<FormatObject> {
+    let [input, object] = sig.inputs() else { return None };
+    let ty::Ref(_, inner, hir::Mutability::Not) = *object.kind() else { return None };
+    let ty::Dynamic(preds, ..) = inner.kind() else { return None };
+    let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = body.params[1].pat.kind
+        else { return None };
+    if preds.principal()?.def_id().is_local() || !types.tcx.is_mir_available(id) {
+        return None;
+    }
+    if let Some(tail) = direct_tail(body.value)
+        && let E::Call(_, [argument]) = tail.kind
+        && types.format_arguments(types.tcx.typeck(id.expect_local()).expr_ty(argument))
+        && !input.is_ref()
+        && types.is_copy(*input)
+        && types.tcx.generics_of(id).count() == 0
+    {
+        return Some(FormatObject::Render);
+    }
+    Some(FormatObject::Forward(key))
+}
+
 // A shared trait object passed straight through to a static operation
 // on a type parameter needs no closed enum of implementors. Keep the
 // object borrowed and require the *pair* (object, result) to supply
@@ -96,11 +138,6 @@ pub(super) fn shared_operation<'tcx>(
     };
     // Only the ordinary projection call may evaluate code before dispatch.
     // The object passes through with its original principal and auto traits.
-    let object_steps = check.expr_adjustments(arg);
-    let object_reborrow = match object_steps {
-        [prefix @ .., last] if matches!(last.kind, Adjust::Pointer(PointerCoercion::Unsize)) => prefix,
-        _ => object_steps,
-    };
     if !block.stmts.is_empty()
         || !matches!(fun.kind, E::Path(_))
         || !direct(first, base)
@@ -111,7 +148,7 @@ pub(super) fn shared_operation<'tcx>(
         || tcx.erase_and_anonymize_regions(check.expr_ty_adjusted(base)) != *source
         || !builtin_reborrow(check.expr_adjustments(base))
         || tcx.erase_and_anonymize_regions(check.expr_ty_adjusted(arg)) != *object
-        || !builtin_reborrow(object_reborrow)
+        || !object_reborrow(check.expr_adjustments(arg))
         || [fun, input, call].iter().any(|e| !check.expr_adjustments(e).is_empty())
     {
         return None;

@@ -382,9 +382,11 @@ class JsonNumberCoverage(unittest.TestCase):
         report = json.loads(run.stdout.splitlines()[-1])
         # Negative protocol behaviour: probing a blocked or unknown
         # symbol is rejected instead of fabricating coverage.
+        functions = json.loads((port / "translation.json").read_text())["functions"]
+        blocked = next((f["name"] for f in functions if f["todo"]), "unknown_probe")
         bad = subprocess.run(
             [sys.executable, SCRIPTS / "ba.py", "body-coverage", port,
-             "--probe", "de__Deserializer_R__deserialize_number"],
+             "--probe", blocked],
             capture_output=True, text=True, env=env, timeout=120,
         )
         self.assertNotEqual(bad.returncode, 0)

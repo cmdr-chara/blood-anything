@@ -120,6 +120,8 @@ fn main() {
     println!("{}", dynprobe::render_invalid_num(42));
     println!("{}", dynprobe::render_invalid_float(2.5));
     println!("{}", dynprobe::render_invalid_other());
+    println!("{}", dynprobe::invalid_dynamic(dynruledep::U::Unit, &"una città"));
+    println!("{}", dynprobe::invalid_dynamic(dynruledep::U::F(2.5), &"numero"));
 }
 '''
 
@@ -149,7 +151,7 @@ class FormatDynamicDisplay(unittest.TestCase):
             oracle = subprocess.check_output(
                 ["cargo", "+nightly-2026-10-01", "run", "--quiet"], cwd=crate, text=True
             ).splitlines()
-            self.assertEqual(len(oracle), 13)
+            self.assertEqual(len(oracle), 15)
             self.assertEqual(oracle[0], "booltrue")
             self.assertEqual(oracle[3], "captured float")
             self.assertEqual(oracle[4], "null")
@@ -166,7 +168,7 @@ class FormatDynamicDisplay(unittest.TestCase):
             self.assertIn("render_invalid_num", report["symbols"])
             self.assertIn("render_invalid_float", report["symbols"])
             self.assertIn("render_invalid_other", report["symbols"])
-            self.assertIsNotNone(todos.get("invalid_dynamic"))
+            self.assertIn("invalid_dynamic", report["symbols"])
             # The guarded F arm does not prove exclusion: the delegated impl can
             # still receive F, whose standard float formatting is not yet proven.
             self.assertIsNotNone(todos.get("H_fmt"))
@@ -193,6 +195,12 @@ class FormatDynamicDisplay(unittest.TestCase):
                 "    assert render_invalid_num(42u64) == " + blood_string(oracle[10]),
                 "    assert render_invalid_float(2.5) == " + blood_string(oracle[11]),
                 "    assert render_invalid_other() == " + blood_string(oracle[12]),
+                '    let calls = 0u32',
+                '    assert invalid_dynamic(.Unit, { () -> str => { calls += 1u32; "una città".clone() } }) == '
+                + blood_string(oracle[13]),
+                '    assert invalid_dynamic(.F { field0: 2.5 }, { () -> str => { calls += 1u32; "numero".clone() } }) == '
+                + blood_string(oracle[14]),
+                "    assert calls == 2u32",
                 "}",
             ])
             (port / "behavior.blood").write_text("\n".join(lines) + "\n")
@@ -209,7 +217,7 @@ class FormatDynamicDisplay(unittest.TestCase):
                 cwd=port, env=env, text=True, capture_output=True,
             )
             self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
-            self.assertIn("executed=1 passed=1 failed=0", tested.stdout)
+            self.assertIn("picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", tested.stdout)
 
 
 if __name__ == "__main__":

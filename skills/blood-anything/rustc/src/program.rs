@@ -24,7 +24,7 @@ mod unsafe_bytes;
 pub(crate) mod unsafe_outparams;
 pub(crate) mod unsafe_utf8;
 mod virtual_input;
-pub(crate) use virtual_input::{GetterTransform, builtin_reborrow};
+pub(crate) use virtual_input::{FormatObject, GetterTransform, builtin_reborrow, object_reborrow};
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Effects {
@@ -163,6 +163,7 @@ pub struct Function<'tcx> {
     pub state_methods: BTreeMap<String, crate::lower::StateMethod>,
     pub loan_operations: BTreeSet<crate::lower::LoanOperation>,
     pub erased_borrows: bool,
+    pub format_object: Option<FormatObject>,
     pub virtual_calls: HashMap<hir::HirId, usize>,
     pub shared_operation: Option<virtual_input::SharedOperation>,
     pub getter_transforms: HashMap<hir::HirId, GetterTransform<'tcx>>,
@@ -2514,7 +2515,6 @@ fn unused_borrow<'tcx>(
     pat: &hir::Pat<'tcx>,
     ty: Ty<'tcx>,
 ) -> bool {
-    use hir::intravisit::{self, Visitor};
     if !matches!(ty.kind(), ty::Ref(_, inner, _) if inner.is_adt() || inner.is_trait()) {
         return false;
     }
@@ -2523,21 +2523,32 @@ fn unused_borrow<'tcx>(
         PatKind::Binding(hir::BindingMode::NONE, id, _, None) => id,
         _ => return false,
     };
-    struct Scan {
+    only_borrow_uses(body, binding, &HashSet::new())
+}
+
+pub(crate) fn only_borrow_uses<'tcx>(
+    body: &'tcx hir::Body<'tcx>,
+    binding: hir::HirId,
+    allowed: &HashSet<hir::HirId>,
+) -> bool {
+    use hir::intravisit::{self, Visitor};
+    struct Scan<'a> {
         binding: hir::HirId,
+        allowed: &'a HashSet<hir::HirId>,
         used: bool,
     }
-    impl<'tcx> Visitor<'tcx> for Scan {
+    impl<'tcx> Visitor<'tcx> for Scan<'_> {
         fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
             match expr.kind {
                 hir::ExprKind::Closure(..) => self.used = true,
                 hir::ExprKind::Path(hir::QPath::Resolved(_, path))
-                    if path.res == Res::Local(self.binding) => self.used = true,
+                    if path.res == Res::Local(self.binding)
+                        && !self.allowed.contains(&expr.hir_id) => self.used = true,
                 _ => intravisit::walk_expr(self, expr),
             }
         }
     }
-    let mut scan = Scan { binding, used: false };
+    let mut scan = Scan { binding, allowed, used: false };
     scan.visit_expr(body.value);
     !scan.used
 }
@@ -4437,6 +4448,18 @@ impl<'tcx> Function<'tcx> {
                     Err(_) if !self.copy_relaxed && unused_borrow(body, param.pat, ty) => {
                         self.erased_borrows = true;
                         self.params.push((name, "()".into()));
+                        continue;
+                    }
+                    Err(_) if index == 1 && key.is_original()
+                        && let Some(mode) = virtual_input::format_object(types, id, body, sig) =>
+                    {
+                        self.format_object = Some(mode);
+                        if mode == FormatObject::Render {
+                            // Rust Copy data may contain borrowed text represented
+                            // by an owned Blood string inside the formatted value.
+                            self.owned.insert(0);
+                        }
+                        self.params.push((name, "() -> str".into()));
                         continue;
                     }
                     Err(reason) => return Err(reason),
@@ -6499,6 +6522,8 @@ impl<'tcx> Program<'tcx> {
             Ok(format!("{{\n    this.{path}[..1]\n}}"))
         } else if self.functions[&key].display_fmt {
             lower.fmt_root(body.value)
+        } else if let Some(mode) = self.functions[&key].format_object {
+            lower.format_object_body(body, mode)
         } else if let Some(value) = &self.functions[&key].static_object {
             Ok(value.clone())
         } else if let Some(tag) = self.functions[&key].any_type_id {
@@ -8454,6 +8479,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     }
     type Requirement<'tcx> = (Witness, ty::GenericArgsRef<'tcx>);
     let mut seed_map: HashMap<Key, Vec<Requirement<'_>>> = HashMap::new();
+    let mut hidden_format_traits = HashSet::new();
     let mut owned_slice_users = HashSet::new();
     let mut edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
     let mut composite_edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
@@ -8560,6 +8586,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         let propagation_key_edges: Vec<(Key, ty::GenericArgsRef<'_>)> =
             lower.propagation_key_edges.borrow().clone();
         let seeds = seed_map.entry(id).or_default();
+        if body.is_ok() {
+            hidden_format_traits.extend(lower.hidden_format_traits);
+        }
         seeds.extend(propagated_refs.into_iter().map(|r| (Witness::Trait(r.def_id), r.args)));
         seeds.extend(
             lower.method_witnesses.into_iter().map(|(name, args)| (Witness::Method(name), args)),
@@ -8676,7 +8705,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     // for cycles, and reject only callers still acquiring new requirements.
     let mut unwritable: HashSet<Key> = HashSet::new();
     let mut debug_floats = HashSet::new();
-    let mut concrete_clone_witnesses: HashMap<Key, Vec<(DefId, Ty)>> = HashMap::new();
+    let mut concrete_witnesses: HashMap<Key, Vec<(DefId, Ty)>> = HashMap::new();
     let limit = edge_list.len().max(64);
     for round in 0..=limit {
         let mut changed = false;
@@ -8738,13 +8767,26 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         program.functions.get_mut(caller).unwrap().todo
                             .get_or_insert_with(|| "concrete callback witness".into());
                     }
-                    if tcx.is_lang_item(tr, crate::LangItem::Clone)
+                    // The formatter operation can be discovered only in the
+                    // dependency's blanket impl. Check the concrete receiver
+                    // even when the caller reaches it through generic wrappers.
+                    if hidden_format_traits.contains(&tr)
+                        && program.functions[caller].calls.iter().any(|call| call.target == *callee)
+                    {
+                        if !tr.is_local() && !program.types.trait_implementations.contains_key(&tr) {
+                            let local = tcx.all_impls(tr).filter(|&imp| {
+                                imp.is_local() && tcx.impl_polarity(imp) == ty::ImplPolarity::Positive
+                            }).collect();
+                            program.types.trait_implementations.insert(tr, local);
+                        }
+                        concrete_witnesses.entry(*caller).or_default().push((tr, input));
+                    } else if tcx.is_lang_item(tr, crate::LangItem::Clone)
                         && input
                             .peel_refs()
                             .ty_adt_def()
                             .is_some_and(|def| def.did().is_local())
                     {
-                        concrete_clone_witnesses
+                        concrete_witnesses
                             .entry(*caller)
                             .or_default()
                             .push((tr, input));
@@ -9414,7 +9456,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
         }
     }
-    for (caller, required) in concrete_clone_witnesses {
+    for (caller, required) in concrete_witnesses {
         transitive_witnesses.entry(caller).or_default().extend(required);
     }
     program.validate_concrete_witnesses(&ids, &transitive_witnesses);

@@ -364,6 +364,7 @@ pub struct Lower<'a, 'tcx> {
     pub fused_iterator_params: RefCell<BTreeSet<u32>>,
     pub method_witnesses: Vec<(rustc_span::Symbol, ty::GenericArgsRef<'tcx>)>,
     pub propagated_refs: RefCell<Vec<ty::TraitRef<'tcx>>>,
+    pub hidden_format_traits: HashSet<DefId>,
     pub propagation_edges: RefCell<Vec<(DefId, ty::GenericArgsRef<'tcx>)>>,
     pub propagation_key_edges: RefCell<Vec<(Key<'tcx>, ty::GenericArgsRef<'tcx>)>>,
     pub state_methods: std::collections::BTreeMap<String, StateMethod>,
@@ -442,6 +443,7 @@ pub struct Lower<'a, 'tcx> {
     fmt_lets: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     fmt_debug_maps: HashMap<hir::HirId, String>,
     fmt_enum_constraints: HashMap<hir::HirId, Vec<u128>>,
+    forwarded_format_args: HashSet<hir::HirId>,
     terminated_blocks: HashSet<hir::HirId>,
     // Expressions whose Result leaves the function: only these ride the fail
     // channel, every other Result is a std.Result value.
@@ -801,6 +803,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             iterator_methods: Vec::new(),
             method_witnesses: Vec::new(),
             propagated_refs: RefCell::new(Vec::new()),
+            hidden_format_traits: HashSet::new(),
             propagation_edges: RefCell::new(Vec::new()),
             propagation_key_edges: RefCell::new(Vec::new()),
             state_methods: Default::default(),
@@ -822,6 +825,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             fmt_lets: Default::default(),
             fmt_debug_maps: Default::default(),
             fmt_enum_constraints: Default::default(),
+            forwarded_format_args: HashSet::new(),
             terminated_blocks: HashSet::new(),
             result_exits: result_exits(tcx.hir_body_owned_by(id.expect_local()).value),
             raw_results: HashSet::new(),
