@@ -16162,6 +16162,41 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.tree_map_equality(e, receiver, ty, args);
         }
+        if is(sym::Vec)
+            && name == "clone_from"
+            && args.len() == 1
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Clone))
+            && let ty::Adt(_, params) = ty.kind()
+            && self.program.types.global_allocator(params)
+        {
+            // alloc specializes clone_into for TrivialClone elements: clear
+            // the target and copy the source bytes. Primitive elements have
+            // no clone or drop effect, so one owned copy before the write is
+            // observationally exact in Blood's sequence representation.
+            let element = params.type_at(0);
+            let trivial = matches!(
+                element.kind(),
+                ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_)
+            );
+            if !trivial {
+                return Err("vector clone_from requires trivial data".into());
+            }
+            let mut lines = Vec::new();
+            let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+                return Err("vector clone_from receiver".into());
+            };
+            let copy = self.unique_local(format!("baCloneFrom{}", e.hir_id.local_id.as_u32()));
+            lines.push(format!(
+                "let {copy}: Vec<{}> = ({}).clone()",
+                self.ty(element)?,
+                self.expr(&args[0])?
+            ));
+            lines.push(format!("{place} = {copy}"));
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
         if self.program.types.tree_map(ty)
             && name == "clone_from"
             && args.len() == 1
