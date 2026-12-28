@@ -198,7 +198,7 @@ fn main() {
                 return "[" + ", ".join(f"{value}.0f64" for value in matrix) + "]"
             assertions = []
             for name, matrix in [("power4", [4, 1, 1, 3]), ("powerdiag", [2, 0, 0, 1])]:
-                pieces = rows[name][0].split(":")[1:]
+                pieces = rows[name][0].split(":")
                 value = pieces[0][1:]
                 vector = [piece[1:] for piece in pieces[1:]]
                 assertions.append(f"let {name} = power_iteration({power_input(matrix)}, 2u64, 1000u64, 0.0000000001f64)")
@@ -212,7 +212,7 @@ fn main() {
             for name, data in [("simple", simple), ("variance", variance)]:
                 encoded = rows[name][0]
                 self.assertNotEqual(encoded, "none")
-                pieces = encoded.split(":")[1:]
+                pieces = encoded.split(":")
                 row_count = int(pieces[0][1:])
                 bit_rows = []
                 for piece in pieces[1:]:
@@ -232,3 +232,7 @@ fn main() {
             test = port / "pca_test.blood"
             test.write_text("namespace baport\n\ntest \"real pca\" {\n    " + "\n    ".join(assertions) + "\n}\n")
             self.check_and_native(root, port, test)
+
+
+if __name__ == "__main__":
+    unittest.main()
