@@ -4534,6 +4534,30 @@ impl<'tcx> Lower<'_, 'tcx> {
             *item = pair;
             return Ok((source, false));
         }
+        if !prefer_indexed
+            && let Some(element) = self
+                .program
+                .types
+                .slice_iter_element(ty)
+        {
+            // A slice cursor value is its immutable snapshot plus the
+            // half-open residual window. The tuple is owned, so consuming it
+            // iterates exactly the remaining elements in order: no shared
+            // borrow can have mutated the snapshot since it was taken. Only
+            // the fallback reaches here: every adapter and terminal with a
+            // syntactic decomposition has already claimed the pipeline.
+            if wide_int(element) || !self.program.types.slice_snapshot_element(element) {
+                return Err("slice cursor element".into());
+            }
+            let n = x.hir_id.local_id.as_u32();
+            let cursor = self.unique_local(format!("baSliceCursorValue{n}"));
+            setup.push(format!(
+                "let {cursor}: (Vec<{}>, (u64, u64)) = {}",
+                self.ty(element)?,
+                self.expr(x)?
+            ));
+            return Ok((format!("({cursor}.0)[{cursor}.1.0..{cursor}.1.1]"), false));
+        }
         Err(format!("iterator source {ty}"))
     }
 
