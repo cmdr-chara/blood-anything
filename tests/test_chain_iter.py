@@ -55,6 +55,13 @@ pub struct Iter<'a, T> {
 }
 
 impl<T> Stack<T> {
+    pub fn peek(&self) -> Option<&T> {
+        match self.head.as_ref() {
+            None => None,
+            Some(node) => Some(&node.elem),
+        }
+    }
+
     pub fn iter(&self) -> Iter<'_, T> {
         Iter {
             next: self.head.as_deref(),
@@ -108,6 +115,22 @@ pub fn sum_two_cursors() -> u32 {
         b += 2 * y;
     }
     a + b
+}
+
+pub fn peek_caller() -> u32 {
+    let mut s: Stack<u32> = Stack::new();
+    s.push(9);
+    s.push(14);
+    let top = match s.peek() {
+        Some(x) => *x,
+        None => 0,
+    };
+    let empty: Stack<u32> = Stack::new();
+    let none_case = match empty.peek() {
+        Some(_) => 0,
+        None => 700,
+    };
+    top * 100 + none_case / 100
 }
 
 pub fn sum_exhaustion() -> u32 {
@@ -203,6 +226,7 @@ class ChainIter(unittest.TestCase):
             '    println!("e {}", chainprobe::sum_empty());\n'
             '    println!("t {}", chainprobe::sum_two_cursors());\n'
             '    println!("x {}", chainprobe::sum_exhaustion());\n'
+            '    println!("p {}", chainprobe::peek_caller());\n'
             '}\n'
         )
         main, rows = build_probe(tmp, "chainprobe", STACK_RS, oracle)
@@ -217,7 +241,7 @@ class ChainIter(unittest.TestCase):
         # The iterator machine itself must translate generically, and every
         # consumer body with it.
         self.assertIsNone(items["<Iter<'a, T> as std::iter::Iterator>::next"]["todo"])
-        for name in ["sum_stack", "caller", "sum_empty", "sum_two_cursors", "sum_exhaustion"]:
+        for name in ["sum_stack", "caller", "sum_empty", "sum_two_cursors", "sum_exhaustion", "peek_caller"]:
             self.assertIsNone(items[name]["todo"], f"{name}: {items[name]['todo']}")
         checked = subprocess.run(
             ["blood", "check", "--json", "--all-errors", "--db", port / "check-db"],
@@ -237,6 +261,9 @@ class ChainIter(unittest.TestCase):
             'test "two independent cursors oracle" {\n'
             f"    assert sum_two_cursors() == {rows['t']}u32\n"
             "}\n\n"
+            'test "peek oracle" {\n'
+            f"    assert peek_caller() == {rows['p']}u32\n"
+            "}\n\n"
             'test "exhaustion oracle" {\n'
             f"    assert sum_exhaustion() == {rows['x']}u32\n"
             "}\n"
@@ -248,7 +275,7 @@ class ChainIter(unittest.TestCase):
         output = native.stdout + native.stderr
         self.assertEqual(native.returncode, 0, output[-2500:])
         self.assertIn(
-            "picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0", output
+            "picked=5 executed=5 passed=5 failed=0 skipped=0 refused=0", output
         )
 
     def test_chain_iter_negatives_refuse(self):

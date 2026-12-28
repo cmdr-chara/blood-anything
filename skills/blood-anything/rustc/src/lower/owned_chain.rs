@@ -399,6 +399,122 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(block(&[format!("(try {name}.pop()).ok()")]))
     }
 
+    // A read-only peek observes the head payload without mutation: in the
+    // owned vector representation the head is the last element, so the
+    // exact observation is the copy of the inert scalar at the end. The
+    // proof mirrors the next machine: as_ref on the chain head field of the
+    // self parameter, the node binding is the Some arm pattern itself, and
+    // the payload field is the chain's own payload by DefId.
+    pub(crate) fn chain_peek_body(&mut self, body: &'tcx hir::Body<'tcx>) -> Option<String> {
+        // The method must be inherent on the chain owner itself, resolved
+        // by rustc through the impl type — never by name or module.
+        let owner_impl = self.tcx.impl_of_assoc(self.id)?;
+        let self_ty = self.tcx.type_of(owner_impl).instantiate_identity().skip_normalization();
+        let owner_adt = self_ty.ty_adt_def()?;
+        let chain = self
+            .program
+            .types
+            .owned_chains
+            .values()
+            .find(|c| self.tcx.parent(c.head) == owner_adt.did())
+            .copied()?;
+        let element = self.check.instantiate(chain.element);
+        if !(element.is_numeric() || element.is_bool() || element.is_char()) {
+            return None;
+        }
+        let [self_param] = body.params else { return None };
+        let self_hir = binding(self_param.pat)?;
+        // A plain body block around the match carries no meaning of its own.
+        let mut value = body.value;
+        while let E::Block(inner, None) = value.kind {
+            let Some(([], tail)) = last(inner) else {
+                break;
+            };
+            value = tail;
+        }
+        if let E::Match(_, _, src) = value.kind {
+        }
+        let E::Match(scrutinee, arms, hir::MatchSource::Normal) = value.kind else {
+            return None;
+        };
+        let E::MethodCall(_, head_place, [], _) = scrutinee.kind else {
+            return None;
+        };
+        let as_ref = self.check.type_dependent_def_id(scrutinee.hir_id)?;
+        if !self.program.types.is_option_method(as_ref)
+            || self.tcx.item_name(as_ref).as_str() != "as_ref"
+        {
+            return None;
+        }
+        let E::Field(self_base, _) = head_place.kind else {
+            return None;
+        };
+        if local_path_binding(self.check.raw, self_base) != Some(self_hir) {
+            return None;
+        }
+        {
+            let owner = self.check.expr_ty_adjusted(self_base).ty_adt_def()?;
+            let index = self.check.field_index(head_place.hir_id);
+            if owner.non_enum_variant().fields[index].did != chain.head {
+                return None;
+            }
+        }
+        // The head access is proven by this machine: register it so the
+        // use-scanning pass does not see an unproven chain field read.
+        self.chain_uses.insert(head_place.hir_id);
+        // Arm order is fixed by the source shape: the empty case yields the
+        // None constructor path exactly, the occupied case binds the node.
+        let [none_arm, some_arm] = arms else { return None };
+        if !matches!(none_arm.body.kind, E::Path(_)) {
+            return None;
+        }
+        // The occupied arm pattern is the Some variant itself carrying
+        // exactly one plain binding, resolved by rustc as the variant ctor.
+        let PatKind::TupleStruct(some_qpath, [node_pat], _) = some_arm.pat.kind else {
+            return None;
+        };
+        if !matches!(
+            self.check.qpath_res(&some_qpath, some_arm.pat.hir_id),
+            Res::Def(DefKind::Ctor(..), _)
+        ) {
+            return None;
+        }
+        let PatKind::Binding(hir::BindingMode::NONE, node_hir, _, None) = node_pat.kind else {
+            return None;
+        };
+        let E::Call(callee, [payload_ref]) = some_arm.body.kind else {
+            return None;
+        };
+        // The constructor must be Option's Some itself, resolved by rustc —
+        // never a same-named local function.
+        let E::Path(ref some_path) = callee.kind else {
+            return None;
+        };
+        let Res::Def(DefKind::Ctor(..), _) = self.check.qpath_res(some_path, callee.hir_id) else {
+            return None;
+        };
+        let E::AddrOf(_, _, payload_inner) = payload_ref.kind else {
+            return None;
+        };
+        let E::Field(payload_base, _) = payload_inner.kind else {
+            return None;
+        };
+        {
+            let owner = self.check.expr_ty_adjusted(payload_base).ty_adt_def()?;
+            let index = self.check.field_index(payload_inner.hir_id);
+            if owner.non_enum_variant().fields[index].did != chain.payload
+                || local_path_binding(self.check.raw, payload_base) != Some(node_hir)
+            {
+                return None;
+            }
+        }
+        let name = &self.program.functions[&self.key].params[0].0;
+        let place = format!("{name}.{}", ident(self.tcx.item_name(chain.head)));
+        Some(block(&[format!(
+            "match {place}.is_empty() {{ true => .None, false => .Some({place}[{place}.len() - 1]) }}"
+        )]))
+    }
+
     pub(crate) fn drain_body(&self) -> Option<String> {
         let chain = self
             .program
