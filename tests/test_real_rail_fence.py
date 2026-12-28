@@ -17,6 +17,10 @@ pub fn encrypt_caller(text: &str, key: usize) -> String {
     rail_fence_encrypt(text, key)
 }
 
+pub fn decrypt_caller(text: &str, key: usize) -> String {
+    rail_fence_decrypt(text, key)
+}
+
 pub fn first_taken(key: usize) -> Option<usize> {
     zigzag(key).take(4).next()
 }
@@ -47,6 +51,24 @@ fn main() {
         let caller = encrypt_caller(text, key);
         println!("    assert rail_fence_encrypt({text:?}, {key}) == {direct:?}");
         println!("    assert encrypt_caller({text:?}, {key}) == {caller:?}");
+    }
+    for (text, key) in [
+        ("atc toctaka ne", 2usize),
+        ("r cuti olsso", 3usize),
+        ("WACEEEDSOIFLEAONCEBESDCREUVRIT.", 3usize),
+        ("acebdf", 2usize),
+        ("", 3usize),
+        ("abc", 1usize),
+    ] {
+        let direct = rail_fence_decrypt(text, key);
+        let caller = decrypt_caller(text, key);
+        println!("    assert rail_fence_decrypt({text:?}, {key}) == {direct:?}");
+        println!("    assert decrypt_caller({text:?}, {key}) == {caller:?}");
+    }
+    for (plain, key) in [("é🙂a\nzz", 3usize), ("ASCII", 3usize)] {
+        let encrypted = rail_fence_encrypt(plain, key);
+        let roundtrip = rail_fence_decrypt(&encrypted, key);
+        println!("    assert rail_fence_decrypt({encrypted:?}, {key}) == {roundtrip:?}");
     }
     for (key, limit) in [(2usize, 5usize), (3usize, 8usize), (1usize, 4usize)] {
         match first_taken(key) {
@@ -79,7 +101,9 @@ class RealRailFence(unittest.TestCase):
                 functions["rail_fence_encrypt"]["todo"],
                 functions["rail_fence_encrypt"]["todo"],
             )
+            self.assertIsNone(functions["rail_fence_decrypt"]["todo"], functions["rail_fence_decrypt"]["todo"])
             self.assertIsNone(functions["encrypt_caller"]["todo"], functions["encrypt_caller"]["todo"])
+            self.assertIsNone(functions["decrypt_caller"]["todo"], functions["decrypt_caller"]["todo"])
             self.assertIsNone(functions["first_taken"]["todo"], functions["first_taken"]["todo"])
             self.assertIsNone(functions["loop_taken"]["todo"], functions["loop_taken"]["todo"])
 

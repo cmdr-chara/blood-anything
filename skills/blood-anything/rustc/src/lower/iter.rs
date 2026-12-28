@@ -6356,6 +6356,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 (recv, false)
             };
+            if !wrap_some
+                && let Ok(Some(result)) = self.machine_collect(e, recv)
+            {
+                return Ok(result);
+            }
             if let Some(result) = self.collect_scalar_drain(source, wrap_some)? {
                 return Ok(result);
             }
@@ -9535,6 +9540,174 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         }
         setup.push(code);
         Ok(block(&setup))
+    }
+
+    // Vec::from_iter queries size_hint before pulling. The machine loop may
+    // therefore only replace collect for iterator states whose size_hint is
+    // arithmetic over the same inert cursor family; a hidden user iterator
+    // could implement that shared method with interior-mutability effects.
+    fn inert_machine_iterator(&self, ty: Ty<'tcx>, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        if self.program.types.integer_range(ty) || self.program.types.chars_iterator(ty) {
+            return true;
+        }
+        if let ty::Adt(def, args) = ty.kind() {
+            if self.tcx.is_lang_item(def.did(), crate::LangItem::RangeFrom)
+                && args.type_at(0).is_numeric()
+            {
+                return true;
+            }
+            if self
+                .program
+                .types
+                .vec_into_iter_item(ty)
+                .is_some_and(|item| self.program.types.is_copy(item))
+            {
+                return true;
+            }
+            return match crate::types::std_iter_adaptor(self.tcx, ty) {
+                Some("chain") | Some("zip") => {
+                    self.inert_machine_iterator(args.type_at(0), depth + 1)
+                        && self.inert_machine_iterator(args.type_at(1), depth + 1)
+                }
+                Some("cycle") | Some("rev") | Some("take") => {
+                    self.inert_machine_iterator(args.type_at(0), depth + 1)
+                }
+                _ => false,
+            };
+        }
+        false
+    }
+
+    // Collect a concrete opaque/standard iterator by advancing one bound
+    // cursor. Unlike a direct temporary `next` call, the iterator expression
+    // is evaluated once outside the loop and every iteration observes the
+    // same state machine. A trailing core `map` is the lazy adapter's exact
+    // terminal behavior: pull one inner item, run the callback once, and stop
+    // without running it after the inner iterator is empty.
+    fn machine_collect(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        recv: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let (source, mapper) = if let E::MethodCall(_, inner, [mapper], _) = recv.kind
+            && self.iterator_method(recv, "map")
+        {
+            (inner, Some(mapper))
+        } else {
+            (recv, None)
+        };
+        let raw_receiver_ty = self.check.expr_ty(source);
+        if raw_receiver_ty != self.check.expr_ty_adjusted(source)
+            || !self.check.expr_adjustments(source).is_empty()
+        {
+            return Ok(None);
+        }
+        let iterator_ty = crate::types::reveal_local_iterators_deep(self.tcx, raw_receiver_ty, 0);
+        if matches!(iterator_ty.kind(), ty::Ref(..) | ty::Dynamic(..) | ty::Alias(..)) {
+            return Ok(None);
+        }
+        if iterator_ty == raw_receiver_ty
+            && crate::types::std_iter_adaptor(self.tcx, iterator_ty).is_none()
+        {
+            return Ok(None);
+        }
+        if !self.inert_machine_iterator(iterator_ty, 0) {
+            return Ok(None);
+        }
+        let output_ty = self.check.expr_ty(e);
+        let ty::Adt(output_def, output_args) = output_ty.kind() else {
+            return Ok(None);
+        };
+        if !self.tcx.is_diagnostic_item(sym::Vec, output_def.did())
+            || !self.program.types.global_allocator(output_args)
+        {
+            return Ok(None);
+        }
+        let output_item_ty = output_args.type_at(0);
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let Some(input_item_ty) = recv_item(self.tcx, env, iterator_ty) else {
+            return Ok(None);
+        };
+        if mapper.is_none() && input_item_ty != output_item_ty {
+            return Ok(None);
+        }
+        if let Some(mapper) = mapper {
+            let ty::Closure(_, parts) = self.check.expr_ty(mapper).kind() else {
+                return Ok(None);
+            };
+            if parts.as_closure().sig().skip_binder().output() != output_item_ty {
+                return Ok(None);
+            }
+            let Some(map_method) = self.check.type_dependent_def_id(recv.hir_id) else {
+                return Ok(None);
+            };
+            if traits::iterator_method_overridden(self.tcx, env, map_method, iterator_ty) {
+                return Ok(None);
+            }
+        }
+        let snapshot_item = |item_ty: Ty<'tcx>| {
+            self.program.types.is_copy(item_ty)
+                && !item_ty.walk().any(|part| {
+                    part.as_type().is_some_and(|part| {
+                        matches!(part.kind(), ty::Ref(..) | ty::Dynamic(..) | ty::Alias(..))
+                    })
+                })
+        };
+        if !snapshot_item(input_item_ty) || !snapshot_item(output_item_ty) {
+            return Ok(None);
+        }
+        let Some(next_id) = self.tcx.lang_items().get(crate::LangItem::IteratorNext) else {
+            return Ok(None);
+        };
+        let next_args = self.tcx.mk_args(&[iterator_ty.into()]);
+        let (target, types) = self.resolved(next_id, next_args);
+        if target == next_id || target.is_local() {
+            return Ok(None);
+        }
+        let suffix = e.hir_id.local_id.as_u32();
+        let iterator = self.unique_local(format!("baCollectIter{suffix}"));
+        let next_name = self.unique_local(format!("baCollectNext{suffix}"));
+        let item = self.unique_local(format!("baCollectItem{suffix}"));
+        let acc = self.unique_local(format!("baCollectAcc{suffix}"));
+        let iterator_type = self.ty(iterator_ty)?;
+        let input_item_type = self.ty(input_item_ty)?;
+        let output_type = self.ty(output_ty)?;
+        let mut prelude = Vec::new();
+        let push = if let Some(mapper) = mapper {
+            let mapped = self.iterator_callback(mapper, &[&item], &mut prelude)?;
+            format!("{{ {acc}.push({mapped}) }}")
+        } else {
+            format!("{{ {acc}.push({item}) }}")
+        };
+        let mut value = self.direct_value(source)?;
+        if matches!(source.kind, E::Path(_) | E::Field(..))
+            && !self.program.types.is_copy(raw_receiver_ty)
+        {
+            value = format!("move {value}");
+        }
+        prelude.insert(0, format!("let {acc}: {output_type} = []"));
+        prelude.insert(0, format!("let {iterator}: {iterator_type} = {value}"));
+        let Some(next) = self.external_mir_mut_call_bound(
+            target,
+            types,
+            e,
+            &iterator,
+            iterator_ty,
+        )? else {
+            return Ok(None);
+        };
+        prelude.push(format!(
+            "while true {}",
+            block(&[
+                format!("let {next_name}: Option<{input_item_type}> = {next}"),
+                format!("match {next_name} {{ .Some({item}) => {push}, .None => break }}"),
+            ])
+        ));
+        prelude.push(acc);
+        Ok(Some(block(&prelude)))
     }
 
     // Lower the exact desugaring of `for` over an already-materialized

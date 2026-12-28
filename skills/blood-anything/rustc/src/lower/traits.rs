@@ -1243,9 +1243,29 @@ impl<'tcx> Lower<'_, 'tcx> {
             let ty::Adt(_, output_args) = output.kind() else {
                 return None;
             };
-            if output_args.len() != 2
-                || crate::types::reveal_local_iterators_deep(self.tcx, output_args.type_at(1), 0) != other_ty
-            {
+            if output_args.len() != 2 {
+                return None;
+            }
+            let right = crate::types::reveal_local_iterators_deep(self.tcx, output_args.type_at(1), 0);
+            let left_input = crate::types::reveal_local_iterators_deep(
+                self.tcx,
+                self.check.expr_ty(receiver),
+                0,
+            );
+            if crate::types::reveal_local_iterators_deep(self.tcx, output_args.type_at(0), 0) != left_input {
+                return None;
+            }
+            // Iterators use the identity IntoIterator impl. An owned Vec
+            // instead enters vec::IntoIter inside Zip; the translator already
+            // represents that cursor as its backing Vec, so moving the same
+            // value is the exact construction state.
+            let vec_backed = self.program.types.vec_into_iter_item(right).is_some_and(|item| {
+                matches!(other_ty.kind(), ty::Adt(def, args)
+                    if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                        && self.program.types.global_allocator(args)
+                        && args.type_at(0) == item)
+            });
+            if right != other_ty && !vec_backed {
                 return None;
             }
             // The random-access specialization changes both construction and
@@ -1273,7 +1293,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 output_args.type_at(0),
                 0,
             );
-            if !definite_default(left) && !definite_default(other_ty) {
+            if !definite_default(left) && !definite_default(right) {
                 return None;
             }
             let other_value = self.direct_value(other).ok()?;

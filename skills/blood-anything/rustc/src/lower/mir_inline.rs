@@ -6507,6 +6507,68 @@ if (match {out} {{ .None => (0i64), .Some(_) => (1i64) }}) == (0i64) {{
         }))
     }
 
+    // vec::IntoIter is represented as the remaining backing Vec. Removing
+    // index zero therefore yields exactly the next remaining element and the
+    // new state is exactly the remaining sequence. This is restricted to
+    // Copy payloads so the positional move cannot change drop order or copy
+    // a value with ownership semantics.
+    fn machine_vec_into_iter_next(
+        &mut self,
+        method: rustc_span::def_id::DefId,
+        inputs: &[MirValue<'tcx>],
+        dest_ty: Ty<'tcx>,
+    ) -> Result<Option<MirValue<'tcx>>, String> {
+        let is_next = self
+            .tcx()
+            .opt_associated_item(method)
+            .and_then(|item| item.trait_item_def_id())
+            .is_some_and(|item| self.tcx().is_lang_item(item, LangItem::IteratorNext));
+        if !is_next || inputs.len() != 1 {
+            return Ok(None);
+        }
+        let receiver_ty = inputs[0].ty.peel_refs();
+        let Some(item_ty) = self.lower.program.types.vec_into_iter_item(receiver_ty) else {
+            return Ok(None);
+        };
+        if !self.lower.program.types.is_copy(item_ty)
+            || item_ty.walk().any(|part| {
+                part.as_type().is_some_and(|part| {
+                    matches!(part.kind(), ty::Ref(..) | ty::Dynamic(..) | ty::Alias(..))
+                })
+            })
+        {
+            return Ok(None);
+        }
+        if !matches!(inputs[0].shape, MirShape::MutablePlace) {
+            return Err("machine vec cursor receiver is not a stable place".into());
+        }
+        let Some(option_def) = dest_ty.ty_adt_def() else {
+            return Err("machine vec cursor output".into());
+        };
+        if !self.tcx().is_lang_item(option_def.did(), LangItem::Option) {
+            return Err("machine vec cursor output type".into());
+        }
+        let ty::Adt(_, option_args) = dest_ty.kind() else {
+            return Err("machine vec cursor option".into());
+        };
+        if option_args.type_at(0) != item_ty {
+            return Err("machine vec cursor item type".into());
+        }
+        let place = inputs[0].text.clone();
+        let item = self.lower.ty(item_ty)?;
+        let output = self.lower.ty(dest_ty)?;
+        let value = format!("baVecCursor{}x{}", self.depth, inputs.len());
+        let text = format!(
+            "if {place}.len() == 0 {{ {output}.None }} else {{ let {value}: {item} = match (try {place}.remove(0)) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}
+{output}.Some({value}) }}"
+        );
+        Ok(Some(MirValue {
+            text,
+            ty: dest_ty,
+            shape: MirShape::Plain,
+        }))
+    }
+
     // Copy alone does not make Clone inert. For a projected repeat
     // element require a bound on that exact projection whose entire
     // implementation set consists of primitive numbers.
@@ -7573,6 +7635,9 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
         if let Some(next) = self.machine_numeric_chain_next(resolved, &inputs, dest_ty)? {
             return Ok(next);
         }
+        if let Some(next) = self.machine_vec_into_iter_next(resolved, &inputs, dest_ty)? {
+            return Ok(next);
+        }
         if let Some(next) = self.machine_range_next(resolved, &inputs, dest_ty)? {
             return Ok(next);
         }
@@ -7910,6 +7975,38 @@ impl<'tcx> Lower<'_, 'tcx> {
         site: &'tcx Expr<'tcx>,
         hir_args: &[&'tcx Expr<'tcx>],
     ) -> Result<Option<String>, String> {
+        self.external_mir_mut_call_inner(id, args, site, hir_args, None)
+    }
+
+    // The receiver of a consumed iterator can be bound once by the caller and
+    // then advanced repeatedly. In that case the remaining HIR arguments are
+    // only the non-receiver inputs; ordinary calls pass the receiver as
+    // hir_args[0] exactly as rustc does.
+    pub(super) fn external_mir_mut_call_bound(
+        &mut self,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        site: &'tcx Expr<'tcx>,
+        receiver_place: &str,
+        receiver_ty: Ty<'tcx>,
+    ) -> Result<Option<String>, String> {
+        self.external_mir_mut_call_inner(
+            id,
+            args,
+            site,
+            &[],
+            Some((receiver_place, receiver_ty)),
+        )
+    }
+
+    fn external_mir_mut_call_inner(
+        &mut self,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        site: &'tcx Expr<'tcx>,
+        hir_args: &[&'tcx Expr<'tcx>],
+        bound_receiver: Option<(&str, Ty<'tcx>)>,
+    ) -> Result<Option<String>, String> {
         // An unsafe trait-method contract is a caller precondition, not an
         // effect. Inputs satisfying it must be exact; violations are already
         // Rust UB and may become traps in the checked representation below.
@@ -7932,7 +8029,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         }
         let body = self.tcx.optimized_mir(id);
-        if body.arg_count != hir_args.len() || hir_args.is_empty() {
+        let bound = bound_receiver.is_some();
+        if body.arg_count == 0 || hir_args.len() + usize::from(bound) != body.arg_count {
             return Ok(None);
         }
         let input_types: Vec<_> = {
@@ -8003,33 +8101,47 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         }
         let mut lines = Vec::new();
-        let raw_receiver_ty = self.check.expr_ty(hir_args[0]);
-        let receiver_ty = crate::types::reveal_local_iterators_deep(self.tcx, raw_receiver_ty, 0);
-        let temporary_receiver = receiver_ty != raw_receiver_ty
-            && !receiver_ty.is_ref()
-            && !hir_args[0].is_syntactic_place_expr()
-            && !receiver_ty.needs_drop(
-                self.tcx,
-                ty::TypingEnv::post_analysis(self.tcx, self.id),
-            );
-        let receiver_place = if temporary_receiver {
-            // An owned non-place temporary cannot be observed after the call.
-            // It can therefore be materialized as a mutable machine slot; the
-            // needs_drop check above excludes an end-of-scope Drop effect.
-            let temporary = self.unique_local(format!(
-                "baMaTemp{}",
-                site.hir_id.local_id.as_u32()
-            ));
-            let rendered = self.ty(receiver_ty)?;
-            let value = self.expr(hir_args[0])?;
-            lines.push(format!("let {temporary}: {rendered} = {value}"));
-            temporary
+        let (receiver_ty, receiver_place) = if let Some((place, receiver_ty)) = bound_receiver {
+            (receiver_ty, place.to_owned())
         } else {
-            let Some(place) = self.exclusive_place(hir_args[0], &mut lines)? else {
-                return Ok(None);
+            let raw_receiver_ty = self.check.expr_ty(hir_args[0]);
+            let receiver_ty = crate::types::reveal_local_iterators_deep(self.tcx, raw_receiver_ty, 0);
+            let temporary_receiver = receiver_ty != raw_receiver_ty
+                && !receiver_ty.is_ref()
+                && !hir_args[0].is_syntactic_place_expr()
+                && !receiver_ty.needs_drop(
+                    self.tcx,
+                    ty::TypingEnv::post_analysis(self.tcx, self.id),
+                );
+            let place = if temporary_receiver {
+                // An owned non-place temporary cannot be observed after the call.
+                // It can therefore be materialized as a mutable machine slot; the
+                // needs_drop check above excludes an end-of-scope Drop effect.
+                let temporary = self.unique_local(format!(
+                    "baMaTemp{}",
+                    site.hir_id.local_id.as_u32()
+                ));
+                let rendered = self.ty(receiver_ty)?;
+                let value = self.expr(hir_args[0])?;
+                lines.push(format!("let {temporary}: {rendered} = {value}"));
+                temporary
+            } else {
+                let Some(place) = self.exclusive_place(hir_args[0], &mut lines)? else {
+                    return Ok(None);
+                };
+                place
             };
-            place
+            (receiver_ty, place)
         };
+        let ty::Ref(_, expected_receiver, hir::Mutability::Mut) = input_types[0].kind() else {
+            return Ok(None);
+        };
+        let receiver_matches = receiver_ty == *expected_receiver
+            || matches!(receiver_ty.kind(),
+                ty::Ref(_, inner, hir::Mutability::Mut) if *inner == *expected_receiver);
+        if !receiver_matches {
+            return Ok(None);
+        }
         let mut machine = MirInline {
             lower: self,
             body,
@@ -8051,7 +8163,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             .insert(mir::Local::from_usize(1), receiver_place);
         let mut env: HashMap<mir::Local, MirValue<'tcx>> = HashMap::new();
         let mut declarations = Vec::new();
-        for (index, arg) in hir_args.iter().enumerate().skip(1) {
+        let extra_args = if bound { hir_args } else { &hir_args[1..] };
+        for (extra_index, arg) in extra_args.iter().enumerate() {
+            let index = extra_index + 1;
             let input_ty = input_types[index];
             let local = mir::Local::from_usize(index + 1);
             let name = format!("baMa0x{}", local.as_usize());
