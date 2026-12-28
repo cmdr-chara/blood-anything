@@ -8583,14 +8583,33 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 && let Some(item) = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)
             {
                 let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, [self_ty]);
-                if let Ok(ty) = tcx.try_normalize_erasing_regions(
+                let normalized = tcx.try_normalize_erasing_regions(
                     ty::TypingEnv::post_analysis(tcx, key.id),
                     ty::Unnormalized::new_wip(projection),
-                ) && let Ok(value) = propagation_type_string(tcx, &program.types, ty)
-                    && (!ty.has_non_region_param() || heads.contains(&value))
+                );
+                let debug = std::env::var("BA_DEBUG_UNWRITABLE").is_ok();
+                // A leaf parameter or projection is meaningful only when
+                // the signature carries it; composite renderings like
+                // `std.Result<T, u64>` are writable whenever their
+                // rendering succeeds, exactly as the generic path treats
+                // non-leaf arguments.
+                if let Ok(ty) = normalized
+                    && let Ok(value) = propagation_type_string(tcx, &program.types, ty)
+                    && !(matches!(ty.kind(), ty::Param(_) | ty::Alias(..))
+                        && ty.has_non_region_param()
+                        && !heads.contains(&value))
                 {
                     bound = format!("{bound}<{value}>");
                 } else {
+                    if debug {
+                        match &normalized {
+                            Ok(ty) => {
+                                let rendered = propagation_type_string(tcx, &program.types, *ty);
+                                eprintln!("de-fail: norm-ok ty={:?} rendered={:?} hasparam={} heads={:?}", ty, rendered, ty.has_non_region_param(), heads);
+                            }
+                            Err(e) => eprintln!("de-fail: norm err {:?}", e),
+                        }
+                    }
                     writable = false;
                 }
             }
@@ -8754,6 +8773,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             if writable {
                 writes.push((*key, owner.unwrap(), bound));
             } else {
+                if std::env::var("BA_DEBUG_UNWRITABLE").is_ok() {
+                    eprintln!("unwritable: {} owner={:?} bound={}", key.id.index.as_u32(), owner, bound);
+                }
                 unwritable.insert(*key);
             }
         }
