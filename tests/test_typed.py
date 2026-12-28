@@ -1405,6 +1405,34 @@ pub fn leftmost<T: Copy>(node: &Branch<T>) -> T {
 }
 pub fn first(node: &Branch<u32>) -> u32 { leftmost(node) }
 pub fn relay(node: &Branch<u32>) -> u32 { first(node) }
+pub fn follow<T: Copy>(table: &Table<T>, steps: &[bool]) -> Option<Vec<T>> {
+    let mut cursor = &table.tree;
+    let mut out = Vec::new();
+    for &right in steps {
+        if let Some(value) = cursor.mark {
+            out.push(value);
+            cursor = &table.tree;
+        }
+        cursor = if right { cursor.b.as_ref()? } else { cursor.a.as_ref()? };
+    }
+    out.push(cursor.mark?);
+    Some(out)
+}
+pub fn route(t: &Table<u32>, steps: &[bool]) -> Option<Vec<u32>> { follow(t, steps) }
+pub fn reroute(t: &Table<u32>, steps: &[bool]) -> Option<Vec<u32>> { route(t, steps) }
+pub fn shared<'a>(t: &Table<&'a Cell<u32>>) -> Option<Vec<&'a Cell<u32>>> {
+    follow(t, &[false, false])
+}
+pub fn retain(t: &Table<u32>) -> Option<&Branch<u32>> {
+    let mut cursor = &t.tree;
+    cursor = cursor.a.as_ref()?;
+    Some(cursor)
+}
+pub fn observe(t: &Table<u32>, f: fn(&Branch<u32>) -> bool) -> Option<bool> {
+    let mut cursor = &t.tree;
+    cursor = cursor.a.as_ref()?;
+    Some(f(cursor))
+}
 pub fn escaped<T>(node: &Branch<T>) -> &Branch<T> { node.a.as_ref().unwrap() }
 pub fn interior<'a>(node: &Branch<&'a Cell<u32>>) -> u32 { leftmost(node).get() }
 pub fn temporary(make: fn() -> Branch<u32>) -> u32 { first(make().a.as_ref().unwrap()) }
@@ -1418,7 +1446,8 @@ pub fn project<T: Ord>(get: fn() -> Table<T>, key: &T) -> u32 { get().values[key
         port = self.root / "table"
         _, functions = self.translate(source, port)
         self.assertEqual({name for name, f in functions.items() if f["todo"]},
-                         {"query", "mutate", "alias", "project", "escaped", "interior", "temporary"})
+                         {"query", "mutate", "alias", "project", "escaped", "interior", "temporary",
+                          "shared", "retain", "observe"})
         oracle = self.root / "oracle.rs"
         oracle.write_text(source.read_text() + """
 fn main() {
@@ -1432,6 +1461,9 @@ fn main() {
             walk(&table.tree, &mut out);
             assert_eq!(out, [(Some(x), 1), (Some(y), 2), (None, 3)]);
             assert_eq!(relay(&table.tree), x);
+            assert_eq!(reroute(&table, &[false, true, false, false]), Some(vec![y, x]));
+            assert_eq!(route(&table, &[true]), None);
+            assert_eq!(follow(&table, &[false]), None);
             println!("{x} {y} {} {} {}", outer(&table, 0), outer(&table, 11), outer(&table, 22));
         }
     }
@@ -1458,6 +1490,14 @@ test "postorder {x} {y}" {{
     assert out[1].0 == .Some({y}) && out[1].1 == 2
     assert out[2].0.is_none() && out[2].1 == 3
     let t = Table<u32> {{ tree: move tree, values: [(0, {x}), (11, {y}), (22, {x}u32 ^ {y}u32)] }}
+    let steps: Vec<bool> = [false, true, false, false]
+    let expected: Option<Vec<u32>> = .Some([{y}, {x}])
+    assert follow<u32>(t, steps) == expected
+    assert follow__u32(t, steps) == expected
+    assert route(t, steps) == expected
+    assert reroute(t, steps) == expected
+    assert route(t, [true]) is .None
+    assert follow<u32>(t, [false]) is .None
     assert read<u32>(t, 0) == {first}
     assert read__u32(t, 11) == {second}
     assert direct(t, 22) == {last}

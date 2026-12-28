@@ -48,12 +48,9 @@ impl<'tcx> Visitor<'tcx> for Scan<'_, '_, 'tcx> {
                 self.visit_body(lower.tcx.hir_body(closure.body));
             }
             E::Path(ref path) if let Res::Local(key) = lower.check.qpath_res(path, expr.hir_id) => {
+                let node = lower.check.expr_ty(expr).peel_refs();
                 if lower.reads_rebindable_ref(expr)
-                    && lower
-                        .program
-                        .types
-                        .tree(lower.check.expr_ty(expr).peel_refs())
-                        .is_some()
+                    && (lower.program.types.tree(node).is_some() || lower.binary_node(node))
                 {
                     self.uses.cursors.entry(key).or_default().push(expr);
                 }
@@ -93,6 +90,59 @@ impl<'tcx> Visitor<'tcx> for Scan<'_, '_, 'tcx> {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    fn binary_node(&self, node: Ty<'tcx>) -> bool {
+        node.ty_adt_def()
+            .is_some_and(|def| self.program.types.binary_trees.contains_key(&def.did()))
+    }
+
+    // The shared child can only become the next snapshot of the same cursor.
+    // Follow tail expressions through conditional branches, never through a
+    // binding, call or return that could keep a reference to the old snapshot.
+    fn cursor_child(&self, edge: &Expr<'tcx>, base: &Expr<'tcx>) -> bool {
+        if !self.reads_rebindable_ref(base) {
+            return false;
+        }
+        let mut parents = self.tcx.hir_parent_iter(edge.hir_id);
+        let Some((_, hir::Node::Expr(borrow))) = parents.next() else {
+            return false;
+        };
+        let Some((_, hir::Node::Expr(branch))) = parents.next() else {
+            return false;
+        };
+        let Some((_, hir::Node::Expr(step))) = parents.next() else {
+            return false;
+        };
+        if !matches!(borrow.kind, E::MethodCall(_, receiver, [], _) if receiver.hir_id == edge.hir_id)
+            || !self
+                .check
+                .type_dependent_def_id(borrow.hir_id)
+                .is_some_and(|id| {
+                    self.is_option_method(id) && self.tcx.item_name(id).as_str() == "as_ref"
+                })
+            || !matches!(step.kind, E::Match(head, _, MatchSource::TryDesugar(_)) if head.hir_id == branch.hir_id)
+            || self.check.expr_ty_adjusted(step).peel_refs() != self.check.expr_ty(base).peel_refs()
+        {
+            return false;
+        }
+        let mut tail = step.hir_id;
+        for (id, parent) in parents {
+            match parent {
+                hir::Node::Block(block) if block.expr.is_some_and(|e| e.hir_id == tail) => (),
+                hir::Node::Expr(expr) => match expr.kind {
+                    E::Block(block, _) if block.hir_id == tail => (),
+                    E::If(_, yes, Some(no)) if yes.hir_id == tail || no.hir_id == tail => (),
+                    E::Assign(lhs, rhs, _) => {
+                        return rhs.hir_id == tail && self.expr_local(lhs) == self.expr_local(base);
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            }
+            tail = id;
+        }
+        false
+    }
+
     // A shared child may be passed to a local function after its Option
     // has been checked. The loan ends at the call and cannot escape.
     fn unwrapped_child(&self, expr: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
@@ -152,6 +202,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         match parent.kind {
             E::Assign(lhs, ..) if lhs.hir_id == edge.hir_id => self.box_copy_adjustment(base),
             E::MethodCall(_, receiver, [], _) if receiver.hir_id == edge.hir_id => {
+                if self.cursor_child(edge, base) {
+                    return true;
+                }
                 if let Some((_, hir::Node::Expr(unwrap))) = parents.next()
                     && self
                         .unwrapped_child(unwrap)
@@ -187,7 +240,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         match parent.kind {
             E::Assign(x, ..) => x.hir_id == expr.hir_id,
-            E::MethodCall(_, receiver, [], _) => {
+            E::MethodCall(_, receiver, [], _)
+                if !self.binary_node(self.check.expr_ty(expr).peel_refs()) =>
+            {
                 receiver.hir_id == expr.hir_id
                     && self
                         .check
@@ -197,6 +252,33 @@ impl<'tcx> Lower<'_, 'tcx> {
                         matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_)))
                     })
                     && self.check.expr_ty(parent).is_bool()
+            }
+            E::Field(_, name) if self.binary_node(self.check.expr_ty(expr).peel_refs()) => {
+                let node = self.check.expr_ty(expr).peel_refs();
+                if self.program.types.binary_edge(node, name.name).is_some() {
+                    return self.cursor_child(parent, expr);
+                }
+                if !self.tcx.type_is_copy_modulo_regions(
+                    ty::TypingEnv::post_analysis(self.tcx, self.id),
+                    self.check.expr_ty(parent),
+                ) {
+                    return false;
+                }
+                let Some((_, hir::Node::Expr(use_expr))) = parents.next() else {
+                    return false;
+                };
+                match use_expr.kind {
+                    E::Let(binding) => self.some_binding(binding.pat).is_some(),
+                    E::Match(_, arms, _) => arms.iter().all(|arm| {
+                        arm.guard.is_none()
+                            && (self.some_binding(arm.pat).is_some() || self.none_pattern(arm.pat))
+                    }),
+                    E::Call(_, [value]) if value.hir_id == parent.hir_id => matches!(
+                        parents.next(), Some((_, hir::Node::Expr(step)))
+                            if matches!(step.kind, E::Match(_, _, MatchSource::TryDesugar(_)))
+                    ),
+                    _ => false,
+                }
             }
             E::Field(..) if self.packed_field(parent).is_some() => {
                 let Some((_, hir::Node::Expr(index))) = parents.next() else {
@@ -230,13 +312,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    pub(super) fn start_tree_cursor(
-        &mut self,
-        key: hir::HirId,
-        node: Ty<'tcx>,
-        init: &'tcx Expr<'tcx>,
-        lines: &mut Vec<String>,
-    ) -> Result<(), String> {
+    fn tree_snapshot(&mut self, node: Ty<'tcx>, init: &'tcx Expr<'tcx>) -> Code {
         let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = init.kind else {
             return Err("recursive cursor origin".into());
         };
@@ -255,8 +331,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         self.require_tree_snapshot(node)?;
         let value = self.expr(place)?;
+        Ok(format!("({value}).clone()"))
+    }
+
+    pub(super) fn start_tree_cursor(
+        &mut self,
+        key: hir::HirId,
+        node: Ty<'tcx>,
+        init: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let value = self.tree_snapshot(node, init)?;
         lines.push(format!(
-            "let {}: {} = ({value}).clone()",
+            "let {}: {} = {value}",
             self.local_name(key),
             self.ty(node)?
         ));
@@ -290,7 +377,54 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(())
     }
 
+    fn binary_step(&mut self, key: hir::HirId, next: &'tcx Expr<'tcx>) -> Code {
+        match next.kind {
+            E::AddrOf(..) => {
+                self.tree_snapshot(self.check.expr_ty_adjusted(next).peel_refs(), next)
+            }
+            E::Block(block, None) if block.stmts.is_empty() => {
+                self.binary_step(key, block.expr.ok_or("missing cursor step")?)
+            }
+            E::If(condition, yes, Some(no)) => {
+                let test = self.expr(condition)?;
+                let yes = self.binary_step(key, yes)?;
+                let no = self.binary_step(key, no)?;
+                Ok(format!("if {test} {{ {yes} }} else {{ {no} }}"))
+            }
+            E::Match(head, _, MatchSource::TryDesugar(_))
+                if let E::Call(_, [borrow]) = head.kind
+                    && let E::MethodCall(_, edge, [], _) = borrow.kind
+                    && let E::Field(base, name) = edge.kind
+                    && self.expr_local(base) == Some(key)
+                    && self
+                        .program
+                        .types
+                        .binary_edge(self.check.expr_ty(base).peel_refs(), name.name)
+                        .is_some()
+                    && self.cursor_child(edge, base)
+                    && self.writebacks.is_empty()
+                    && normalized_signature(self.tcx, self.key)?
+                        .output()
+                        .ty_adt_def()
+                        .is_some_and(|def| {
+                            self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                        })
+                    && !self.in_closure =>
+            {
+                let child = self.expr(edge)?;
+                Ok(format!(
+                    "match move {child} {{ .Some(boxed) => boxed.get().clone(), .None => return .None }}"
+                ))
+            }
+            _ => Err("unsupported binary cursor step".into()),
+        }
+    }
+
     pub(super) fn advance_tree_cursor(&mut self, key: hir::HirId, next: &'tcx Expr<'tcx>) -> Code {
+        if self.binary_node(self.check.expr_ty_adjusted(next).peel_refs()) {
+            let value = self.binary_step(key, next)?;
+            return Ok(format!("{} = {value}", self.local_name(key)));
+        }
         let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, indexed) = next.kind else {
             return Err("unsupported recursive cursor borrow".into());
         };
@@ -481,9 +615,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         if uses.unsupported {
             return Err("recursive vector destructuring or update".into());
         }
-        if uses.fields.is_empty() {
-            return Ok(());
-        }
         let mut opened = HashMap::new();
         for (key, reads) in uses.cursors {
             if !uses.captured.contains(&key)
@@ -492,6 +623,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 self.tree_cursors.insert(key);
             }
+        }
+        if uses.fields.is_empty() {
+            return Ok(());
         }
         let output = normalized_signature(self.tcx, self.key)?.output();
         for field in uses.fields {
