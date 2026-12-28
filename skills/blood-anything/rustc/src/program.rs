@@ -6455,29 +6455,45 @@ impl<'tcx> Program<'tcx> {
         // the unconditional impl block: refuse them rather than weaken the
         // requirement.
         use rustc_middle::ty::ClauseKind;
-        let has_predicates = tcx
+        // Where-clauses on the impl are obligations the Blood impl must
+        // preserve exactly: a trait clause is admissible only when every
+        // method translation carries the same rendered bound on its own
+        // generics (Blood impls can declare bounded type parameters). The
+        // impl header's own trait reference and the implicit Sized bound
+        // are not obligations.
+        let mut required_bounds: Vec<(u32, DefId)> = Vec::new();
+        let mut unpreservable = false;
+        for (unnormalized, _) in tcx
             .explicit_clauses_of(imp)
             .instantiate_identity(tcx)
             .iter()
-            .any(|(unnormalized, _)| {
-                let kind = unnormalized.skip_normalization();
-                match kind.kind().skip_binder() {
-                    // The impl header's own trait reference is not a
-                    // where-clause obligation; every other trait or
-                    // projection clause is a bound Blood cannot preserve.
-                    ClauseKind::Trait(trait_clause) => {
-                        // Sized is implicit in Blood; the impl header's own
-                        // trait reference is not a where-clause. Any other
-                        // bound is an obligation Blood cannot preserve.
-                        !tcx.is_lang_item(trait_clause.trait_ref.def_id, crate::LangItem::Sized)
-                            && (trait_clause.trait_ref.def_id != tr
-                                || trait_clause.trait_ref.self_ty() != self_ty)
+        {
+            let kind = unnormalized.skip_normalization();
+            match kind.kind().skip_binder() {
+                ClauseKind::Trait(trait_clause) => {
+                    if tcx.is_lang_item(trait_clause.trait_ref.def_id, crate::LangItem::Sized)
+                        || (trait_clause.trait_ref.def_id == tr
+                            && trait_clause.trait_ref.self_ty() == self_ty)
+                    {
+                        continue;
                     }
-                    ClauseKind::Projection(_) => true,
-                    _ => false,
+                    let self_param = match trait_clause.trait_ref.self_ty().kind() {
+                        ty::Param(param) => param.index,
+                        _ => {
+                            unpreservable = true;
+                            break;
+                        }
+                    };
+                    required_bounds.push((self_param, trait_clause.trait_ref.def_id));
                 }
-            });
-        if has_predicates {
+                ClauseKind::Projection(_) => {
+                    unpreservable = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if unpreservable {
             return None;
         }
         if !self_ty.has_non_region_param() {
@@ -6545,19 +6561,30 @@ impl<'tcx> Program<'tcx> {
                 return None;
             }
             if generic_names.is_empty() {
-                generic_names = function
-                    .generics
-                    .iter()
-                    .map(|generic| generic.split(':').next().unwrap_or("").trim().to_owned())
-                    .collect();
-            } else if function
-                .generics
-                .iter()
-                .map(|generic| generic.split(':').next().unwrap_or("").trim().to_owned())
-                .collect::<Vec<_>>()
-                != generic_names
-            {
+                generic_names = function.generics.clone();
+            } else if function.generics != generic_names {
                 return None;
+            }
+            // Every where-clause obligation of the impl must be preserved by
+            // a bound the method translation actually carries.
+            for &(param_index, bound) in &required_bounds {
+                let Some(param) = own_params.iter().find(|param| param.index == param_index)
+                else {
+                    return None;
+                };
+                let owner = crate::types::type_param_name(param.name, param.index);
+                let bound_name = crate::types::trait_name(tcx, bound);
+                let carried = generic_names.iter().any(|declaration| {
+                    let (head, rest) = declaration.split_once(':').unwrap_or(("", ""));
+                    head.trim() == owner
+                        && rest
+                            .split('+')
+                            .map(str::trim)
+                            .any(|candidate| candidate == bound_name || candidate.starts_with(&format!("{bound_name}<")))
+                });
+                if !carried {
+                    return None;
+                }
             }
             let inputs = operation_input_parts(&operation.declaration)?;
             if inputs.len() != function.params.len() {
