@@ -44,6 +44,88 @@ pub fn nested_rev(a: &[u32], b: &[u32], c: &[u32]) -> u32 {
     }
     sum
 }
+
+pub fn nested_right(a: &[u32], b: &[u32], out: &mut [u32]) {
+    for (o, (x, y)) in out.iter_mut().zip(a.iter().zip(b.iter())) {
+        *o = x + y;
+    }
+}
+
+pub fn cloned_zip(a: &[u32], b: &[u32]) -> u32 {
+    let mut sum = 0u32;
+    for (x, y) in a.iter().cloned().zip(b.iter()) {
+        sum = sum.wrapping_add(x.wrapping_add(*y));
+    }
+    sum
+}
+
+pub fn nested_sum_caller_one(a: &[u32], b: &[u32], c: &[u32]) -> u32 {
+    nested_sum(a, b, c)
+}
+pub fn nested_sum_caller_two(a: &[u32], b: &[u32], c: &[u32]) -> u32 {
+    nested_sum_caller_one(a, b, c)
+}
+pub fn zip_left_log(a: &[u32], b: &[u32], log: &mut Vec<u32>) {
+    for (_x, _y) in a.iter().map(|v| { log.push(*v); *v }).zip(b.iter()) {}
+}
+pub fn zip_right_log(a: &[u32], b: &[u32], log: &mut Vec<u32>) {
+    for (_x, _y) in a.iter().zip(b.iter().map(|v| { log.push(*v); *v })) {}
+}
+pub fn zip_inspect_log(a: &[u32], b: &[u32], log: &mut Vec<u32>) {
+    for (_x, _y) in a.iter().inspect(|v| log.push(**v)).zip(b.iter()) {}
+}
+pub fn zip_skip_log(a: &[u32], b: &[u32], log: &mut Vec<u32>) {
+    for (_x, _y) in a.iter().map(|v| { log.push(*v); *v }).zip(b.iter()).skip(1) {}
+}
+pub fn zip_order(a: &[u32], b: &[u32], log: &mut Vec<u32>) {
+    for (_x, _y) in a
+        .iter()
+        .map(|v| { log.push(1000 + *v); *v })
+        .zip(b.iter())
+    {}
+}
+pub fn zip_order_caller_one(a: &[u32], b: &[u32], log: &mut Vec<u32>) {
+    zip_order(a, b, log)
+}
+pub fn zip_order_caller_two(a: &[u32], b: &[u32], log: &mut Vec<u32>) {
+    zip_order_caller_one(a, b, log)
+}
+pub fn nested_order(a: &[u32], b: &[u32], c: &[u32], log: &mut Vec<u32>) {
+    for ((_x, _y), _z) in a
+        .iter()
+        .map(|v| { log.push(1000 + *v); *v })
+        .zip(b.iter())
+        .zip(c.iter())
+    {}
+}
+pub fn zip_order_skip(a: &[u32], b: &[u32], log: &mut Vec<u32>) {
+    for (_x, _y) in a
+        .iter()
+        .map(|v| { log.push(1000 + *v); *v })
+        .zip(b.iter())
+        .skip(1)
+    {}
+}
+pub fn zip_rev_log(a: &[u32], b: &[u32], log: &mut Vec<u32>) {
+    for (_x, _y) in a.iter().map(|v| { log.push(*v); *v }).zip(b.iter()).rev() {}
+}
+pub fn zip_left_panic(a: &[u32], b: &[u32]) {
+    for (_x, _y) in a.iter().map(|v| if *v == 9 { panic!("extra poll") } else { *v }).zip(b.iter()) {}
+}
+pub fn zip_left_panic_break(a: &[u32], b: &[u32]) {
+    for (_x, _y) in a.iter().map(|v| if *v == 9 { panic!("extra poll") } else { *v }).zip(b.iter()) {
+        break;
+    }
+}
+pub fn zip_inspect_panic(a: &[u32], b: &[u32]) {
+    for (_x, _y) in a.iter().inspect(|v| if **v == 9 { panic!("extra poll") }).zip(b.iter()) {}
+}
+pub fn nested_right_vec(a: &[Vec<u8>], b: &[Vec<u8>], out: &mut [usize]) {
+    for (o, (x, y)) in out.iter_mut().zip(a.iter().zip(b.iter())) {
+        *o = x.len() + y.len();
+    }
+}
+
 pub fn widen<M: Into<u64> + Copy>(items: &[M]) -> Vec<u64> {
     items.iter().copied().map(Into::into).collect()
 }
@@ -70,6 +152,14 @@ impl From<OddCopy> for u64 {
 pub fn widen_odd(items: &[OddCopy]) -> Vec<u64> {
     items.iter().copied().map(Into::into).collect()
 }
+pub fn cloned_odd_zip(a: &[OddCopy], b: &[OddCopy]) -> u64 {
+    let mut sum = 0u64;
+    for (x, y) in a.iter().cloned().zip(b.iter()) {
+        sum = sum.wrapping_add(x.0 as u64).wrapping_add(y.0 as u64);
+    }
+    sum
+}
+
 pub struct Owned(pub Vec<u8>);
 impl From<Owned> for u64 {
     fn from(value: Owned) -> u64 { value.0.len() as u64 }
@@ -103,6 +193,42 @@ fn main() {
     assert_eq!(app::widen_odd(&[app::OddCopy(3), app::OddCopy(255)]), vec![3u64, 255u64]);
     assert_eq!(app::CLONES.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert_eq!(app::owned_widths(vec![app::Owned(vec![1, 2]), app::Owned(vec![])]), vec![2u64, 0]);
+    let mut right_out = [0u32, 0, 0];
+    app::nested_right(&[1, 2], &[10, 20, 30], &mut right_out);
+    assert_eq!(right_out, [11, 22, 0]);
+    assert_eq!(app::nested_sum_caller_two(&[1], &[2], &[3]), 6);
+    assert_eq!(app::cloned_zip(&[1, 2], &[10, 20]), 33);
+    let mut log = Vec::new();
+    app::zip_left_log(&[1, 9], &[10], &mut log);
+    assert_eq!(log, [1]);
+    let mut log = Vec::new();
+    app::zip_left_log(&[7], &[], &mut log);
+    assert_eq!(log, []);
+    let mut log = Vec::new();
+    app::zip_right_log(&[1, 9], &[10], &mut log);
+    assert_eq!(log, [10]);
+    let mut log = Vec::new();
+    app::zip_inspect_log(&[1, 9], &[10], &mut log);
+    assert_eq!(log, [1, 9]);
+    let mut log = Vec::new();
+    app::zip_skip_log(&[1, 2, 9], &[10, 11], &mut log);
+    assert_eq!(log, [1, 2]);
+    let mut log = Vec::new();
+    app::zip_order_caller_two(&[1, 2, 9], &[10, 11], &mut log);
+    assert_eq!(log, [1001, 1002]);
+    let mut log = Vec::new();
+    app::nested_order(&[1, 2], &[10, 11], &[20], &mut log);
+    assert_eq!(log, [1001]);
+    let mut log = Vec::new();
+    app::zip_order_skip(&[1, 2, 9], &[10, 11], &mut log);
+    assert_eq!(log, [1001, 1002]);
+    let mut log = Vec::new();
+    app::zip_rev_log(&[1, 9, 7], &[10, 11], &mut log);
+    assert_eq!(log, [7, 9, 1]);
+    assert!(std::panic::catch_unwind(|| app::zip_left_panic(&[1, 9], &[10])).is_ok());
+    assert!(std::panic::catch_unwind(|| app::zip_left_panic(&[1, 9], &[10, 11])).is_err());
+    assert!(std::panic::catch_unwind(|| app::zip_left_panic_break(&[1, 9], &[10, 11])).is_ok());
+    assert!(std::panic::catch_unwind(|| app::zip_inspect_panic(&[1, 9], &[10])).is_err());
 }
 '''
 
@@ -127,7 +253,32 @@ class NestedZipInto(unittest.TestCase):
             self.assertIsNone(functions["nested_skip"]["todo"])
             self.assertIsNone(functions["nested_write"]["todo"])
             self.assertIsNone(functions["nested_write_twice"]["todo"])
+            self.assertIsNone(functions["nested_right"]["todo"])
+            self.assertIsNone(functions["nested_sum_caller_one"]["todo"])
+            self.assertIsNone(functions["nested_sum_caller_two"]["todo"])
+            self.assertIsNone(functions["cloned_zip"]["todo"])
+            self.assertIsNotNone(functions["cloned_odd_zip"]["todo"])
             self.assertIsNotNone(functions["nested_rev"]["todo"])
+            for positive in [
+                "zip_left_log",
+                "zip_right_log",
+                "zip_skip_log",
+                "zip_order",
+                "zip_order_caller_one",
+                "zip_order_caller_two",
+                "nested_order",
+                "zip_order_skip",
+                "zip_left_panic",
+                "zip_left_panic_break",
+            ]:
+                self.assertIsNone(functions[positive]["todo"], positive)
+            for blocked in [
+                "zip_inspect_log",
+                "zip_inspect_panic",
+                "zip_rev_log",
+                "nested_right_vec",
+            ]:
+                self.assertIsNotNone(functions[blocked]["todo"], blocked)
             self.assertIsNone(functions["widen"]["todo"])
             self.assertIsNone(functions["widen_u32"]["todo"])
             self.assertIsNone(functions["owned_widths"]["todo"])
@@ -174,6 +325,41 @@ test "nested zip and primitive into" {
     assert first[1] == 8u32
     assert second[0] == 8u32
     assert second[1] == 15u32
+    let right_out: Vec<u32> = [0u32, 0u32, 0u32]
+    nested_right([1u32, 2u32], [10u32, 20u32, 30u32], mut right_out)
+    assert right_out[0] == 11u32
+    assert right_out[1] == 22u32
+    assert right_out[2] == 0u32
+    assert nested_sum_caller_one([1u32], [2u32], [3u32]) == 6u32
+    assert nested_sum_caller_two([1u32], [2u32], [3u32]) == 6u32
+    assert cloned_zip([1u32, 2u32], [10u32, 20u32]) == 33u32
+    let left_effects: Vec<u32> = []
+    zip_left_log([1u32, 9u32], [10u32], mut left_effects)
+    assert left_effects.len() == 1u64
+    assert left_effects[0] == 1u32
+    let empty_effects: Vec<u32> = []
+    zip_left_log([7u32], [], mut empty_effects)
+    assert empty_effects.len() == 0u64
+    let right_effects: Vec<u32> = []
+    zip_right_log([1u32, 9u32], [10u32], mut right_effects)
+    assert right_effects.len() == 1u64
+    assert right_effects[0] == 10u32
+    let skip_effects: Vec<u32> = []
+    zip_skip_log([1u32, 2u32, 9u32], [10u32, 11u32], mut skip_effects)
+    assert skip_effects.len() == 2u64
+    assert skip_effects[0] == 1u32
+    assert skip_effects[1] == 2u32
+    let ordered_effects: Vec<u32> = []
+    zip_order_caller_two([1u32, 2u32, 9u32], [10u32, 11u32], mut ordered_effects)
+    assert ordered_effects.len() == 2u64
+    assert ordered_effects[0] == 1001u32
+    assert ordered_effects[1] == 1002u32
+    let nested_effects: Vec<u32> = []
+    nested_order([1u32, 2u32], [10u32, 11u32], [20u32], mut nested_effects)
+    assert nested_effects.len() == 1u64
+    assert nested_effects[0] == 1001u32
+    zip_left_panic([1u32, 9u32], [10u32])
+    zip_left_panic_break([1u32, 9u32], [10u32, 11u32])
     let widened = widen_u32([1u32, 4294967295u32])
     assert widened.len() == 2u64
     assert widened[0] == 1u64
@@ -203,7 +389,17 @@ test "nested zip and primitive into" {
             native = subprocess.run(["blood", "test", "nested_zip_test.blood", "--engine", "native", "--db", root / "native.db"], cwd=port, env=env, capture_output=True, text=True)
             output = native.stdout + native.stderr
             self.assertEqual(native.returncode, 0, output[-3000:])
-            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", output)
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", output)
+            (port / "nested_zip_panic_test.blood").write_text(r'''namespace baport
+test "map panic happens on a produced pair" {
+    zip_left_panic([1u32, 9u32], [10u32, 11u32])
+}
+''')
+            panics = subprocess.run(["blood", "test", "nested_zip_panic_test.blood", "--engine", "native", "--db", root / "panic.db"], cwd=port, env=env, capture_output=True, text=True)
+            panic_output = panics.stdout + panics.stderr
+            self.assertNotEqual(panics.returncode, 0, panic_output)
+            self.assertIn("blood trap: assertion_failed in baport:baport.zip_left_panic", panic_output)
+            self.assertIn("failed=1", panic_output)
 
 if __name__ == "__main__":
     unittest.main()

@@ -2602,6 +2602,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(positional) = self.pipeline_positions.remove(source) else {
             return;
         };
+        if positional.composite {
+            return;
+        }
         let mut index = positional.ordinal.clone();
         for op in positional.ops.iter().rev() {
             index = match op {
@@ -2617,7 +2620,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 construction_len: steps.len() + 1,
             },
         );
-        steps.insert(0, format!("let {}: u64 = {index}", positional.token));
+        let Some(token) = positional.token else {
+            return;
+        };
+        steps.insert(0, format!("let {token}: u64 = {index}"));
     }
 
     fn active_positional(
@@ -2626,8 +2632,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         steps: &mut Vec<String>,
     ) -> Option<PipelinePosition> {
         let positional = self.pipeline_positions.get(source).cloned();
+        if positional.as_ref().is_some_and(|positional| positional.composite) {
+            self.pipeline_positions.remove(source);
+            return positional;
+        }
         self.seal_positions(source, steps);
-        positional.or_else(|| self.composite_positions.get(source).cloned())
+        positional
     }
 
     fn position_len(
@@ -2637,10 +2647,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         adapter: u32,
         update: impl FnOnce(&str) -> (String, Option<PositionOp>),
     ) -> (String, bool) {
+        if self.pipeline_positions.get(&source).is_some_and(|positional| positional.composite) {
+            self.pipeline_positions.remove(&source);
+            return (source, false);
+        }
         let Some(mut positional) = self.pipeline_positions.remove(&source) else {
             return (source, false);
         };
-        let len = self.unique_local(format!("baPositionLen{}_{adapter}", positional.token));
+        let len = self.unique_local(format!(
+            "baPositionLen{}_{adapter}",
+            positional.token.as_deref().unwrap_or(&positional.ordinal)
+        ));
         let (formula, op) = update(&positional.len.clone());
         setup.push(format!("let {len}: u64 = {formula}"));
         if let Some(op) = op {
@@ -3395,8 +3412,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     PipelinePosition {
                         len: count,
                         ops: Vec::new(),
-                        token,
+                        token: Some(token),
                         ordinal,
+                        composite: false,
                     },
                 );
                 return Ok((source, false));
@@ -3487,8 +3505,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     PipelinePosition {
                         len,
                         ops: Vec::new(),
-                        token,
+                        token: Some(token),
                         ordinal,
+                        composite: false,
                     },
                 );
                 return Ok((indexed, false));
@@ -3513,8 +3532,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     PipelinePosition {
                         len: view.len,
                         ops: Vec::new(),
-                        token,
+                        token: Some(token),
                         ordinal,
+                        composite: false,
                     },
                 );
                 return Ok((indexed, false));
@@ -3629,8 +3649,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                             PipelinePosition {
                                 len,
                                 ops: Vec::new(),
-                                token,
+                                token: Some(token),
                                 ordinal,
+                                composite: false,
                             },
                         );
                         return Ok((indexed, false));
@@ -4186,6 +4207,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         return Ok((values, !direct_chars));
                     }
                     ("zip", [other]) => {
+                        let positional_random_access = self.positional_zip_chain_random_access(recv)
+                            && self.positional_zip_chain_random_access(other);
                         let left_positional = self.pipeline_positions.get(&source).cloned();
                         self.seal_positions(&source, steps);
                         let left_ordinal = left_positional
@@ -4199,6 +4222,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                         // The infinite suffix never shortens the left iterator.
                         // Keep its steps intact and index the prefix by the loop
                         // ordinal, even for a reversed or strided left input.
+                        // An infinite right side never terminates the zip. The
+                        // final None is therefore produced by the left side and
+                        // cannot run an extra right callback.
                         if let Some(ordinal) = left_ordinal.as_ref().or(nested_zip.as_ref())
                             && source.starts_with("0..")
                             && !steps.iter().any(|s| s.contains("continue") || s.contains("break"))
@@ -4213,7 +4239,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                             *item = pair;
                             return Ok((source, false));
                         }
-                        if let Some(ordinal) = left_ordinal.or(nested_zip)
+                        if positional_random_access
+                            && let Some(ordinal) = left_ordinal.or(nested_zip)
                             && let Some(left_len) = source.strip_prefix("0..")
                             && !steps
                                 .iter()
@@ -4312,16 +4339,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                             *item = pair;
                             let indexed = format!("0..{len}");
                             // The pair pipeline itself can be the left input of
-                            // another zip. It has no single leaf index token, so
-                            // keep it outside pipeline_positions: later skip/rev
-                            // adapters must use their exact stateful lowering.
-                            self.composite_positions.insert(
+                            // another zip. It has no single leaf index token:
+                            // the composite flag keeps later skip/rev adapters
+                            // on their exact stateful lowering.
+                            self.pipeline_positions.insert(
                                 indexed.clone(),
                                 PipelinePosition {
                                     len,
                                     ops: Vec::new(),
-                                    token: self.unique_local(format!("baZipCompositeIndex{n}")),
+                                    token: None,
                                     ordinal,
+                                    composite: true,
                                 },
                             );
                             return Ok((indexed, false));
@@ -4478,8 +4506,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     PipelinePosition {
                         len,
                         ops: Vec::new(),
-                        token,
+                        token: Some(token),
                         ordinal,
+                        composite: false,
                     },
                 );
                 return Ok((indexed, false));
@@ -5932,6 +5961,60 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             E::DropTemps(inner) | E::Use(inner, _) => scan(inner),
             _ => false,
+        }
+    }
+
+    // Slice/vector/range iterators and the adapters below implement core's
+    // TrustedRandomAccess specialization. Their Zip::next is length-limited
+    // random access: the final None performs no user callback, while each
+    // produced pair evaluates the left and right item in order. Adapters
+    // outside that proof (notably rev, take, step_by, inspect and filtering)
+    // use Zip's default next, which may poll the left side once more when the
+    // right side is shorter. Indexed lowering cannot reproduce that extra
+    // poll, so those chains must fall back to exact stateful lowering.
+    fn positional_zip_chain_random_access(&mut self, expr: &'tcx Expr<'tcx>) -> bool {
+        let mut cursor = expr;
+        loop {
+            match cursor.kind {
+                E::Use(inner, _) | E::DropTemps(inner) => cursor = inner,
+                E::MethodCall(segment, receiver, args, _) => {
+                    let name = segment.ident.as_str();
+                    if matches!(
+                        name,
+                        "rev"
+                            | "take"
+                            | "step_by"
+                            | "inspect"
+                            | "filter"
+                            | "filter_map"
+                            | "map_while"
+                            | "scan"
+                            | "flat_map"
+                            | "flatten"
+                            | "chain"
+                            | "cycle"
+                            | "by_ref"
+                            | "peekable"
+                    ) {
+                        return false;
+                    }
+                    if self.iterator_method(cursor, name) {
+                        match name {
+                            "map" | "copied" | "cloned" | "skip" | "enumerate" | "fuse" => {}
+                            "zip" => {
+                                if !args.first().is_some_and(|other| {
+                                    self.positional_zip_chain_random_access(other)
+                                }) {
+                                    return false;
+                                }
+                            }
+                            _ => return false,
+                        }
+                    }
+                    cursor = receiver;
+                }
+                _ => return true,
+            }
         }
     }
 

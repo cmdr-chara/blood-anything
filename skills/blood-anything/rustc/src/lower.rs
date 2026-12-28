@@ -187,8 +187,9 @@ enum PositionOp {
 struct PipelinePosition {
     len: String,
     ops: Vec<PositionOp>,
-    token: String,
+    token: Option<String>,
     ordinal: String,
+    composite: bool,
 }
 
 #[derive(Clone)]
@@ -365,10 +366,6 @@ pub struct Lower<'a, 'tcx> {
     char_cursors: HashMap<hir::HirId, text::CharCursor>,
     text_splits: HashSet<hir::HirId>,
     pipeline_positions: HashMap<String, PipelinePosition>,
-    // Zip outputs composed from positional inputs do not have one backing
-    // index. They may feed another zip, but must not be folded through
-    // positional index arithmetic as a single leaf pipeline.
-    composite_positions: HashMap<String, PipelinePosition>,
     // Pipelines that consume owned vector items by moving every item out.
     // Their item is owned rather than a copied view.
     owned_move_items: HashSet<hir::HirId>,
@@ -737,7 +734,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             char_cursors: HashMap::new(),
             text_splits: HashSet::new(),
             pipeline_positions: HashMap::new(),
-            composite_positions: HashMap::new(),
             owned_move_items: HashSet::new(),
             hash_reduce: 0,
             sealed_positions: HashMap::new(),
