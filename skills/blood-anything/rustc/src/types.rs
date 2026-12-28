@@ -803,6 +803,24 @@ fn trait_has_impl_collision(tcx: TyCtxt<'_>, tr: DefId) -> bool {
     implementors.values().any(|set| set.len() > 1)
 }
 
+// The dispatch of a provided trait method is statically unique when the
+// trait has exactly one implementation in the whole crate graph and that
+// implementation blankets a bare type parameter: coherence forbids every
+// competing or overriding impl for the covered types, so each call selects
+// the provided body. Anything else — no impl, several impls, a concrete or
+// partially concrete implementor — leaves the dispatch genuinely open.
+pub fn unique_blanket_dispatch(tcx: TyCtxt<'_>, tr: DefId) -> bool {
+    let mut impls = tcx.all_impls(tr);
+    let Some(imp) = impls.next() else {
+        return false;
+    };
+    if impls.next().is_some() {
+        return false;
+    }
+    let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+    matches!(self_ty.kind(), ty::Param(_))
+}
+
 // Blood accepts one implementation of a trait per type, so a parameter bound
 // by `Tr<A> + Tr<B>` has no witness while the trait keeps its parameters.
 pub fn repeated_parameterized_bound(types: &Types<'_>, id: DefId) -> bool {
