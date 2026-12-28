@@ -8982,6 +8982,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             // A concrete self type needs no propagation: the witness is
             // resolved against the concrete implementations of the program.
             if !self_ty.has_non_region_param() {
+                // Rust String is an owned Blood str. Its standard text
+                // witnesses are available even without a specialized body.
+                if matches!(kind, Witness::Method(name) if matches!(name.as_str(), "std.Hash" | "std.Eq"))
+                    && self_ty.ty_adt_def().is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::String))
+                {
+                    continue;
+                }
                 // A concrete call must use the selected Rust body. There is
                 // no blanket Blood method implementation for arbitrary types.
                 if matches!(kind, Witness::Method(_)) {

@@ -3121,6 +3121,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if matches!(op.as_str(), "keys" | "values") && !is_map {
                     return Err("hash set keys".into());
                 }
+                // A scalar extremum observes only values. Reading the dense
+                // value slice avoids copying (or even hashing) a generic key.
+                if is_map && op.as_str() == "values" && self.hash_reduce == 3
+                    && matches!(cargs.type_at(1).kind(), ty::Int(_) | ty::Uint(_) | ty::Char | ty::Bool)
+                    && self.expr_local(recv).is_some()
+                {
+                    return Ok((format!("{}.values_view()", self.expr(recv)?), false));
+                }
+                // Consuming a map yields owned pairs. The order-free chain
+                // check rules out positional adaptors and impure callbacks.
+                if is_map && into_iter_owned && self.hash_reduce == 5
+                    && self.expr_local(recv).is_some()
+                    && matches!(cargs.type_at(1).kind(), ty::Int(_) | ty::Uint(_) | ty::Char | ty::Bool)
+                {
+                    let pairs = self.unique_local(format!("baEntries{}", x.hir_id.local_id.as_u32()));
+                    let map = self.direct_value(recv)?;
+                    setup.push(format!("let {pairs} = ({map}).into_entries()"));
+                    self.owned_move_items.insert(x.hir_id);
+                    return Ok((format!("move {pairs}"), false));
+                }
                 let key_copy = self.program.types.is_copy(key_ty);
                 if !key_copy && !self.program.types.cloneable_data(key_ty) {
                     return Err("hash iterator key".into());
@@ -3758,7 +3778,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                     ("map", [f]) => {
                         self.seal_positions(&source, steps);
-                        let mapped = if let E::Path(_) = f.kind
+                        let mapped = if self.owned_move_items.contains(&recv.hir_id)
+                            && self.moves_pair_key(f)
+                        {
+                            // The tuple belongs to the consuming loop. Project
+                            // the key once, after all shared filter borrows end.
+                            self.owned_move_items.insert(x.hir_id);
+                            format!("{item}.0")
+                        } else if let E::Path(_) = f.kind
                             && let ty::FnDef(fun, params) = *self.check.expr_ty(f).kind()
                             && self.is_option_unwrap(fun)
                         {
@@ -3842,6 +3869,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                     ("filter", [f]) => {
                         self.seal_positions(&source, steps);
+                        if self.owned_move_items.contains(&recv.hir_id) {
+                            self.owned_move_items.insert(x.hir_id);
+                        }
                         steps.push(format!(
                             "if !({}) {{ continue }}",
                             self.iterator_callback(f, &[item], setup)?
@@ -8181,7 +8211,10 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         && (self.iterator_method(recv, "copied")
                             || self.iterator_method(recv, "cloned"));
                     let owned = fresh || copied_owned || self.filter_map_output(recv);
-                    if refers
+                    let generic = matches!(element.kind(), ty::Param(_));
+                    if generic && self.owned_move_items.contains(&recv.hir_id) {
+                        self.require_hash_bounds(element)?;
+                    } else if refers
                         || !self.program.types.hash_key(element)
                         || !(self.program.types.is_copy(element) || owned)
                     {
@@ -8386,6 +8419,31 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             return false;
         };
         value_is_order_free(&self.check, item, value, 0)
+    }
+
+    fn moves_pair_key(&self, callback: &'tcx Expr<'tcx>) -> bool {
+        let E::Closure(closure) = callback.kind else {
+            return false;
+        };
+        let body = self.tcx.hir_body(closure.body);
+        let [param] = body.params else {
+            return false;
+        };
+        let PatKind::Tuple([key, ignored], _) = param.pat.kind else {
+            return false;
+        };
+        let ty::Tuple(fields) = self.check.pat_ty(param.pat).kind() else {
+            return false;
+        };
+        fields.len() == 2
+            && matches!(key.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None))
+            && matches!(ignored.kind, PatKind::Wild)
+            && self.closed_copy(fields[1])
+            && self.check.expr_ty(body.value) == fields[0]
+            && self.check.expr_ty_adjusted(body.value) == fields[0]
+            && Self::map_key_binding(param.pat).is_some_and(|binding| {
+                self.expr_local(body.value) == Some(binding)
+            })
     }
 
     fn map_key_binding(pat: &Pat<'tcx>) -> Option<hir::HirId> {

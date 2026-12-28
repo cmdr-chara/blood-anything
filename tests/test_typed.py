@@ -198,6 +198,83 @@ fn main() {
         self.assertIn("picked=27 executed=27 passed=27 failed=0 skipped=0 refused=0",
                       result.stdout + result.stderr)
 
+    def test_consuming_map_keys_after_shared_filter(self):
+        source = self.root / "keys.rs"
+        source.write_text("""
+use std::{collections::{HashMap, HashSet}, hash::Hash};
+pub fn winners<K: Eq + Hash>(pairs: HashMap<K, u32>) -> HashSet<K> {
+    let best = pairs.values().max().copied().unwrap_or(0);
+    pairs.into_iter().filter(|(_, v)| *v == best).map(|(k, _)| k).collect()
+}
+pub fn relay<K: Eq + Hash>(pairs: HashMap<K, u32>) -> HashSet<K> { winners(pairs) }
+pub fn direct(pairs: HashMap<i32, u32>) -> HashSet<i32> { relay(pairs) }
+pub fn outer(pairs: HashMap<i32, u32>) -> HashSet<i32> { direct(pairs) }
+pub fn text(pairs: HashMap<String, u32>) -> HashSet<String> { relay(pairs) }
+pub fn via_text(pairs: HashMap<String, u32>) -> HashSet<String> { text(pairs) }
+pub fn first<K: Eq + Hash>(m: HashMap<K, u32>) -> HashSet<K> {
+    m.into_iter().take(1).map(|(k, _)| k).collect()
+}
+pub fn observe<K: Eq + Hash>(m: HashMap<K, u32>, log: &mut u32) -> HashSet<K> {
+    m.into_iter().filter(|(_, v)| { *log = *v; true }).map(|(k, _)| k).collect()
+}
+pub fn trap<K: Eq + Hash>(m: HashMap<K, u32>) -> HashSet<K> {
+    m.into_iter().filter(|(_, v)| 10 / v > 0).map(|(k, _)| k).collect()
+}
+""")
+        port = self.root / "port"
+        _, functions = self.translate(source, port)
+        for name in ("first", "observe", "trap"):
+            self.assertTrue(functions[name]["todo"], name)
+        code = (port / "port.blood").read_text()
+        for name in ("winners", "relay"):
+            self.assertIn(f"fn {name}<K: std.Hash + std.Eq>", code)
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source.read_text() + """
+fn main() {
+    for n in 0..=4 {
+        for mask in 0..(1 << n) {
+            let result = outer((0..n).map(|k| (k, (mask >> k) & 1u32)).collect());
+            let words = via_text((0..n).map(|k| (format!("key{k}"), (mask >> k) & 1u32)).collect());
+            assert_eq!(result.len(), words.len());
+            assert!(result.iter().all(|k| words.contains(&format!("key{k}"))));
+            println!("{n} {mask} {}", result.iter().fold(0i32, |acc, k| acc | (1 << k)));
+        }
+    }
+}
+""")
+        binary = self.root / "oracle"
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", oracle, "-o", binary], check=True)
+        cases = subprocess.check_output([binary], text=True).splitlines()
+        self.assertEqual(len(cases), 31)
+        lines = ["namespace baport"]
+        for case in cases:
+            n, mask, expected = map(int, case.split())
+            lines.append(f'test "map winners {n} {mask}" {{')
+            for ty, calls in [
+                ("i32", ("winners<i32>", "relay<i32>", "winners__i32", "relay__i32", "direct", "outer")),
+                ("str", ("winners<str>", "relay<str>", "text", "via_text")),
+            ]:
+                keys = [str(i) if ty == "i32" else f'"key{i}"' for i in range(n)]
+                for j, call in enumerate(calls):
+                    m, s = f"pairs_{ty}_{j}", f"result_{ty}_{j}"
+                    lines.append(f"let {m}: Map<{ty}, u32> = Map.new()")
+                    for i, key in enumerate(keys):
+                        lines.append(f"let old_{ty}_{j}_{i} = {m}.insert({key}, {(mask >> i) & 1})")
+                    lines.append(f"let {s} = {call}(move {m})")
+                    lines.append(f"assert {s}.len() == {expected.bit_count()}")
+                    for i, key in enumerate(keys):
+                        if expected & (1 << i):
+                            lines.append(f"assert {s}.contains({key})")
+            lines.append("}")
+        (port / "keys_test.blood").write_text("\n".join(lines) + "\n")
+        result = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=port, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0",
+                      result.stdout + result.stderr)
+
     def test_generic_set_membership_and_nested_vector_callers(self):
         source = self.root / "seen.rs"
         source.write_text("""
