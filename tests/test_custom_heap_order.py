@@ -94,6 +94,30 @@ pub fn drain_generic<T: Copy + Ord>(values: Vec<T>) -> Vec<u8> {
 }
 pub fn drain_generic_u8(values: Vec<u8>) -> Vec<u8> { drain_generic(values) }
 
+pub struct Entry(pub u8, pub Vec<u8>);
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+}
+impl Eq for Entry {}
+impl PartialOrd for Entry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+}
+impl Ord for Entry {
+    fn cmp(&self, other: &Self) -> Ordering { other.0.cmp(&self.0) }
+}
+
+pub fn drain_owned(values: Vec<u8>) -> Vec<u8> {
+    let mut heap = BinaryHeap::new();
+    let mut tag = 0u8;
+    for value in values {
+        tag = tag.wrapping_add(1);
+        heap.push(Entry(value, vec![tag]));
+    }
+    let mut out = Vec::new();
+    while let Some(item) = heap.pop() { out.push(item.1[0]); }
+    out
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct OverrideLt(pub u8);
 impl PartialOrd for OverrideLt {
@@ -204,7 +228,7 @@ class CustomHeapOrder(unittest.TestCase):
             self.translate(source, port)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["drain_tagged", "drain_equal", "drain_equal_from", "drain_generic", "drain_generic_u8"]:
+            for name in ["drain_tagged", "drain_equal", "drain_owned", "drain_equal_from", "drain_generic", "drain_generic_u8"]:
                 self.assertIsNone(items[name]["todo"], name)
             self.assertIsNotNone(items["override_lt_heap"]["todo"])
             self.assertIsNotNone(items["tuple_custom_heap"]["todo"])
@@ -223,6 +247,9 @@ class CustomHeapOrder(unittest.TestCase):
             for input_text, tagged, equal, equal_from, generic, caller in zip(inputs, rows["tagged"], rows["equal"], rows["equal_from"], rows["generic"], rows["caller"]):
                 assertions.append(f"assert drain_tagged({input_text}) == {tagged}")
                 assertions.append(f"assert drain_equal({input_text}) == {equal}")
+                # Identical priority and insertion order must preserve the tag
+                # sequence even when the payload cannot be copied or cloned.
+                assertions.append(f"assert drain_owned({input_text}) == {equal}")
                 assertions.append(f"assert drain_equal_from({input_text}) == {equal_from}")
                 assertions.append(f"assert drain_generic<u8>({input_text}) == {generic}")
                 assertions.append(f"assert drain_generic__u8({input_text}) == {generic}")

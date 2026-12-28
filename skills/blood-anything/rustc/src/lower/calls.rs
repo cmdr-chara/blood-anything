@@ -9685,67 +9685,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.heap_gt(right, ty, left, false)
     }
 
-    // The admitted heap ordering is built only from Rust Copy leaves. Rebuild
-    // a movable comparison shadow before moving the element into the backing
-    // vector; this is a leaf-wise copy, not a user Clone implementation.
-    fn heap_copy(&self, value: &str, ty: Ty<'tcx>) -> Option<String> {
-        match ty.kind() {
-            ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char if !wide_int(ty) => {
-                Some(value.to_owned())
-            }
-            ty::Param(_) => Some(value.to_owned()),
-            ty::Ref(_, inner, hir::Mutability::Not)
-                if self.program.types.snapshot_cloneable_data(*inner) =>
-            {
-                self.heap_copy(value, *inner)
-            }
-            ty::Tuple(fields) => {
-                if fields.len() == 1 {
-                    let copied = self.heap_copy(
-                        &self.heap_tuple_access(value, 0, 1),
-                        fields[0],
-                    )?;
-                    return Some(format!(
-                        "BaTuple1<{}> {{ field0: {copied} }}",
-                        self.ty(fields[0]).ok()?
-                    ));
-                }
-                let mut parts = Vec::new();
-                for (index, field) in fields.iter().enumerate() {
-                    parts.push(self.heap_copy(
-                        &self.heap_tuple_access(value, index, fields.len()),
-                        field,
-                    )?);
-                }
-                Some(format!("({})", parts.join(", ")))
-            }
-            ty::Adt(def, args)
-                if def.is_struct()
-                    && self.heap_custom_order(ty).is_some()
-                    && !def.non_enum_variant().fields.is_empty() =>
-            {
-                let mut parts = Vec::new();
-                for field in &def.non_enum_variant().fields {
-                    let name = ident(field.name);
-                    let field_ty = field.ty(self.tcx, args).skip_normalization();
-                    let copied = self.heap_copy(&format!("({value}).{name}"), field_ty)?;
-                    parts.push(format!("{name}: {copied}"));
-                }
-                Some(format!(
-                    "{} {{ {} }}",
-                    self.ty(ty).ok()?,
-                    parts.join(", ")
-                ))
-            }
-            ty::Adt(..) if self.heap_reverse_element(ty).is_some() => {
-                let inner = self.heap_reverse_element(ty)?;
-                let copied = self.heap_copy(&format!("({value}).field0"), inner)?;
-                Some(format!("{} {{ field0: {copied} }}", self.ty(ty).ok()?))
-            }
-            _ => None,
-        }
-    }
-
     // Rebuild an owned vector exactly as alloc's BinaryHeap::from: scan the
     // parents downward and sift each one down. The swaps are a move-for-move
     // representation of std's hole rotation, so semantic-equal distinct values
@@ -9837,16 +9776,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let parent = self.unique_local(format!("baHeapParent{n}"));
                 let ty = self.ty(self.check.expr_ty_adjusted(item))?;
                 lines.push(format!("let {value}: {ty} = {}", self.expr(item)?));
-                let shadow = self.unique_local(format!("baHeapShadow{n}"));
-                let copied = self
-                    .heap_copy(&value, element)
-                    .ok_or("heap ordering")?;
-                lines.push(format!("let {shadow}: {ty} = {copied}"));
+                // The inserted element follows the sift index after each swap.
+                // Compare through the heap so an affine payload moves only once.
                 lines.push(format!("let {at} = {data}.len()"));
                 lines.push(format!("{data}.push({value})"));
                 let sift = block(&[
                     format!("let {parent} = ({at} - 1u64) / 2u64"),
-                    format!("if {} {{ break }}", self.heap_le(&shadow, element, &format!("{data}[{parent}]")).ok_or("heap ordering")?),
+                    format!("if {} {{ break }}", self.heap_le(&format!("{data}[{at}]"), element, &format!("{data}[{parent}]")).ok_or("heap ordering")?),
                     format!("{data}.swap({parent}, {at})"),
                     format!("{at} = {parent}"),
                 ]);
