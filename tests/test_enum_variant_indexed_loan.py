@@ -61,6 +61,39 @@ pub fn probe(x: u32) -> u32 {
         self.assertIsNone(todos["arr_get_mut"])
         self.assertIsNone(todos["probe"])
 
+    def test_mutable_binding_index_capture(self):
+        """The writeback position is captured once at the arm head, so a
+        caller binding reassigned inside the arm cannot move the
+        reinsertion."""
+        todos = self.verify("""
+pub enum Val { Arr(Vec<Val>), N(u32) }
+
+pub fn arr_get_mut(v: &mut Val, i: usize) -> Option<&mut Val> {
+    match v {
+        Val::Arr(vec) => vec.get_mut(i),
+        _ => None,
+    }
+}
+
+pub fn probe(x: u32) -> u32 {
+    let mut v = Val::Arr(vec![Val::N(1), Val::N(2)]);
+    let mut i: usize = (x % 2) as usize;
+    match arr_get_mut(&mut v, i) {
+        Some(el) => {
+            *el = Val::N(9);
+            i = 0;
+        }
+        None => (),
+    }
+    match v {
+        Val::Arr(items) => items.iter().map(|it| match it { Val::N(n) => *n, _ => 0 }).sum(),
+        _ => 0,
+    }
+}
+""")
+        self.assertIsNone(todos["arr_get_mut"])
+        self.assertIsNone(todos["probe"])
+
     def test_negative_index_not_param(self):
         self.source.write_text("""
 pub enum Val { Arr(Vec<Val>), N(u32) }

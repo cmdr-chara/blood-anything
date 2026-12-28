@@ -5663,8 +5663,26 @@ let {pair} = {value}[{at}].clone()
         while let Some(E::AddrOf(_, _, inner)) = argument.map(|arg| arg.kind) {
             argument = Some(inner);
         }
+        // The value is captured once before the consuming arm runs, so a
+        // plain local stays sound even when the binding is mutable: the
+        // callee receives a copy and the capture precedes every arm write.
+        // Anything computed could observe the loan itself and is rejected.
+        let repeatable = argument.is_some_and(|arg| {
+            let mut cursor = arg;
+            while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
+                cursor = inner;
+            }
+            match cursor.kind {
+                E::Lit(_) => true,
+                E::Path(ref path) => matches!(
+                    self.check.qpath_res(path, cursor.hir_id),
+                    Res::Local(_)
+                ),
+                _ => false,
+            }
+        });
         match argument {
-            Some(arg) if self.repeatable_index(arg) => Ok(Some(self.expr(arg)?)),
+            Some(arg) if repeatable => Ok(Some(self.expr(arg)?)),
             _ => Err("mutable loan index not repeatable".into()),
         }
     }
@@ -14480,11 +14498,24 @@ let {pair} = {value}[{at}].clone()
                         } else {
                             None
                         };
+                        // The index is captured once before the arm runs, so
+                        // even a mutable caller binding cannot change the
+                        // position the deferred writeback reinserts at.
+                        let mut prologue = Vec::new();
+                        let caller_index = if let Some(index) = caller_index {
+                            let cap = self.unique_local(format!("baWbIdx{}", arm.pat.hir_id.local_id.as_u32()));
+                            prologue.push(format!("let {cap}: u64 = {index}"));
+                            Some(cap)
+                        } else {
+                            None
+                        };
                         let writeback = self.loan_writeback_place(owner_place, loan, &binding, caller_index.as_deref());
                         let body = if writeback.is_empty() {
                             body
                         } else {
-                            block(&[format!("defer {writeback}"), body])
+                            prologue.push(format!("defer {writeback}"));
+                            prologue.push(body);
+                            block(&prologue)
                         };
                         cases.push(format!(".Some({binding}) => {body}"));
                         continue;
