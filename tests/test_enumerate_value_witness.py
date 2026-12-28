@@ -125,7 +125,8 @@ impl Iterator for Weird {
         if self.pos < 3 { self.pos += 1; Some(self.pos * 10) } else { None }
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (unsafe { core::arch::asm!("nop"); 5usize }, Some(9))
+        unsafe extern "C" { fn fprintf(stream: usize, fmt: usize, ...) -> i32; }
+        (unsafe { fprintf(0, 0, 1) as usize }, Some(9))
     }
 }
 pub fn take_hint<I: Iterator>(it: I) -> usize {
