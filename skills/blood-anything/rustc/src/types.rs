@@ -1514,6 +1514,23 @@ impl<'tcx> Types<'tcx> {
         self.cloneable_data_at(ty, 0, &mut Vec::new(), &mut shared_cycle) && !shared_cycle
     }
 
+    // A shared reference at the root of a returned snapshot is only the edge
+    // into immutable data, not part of a reference cycle inside that data.
+    // Strip it (including under Option) before applying the recursive-cycle
+    // check; references stored inside the data still count normally.
+    pub(crate) fn snapshot_cloneable_root_data(&self, ty: Ty<'tcx>) -> bool {
+        if self.recursive_generic(ty) {
+            return false;
+        }
+        match ty.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) => self.snapshot_cloneable_data(*inner),
+            ty::Adt(def, args) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option) => {
+                self.snapshot_cloneable_root_data(args.type_at(0))
+            }
+            _ => self.snapshot_cloneable_data(ty),
+        }
+    }
+
     fn cloneable_data_at(
         &self,
         ty: Ty<'tcx>,

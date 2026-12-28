@@ -9577,8 +9577,29 @@ let {pair} = {value}[{at}].clone()
                         lines.push(format!("let {}: str = {text}", self.local_name(key)));
                         continue;
                     }
+                    if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Not))
+                        && self.program.types.snapshot_cloneable_root_data(ty)
+                        && let PatKind::Binding(hir::BindingMode::MUT, key, _, None) =
+                            local.pat.kind
+                        && let Some(init) = local.init
+                        && local.els.is_none()
+                    {
+                        // Reassigning a Rust shared reference only chooses a
+                        // different immutable referent; it never writes the
+                        // original owner. Start the rebindable cursor from an
+                        // independent snapshot of the first referent.
+                        lines.push(format!(
+                            "let {}: {} = ({}).clone()",
+                            self.local_name(key),
+                            self.ty(ty)?,
+                            self.expr(init)?
+                        ));
+                        continue;
+                    }
                     if ty.is_ref()
                         && matches!(local.pat.kind, PatKind::Binding(hir::BindingMode::MUT, ..))
+                        && !matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Not)
+                            if self.program.types.snapshot_cloneable_root_data(ty))
                         && !crate::types::nested_shared_str(ty)
                         && !crate::types::shared_slice(ty)
                     {
