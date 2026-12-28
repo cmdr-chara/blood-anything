@@ -2088,6 +2088,37 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(name)
     }
 
+    // A slice iterator reached through Deref/DerefMut can be indexed directly
+    // when the implementation is proven to borrow one whole Vec field.
+    // The receiver expression itself carries the overloaded adjustment, so
+    // use the unadjusted local place rather than the normal expression
+    // lowering that must otherwise reject the user-defined dereference.
+    fn whole_vec_deref_place(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        setup: &mut Vec<String>,
+        mutable: bool,
+    ) -> Result<Option<String>, String> {
+        let owner_ty = self.check.expr_ty(expr).peel_refs();
+        let Some(field) = self.deref_vec_field(owner_ty, mutable) else {
+            return Ok(None);
+        };
+        let owner = if let E::Path(ref path) = expr.kind {
+            if self.place_root(expr).is_none()
+                || self.check.expr_ty(expr).is_ref() && !self.fixed_local(expr)
+            {
+                return Ok(None);
+            }
+            Some(self.path(expr, path)?)
+        } else {
+            self.exclusive_place(expr, setup)?
+        };
+        let Some(owner) = owner else {
+            return Ok(None);
+        };
+        Ok(Some(format!("{owner}.{field}")))
+    }
+
     fn mutable_iteration_place(
         &mut self,
         expr: &'tcx Expr<'tcx>,
@@ -2108,6 +2139,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             let access = format!("{}[{} + {index}]", alias.base, alias.start);
             return Ok(Some((access, alias.length())));
+        }
+        // Method resolution may reach slice::iter_mut through an overloaded
+        // DerefMut. Write through the backing Vec field instead of invoking
+        // the overload in the generated iteration place.
+        if let Some(place) = self.whole_vec_deref_place(expr, setup, true)? {
+            return Ok(Some((format!("{place}[{index}]"), format!("{place}.len()"))));
         }
         let place = if self.contains_partial_slice(expr) {
             self.mutable_subslice_view(expr, setup)?
@@ -6736,7 +6773,42 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("mutable zip binding".into());
         };
         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-        let source_ty = self.check.expr_ty(source);
+        let mut explicit_iter_source = None;
+        let source_ty = if let E::MethodCall(_, iter_receiver, [], _) = source.kind
+            && matches!(iter_receiver.kind, E::Path(_))
+            && self
+                .check
+                .type_dependent_def_id(source.hir_id)
+                .is_some_and(|id| self.inherent_slice_method(id, &["iter"]))
+        {
+            let receiver_ty = self.check.expr_ty(iter_receiver).peel_refs();
+            let element = match receiver_ty.kind() {
+                ty::Slice(element) | ty::Array(element, _) => Some(*element),
+                ty::Adt(def, args)
+                    if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                        && self.program.types.global_allocator(args) => Some(args.type_at(0)),
+                _ => None,
+            };
+            if let Some(element) = element {
+                explicit_iter_source = Some((iter_receiver, element));
+                Ty::new_slice(self.tcx, element)
+            } else if let Some(field) = self.deref_vec_field(receiver_ty, false)
+                && let ty::Adt(def, args) = receiver_ty.kind()
+                && let Some(field_def) = def.non_enum_variant().fields.iter().find(|f| ident(f.name) == field)
+                && let field_ty = field_def.ty(self.tcx, args).skip_normalization()
+                && let ty::Adt(vec_def, vec_args) = field_ty.kind()
+                && self.tcx.is_diagnostic_item(sym::Vec, vec_def.did())
+                && self.program.types.global_allocator(vec_args)
+            {
+                let element = vec_args.type_at(0);
+                explicit_iter_source = Some((iter_receiver, element));
+                Ty::new_slice(self.tcx, element)
+            } else {
+                self.check.expr_ty(source)
+            }
+        } else {
+            self.check.expr_ty(source)
+        };
         let (element, owned_vec) = if let ty::Slice(element) = *source_ty.peel_refs().kind() {
             (element, false)
         } else if let Some(element) = self.scalar_sequence_element(source_ty)
@@ -6746,7 +6818,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             return Err("mutable zip shared slice".into());
         };
-        let right_binding = if owned_vec {
+        let plain_shared_binding = !owned_vec
+            && matches!(right.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None))
+            && matches!(self.check.pat_ty(right).kind(), ty::Ref(_, _, hir::Mutability::Not));
+        let right_binding = if owned_vec || plain_shared_binding {
             matches!(right.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None))
         } else {
             matches!(right.kind, PatKind::Ref(inner, ..)
@@ -6763,6 +6838,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("mutable zip requires Copy elements and captures".into());
         }
+        let right_key = match right.kind {
+            PatKind::Binding(_, key, _, None) => Some(key),
+            PatKind::Ref(inner, ..)
+                if matches!(inner.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None)) =>
+            {
+                let PatKind::Binding(_, key, _, None) = inner.kind else {
+                    return Err("mutable zip binding".into());
+                };
+                Some(key)
+            }
+            _ => None,
+        };
         // An iterator item may outlive the callback in Rust. Only dereference
         // it in place, never bind or pass the reference itself.
         struct Uses<'a, 'tcx> {
@@ -6793,9 +6880,66 @@ impl<'tcx> Lower<'_, 'tcx> {
         if uses.escapes {
             return Err("escaping mutable zip item".into());
         }
+        if plain_shared_binding
+            && let Some(shared_key) = right_key
+        {
+            // A plain shared zip binding is a reference in Rust. Passing the
+            // copied element is exact only when every use dereferences it or
+            // autoderefs it into an inherent primitive method; neither use
+            // can observe the reference identity or lifetime.
+            struct SharedUses<'a, 'tcx> {
+                key: hir::HirId,
+                lower: &'a crate::lower::Lower<'a, 'tcx>,
+                escapes: bool,
+            }
+            impl<'tcx> Visitor<'tcx> for SharedUses<'_, 'tcx> {
+                fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                    let is_item = |e: &Expr<'_>| matches!(e.kind, E::Path(hir::QPath::Resolved(_, path))
+                        if path.res == Res::Local(self.key));
+                    if matches!(expr.kind, E::Unary(UnOp::Deref, inner) if is_item(inner))
+                        && self.lower.check.expr_adjustments(expr).is_empty()
+                    {
+                        return;
+                    }
+                    if let E::MethodCall(_, receiver, args, _) = expr.kind
+                        && is_item(receiver)
+                        && let Some(id) = self.lower.check.type_dependent_def_id(expr.hir_id)
+                        && self.lower.tcx.trait_of_assoc(id).is_none()
+                        && !id.is_local()
+                        && matches!(self.lower.tcx.crate_name(id.krate).as_str(), "core" | "std")
+                        && self.lower.check.expr_ty_adjusted(receiver).peel_refs().is_primitive()
+                    {
+                        for arg in args {
+                            self.visit_expr(arg);
+                        }
+                        return;
+                    }
+                    if is_item(expr) {
+                        self.escapes = true;
+                        return;
+                    }
+                    intravisit::walk_expr(self, expr);
+                }
+            }
+            let mut shared = SharedUses { key: shared_key, lower: self, escapes: false };
+            shared.visit_expr(body.value);
+            if shared.escapes {
+                return Err("escaping shared zip item".into());
+            }
+        }
         let mut setup = Vec::new();
-        let place = self.exclusive_place(target, &mut setup)?.ok_or("mutable zip place")?;
-        let other = if matches!(element.kind(), ty::Alias(..)) && matches!(source.kind, E::MethodCall(..)) {
+        let place = if let Some(place) = self.whole_vec_deref_place(target, &mut setup, true)? {
+            place
+        } else {
+            self.exclusive_place(target, &mut setup)?.ok_or("mutable zip place")?
+        };
+        let other = if let Some((iter_receiver, _)) = explicit_iter_source {
+            if let Some(place) = self.whole_vec_deref_place(iter_receiver, &mut setup, false)? {
+                place
+            } else {
+                self.expr(iter_receiver)?
+            }
+        } else if matches!(element.kind(), ty::Alias(..)) && matches!(source.kind, E::MethodCall(..)) {
             self.projected_slice_snapshot(source, element, &mut setup)?
         } else {
             let other = self.unique_local("baZipSource".into());
@@ -7345,9 +7489,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let E::MethodCall(_, left, [right], _) = recv.kind
             && self.iterator_method(recv, "zip")
             && (crate::types::shared_slice(self.check.expr_ty(right))
-                || self.program.types.vec_element(self.check.expr_ty(right)).is_some())
+                || self.program.types.vec_element(self.check.expr_ty(right)).is_some()
+                || matches!(right.kind, E::MethodCall(_, _, [], _)
+                    if self.check.type_dependent_def_id(right.hir_id)
+                        .is_some_and(|id| self.inherent_slice_method(id, &["iter"]))))
             && let E::MethodCall(_, target, [], _) = left.kind
-            && matches!(self.check.expr_ty(target).peel_refs().kind(), ty::Slice(_) | ty::Array(..))
+            && (matches!(self.check.expr_ty(target).peel_refs().kind(), ty::Slice(_) | ty::Array(..))
+                || self.deref_vec_field(self.check.expr_ty(target).peel_refs(), true).is_some())
             && crate::types::mutable_slice(self.check.expr_ty_adjusted(target))
             && self.check.type_dependent_def_id(left.hir_id)
                 .is_some_and(|id| self.inherent_slice_method(id, &["iter_mut"]))
