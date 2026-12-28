@@ -389,6 +389,8 @@ impl BaTrait_std_clone_Clone for Ext_image__Rgb<u8> {
 }
 
 impl BaTrait_image_Pixel<u8> for Ext_image__Rgb<u8> {
+    fn blend(mut dst: Self, src: Self) -> () { dst = src }
+    fn subpixel_zero() -> u8 { 0u8 }
     fn CHANNEL_COUNT() -> u8 { 3u8 }
     fn channels(p: Self) -> [u8] { p.field0[..] }
     fn from_slice(data: [u8]) -> Self {
@@ -421,6 +423,8 @@ impl BaIndex_BaTrait_image_Pixel_channels_mut<f32> for Ext_image__Rgb<f32> {
     fn put(mut p: Self, at: u64, move value: f32) -> () { p.field0[at] = value }
 }
 impl BaTrait_image_Pixel<f32> for Ext_image__Rgb<f32> {
+    fn blend(mut dst: Self, src: Self) -> () { dst = src }
+    fn subpixel_zero() -> f32 { 0.0f32 }
     fn CHANNEL_COUNT() -> u8 { 3u8 }
     fn channels(p: Self) -> [f32] { p.field0[..] }
     fn from_slice(data: [f32]) -> Self {

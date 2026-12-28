@@ -37,6 +37,8 @@ impl BaTrait_std_clone_Clone for Ext_image__Luma<u8> {
     fn clone_op(p: Self) -> Self { p }
 }
 impl BaTrait_image_Pixel<u8> for Ext_image__Luma<u8> {
+    fn blend(mut dst: Self, src: Self) -> () { dst = src }
+    fn subpixel_zero() -> u8 { 0u8 }
     fn CHANNEL_COUNT() -> u8 { 1u8 }
     fn channels(p: Self) -> [u8] { p.field0[..] }
     fn from_slice(data: [u8]) -> Self {
@@ -64,6 +66,8 @@ impl BaTrait_std_clone_Clone for Ext_image__Rgb<u8> {
     fn clone_op(p: Self) -> Self { p }
 }
 impl BaTrait_image_Pixel<u8> for Ext_image__Rgb<u8> {
+    fn blend(mut dst: Self, src: Self) -> () { dst = src }
+    fn subpixel_zero() -> u8 { 0u8 }
     fn CHANNEL_COUNT() -> u8 { 3u8 }
     fn channels(p: Self) -> [u8] { p.field0[..] }
     fn from_slice(data: [u8]) -> Self {

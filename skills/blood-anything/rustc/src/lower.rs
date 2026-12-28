@@ -318,7 +318,7 @@ pub struct Lower<'a, 'tcx> {
     pub component_calls: HashSet<usize>,
     pub owned_slice_bounds: BTreeSet<(String, String)>,
     pub fused_iterator_params: RefCell<BTreeSet<u32>>,
-    pub method_witnesses: Vec<(&'static str, ty::GenericArgsRef<'tcx>)>,
+    pub method_witnesses: Vec<(rustc_span::Symbol, ty::GenericArgsRef<'tcx>)>,
     pub propagated_refs: RefCell<Vec<ty::TraitRef<'tcx>>>,
     pub propagation_edges: RefCell<Vec<(DefId, ty::GenericArgsRef<'tcx>)>>,
     pub propagation_key_edges: RefCell<Vec<(Key<'tcx>, ty::GenericArgsRef<'tcx>)>>,

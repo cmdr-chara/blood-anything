@@ -36,7 +36,8 @@ enum MirShape<'tcx> {
     // transparent layout checked at the mutable dereference.
     MutSliceAddress {
         element: Ty<'tcx>,
-        align: u64,
+        align: Option<u64>,
+        projection: Option<String>,
         start: String,
         end: String,
         setup: Option<String>,
@@ -484,8 +485,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     fn address_alignment(shape: &MirShape<'tcx>) -> Option<u64> {
         match shape {
             MirShape::BoxAddress { align, .. }
-            | MirShape::SliceAddress { align, .. }
-            | MirShape::MutSliceAddress { align, .. } => Some(*align),
+            | MirShape::SliceAddress { align, .. } => Some(*align),
+            MirShape::MutSliceAddress { align, .. } => *align,
             _ => None,
         }
     }
@@ -2210,7 +2211,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         Ok(MirValue { ty: target, ..operand })
                     }
                     mir::CastKind::Transmute
-                        if let MirShape::MutSliceAddress { align, .. } = operand.shape
+                        if let MirShape::MutSliceAddress { align: Some(align), .. } = operand.shape
                             && target == self.tcx().types.usize =>
                     {
                         // The address itself is unrepresentable. Keep only a
@@ -4696,12 +4697,19 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         } else {
             return Ok(false);
         };
-        let MirShape::MutSliceAddress { element, start, end, .. } = shape else {
+        let MirShape::MutSliceAddress { element, start, end, projection, .. } = shape else {
             return Ok(false);
         };
         let wrapper = self.place_ty(dest);
         if wrapper != value.ty {
             return Err("machine mutable view write type".into());
+        }
+        if let Some(witness) = projection {
+            if !matches!(wrapper.kind(), ty::Param(_)) {
+                return Err("machine projected write type".into());
+            }
+            lines.push(format!("{witness}.put(mut {base}, {start}, {end}, move {})", value.text));
+            return Ok(true);
         }
         let layout = super::transparent::transparent_array(self.tcx(), wrapper)
             .filter(|layout| layout.element == element)
@@ -6344,21 +6352,33 @@ if {old} < ({place}).1 {{
             })
     }
 
+    // Generic channel views can carry element offsets, but no alignment
+    // proof is available to lower pointer casts until monomorphization.
+    fn mutable_element_alignment(&self, element: Ty<'tcx>) -> Result<Option<u64>, String> {
+        if let ty::Alias(_, alias) = element.kind()
+            && let ty::AliasTyKind::Projection { def_id } = alias.kind
+            && self.numeric_projection(def_id)
+        {
+            return Ok(None);
+        }
+        if !element.is_primitive() || wide_int(element) || element.is_str() {
+            return Err("machine mutable slice element".into());
+        }
+        let layout = self.tcx()
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(element))
+            .map_err(|_| "machine mutable slice element layout")?;
+        Ok(Some(layout.align.abi.bytes()))
+    }
+
     fn mutable_slice_base(
         &self,
         input: &MirValue<'tcx>,
-    ) -> Result<(Ty<'tcx>, u64, String, String), String> {
+    ) -> Result<(Ty<'tcx>, Option<u64>, String, String), String> {
         let ty::Slice(raw_element) = *input.ty.peel_refs().kind() else {
             return Err("machine mutable slice receiver".into());
         };
         let element = self.normalize_ty(raw_element);
-        if !element.is_primitive() || wide_int(element) || element.is_str() {
-            return Err("machine mutable slice element".into());
-        }
-        let layout = self
-            .tcx()
-            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(element))
-            .map_err(|_| "machine mutable slice element layout")?;
+        let align = self.mutable_element_alignment(element)?;
         let (start, end) = match &input.shape {
             MirShape::MutSliceAddress { element: existing, start, end, .. }
                 if *existing == element =>
@@ -6368,7 +6388,7 @@ if {old} < ({place}).1 {{
             MirShape::MutablePlace => ("0u64".into(), format!("{}.len()", input.text)),
             _ => return Err("machine mutable slice provenance".into()),
         };
-        Ok((element, layout.align.abi.bytes(), start, end))
+        Ok((element, align, start, end))
     }
 
     fn integer_range_bounds(&self, value: &MirValue<'tcx>) -> Option<(String, String)> {
@@ -6395,7 +6415,7 @@ if {old} < ({place}).1 {{
             && matches!(dest_ty.kind(), ty::RawPtr(_, hir::Mutability::Mut))
         {
             let (element, align, start, end) = self.mutable_slice_base(input)?;
-            if !matches!(dest_ty.kind(), ty::RawPtr(inner, hir::Mutability::Mut) if *inner == element) {
+            if align.is_none() || !matches!(dest_ty.kind(), ty::RawPtr(inner, hir::Mutability::Mut) if *inner == element) {
                 return Err("machine mutable slice pointer type".into());
             }
             return Ok(Some(MirValue {
@@ -6403,6 +6423,7 @@ if {old} < ({place}).1 {{
                 ty: dest_ty,
                 shape: MirShape::MutSliceAddress {
                     element,
+                    projection: None,
                     align,
                     start,
                     end,
@@ -6431,19 +6452,14 @@ if {old} < ({place}).1 {{
             && matches!(out.kind(), ty::Slice(element) if *element == args.type_at(0))
         {
             let element = self.normalize_ty(args.type_at(0));
-            if !element.is_primitive() || wide_int(element) || element.is_str() {
-                return Err("machine vec deref element".into());
-            }
-            let layout = self
-                .tcx()
-                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(element))
-                .map_err(|_| "machine vec deref element layout")?;
+            let align = self.mutable_element_alignment(element)?;
             return Ok(Some(MirValue {
                 text: input.text.clone(),
                 ty: dest_ty,
                 shape: MirShape::MutSliceAddress {
                     element,
-                    align: layout.align.abi.bytes(),
+                    projection: None,
+                    align,
                     start: "0u64".into(),
                     end: format!("{}.len()", input.text),
                     setup: None,
@@ -6483,6 +6499,7 @@ if {old} < ({place}).1 {{
                 ty: dest_ty,
                 shape: MirShape::MutSliceAddress {
                     element,
+                    projection: None,
                     align,
                     start: add(base_start.clone(), range_start),
                     end: add(base_start, range_end),
@@ -6536,6 +6553,7 @@ if {old} < ({place}).1 {{
                 ty: dest_ty,
                 shape: MirShape::MutSliceAddress {
                     element,
+                    projection: None,
                     align,
                     start: add(base_start.clone(), range_start),
                     end: add(base_start, range_end),
@@ -6544,6 +6562,73 @@ if {old} < ({place}).1 {{
             }));
         }
         Ok(None)
+    }
+
+    // A trait can project a mutable slice into a mutable Self without
+    // revealing its layout. Keep the projection and assignment as separate
+    // witness operations so validation and mutation occur at their MIR sites.
+    fn projected_mut_view(
+        &mut self,
+        method: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        inputs: &[MirValue<'tcx>],
+        result: Ty<'tcx>,
+    ) -> Result<Option<MirValue<'tcx>>, String> {
+        let tcx = self.tcx();
+        let [input] = inputs else { return Ok(None) };
+        let MirShape::MutSliceAddress { element, start, end, projection: None, setup: None, .. } =
+            &input.shape else { return Ok(None) };
+        let ty::Ref(_, target, hir::Mutability::Mut) = *result.kind() else { return Ok(None) };
+        let ty::Param(param) = *target.kind() else { return Ok(None) };
+        let Some(owner) = tcx.trait_of_assoc(method) else { return Ok(None) };
+        if self.lower.key.args.is_some()
+            || args.types().collect::<Vec<_>>() != [target]
+            || args.iter().any(|arg| arg.as_const().is_some())
+            || !self.mir_trait_bound_proven(owner, target)
+            || !tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, self.lower.id), target)
+        {
+            return Ok(None);
+        }
+        let sig = tcx.fn_sig(method).instantiate_identity().skip_normalization().skip_binder();
+        if sig.safety().is_unsafe()
+            || !matches!((sig.inputs(), sig.output().kind()),
+                ([arg], ty::Ref(out, t, hir::Mutability::Mut))
+                if t.is_param(0) && matches!(arg.kind(),
+                    ty::Ref(region, slice, hir::Mutability::Mut)
+                    if region == out && !region.is_static() && slice.is_slice()))
+        {
+            return Ok(None);
+        }
+        let witness = format!("BaView_{}_{}", trait_name(tcx, owner), ident(tcx.item_name(method)));
+        let parameter = type_param_name(param.name, param.index);
+        let view_args = tcx.mk_args(&[target.into(), (*element).into()]);
+        self.lower.method_witnesses.push((rustc_span::Symbol::intern(&witness), view_args));
+        // Copy alone permits borrowed handles. Callers cloning the backing
+        // vector need independently writable channels as well.
+        if element.has_non_region_param() {
+            let storage = tcx.mk_args(&[(*element).into()]);
+            self.lower.method_witnesses.push((rustc_span::Symbol::intern("std.Storable"), storage));
+        }
+        self.lower.program.types.witness_declarations.borrow_mut().insert(
+            witness.clone(),
+            format!("pub trait {witness}<T> {{
+    fn prepare(mut data: [T], start: u64, end: u64, tag: Option<Self>) -> ()
+    fn put(mut data: [T], start: u64, end: u64, move value: Self) -> ()
+}}"),
+        );
+        let setup = format!("{witness}.prepare(mut {}, {start}, {end}, Option<{parameter}>.None)", input.text);
+        Ok(Some(MirValue {
+            text: input.text.clone(),
+            ty: result,
+            shape: MirShape::MutSliceAddress {
+                element: *element,
+                align: None,
+                projection: Some(witness),
+                start: start.clone(),
+                end: end.clone(),
+                setup: Some(setup),
+            },
+        }))
     }
 
     fn machine_call(
@@ -6556,6 +6641,9 @@ if {old} < ({place}).1 {{
         let (constructor_id, _) = self.lower.resolved(id, nested_args);
         if let Some(value) = self.mutable_slice_constructor(constructor_id, &inputs, dest_ty)? {
             return Ok(value);
+        }
+        if let Some(view) = self.projected_mut_view(id, nested_args, &inputs, dest_ty)? {
+            return Ok(view);
         }
         let mutable_view_return = matches!(dest_ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
             && inputs.iter().any(|input| matches!(input.shape, MirShape::MutSliceAddress { .. }))
@@ -7444,7 +7532,7 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
                 .get(&mir::RETURN_PLACE)
                 .cloned()
                 .ok_or("machine mutable return shape")?;
-            let MirShape::MutSliceAddress { element, align, setup, .. } = shape else {
+            let MirShape::MutSliceAddress { element, align, projection, setup, .. } = shape else {
                 return Err("machine mutable return view".into());
             };
             if setup.is_some() {
@@ -7460,6 +7548,7 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
                 ty: dest_ty,
                 shape: MirShape::MutSliceAddress {
                     element,
+                    projection,
                     align,
                     start: format!("({provenance}).0"),
                     end: format!("({provenance}).1"),

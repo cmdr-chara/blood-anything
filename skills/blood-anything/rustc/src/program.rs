@@ -7931,7 +7931,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Witness {
         Trait(DefId),
-        Method(&'static str),
+        Method(rustc_span::Symbol),
     }
     type Requirement<'tcx> = (Witness, ty::GenericArgsRef<'tcx>);
     let mut seed_map: HashMap<Key, Vec<Requirement<'_>>> = HashMap::new();

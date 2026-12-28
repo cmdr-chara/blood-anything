@@ -1828,7 +1828,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             .ok_or("extension place")?;
         let value = self.value(item)?;
         let witness = self.tcx.mk_args(&[owner.into(), element.into()]);
-        self.method_witnesses.push(("BaExtendOnce", witness));
+        self.method_witnesses.push((rustc_span::Symbol::intern("BaExtendOnce"), witness));
         self.program.types.witness_declarations.borrow_mut().insert(
             "BaExtendOnce".into(),
             "pub trait BaExtendOnce<A> {\n    fn extend(mut collection: Self, move item: A)\n}".into(),
@@ -1898,7 +1898,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         }
         let witness = tcx.mk_args(&[iterator.into(), item.into(), accumulator.into()]);
-        self.method_witnesses.push(("BaIteratorFold", witness));
+        self.method_witnesses.push((rustc_span::Symbol::intern("BaIteratorFold"), witness));
         self.program.types.witness_declarations.borrow_mut().insert(
             "BaIteratorFold".into(),
             "pub trait BaIteratorFold<A, B> {\n    fn fold(move iter: Self, move init: B, f: (move B, move A) -> B) -> B\n}".into(),
