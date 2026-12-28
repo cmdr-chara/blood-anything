@@ -10565,9 +10565,36 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         if mutable_left {
                             setup.append(&mut place_setup);
                         }
+                        let mut pipe_setup = Vec::new();
                         let mut other_steps = Vec::new();
-                        let (other_source, indexable) =
-                            self.pipeline_mode(other, true, &mut setup, &mut other_steps, &mut item, true)?;
+                        let mut pipe_item = item.clone();
+                        let pipelined = self.pipeline_mode(other, true, &mut pipe_setup, &mut other_steps, &mut pipe_item, true);
+                        if pipelined.is_ok() {
+                            setup.extend(pipe_setup);
+                            item = pipe_item;
+                        }
+                        if pipelined.is_err() && !mutable_left && zip_take.is_none() {
+                            // A mapped chunk cursor can have an effectful or
+                            // panicking conversion. Zip polls the immutable
+                            // receiver before the mutable argument, so keep
+                            // its conversion even for the final item that the
+                            // shorter mutable side does not consume.
+                            let mut chunk_setup = Vec::new();
+                            let mut chunk_steps = Vec::new();
+                            let mut chunk_item = binder.clone();
+                            if let Ok(chunk_len) = self.chunk_loop(other, &mut chunk_setup, &mut chunk_steps, &mut chunk_item) {
+                                setup.extend(chunk_setup);
+                                setup.extend(place_setup);
+                                steps.extend(chunk_steps);
+                                steps.push(format!("if {binder} >= {len} {{ break }}"));
+                                self.bindings.insert(key, access);
+                                self.bind_pattern(other_pat, &chunk_item, &mut steps)?;
+                                steps.push(self.expr(some.body)?);
+                                setup.push(format!("for {binder} in 0..{chunk_len} {}", block(&steps)));
+                                return Ok(block(&setup));
+                            }
+                        }
+                        let (other_source, indexable) = pipelined?;
                         setup.extend(place_setup);
                         let positional_other = self.active_positional(&other_source, &mut other_steps);
                         if !(indexable || positional_other.is_some())

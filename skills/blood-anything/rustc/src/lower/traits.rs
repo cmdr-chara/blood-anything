@@ -602,6 +602,36 @@ fn has_owner_projection<'tcx>(
     })
 }
 
+fn owner_projection_inside_projection<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner: DefId,
+    implementor: Option<Ty<'tcx>>,
+    ty: Ty<'tcx>,
+) -> bool {
+    ty.walk().filter_map(|arg| arg.as_type()).any(|part| {
+        let ty::Alias(_, outer) = part.peel_refs().kind() else {
+            return false;
+        };
+        if !matches!(outer.kind, ty::AliasTyKind::Projection { .. }) {
+            return false;
+        }
+        outer.args.type_at(0).walk().filter_map(|arg| arg.as_type()).any(|inner| {
+            let ty::Alias(_, alias) = inner.peel_refs().kind() else {
+                return false;
+            };
+            let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind else {
+                return false;
+            };
+            if !trait_includes(tcx, owner, tcx.parent(assoc)) {
+                return false;
+            }
+            let root = alias.args.type_at(0).peel_refs();
+            implementor.is_some_and(|implementor| root == implementor)
+                || matches!(root.kind(), ty::Param(param) if param.name == rustc_span::kw::SelfUpper)
+        })
+    })
+}
+
 fn rebind_owner_projection_to_self<'tcx>(
     tcx: TyCtxt<'tcx>,
     owner: DefId,
@@ -4052,6 +4082,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("borrowed trait operation result".into());
             }
+            let declaration_projected = owner == tr
+                && !matches!(declaration_sig.output().peel_refs().kind(), ty::Alias(..))
+                && has_owner_projection(tcx, owner, implementor, declaration_sig.output())
+                && !owner_projection_inside_projection(
+                    tcx,
+                    owner,
+                    implementor,
+                    declaration_sig.output(),
+                );
             let projected = owner == tr
                 && has_owner_projection(tcx, owner, implementor, sig.output());
             if tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, owner)
@@ -4088,6 +4127,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 })?
             } else if projected && iterator_related_trait(tcx, owner) {
                 output(declaration_sig.output(), true)?
+            } else if declaration_projected {
+                // Call-site normalization can erase a nested associated type
+                // (for example Luma<Self::Subpixel> becoming Luma<u8>). The
+                // witness is shared by implementors with different associated
+                // types, so its output must keep the declaration projection.
+                self.program
+                    .types
+                    .in_trait(owner, |types| types.signature_type(declaration_sig.output()))?
             } else {
                 output(sig.output(), true)?
             }

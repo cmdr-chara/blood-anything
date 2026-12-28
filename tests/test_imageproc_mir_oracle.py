@@ -408,6 +408,12 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Rgb<u8> {
     fn subpixel_clamp_f32(move x: f32) -> u8 { BaTrait_definitions_Clamp.clamp_T<u8>(move x) }
     fn subpixel_from_P_Subpixel(move x: u8) -> f32 { BaTrait_std_convert_Into.into_T<u8>(move x) }
     fn subpixel_into_f32(move x: u8) -> f32 { BaTrait_std_convert_Into.into_T<u8>(move x) }
+    fn to_luma(p: Self) -> Ext_image__Luma<u8> {
+        let r: u32 = p.field0[0].to_u32()
+        let g: u32 = p.field0[1].to_u32()
+        let b: u32 = p.field0[2].to_u32()
+        Ext_image__Luma<u8> { field0: [((2126u32 * r + 7152u32 * g + 722u32 * b) / 10000u32).to_u8()] }
+    }
 }
 
 impl BaIndex_BaTrait_image_Pixel_channels<u8> for Ext_image__Rgb<u8> {
@@ -436,6 +442,14 @@ impl BaTrait_image_Pixel<f32> for Ext_image__Rgb<f32> {
     fn subpixel_clamp_f32(move x: f32) -> f32 { x }
     fn subpixel_from_P_Subpixel(move x: f32) -> f32 { x }
     fn subpixel_into_f32(move x: f32) -> f32 { x }
+    fn to_luma(p: Self) -> Ext_image__Luma<f32> {
+        let r: f64 = p.field0[0].to_f64()
+        let g: f64 = p.field0[1].to_f64()
+        let b: f64 = p.field0[2].to_f64()
+        let lum: f64 = (2126.0f64 * r + 7152.0f64 * g + 722.0f64 * b) / 10000.0f64
+        let clamped: f64 = if lum > 1.0f64 { 1.0f64 } else { if lum < 0.0f64 { 0.0f64 } else { lum } }
+        Ext_image__Luma<f32> { field0: [clamped.to_f32()] }
+    }
 }
 
 fn rgb_bits(p: Ext_image__Rgb<f32>) -> [u32; 3] {

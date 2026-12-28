@@ -37,6 +37,7 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Luma<u8> {
     }
     fn subpixel_from_P_Subpixel(move x: u8) -> f32 { x.to_f32() }
     fn subpixel_into_f32(move x: u8) -> f32 { x.to_f32() }
+    fn to_luma(p: Self) -> Ext_image__Luma<u8> { p }
 }
 '''
 

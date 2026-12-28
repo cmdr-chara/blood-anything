@@ -57,6 +57,7 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Luma<u8> {
     }
     fn subpixel_from_P_Subpixel(move x: u8) -> f32 { x.to_f32() }
     fn subpixel_into_f32(move x: u8) -> f32 { x.to_f32() }
+    fn to_luma(p: Self) -> Ext_image__Luma<u8> { p }
 }
 """
 
@@ -86,7 +87,14 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Rgb<u8> {
     }
     fn subpixel_from_P_Subpixel(move x: u8) -> f32 { x.to_f32() }
     fn subpixel_into_f32(move x: u8) -> f32 { x.to_f32() }
+    fn to_luma(p: Self) -> Ext_image__Luma<u8> {
+        let r: u32 = p.field0[0].to_u32()
+        let g: u32 = p.field0[1].to_u32()
+        let b: u32 = p.field0[2].to_u32()
+        Ext_image__Luma<u8> { field0: [((2126u32 * r + 7152u32 * g + 722u32 * b) / 10000u32).to_u8()] }
+    }
 }
+
 """
 
 
