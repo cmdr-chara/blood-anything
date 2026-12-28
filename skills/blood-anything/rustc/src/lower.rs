@@ -5362,6 +5362,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Ok(());
         }
         if matches!(ty.kind(), ty::Param(_) | ty::Alias(..) | ty::Float(_))
+            || self.program.types.boxed_value(ty).is_some()
             || self.program.types.format_arguments(ty)
             || self.unix_debug_path(ty)
             || self.program.types.slice_iter_element(ty).is_some()
@@ -5552,6 +5553,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         // Debug for every reference type forwards to its referent.
         let ty = ty.peel_refs();
         let ty = crate::types::nonzero_primitive(self.tcx, ty).unwrap_or(ty);
+        // Box forwards Debug through a shared borrow. Dispatch the inner
+        // formatter as a call so recursive nodes do not expand inline.
+        if let Some(inner) = self.program.types.boxed_value(ty) {
+            let text = self.fmt_debug_invoke(inner, format!("({value}).get()"))?;
+            lines.push(format!("{buf}.push({text})"));
+            return Ok(());
+        }
         if self.program.types.format_arguments(ty) {
             lines.push(format!("{buf}.push((({value}).text).clone())"));
             return Ok(());

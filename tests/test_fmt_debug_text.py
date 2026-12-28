@@ -166,6 +166,16 @@ pub fn debug_tree_method() -> String {
     format!("{:?}", MethodMap(ordered_input()))
 }
 
+#[derive(Debug)]
+pub enum Branch {
+    Leaf(u32),
+    Split { left: Box<Branch>, right: Box<Branch> },
+}
+
+pub fn debug_branch(node: &Branch) -> String {
+    format!("{:?}", node)
+}
+
 pub struct Manual(pub u32);
 impl core::fmt::Debug for Manual {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -232,6 +242,9 @@ fn main() {
     println!("{}", sample::debug_tree_method());
     println!("{}", sample::debug_manual_propagation(42));
     println!("{}", sample::debug_without_clone(vec![sample::CloneEffect(2), sample::CloneEffect(255)]));
+    use sample::Branch::*;
+    let tree = Split { left: Box::new(Leaf(0)), right: Box::new(Leaf(u32::MAX)) };
+    println!("{}", sample::debug_branch(&tree));
 }
 '''
 
@@ -1102,7 +1115,7 @@ test "read generic sequences through Debug" {{
                 check=True,
             )
             oracle = subprocess.check_output([root / "runner"], text=True).splitlines()
-            self.assertEqual(len(oracle), 22)
+            self.assertEqual(len(oracle), 23)
 
             s = "a'\"" + "\\" + "\n\t\r\x00\x07é\u0301\u200d\u200b🦀"
             bs = blood_string(s)
@@ -1146,6 +1159,9 @@ test "read generic sequences through Debug" {{
             lines.insert(-2, f'    assert debug_manual_propagation(42u32) == {blood_string(oracle[20])}')
             lines.insert(-2, '    let values: Vec<CloneEffect> = [CloneEffect { field0: 2 }, CloneEffect { field0: 255 }]')
             lines.insert(-2, f'    assert debug_without_clone(move values) == {blood_string(oracle[21])}')
+            lines.insert(-2, '    let tree = Branch.Split { left: std.Box.new(Branch.Leaf(0u32)), right: std.Box.new(Branch.Leaf(4294967295u32)) }')
+            for _ in range(2):
+                lines.insert(-2, f'    assert debug_branch(tree) == {blood_string(oracle[22])}')
             (port / "behavior.blood").write_text("\n".join(lines))
             subprocess.run(["blood", "check"], cwd=port, check=True)
 
