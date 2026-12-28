@@ -8164,6 +8164,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             _ => site.span,
         };
         let code = self.invoke_instantiated(key, args, None, Some(types), None, Some(span))?;
+        // The result can retain a slice passed through a temporary owned
+        // snapshot. Cloning a lifetime-bearing aggregate only copies the view.
+        if let ty::Adt(_, output_args) = self.check.expr_ty(site).kind()
+            && output_args.regions().next().is_some()
+            && args.iter().any(|arg| crate::types::shared_slice(self.check.expr_ty(arg)))
+            && self.calls[start..].iter().any(|call| {
+                call.target != key
+                    && self.program.functions.get(&call.target).is_some_and(|f| f.snapshot_borrows)
+            })
+        {
+            return Err("borrowed aggregate from temporary slice snapshot".into());
+        }
         // A local array-view specialization may exist without a matching
         // fixed-array specialization. Only foreign calls need error bridging.
         if target.is_local() {

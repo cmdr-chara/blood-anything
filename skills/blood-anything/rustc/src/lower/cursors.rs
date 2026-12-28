@@ -354,6 +354,28 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         id: hir::def_id::DefId,
         name: &str,
     ) -> Result<Option<String>, String> {
+        if let [width] = args
+            && name == "chunks_exact"
+            && self.inherent_slice_method(id, &[name])
+            && self.fixed_local(receiver)
+            && let ty::Ref(_, inner, hir::Mutability::Not) = self.check.expr_ty(receiver).kind()
+            && inner.is_slice()
+        {
+            let serial = e.hir_id.local_id.as_u32();
+            let size = self.unique_local(format!("baChunkSize{serial}"));
+            let end = self.unique_local(format!("baChunkEnd{serial}"));
+            let data = self.expr(receiver)?;
+            let cursor = self.ty(self.check.expr_ty(e))?;
+            let setup = vec![
+                format!("let {size}: u64 = {}", self.expr(width)?),
+                format!("assert {size} != 0"),
+                format!("let {end} = {data}.len() - {data}.len() % {size}"),
+            ];
+            let result = format!(
+                "{cursor} {{ v: {data}[..{end}], rem: {data}[{end}..], chunk_size: {size} }}"
+            );
+            return Ok(Some(with_setup(setup, result)));
+        }
         if !args.is_empty()
             || !matches!(
                 name,

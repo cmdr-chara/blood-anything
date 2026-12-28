@@ -1,4 +1,4 @@
-"""Compare the four generic row-count observers against the pinned image crate."""
+"""Compare row construction and four row-count observers against pinned image."""
 
 import json
 import os
@@ -11,9 +11,25 @@ from test_image_resize_dimensions import CLI, IMAGE, ROOT, TOOLCHAIN, installed
 
 
 ORACLE = r"""
-use image::GrayImage;
+use image::{GrayImage, ImageBuffer, LumaA, Rgba};
 
 fn main() {
+    macro_rules! pixel_case {
+        ($pixel:ident, $channel:ty, $channels:expr) => {{
+            let data = (1..=6 * $channels).map(|v| v as $channel).collect::<Vec<_>>();
+            let image = ImageBuffer::<$pixel<$channel>, _>::from_raw(3, 2, data).unwrap();
+            let rows = image.rows();
+            print!("{} {} {}", stringify!($pixel), stringify!($channel), rows.len());
+            for pixel in rows.flatten() {
+                for value in pixel.0 { print!(" {value}"); }
+            }
+            println!();
+        }};
+    }
+    pixel_case!(LumaA, u8, 2);
+    pixel_case!(LumaA, u16, 2);
+    pixel_case!(Rgba, u8, 4);
+    pixel_case!(Rgba, u16, 4);
     for (width, height) in [(0, 3), (3, 0), (1, 1), (2, 4), (5, 3)] {
         let image = GrayImage::new(width, height);
         let mut rows = image.rows();
@@ -35,16 +51,44 @@ fn main() {
 """
 
 
+def constructor_case(line):
+    pixel, channel, length, *expected = line.split()
+    item = f"{pixel}<{channel}>"
+    channels = len(expected) // 6
+    data = []
+    for index in range(6):
+        values = ", ".join(f"{index * channels + offset + 1}{channel}" for offset in range(channels))
+        data.append(f"{item} {{ field0: [{values}] }}")
+    cases = []
+    for suffix in (f"<{item}>", f"__color__{pixel}_{channel}_"):
+        checks = [
+            f"    assert rows.pixels.v[{i // channels}].field0[{i % channels}] == {value}{channel}"
+            for i, value in enumerate(expected)
+        ]
+        cases.append(f"""
+test "construct rows {suffix}" {{
+    let data = [{', '.join(data)}]
+    let rows = images__buffer__Rows__a__P__with_image{suffix}(data, 3u32, 2u32)
+    assert images__buffer__Rows__a__P__len<{item}>(rows) == {length}u64
+    assert rows.pixels.chunk_size == 3u64
+    assert rows.pixels.rem.len() == 0u64
+    assert rows.pixels.v.len() == 6u64
+{chr(10).join(checks)}
+}}
+""")
+    return "".join(cases)
+
+
 def row_case(line):
     width, height, step, length, low, high, count, first, last = map(int, line.split())
     pixels = width * max(0, height - step)
     return f"""
 test "remaining rows {width} by {height} after {step}" {{
     let data = [Luma<u8> {{ field0: [0u8] }}; {max(1, pixels)}]
-    let chunks = Ext_std__slice__ChunksExact<Luma<u8>> {{
-        v: data[..{pixels}], rem: data[..0], chunk_size: {max(width, 1)}u64
-    }}
-    let rows = Rows<Luma<u8>> {{ pixels: chunks }}
+    let rows = images__buffer__Rows__a__P__with_image<Luma<u8>>(
+        data[..{pixels}], {width}u32, {max(0, height - step)}u32
+    )
+    assert rows.pixels.chunk_size == {max(1, width)}u64
     assert images__buffer__Rows__a__P__len<Luma<u8>>(rows) == {length}u64
     assert images__buffer__Rows__a__P__size_hint<Luma<u8>>(rows) == ({low}u64, Option<u64>.Some({high}u64))
     let numbered = EnumerateRows<Luma<u8>> {{ rows: rows, y: {step}u32, width: {width}u32 }}
@@ -74,11 +118,18 @@ image = {{ path = "{IMAGE.resolve().as_posix()}", default-features = false }}
             lines = subprocess.check_output(
                 ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"], cwd=root, text=True
             ).splitlines()
-            self.assertEqual(len(lines), 21)
+            self.assertEqual(len(lines), 25)
             port = root / "port"
             subprocess.run([*CLI, IMAGE / "Cargo.toml", port], check=True, stdout=subprocess.DEVNULL)
+            report = json.loads((port / "translation.json").read_text())
+            snapshots = [
+                entry["todo"] for entry in report["instances"]
+                if entry["rust"] == "images::buffer::ImageBuffer::<P, Container>::rows"
+            ]
+            self.assertEqual(snapshots, ["borrowed aggregate from temporary slice snapshot"] * 4)
             fixture = port / "rows_test.blood"
-            fixture.write_text("namespace baport\n" + "".join(map(row_case, lines)))
+            fixture.write_text("namespace baport\n" + "".join(map(constructor_case, lines[:4]))
+                               + "".join(map(row_case, lines[4:])))
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             check = subprocess.run(
                 ["blood", "check", "--all-errors", "--json", "--db", root / "check.db"],
@@ -94,4 +145,4 @@ image = {{ path = "{IMAGE.resolve().as_posix()}", default-features = false }}
             )
             output = native.stdout + native.stderr
             self.assertEqual(native.returncode, 0, output)
-            self.assertIn("picked=21 executed=21 passed=21 failed=0 skipped=0 refused=0", output)
+            self.assertIn("picked=29 executed=29 passed=29 failed=0 skipped=0 refused=0", output)

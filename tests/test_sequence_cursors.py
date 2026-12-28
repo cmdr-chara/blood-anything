@@ -27,6 +27,9 @@ class SequenceCursors(unittest.TestCase):
     def test_exact_chunk_observers_exclude_remainder(self):
         source = """
 use std::slice::ChunksExact;
+pub fn build<T>(values: &[T], width: usize) -> ChunksExact<'_, T> {
+    values.chunks_exact(width)
+}
 pub fn observe<T>(c: &ChunksExact<T>) -> (usize, (usize, Option<usize>)) {
     (c.len(), c.size_hint())
 }
@@ -37,10 +40,11 @@ pub fn caller(c: &ChunksExact<u8>) -> (usize, (usize, Option<usize>)) {
         oracle = """
 fn main() {
     let data = [2u8, 8, 7, 5, 3];
-    let mut chunks = data.chunks_exact(2);
+    assert!(std::panic::catch_unwind(|| build(&data, 0)).is_err());
+    let mut chunks = build(&data, 2);
     for _ in 0..3 {
         let (n, (lo, hi)) = caller(&chunks);
-        println!("{n} {lo} {}", hi.unwrap());
+        println!("{n} {lo} {} {}", hi.unwrap(), chunks.remainder()[0]);
         assert_eq!(chunks.remainder(), &[3]);
         chunks.next_back();
     }
@@ -54,17 +58,19 @@ fn main() {
             subprocess.run([*CLI, rust, port], check=True, stdout=subprocess.DEVNULL)
             rust.write_text(source + oracle)
             subprocess.run(["rustc", "+" + TOOLCHAIN, rust, "-o", root / "oracle"], check=True)
-            rows = subprocess.check_output([root / "oracle"], text=True).splitlines()
+            rows = subprocess.check_output([root / "oracle"], text=True, stderr=subprocess.PIPE).splitlines()
             self.assertEqual(len(rows), 3)
             cases = ["namespace baport"]
             for step, line in enumerate(rows):
-                n, low, high = line.split()
+                n, low, high, remainder = line.split()
                 cases.append(f"""
 test "chunks after {step} backward steps" {{
     let values = [2u8, 8u8, 7u8, 5u8, 3u8]
-    let c = Ext_std__slice__ChunksExact<u8> {{
-        v: values[..{4 - 2 * step}], rem: values[4..], chunk_size: 2u64
-    }}
+    let c = build<u8>(values, 2u64)
+    assert c.v.len() == 4u64
+    assert c.rem.len() == 1u64
+    assert c.rem[0] == {remainder}u8
+    c.v = values[..{4 - 2 * step}]
     let expected = ({n}u64, ({low}u64, Option<u64>.Some({high}u64)))
     assert observe<u8>(c) == expected
     assert observe__u8(c) == expected
@@ -86,6 +92,22 @@ test "chunks after {step} backward steps" {{
             )
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn("picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0", run.stdout + run.stderr)
+            negative = port / "zero_test.blood"
+            negative.write_text("""namespace baport
+test "zero chunk width" {
+    let data = [3u8]
+    let c = build<u8>(data, 0u64)
+    assert c.v.len() == 0u64
+}
+""")
+            trap = subprocess.run(
+                ["blood", "test", negative.name, "--engine", "native", "--db", root / "zero.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            output = trap.stdout + trap.stderr
+            self.assertNotEqual(trap.returncode, 0)
+            self.assertIn("assertion_failed in baport:baport.build", output, output)
+            self.assertIn("picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0", output)
 
     def test_vec_and_slice_cursors_move_remaining_sequence(self):
         with tempfile.TemporaryDirectory() as temporary:
