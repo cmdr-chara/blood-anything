@@ -5822,7 +5822,7 @@ pub struct Program<'tcx> {
     // identity would render the same name for a different method or
     // instantiation - the body requesting it is refused before rendering.
     pub operation_identities: std::cell::RefCell<
-        HashMap<(String, String), (DefId, Vec<Ty<'tcx>>)>,
+        HashMap<(String, String), (DefId, Vec<Ty<'tcx>>, Key<'tcx>, bool)>,
     >,
 }
 
@@ -8907,6 +8907,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         // operation name a body computed must denote exactly one rustc
         // method at exactly one substitution across the whole crate.
         let mut operation_collision = false;
+        let mut collision_victims = Vec::new();
         {
             let tcx = program.types.tcx;
             let mut registry = program.operation_identities.borrow_mut();
@@ -8926,10 +8927,19 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 );
                 match registry.entry((scope, operation.name.clone())) {
                     std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert(identity);
+                        slot.insert((identity.0, identity.1, id, false));
                     }
-                    std::collections::hash_map::Entry::Occupied(existing) => {
-                        if existing.get() != &identity {
+                    std::collections::hash_map::Entry::Occupied(mut existing) => {
+                        let entry = existing.get();
+                        if (entry.0, &entry.1) != (identity.0, &identity.1) || entry.3 {
+                            // Refusal must never depend on lowering order:
+                            // the first use is poisoned together with this
+                            // one, so both dependents fall regardless of
+                            // which body the walker happened to visit first.
+                            if !entry.3 {
+                                collision_victims.push(entry.2);
+                                existing.get_mut().3 = true;
+                            }
                             operation_collision = true;
                             break;
                         }
@@ -8938,6 +8948,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
         }
         if operation_collision {
+            for victim in collision_victims {
+                if victim != id && program.functions[&victim].todo.is_none() {
+                    program.functions.get_mut(&victim).unwrap().todo =
+                        Some("ambiguous trait operation instantiation".into());
+                }
+            }
             program.functions.get_mut(&id).unwrap().todo =
                 Some("ambiguous trait operation instantiation".into());
             continue;
