@@ -66,6 +66,12 @@ pub fn reordered() -> (String, u32) {
 
 pub fn debug32(x: f32) -> String { format!("{x:?}") }
 pub fn debug64(x: f64) -> String { format!("{x:?}") }
+#[derive(Debug)]
+pub struct Reading { pub value: f32 }
+#[derive(Debug)]
+pub enum Measurement { Value(f64), Empty }
+pub fn reading(x: f32) -> String { format!("{:?}", Reading { value: x }) }
+pub fn measurement(x: f64) -> String { format!("{:?}", Measurement::Value(x)) }
 pub fn text32(x: f32) -> String { x.to_string() }
 pub fn text64(x: f64) -> String { x.to_string() }
 pub fn precision_float(x: f32) -> String { format!("{x:.2}") }
@@ -124,9 +130,13 @@ pub fn precision_float(x: f32) -> String { format!("{x:.2}") }
             expected = json.dumps(bytes.fromhex(raw).decode())
             test.append(f"    assert text{width}(f{width}.from_bits({bits}u{width})) == {expected}")
             if width == "32":
+                expected_debug = json.dumps(f"Reading {{ value: {debug} }}")
+                test.append(f"    assert reading(f32.from_bits({bits}u32)) == {expected_debug}")
                 test.append(f"    assert show32(f32.from_bits({bits}u32)) == {expected}")
                 test.append(f"    assert caller32(f32.from_bits({bits}u32)) == {expected}")
             else:
+                expected_debug = json.dumps(f"Value({debug})")
+                test.append(f"    assert measurement(f64.from_bits({bits}u64)) == {expected_debug}")
                 test.append(f"    assert show64(f64.from_bits({bits}u64)) == {expected}")
         test += [
             "}",

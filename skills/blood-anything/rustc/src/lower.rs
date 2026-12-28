@@ -5253,7 +5253,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         // type is the concrete one, whose implementation the dynamic
         // dispatch selects anyway.
         let ty = self.check.expr_ty(arg).peel_refs();
-        if matches!(ty.kind(), ty::Param(_) | ty::Alias(..))
+        if matches!(ty.kind(), ty::Param(_) | ty::Alias(..) | ty::Float(_))
             || self.unix_debug_path(ty)
             || self.program.types.slice_iter_element(ty).is_some()
             || self.program.types.integer_range(ty)
@@ -9022,6 +9022,34 @@ let {pair} = {value}[{at}].clone()
 
     fn pattern(&mut self, pat: &'tcx Pat<'tcx>) -> Code {
         match pat.kind {
+            // In a nested "payload @ Variant(_)" the outer match subject
+            // is not the binding. Keep the complete payload in the pattern
+            // and test its discriminant before the explicit guard.
+            PatKind::Binding(
+                hir::BindingMode::NONE | hir::BindingMode::REF, key, _, Some(sub),
+            ) if self.or_pattern_depth.get() == 0
+                && let PatKind::TupleStruct(_, parts, _) = sub.kind
+                && parts.iter().all(|p| matches!(p.kind, PatKind::Wild))
+                && let ty::Ref(_, inner, hir::Mutability::Not) =
+                    *self.check.instantiate(self.check.node_type(key)).kind()
+                && let ty::Adt(def, _) = *inner.kind()
+                && def.is_enum()
+                && def.did().is_local()
+                && !self.program.types.is_partial_view(inner)
+                && let Some((index, true)) = self.enum_pattern_variant(sub, def)
+                && let hir::Node::Pat(parent) = self.tcx.parent_hir_node(pat.hir_id)
+                && matches!(parent.kind, PatKind::TupleStruct(..) | PatKind::Tuple(..))
+                && matches!(self.tcx.parent_hir_node(parent.hir_id), hir::Node::Arm(_)) =>
+            {
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                if !inner.is_freeze(self.tcx, env) || self.program.types.has_observable_drop(inner, env) {
+                    return Err("observable nested pattern binding".into());
+                }
+                let binding = self.local_name(key);
+                let variant = ident(def.variant(index).name);
+                self.pattern_guards.borrow_mut().push(format!("{binding} is .{variant}"));
+                Ok(binding)
+            }
             PatKind::Binding(
                 hir::BindingMode::NONE | hir::BindingMode::MUT | hir::BindingMode::REF,
                 key,

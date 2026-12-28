@@ -616,6 +616,71 @@ where
         for item in report["functions"]:
             self.assertEqual(item["todo"], "propagated trait requirement not writable in signature")
 
+    def test_nested_at_binding_preserves_the_shared_variant(self):
+        source = r"""
+#[derive(Clone)]
+pub enum Tag { Empty, Name(String), Index(u32) }
+#[derive(Clone)]
+pub enum Entry { Value(Tag), Missing }
+pub fn label(tag: &Tag) -> String {
+    match tag {
+        Tag::Name(s) => format!("name={s}"),
+        Tag::Index(n) => format!("index={n}"),
+        Tag::Empty => String::from("empty"),
+    }
+}
+pub fn describe(entry: &Entry, enabled: bool) -> String {
+    match entry {
+        Entry::Value(Tag::Empty) => String::from("empty"),
+        Entry::Value(t @ Tag::Name(_)) if enabled => label(t),
+        Entry::Value(t) => format!("fallback {}", label(t)),
+        Entry::Missing => String::from("missing"),
+    }
+}
+pub enum State { Mutable(std::cell::Cell<u32>), Empty }
+pub fn interior(pair: &(State, u32)) -> bool {
+    match pair { (s @ State::Mutable(_), _) => matches!(s, State::Mutable(_)), _ => false }
+}
+pub enum Owned { Number(u32), Empty }
+impl Drop for Owned { fn drop(&mut self) { println!("dropped"); } }
+pub fn destructor(pair: &(Owned, u32)) -> bool {
+    match pair { (s @ Owned::Number(_), _) => matches!(s, Owned::Number(_)), _ => false }
+}
+pub fn restricted(entry: &Entry) -> String {
+    match entry {
+        Entry::Value(t @ Tag::Index(3)) => label(t),
+        _ => String::from("other"),
+    }
+}
+"""
+        port = self.translate(source)
+        report = json.loads((port / "translation.json").read_text())
+        todos = {f["rust"]: f["todo"] for f in report["functions"]}
+        for name in ("interior", "destructor", "restricted"):
+            self.assertIsNotNone(todos[name])
+        self.assertIsNone(todos["describe"])
+        oracle = self.rust_oracle(source, r"""
+fn main() {
+    for entry in [Entry::Missing, Entry::Value(Tag::Empty),
+                  Entry::Value(Tag::Index(3)), Entry::Value(Tag::Name("猫".into()))] {
+        for enabled in [false, true] {
+            println!("{}", describe(&entry, enabled));
+        }
+    }
+}
+""").splitlines()
+        cases = []
+        for entry in (".Missing", ".Value { field0: Tag.Empty }",
+                      ".Value { field0: Tag.Index { field0: 3u32 } }",
+                      '.Value { field0: Tag.Name { field0: "猫" } }'):
+            for enabled in ("false", "true"):
+                i = len(cases)
+                cases.append(f'''test "nested variant {i}" {{
+    let e: Entry = {entry}
+    assert describe(e, {enabled}) == "{oracle[i]}"
+}}''')
+        self.compare(port, "\n".join(cases), len(oracle))
+
     def test_non_take_binding_refused(self):
         # An arm binding the payload without taking it cannot be
         # reconstructed: the translation is conservatively refused.
