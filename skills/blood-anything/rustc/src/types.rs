@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub(crate) mod views;
 pub(crate) mod owned_chain;
 mod vector_tree;
-pub(crate) use vector_tree::VectorTree;
+pub(crate) use vector_tree::{BinaryTree, VectorTree};
 
 pub type Code = Result<String, String>;
 
@@ -1123,6 +1123,7 @@ pub(crate) fn replace_type_token(ty: &str, token: &str, replacement: &str) -> St
 pub struct Types<'tcx> {
     pub parameterized_traits: RefCell<HashMap<DefId, bool>>,
     pub vector_trees: HashMap<DefId, VectorTree>,
+    pub binary_trees: HashMap<DefId, BinaryTree>,
     pub owned_chains: HashMap<DefId, owned_chain::Chain<'tcx>>,
     pub views: HashMap<DefId, views::View>,
     pub enum_views: HashMap<DefId, String>,
@@ -4154,6 +4155,8 @@ impl<'tcx> Types<'tcx> {
                     && field.name == tree.children
                 {
                     VectorTree::storage(&params[0])
+                } else if self.binary_trees.get(&id).is_some_and(|tree| tree.children.contains(&field.name)) {
+                    BinaryTree::storage(&params[0])
                 } else {
                     self.field_type(ty)?
                 };

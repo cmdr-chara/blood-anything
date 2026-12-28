@@ -8316,6 +8316,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut types = Types {
         parameterized_traits: Default::default(),
         vector_trees: HashMap::new(),
+        binary_trees: HashMap::new(),
         tcx,
         owned_chains: HashMap::new(),
         views: HashMap::new(),
@@ -8510,6 +8511,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     for &id in &data {
         if let Some(tree) = types.vector_tree(id, |name| unique_name(name, &mut used)) {
             types.vector_trees.insert(id, tree);
+        } else if let Some(tree) = types.binary_tree(id, |name| unique_name(name, &mut used)) {
+            types.binary_trees.insert(id, tree);
         }
     }
     let mut diagnostics = Vec::new();
@@ -8544,6 +8547,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         if !text.is_empty() {
             definitions.push(text);
             if let Some(tree) = types.vector_trees.get(&id) {
+                definitions.push(tree.conversions(&types.names[&id]));
+            } else if let Some(tree) = types.binary_trees.get(&id) {
                 definitions.push(tree.conversions(&types.names[&id]));
             }
         }

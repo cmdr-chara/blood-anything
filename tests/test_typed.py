@@ -1060,6 +1060,96 @@ pub fn box_mutations(x: u32) -> u64 {
         self.assertIn("std.mem.replace", blood)
         self.assertIn(".set(move baBoxRhs", blood)
 
+    def test_owned_box_branches_restore_the_updated_owner(self):
+        source = self.root / "branches.rs"
+        source.write_text("""
+struct Branch<T> { key: T, below: Option<Box<Branch<T>>>, above: Option<Box<Branch<T>>> }
+fn add<T: Ord + Copy>(root: Option<Box<Branch<T>>>, key: T) -> Box<Branch<T>> {
+    match root {
+        None => Box::new(Branch { key, below: None, above: None }),
+        Some(mut n) => {
+            if key < n.key {
+                n.below = Some(add(n.below.take(), key));
+            } else {
+                n.above = Some(add(n.above.take(), key));
+            }
+            n
+        }
+    }
+}
+fn visit<T: Copy>(root: &Option<Box<Branch<T>>>, items: &mut Vec<T>) {
+    if let Some(n) = root {
+        visit(&n.below, items);
+        items.push(n.key);
+        visit(&n.above, items);
+    }
+}
+pub fn sort<T: Copy + Ord>(values: &mut Vec<T>) {
+    let mut root = None;
+    for &key in values.iter() {
+        root = Some(add(root.take(), key));
+    }
+    values.clear();
+    visit(&root, values);
+}
+pub fn direct(values: &mut Vec<u32>) { sort(values) }
+pub fn outer(values: &mut Vec<u32>) { direct(values) }
+fn alias<T>(n: &mut Box<Branch<T>>) -> Option<Box<Branch<T>>> { n.below.take() }
+fn escape<T>(n: &Branch<T>) -> &Option<Box<Branch<T>>> { &n.below }
+fn mutate<T>(n: &mut Branch<T>) { n.below = None; }
+struct Link { key: u32, next: Option<Box<Link>> }
+fn replace(mut a: Box<Link>, mut b: Box<Link>) -> Box<Link> {
+    a.next = { a = Box::new(Link {key: 13, next: None}); b.next.take() };
+    a
+}
+pub fn changed(x:u32) -> u32 {
+    let a = Box::new(Link {key: 2, next: None});
+    let b = Box::new(Link {key: 3, next: Some(Box::new(Link { key:x, next:None }))});
+    let r = replace(a,b);
+    match r.next { Some(n)=> r.key ^ n.key, None=>0 }
+}
+""")
+        port = self.root / "branches"
+        report, functions = self.translate(source, port)
+        self.assertEqual({name for name, f in functions.items() if f["todo"]},
+                         {"alias", "escape", "mutate"})
+        self.assertIn("sort__u32", [i["name"] for i in report["instances"] if not i["todo"]])
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source.read_text() + """
+fn main() {
+    let mut values = vec![5, 9, 2, 5, 0, 3, u32::MAX, 4];
+    outer(&mut values);
+    println!("{values:?}");
+    println!("{}", changed(7));
+}
+""")
+        binary = self.root / "oracle"
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", oracle, "-o", binary], check=True)
+        values, changed = subprocess.check_output([binary], text=True).splitlines()
+        (port / "branches_test.blood").write_text(f"""
+namespace baport
+
+test "take and restore either branch" {{
+    let source: Vec<u32> = [5, 9, 2, 5, 0, 3, 4294967295, 4]
+    let expected: Vec<u32> = {values}
+    let a = source.clone()
+    let b = source.clone()
+    let c = source.clone()
+    sort<u32>(mut a)
+    sort__u32(mut b)
+    direct(mut c)
+    outer(mut source)
+    assert a == expected
+    assert b == expected
+    assert c == expected
+    assert source == expected
+    assert changed(7) == {changed}
+}}
+""")
+        result = subprocess.check_output(["blood", "test", "--engine", "native"],
+                                         cwd=port, text=True)
+        self.assertIn("picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", result)
+
     def test_box_option_as_mut_rejects_alias_escape(self):
         source = self.root / "box_option_escape.rs"
         source.write_text("""

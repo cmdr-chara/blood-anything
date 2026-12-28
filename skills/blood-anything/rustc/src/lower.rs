@@ -9270,6 +9270,67 @@ let {pair} = {value}[{at}].clone()
         ]))
     }
 
+    // Open a directly owned Box only for the field operation. The RHS of
+    // an assignment can itself take this field or replace the entire box.
+    fn boxed_option_field(
+        &mut self,
+        place: &'tcx Expr<'tcx>,
+        replacement: Option<&'tcx Expr<'tcx>>,
+    ) -> Code {
+        let E::Field(base, field) = place.kind else {
+            return Err("mutable Box dereference".into());
+        };
+        let boxed = self.check.expr_ty(base);
+        let option = self.check.expr_ty(place);
+        let Some(inner) = self.program.types.boxed_value(boxed) else {
+            return Err("mutable Box dereference".into());
+        };
+        if self.expr_local(base).is_none()
+            || !self.box_copy_adjustment(base)
+            || field.as_str().starts_with(|c: char| c.is_ascii_digit())
+            || self.check.expr_ty_adjusted(base) != inner
+            || !inner.ty_adt_def().is_some_and(|def| def.is_struct() && def.did().is_local())
+            || self.program.types.is_partial_view(inner)
+            || !matches!(option.kind(), ty::Adt(def, args)
+                if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                && args.type_at(0) == boxed)
+        {
+            return Err("mutable Box dereference".into());
+        }
+        let serial = place.hir_id.local_id.as_u32();
+        let node = self.unique_local(format!("baBoxNode{serial}"));
+        let packed = self.program.types.binary_edge(inner, field.name);
+        if packed.is_none() && matches!(inner.kind(), ty::Adt(_, args) if !args.is_empty()) {
+            return Err("recursive generic Box needs a packed field".into());
+        }
+        let target = format!("{node}.{}", ident(field));
+        let mut lines = Vec::new();
+        let update = if let Some(rhs) = replacement {
+            let value = self.unique_local(format!("baBoxRhs{serial}"));
+            let option_ty = self.ty(option)?;
+            lines.push(format!("let {value}: {option_ty} = {}", self.value(rhs)?));
+            if let Some(tree) = packed {
+                let item = self.tree_item(inner)?;
+                format!("{target} = {}<{item}>(move {value})", tree.pack)
+            } else {
+                format!("{target} = move {value}")
+            }
+        } else if let Some(tree) = packed {
+            let item = self.tree_item(inner)?;
+            format!("{}<{item}>(mut {target})", tree.open)
+        } else {
+            self.take_option_place(serial, option, &target)?
+        };
+        let previous = std::mem::replace(&mut self.suppress_box_copy, true);
+        let owner = self.exclusive_place(base, &mut lines);
+        self.suppress_box_copy = previous;
+        let owner = owner?.ok_or("mutable Box place")?;
+        lines.push(format!("let {node}: {} = {owner}.take()", self.ty(inner)?));
+        lines.push(format!("defer {owner}.set(move {node})"));
+        lines.push(update);
+        Ok(block(&lines))
+    }
+
     // Snapshot-based updates require a stable path to the same Box at writeback.
     fn boxed_array_target(&mut self, base: &'tcx Expr<'tcx>, element: Ty<'tcx>) -> Code {
         if !self.local_field_place(base)
@@ -13276,6 +13337,9 @@ let {pair} = {value}[{at}].clone()
                     if self.box_replacement_target(x).is_some() {
                         return self.box_replacement(x, y);
                     }
+                    if matches!(x.kind, E::Field(..)) {
+                        return self.boxed_option_field(x, Some(y));
+                    }
                     return self.box_array_write(x, y);
                 }
                 if self.payload_stores.contains_key(&x.hir_id)
@@ -13597,6 +13661,16 @@ let {pair} = {value}[{at}].clone()
                 Ok(block(&lines))
             }
             E::Field(x, field) => {
+                let node = self.check.expr_ty_adjusted(x).peel_refs();
+                if let Some(tree) = self.program.types.binary_edge(node, field.name) {
+                    let item = self.tree_item(node)?;
+                    let rows = self.unique_local(format!("baBranch{}", e.hir_id.local_id.as_u32()));
+                    let base = self.expr(x)?;
+                    return Ok(block(&[
+                        format!("let {rows} = ({base}).{}.clone()", ident(field)),
+                        format!("{}<{item}>(mut {rows})", tree.open),
+                    ]));
+                }
                 if matches!(x.kind, E::MethodCall(_, _, [], _))
                     && let Some((read, receiver, cell)) = self.program.types.cell_read(
                         self.tcx.hir_body_owned_by(self.id.expect_local()),
@@ -14041,11 +14115,16 @@ let {pair} = {value}[{at}].clone()
                     }
                     // None has no payload. The declared field provides the
                     // type even for an opaque, host-owned error resource.
+                    let edge = self.program.types.binary_edge(ty, field.ident.name);
                     let value = if let E::Path(ref path) = field.expr.kind
                         && let Res::Def(hir::def::DefKind::Ctor(..), ctor) =
                             self.check.qpath_res(path, field.expr.hir_id)
                         && self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionNone)
                     {
+                        if edge.is_some() {
+                            entries.push(format!("{}: []", ident(field.ident)));
+                            continue;
+                        }
                         ".None".into()
                     } else if wide_int(self.check.expr_ty(field.expr)) {
                         self.direct_value(field.expr)?
@@ -14079,7 +14158,10 @@ let {pair} = {value}[{at}].clone()
                         }
                         self.value(field.expr)?
                     };
-                    let value = if let Some(tree) = self.program.types.tree(ty)
+                    let value = if let Some(tree) = edge {
+                        let item = self.tree_item(ty)?;
+                        format!("{}<{item}>(move {value})", tree.pack)
+                    } else if let Some(tree) = self.program.types.tree(ty)
                         && tree.children == field.ident.name
                     {
                         let item = self.tree_item(ty)?;

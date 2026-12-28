@@ -11495,6 +11495,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(())
     }
 
+    pub(super) fn take_option_place(&mut self, serial: u32, ty: Ty<'tcx>, place: &str) -> Code {
+        let taken = self.unique_local(format!("baTaken{serial}"));
+        let payload = self.unique_local(format!("baTakePayload{serial}"));
+        let option_ty = self.ty(ty)?;
+        Ok(block(&[
+            format!(
+                "let {taken}: {option_ty} = match move {place} {{ .Some({payload}) => {option_ty}.Some({payload}), .None => {option_ty}.None }}"
+            ),
+            format!("{place} = {option_ty}.None"),
+            taken,
+        ]))
+    }
+
     fn option_take_callback(&self, arg: &'tcx Expr<'tcx>) -> bool {
         let is_take = |id| self.is_option_method(id) && self.tcx.item_name(id).as_str() == "take";
         match arg.kind {
@@ -12138,6 +12151,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &'tcx [Expr<'tcx>],
         id: DefId,
     ) -> Code {
+        if args.is_empty()
+            && self.is_option_method(id)
+            && self.tcx.item_name(id).as_str() == "take"
+        {
+            return self.boxed_option_field(receiver, None);
+        }
         let boxed = self.check.expr_ty(receiver).peel_refs();
         let Some(inner) = self.program.types.boxed_value(boxed) else {
             return Err("mutable Box dereference".into());
@@ -16503,18 +16522,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             simple
         } {
-            let serial = e.hir_id.local_id.as_u32();
-            let taken = self.unique_local(format!("baTaken{serial}"));
-            let payload = self.unique_local(format!("baTakePayload{serial}"));
             let place = self.expr(receiver)?;
-            let option_ty = self.ty(ty)?;
-            return Ok(block(&[
-                format!(
-                    "let {taken}: {option_ty} = match move {place} {{ .Some({payload}) => {option_ty}.Some({payload}), .None => {option_ty}.None }}"
-                ),
-                format!("{place} = {option_ty}.None"),
-                taken,
-            ]));
+            return self.take_option_place(e.hir_id.local_id.as_u32(), ty, &place);
         }
         if core
             && name == "then"

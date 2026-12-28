@@ -22,13 +22,15 @@ struct Scan<'a, 'b, 'tcx> {
 
 impl<'tcx> Visitor<'tcx> for Scan<'_, '_, 'tcx> {
     fn visit_pat(&mut self, pat: &'tcx Pat<'tcx>) {
+        let types = &self.lower.program.types;
         if let PatKind::Struct(_, fields, _) = pat.kind
-            && let Some(tree) = self
-                .lower
-                .program
-                .types
-                .tree(self.lower.check.pat_ty(pat).peel_refs())
-            && fields.iter().any(|field| field.ident.name == tree.children)
+            && fields.iter().any(|field| {
+                let node = self.lower.check.pat_ty(pat).peel_refs();
+                types
+                    .tree(node)
+                    .is_some_and(|tree| field.ident.name == tree.children)
+                    || types.binary_edge(node, field.ident.name).is_some()
+            })
         {
             self.uses.unsupported = true;
         }
@@ -66,11 +68,24 @@ impl<'tcx> Visitor<'tcx> for Scan<'_, '_, 'tcx> {
                     .program
                     .types
                     .tree(lower.check.expr_ty(expr))
-                    .is_some() =>
+                    .is_some()
+                    || lower.check.expr_ty(expr).ty_adt_def().is_some_and(|def| {
+                        lower.program.types.binary_trees.contains_key(&def.did())
+                    }) =>
             {
                 self.uses.unsupported = true;
             }
             E::Field(..) if lower.packed_field(expr).is_some() => self.uses.fields.push(expr),
+            E::Field(base, field)
+                if lower
+                    .program
+                    .types
+                    .binary_edge(lower.check.expr_ty_adjusted(base).peel_refs(), field.name)
+                    .is_some()
+                    && !lower.binary_edge_use(expr, base) =>
+            {
+                self.uses.unsupported = true;
+            }
             _ => {}
         }
         intravisit::walk_expr(self, expr);
@@ -78,6 +93,36 @@ impl<'tcx> Visitor<'tcx> for Scan<'_, '_, 'tcx> {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // Only a Box update or a shared snapshot consumed by a direct call
+    // can pass through the private representation. A mutable projection
+    // into a temporary would discard the caller's write.
+    fn binary_edge_use(&self, edge: &Expr<'tcx>, base: &Expr<'tcx>) -> bool {
+        let mut parents = self.tcx.hir_parent_iter(edge.hir_id);
+        let Some((_, hir::Node::Expr(parent))) = parents.next() else {
+            return false;
+        };
+        match parent.kind {
+            E::Assign(lhs, ..) if lhs.hir_id == edge.hir_id => self.box_copy_adjustment(base),
+            E::MethodCall(_, receiver, [], _) if receiver.hir_id == edge.hir_id => {
+                self.box_copy_adjustment(base)
+                    && self
+                        .check
+                        .type_dependent_def_id(parent.hir_id)
+                        .is_some_and(|id| {
+                            self.is_option_method(id) && self.tcx.item_name(id).as_str() == "take"
+                        })
+            }
+            E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, _) => {
+                let Some((_, hir::Node::Expr(call))) = parents.next() else {
+                    return false;
+                };
+                matches!(call.kind, E::Call(fun, _) if matches!(self.check.expr_ty(fun).kind(), ty::FnDef(id, _) if id.is_local()))
+                    && !self.program.types.borrowed(self.check.expr_ty(call))
+            }
+            _ => false,
+        }
+    }
+
     // The cursor owns a snapshot. Only allow observations that cannot expose
     // its address, retain a loan into the old snapshot or modify its payload.
     fn tree_cursor_use(&self, expr: &'tcx Expr<'tcx>) -> bool {
@@ -363,7 +408,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         &mut self,
         body: &'tcx hir::Body<'tcx>,
     ) -> Result<(), String> {
-        if self.program.types.vector_trees.is_empty() {
+        if self.program.types.vector_trees.is_empty() && self.program.types.binary_trees.is_empty()
+        {
             return Ok(());
         }
         let mut scan = Scan {
