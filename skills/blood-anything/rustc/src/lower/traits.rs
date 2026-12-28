@@ -385,9 +385,11 @@ fn representable_method_ty<'tcx>(
     trait_args: &[Ty<'tcx>],
     ty: Ty<'tcx>,
     nested: bool,
+    item_param: Option<Ty<'tcx>>,
 ) -> bool {
     let ty = ty.peel_refs();
-    if !ty.has_non_region_param()
+    if item_param == Some(ty)
+        || !ty.has_non_region_param()
         || (!nested && implementor.is_some_and(|implementor| ty == implementor))
         || projection_outer_type.is_some_and(|outer| ty == outer)
         || projection_type.is_some_and(|projection| ty == projection)
@@ -413,6 +415,7 @@ fn representable_method_ty<'tcx>(
             trait_args,
             inner,
             true,
+            item_param,
         )
     };
     match ty.kind() {
@@ -641,6 +644,78 @@ fn rebind_owner_projection_to_self<'tcx>(
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // Blood permits one impl per trait and receiver. Keep the Rhs argument
+    // on a separate witness so same-type comparisons retain their ABI.
+    pub(super) fn cross_projection_equality(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        op: &str,
+        left: &'tcx Expr<'tcx>,
+        right: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        // PartialEq::ne can be overridden independently of eq.
+        if op != "==" {
+            return Ok(None);
+        }
+        let Some(method) = self.check.type_dependent_def_id(expr.hir_id) else {
+            return Ok(None);
+        };
+        let Some(owner) = self.tcx.trait_of_assoc(method) else {
+            return Ok(None);
+        };
+        if !self.tcx.is_lang_item(owner, crate::LangItem::PartialEq)
+            || self.tcx.item_name(method).as_str() != "eq"
+        {
+            return Ok(None);
+        }
+        // Only the blanket impl for two shared references forwards to the
+        // pointees. An unmatched reference is part of the selected impl.
+        let mut lhs = self.check.expr_ty(left);
+        let mut rhs = self.check.expr_ty(right);
+        while let (
+            ty::Ref(_, a, hir::Mutability::Not),
+            ty::Ref(_, b, hir::Mutability::Not),
+        ) = (*lhs.kind(), *rhs.kind())
+        {
+            lhs = a;
+            rhs = b;
+        }
+        let ty::Alias(_, alias) = lhs.kind() else {
+            return Ok(None);
+        };
+        if lhs == rhs
+            || !matches!(alias.kind, ty::AliasTyKind::Projection { .. })
+            || !matches!(alias.args.type_at(0).kind(), ty::Param(_))
+        {
+            return Ok(None);
+        }
+        let witness = self.tcx.mk_args(&[lhs.into(), rhs.into()]);
+        let verified = self.tcx.param_env(self.id).caller_bounds().any(|clause| {
+            clause.as_trait_clause().is_some_and(|bound| {
+                let bound = bound.skip_binder();
+                bound.def_id() == owner && bound.trait_ref.args == witness
+            })
+        });
+        let shared_borrow = |operand: &'tcx Expr<'tcx>| {
+            let adjustments = self.check.expr_adjustments(operand);
+            adjustments.len() <= 1 && adjustments.iter().all(|adj| {
+                matches!(adj.kind, Adjust::Borrow(_))
+                    && matches!(adj.target.kind(), ty::Ref(_, _, hir::Mutability::Not))
+            })
+        };
+        if !verified || !shared_borrow(left) || !shared_borrow(right) {
+            return Ok(None);
+        }
+        let x = self.expr(left)?;
+        let y = self.expr(right)?;
+        self.method_witnesses.push((rustc_span::Symbol::intern("BaCrossPartialEq"), witness));
+        self.program.types.witness_declarations.borrow_mut().insert(
+            "BaCrossPartialEq".into(),
+            "pub trait BaCrossPartialEq<Rhs> {\n    fn eq(arg0: Self, arg1: Rhs) -> bool\n}".into(),
+        );
+        Ok(Some(format!("(BaCrossPartialEq.eq({x}, {y}))")))
+    }
+
     pub(super) fn clone_witness(&mut self) -> Option<String> {
         let owner = self.tcx.lang_items().clone_trait()?;
         let method = self.tcx.lang_items().clone_fn()?;
@@ -890,8 +965,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                         ty::Param(param) if param.name == rustc_span::kw::SelfUpper
                     )
             });
+        let owner_is_into_iterator =
+            self.tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, owner);
         if symbolic_associations
-            && iterator_related_trait(self.tcx, owner)
+            && (iterator_related_trait(self.tcx, owner) || owner_is_into_iterator)
             && has_self_projection
             && let Ok(mapped) = self
                 .program
@@ -1715,6 +1792,38 @@ impl<'tcx> Lower<'_, 'tcx> {
     // protocol: once the inner iterator returns None the option stays None,
     // while a Some result carries the advanced inner iterator back into the
     // fuse. This is a property of the std type, not of an arbitrary adaptor.
+    // The specialized FuseImpl for FusedIterator keeps the cursor after
+    // None. A subsequent poll can still panic or produce effects.
+    pub(super) fn require_default_fuse(&mut self, inner: Ty<'tcx>) -> Result<(), String> {
+        let marker = self.tcx.lang_items().get(crate::LangItem::FusedIterator)
+            .ok_or("FusedIterator trait")?;
+        if self.trait_bound_proven(marker, inner) {
+            return Err("specialized Fuse polling".into());
+        }
+        if let ty::Param(param) = inner.kind() {
+            self.default_reductions.insert((marker, param.index));
+        } else if inner.has_non_region_param() {
+            return Err("unresolved Fuse polling".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn fuse_poll(
+        &mut self,
+        place: &str,
+        result_ty: &str,
+        serial: u32,
+        inner: &str,
+        call: &str,
+    ) -> String {
+        let cur = self.unique_local(format!("baFuseCurrent{serial}"));
+        let out = self.unique_local(format!("baFuseOut{serial}"));
+        let call = call.replace("{value}", &cur);
+        format!(
+            "match move {place}.iter {{\n    .None => {{\n        {place}.iter = .None\n        {result_ty}.None\n    }},\n    .Some({inner}) => {{\n        let {cur} = {inner}\n        let {out} = {call}\n        {place}.iter = if {out}.is_some() {{ .Some({cur}) }} else {{ .None }}\n        {out}\n    }}\n}}"
+        )
+    }
+
     fn fuse_iterator_operation(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -1742,13 +1851,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let owner_name = trait_name(tcx, tr);
         let method_name = tcx.item_name(method);
-        if matches!(method_name.as_str(), "all" | "any")
-            && let [predicate] = args
-        {
+        if matches!(method_name.as_str(), "all" | "any") {
             let env = ty::TypingEnv::post_analysis(tcx, self.id);
             if iterator_try_fold_overridden(tcx, env, tr, inner_raw_ty) {
                 return Some(Err("fused try_fold override".into()));
             }
+        }
+        if matches!(method_name.as_str(), "next" | "next_back" | "all" | "any")
+            && let Err(reason) = self.require_default_fuse(inner_raw_ty)
+        {
+            return Some(Err(reason));
+        }
+        if matches!(method_name.as_str(), "all" | "any")
+            && let [predicate] = args
+        {
             let place = self.direct_value(receiver).ok()?;
             let serial = e.hir_id.local_id.as_u32();
             let inner = self.unique_local(format!("baFuseInner{serial}"));
@@ -1928,12 +2044,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     });
                     format!("{owner_name}.{method_name}(mut {{value}})")
                 };
-                let cur = self.unique_local(format!("baFuseCurrent{serial}"));
-                let out = self.unique_local(format!("baFuseOut{serial}"));
-                let call = call.replace("{value}", &cur);
-                Some(Ok(format!(
-                    "match move {place}.iter {{\n    .None => {{\n        {place}.iter = .None\n        {result_ty}.None\n    }},\n    .Some({inner}) => {{\n        let {cur} = {inner}\n        let {out} = {call}\n        {place}.iter = if {out}.is_some() {{ .Some({cur}) }} else {{ .None }}\n        {out}\n    }}\n}}"
-                )))
+                Some(Ok(self.fuse_poll(&place, &result_ty, serial, &inner, &call)))
             }
             "size_hint" | "len" => {
                 let (result, empty) = if method_name.as_str() == "len" {
@@ -3208,6 +3319,31 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             Vec::new()
         };
+        // A fold accumulator can mention the caller's T when rustc proves
+        // I::Item = T. Use the witness owner's Item for both the parameter
+        // and the result, including when the receiver is I::IntoIter.
+        let item_binding = if tcx.is_lang_item(tr, crate::LangItem::Iterator)
+            && tcx.item_name(method).as_str() == "fold"
+            && (owner == tr || tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, owner))
+            && let Some(receiver) = projection_outer_type.or(implementor)
+            && matches!(receiver.kind(), ty::Param(_))
+            && let Some(item) = crate::types::associated_types(tcx, owner)
+                .into_iter()
+                .find(|&id| tcx.item_name(id).as_str() == "Item")
+            && let Ok(param) = tcx.try_normalize_erasing_regions(
+                ty::TypingEnv::post_analysis(tcx, self.id),
+                ty::Unnormalized::new_wip(Ty::new_projection(
+                    tcx, ty::IsRigid::No, item, [receiver],
+                )),
+            )
+            && matches!(param.kind(), ty::Param(_))
+            && param != receiver
+        {
+            let projected = Ty::new_projection(tcx, ty::IsRigid::No, item, [tcx.types.self_param]);
+            Some((param, projected))
+        } else {
+            None
+        };
         let representable_method_arg = |ty: Ty<'tcx>| {
             representable_method_ty(
                 tcx,
@@ -3218,7 +3354,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                 &trait_args,
                 ty,
                 false,
+                item_binding.map(|(param, _)| param),
             )
+        };
+        let fold_projection_params = |ty: Ty<'tcx>| {
+            let Some((param, projected)) = item_binding else {
+                return ty;
+            };
+            ty.fold_with(&mut ty::BottomUpFolder {
+                tcx,
+                ty_op: |inner| if inner == param { projected } else { inner },
+                lt_op: |region| region,
+                ct_op: |constant| constant,
+            })
         };
         let contains_projected_context = |ty: Ty<'tcx>| {
             ty.walk().filter_map(|arg| arg.as_type()).any(|part| {
@@ -3714,9 +3862,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && representable_method_arg(ty)
                 && !contains_projected_context(ty)
             {
+                let rendered = fold_projection_params(ty);
                 self.program
                     .types
-                    .in_trait(tr, |types| types.signature_type(ty))?
+                    .in_trait(tr, |types| types.signature_type(rendered))?
             } else if ty.has_non_region_param() {
                 self.projected_operation_type(owner, implementor, ty, true, &mut nested)
                     .map_err(|_| "generic trait operation argument".to_string())?
@@ -3930,9 +4079,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && representable_method_arg(ty)
                 && !contains_projected_context(ty)
             {
+                let rendered = fold_projection_params(ty);
                 self.program
                     .types
-                    .in_trait(tr, |types| types.signature_type(ty))
+                    .in_trait(tr, |types| types.signature_type(rendered))
             } else if ty.has_non_region_param() {
                 self.projected_operation_type(
                     owner,

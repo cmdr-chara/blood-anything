@@ -4429,6 +4429,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 } else {
                     self.function_value(arg, moves.as_deref())?
                 }
+            } else if let Some(slice) = self.exact_chunk_argument(arg) {
+                slice
             } else if key.array_view(index) && self.byte_buffer_cast_key(arg).is_some() {
                 self.byte_buffer_cast_arg(arg)?
             } else if key.array_view(index)
@@ -12405,6 +12407,96 @@ impl<'tcx> Lower<'_, 'tcx> {
             .then_some(element)
     }
 
+    // Only pass a whole exact chunk or its direct reborrow. Projecting
+    // through the root of an indexed argument would discard its bounds.
+    fn exact_chunk_argument(&self, arg: &'tcx Expr<'tcx>) -> Option<String> {
+        let ty::Ref(_, slice, _) = self.check.expr_ty_adjusted(arg).kind() else {
+            return None;
+        };
+        if !slice.is_slice() {
+            return None;
+        }
+        let local = match arg.kind {
+            E::AddrOf(hir::BorrowKind::Ref, _, inner)
+                if let E::Unary(UnOp::Deref, base) = inner.kind => base,
+            _ => arg,
+        };
+        let chunk = self.mutable_slice_chunks.get(&self.expr_local(local)?)?;
+        let start = chunk.start();
+        Some(format!("{}[{start}..{start} + {}]", chunk.source, chunk.width))
+    }
+
+    // Bounds are in arrays, while the owner stores scalar lanes. Evaluate
+    // the bounds and check the destination before evaluating the argument.
+    fn write_chunk_range(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        argument: &'tcx Expr<'tcx>,
+        fill: bool,
+    ) -> Result<Option<String>, String> {
+        let mut lines = Vec::new();
+        let Some(view) = self.mutable_array_view(receiver, &mut lines)? else {
+            return Ok(None);
+        };
+        let ty::Slice(row) = self.check.expr_ty(receiver).peel_refs().kind() else {
+            return Err("chunk range destination".into());
+        };
+        let ty::Array(element, width) = row.kind() else {
+            return Err("chunk range element".into());
+        };
+        if width.try_to_target_usize(self.tcx) != Some(view.width)
+            || !((element.is_numeric() && !wide_int(*element)) || element.is_bool() || element.is_char())
+        {
+            return Err("chunk range scalar".into());
+        }
+        let len = view.length(false);
+        let value = self.unique_local("baChunkValue".into());
+        let at = self.unique_local("baChunkIndex".into());
+        let item = if fill {
+            lines.push(format!("let {value}: {} = {}", self.ty(*row)?, self.expr(argument)?));
+            value
+        } else {
+            if !matches!(self.check.expr_ty(argument).peel_refs().kind(),
+                ty::Slice(item) | ty::Array(item, _) if item == row)
+            {
+                return Err("chunk range copy source".into());
+            }
+            lines.push(format!("let {value} = {}", self.expr(argument)?));
+            lines.push(format!("assert {value}.len() == {len}"));
+            format!("{value}[{at}]")
+        };
+        let chunk = MutableArrayChunk {
+            source: view.source,
+            width: view.width,
+            at: at.clone(),
+            offset: view.offset,
+        };
+        let writes = (0..view.width)
+            .map(|i| format!("{} = {item}[{i}]", chunk.lane(i)))
+            .collect::<Vec<_>>();
+        lines.push(format!("for {at} in 0u64..{len} {}", block(&writes)));
+        lines.push("()".into());
+        Ok(Some(block(&lines)))
+    }
+
+    // Split siblings share one buffer. Naming the whole source slice would
+    // keep a view alive across the destination writes in Blood.
+    fn slice_copy_source(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        name: &str,
+        index: &str,
+        lines: &mut Vec<String>,
+    ) -> Result<(String, String), String> {
+        if matches!(source.kind, E::Path(_))
+            && let Some(alias) = self.mutable_range_alias(source)
+        {
+            return Ok((alias.length(), format!("{}[{} + {index}]", alias.base, alias.start)));
+        }
+        lines.push(format!("let {name} = {}", self.expr(source)?));
+        Ok((format!("{name}.len()"), format!("{name}[{index}]")))
+    }
+
     // copy_from_slice never invokes Clone. A generic read must detach the
     // value through its Copy witness, including reads from an exact chunk.
     fn slice_copy_value(&self, source: Ty<'tcx>, access: String) -> Code {
@@ -14083,13 +14175,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("({end} - {start})")
             };
             let offset = if start == "0u64" {
-                format!("{} * {} + {at}", chunk.at, chunk.width)
+                chunk.position(&at)
             } else {
-                format!("{} * {} + ({start}) + {at}", chunk.at, chunk.width)
+                chunk.position(&format!("({start}) + {at}"))
             };
-            let value = self.slice_copy_value(self.check.expr_ty(receiver), format!("{copied}[{at}]"))?;
-            lines.push(format!("let {copied} = {}", self.expr(source_arg)?));
-            lines.push(format!("assert {copied}.len() == {count}"));
+            let (len, access) = self.slice_copy_source(source_arg, &copied, &at, &mut lines)?;
+            let value = self.slice_copy_value(self.check.expr_ty(receiver), access)?;
+            lines.push(format!("assert {len} == {count}"));
             lines.push(format!("let {at}: u64 = 0"));
             lines.push(format!(
                 "while {at} < {count} {}",
@@ -14136,15 +14228,24 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "()".into(),
             ]));
         }
-        // <[T; N]>::as_slice views the array as a slice: the annotated
-        // binding performs blood's array-to-slice coercion once.
+        // A mapped Option can bind a snapshot of a borrowed Vec. A slice
+        // of that local cannot outlive the arm. The indexed_vec_slice path
+        // handles proven projections directly on the original owner.
         if name == "as_slice"
-            && tcx.impl_of_assoc(id).is_some_and(|imp| {
-                matches!(
-                    tcx.type_of(imp).skip_binder().peel_refs().kind(),
-                    ty::Array(..)
-                )
-            })
+            && (self.inherent_vec_method(id, &["as_slice"])
+                && !self.check.expr_ty(receiver).is_ref()
+                && self.local_field_place(receiver)
+                // A mapped payload may be a copy scoped to one match arm.
+                // Function arguments, unlike callback bindings, live for
+                // the whole call even when their Blood names are remapped.
+                && self.place_root(receiver).is_some_and(|root| {
+                    !self.bindings.contains_key(&root)
+                        || (root.owner.def_id == self.id.expect_local()
+                            && matches!(tcx.parent_hir_node(root), hir::Node::Param(_)))
+                })
+                || tcx.impl_of_assoc(id).is_some_and(|imp| {
+                    matches!(tcx.type_of(imp).skip_binder().peel_refs().kind(), ty::Array(..))
+                }))
         {
             let recv = self.expr(receiver)?;
             let view = self.ty(self.check.expr_ty(e).peel_refs())?;
@@ -14183,42 +14284,32 @@ impl<'tcx> Lower<'_, 'tcx> {
             if let Some(alias) = self.mutable_range_alias(receiver)
                 && matches!(receiver.kind, E::Path(_))
             {
-                let len = if alias.start == "0u64" {
-                    alias.end
+                let len = alias.length();
+                return Ok(if name == "len" { len } else { format!("({len} == 0)") });
+            }
+            if self.inherent_slice_method(id, &[name]) {
+                let mut lines = Vec::new();
+                let length = if let Some(view) = self.mutable_array_view(receiver, &mut lines)? {
+                    Some(view.length(false))
+                } else if let Some((chunk, range)) = self.mutable_slice_chunk_copy_target(receiver) {
+                    if let Some(range) = range {
+                        let (start, end) = self.checked_edit_range_with_len(range, &mut lines, &chunk.width)?
+                            .ok_or("chunk slice bounds")?;
+                        Some(format!("({end} - {start})"))
+                    } else {
+                        Some(chunk.width)
+                    }
                 } else {
-                    format!("({} - {})", alias.end, alias.start)
+                    self.mutable_tail_view(receiver).map(|view| view.length(true))
                 };
-                return Ok(if name == "len" {
-                    len
-                } else {
-                    format!("{len} == 0")
-                });
-            }
-            if let Some(chunk) = self.mutable_slice_chunk(receiver) {
-                return Ok(if name == "len" {
-                    chunk.width
-                } else {
-                    format!("{} == 0", chunk.width)
-                });
-            }
-            if let Some(view) = self.mutable_array_view(receiver) {
-                let len = format!("({}).len() / {}", view.source, view.width);
-                return Ok(if name == "len" {
-                    len
-                } else {
-                    format!("{len} == 0")
-                });
-            }
-            if let Some(view) = self.mutable_tail_view(receiver) {
-                let len = format!(
-                    "({}).len() - (({}).len() / {}) * {}",
-                    view.source, view.source, view.width, view.width
-                );
-                return Ok(if name == "len" {
-                    len
-                } else {
-                    format!("{len} == 0")
-                });
+                if let Some(len) = length {
+                    let result = if name == "len" { len } else { format!("({len} == 0)") };
+                    if lines.is_empty() {
+                        return Ok(result);
+                    }
+                    lines.push(result);
+                    return Ok(block(&lines));
+                }
             }
             if let Some((_, view)) = self.array_chunks_local(receiver) {
                 return Ok(if name == "len" {
@@ -17065,6 +17156,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push("()".into());
             return Ok(block(&lines));
         }
+        if matches!(name, "copy_from_slice" | "fill")
+            && let [argument] = args
+            && self.inherent_slice_method(id, &[name])
+            && let Some(code) = self.write_chunk_range(receiver, argument, name == "fill")?
+        {
+            return Ok(code);
+        }
         // Check the destination before evaluating the source, then check
         // lengths before the first copy or Clone::clone_from call.
         if matches!(name, "copy_from_slice" | "clone_from_slice")
@@ -17119,13 +17217,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.push("()".into());
                 return Ok(block(&lines));
             }
-            let value = if name == "copy_from_slice" {
-                self.slice_copy_value(source_ty, format!("{src}[{at}]"))?
-            } else if self.scalar_sequence_element(source_ty).is_some() {
-                format!("{src}[{at}].clone()")
-            } else {
-                return Err("copy_from_slice element".into());
-            };
             let mut source_expr = source;
             while let E::Use(inner, _) | E::DropTemps(inner) | E::AddrOf(_, _, inner) =
                 source_expr.kind
@@ -17137,12 +17228,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 source_expr = base;
             }
-            lines.push(format!("let {src} = {}", self.expr(source_expr)?));
+            let (len, access) = self.slice_copy_source(source_expr, &src, &at, &mut lines)?;
+            let value = if name == "copy_from_slice" {
+                self.slice_copy_value(source_ty, access)?
+            } else if self.scalar_sequence_element(source_ty).is_some() {
+                format!("{access}.clone()")
+            } else {
+                return Err("copy_from_slice element".into());
+            };
             if let Some((base, start, end)) = &subslice {
-                lines.push(format!("assert {src}.len() == ({end} - {start})"));
+                lines.push(format!("assert {len} == ({end} - {start})"));
                 lines.push(format!("let {at}: u64 = 0"));
                 lines.push(format!(
-                    "while {at} < {src}.len() {{ {base}[{start} + {at}] = {value}; {at} = {at} + 1 }}"
+                    "while {at} < {len} {{ {base}[{start} + {at}] = {value}; {at} = {at} + 1 }}"
                 ));
                 lines.push("()".into());
                 return Ok(block(&lines));
@@ -17150,10 +17248,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             let Some(place) = place else {
                 return Err("copy_from_slice of a non-place".into());
             };
-            lines.push(format!("assert {src}.len() == {place}.len()"));
+            lines.push(format!("assert {len} == {place}.len()"));
             lines.push(format!("let {at}: u64 = 0"));
             lines.push(format!(
-                "while {at} < {src}.len() {{ {place}[{at}] = {value}; {at} = {at} + 1 }}"
+                "while {at} < {len} {{ {place}[{at}] = {value}; {at} = {at} + 1 }}"
             ));
             lines.push("()".into());
             return Ok(block(&lines));

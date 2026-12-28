@@ -405,6 +405,68 @@ test "update the same owner" {
         subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "loan.db"],
                        cwd=self.port, check=True)
 
+    def test_update_inherits_shared_snapshot_without_cloning_referent(self):
+        source = r"""
+pub struct Cursor<'a, T: ?Sized> { pub value: &'a T, pub at: u32 }
+impl<T: ?Sized> Clone for Cursor<'_, T> {
+    fn clone(&self) -> Self { Cursor { ..*self } }
+}
+#[derive(Copy)]
+pub struct Count(pub u32);
+impl Clone for Count {
+    fn clone(&self) -> Self { Count(self.0 + 1) }
+}
+pub fn copy_cursor<'a, T: ?Sized>(c: &Cursor<'a, T>) -> Cursor<'a, T> { c.clone() }
+pub fn direct<'a>(c: &Cursor<'a, Count>) -> Cursor<'a, Count> { copy_cursor(c) }
+pub fn indirect<'a>(c: &Cursor<'a, Count>) -> Cursor<'a, Count> { direct(c) }
+pub fn advance<'a>(c: &Cursor<'a, Count>) -> Cursor<'a, Count> {
+    Cursor { at: c.at + 1, ..*c }
+}
+pub struct Bytes<'a> { value: &'a [u8] }
+pub fn slice<'a>(b: &Bytes<'a>) -> Bytes<'a> { Bytes { ..*b } }
+pub struct Interior<'a> { value: &'a std::cell::Cell<u32> }
+pub fn interior<'a>(b: &Interior<'a>) -> Interior<'a> { Interior { ..*b } }
+pub struct Heap<'a> { value: &'a Vec<u8> }
+pub fn heap<'a>(b: &Heap<'a>) -> Heap<'a> { Heap { ..*b } }
+"""
+        todos = self.translate(source)
+        self.assertEqual({name for name, why in todos.items() if why},
+                         {"slice", "interior", "heap"}, todos)
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source + r"""
+fn main() {
+    for n in [0, 1, 15, 255, 65535] {
+        let c = Cursor { value: &Count(n), at: n + 1 };
+        let copy = indirect(&c);
+        let next = advance(&c);
+        println!("{n} {} {} {} {} {}", c.at, copy.value.0, copy.at, next.value.0, next.at);
+    }
+}
+""")
+        binary = self.root / ("oracle.exe" if sys.platform == "win32" else "oracle")
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", binary], check=True)
+        tests = ["namespace baport"]
+        for row in subprocess.check_output([binary], text=True).splitlines():
+            n, at, value, position, advanced_value, advanced_at = row.split()
+            tests.append(f"""
+test "inherited field {n}" {{
+    let c = Cursor<Count> {{ value: Count {{ field0: {n} }}, at: {at} }}
+    assert Count_clone(c.value).field0 == {int(n) + 1}
+""")
+            for i, call in enumerate(("Cursor_____T__clone<Count>", "Cursor_____T__clone__Count",
+                                      "copy_cursor<Count>", "copy_cursor__Count", "direct", "indirect")):
+                tests.append(f"    let r{i} = {call}(c)")
+                tests.append(f"    assert r{i}.value.field0 == {value} && r{i}.at == {position}")
+            tests.append(f"""
+    let advanced = advance(c)
+    assert advanced.value.field0 == {advanced_value} && advanced.at == {advanced_at}
+    assert c.at == {at} && c.value.field0 == {n}
+}}
+""")
+        (self.port / "update_test.blood").write_text("\n".join(tests))
+        subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "update.db"],
+                       cwd=self.port, check=True)
+
     def test_forwarded_loan_updates_before_early_exit(self):
         todos = self.translate(r"""
 pub struct Buffer { values: Vec<i32> }

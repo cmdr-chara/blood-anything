@@ -2047,6 +2047,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         setup: &mut Vec<String>,
         index: &str,
     ) -> Result<Option<(String, String)>, String> {
+        if matches!(expr.kind, E::Path(_))
+            && let Some(view) = self.mutable_array_chunk_local(expr)
+        {
+            let chunk_start = view.start();
+            let access = format!("{}[({chunk_start}) + {index}]", view.source);
+            return Ok(Some((access, view.width.to_string())));
+        }
         // Sibling windows share an owner. Use the checked offsets directly
         // to avoid borrowing the whole buffer twice in the generated loop.
         if matches!(expr.kind, E::Path(_))
@@ -2842,10 +2849,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             // IntoIterator implementations remain unsupported sources.
             return self.pipeline_mode(input, before_args, setup, steps, item, prefer_indexed);
         }
-        if let Some(_item) = self.program.types.vec_peekable_item(self.check.expr_ty(x)) {
-            // A peekable vec cursor is already the finite remaining vector.
-            // Pulling it in a terminal consumes exactly that sequence; prior
-            // `next` calls have removed their items from the same vector.
+        let source_ty = self.check.expr_ty(x);
+        if self.program.types.vec_peekable_item(source_ty).is_some()
+            || (!prefer_indexed
+                && self.expr_local(x).is_some()
+                && self.program.types.vec_into_iter(source_ty))
+        {
+            // Prior pulls have already removed their items from the vector.
+            // Fresh into_iter() expressions still need the owned collection
+            // checks below. Indexed consumers use the positional path.
             return Ok((self.expr(x)?, false));
         }
         if let ty::Adt(def, params) = self.check.expr_ty(x).kind()
@@ -4754,7 +4766,7 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // Fuse::fold consumes the optional cursor, skipping the reduction when
     // it is absent. Poll only a proven default fold on the inner iterator.
-    fn fused_closure_fold(
+    fn fused_fold(
         &mut self,
         call: &Expr<'tcx>,
         receiver: &'tcx Expr<'tcx>,
@@ -4772,7 +4784,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 receiver_ty,
             )
             || !self.check.expr_adjustments(init).is_empty()
-            || !matches!(callback.kind, E::Closure(_))
+            || !(matches!(callback.kind, E::Closure(_))
+                || (self.expr_local(callback).is_some()
+                    && !self.tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                        self.check.expr_ty(callback),
+                    )
+                    && self.check.expr_adjustments(callback).is_empty()
+                    && matches!(self.check.expr_ty(callback).kind(), ty::Param(param)
+                        if self.program.functions[&self.key].callables.contains_key(&param.index))))
         {
             return Ok(None);
         }
@@ -6124,10 +6144,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         }
         let mut place_setup = Vec::new();
-        let window = self.mutable_subslice_view(base, setup)?;
-        let bounded = window.is_some();
-        let source_place = if let Some(window) = window {
-            window
+        let (source_place, len, window, bounded) = if matches!(base.kind, E::Path(_))
+            && let Some(alias) = self.mutable_range_alias(base)
+        {
+            let len = alias.length();
+            (alias.base, len, Some((alias.start, alias.end)), false)
+        } else if let Some(view) = self.mutable_subslice_view(base, setup)? {
+            let len = format!("{view}.len()");
+            (view, len, None, true)
         } else {
             let Some(place) = self.exclusive_place(base, &mut place_setup)? else {
                 return Err("mutable exact chunks place".into());
@@ -6135,21 +6159,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             if !place_setup.is_empty() || self.contains_partial_slice(base) {
                 return Err("computed mutable exact chunks place".into());
             }
-            place
+            let len = format!("{place}.len()");
+            (place, len, None, false)
         };
         let width_name = self.unique_local(format!("baChunkWidth{suffix}"));
         let total = self.unique_local(format!("baExactChunksLen{suffix}"));
         let current = self.unique_local(format!("baExactChunkIndex{suffix}"));
         setup.push(format!("let {width_name}: u64 = {}", self.expr(width)?));
         setup.push(format!("assert {width_name} > 0"));
-        let len = format!("{source_place}.len()");
         let count = if partial {
             format!("if {len} == 0 {{ 0 }} else {{ ({len} - 1) / {width_name} + 1 }}")
         } else {
             format!("{len} / {width_name}")
         };
         setup.push(format!("let {total}: u64 = {count}"));
-        let chunk = MutableSliceChunk { source: source_place, width: width_name, at: current };
+        let chunk = MutableSliceChunk { source: source_place, width: width_name, at: current, window };
         Ok(Some((chunk, total, bounded)))
     }
 
@@ -6160,8 +6184,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         suffix: u32,
         steps: &mut Vec<String>,
     ) {
-        let MutableSliceChunk { source: source_place, width: width_name, at: current } = chunk;
-        let len = format!("{source_place}.len()");
+        let MutableSliceChunk { source: source_place, width: width_name, window, .. } = chunk;
+        let len = window.as_ref().map(|(_, end)| end.clone())
+            .unwrap_or_else(|| format!("{source_place}.len()"));
         let start = self.unique_local(format!("baChunkStart{suffix}"));
         let end = self.unique_local(format!("baChunkEnd{suffix}"));
         self.program
@@ -6169,7 +6194,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             .helpers
             .borrow_mut()
             .insert("baChunkMut".to_owned());
-        steps.push(format!("let {start} = {current} * {width_name}"));
+        steps.push(format!("let {start} = {}", chunk.start()));
         steps.push(format!("let {end} = if {width_name} > {len} - {start} {{ {len} }} else {{ {start} + {width_name} }}"));
         steps.push(format!(
             "let {binder} = baChunkMut(mut {source_place}[{start}..{end}])"
@@ -6866,7 +6891,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         if let ("fold", [init, callback]) = (name, args)
-            && let Some(value) = self.fused_closure_fold(e, recv, init, callback)?
+            && let Some(value) = self.fused_fold(e, recv, init, callback)?
         {
             return Ok(value);
         }
@@ -7225,7 +7250,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // Keep callable parameters on the trait dispatch path so custom
         // terminals receive the callback unchanged.
-        let direct_opaque = if (matches!(name, "all" | "any" | "find" | "find_map" | "rfind" | "try_fold")
+        let direct_opaque = if name == "try_fold"
+            && self.iterator_method(e, "try_fold")
+            && self.expr_local(recv).is_some()
+            && crate::types::is_std_iter_fuse(self.tcx, self.check.expr_ty(recv))
+            && let ty::Adt(_, types) = self.check.expr_ty(recv).kind()
+            && let ty::Param(param) = types.type_at(0).kind()
+            && let [_, callback] = args
+            && matches!(callback.kind, E::Closure(_))
+        {
+            let owner = self.tcx.lang_items().iterator_trait().ok_or("iterator trait")?;
+            let method = self.check.type_dependent_def_id(e.hir_id).ok_or("try_fold")?;
+            let next = self.tcx.lang_items().get(crate::LangItem::IteratorNext).ok_or("next")?;
+            self.require_default_fuse(types.type_at(0))?;
+            self.default_reductions.insert((method, param.index));
+            self.propagated_refs.borrow_mut().push(ty::TraitRef::new(self.tcx, owner, [types.type_at(0)]));
+            let witness = self.iterator_next_witness(owner, next);
+            let place = self.direct_value(recv)?;
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            let element = recv_item(self.tcx, env, types.type_at(0)).ok_or("Fuse item")?;
+            let result = format!("Option<{}>", self.ty(element)?);
+            let inner = self.unique_local(format!("baFuseInner{n}"));
+            let poll = format!("{witness}.next(mut {{value}})");
+            Ok(Some(self.fuse_poll(&place, &result, n, &inner, &poll)))
+        } else if (matches!(name, "all" | "any" | "find" | "find_map" | "rfind" | "try_fold")
             || self.owned_fold_field(e))
             && let Some(id) = self.check.type_dependent_def_id(e.hir_id)
             && (!self.iterator_cursor_place(id, recv)
@@ -7370,7 +7418,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 _ => false,
             };
-            if (!self.plain_copy_data(acc_ty) || borrowed_acc) && !borrowed_snapshot {
+            let owned_result = result_output && matches!(acc_ty.kind(), ty::Param(_))
+                && crate::types::is_std_iter_fuse(self.tcx, self.check.expr_ty(recv))
+                && opaque_loop.is_some();
+            if (!self.plain_copy_data(acc_ty) || borrowed_acc) && !borrowed_snapshot && !owned_result {
                 return Err("try_fold accumulator".into());
             }
             let mut uses_try = false;
@@ -7454,8 +7505,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             stop.push(format!("{failed} = true"));
             stop.push("break".into());
+            let transfer = if owned_result { "move " } else { "" };
             steps.push(format!(
-                "match {step} {{ .{success} => {acc} = {value}, .{residual} => {} }}",
+                "match {transfer}{step} {{ .{success} => {acc} = {value}, .{residual} => {} }}",
                 block(&stop)
             ));
             let initial = self.expr(init)?;
@@ -8895,6 +8947,57 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         !scan.bad
     }
 
+    fn mutable_zip_leaf_place(&self, expr: &Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+        if self.direct_mutable_array_chunks_parts(expr).is_some() {
+            return None;
+        }
+        let E::MethodCall(_, place, [], _) = expr.kind else {
+            return None;
+        };
+        let id = self.check.type_dependent_def_id(expr.hir_id)?;
+        if !self.inherent_slice_method(id, &["iter_mut"]) {
+            return None;
+        }
+        let ty = self.check.expr_ty(place).peel_refs();
+        (ty.is_array()
+            || ty.is_slice()
+            || ty
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did())))
+        .then_some(place)
+    }
+
+    // Flatten a left-associative zip tree while keeping leaf order. Exactly
+    // one leaf may be a mutable slice/array iterator; the other leaves are
+    // validated later as indexed or positional sources.
+    fn nested_zip_leaves(
+        &self,
+        source: &'tcx Expr<'tcx>,
+        pat: &'tcx Pat<'tcx>,
+        leaves: &mut Vec<(bool, &'tcx Expr<'tcx>, &'tcx Pat<'tcx>, Option<hir::HirId>)>,
+    ) -> bool {
+        if let E::MethodCall(_, left, [right], _) = source.kind
+            && self.iterator_method(source, "zip")
+            && let PatKind::Tuple([first, second], dots) = pat.kind
+            && dots.as_opt_usize().is_none()
+        {
+            return self.nested_zip_leaves(left, first, leaves)
+                && self.nested_zip_leaves(right, second, leaves);
+        }
+        let mut expr = source;
+        let mut lazy_key = None;
+        if let E::Path(ref path) = source.kind
+            && let Res::Local(key) = self.check.qpath_res(path, source.hir_id)
+            && let Some(&init) = self.lazy_iterators.get(&key)
+        {
+            expr = init;
+            lazy_key = Some(key);
+        }
+        let mutable = self.mutable_zip_leaf_place(expr).is_some();
+        leaves.push((mutable, source, pat, lazy_key));
+        true
+    }
+
     // Flatten a left-associative zip tree whose leaves are fixed-size chunk
     // iterators. Exactly one leaf may be mutable; the others are shared. The
     // constructors are effect-free once their owners are proven stable, so the
@@ -9210,7 +9313,8 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && self.tcx.crate_name(id.krate).as_str() == "core"
         {
             let mut range_setup = Vec::new();
-            if let Some((base_place, start, end)) =
+            if !self.place_root(receiver).is_some_and(|root| self.mutable_array_views.contains_key(&root))
+                && let Some((base_place, start, end)) =
                 self.subslice_dest(receiver, &mut range_setup)?
             {
                 setup.extend(range_setup);
@@ -9265,7 +9369,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && self.tcx.item_name(id).as_str() == "iter_mut"
             && self.tcx.crate_name(id.krate).as_str() == "core"
         {
-            let array_view = self.mutable_array_view(receiver);
+            let array_view = self.mutable_array_view(receiver, &mut setup)?;
             let tail_view = self.mutable_tail_view(receiver);
             if array_view.is_some() || tail_view.is_some() {
                 let view = array_view.clone().or(tail_view.clone()).unwrap();
@@ -9274,17 +9378,8 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 let at = self.unique_local(format!("baMutViewAt{suffix}"));
                 let current = self.unique_local(format!("baMutViewIndex{suffix}"));
                 let width = view.width;
-                if array_view.is_some() {
-                    setup.push(format!(
-                        "let {total}: u64 = {}.len() / {width}",
-                        view.source
-                    ));
-                } else {
-                    setup.push(format!(
-                        "let {total}: u64 = {}.len() - ({}.len() / {width}) * {width}",
-                        view.source, view.source
-                    ));
-                }
+                let length = view.length(tail_view.is_some());
+                setup.push(format!("let {total}: u64 = {length}"));
                 setup.push(format!("let {at}: u64 = 0"));
                 steps.push(format!("let {current}: u64 = {at}"));
                 steps.push(format!("{at} = {at} + 1"));
@@ -9319,14 +9414,12 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                             source: view.source,
                             width,
                             at: current.clone(),
-                            offset: None,
+                            offset: view.offset,
                         },
                     );
                 } else if let Some(view) = tail_view {
-                    let access = format!(
-                        "{}[({}.len() / {width}) * {width} + {current}]",
-                        view.source, view.source
-                    );
+                    let start = view.offset.as_deref().unwrap_or("0u64");
+                    let access = format!("{}[{start} + ({} - {total}) + {current}]", view.source, view.len);
                     old_binding = Some(self.bindings.insert(key, access));
                 }
                 let lowered = self.labeled(head.hir_id, false, |this| this.expr(some.body));
@@ -9692,18 +9785,21 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             let next = self.unique_local(format!("baChunksMutNext{suffix}"));
             let at = self.unique_local(format!("baChunksMutAt{suffix}"));
             let array_ty = self.ty(*item)?;
-            let mut place_lines = Vec::new();
-            let Some(place) = self.exclusive_place(base, &mut place_lines)? else {
-                return Err("as_chunks_mut receiver".into());
+            let (source, length, offset) = if let Some(key) = self.expr_local(base)
+                && self.mutable_range_aliases.contains_key(&key)
+            {
+                self.mutable_array_chunk_owner(base)?.ok_or("as_chunks_mut receiver")?
+            } else {
+                let place = self.exclusive_place(base, &mut setup)?.ok_or("as_chunks_mut receiver")?;
+                let len = format!("{place}.len()");
+                (place, len, None)
             };
-            setup.extend(place_lines);
-            let elements: Vec<String> = (0..count)
-                .map(|i| format!("{place}[{at} * {count} + {i}]"))
+            let chunk = MutableArrayChunk { source, width: count as u64, at: at.clone(), offset };
+            let elements: Vec<String> = (0..chunk.width).map(|i| chunk.lane(i)).collect();
+            let stores: Vec<String> = (0..chunk.width)
+                .map(|i| format!("{} = {binder}[{i}]", chunk.lane(i)))
                 .collect();
-            let stores: Vec<String> = (0..count)
-                .map(|i| format!("{place}[{at} * {count} + {i}] = {binder}[{i}]"))
-                .collect();
-            setup.push(format!("let {total}: u64 = {place}.len() / {count}"));
+            setup.push(format!("let {total}: u64 = {length} / {count}"));
             setup.push(format!("let {next}: u64 = 0"));
             steps.push(format!("let {at}: u64 = {next}"));
             steps.push(format!("{next} = {next} + 1"));
@@ -9916,6 +10012,94 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             let len = length.ok_or("empty zip")?;
             steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
             setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
+            return Ok(block(&setup));
+        }
+        let mut zip_leaves = Vec::new();
+        if self.nested_zip_leaves(zip_source, field.pat, &mut zip_leaves)
+            && zip_leaves.len() > 2
+            && zip_leaves.iter().filter(|(mutable, _, _, _)| *mutable).count() == 1
+        {
+            let mut length: Option<String> = None;
+            for (mutable, leaf_source, leaf_pat, lazy_key) in zip_leaves {
+                if mutable {
+                    let mut leaf_expr = leaf_source;
+                    if let Some(lazy_key) = lazy_key
+                        && let Some(&init) = self.lazy_iterators.get(&lazy_key)
+                    {
+                        leaf_expr = init;
+                        self.lazy_iterators.remove(&lazy_key);
+                    }
+                    let Some(place_expr) = self.mutable_zip_leaf_place(leaf_expr) else {
+                        return Err("zip mutable place".into());
+                    };
+                    let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = leaf_pat.kind
+                    else {
+                        return Err("mutable zip binding".into());
+                    };
+                    if !matches!(
+                        self.check.instantiate(self.check.node_type(leaf_pat.hir_id)).kind(),
+                        ty::Ref(_, _, hir::Mutability::Mut)
+                    ) {
+                        return Err("mutable zip binding".into());
+                    }
+                    let mut place_setup = Vec::new();
+                    let Some((access, len)) =
+                        self.mutable_iteration_place(place_expr, &mut place_setup, &binder)?
+                    else {
+                        return Err("mutable zip place".into());
+                    };
+                    setup.extend(place_setup);
+                    self.bindings.insert(key, access);
+                    length = Some(match length {
+                        Some(previous) => {
+                            self.zip_length(leaf_source, &previous, &len, None, &mut setup)?
+                        }
+                        None => len,
+                    });
+                } else {
+                    let mut leaf_steps = Vec::new();
+                    let mut leaf_item = item.clone();
+                    let (leaf_base, indexable) = self.pipeline_mode(
+                        leaf_source,
+                        true,
+                        &mut setup,
+                        &mut leaf_steps,
+                        &mut leaf_item,
+                        true,
+                    )?;
+                    let positional = self.active_positional(&leaf_base, &mut leaf_steps);
+                    if !(indexable || positional.is_some())
+                        || (!leaf_steps.is_empty() && positional.is_none())
+                    {
+                        return Err("zip iterable".into());
+                    }
+                    steps.extend(leaf_steps);
+                    let leaf_value = if positional.is_some() {
+                        leaf_item.clone()
+                    } else {
+                        format!("{leaf_base}[{binder}]")
+                    };
+                    self.bind_pattern(leaf_pat, &leaf_value, &mut steps)?;
+                    let leaf_len = positional
+                        .map(|positional| positional.len.to_string())
+                        .unwrap_or_else(|| format!("{leaf_base}.len()"));
+                    length = Some(match length {
+                        Some(previous) => {
+                            self.zip_length(leaf_source, &previous, &leaf_len, None, &mut setup)?
+                        }
+                        None => leaf_len,
+                    });
+                }
+            }
+            let Some(length) = length else {
+                return Err("empty zip".into());
+            };
+            if let Some(limit) = zip_take {
+                let limit_value = self.expr(limit)?;
+                setup.push(format!("if {limit_value} < {length} {{ {length} = {limit_value} }}"));
+            }
+            steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
+            setup.push(format!("for {binder} in 0..{length} {}", block(&steps)));
             return Ok(block(&setup));
         }
         let mut fixed_mutable = None;
@@ -10163,6 +10347,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         source: source_place.clone(),
                         width: width_name.clone(),
                         at: binder.clone(),
+                        window: None,
                     },
                 );
                 self.bind_pattern(other_pat, &other_value, &mut steps)?;

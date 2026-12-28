@@ -3628,6 +3628,55 @@ impl<'tcx> Function<'tcx> {
             && mutable_compatible
     }
 
+    // Unresolved associated types are named after the parameter and
+    // associated item. Two distinct Rust projections must never use one
+    // Blood type parameter just because their rendered names coincide.
+    fn check_projection_names(
+        tcx: TyCtxt<'tcx>,
+        id: DefId,
+        sig: ty::FnSig<'tcx>,
+    ) -> Result<(), String> {
+        let mut sources = HashMap::new();
+        let mut check = |ty: Ty<'tcx>| -> Result<(), String> {
+            for inner in ty.walk().filter_map(|arg| arg.as_type()) {
+                if let ty::Alias(_, alias) = *inner.kind()
+                    && let ty::AliasTyKind::Projection { def_id } = alias.kind
+                    && !tcx.is_impl_trait_in_trait(def_id)
+                    && let ty::Param(param) = alias.args.type_at(0).kind()
+                {
+                    let owner = projection_owner_name(param.name, param.index);
+                    let name = projection_name(tcx, owner, def_id);
+                    // rustc may wrap one associated type in different
+                    // alias forms before and after normalization.
+                    let source = (def_id, alias.args);
+                    if let Some(previous) = sources.insert(name, source)
+                        && previous != source
+                    {
+                        return Err("homonymous distinct projections".into());
+                    }
+                }
+            }
+            Ok(())
+        };
+        for ty in sig.inputs_and_output {
+            check(ty)?;
+        }
+        for clause in tcx.param_env(id).caller_bounds() {
+            if let Some(bound) = clause.as_trait_clause() {
+                for ty in bound.skip_binder().trait_ref.args.types() {
+                    check(ty)?;
+                }
+            } else if let Some(bound) = clause.as_projection_clause() {
+                let bound = bound.skip_binder();
+                check(bound.projection_term.self_ty())?;
+                if let Some(term) = bound.term.as_type() {
+                    check(term)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn signature(
         &mut self,
         types: &Types<'tcx>,
@@ -3643,6 +3692,9 @@ impl<'tcx> Function<'tcx> {
             Some(ty::TypingEnv::post_analysis(tcx, id))
         });
         let mut sig = normalized_signature(tcx, key)?;
+        if key.args.is_none() && tcx.generics_of(id).count() > 0 {
+            Self::check_projection_names(tcx, id, sig)?;
+        }
         if crate::types::contains_opaque_trait_return(tcx, sig.output()) {
             return Err("opaque trait method return".into());
         }
@@ -6288,6 +6340,11 @@ impl<'tcx> Program<'tcx> {
                                                 && tcx.lang_items().iterator_trait().is_some_and(|tr| {
                                                     !self.concrete_local_witness_supported(tr, actual)
                                                 }))
+                                    } else if tcx.is_lang_item(owner, crate::LangItem::FusedIterator) {
+                                        // Fuse uses the default exhaustion behavior
+                                        // only when the inner type lacks the marker.
+                                        actual.has_non_region_param()
+                                            || Function::implied_trait(tcx, id.id, owner, actual)
                                     } else if tcx.lang_items().iterator_trait() == Some(owner) {
                                         let env = ty::TypingEnv::post_analysis(tcx, id.id);
                                         crate::lower::iterator_try_fold_overridden(
@@ -7211,12 +7268,10 @@ fn synthesized_blanket_into_iterators<'tcx>(
     into_iterator: DefId,
     operations: &BTreeMap<String, Operation<'tcx>>,
 ) -> Vec<String> {
-    if operations.len() != 2
-        || !operations.values().any(|operation| {
-            tcx.trait_of_assoc(operation.method) == Some(into_iterator)
-                && tcx.item_name(operation.method).as_str() == "into_iter"
-        })
-        || !operations.values().any(|operation| operation.name == "into_iter_next")
+    if !operations.values().any(|operation| {
+        tcx.trait_of_assoc(operation.method) == Some(into_iterator)
+            && tcx.item_name(operation.method).as_str() == "into_iter"
+    }) || !operations.values().any(|operation| operation.name == "into_iter_next")
     {
         return Vec::new();
     }
@@ -7239,6 +7294,13 @@ fn synthesized_blanket_into_iterators<'tcx>(
     else {
         return Vec::new();
     };
+    let requires_fold = operations.values().any(|op| {
+        tcx.trait_of_assoc(op.method) == Some(iterator_trait)
+            && tcx.item_name(op.method).as_str() == "fold"
+    });
+    if operations.len() != 2 && !requires_fold {
+        return Vec::new();
+    }
     let mut rows = Vec::new();
     for imp in tcx.all_impls(iterator_trait) {
         if !imp.is_local() {
@@ -7248,6 +7310,11 @@ fn synthesized_blanket_into_iterators<'tcx>(
         if implementor_ty.has_non_region_param()
             || !matches!(implementor_ty.kind(), ty::Adt(def, _) if def.did().is_local())
         {
+            continue;
+        }
+        // Consuming an erased mutable loan would reduce a copy of the
+        // referent, losing the cursor updates visible to its owner.
+        if requires_fold && crate::types::loan_wrapper_inner(tcx, implementor_ty).is_some() {
             continue;
         }
         let Ok(implementor) = program.types.blood(implementor_ty) else {
@@ -7290,16 +7357,16 @@ fn synthesized_blanket_into_iterators<'tcx>(
         {
             continue;
         }
-        rows.push((implementor, item, function.name.clone()));
+        rows.push((implementor, item, function.name.clone(), imp));
     }
     let mut counts = HashMap::<String, usize>::new();
-    for (implementor, _, _) in &rows {
+    for (implementor, _, _, _) in &rows {
         *counts.entry(implementor.clone()).or_default() += 1;
     }
-    rows.retain(|(implementor, _, _)| counts[implementor] == 1);
-    rows.sort();
+    rows.retain(|(implementor, _, _, _)| counts[implementor] == 1);
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
     let mut definitions = Vec::new();
-    for (implementor, item, next_name) in rows {
+    for (implementor, item, next_name, imp) in rows {
         let replacements = [
             ("Self".into(), implementor.clone()),
             ("Self_Item".into(), item.clone()),
@@ -7308,6 +7375,28 @@ fn synthesized_blanket_into_iterators<'tcx>(
         let mut methods = Vec::new();
         let mut supported = true;
         for operation in operations.values() {
+            if tcx.trait_of_assoc(operation.method) == Some(iterator_trait)
+                && tcx.item_name(operation.method).as_str() == "fold"
+            {
+                // The blanket impl has IntoIter = Self. Use the same
+                // checked default fold as a direct Iterator witness.
+                let reduction = Operation { owner: iterator_trait, ..operation.clone() };
+                let Some(method) = synthesized_iterator_reduction(
+                    tcx,
+                    program,
+                    &reduction,
+                    imp,
+                    &implementor,
+                    &[item_assoc],
+                    std::slice::from_ref(&item),
+                    &[("Self_IntoIter".into(), implementor.clone())],
+                ) else {
+                    supported = false;
+                    break;
+                };
+                methods.push(method);
+                continue;
+            }
             let Some(inputs) = operation_input_parts(&operation.declaration) else {
                 supported = false;
                 break;
@@ -9314,7 +9403,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             else {
                 continue;
             };
-            if !actual.has_non_region_param() {
+            if !actual.has_non_region_param()
+                || (tcx.is_lang_item(owner, crate::LangItem::FusedIterator)
+                    && !matches!(actual.kind(), ty::Param(_)))
+            {
                 transitive_witnesses
                     .entry(*caller)
                     .or_default()
