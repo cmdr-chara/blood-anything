@@ -155,6 +155,7 @@ pub struct Function<'tcx> {
     pub(crate) group_fold: Option<group_fold::GroupFold>,
     pub reference_field: Option<String>,
     pub reference_receivers: HashSet<hir::HirId>,
+    pub boxed_receiver: Option<hir::HirId>,
     // A direct constructor can return one fully represented variant even
     // when other variants have opaque owners. This is an output-only ABI.
     pub output_constructor: Option<hir::HirId>,
@@ -4484,6 +4485,13 @@ impl<'tcx> Function<'tcx> {
                     continue;
                 }
                 _ => match types.input_type(body, index, ty, view_tail) {
+                    Err(_) if index == 0 && key.is_original()
+                        && let Some((mapped, site)) = virtual_input::boxed_receiver(types, body, sig) =>
+                    {
+                        self.boxed_receiver = Some(site);
+                        self.erased_borrows = true;
+                        mapped
+                    }
                     Err(_) if let Some((mapped, sites)) =
                         reference_field::input(types, body, param, ty) =>
                     {
@@ -8699,7 +8707,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             continue;
         }
         let mut lowered = program.body(id);
-        let trait_risk = lowered.0.is_ok()
+        // The boxed forwarder only lends its type parameter to the
+        // operation. Even a method named "add" need not copy that receiver.
+        let trait_risk = program.functions[&id].boxed_receiver.is_none()
+            && lowered.0.is_ok()
             && lowered.1.operations.iter().any(|operation| {
                 operation.concrete_witness
                     || primitive_operation(

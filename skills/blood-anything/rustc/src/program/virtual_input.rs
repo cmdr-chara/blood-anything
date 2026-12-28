@@ -6,6 +6,64 @@ use hir::ExprKind as E;
 use hir::intravisit::{self, Visitor};
 use rustc_middle::ty::adjustment::{Adjust, Adjustment, DerefAdjustKind, PointerCoercion};
 
+// A borrowed Box can lend its payload directly to one trait method. The
+// owner stays with the caller. No other use may observe or replace the box.
+pub(super) fn boxed_receiver<'tcx>(
+    types: &Types<'tcx>,
+    body: &'tcx hir::Body<'tcx>,
+    sig: ty::FnSig<'tcx>,
+) -> Option<(String, hir::HirId)> {
+    let ty::Ref(_, owner, _) = *sig.inputs().first()?.kind() else {
+        return None;
+    };
+    let ty::Adt(def, args) = *owner.kind() else {
+        return None;
+    };
+    if !def.is_box() || !types.global_allocator(args) {
+        return None;
+    }
+    let inner = args.type_at(0);
+    if !matches!(inner.kind(), ty::Param(_))
+        || sig.inputs()[1..].iter().any(|ty| ty.has_non_region_param())
+        || sig.output().has_non_region_param()
+        || sig.output().walk().any(|arg| arg.as_region().is_some()
+            || arg.as_type().is_some_and(|ty| ty.is_ref() || ty.is_raw_ptr()))
+    {
+        return None;
+    }
+    let PatKind::Binding(hir::BindingMode::NONE, root, _, None) = body.params[0].pat.kind else {
+        return None;
+    };
+    let call = direct_tail(body.value)?;
+    let E::MethodCall(_, receiver, arguments, _) = call.kind else {
+        return None;
+    };
+    let E::Unary(hir::UnOp::Deref, boxed) = receiver.kind else {
+        return None;
+    };
+    let E::Unary(hir::UnOp::Deref, base) = boxed.kind else {
+        return None;
+    };
+    let check = types.tcx.typeck_body(body.id());
+    let method = check.type_dependent_def_id(call.hir_id)?;
+    types.tcx.trait_of_assoc(method)?;
+    if arguments.len() != body.params.len() - 1
+        || !arguments.iter().zip(&body.params[1..]).all(|(arg, param)| {
+            matches!(param.pat.kind, PatKind::Binding(hir::BindingMode::NONE, id, _, None)
+                if loan_path_local(check, arg) == Some(id))
+        })
+        || loan_path_local(check, base) != Some(root)
+        || !only_borrow_uses(body, root, &HashSet::from([base.hir_id]))
+        || check.expr_ty(boxed) != owner
+        || check.expr_ty(receiver) != inner
+        || !matches!(check.expr_adjustments(receiver), [a] if matches!(a.kind, Adjust::Borrow(_))
+            && matches!(a.target.kind(), ty::Ref(_, ty, _) if *ty == inner))
+    {
+        return None;
+    }
+    Some((types.blood(inner).ok()?, receiver.hir_id))
+}
+
 pub(crate) fn builtin_reborrow(adjustments: &[Adjustment<'_>]) -> bool {
     adjustments.iter().all(|a| {
         matches!(a.kind, Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_))

@@ -2088,12 +2088,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(Key::original(target));
         }
         if self.program.functions.get(&Key::original(target))
-            .is_some_and(|f| f.entry_fold.is_some() || f.group_fold.is_some())
+            .is_some_and(|f| f.entry_fold.is_some() || f.group_fold.is_some() || f.boxed_receiver.is_some())
         {
-            // This ABI represents only the remaining items of a Vec cursor.
-            // Re-prove the iterator, key and builder on the concrete instance.
+            // The abstract view omits the Box owner or the consumed prefix
+            // of a Vec cursor. Re-prove dispatch and layout at the call site.
             if args.has_non_region_param() || args.has_escaping_bound_vars() {
-                return Err("unproven entry fold substitution".into());
+                return Err("unproven view substitution".into());
             }
             return Ok(Key {
                 id: target,

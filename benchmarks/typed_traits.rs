@@ -215,14 +215,22 @@ impl ColorMap for TestMap {
 }
 
 #[derive(Clone, Copy)]
-struct TestDecoder;
+struct TestDecoder {
+    reads: u8,
+}
 
 impl ImageDecoder for TestDecoder {
     fn prepare_image(&mut self) -> ImageResult<DecoderPreparedImage> {
         Ok(DecoderPreparedImage::new(4, 3, ColorType::L8))
     }
 
-    fn read_image(&mut self, _buf: &mut [u8]) -> ImageResult<DecodedImageAttributes> {
+    fn read_image(&mut self, buf: &mut [u8]) -> ImageResult<DecodedImageAttributes> {
+        self.reads += 1;
+        buf[0] = self.reads;
+        if buf[1] == 255 {
+            return Err(ImageError::Limits(image::error::LimitErrorKind::DimensionError.into()));
+        }
+        buf[11] = self.reads;
         Ok(DecodedImageAttributes::default())
     }
 }
@@ -1054,7 +1062,7 @@ pub fn image_trait_defaults() {
     }
     println!("}}");
 
-    println!("@derive(Copy)\npub struct TestDecoder {{  }}");
+    println!("@derive(Copy)\npub struct TestDecoder {{ reads: u8 }}");
     println!(
         "fn test_prepare_image(mut this: TestDecoder) -> std.Result<DecoderPreparedImage, ImageError> {{"
     );
@@ -1062,13 +1070,49 @@ pub fn image_trait_defaults() {
         "    std.Result<DecoderPreparedImage, ImageError>.Ok(DecoderPreparedImage {{ layout: ImageLayout {{ color: ColorType.L8, width: 4, height: 3 }} }})"
     );
     println!("}}");
-    println!("impl BaTrait_io_decoder_ImageDecoder for TestDecoder {{");
-    println!(
-        "    fn prepare_image(mut arg0: Self) -> std.Result<DecoderPreparedImage, ImageError> {{ test_prepare_image(mut arg0) }}\n}}"
-    );
+    println!("{}", r#"impl BaTrait_io_decoder_ImageDecoder for TestDecoder {
+    fn prepare_image(mut arg0: Self) -> std.Result<DecoderPreparedImage, ImageError> { test_prepare_image(mut arg0) }
+    fn format_attributes(d: Self) -> FormatAttributes { format_attributes<Self>(d) }
+    fn animation_attributes(mut d: Self) -> Option<DecodedAnimationAttributes> { animation_attributes<Self>(mut d) }
+    fn more_images(d: Self) -> SequenceControl { more_images<Self>(d) }
+    fn read_image(mut d: Self, mut buf: [u8]) -> std.Result<DecodedImageAttributes, ImageError> {
+        d.reads += 1u8
+        buf[0] = d.reads
+        if buf[1] == 255u8 {
+            return std.Result<DecodedImageAttributes, ImageError>.Err(ImageError.Limits {
+                field0: LimitError { kind: LimitErrorKind.DimensionError }
+            })
+        }
+        buf[11] = d.reads
+        std.Result<DecodedImageAttributes, ImageError>.Ok(DecodedImageAttributes {
+            x: 0, y: 0, delay: .None, orientation: .None, original_color_type: .None
+        })
+    }
+    fn set_limits(mut d: Self, move limits: Limits) -> std.Result<(), ImageError> {
+        match (try set_limits<Self>(mut d, move limits)) {
+            .Ok(_) => std.Result<(), ImageError>.Ok(()),
+            .Err(e) => std.Result<(), ImageError>.Err(e.value)
+        }
+    }
+    fn finish(mut d: Self) -> std.Result<(), ImageError> {
+        std.Result<(), ImageError>.Ok(())
+    }
+    fn icc_profile(mut d: Self) -> std.Result<Option<Vec<u8>>, ImageError> {
+        std.Result<Option<Vec<u8>>, ImageError>.Ok(.None)
+    }
+    fn exif_metadata(mut d: Self) -> std.Result<Option<Vec<u8>>, ImageError> {
+        std.Result<Option<Vec<u8>>, ImageError>.Ok(.None)
+    }
+    fn xmp_metadata(mut d: Self) -> std.Result<Option<Vec<u8>>, ImageError> {
+        std.Result<Option<Vec<u8>>, ImageError>.Ok(.None)
+    }
+    fn iptc_metadata(mut d: Self) -> std.Result<Option<Vec<u8>>, ImageError> {
+        std.Result<Option<Vec<u8>>, ImageError>.Ok(.None)
+    }
+}"#);
     println!("test \"decoder default methods\" {{");
-    println!("    let d = TestDecoder {{  }}");
-    let mut decoder = TestDecoder;
+    println!("    let d = TestDecoder {{ reads: 0 }}");
+    let mut decoder = TestDecoder { reads: 0 };
     for name in [
         "icc_profile",
         "exif_metadata",
@@ -1108,6 +1152,61 @@ pub fn image_trait_defaults() {
             expected, !expected
         );
     }
+    println!("}}");
+
+    let mut boxed = Box::new(TestDecoder { reads: 0 });
+    let prefix = "std__boxed__Box_T__";
+    let size = ImageDecoder::prepare_image(&mut boxed).unwrap().total_bytes();
+    println!("test \"boxed decoder delegation\" {{");
+    println!("    let d = TestDecoder {{ reads: 0 }}");
+    println!("    let prepared = {prefix}prepare_image<TestDecoder>(mut d)?");
+    println!("    assert io__DecoderPreparedImage_total_bytes(prepared) == {size}u64");
+    let attrs = ImageDecoder::format_attributes(&boxed);
+    println!("    let attrs = {prefix}format_attributes<TestDecoder>(d)");
+    println!("    assert attrs.supports_animation == {}", attrs.supports_animation);
+    println!("    assert attrs.supports_sequence == {}", attrs.supports_sequence);
+    for (field, hint) in [
+        ("icc", attrs.icc), ("exif", attrs.exif), ("iptc", attrs.iptc), ("xmp", attrs.xmp),
+    ] {
+        println!("    assert attrs.{field} is .{hint:?}");
+    }
+    for (name, result) in [
+        ("icc_profile", ImageDecoder::icc_profile(&mut boxed)),
+        ("exif_metadata", ImageDecoder::exif_metadata(&mut boxed)),
+        ("xmp_metadata", ImageDecoder::xmp_metadata(&mut boxed)),
+        ("iptc_metadata", ImageDecoder::iptc_metadata(&mut boxed)),
+    ] {
+        println!("    let {name}_value = {prefix}{name}<TestDecoder>(mut d)?");
+        println!("    assert {name}_value.is_none() == {}", result.unwrap().is_none());
+    }
+    println!("    assert ({prefix}more_images<TestDecoder>(d) is .MaybeMore) == {}",
+        matches!(ImageDecoder::more_images(&boxed), SequenceControl::MaybeMore));
+    println!("    assert {prefix}animation_attributes<TestDecoder>(mut d).is_none() == {}",
+        ImageDecoder::animation_attributes(&mut boxed).is_none());
+    for width in [3, 4] {
+        let mut limits = image::Limits::no_limits();
+        limits.max_image_width = Some(width);
+        let expected = ImageDecoder::set_limits(&mut boxed, limits).is_ok();
+        println!("    let cap{width} = Limits {{ max_image_width: .Some({width}), max_image_height: .None, max_alloc: .None }}");
+        println!("    assert match (try {prefix}set_limits<TestDecoder>(mut d, move cap{width})) {{ .Ok(_) => {expected}, .Err(_) => {} }}", !expected);
+    }
+    for (case, marker) in [7, 255, 0].into_iter().enumerate() {
+        let mut buf = [marker; 12];
+        println!("    let bytes{case}: Vec<u8> = {buf:?}");
+        let outcome = ImageDecoder::read_image(&mut boxed, &mut buf);
+        println!("    let result{case} = try {prefix}read_image<TestDecoder>(mut d, mut bytes{case})");
+        match outcome {
+            Ok(attrs) => println!("    assert match result{case} {{ .Ok(a) => a.x == {} && a.y == {}, .Err(_) => false }}", attrs.x, attrs.y),
+            Err(ImageError::Limits(e)) if matches!(e.kind(), image::error::LimitErrorKind::DimensionError) => {
+                println!("    assert match result{case} {{ .Err(e) => match e.value {{ .Limits {{ field0 }} => field0.kind is .DimensionError, _ => false }}, _ => false }}");
+            }
+            other => panic!("unexpected decoder result {other:?}"),
+        }
+        println!("    assert bytes{case} == {buf:?}");
+        println!("    assert d.reads == {}u8", boxed.reads);
+    }
+    ImageDecoder::finish(&mut boxed).unwrap();
+    println!("    {prefix}finish<TestDecoder>(mut d)?");
     println!("}}");
 
     println!("@derive(Copy)\npub struct TestEncoder {{  }}");

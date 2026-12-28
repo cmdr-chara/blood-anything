@@ -222,6 +222,16 @@ pub struct WriterProbe {{ bytes: Vec<u8>, failed: bool }}
 pub struct DefaultDecoderProbe {{ marker: u8 }}
 
 impl BaTrait_io_decoder_ImageDecoder for DefaultDecoderProbe {{
+    fn format_attributes(d: Self) -> FormatAttributes {{ assert false }}
+    fn animation_attributes(mut d: Self) -> Option<DecodedAnimationAttributes> {{ assert false }}
+    fn more_images(d: Self) -> SequenceControl {{ assert false }}
+    fn read_image(mut d: Self, mut buf: [u8]) -> std.Result<DecodedImageAttributes, ImageError> {{ assert false }}
+    fn set_limits(mut d: Self, move limits: Limits) -> std.Result<(), ImageError> {{ assert false }}
+    fn finish(mut d: Self) -> std.Result<(), ImageError> {{ assert false }}
+    fn icc_profile(mut d: Self) -> std.Result<Option<Vec<u8>>, ImageError> {{ assert false }}
+    fn exif_metadata(mut d: Self) -> std.Result<Option<Vec<u8>>, ImageError> {{ assert false }}
+    fn xmp_metadata(mut d: Self) -> std.Result<Option<Vec<u8>>, ImageError> {{ assert false }}
+    fn iptc_metadata(mut d: Self) -> std.Result<Option<Vec<u8>>, ImageError> {{ assert false }}
     fn prepare_image(mut arg0: DefaultDecoderProbe) -> std.Result<DecoderPreparedImage, ImageError> {{
         std.Result<DecoderPreparedImage, ImageError>.Err(ImageError.Limits {{ field0: LimitError {{ kind: LimitErrorKind.DimensionError }} }})
     }}

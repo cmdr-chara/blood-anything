@@ -85,6 +85,84 @@ test "reference field reborrows the same storage" {
 
 @unittest.skipUnless(shutil.which("blood") and shutil.which("rustup"), "requires Blood and rustup")
 class ReferenceFields(unittest.TestCase):
+    def test_boxed_trait_forwarding_preserves_mutation_on_error(self):
+        source = r"""
+pub trait Feed {
+    fn total(&self) -> u32 { 98 }
+    fn add(&mut self, x: u32) -> Result<u32, u32>;
+    fn read(&self) -> &u32;
+}
+impl<T: Feed + ?Sized> Feed for Box<T> {
+    fn total(&self) -> u32 { (**self).total() }
+    fn add(&mut self, x: u32) -> Result<u32, u32> { (**self).add(x) }
+    fn read(&self) -> &u32 { (**self).read() }
+}
+pub struct Meter { pub n: u32 }
+impl Feed for Meter {
+    fn total(&self) -> u32 { self.n }
+    fn add(&mut self, x: u32) -> Result<u32, u32> {
+        self.n += 1;
+        if x > 40 { return Err(self.n); }
+        self.n += x;
+        Ok(self.n)
+    }
+    fn read(&self) -> &u32 { &self.n }
+}
+pub fn step(m: &mut Box<Meter>, x: u32) -> Result<u32, u32> { m.add(x) }
+pub fn relay(m: &mut Box<Meter>, x: u32) -> Result<u32, u32> { step(m, x) }
+pub fn replaced<T: Feed>(m: &mut Box<T>, other: Box<T>) -> u32 {
+    *m = other;
+    (**m).total()
+}
+pub fn captured<T: Feed>(m: &Box<T>) -> u32 { let f = || (**m).total(); f() }
+pub fn alias<T: Feed>(m: &Box<T>) -> u32 { (**m).total() + (**m).total() }
+"""
+        oracle = r"""
+fn main() {
+    let mut meter = Box::new(Meter { n: 5 });
+    for input in [0, 40, 41, u32::MAX, 7] {
+        let result = relay(&mut meter, input);
+        println!("{} {} {} {}", input, result.is_ok(), result.unwrap_or_else(|e| e), meter.total());
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            path = root / "input.rs"
+            path.write_text(source)
+            port = root / "port"
+            subprocess.run([*CLI, path, port], check=True, env=env, stdout=subprocess.DEVNULL)
+            report = json.loads((port / "translation.json").read_text())
+            blocked = {f["name"] for f in report["functions"] if f["todo"]}
+            self.assertEqual(blocked, {"std__boxed__Box_T__read", "replaced", "captured", "alias"})
+            path.write_text(source + oracle)
+            subprocess.run(["rustc", path, "-o", root / "oracle"], check=True)
+            rows = subprocess.check_output([root / "oracle"], text=True).splitlines()
+            self.assertEqual(len(rows), 5)
+            calls = ["std__boxed__Box_T__add<Meter>", "std__boxed__Box_T__add__Meter", "step", "relay"]
+            tests = ["namespace baport"]
+            for call in calls:
+                tests.extend([f'test "boxed {call}" {{', "    let meter = Meter { n: 5 }"])
+                for index, row in enumerate(rows):
+                    x, ok, value, state = row.split()
+                    pattern = ".Ok(v) => v" if ok == "true" else ".Err(e) => e.value"
+                    tests.extend([
+                        f"    let r{index} = try {call}(mut meter, {x}u32)",
+                        f"    assert match r{index} {{ {pattern} == {value}u32, _ => false }}",
+                        f"    assert std__boxed__Box_T__total<Meter>(meter) == {state}u32",
+                    ])
+                tests.append("}")
+            (port / "boxed_test.blood").write_text("\n".join(tests) + "\n")
+            subprocess.run(["blood", "check", "--db", root / "check"], cwd=port, check=True)
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "native"],
+                cwd=port, env=env, text=True, capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("listed=0 picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0",
+                          result.stdout + result.stderr)
+
     def test_deref_field_and_callers(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -3677,7 +3677,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 while let E::Use(inner, _) | E::DropTemps(inner) = function_arg.kind {
                     function_arg = inner;
                 }
-                lowered[index] = Some(if payload.is_none()
+                lowered[index] = Some(if index == 0
+                    && self.program.functions[&self.key].boxed_receiver == Some(arg.hir_id)
+                {
+                    self.program.functions[&self.key].params[0].0.clone()
+                } else if payload.is_none()
                     && !sig.inputs()[index].is_ref()
                     && let Some(value) = self.projected_slice_index(arg, None)?
                 {
@@ -3843,6 +3847,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
             let place = byte_buffer_input
+                || self.program.functions[&self.key].boxed_receiver == Some(peeled.hir_id)
                 || match peeled.kind {
                     E::Path(_) | E::Field(..) => true,
                     // A built-in dereference of a fixed &mut binding (e.g.
