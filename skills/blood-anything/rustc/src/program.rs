@@ -8588,10 +8588,13 @@ fn clone_is_identity<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: usize) -> boo
     if depth > 8 || ty.has_non_region_param() || ty.has_aliases() {
         return false;
     }
-    // Rust primitives and the plain scalar copies clone bitwise through
-    // the same core blanket; treating them here keeps the recursion from
-    // depending on std internals for non-ADT leaves.
-    if ty.is_primitive() || matches!(ty.kind(), ty::Bool | ty::Char) {
+    // Rust primitives and the plain scalar copies clone bitwise;
+    // transparent nonzero wrappers erase to the scalar they wrap, so the
+    // clone is the scalar copy — the layout proof lives in the type module.
+    if ty.is_primitive()
+        || matches!(ty.kind(), ty::Bool | ty::Char)
+        || crate::types::nonzero_primitive(tcx, ty).is_some()
+    {
         return true;
     }
     let Some(clone) = item_row_clone_instance(tcx, ty) else {
@@ -8601,22 +8604,10 @@ fn clone_is_identity<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: usize) -> boo
     let Some(imp) = tcx.impl_of_assoc(selected) else {
         return false;
     };
-    // The core copy-clone blanket — bare parameter self type — means the
-    // clone is bitwise regardless of the implementing crate.
-    let copy_blanket = {
-        let kind = tcx
-            .impl_trait_ref(imp)
-            .instantiate_identity()
-            .skip_normalization()
-            .self_ty()
-            .kind();
-        matches!(kind, ty::Param(_))
-    };
-    if copy_blanket {
-        return true;
-    }
-    // A builtin derive — in any crate, standard library types included —
-    // clones field-wise and reduces to the fields recursively.
+    // A builtin derive clones field-wise and reduces to the fields
+    // recursively. There is no blanket Clone-for-Copy implementation in
+    // the core library: every implementation is per-type code, derived or
+    // manual, so only the derive shape can prove identity here.
     let derived = tcx.get_diagnostic_item(rustc_span::sym::Clone).is_some_and(|tr| {
         builtin_derived_impl(tcx, imp, tr, rustc_span::sym::Clone)
     });
@@ -8645,20 +8636,36 @@ fn item_row_blood_name<'tcx>(
     program: &Program<'tcx>,
     instance: ty::Instance<'tcx>,
 ) -> Option<String> {
+    let tcx = program.types.tcx;
     let selected = instance.def_id();
     if !selected.is_local() {
+        return None;
+    }
+    let effect_free = |f: &&Function| {
+        f.todo.is_none() && f.effects.needs.is_empty() && f.effects.fails.is_empty()
+    };
+    // The exact monomorphized instance rustc selected takes priority: its
+    // arguments are the substitution the body was typechecked with.
+    if let Some((_, f)) = program.functions.iter().find(|(key, f)| {
+        key.id == selected && key.args == Some(instance.args) && effect_free(f)
+    }) {
+        return Some(f.name.clone());
+    }
+    // The plain key only names the body when nothing is generic: no type
+    // parameters of its own on the method and none on the impl carrying
+    // it — otherwise the monomorphized instance above is the only exact
+    // reference.
+    let method_generic = !tcx.generics_of(selected).own_params.is_empty();
+    let impl_generic = tcx
+        .impl_of_assoc(selected)
+        .is_some_and(|imp| tcx.generics_of(imp).count() != 0);
+    if method_generic || impl_generic {
         return None;
     }
     program
         .functions
         .iter()
-        .find(|(key, f)| {
-            key.id == selected
-                && f.todo.is_none()
-                && f.effects.needs.is_empty()
-                && f.effects.fails.is_empty()
-                && (key.args.is_none() || key.args == Some(instance.args))
-        })
+        .find(|(key, f)| key.id == selected && key.args.is_none() && effect_free(f))
         .map(|(_, f)| f.name.clone())
 }
 
