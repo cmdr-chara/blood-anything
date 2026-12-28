@@ -124,6 +124,11 @@ pub enum LoanProjectionKind {
     Indexed(hir::HirId),
     // A map's storage element is a pair. Only its value is the Rust place.
     MapValue(hir::HirId),
+    // A branch of a packed recursive tree chosen by a two-variant enum
+    // parameter. Each variant projects a different children field of the
+    // owner, both sharing the payload type. Extraction opens the rows of
+    // the selected branch; the writeback repacks it conditionally.
+    BranchChoice(Vec<(String, String)>),
 }
 
 impl LoanProjectionKind {
@@ -2722,6 +2727,126 @@ fn loan_path_local<'tcx>(
     }
 }
 
+
+// A mutable projection selecting one of two packed branch fields through a
+// match on a Copy enum parameter: every arm returns `&mut self.<field>` for
+// a distinct field of the owner, both typed exactly as the output payload.
+// Field identity, variant order and arm shapes are proven by rustc DefIds;
+// guards, wildcards, extra uses of the owner or any other shape refuse the
+// loan conservatively.
+fn branch_choice_loan<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    check: &TypeckResults<'tcx>,
+    body: &hir::Body<'tcx>,
+    tail: &hir::Expr<'tcx>,
+    root: hir::HirId,
+    owner: Ty<'tcx>,
+    payload: Ty<'tcx>,
+) -> Option<LoanProjectionKind> {
+    let hir::ExprKind::Match(scrutinee, arms, hir::MatchSource::Normal) = tail.kind else {
+        return None;
+    };
+    if arms.len() != 2 || body.params.len() != 2 {
+        return None;
+    }
+    // The scrutinee is exactly the second parameter, a two-variant enum.
+    let mut scrutinee = scrutinee;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = scrutinee.kind {
+        scrutinee = inner;
+    }
+    let PatKind::Binding(_, side_binding, _, None) = body.params[1].pat.kind else {
+        return None;
+    };
+    if loan_path_local(check, scrutinee) != Some(side_binding) {
+        return None;
+    }
+    let side_ty = check.expr_ty(scrutinee).peel_refs();
+    let ty::Adt(side_def, _) = *side_ty.kind() else {
+        return None;
+    };
+    if !side_def.is_enum() || side_def.variants().len() != 2 {
+        return None;
+    }
+    let ty::Adt(owner_def, _) = *owner.kind() else {
+        return None;
+    };
+    let mut projections = Vec::new();
+    for arm in arms {
+        if arm.guard.is_some() {
+            return None;
+        }
+        // The pattern is exactly one variant constructor of the enum, with
+        // no payload binding use.
+        let variant_ctor = |pat: &hir::Pat<'tcx>| -> Option<DefId> {
+            let path = match pat.kind {
+                PatKind::Expr(pat_expr) => match pat_expr.kind {
+                    hir::PatExprKind::Path(ref path) => path,
+                    _ => return None,
+                },
+                PatKind::TupleStruct(ref path, [], _) | PatKind::Struct(ref path, [], _) => path,
+                _ => return None,
+            };
+            match check.qpath_res(path, pat.hir_id) {
+                Res::Def(DefKind::Ctor(_, _), ctor) => Some(tcx.parent(ctor)),
+                Res::Def(DefKind::Variant, variant) => Some(variant),
+                _ => None,
+            }
+        };
+        let Some(variant) = variant_ctor(arm.pat) else {
+            return None;
+        };
+        if tcx.parent(variant) != side_def.did() {
+            return None;
+        }
+        // The arm body is exactly `&mut self.<field>` on the loan root.
+        let mut arm_body = arm.body;
+        while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = arm_body.kind {
+            arm_body = inner;
+        }
+        let hir::ExprKind::Block(block, None) = arm_body.kind else {
+            return None;
+        };
+        if !block.stmts.is_empty() {
+            return None;
+        }
+        let inner = block.expr?;
+        let hir::ExprKind::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = inner.kind
+        else {
+            return None;
+        };
+        let hir::ExprKind::Field(base, field) = place.kind else {
+            return None;
+        };
+        if loan_path_local(check, base) != Some(root)
+            || !check.expr_adjustments(place).is_empty()
+        {
+            return None;
+        }
+        // The field belongs to the owner type, is a packed branch edge, and
+        // its type is exactly the loan payload.
+        let field_index = check.field_index(place.hir_id);
+        let field_def = owner_def.non_enum_variant().fields[field_index].did;
+        if tcx.parent(field_def) != owner_def.did() {
+            return None;
+        }
+        let field_ty = tcx.type_of(field_def).instantiate_identity().skip_normalization();
+        if field_ty != payload
+            || types
+                .binary_edge(owner, field.name)
+                .is_none()
+        {
+            return None;
+        }
+        projections.push((tcx.item_name(variant).to_string(), crate::program::ident(field)));
+    }
+    // The two arms must select distinct fields and distinct variants.
+    if projections[0] == projections[1] {
+        return None;
+    }
+    Some(LoanProjectionKind::BranchChoice(projections))
+}
+
 fn loan_field_path<'tcx>(
     check: &TypeckResults<'tcx>,
     expr: &hir::Expr<'tcx>,
@@ -3107,6 +3232,13 @@ fn loan_projection<'tcx>(
     }
     let tail = direct_tail(body.value)?;
     if !optional {
+        if let Some(kind) = branch_choice_loan(tcx, types, check, body, tail, root, owner, payload) {
+            return Some(LoanProjection {
+                input: input_index,
+                payload,
+                kind,
+            });
+        }
         if let Some((base, field)) = optional_loan_field(types, check, tail, payload)
             && loan_path_local(check, base) == Some(root)
             && check.expr_ty(base).peel_refs() == owner

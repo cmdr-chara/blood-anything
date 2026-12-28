@@ -349,6 +349,87 @@ impl<'a, T> Iterator for NestCursor<'a, T> {
 """
 
 
+def disjoint_probe(first_impl, second_impl):
+    return (
+        r"""
+pub struct Stack<T> {
+    head: Link<T>,
+}
+
+type Link<T> = Option<Box<Node<T>>>;
+
+struct Node<T> {
+    elem: T,
+    next: Link<T>,
+}
+
+impl<T> Stack<T> {
+    pub fn new() -> Self {
+        Self { head: None }
+    }
+
+    pub fn push(&mut self, elem: T) {
+        let new_node = Box::new(Node {
+            elem,
+            next: self.head.take(),
+        });
+        self.head = Some(new_node);
+    }
+}
+
+impl<T> Drop for Stack<T> {
+    fn drop(&mut self) {
+        let mut cur_link = self.head.take();
+        while let Some(mut boxed_node) = cur_link {
+            cur_link = boxed_node.next.take();
+        }
+    }
+}
+
+pub struct Cursor<'a, T> {
+    next: Option<&'a Node<T>>,
+}
+
+impl<T> Stack<T> {
+    pub fn cursor(&self) -> Cursor<'_, T> {
+        Cursor {
+            next: self.head.as_deref(),
+        }
+    }
+}
+"""
+        + first_impl
+        + second_impl
+    )
+
+
+IMPL_U8 = r"""
+impl<'a> Iterator for Cursor<'a, u8> {
+    type Item = &'a u8;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next.map(|node| {
+            self.next = node.next.as_deref();
+            &node.elem
+        })
+    }
+}
+"""
+
+IMPL_U16 = r"""
+impl<'a> Iterator for Cursor<'a, u16> {
+    type Item = u16;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next.map(|node| {
+            self.next = node.next.as_deref();
+            node.elem
+        })
+    }
+}
+"""
+
+
 def blood_env():
     return {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"}
 
@@ -506,6 +587,33 @@ class ChainIter(unittest.TestCase):
             blood = (port / "port.blood").read_text()
             self.assertNotIn("Vec<(A, B)>", blood, label)
             self.assertNotIn("Vec<T>", blood.split("pub struct Node")[1] if "pub struct Node" in blood else "", label)
+
+
+    def test_chain_iter_disjoint_impls_refuse(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ba-chaindisjoint-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for label, first, second in [
+            ("u8 impl first", IMPL_U8, IMPL_U16),
+            ("u16 impl first", IMPL_U16, IMPL_U8),
+        ]:
+            sub = tmp / label.replace(" ", "_")
+            (sub / "src").mkdir(parents=True)
+            (sub / "Cargo.toml").write_text(
+                '[package]\nname = "negdisj"\nversion = "0.1.0"\nedition = "2021"\n'
+            )
+            (sub / "src/lib.rs").write_text(disjoint_probe(first, second))
+            port = sub / "port"
+            result = subprocess.run(
+                [*CLI, str(sub / "Cargo.toml"), str(port), "--rustc"],
+                capture_output=True, text=True, env=blood_env(),
+            )
+            self.assertEqual(result.returncode, 0, f"{label}: {result.stderr[-800:]}")
+            blood = (port / "port.blood").read_text()
+            self.assertNotIn("(try this.pop()).ok()", blood, label)
+            report = json.loads((port / "translation.json").read_text())
+            items = {f["rust"]: f for f in report["functions"]}
+            cursor = items.get("Stack::<T>::cursor")
+            self.assertIsNotNone(cursor["todo"], f"{label} must refuse construction")
 
 
 

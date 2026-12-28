@@ -258,10 +258,13 @@ impl<'tcx> Types<'tcx> {
             .values()
             .find(|chain| tcx.parent(chain.next) == node.did())
             .copied()?;
-        // Iterator identity comes from rustc: a local impl of the lang-item
-        // Iterator trait whose self type is exactly this struct.
+        // Iterator identity comes from rustc: exactly one impl of the
+        // lang-item Iterator trait whose self type is this struct with the
+        // parameters in their declaration order. Disjoint concrete impls
+        // could disagree on Item or the next body, and a reordered universal
+        // impl breaks the payload correspondence, so both are refused.
         let iterator_trait = tcx.lang_items().iterator_trait()?;
-        let owner_impl = tcx.all_impls(iterator_trait).find(|impl_id| {
+        let mut matching = tcx.all_impls(iterator_trait).filter(|impl_id| {
             matches!(
                 tcx.type_of(*impl_id)
                     .instantiate_identity()
@@ -269,7 +272,39 @@ impl<'tcx> Types<'tcx> {
                     .kind(),
                 ty::Adt(def, _) if def.did() == id
             )
-        })?;
+        });
+        let mut owner_impl = None;
+        for impl_id in matching.by_ref() {
+            let self_ty = tcx
+                .type_of(impl_id)
+                .instantiate_identity()
+                .skip_normalization();
+            let ty::Adt(_, args) = *self_ty.kind() else {
+                continue;
+            };
+            let identity_order = args.len() == tcx.generics_of(id).count()
+                && args.iter().enumerate().all(|(index, arg)| match arg.kind() {
+                    ty::GenericArgKind::Type(inner) => {
+                        matches!(inner.kind(), ty::Param(param) if param.index as usize == index)
+                    }
+                    ty::GenericArgKind::Lifetime(region) => {
+                        matches!(region.kind(), ty::RegionKind::ReEarlyParam(param) if param.index as usize == index)
+                    }
+                    ty::GenericArgKind::Const(ct) => {
+                        matches!(ct.kind(), ty::ConstKind::Param(param) if param.index as usize == index)
+                    }
+                });
+            if !identity_order {
+                // A concrete disjoint or reordered impl cannot stand for the
+                // whole type; whether or not a universal impl exists, the
+                // machine element is no longer unique.
+                return None;
+            }
+            if owner_impl.replace(impl_id).is_some() {
+                return None;
+            }
+        }
+        let owner_impl = owner_impl?;
         // The element is the node payload instantiated with the node
         // arguments as they appear in the cursor field. Guessing by type
         // parameter index is wrong for reordered or nested payload types.
