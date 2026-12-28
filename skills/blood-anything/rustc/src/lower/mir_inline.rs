@@ -5509,7 +5509,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         // arm must not move the input a second time, or the Blood move would
         // read a dead local. Keyed by destination local, then field index.
         let mut hoisted_slots: HashMap<mir::Local, HashSet<usize>> = HashMap::new();
-        for scan_data in self.body.basic_blocks.iter() {
+        for (scan_bb_index, scan_data) in self.body.basic_blocks.iter_enumerated() {
             let mir::TerminatorKind::Call {
                 func,
                 args: scan_args,
@@ -5554,9 +5554,53 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             // material field comes from a direct move of a machine input
             // used exactly once in this body, so evaluating the pure
             // constructor at preamble time cannot cross any read.
+            // Hoisting evaluates the construction at preamble time, before
+            // any branching of the body. That is only the same program when
+            // every reachable block is dominated by the construction block:
+            // a path skipping it would otherwise observe the input already
+            // moved, and a panic or early return ahead of it would drop the
+            // input where the original still owned it.
+            let scan_bb = scan_bb_index;
+            let dominates_all = true && {
+                let mut dominators: Vec<HashSet<mir::BasicBlock>> =
+                    vec![HashSet::new(); self.body.basic_blocks.len()];
+                let count = self.body.basic_blocks.len();
+                dominators[mir::START_BLOCK.as_usize()].insert(mir::START_BLOCK);
+                let mut changed = true;
+                let mut rounds = 0usize;
+                while changed && rounds < count + 2 {
+                    changed = false;
+                    rounds += 1;
+                    for (bb, data) in self.body.basic_blocks.iter_enumerated() {
+                        if bb == mir::START_BLOCK {
+                            continue;
+                        }
+                        let mut new_set: Option<HashSet<mir::BasicBlock>> = None;
+                        for pred in self.body.basic_blocks.predecessors()[bb].iter() {
+                            let pred_set = dominators[pred.as_usize()].clone();
+                            new_set = Some(match new_set {
+                                None => pred_set,
+                                Some(acc) => acc.intersection(&pred_set).copied().collect(),
+                            });
+                        }
+                        let mut new_set = new_set.unwrap_or_default();
+                        new_set.insert(bb);
+                        if new_set != dominators[bb.as_usize()] {
+                            dominators[bb.as_usize()] = new_set;
+                            changed = true;
+                        }
+                        let _ = data;
+                    }
+                }
+                (0..count).all(|index| {
+                    dominators[index].is_empty()
+                        || dominators[index].contains(&scan_bb)
+                        || mir::BasicBlock::from_usize(index) == scan_bb
+                })
+            };
             let scan_env_snapshot = env.clone();
             let mut hoist_inputs: HashMap<usize, String> = HashMap::new();
-            let mut hoistable = true;
+            let mut hoistable = dominates_all;
             for field in &scan_shape.fields {
                 let ConstructorField::Input(input) = field else {
                     continue;
@@ -5565,7 +5609,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     hoistable = false;
                     break;
                 };
-                let mir::Operand::Move(place) = &arg.node else {
+                // rustc uses copy for the final use of a non-Copy input just
+                // as it does inside constructor bodies: operationally the
+                // value passes whole either way, and genuinely Copy inputs
+                // survive any ordering because their uses never consume.
+                let (mir::Operand::Move(place) | mir::Operand::Copy(place)) = &arg.node else {
                     hoistable = false;
                     break;
                 };
@@ -9723,9 +9771,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 shape: MirShape::Plain,
                             }
                         }
-                        Err(machine_err) => {
-                            return Ok(None)
-                        }
+                        Err(_) => return Ok(None),
                     }
                 }
             };
