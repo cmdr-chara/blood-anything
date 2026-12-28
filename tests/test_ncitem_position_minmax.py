@@ -13,13 +13,16 @@ import tempfile
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-CLONES = pathlib.Path(os.environ.get(
-    "BA_ITERTOOLS_CHECKOUT",
-    next((str(candidate) for candidate in [
+def itertools_checkout():
+    candidates = [
+        pathlib.Path(os.environ["BA_ITERTOOLS_CHECKOUT"]) if os.environ.get("BA_ITERTOOLS_CHECKOUT") else None,
         REPO.parent / "clones" / "itertools",
         pathlib.Path.home() / "repos" / "clones" / "itertools",
-    ] if (candidate / "Cargo.toml").is_file()), ""),
-))
+    ]
+    for candidate in candidates:
+        if candidate is not None and (candidate / "Cargo.toml").is_file():
+            return candidate
+    return None
 
 BAWIT = '''
 #[derive(Clone)]
@@ -175,13 +178,14 @@ def toolchain():
 
 class NcItemPositionMinmaxTest(unittest.TestCase):
     def test_user_item_witness_differential(self):
-        if not CLONES.exists():
-            self.fail("pinned itertools clone missing at ~/repos/clones/itertools")
+        checkout = itertools_checkout()
+        if checkout is None:
+            self.fail("pinned itertools checkout missing: set BA_ITERTOOLS_CHECKOUT")
         blood = blood_binary()
         holder = tempfile.TemporaryDirectory(prefix="ba-ncitem-")
         self.addCleanup(holder.cleanup)
         work = pathlib.Path(holder.name) / "crate"
-        shutil.copytree(CLONES, work, ignore=shutil.ignore_patterns("target"))
+        shutil.copytree(checkout, work, ignore=shutil.ignore_patterns("target"))
         (work / "src" / "bawit.rs").write_text(BAWIT)
         lib = work / "src" / "lib.rs"
         text = lib.read_text()
@@ -279,9 +283,8 @@ class NcItemPositionMinmaxTest(unittest.TestCase):
         refused = int(re.search(r"refused=(\d+)", summary).group(1))
         # blood 0.0.23 prints listed=0 without a name filter; the picked,
         # executed and passed counters must cover every generated test.
-        self.assertEqual((picked, executed, passed, failed, skipped, refused),
-                         (31, 31, 31, 0, 0, 0), summary)
-        self.assertIsNotNone(re.search(r"listed=\d+", summary))
+        self.assertEqual((listed, picked, executed, passed, failed, skipped, refused),
+                         (0, 31, 31, 31, 0, 0, 0), summary)
 
 
 if __name__ == "__main__":
