@@ -6822,7 +6822,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let ty = self.check.expr_ty_adjusted(arg).peel_refs();
                 if matches!(ty.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) {
                     return ctors.iter().zip(&values.field_by_ctor).any(|(ctor, &field)| {
-                        field == index && !matches!(ctor, FmtCtor::Debug | FmtCtor::LowerExp | FmtCtor::UpperExp)
+                        field == index && !matches!(ctor, FmtCtor::Display | FmtCtor::Debug | FmtCtor::LowerExp | FmtCtor::UpperExp)
                     });
                 }
                 !(ty.is_integral() || ty.is_bool() || ty.is_char() || ty.is_str()
