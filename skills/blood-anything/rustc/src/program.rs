@@ -8329,6 +8329,68 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     // crate: every caller satisfies the callee's Rust-level bounds, so any
     // fact provable in the callee stays provable in the caller.
     let mut requirements: HashMap<Key, Vec<Requirement<'_>>> = HashMap::new();
+    // Projection type parameters are spelled by owner and associated item
+    // name alone: two distinct projections sharing both -- for example
+    // <I as Iterator>::Item and <I as Flavor>::Item on one owner -- would
+    // collapse into a single Blood type parameter, silently identifying
+    // types rustc keeps apart. Any signature or bound mentioning such a
+    // homonymous pair is unwritable and must be refused conservatively.
+    let keys: Vec<Key> = program.functions.keys().copied().collect();
+    for key in keys {
+        if program.functions[&key].todo.is_some() {
+            continue;
+        }
+        let mut spellings: HashMap<String, DefId> = HashMap::new();
+        let mut collide = false;
+        let mut scan_ty = |ty: Ty<'_>, spellings: &mut HashMap<String, DefId>, collide: &mut bool| {
+            for arg in ty.walk() {
+                let Some(inner) = arg.as_type() else { continue };
+                if let ty::Alias(_, alias) = inner.kind()
+                    && let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
+                    && !tcx.is_impl_trait_in_trait(assoc)
+                    && let ty::Param(owner) = alias.args.type_at(0).kind()
+                {
+                    let rendered = projection_name(
+                        tcx,
+                        projection_owner_name(owner.name, owner.index),
+                        assoc,
+                    );
+                    if let Some(other) = spellings.insert(rendered, assoc)
+                        && other != assoc
+                    {
+                        *collide = true;
+                    }
+                }
+            }
+        };
+        let sig = tcx.fn_sig(key.id).instantiate_identity().skip_binder();
+        for input in sig.inputs().iter().chain(std::iter::once(&sig.output())) {
+            scan_ty(*input, &mut spellings, &mut collide);
+        }
+        for clause in tcx.param_env(key.id).caller_bounds() {
+            let kind = clause.kind();
+            let kind = kind.skip_binder();
+            if let rustc_middle::ty::ClauseKind::Trait(tr) = kind {
+                for arg in tr.trait_ref.args.iter() {
+                    if let Some(inner) = arg.as_type() {
+                        scan_ty(inner, &mut spellings, &mut collide);
+                    }
+                }
+            }
+            if let rustc_middle::ty::ClauseKind::Projection(projection) = kind {
+                scan_ty(projection.projection_term.self_ty(), &mut spellings, &mut collide);
+                if let Some(term) = projection.term.as_type() {
+                    scan_ty(term, &mut spellings, &mut collide);
+                }
+            }
+        }
+        if collide
+            && let Some(f) = program.functions.get_mut(&key)
+            && f.todo.is_none()
+        {
+            f.todo = Some("homonymous distinct projections".into());
+        }
+    }
     for (key, refs) in seed_map {
         let entry = requirements.entry(key).or_default();
         for reference in refs {

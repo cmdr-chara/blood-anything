@@ -1006,7 +1006,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             owner,
             method,
             name: "eq".into(),
-            declaration: "fn eq(arg0: Self, arg1: Rhs) -> bool".into(),
+            declaration: "fn eq(arg0: Self, arg1: Self) -> bool".into(),
             result: "bool".into(),
             arg_count: 2,
             fallible: false,
