@@ -3257,7 +3257,11 @@ impl<'tcx> Function<'tcx> {
         }
         let generics = tcx.generics_of(id);
         let needed_traits = &uses.direct;
-        for param in &generics.own_params {
+        // Impl methods inherit the impl's own parameters: iterate the whole
+        // generics chain (param_at walks parents) exactly like the local
+        // signature path, or the receiver type parameter would be undeclared.
+        for index in 0..generics.count() {
+            let param = generics.param_at(index, tcx);
             match param.kind {
                 ty::GenericParamDefKind::Type { .. } => {
                     if param.name == rustc_span::kw::SelfUpper {
@@ -6198,6 +6202,24 @@ impl<'tcx> Program<'tcx> {
             } else {
                 Some(ty::TypingEnv::post_analysis(self.types.tcx, key.id))
             });
+        if !key.id.is_local() {
+            // External MIR-only bodies bypass the whole HIR-keyed dispatch:
+            // rendering is the positional machine evaluation of the encoded
+            // MIR, with every HIR facility rejecting explicitly.
+            let mut lower = Lower::external_mir(self, key);
+            let mut code = lower.external_mir_body().map(|text| lower.wrap_prologue(text));
+            self.types
+                .projection_substitutions
+                .replace(previous_substitutions);
+            self.types.nested_projections.replace(previous_nested);
+            self.types.typing_env.replace(previous_env);
+            if code.is_ok()
+                && let Some(blocked) = &lower.blocked
+            {
+                code = Err(blocked.clone());
+            }
+            return (code, lower);
+        }
         let mut lower = Lower::new(self, key);
         if components {
             lower.component_ops = Some(Vec::new());
@@ -8194,6 +8216,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
     let mut composite_edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
     let mut fused_items = Vec::new();
+    let mut cascade_retries: HashMap<Key, usize> = HashMap::new();
     while cursor < ids.len() {
         // External generic impl methods demanded by the conditional witness
         // surface join the worklist like any requested instance: rustc
@@ -8232,15 +8255,6 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         let id = ids[cursor];
         if program.functions[&id].todo.is_some() {
-            cursor += 1;
-            continue;
-        }
-        if !id.id.is_local() {
-            // External generic originals have no local HIR; MIR body
-            // lowering for them is not wired yet, so they stay blocked
-            // explicitly instead of panicking in the HIR-keyed lowering.
-            program.functions.get_mut(&id).unwrap().todo =
-                Some("external generic body".into());
             cursor += 1;
             continue;
         }
@@ -8427,6 +8441,49 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         f.effects = effects;
         f.calls = calls;
         cursor += 1;
+        if cursor == ids.len() {
+            // Conditional witnesses are registered optimistically during the
+            // first lowering of a caller, before the demanded external
+            // methods have been lowered. Once every method of the impl is
+            // clean the dependent callers are re-queued so their acceptance
+            // reflects the lowered reality; retries are bounded because
+            // lowering is deterministic.
+            let dependents = program.conditional_dependents.borrow().clone();
+            for (imp, caller) in dependents {
+                let ready = tcx
+                    .associated_items(imp)
+                    .in_definition_order()
+                    .filter(|item| matches!(item.kind, ty::AssocKind::Fn { .. }))
+                    .all(|item| {
+                        program
+                            .functions
+                            .get(&Key::original(item.def_id))
+                            .is_some_and(|function| function.todo.is_none())
+                    });
+                if !ready {
+                    continue;
+                }
+                let retry_keys: Vec<Key> = program
+                    .functions
+                    .keys()
+                    .filter(|key| key.id == caller)
+                    .copied()
+                    .collect();
+                for key in retry_keys {
+                    if program.functions[&key].todo.is_none() {
+                        continue;
+                    }
+                    let count = cascade_retries.entry(key).or_insert(0);
+                    if *count >= 4 {
+                        continue;
+                    }
+                    *count += 1;
+                    program.functions.get_mut(&key).unwrap().todo = None;
+                    depths.push(0);
+                    ids.push(key);
+                }
+            }
+        }
     }
 
     // Propagated trait requirements must be visible in every caller's
@@ -9183,19 +9240,44 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     for (caller, required) in concrete_clone_witnesses {
         transitive_witnesses.entry(caller).or_default().extend(required);
     }
-    // Demanded external generic originals cannot lower bodies yet: they are
-    // internal witness machinery, not user functions, so they leave neither
-    // output nor statistics. Their dependents already stay blocked through
-    // witness validation, which requires every method to lower cleanly.
+    // Retried keys re-enter the worklist at the tail while their first
+    // occurrence stays in place: keep only the last occurrence of every key
+    // so each function is emitted and validated exactly once, at the state
+    // produced by its final lowering.
+    {
+        let mut seen = HashSet::new();
+        let mut deduped_ids = Vec::with_capacity(ids.len());
+        for key in ids.iter().copied().rev() {
+            if seen.insert(key) {
+                deduped_ids.push(key);
+            }
+        }
+        deduped_ids.reverse();
+        ids = deduped_ids;
+    }
+    // Demanded external generic originals are internal witness machinery,
+    // not user functions. Those whose MIR body failed to lower leave
+    // neither output nor statistics; their dependents already stay blocked
+    // through witness validation, which requires every method to lower
+    // cleanly. Clean ones stay: the witness forwarding rows target their
+    // positional MIR bodies, so they must reach the emitted program.
     let external_originals: Vec<Key> = ids
         .iter()
         .copied()
-        .filter(|key| !key.id.is_local() && key.args.is_none())
+        .filter(|key| {
+            !key.id.is_local()
+                && key.args.is_none()
+                && program.functions[key].todo.is_some()
+        })
         .collect();
     for key in external_originals {
         program.functions.remove(&key);
     }
-    ids.retain(|key| key.id.is_local() || key.args.is_some());
+    ids.retain(|key| {
+        key.id.is_local()
+            || key.args.is_some()
+            || program.functions.contains_key(key)
+    });
     program.validate_concrete_witnesses(&ids, &transitive_witnesses);
     crate::lower::emit_state_methods(&mut program, &ids, &mut definitions);
     program.propagate(&ids);
@@ -10161,12 +10243,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     break;
                 };
                 // Dependency-crate methods arrive through the workspace
-                // interface; local methods are translated in place. Either
-                // way the row forwards to a body that exists and passes.
+                // interface or, in single-crate translation, through their
+                // on-demand lowered MIR bodies; local methods are translated
+                // in place. Either way the row forwards to a body that
+                // exists and passes.
                 let forwardable = if imp.is_local() {
                     method_id.is_local() && target.todo.is_none()
                 } else {
-                    program.types.imported_functions.contains(&method_id) && target.todo.is_none()
+                    target.todo.is_none()
+                        && (program.types.imported_functions.contains(&method_id)
+                            || !method_id.is_local())
                 };
                 if !forwardable {
                     surface_supported = false;

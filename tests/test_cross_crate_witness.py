@@ -152,9 +152,11 @@ class CrossCrateWitness(unittest.TestCase):
             # The generic target itself is representable: only witness use is blocked.
             self.assertIsNone(functions["deserialize2"]["todo"])
 
-            # Negative control: without workspace linking the dependency
-            # methods are not importable, so the same callers keep their
-            # conservative TODOs exactly as before this feature.
+            # Single-crate control: without workspace linking the dependency
+            # impl methods lower on demand from their encoded MIR bodies, so
+            # the same callers translate through the positional machine
+            # evaluation; the untranslatable sibling stays blocked because its
+            # external body cannot be lowered, keeping every dependent blocked.
             plain = root / "plain"
             subprocess.run(
                 [sys.executable, SCRIPTS / "ba.py", "translate", "--rustc",
@@ -163,9 +165,24 @@ class CrossCrateWitness(unittest.TestCase):
             )
             plain_report = json.loads((plain / "translation.json").read_text())
             plain_functions = {item["rust"]: item for item in plain_report["functions"]}
-            self.assertIn("unresolved trait argument", plain_functions["visit"]["todo"])
-            plain_instances = {item["name"]: item for item in plain_report["instances"]}
-            self.assertEqual(plain_instances["visit__MyErr"]["todo"], "concrete trait witness")
+            self.assertIsNone(plain_functions["visit"]["todo"])
+            self.assertIsNone(plain_functions["concrete"]["todo"])
+            self.assertIsNotNone(plain_functions["visit2"]["todo"])
+            self.assertIsNotNone(plain_functions["concrete2"]["todo"])
+            plain_oracle = "\n".join(
+                line.replace("ba_useb.", "")
+                for line in oracle.splitlines()
+                if "ba_depa" not in line and "visit<" not in line
+            ) + "\n"
+            (plain / "cross_test.blood").write_text(plain_oracle)
+            subprocess.run(["blood", "check", "--db", root / "plain-check"], cwd=plain, check=True)
+            plain_result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "plain-native"],
+                cwd=plain, capture_output=True, text=True,
+            )
+            self.assertEqual(plain_result.returncode, 0, plain_result.stdout + plain_result.stderr)
+            self.assertIn("passed=1", plain_result.stdout)
+            self.assertIn("failed=0", plain_result.stdout)
 
             (port / "cross_test.blood").write_text(oracle)
             subprocess.run(["blood", "check", "--db", root / "check"], cwd=port, check=True)
