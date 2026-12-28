@@ -1,0 +1,195 @@
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills/blood-anything"
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+
+def installed():
+    return shutil.which("blood") and shutil.which("rustup")
+
+
+def blood_env():
+    return {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"}
+
+
+STANDALONE = r"""
+pub struct Pos<I, F> {
+    pub iter: std::iter::Enumerate<I>,
+    pub f: F,
+}
+impl<I, F> Pos<I, F>
+where
+    I: DoubleEndedIterator + ExactSizeIterator,
+    F: FnMut(I::Item) -> bool,
+{
+    pub fn next_back_pos(&mut self) -> Option<usize> {
+        let f = &mut self.f;
+        self.iter
+            .by_ref()
+            .rev()
+            .find_map(|(count, val)| if f(val) { Some(count) } else { None })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Wheel { pub index: u64, pub end: u64 }
+impl Iterator for Wheel {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        if self.index >= self.end { None } else {
+            let at = self.index;
+            self.index += 1;
+            Some(at + 1)
+        }
+    }
+}
+impl DoubleEndedIterator for Wheel {
+    fn next_back(&mut self) -> Option<u64> {
+        if self.index >= self.end { None } else {
+            self.end -= 1;
+            Some(self.end + 1)
+        }
+    }
+}
+impl ExactSizeIterator for Wheel {
+    fn len(&self) -> usize { (self.end - self.index) as usize }
+}
+
+pub fn drive(end: u64) -> u64 {
+    let mut p = Pos { iter: Wheel { index: 0, end }.enumerate(), f: |x: u64| x % 2 == 0 };
+    let mut s = 0u64;
+    for _ in 0..5 {
+        match p.next_back_pos() {
+            Some(i) => s = s * 100 + i as u64,
+            None => s = s * 100 + 99,
+        }
+    }
+    s
+}
+"""
+
+ORACLE_TAIL = r"""
+fn main() {
+    for end in [0u64, 1, 6] {
+        println!("{end}:{}", drive(end));
+    }
+}
+"""
+
+WITNESS = r"""
+impl BaTrait_std_iter_ExactSizeIterator for Wheel {
+    fn len(arg0: Self) -> u64 { arg0.end - arg0.index }
+}
+
+@derive(Copy)
+pub struct Even {}
+impl BaFnMutV<u64, bool> for Even {
+    fn invoke(mut this: Self, move arg0: u64) -> bool { arg0 % 2u64 == 0u64 }
+}
+"""
+
+
+@unittest.skipUnless(installed(), "blood/rustup missing")
+class PositionsEnumerateNextBack(unittest.TestCase):
+    def translate(self, source, name="probe"):
+        tmp = Path(tempfile.mkdtemp(prefix="ba-posback-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = tmp / f"{name}.rs"
+        src.write_text(source)
+        out = tmp / "port"
+        result = subprocess.run(
+            CLI + [str(src), str(out)], capture_output=True, text=True, env=blood_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        return out
+
+    def rust_oracle(self, source, tail):
+        tmp = Path(tempfile.mkdtemp(prefix="ba-posback-oracle-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = tmp / "oracle.rs"
+        src.write_text(source + tail)
+        binary = tmp / "oracle"
+        build = subprocess.run(
+            ["rustup", "run", TOOLCHAIN, "rustc", "--edition", "2024", str(src), "-o", str(binary)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(build.returncode, 0, build.stderr[-1500:])
+        run = subprocess.run([str(binary)], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout
+
+    def compare(self, port, source, count):
+        test = port / "positions_back_test.blood"
+        test.write_text("namespace baport\n" + source)
+        env = blood_env()
+        checked = subprocess.check_output(
+            ["blood", "check", "--json", "--all-errors", "--db", port / "check-db"],
+            cwd=port, text=True, env=env,
+        )
+        report = json.loads(checked)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["diagnostics"], [])
+        native = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", port / "native-db", test.name],
+            cwd=port, capture_output=True, text=True, env=env,
+        )
+        output = native.stdout + native.stderr
+        self.assertEqual(native.returncode, 0, output)
+        self.assertIn(
+            f"picked={count} executed={count} passed={count} failed=0 skipped=0 refused=0", output
+        )
+
+    def test_reverse_oracle_and_generic_direct(self):
+        lines = self.rust_oracle(STANDALONE, ORACLE_TAIL).splitlines()
+        oracle = dict(line.split(":", 1) for line in lines)
+        # Absolute enumerate indices in reverse: hits at 5, 3, 1 for end=6,
+        # then exhaustion repeats None. The empty and odd-only cases never hit.
+        self.assertEqual(oracle, {"0": "9999999999", "1": "9999999999", "6": "503019999"})
+        out = self.translate(STANDALONE)
+        report = json.loads((out / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNone(items["Pos::<I, F>::next_back_pos"]["todo"])
+        port = (out / "port.blood").read_text()
+        self.assertIn("fn len(arg0: Self) -> u64", port)
+        self.assertIn("BaTrait_std_iter_DoubleEndedIterator.next_back", port)
+        self.compare(
+            out,
+            WITNESS
+            + """
+test "generic direct reverse hits then exhaust" {
+    let p = Pos<Wheel, Even> {
+        iter: Ext_std__iter__Enumerate<Wheel> { iter: Wheel { index: 0, end: 6 }, count: 0 },
+        f: Even {}
+    }
+    let s: u64 = 0
+    let r1 = Pos_I__F__next_back_pos<u64, Wheel, Even>(mut p)
+    s = match r1 { .Some(v) => s * 100 + v, .None => s * 100 + 99 }
+    let r2 = Pos_I__F__next_back_pos<u64, Wheel, Even>(mut p)
+    s = match r2 { .Some(v) => s * 100 + v, .None => s * 100 + 99 }
+    let r3 = Pos_I__F__next_back_pos<u64, Wheel, Even>(mut p)
+    s = match r3 { .Some(v) => s * 100 + v, .None => s * 100 + 99 }
+    let r4 = Pos_I__F__next_back_pos<u64, Wheel, Even>(mut p)
+    s = match r4 { .Some(v) => s * 100 + v, .None => s * 100 + 99 }
+    let r5 = Pos_I__F__next_back_pos<u64, Wheel, Even>(mut p)
+    s = match r5 { .Some(v) => s * 100 + v, .None => s * 100 + 99 }
+    assert s == 503019999u64
+}
+""",
+            1,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

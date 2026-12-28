@@ -221,6 +221,107 @@ test "generic miss then preserved" {
             2,
         )
 
+    def test_adversarial_distinct_reference_impls_blocked(self):
+        # rustc oracle: dispatching to PartialEq<&u64> (always false) means
+        # nothing is ever consumed, so both polls miss.
+        oracle = self.rust_oracle(ADVERSARIAL, ADVERSARIAL_MAIN).strip()
+        self.assertEqual(oracle, "9999")
+        out = self.translate(ADVERSARIAL)
+        report = json.loads((out / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        # With two distinct concrete instantiations of PartialEq on the
+        # same implementor, the crate-wide multi-instance gate disables
+        # the parameter encoding and the generic is conservatively
+        # refused: a wrong dispatch to the opposite impl would be a
+        # soundness bug, so blocking is the required outcome here.
+        self.assertIsNotNone(items["Pk::<I>::next_if_eq"]["todo"])
+
+
+ADVERSARIAL = r"""
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy)]
+pub struct Price(pub u64);
+
+// Opposite outcomes on purpose: the bare comparison always succeeds,
+// the reference comparison always fails. The shared-reference blanket
+// impl peels exactly one layer from both sides in lockstep, so the two
+// instantiations are distinct and a mixup would be observable.
+impl PartialEq<u64> for Price {
+    fn eq(&self, _other: &u64) -> bool { true }
+}
+impl PartialEq<&u64> for Price {
+    fn eq(&self, _other: &&u64) -> bool { false }
+}
+
+#[derive(Clone, Copy)]
+pub struct Wheel {
+    pub index: u64,
+    pub end: u64,
+}
+
+impl Iterator for Wheel {
+    type Item = Price;
+    fn next(&mut self) -> Option<Price> {
+        if self.index < self.end {
+            let v = Price(self.index * 10);
+            self.index += 1;
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+
+pub struct Pk<I: Iterator> {
+    pub iter: I,
+    pub buf: VecDeque<I::Item>,
+}
+
+impl<I: Iterator> Pk<I> {
+    pub fn next_item(&mut self) -> Option<I::Item> {
+        self.buf.pop_front().or_else(|| self.iter.next())
+    }
+
+    pub fn next_if<G: FnOnce(&I::Item) -> bool>(&mut self, func: G) -> Option<I::Item> {
+        match self.next_item() {
+            Some(item) if func(&item) => Some(item),
+            Some(item) => {
+                self.buf.push_front(item);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn next_if_eq<T>(&mut self, expected: &T) -> Option<I::Item>
+    where
+        T: ?Sized,
+        I::Item: PartialEq<T>,
+    {
+        self.next_if(|next| next == expected)
+    }
+}
+
+pub fn drive() -> u64 {
+    let target: u64 = 5;
+    let mut p = Pk { iter: Wheel { index: 0, end: 2 }, buf: VecDeque::new() };
+    let mut s = 0u64;
+    // T = &u64: the correct dispatch is PartialEq<&u64>, which always
+    // fails. Nothing is consumed; the buffered item survives both polls.
+    for _ in 0..2 {
+        match p.next_if_eq(&&target) {
+            Some(v) => s = s * 100 + v.0 + 50,
+            None => s = s * 100 + 99,
+        }
+    }
+    s
+}
+"""
+
+ADVERSARIAL_MAIN = r"""
+fn main() { println!("{}", drive()); }
+"""
 
 if __name__ == "__main__":
     unittest.main()

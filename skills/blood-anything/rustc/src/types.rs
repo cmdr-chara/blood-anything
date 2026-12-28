@@ -597,10 +597,18 @@ pub(crate) fn reversed_reborrow<'tcx>(
     let mutable_cursor = |value: Ty<'tcx>| {
         matches!(value.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if *inner == cursor)
     };
+    // The cursor is usually the bare parameter. A standard Enumerate over
+    // a parameter is exactly the same shape after one delegation step:
+    // its try_rfold is itself an override delegating to the inner
+    // reduction with a count-wrapping closure, and the simulated reverse
+    // polling loop reproduces that wrapping index for index.
+    let param_cursor = matches!(cursor.kind(), ty::Param(_))
+        || enumerate_cursor_inner(tcx, cursor)
+            .is_some_and(|inner| matches!(inner.kind(), ty::Param(_)));
     if [terminal, rev_method].iter().any(|&m| tcx.trait_of_assoc(m) != Some(iterator))
         || tcx.item_name(terminal).as_str() != "find_map"
         || tcx.item_name(rev_method).as_str() != "rev"
-        || !matches!(cursor.kind(), ty::Param(_))
+        || !param_cursor
         || !(check.expr_ty(base) == cursor || mutable_cursor(check.expr_ty(base)))
         || !mutable_cursor(check.expr_ty_adjusted(base))
         || !mutable_cursor(check.expr_ty(borrow))

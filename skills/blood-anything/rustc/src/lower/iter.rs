@@ -4666,12 +4666,88 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             _ => false,
         };
-        if !reverse
-            && enumerate_place
+        if enumerate_place
             && let Some(enum_ty) = enum_ty
             && let Some(inner) = self.program.types.enumerate_inner(enum_ty)
             && let ty::Param(param) = inner.kind()
         {
+            if reverse {
+                // Enumerate::next_back polls the inner back end and pairs
+                // the item with count + len of the remaining inner iterator,
+                // read after the poll. The exact-size contract makes every
+                // len implementation exact, so no reduction discipline
+                // applies to it; the count itself only tallies items
+                // consumed from the front and is never mutated here.
+                let Some((_, owner, _)) = reborrow else {
+                    return Ok(None);
+                };
+                let method = |name: &str| {
+                    self.tcx.associated_items(owner).in_definition_order()
+                        .find(|item| item.name().as_str() == name)
+                        .map(|item| item.def_id)
+                        .ok_or("double-ended method")
+                };
+                let next_back = method("next_back")?;
+                let try_rfold = method("try_rfold")?;
+                let reference = Ty::new_mut_ref(self.tcx, self.tcx.lifetimes.re_erased, inner);
+                let site = self.tcx.mk_args(&[reference.into()]);
+                let call = self.call_operation_with_site(
+                    recv,
+                    owner,
+                    next_back,
+                    &[recv],
+                    false,
+                    Some(site),
+                )?;
+                let place = self.expr(recv)?;
+                let cursor = format!("mut {place}");
+                let inner_cursor = format!("mut {place}.iter");
+                if !call.contains(&cursor) {
+                    return Err("enumerate reverse cursor emission".into());
+                }
+                let call = call.replacen(&cursor, &inner_cursor, 1);
+                self.default_reductions.insert((try_rfold, param.index));
+                let exact_size = self.tcx.param_env(self.id).caller_bounds().into_iter().find_map(|clause| {
+                    let bound = clause.as_trait_clause()?.skip_binder();
+                    (self.tcx.crate_name(bound.def_id().krate).as_str() == "core"
+                        && self.tcx.item_name(bound.def_id()).as_str() == "ExactSizeIterator"
+                        && matches!(bound.self_ty().peel_refs().kind(), ty::Param(self_param) if self_param.index == param.index))
+                        .then_some(bound.def_id())
+                }).ok_or("exact-size witness")?;
+                // The length read has no HIR call of its own: it is part of
+                // the standard Enumerate::next_back implementation. Record
+                // the operation so the witness trait declares it.
+                let len_method = self.tcx.associated_items(exact_size).in_definition_order()
+                    .find(|item| item.name().as_str() == "len")
+                    .map(|item| item.def_id)
+                    .ok_or("ExactSizeIterator::len")?;
+                self.operations.push(crate::lower::traits::Operation {
+                    owner: exact_size,
+                    method: len_method,
+                    name: "len".into(),
+                    declaration: "fn len(arg0: Self) -> u64".into(),
+                    result: "u64".into(),
+                    arg_count: 1,
+                    fallible: false,
+                    error_value: false,
+                    constant: false,
+                    projection: None,
+                    method_types: Vec::new(),
+                    concrete_witness: false,
+                    nested_witness: None,
+                    byte_buffer_args: Vec::new(),
+                });
+                let n = recv.hir_id.local_id.as_u32();
+                let length = self.unique_local(format!("baEnumerateLen{n}"));
+                let pair = self.unique_local(format!("baEnumerated{n}"));
+                let len_witness = crate::types::trait_name(self.tcx, exact_size);
+                steps.push(format!(
+                    "let {length}: u64 = {len_witness}.len({place}.iter)"
+                ));
+                steps.push(format!("let {pair} = ({place}.count + {length}, {item})"));
+                *item = pair;
+                return Ok(Some(call));
+            }
             let Some(next) = self.tcx.lang_items().get(crate::LangItem::IteratorNext) else {
                 return Err("Iterator::next".into());
             };

@@ -1534,10 +1534,42 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     if forward && terminal.as_str() == "find_map"
                         && let Some((base, owner, _)) =
                             crate::types::reversed_reborrow(self.tcx, self.check, method, receiver)
-                        && let ty::Param(param) = self.check.expr_ty(base).peel_refs().kind()
                     {
-                        self.uses.insert((owner, param.index));
-                        self.iterator_cursors.insert(param.index);
+                        let base_ty = self.check.expr_ty(base).peel_refs();
+                        // A reverse Enumerate cursor polls the inner
+                        // parametric iterator and reads its exact length
+                        // after every poll, so the inner parameter carries
+                        // both the double-ended witness and the exact-size
+                        // witness requirement.
+                        let (param, enumerated) = match base_ty.kind() {
+                            ty::Param(param) => (Some(*param), false),
+                            _ => (
+                                crate::types::enumerate_cursor_inner(self.tcx, base_ty)
+                                    .and_then(|inner| match inner.kind() {
+                                        ty::Param(param) => Some(*param),
+                                        _ => None,
+                                    }),
+                                true,
+                            ),
+                        };
+                        if let Some(param) = param {
+                            self.uses.insert((owner, param.index));
+                            self.iterator_cursors.insert(param.index);
+                            // Only the Enumerate shape reads the exact
+                            // length; a bare parametric cursor never does.
+                            if enumerated {
+                                for clause in self.tcx.param_env(self.owner).caller_bounds() {
+                                    let Some(bound) = clause.as_trait_clause() else { continue };
+                                    let bound = bound.skip_binder();
+                                    if self.tcx.crate_name(bound.def_id().krate).as_str() == "core"
+                                        && self.tcx.item_name(bound.def_id()).as_str() == "ExactSizeIterator"
+                                        && matches!(bound.self_ty().peel_refs().kind(), ty::Param(self_param) if self_param.index == param.index)
+                                    {
+                                        self.uses.insert((bound.def_id(), param.index));
+                                    }
+                                }
+                            }
+                        }
                     }
                     if (forward || reverse)
                         && matches!(receiver.kind, hir::ExprKind::Path(_) | hir::ExprKind::Field(..))

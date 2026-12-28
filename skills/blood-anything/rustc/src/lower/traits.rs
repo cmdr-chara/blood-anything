@@ -2932,21 +2932,49 @@ impl<'tcx> Lower<'_, 'tcx> {
                             // The == operator on two shared references
                             // instantiates the reference blanket impl, whose
                             // only behavior is delegating to the pointee
-                            // comparison. Comparing the peeled types is
-                            // therefore exact for shared-reference layers.
+                            // comparison. That delegation peels exactly one
+                            // shared layer from BOTH sides in lockstep:
+                            // asymmetric layers are different instantiations
+                            // (a type can implement PartialEq<u64> and
+                            // PartialEq<&u64> with opposite outcomes), so the
+                            // use-site pair is peeled pairwise until either
+                            // side stops being a shared reference and then
+                            // compared exactly. Peeling applies only to the
+                            // traits that actually have the reference blanket
+                            // impl in std; any other trait compares exactly
+                            // as written. The bound is canonical as written
+                            // and is never peeled.
+                            let blanket_pair = tcx.is_lang_item(tr, crate::LangItem::PartialEq)
+                                || tcx.crate_name(tr.krate).as_str() == "core"
+                                    && tcx.item_name(tr).as_str() == "PartialOrd";
+                            let peel_layer = |ty: Ty<'tcx>| match ty.kind() {
+                                ty::Ref(_, inner, hir::Mutability::Not) => Some(*inner),
+                                _ => None,
+                            };
+                            let mut peeled: Vec<Ty<'tcx>> = site
+                                .iter()
+                                .filter_map(|arg| arg.as_type())
+                                .collect();
+                            if blanket_pair {
+                                while peeled.len() >= 2
+                                    && let (Some(left), Some(right)) =
+                                        (peel_layer(peeled[0]), peel_layer(peeled[1]))
+                                {
+                                    peeled[0] = left;
+                                    peeled[1] = right;
+                                }
+                            }
                             let args = bound.trait_ref.args;
                             args.len() == tcx.generics_of(tr).count()
-                                && args.iter().zip(site.iter()).all(|(bound, actual)| {
+                                && args.len() == site.len()
+                                && args.iter().zip(site.iter()).enumerate().all(|(index, (bound, actual))| {
                                     match (bound.as_type(), actual.as_type()) {
-                                        (Some(bound), Some(actual)) => {
-                                            let peel_shared = |ty: Ty<'tcx>| {
-                                                let mut out = ty;
-                                                while let ty::Ref(_, inner, hir::Mutability::Not) = *out.kind() {
-                                                    out = inner;
-                                                }
-                                                out
-                                            };
-                                            rigid_alias_eq(peel_shared(bound), peel_shared(actual))
+                                        (Some(bound), Some(actual_ty)) => {
+                                            let actual = peeled
+                                                .get(index)
+                                                .copied()
+                                                .unwrap_or(actual_ty);
+                                            rigid_alias_eq(bound, actual)
                                         }
                                         _ => bound == actual,
                                     }
