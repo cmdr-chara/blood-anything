@@ -109,6 +109,12 @@ pub enum LoanProjectionKind {
     Field(Vec<String>),
     OptionalField(String),
     EnumVariant(String),
+    // The loan copies out one element of the owner enum's vector payload
+    // together with the whole owner. Only sound when the element type is the
+    // owner type itself, so the pair shares one homogeneous vector.
+    EnumVariantIndexed(String, hir::HirId, usize),
+    // Optional field identifies a single-field wrapper around BTreeMap.
+    EnumVariantKeyed(String, hir::HirId, usize, Option<String>),
     // A one-element slice into the owner's vector. The caller writes
     // through it directly, even when several vectors can supply the loan.
     Indexed(hir::HirId),
@@ -624,13 +630,17 @@ fn callable<'tcx>(
                 ));
             }
         }
-        // An owned vector is passed by move. Its element can refer to
-        // the associated type of an earlier parameter whose witness was
-        // already built, even before the full signature is in scope.
-        if let ty::Adt(def, args) = ty.kind()
-            && tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
-            && types.global_allocator(args)
-            && let ty::Alias(_, alias) = args.type_at(0).kind()
+        // Owned vectors and singleton tuples move their elements. Resolve
+        // Iterator::Item with the witness already declared for its owner.
+        let element = match ty.kind() {
+            ty::Tuple(fields) if fields.len() == 1 => Some(fields[0]),
+            ty::Adt(def, args)
+                if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                    && types.global_allocator(args) => Some(args.type_at(0)),
+            _ => None,
+        };
+        if let Some(element) = element
+            && let ty::Alias(_, alias) = element.kind()
             && let ty::AliasTyKind::Projection { def_id } = alias.kind
             && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)
             && let ty::Param(owner) = alias.args.type_at(0).kind()
@@ -1547,6 +1557,24 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                             .peel_refs()
                             .kind()
                     {
+                        self.iterator_cursors.insert(param.index);
+                    }
+                    // A terminal on an Enumerate cursor polls the inner
+                    // parametric iterator through the same cursor
+                    // representation, so the inner parameter carries the
+                    // witness requirement even though the method resolves
+                    // on the standard adapter.
+                    if Some(tr) == self.tcx.lang_items().iterator_trait()
+                        && matches!(terminal.as_str(), "find_map" | "fold")
+                        && matches!(receiver.kind, hir::ExprKind::Path(_) | hir::ExprKind::Field(..))
+                        && self.check.expr_ty(receiver).peel_refs()
+                            == self.check.expr_ty_adjusted(receiver).peel_refs()
+                        && let Some(inner) = crate::types::enumerate_cursor_inner(
+                            self.tcx, self.check.expr_ty(receiver).peel_refs(),
+                        )
+                        && let ty::Param(param) = inner.kind()
+                    {
+                        self.uses.insert((tr, param.index));
                         self.iterator_cursors.insert(param.index);
                     }
                     if Some(tr) == self.tcx.lang_items().iterator_trait()
@@ -3016,21 +3044,55 @@ fn loan_projection<'tcx>(
         return None;
     }
     let mut variant = None;
+    let mut indexed = None;
     let mut none = false;
     for arm in arms {
+        // A guard can run arbitrary effects and change which arm fires, so no
+        // arm of a dissolved loan match may carry one. Every arm must also be
+        // one of the proven shapes exactly; anything else is rejected rather
+        // than skipped.
+        if arm.guard.is_some() {
+            return None;
+        }
         if matches!(arm.pat.kind, PatKind::Wild) && loan_option_none(tcx, check, arm.body) {
             none = true;
         } else if let Some((name, _)) = loan_some_binding(tcx, check, arm) {
             if none {
                 return None;
             }
-            if variant.replace(name).is_some() {
+            if variant.replace(name).is_some() || indexed.is_some() {
                 return None;
             }
+        } else if payload == owner
+            && body.params.len() == 2
+            && let Some(kind) =
+                loan_indexed_variant_binding(tcx, types, check, arm, owner, body)
+        {
+            if none || variant.is_some() {
+                return None;
+            }
+            if indexed.replace(kind).is_some() {
+                return None;
+            }
+        } else {
+            return None;
         }
     }
     if !none {
         return None;
+    }
+    // Copying the payload out and reconstructing the owner drops temporary
+    // copies at points Rust never runs a destructor. Any handwritten Drop in
+    // the owner tree makes that observable, so such owners are rejected.
+    if types.has_observable_drop(owner, ty::TypingEnv::post_analysis(tcx, key.id)) {
+        return None;
+    }
+    if let Some(kind) = indexed {
+        return Some(LoanProjection {
+            input: input_index,
+            payload,
+            kind,
+        });
     }
     Some(LoanProjection {
         input: input_index,
@@ -3039,6 +3101,237 @@ fn loan_projection<'tcx>(
     })
 }
 
+// Both indexed projections return the selected value and a snapshot of the
+// original enum. The caller can then update just the borrowed element.
+fn loan_indexed_variant_binding<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    check: &TypeckResults<'tcx>,
+    arm: &hir::Arm<'tcx>,
+    owner: Ty<'tcx>,
+    fn_body: &hir::Body<'tcx>,
+) -> Option<LoanProjectionKind> {
+    if arm.guard.is_some() {
+        return None;
+    }
+    let PatKind::TupleStruct(ref path, [inner], dots) = arm.pat.kind else {
+        return None;
+    };
+    if dots.as_opt_usize().is_some() {
+        return None;
+    }
+    let PatKind::Binding(_, key, _, None) = inner.kind else {
+        return None;
+    };
+    let binding_ty = check.node_type(key);
+    let ty::Ref(_, map_ty, hir::Mutability::Mut) = binding_ty.kind() else {
+        return None;
+    };
+    let Res::Def(DefKind::Ctor(..), ctor) = check.qpath_res(path, arm.pat.hir_id) else {
+        return None;
+    };
+    let variant_did = tcx.parent(ctor);
+    if tcx.def_kind(variant_did) != DefKind::Variant {
+        return None;
+    }
+    let mut body = arm.body;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = body.kind {
+        body = inner;
+    }
+    let hir::ExprKind::MethodCall(_, receiver, [index], _) = body.kind else {
+        return None;
+    };
+    let method = check.type_dependent_def_id(body.hir_id)?;
+    if loan_path_local(check, receiver) != Some(key) {
+        return None;
+    }
+    let param = loan_param_position(check, index, fn_body)?;
+    let variant = ident(tcx.item_name(variant_did));
+    if let ty::Adt(def, args) = map_ty.kind()
+        && tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+        && types.global_allocator(args)
+        && args.type_at(0) == owner
+        && check.expr_ty(index).is_usize()
+        && inherent_slice_method(tcx, method, &["get_mut"])
+    {
+        return Some(LoanProjectionKind::EnumVariantIndexed(variant, index.hir_id, param));
+    }
+    if !check.expr_ty(index).peel_refs().is_str()
+        || adjusted_deref(check, receiver) || adjusted_deref(check, index)
+    {
+        return None;
+    }
+    let direct = types.tree_map_parts(*map_ty);
+    let (field, key_ty, value_ty) = if let Some((key_ty, value_ty)) = direct {
+        (None, key_ty, value_ty)
+    } else {
+        let ty::Adt(def, args) = map_ty.kind() else {
+            return None;
+        };
+        if !def.is_struct() || def.all_fields().count() != 1 {
+            return None;
+        }
+        let single = def.all_fields().next()?;
+        let field_ty = tcx
+            .type_of(single.did)
+            .instantiate(tcx, args)
+            .skip_normalization();
+        let Some((key_ty, value_ty)) = types.tree_map_parts(field_ty) else {
+            return None;
+        };
+        (Some(ident(single.name).to_string()), key_ty, value_ty)
+    };
+    if value_ty != owner
+        || !matches!(key_ty.kind(), ty::Adt(def, _) if tcx.is_lang_item(def.did(), crate::LangItem::String))
+    {
+        return None;
+    }
+    let verified = match field {
+        None => inherent_tree_lookup(tcx, method),
+        Some(_) => forwarding_tree_lookup(tcx, types, method),
+    };
+    verified.then_some(LoanProjectionKind::EnumVariantKeyed(variant, index.hir_id, param, field))
+}
+
+fn adjusted_deref<'tcx>(check: &TypeckResults<'tcx>, expr: &hir::Expr<'tcx>) -> bool {
+    check.expr_adjustments(expr).iter().any(|adjust| {
+        matches!(adjust.kind, ty::adjustment::Adjust::Deref(ty::adjustment::DerefAdjustKind::Overloaded(_)))
+    })
+}
+
+// The index/key of a chained projection must be exactly one function
+// parameter, possibly behind the builtin dereference of a plain reference
+// (the by-reference self shape). Only then can the caller repeat the value
+// through the matching argument. An overloaded Deref would run user code
+// the caller side never repeats, so it is rejected.
+fn loan_param_position<'tcx>(
+    check: &TypeckResults<'tcx>,
+    expr: &hir::Expr<'tcx>,
+    fn_body: &hir::Body<'tcx>,
+) -> Option<usize> {
+    let mut cursor = expr;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = cursor.kind {
+        cursor = inner;
+    }
+    if let hir::ExprKind::Unary(hir::UnOp::Deref, inner) = cursor.kind {
+        if !matches!(check.expr_ty(inner).kind(), ty::Ref(..)) {
+            return None;
+        }
+        cursor = inner;
+    }
+    let hir::ExprKind::Path(ref path) = cursor.kind else {
+        return None;
+    };
+    let Res::Local(local) = check.qpath_res(path, cursor.hir_id) else {
+        return None;
+    };
+    fn_body.params.iter().position(|param| {
+        matches!(param.pat.kind, PatKind::Binding(_, binding, _, None) if binding == local)
+    })
+}
+
+// The inherent `BTreeMap::get_mut` lookup.
+fn inherent_tree_lookup(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    !id.is_local()
+        && matches!(tcx.crate_name(id.krate).as_str(), "core" | "alloc")
+        && tcx.trait_of_assoc(id).is_none()
+        && tcx.opt_item_name(id).is_some_and(|name| name.as_str() == "get_mut")
+        && tcx.impl_of_assoc(id).is_some_and(|imp| {
+            let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+            matches!(self_ty.kind(), ty::Adt(def, _) if tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did()))
+        })
+}
+
+// A single-field tree-map wrapper method is a key lookup when its whole body
+// forwards to the inner map's own get_mut with the key parameter unchanged.
+// This is verified structurally from the forwarding body's HIR, never from
+// the wrapper's name or crate.
+fn forwarding_tree_lookup<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    method: DefId,
+) -> bool {
+    if !method.is_local() || tcx.trait_of_assoc(method).is_some() {
+        return false;
+    }
+    let Some(imp) = tcx.impl_of_assoc(method) else { return false };
+    let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+    let ty::Adt(def, _) = self_ty.kind() else { return false };
+    if !def.is_struct() || def.all_fields().count() != 1 {
+        return false;
+    }
+    let field = def.all_fields().next().unwrap();
+    let field_ty = tcx.type_of(field.did).instantiate_identity().skip_normalization();
+    if types.tree_map_parts(field_ty).is_none() {
+        return false;
+    }
+    let local = method.expect_local();
+    let body = tcx.hir_body_owned_by(local);
+    let [_, key_param] = body.params else { return false };
+    let PatKind::Binding(_, key_local, _, None) = key_param.pat.kind else {
+        return false;
+    };
+    let mut value = body.value;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = value.kind {
+        value = inner;
+    }
+    if let hir::ExprKind::Block(block, _) = value.kind {
+        if !block.stmts.is_empty() {
+            return false;
+        }
+        let Some(tail) = block.expr else { return false };
+        value = tail;
+        while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = value.kind {
+            value = inner;
+        }
+    }
+    let hir::ExprKind::MethodCall(_, receiver, [argument], _) = value.kind else {
+        return false;
+    };
+    let body_check = tcx.typeck_body(body.id());
+    let Some(inner_method) = body_check.type_dependent_def_id(value.hir_id) else {
+        return false;
+    };
+    if !inherent_tree_lookup(tcx, inner_method) {
+        return false;
+    }
+    // The receiver must be the single tree-map field of self.
+    let mut recv = receiver;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = recv.kind {
+        recv = inner;
+    }
+    let hir::ExprKind::Field(base, name) = recv.kind else {
+        return false;
+    };
+    if name.name != field.name {
+        return false;
+    }
+    let hir::ExprKind::Path(ref self_path) = base.kind else {
+        return false;
+    };
+    let PatKind::Binding(_, self_local, _, None) = body.params[0].pat.kind else {
+        return false;
+    };
+    if !matches!(body_check.qpath_res(self_path, base.hir_id), Res::Local(found) if found == self_local) {
+        return false;
+    }
+    // The receiver field access itself must not adjust through a custom
+    // Deref before reaching the inner map.
+    if adjusted_deref(body_check, receiver) || adjusted_deref(body_check, base)
+        || adjusted_deref(body_check, argument)
+    {
+        return false;
+    }
+    // The argument must pass the key parameter unchanged.
+    let mut arg = argument;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = arg.kind {
+        arg = inner;
+    }
+    let hir::ExprKind::Path(ref arg_path) = arg.kind else {
+        return false;
+    };
+    matches!(body_check.qpath_res(arg_path, arg.hir_id), Res::Local(found) if found == key_local)
+}
 // The host owns a concrete object and lends a handle to Blood. Erasing
 // &T to &dyn Any changes only the type metadata, never the data pointer.
 // Dynamic upcasts, redirects, adjusted receivers and arbitrary expressions
@@ -6102,6 +6395,8 @@ impl<'tcx> Program<'tcx> {
                 matches!(
                     loan.kind,
                     LoanProjectionKind::Field(_) | LoanProjectionKind::EnumVariant(_)
+                        | LoanProjectionKind::EnumVariantIndexed(..)
+                        | LoanProjectionKind::EnumVariantKeyed(..)
                         | LoanProjectionKind::OptionalField(_)
                 )
             })
@@ -8359,7 +8654,18 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     ty::TypingEnv::post_analysis(tcx, key.id),
                     ty::Unnormalized::new_wip(projection),
                 ) && let Ok(value) = propagation_type_string(tcx, &program.types, ty)
-                    && (!ty.has_non_region_param() || heads.contains(&value))
+                    // A composite Item such as Result<T, E> is also writable
+                    // when this same parameter already declares it on Iterator.
+                    && (!ty.has_non_region_param() || heads.contains(&value)
+                        || tcx.lang_items().iterator_trait().is_some_and(|iterator| {
+                            let existing = format!("{}<{value}>", trait_name(tcx, iterator));
+                            program.functions[key].generics.iter().any(|declaration| {
+                                declaration.split_once(':').is_some_and(|(head, bounds)| {
+                                    Some(head.trim()) == owner.as_deref()
+                                        && bounds.split(" + ").any(|b| b.trim() == existing)
+                                })
+                            })
+                        }))
                 {
                     bound = format!("{bound}<{value}>");
                 } else {

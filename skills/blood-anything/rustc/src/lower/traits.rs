@@ -1178,10 +1178,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Option<Code> {
-        let output = self.check.expr_ty(e).peel_refs();
+        let output = crate::types::reveal_local_iterators_deep(
+            self.tcx,
+            self.check.expr_ty(e).peel_refs(),
+            0,
+        );
         let adaptor = crate::types::std_iter_adaptor(self.tcx, output)?;
         if matches!(adaptor, "cycle" | "fuse" | "enumerate" | "peekable" | "cloned") != args.is_empty()
-            || matches!(adaptor, "chain" | "skip" | "take") != (args.len() == 1)
+            || matches!(adaptor, "chain" | "skip" | "take" | "zip") != (args.len() == 1)
         {
             return None;
         }
@@ -1229,8 +1233,101 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             None
         };
+        let zip_input = if adaptor == "zip" {
+            let other = &args[0];
+            if !self.check.expr_adjustments(receiver).is_empty()
+                || !self.check.expr_adjustments(other).is_empty()
+            {
+                return None;
+            }
+            let other_ty = crate::types::reveal_local_iterators_deep(
+                self.tcx,
+                self.check.expr_ty(other),
+                0,
+            );
+            let ty::Adt(_, output_args) = output.kind() else {
+                return None;
+            };
+            if output_args.len() != 2 {
+                return None;
+            }
+            let right = crate::types::reveal_local_iterators_deep(self.tcx, output_args.type_at(1), 0);
+            let left_input = crate::types::reveal_local_iterators_deep(
+                self.tcx,
+                self.check.expr_ty(receiver),
+                0,
+            );
+            // Even an override that panics has the standard Zip return type.
+            let method = self.check.type_dependent_def_id(e.hir_id)?;
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            if output_args.type_at(0) != left_input
+                || iterator_method_overridden(self.tcx, env, method, left_input)
+            {
+                return None;
+            }
+            // Iterators use the identity IntoIterator impl. An owned Vec
+            // instead enters vec::IntoIter inside Zip; the translator already
+            // represents that cursor as its backing Vec, so moving the same
+            // value is the exact construction state.
+            let vec_backed = self.program.types.vec_into_iter_item(right).is_some_and(|item| {
+                matches!(other_ty.kind(), ty::Adt(def, args)
+                    if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                        && self.program.types.global_allocator(args)
+                        && args.type_at(0) == item)
+            });
+            if right != other_ty && !vec_backed {
+                return None;
+            }
+            // The random-access specialization changes both construction and
+            // pulling. These core types have no TrustedRandomAccess impl in
+            // core; because the trait and implementor are both upstream, the
+            // orphan rules make a downstream impl impossible. Their Zip therefore
+            // uses the default state (index/len unused) and default next.
+            let definite_default = |part: Ty<'tcx>| {
+                if matches!(
+                    crate::types::std_iter_adaptor(self.tcx, part),
+                    Some("chain" | "cycle" | "rev" | "take")
+                ) {
+                    return true;
+                }
+                part.ty_adt_def().is_some_and(|def| {
+                    Some(def.did()) == crate::types::str_chars_def(self.tcx)
+                })
+            };
+            let left = crate::types::reveal_local_iterators_deep(
+                self.tcx,
+                output_args.type_at(0),
+                0,
+            );
+            if !definite_default(left) && !definite_default(right) {
+                return None;
+            }
+            let other_value = self.direct_value(other).ok()?;
+            let other_value = if matches!(other.kind, E::Path(_) | E::Field(..))
+                && !self.program.types.is_copy(other_ty)
+            {
+                format!("move {other_value}")
+            } else {
+                other_value
+            };
+            Some(other_value)
+        } else {
+            None
+        };
         let input = self.check.expr_ty(receiver).peel_refs();
-        let value = self.direct_value(receiver).ok()?;
+        let chars_value = if adaptor == "zip" {
+            self.direct_chars_receiver(receiver).and_then(|text_expr| {
+                let input = self.expr(text_expr).ok()?;
+                Some(format!("(({input})[0..].clone(), 0u64)"))
+            })
+        } else {
+            None
+        };
+        let value = if let Some(chars_value) = chars_value {
+            chars_value
+        } else {
+            self.direct_value(receiver).ok()?
+        };
         let value = if matches!(receiver.kind, E::Path(_) | E::Field(..))
             && !self.program.types.is_copy(input)
         {
@@ -1256,6 +1353,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let other = chained_input?;
                 format!("a: .Some({value}), b: .Some({other})")
             }
+            "zip" => {
+                let other = zip_input?;
+                format!("a: {value}, b: {other}, index: 0, len: 0")
+            }
             "cloned" => format!("it: {value}"),
             "fuse" => format!("iter: .Some({value})"),
             "peekable" => format!("iter: {value}, peeked: .None"),
@@ -1269,7 +1370,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(Ok(format!("{rendered} {{ {body} }}")))
     }
 
-    fn double_ended_trait(&self) -> Option<DefId> {
+    pub(super) fn double_ended_trait(&self) -> Option<DefId> {
         self.tcx
             .get_diagnostic_item(rustc_span::Symbol::intern("DoubleEndedIterator"))
             .or_else(|| {
@@ -2016,6 +2117,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let method = self.check.type_dependent_def_id(e.hir_id)?;
         // Reduce closure terminals on an iterator temporary or a generic
         // cursor. Rust inserts a mutable borrow for owned cursors too.
+        if self.owned_fold_field(e) {
+            return None;
+        }
         let terminal_name = self.tcx.item_name(method);
         if matches!(terminal_name.as_str(), "all" | "any" | "find" | "find_map" | "rfind" | "try_fold")
             && (self.direct_opaque_into_receiver(receiver)
@@ -2025,6 +2129,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         self.check.expr_ty_adjusted(receiver).kind(),
                         ty::Ref(_, inner, hir::Mutability::Mut)
                             if matches!(inner.kind(), ty::Param(_))
+                                || (terminal_name.as_str() == "find_map"
+                                    && self.enumerated_cursor(receiver).is_some())
                     )))
         {
             return None;
@@ -2099,7 +2205,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
                 && matches!(
                     self.tcx.item_name(method).as_str(),
-                    "chain" | "cycle" | "fuse" | "enumerate" | "skip" | "take" | "peekable" | "cloned"
+                    "chain" | "cycle" | "fuse" | "enumerate" | "skip" | "take" | "peekable" | "cloned" | "zip"
                 )
                 && let Some(code) = self.iterator_constructor(e, receiver, args)
             {

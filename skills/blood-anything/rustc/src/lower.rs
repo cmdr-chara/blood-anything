@@ -5650,14 +5650,50 @@ let {pair} = {value}[{at}].clone()
         Ok(format!("{name}({value})"))
     }
 
+    // Capture the position before the arm can reassign it. The callee
+    // accepts only the owner and the position, so a later argument cannot
+    // independently change a previously evaluated index.
+    fn loan_index_argument(
+        &mut self,
+        extraction: &'tcx Expr<'tcx>,
+        param: usize,
+        string_key: bool,
+    ) -> Code {
+        let mut argument = match extraction.kind {
+            E::MethodCall(_, receiver, [index], _) => if param == 0 { receiver } else { index },
+            E::Call(_, args) => args.get(param).ok_or("mutable loan index")?,
+            _ => return Err("mutable loan index".into()),
+        };
+        while let E::AddrOf(_, _, inner) | E::Use(inner, _) | E::DropTemps(inner) = argument.kind {
+            argument = inner;
+        }
+        let ty = self.check.expr_ty(argument).peel_refs();
+        let expected = if string_key { ty.is_str() } else { ty.is_usize() };
+        if !expected
+            || !(matches!(argument.kind, E::Lit(_)) || self.expr_local(argument).is_some())
+        {
+            return Err("mutable loan index not repeatable".into());
+        }
+        self.expr(argument)
+    }
+
+    fn loan_tree_probe(pairs: &str, at: &str, key: &str) -> String {
+        format!(
+            "let {at}: u64 = 0
+    while {at} < {pairs}.len() && {pairs}[{at}].0 < {key} {{ {at} += 1 }}"
+        )
+    }
+
     fn loan_writeback_place(
-        &self,
+        &mut self,
         owner_place: &str,
         loan: &crate::program::LoanProjection<'tcx>,
         loan_name: &str,
-    ) -> String {
+        head: &'tcx Expr<'tcx>,
+        setup: &mut Vec<String>,
+    ) -> Code {
         let payload = format!("({loan_name}[0]).clone()");
-        match &loan.kind {
+        Ok(match &loan.kind {
             crate::program::LoanProjectionKind::Indexed(_)
             | crate::program::LoanProjectionKind::MapValue(_) => String::new(),
             crate::program::LoanProjectionKind::Whole(_) => {
@@ -5674,10 +5710,49 @@ let {pair} = {value}[{at}].clone()
             crate::program::LoanProjectionKind::EnumVariant(variant) => {
                 format!("{owner_place} = .{variant}({payload})")
             }
+            crate::program::LoanProjectionKind::EnumVariantIndexed(variant, _, param) => {
+                let argument = self.loan_index_argument(head, *param, false)?;
+                let position = self.unique_local("baLoanPosition".into());
+                let items = self.unique_local("baLoanItems".into());
+                let copy = self.unique_local("baLoanCopy".into());
+                setup.push(format!("let {position}: u64 = {argument}"));
+                // Slot one holds the original owner. Replace only the selected
+                // element with the final value of the loan in slot zero.
+                format!(
+                    "{{ match {loan_name}[1] {{ .{variant} {{ field0: {items} }} => {{
+    let {copy} = ({items}).clone()
+    {copy}[{position}] = {payload}
+    {owner_place} = .{variant}({copy})
+}}, _ => () }} }}"
+                )
+            }
+            crate::program::LoanProjectionKind::EnumVariantKeyed(variant, _, param, field) => {
+                let argument = self.loan_index_argument(head, *param, true)?;
+                let key = self.unique_local("baLoanKey".into());
+                let map = self.unique_local("baLoanMap".into());
+                let copy = self.unique_local("baLoanCopy".into());
+                let at = self.unique_local("baLoanPosition".into());
+                let stored = self.unique_local("baStoredKey".into());
+                setup.push(format!("let {key}: str = ({argument}).clone()"));
+                let pairs = field.as_ref().map_or_else(|| copy.clone(), |name| format!("{copy}.{name}"));
+                let probe = Self::loan_tree_probe(&pairs, &at, &key);
+                // The original owner is exclusively borrowed, so the same key
+                // must still exist at writeback. Preserve the stored key.
+                format!(
+                    "{{ match {loan_name}[1] {{ .{variant} {{ field0: {map} }} => {{
+    let {copy} = ({map}).clone()
+    {probe}
+    assert {at} < {pairs}.len() && {pairs}[{at}].0 == {key}
+    let {stored} = {pairs}[{at}].0.clone()
+    {pairs}[{at}] = ({stored}, {payload})
+    {owner_place} = .{variant}(move {copy})
+}}, _ => () }} }}"
+                )
+            }
             crate::program::LoanProjectionKind::OptionalField(field) => {
                 format!("{owner_place}.{field} = .Some({payload})")
             }
-        }
+        })
     }
 
     fn loan_source(
@@ -9452,6 +9527,7 @@ let {pair} = {value}[{at}].clone()
                                 }) && matches!(
                                     name.as_str(),
                                     "map"
+                                        | "flat_map"
                                         | "filter"
                                         | "copied"
                                         | "cloned"
@@ -10304,6 +10380,41 @@ let {pair} = {value}[{at}].clone()
                 let option = format!("Option<Vec<{payload_ty}>>");
                 Ok(block(&[format!(
                     "match {owner} {{ .{variant} {{ field0: baLoanPayload }} => {option}.Some([(baLoanPayload).clone()]), _ => {option}.None }}"
+                )]))
+            }
+            crate::program::LoanProjectionKind::EnumVariantIndexed(variant, index_id, _) => {
+                let payload_ty = self.ty(loan.payload)?;
+                let option = format!("Option<Vec<{payload_ty}>>");
+                let index_expr = match self.tcx.hir_node(*index_id) {
+                    hir::Node::Expr(expr) => expr,
+                    _ => return Err("loan index expression".into()),
+                };
+                let index = self.expr(index_expr)?;
+                let idx_local = self.unique_local(format!("baLoanIdx{}", index_id.local_id.as_u32()));
+                Ok(block(&[format!(
+                    "match {owner} {{ .{variant} {{ field0: baLoanVec }} => {{ let {idx_local}: u64 = {index}; if {idx_local} < baLoanVec.len() {{ {option}.Some([(baLoanVec[{idx_local}]).clone(), ({owner}).clone()]) }} else {{ {option}.None }} }}, _ => {option}.None }}"
+                )]))
+            }
+            crate::program::LoanProjectionKind::EnumVariantKeyed(variant, key_id, _, field) => {
+                let payload_ty = self.ty(loan.payload)?;
+                let option = format!("Option<Vec<{payload_ty}>>");
+                let hir::Node::Expr(expr) = self.tcx.hir_node(*key_id) else {
+                    return Err("loan key expression".into());
+                };
+                let argument = self.expr(expr)?;
+                let key = self.unique_local("baLoanKey".into());
+                let map = self.unique_local("baLoanMap".into());
+                let at = self.unique_local("baLoanPosition".into());
+                let pairs = field.as_ref().map_or_else(|| map.clone(), |name| format!("{map}.{name}"));
+                let probe = Self::loan_tree_probe(&pairs, &at, &key);
+                Ok(block(&[format!(
+                    "match {owner} {{ .{variant} {{ field0: {map} }} => {{
+    let {key} = {argument}
+    {probe}
+    if {at} < {pairs}.len() && {pairs}[{at}].0 == {key} {{
+        {option}.Some([({pairs}[{at}].1).clone(), ({owner}).clone()])
+    }} else {{ {option}.None }}
+}}, _ => {option}.None }}"
                 )]))
             }
             crate::program::LoanProjectionKind::OptionalField(field) => {
@@ -14224,15 +14335,23 @@ let {pair} = {value}[{at}].clone()
                 // A guard or destructuring pattern would see the storage pair
                 // before loan_arm has bound the projected value.
                 if let Some((loan, _, _, _)) = &loan_match
-                    && matches!(loan.kind, crate::program::LoanProjectionKind::MapValue(_))
+                    && matches!(loan.kind, crate::program::LoanProjectionKind::MapValue(_)
+                        | crate::program::LoanProjectionKind::EnumVariantIndexed(..)
+                        | crate::program::LoanProjectionKind::EnumVariantKeyed(..))
                     && arms.iter().any(|arm| {
                         arm.guard.is_some()
                             || !(matches!(arm.pat.kind, PatKind::Wild)
                                 || self.none_pattern(arm.pat)
-                                || self.some_binding(arm.pat).is_some())
+                                || self.some_binding(arm.pat).is_some()
+                                || (matches!(loan.kind, crate::program::LoanProjectionKind::EnumVariantIndexed(..)
+                                    | crate::program::LoanProjectionKind::EnumVariantKeyed(..))
+                                    && matches!(arm.pat.kind, PatKind::TupleStruct(_, [inner], _) if matches!(inner.kind, PatKind::Wild))))
                     })
                 {
-                    return Err("unsupported map loan pattern".into());
+                    return Err(match loan.kind {
+                        crate::program::LoanProjectionKind::EnumVariantIndexed(..) => "unsupported indexed loan pattern",
+                        _ => "unsupported map loan pattern",
+                    }.into());
                 }
                 let pair = self.paired_enum_subject(head);
                 let subject = if let Some((left, right)) = pair {
@@ -14428,11 +14547,14 @@ let {pair} = {value}[{at}].clone()
                     {
                         let binding = self.local_name(key);
                         let body = self.loan_arm(&loan.kind, *owner_root, key, arm.body, self.check.expr_ty(e))?;
-                        let writeback = self.loan_writeback_place(owner_place, loan, &binding);
+                        let mut setup = Vec::new();
+                        let writeback = self.loan_writeback_place(owner_place, loan, &binding, head, &mut setup)?;
                         let body = if writeback.is_empty() {
                             body
                         } else {
-                            block(&[format!("defer {writeback}"), body])
+                            setup.push(format!("defer {writeback}"));
+                            setup.push(body);
+                            block(&setup)
                         };
                         cases.push(format!(".Some({binding}) => {body}"));
                         continue;

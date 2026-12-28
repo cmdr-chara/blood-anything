@@ -234,6 +234,112 @@ fn main() {
 '''
 
 
+
+KEY_ORACLE = r'''
+use serde_json::{json, value::Index, Value};
+
+fn main() {
+    let mut rows = Vec::new();
+    let object = json!({"🦀": [false, true], "a": null, "é": false, "": true});
+    let input = r#"Value.Object(Map<str, Value> { map: [
+        ("", Value.Bool(true)), ("a", Value.Null), ("é", Value.Bool(false)),
+        ("🦀", Value.Array([Value.Bool(false), Value.Bool(true)]))
+    ] })"#;
+    for (mut value, source, key) in [
+        (object.clone(), input, ""),
+        (object.clone(), input, "a"),
+        (object.clone(), input, "é"),
+        (object.clone(), input, "🦀"),
+        (object.clone(), input, "b"),
+        (object.clone(), input, "e\u{301}"),
+        (object, input, "🦁"),
+        (json!({}), "Value.Object(Map<str, Value> { map: [] })", "x"),
+        (json!(true), "Value.Bool(true)", "a"),
+    ] {
+        let selected = match key.index_into_mut(&mut value) {
+            Some(Value::Bool(true)) => 3,
+            Some(Value::Bool(false)) => 2,
+            Some(Value::Array(items)) => 10 + items.len(),
+            Some(Value::Null) => 1,
+            None => 0,
+            _ => unreachable!(),
+        };
+        let owner = value.as_object().map_or(7, |items| items.len());
+        let body = format!(r#"
+let v: Value = {source}
+let score: u64 = match str_index_into_mut("{key}", mut v) {{
+    .None => 0u64,
+    .Some(pair) => {{
+        assert pair.len() == 2
+        assert match pair[1] {{ .Object {{ field0: obj }} => obj.map.len() == {owner}u64, _ => false }}
+        match pair[0] {{
+            .Bool {{ field0: bit }} => if bit {{ 3u64 }} else {{ 2u64 }},
+            .Array {{ field0: nested }} => 10u64 + nested.len(),
+            .Null => 1u64,
+            _ => 99u64
+        }}
+    }}
+}}
+assert score == {selected}u64
+let remaining: u64 = match v {{ .Object {{ field0: obj }} => obj.map.len(), _ => 7u64 }}
+assert remaining == {owner}u64
+"#);
+        rows.push(json!({"symbol": "str_index_into_mut", "kind": "state", "body": body}));
+    }
+    println!("{}", serde_json::to_string(&rows).unwrap());
+}
+'''
+
+
+INDEX_ORACLE = r'''
+use serde_json::{json, value::Index, Value};
+
+fn main() {
+    let mut rows = Vec::new();
+    for (mut value, input, index) in [
+        (json!([null,true,false]), "Value.Array([Value.Null, Value.Bool(true), Value.Bool(false)])", 1usize),
+        (json!(true), "Value.Bool(true)", 0),
+        (json!([false]), "Value.Array([Value.Bool(false)])", 1),
+        (json!([]), "Value.Array([])", 0),
+        (json!([[true]]), "Value.Array([Value.Array([Value.Bool(true)])])", 0),
+        (json!([null,false]), "Value.Array([Value.Null, Value.Bool(false)])", 0),
+        (json!([false]), "Value.Array([Value.Bool(false)])", usize::MAX),
+    ] {
+        let selected = match index.index_into_mut(&mut value) {
+            Some(Value::Bool(true)) => 3,
+            Some(Value::Bool(false)) => 2,
+            Some(Value::Array(a)) => 10 + a.len(),
+            Some(Value::Null) => 1,
+            None => 0,
+            _ => unreachable!(),
+        };
+        let owner = if let Value::Array(items) = value { items.len() } else { 7 };
+        let body = format!(r#"
+let v: Value = {input}
+let score: u64 = match usize_index_into_mut({index}u64, mut v) {{
+    .None => 0u64,
+    .Some(pair) => {{
+        assert pair.len() == 2
+        let original: u64 = match pair[1] {{ .Array {{ field0: items }} => items.len(), _ => 7u64 }}
+        assert original == {owner}u64
+        match pair[0] {{
+            .Bool {{ field0: bit }} => if bit {{ 3u64 }} else {{ 2u64 }},
+            .Array {{ field0: nested }} => 10u64 + nested.len(),
+            .Null => 1u64,
+            _ => 99u64
+        }}
+    }}
+}}
+assert score == {selected}u64
+let remaining: u64 = match v {{ .Array {{ field0: items }} => items.len(), _ => 7u64 }}
+assert remaining == {owner}u64
+"#);
+        rows.push(json!({"symbol": "usize_index_into_mut", "kind": "state", "body": body}));
+    }
+    println!("{}", serde_json::to_string(&rows).unwrap());
+}
+'''
+
 @unittest.skipUnless((JSON / "Cargo.toml").is_file() and shutil.which("blood"),
                      "requires pinned serde_json and native Blood")
 class JsonNumberCoverage(unittest.TestCase):
@@ -284,6 +390,24 @@ class JsonNumberCoverage(unittest.TestCase):
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("unknown or blocked", bad.stderr + bad.stdout)
         return rows, report
+
+    def test_keyed_object_loan(self):
+        symbol = "str_index_into_mut"
+        with tempfile.TemporaryDirectory() as tmp:
+            rows, report = self.coverage(Path(tmp), KEY_ORACLE, symbol)
+        self.assertEqual(len(rows), 9)
+        body = report["bodies"][symbol]
+        self.assertEqual(len(body["comparisons"]), 9)
+        self.assertEqual(set(body["reached_by"]), set(body["comparisons"]))
+
+    def test_indexed_array_loan(self):
+        symbol = "usize_index_into_mut"
+        with tempfile.TemporaryDirectory() as tmp:
+            rows, report = self.coverage(Path(tmp), INDEX_ORACLE, symbol)
+        self.assertEqual(len(rows), 7)
+        body = report["bodies"][symbol]
+        self.assertEqual(len(body["comparisons"]), 7)
+        self.assertEqual(set(body["reached_by"]), set(body["comparisons"]))
 
     def test_unicode_escape_coverage(self):
         symbol = "read__StrRead__a__decode_hex_escape"

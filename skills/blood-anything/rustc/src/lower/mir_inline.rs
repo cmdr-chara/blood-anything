@@ -167,9 +167,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         };
         // Even a closed type can project through an opaque impl Iterator.
         // Keep unresolved aliases for the caller's rejection checks.
-        self.tcx()
+        let normalized = self
+            .tcx()
             .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(ty))
-            .unwrap_or(ty)
+            .unwrap_or(ty);
+        crate::types::reveal_local_iterators_deep(self.tcx(), normalized, 0)
     }
 
     fn instantiate_ty(&self, value: Ty<'tcx>) -> Ty<'tcx> {
@@ -3779,7 +3781,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                 let ty = self.place_ty(*place);
                 let typing_env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
                 if ty.needs_drop(self.tcx(), typing_env)
-                    && self.machine_user_drop(ty, 0)
+                    && self.lower.program.types.has_observable_drop(ty, ty::TypingEnv::post_analysis(self.tcx(), self.lower.id))
                 {
                     path.remove(&start);
                     return Err(format!("mir observable drop {ty}"));
@@ -5372,7 +5374,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     let ty = self.place_ty(*place);
                     if let Some(cells) = cells {
                         cells.release(ty, cells.slot(*place)?, &mut lines)?;
-                    } else if self.machine_user_drop(ty, 0)
+                    } else if self.lower.program.types.has_observable_drop(ty, ty::TypingEnv::post_analysis(self.tcx(), self.lower.id))
                         && !(data.is_cleanup && self.cloned_getter_input(*place, ty))
                     {
                         return Err("machine observable drop".into());
@@ -5884,76 +5886,6 @@ else "
         })
     }
 
-    // True when dropping this type runs any user-written Drop impl. Trivial
-    // glue (owned standard containers, arrays, options of plain data) only
-    // releases memory, which Blood does not expose as an effect. Recursive
-    // types revisit themselves through those containers; the repeated type
-    // adds no new destructor beyond the occurrence already being inspected.
-    fn machine_user_drop(&self, ty: Ty<'tcx>, depth: usize) -> bool {
-        self.machine_user_drop_seen(ty, depth, &[])
-    }
-
-    fn machine_user_drop_seen(&self, ty: Ty<'tcx>, depth: usize, seen: &[Ty<'tcx>]) -> bool {
-        let tcx = self.tcx();
-        if !ty.needs_drop(tcx, ty::TypingEnv::post_analysis(tcx, self.lower.id)) {
-            return false;
-        }
-        if seen.contains(&ty) {
-            return false;
-        }
-        if depth > 8 {
-            return true;
-        }
-        let mut nested_seen = seen.to_vec();
-        nested_seen.push(ty);
-        match ty.kind() {
-            ty::Adt(def, args) => {
-                // Only ordinary owned allocations have an inert release.
-                // Shared handles can run callbacks or expose a count change.
-                if tcx.is_lang_item(def.did(), LangItem::String) {
-                    return false;
-                }
-                if def.is_box() || tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) {
-                    return !self.lower.program.types.global_allocator(args)
-                        || self.machine_user_drop_seen(args.type_at(0), depth + 1, &nested_seen);
-                }
-                let standard_owned_map = matches!(tcx.crate_name(def.did().krate).as_str(), "alloc" | "std")
-                    && matches!(
-                        tcx.def_path_str(def.did()).as_str(),
-                        "alloc::collections::BTreeMap"
-                            | "alloc::collections::BTreeSet"
-                            | "std::collections::BTreeMap"
-                            | "std::collections::BTreeSet"
-                    );
-                if standard_owned_map {
-                    if !self.lower.program.types.global_allocator(args) {
-                        return true;
-                    }
-                    let contents = args.types().count().saturating_sub(1);
-                    return args
-                        .types()
-                        .take(contents)
-                        .any(|element| self.machine_user_drop_seen(element, depth + 1, &nested_seen));
-                }
-                // A non-generic struct can have drop-bearing fields too.
-                def.has_dtor(tcx) || def.all_fields().any(|field| {
-                    self.machine_user_drop_seen(
-                        field.ty(tcx, args).skip_normalization(),
-                        depth + 1,
-                        &nested_seen,
-                    )
-                })
-            }
-            ty::Tuple(elems) => elems
-                .iter()
-                .any(|elem| self.machine_user_drop_seen(elem, depth + 1, &nested_seen)),
-            ty::Array(elem, _) | ty::Slice(elem) => {
-                self.machine_user_drop_seen(*elem, depth + 1, &nested_seen)
-            }
-            _ => true,
-        }
-    }
-
     fn closure_operand(
         &self,
         operand: &mir::Operand<'tcx>,
@@ -6308,6 +6240,244 @@ if {old} < ({place}).1 {{
 }} else {{
 {output}.None
 }} }}"
+        );
+        Ok(Some(MirValue {
+            text,
+            ty: dest_ty,
+            shape: MirShape::Plain,
+        }))
+    }
+
+    // Numeric states of the standard range adapters are owned, inert cursors.
+    // Chain's Option fields are part of the iterator state, so copying the
+    // active cursor out, advancing it, and writing the reconstructed Option
+    // back is exactly `and_then_or_clear`: the primary side is cleared only
+    // after it is observed exhausted, while the secondary side is not fused.
+    // Rev swaps the direction of the inner double-ended cursor. Only unsigned
+    // integer ranges are leaves; other iterators remain for the generic MIR
+    // machinery or conservative rejection.
+    fn numeric_chain_item(&self, ty: Ty<'tcx>, depth: usize) -> Option<Ty<'tcx>> {
+        if depth > 8 {
+            return None;
+        }
+        if self.lower.program.types.integer_range(ty) {
+            let ty::Adt(_, args) = ty.kind() else { return None };
+            let item = args.type_at(0);
+            return matches!(item.kind(), ty::Uint(_)).then_some(item);
+        }
+        let ty::Adt(_, args) = ty.kind() else { return None };
+        match crate::types::std_iter_adaptor(self.tcx(), ty)? {
+            "rev" | "cycle" => self.numeric_chain_item(args.type_at(0), depth + 1),
+            "chain" => {
+                let left = self.numeric_chain_item(args.type_at(0), depth + 1)?;
+                let right = self.numeric_chain_item(args.type_at(1), depth + 1)?;
+                (left == right).then_some(left)
+            }
+            _ => None,
+        }
+    }
+
+    fn numeric_chain_step(
+        &mut self,
+        ty: Ty<'tcx>,
+        place: &str,
+        back: bool,
+        depth: usize,
+    ) -> Result<Option<String>, String> {
+        if depth > 8 {
+            return Ok(None);
+        }
+        let Some(item_ty) = self.numeric_chain_item(ty, depth) else {
+            return Ok(None);
+        };
+        let item = self.lower.ty(item_ty)?;
+        if self.lower.program.types.integer_range(ty) {
+            let value = format!("baMachineRangeValue{}x{}", self.depth, depth);
+            let step = if back {
+                format!(
+                    "if {place}.0 >= {place}.1 {{ Option<{item}>.None }} else {{ {place}.1 -= 1\n    Option<{item}>.Some({place}.1) }}"
+                )
+            } else {
+                format!(
+                    "if {place}.0 >= {place}.1 {{ Option<{item}>.None }} else {{ let {value}: {item} = {place}.0\n    {place}.0 += 1\n    Option<{item}>.Some({value}) }}"
+                )
+            };
+            return Ok(Some(step));
+        }
+        let ty::Adt(_, args) = ty.kind() else { return Ok(None) };
+        match crate::types::std_iter_adaptor(self.tcx(), ty) {
+            Some("rev") => self.numeric_chain_step(
+                args.type_at(0),
+                &format!("({place}).iter"),
+                !back,
+                depth + 1,
+            ),
+            Some("chain") => {
+                let (primary, secondary) = if back { ("b", "a") } else { ("a", "b") };
+                let primary_ty = args.type_at(usize::from(back));
+                let secondary_ty = args.type_at(usize::from(!back));
+                let primary_rendered = self.lower.ty(primary_ty)?;
+                let secondary_rendered = self.lower.ty(secondary_ty)?;
+                let primary_option = Self::constructor_path(&format!("Option<{primary_rendered}>"));
+                let secondary_option = Self::constructor_path(&format!("Option<{secondary_rendered}>"));
+                let n = format!("{}x{}", self.depth, depth);
+                let out = format!("baChainOut{n}");
+                let primary_state = format!("baChainPrimary{n}");
+                let primary_input = format!("baChainPrimaryInput{n}");
+                let primary_result = format!("baChainPrimaryResult{n}");
+                let secondary_state = format!("baChainSecondary{n}");
+                let secondary_input = format!("baChainSecondaryInput{n}");
+                let secondary_result = format!("baChainSecondaryResult{n}");
+                let Some(primary_step) = self.numeric_chain_step(
+                    primary_ty,
+                    &primary_state,
+                    back,
+                    depth + 1,
+                )? else {
+                    return Ok(None);
+                };
+                let Some(secondary_step) = self.numeric_chain_step(
+                    secondary_ty,
+                    &secondary_state,
+                    back,
+                    depth + 1,
+                )? else {
+                    return Ok(None);
+                };
+                Ok(Some(format!(
+                    "{{ let {out}: Option<{item}> = .None
+match ({place}).{primary} {{
+  .Some({primary_input}) => {{
+    let {primary_state}: {primary_rendered} = {primary_input}
+    let {primary_result}: Option<{item}> = {primary_step}
+    ({place}).{primary} = (match {primary_result} {{ .Some(_) => {primary_option}.Some({primary_state}), .None => {primary_option}.None }})
+    {out} = {primary_result}
+  }}
+  .None => {{}}
+}}
+if (match {out} {{ .None => (0i64), .Some(_) => (1i64) }}) == (0i64) {{
+  match ({place}).{secondary} {{
+    .Some({secondary_input}) => {{
+      let {secondary_state}: {secondary_rendered} = {secondary_input}
+      let {secondary_result}: Option<{item}> = {secondary_step}
+      ({place}).{secondary} = {secondary_option}.Some({secondary_state})
+      {out} = {secondary_result}
+    }}
+    .None => {{}}
+  }}
+}}
+{out} }}"
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    // Intercept the concrete standard adapter `next` implementation before
+    // entering its MIR. This is not a user-shape match: the receiver type
+    // itself is core::iter::Chain/Rev and the leaf operation is the lang-item
+    // integer Range step. The generated state transitions are the exact std
+    // implementations cited above.
+    fn machine_numeric_chain_next(
+        &mut self,
+        method: rustc_span::def_id::DefId,
+        inputs: &[MirValue<'tcx>],
+        dest_ty: Ty<'tcx>,
+    ) -> Result<Option<MirValue<'tcx>>, String> {
+        let is_next = self
+            .tcx()
+            .opt_associated_item(method)
+            .and_then(|item| item.trait_item_def_id())
+            .is_some_and(|item| self.tcx().is_lang_item(item, LangItem::IteratorNext));
+        if !is_next || inputs.len() != 1 {
+            return Ok(None);
+        }
+        let receiver_ty = inputs[0].ty.peel_refs();
+        let Some(item_ty) = self.numeric_chain_item(receiver_ty, 0) else {
+            return Ok(None);
+        };
+        if self.lower.program.types.integer_range(receiver_ty) {
+            return Ok(None);
+        }
+        if !matches!(inputs[0].shape, MirShape::MutablePlace) {
+            return Err("machine numeric chain receiver is not a stable place".into());
+        }
+        let Some(option_def) = dest_ty.ty_adt_def() else {
+            return Err("machine numeric chain output".into());
+        };
+        if !self.tcx().is_lang_item(option_def.did(), LangItem::Option) {
+            return Err("machine numeric chain output type".into());
+        }
+        let ty::Adt(_, option_args) = dest_ty.kind() else {
+            return Err("machine numeric chain option".into());
+        };
+        if option_args.type_at(0) != item_ty {
+            return Err("machine numeric chain item type".into());
+        }
+        let Some(text) = self.numeric_chain_step(receiver_ty, &inputs[0].text, false, 0)? else {
+            return Ok(None);
+        };
+        Ok(Some(MirValue {
+            text,
+            ty: dest_ty,
+            shape: MirShape::Plain,
+        }))
+    }
+
+    // vec::IntoIter is represented as the remaining backing Vec. Removing
+    // index zero therefore yields exactly the next remaining element and the
+    // new state is exactly the remaining sequence. This is restricted to
+    // Copy payloads so the positional move cannot change drop order or copy
+    // a value with ownership semantics.
+    fn machine_vec_into_iter_next(
+        &mut self,
+        method: rustc_span::def_id::DefId,
+        inputs: &[MirValue<'tcx>],
+        dest_ty: Ty<'tcx>,
+    ) -> Result<Option<MirValue<'tcx>>, String> {
+        let is_next = self
+            .tcx()
+            .opt_associated_item(method)
+            .and_then(|item| item.trait_item_def_id())
+            .is_some_and(|item| self.tcx().is_lang_item(item, LangItem::IteratorNext));
+        if !is_next || inputs.len() != 1 {
+            return Ok(None);
+        }
+        let receiver_ty = inputs[0].ty.peel_refs();
+        let Some(item_ty) = self.lower.program.types.vec_into_iter_item(receiver_ty) else {
+            return Ok(None);
+        };
+        if !self.lower.program.types.is_copy(item_ty)
+            || item_ty.walk().any(|part| {
+                part.as_type().is_some_and(|part| {
+                    matches!(part.kind(), ty::Ref(..) | ty::Dynamic(..) | ty::Alias(..))
+                })
+            })
+        {
+            return Ok(None);
+        }
+        if !matches!(inputs[0].shape, MirShape::MutablePlace) {
+            return Err("machine vec cursor receiver is not a stable place".into());
+        }
+        let Some(option_def) = dest_ty.ty_adt_def() else {
+            return Err("machine vec cursor output".into());
+        };
+        if !self.tcx().is_lang_item(option_def.did(), LangItem::Option) {
+            return Err("machine vec cursor output type".into());
+        }
+        let ty::Adt(_, option_args) = dest_ty.kind() else {
+            return Err("machine vec cursor option".into());
+        };
+        if option_args.type_at(0) != item_ty {
+            return Err("machine vec cursor item type".into());
+        }
+        let place = inputs[0].text.clone();
+        let item = self.lower.ty(item_ty)?;
+        let output = self.lower.ty(dest_ty)?;
+        let value = format!("baVecCursor{}x{}", self.depth, inputs.len());
+        let text = format!(
+            "if {place}.len() == 0 {{ {output}.None }} else {{ let {value}: {item} = match (try {place}.remove(0)) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}
+{output}.Some({value}) }}"
         );
         Ok(Some(MirValue {
             text,
@@ -7379,6 +7549,12 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             return Ok(operation);
         }
         let (resolved, resolved_args) = self.lower.resolved(id, nested_args);
+        if let Some(next) = self.machine_numeric_chain_next(resolved, &inputs, dest_ty)? {
+            return Ok(next);
+        }
+        if let Some(next) = self.machine_vec_into_iter_next(resolved, &inputs, dest_ty)? {
+            return Ok(next);
+        }
         if let Some(next) = self.machine_range_next(resolved, &inputs, dest_ty)? {
             return Ok(next);
         }
@@ -7716,6 +7892,38 @@ impl<'tcx> Lower<'_, 'tcx> {
         site: &'tcx Expr<'tcx>,
         hir_args: &[&'tcx Expr<'tcx>],
     ) -> Result<Option<String>, String> {
+        self.external_mir_mut_call_inner(id, args, site, hir_args, None)
+    }
+
+    // The receiver of a consumed iterator can be bound once by the caller and
+    // then advanced repeatedly. In that case the remaining HIR arguments are
+    // only the non-receiver inputs; ordinary calls pass the receiver as
+    // hir_args[0] exactly as rustc does.
+    pub(super) fn external_mir_mut_call_bound(
+        &mut self,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        site: &'tcx Expr<'tcx>,
+        receiver_place: &str,
+        receiver_ty: Ty<'tcx>,
+    ) -> Result<Option<String>, String> {
+        self.external_mir_mut_call_inner(
+            id,
+            args,
+            site,
+            &[],
+            Some((receiver_place, receiver_ty)),
+        )
+    }
+
+    fn external_mir_mut_call_inner(
+        &mut self,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        site: &'tcx Expr<'tcx>,
+        hir_args: &[&'tcx Expr<'tcx>],
+        bound_receiver: Option<(&str, Ty<'tcx>)>,
+    ) -> Result<Option<String>, String> {
         // An unsafe trait-method contract is a caller precondition, not an
         // effect. Inputs satisfying it must be exact; violations are already
         // Rust UB and may become traps in the checked representation below.
@@ -7738,7 +7946,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         }
         let body = self.tcx.optimized_mir(id);
-        if body.arg_count != hir_args.len() || hir_args.is_empty() {
+        let bound = bound_receiver.is_some();
+        if body.arg_count == 0 || hir_args.len() + usize::from(bound) != body.arg_count {
             return Ok(None);
         }
         let input_types: Vec<_> = {
@@ -7809,33 +8018,47 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         }
         let mut lines = Vec::new();
-        let raw_receiver_ty = self.check.expr_ty(hir_args[0]);
-        let receiver_ty = crate::types::reveal_local_iterator(self.tcx, raw_receiver_ty);
-        let temporary_receiver = receiver_ty != raw_receiver_ty
-            && !receiver_ty.is_ref()
-            && !hir_args[0].is_syntactic_place_expr()
-            && !receiver_ty.needs_drop(
-                self.tcx,
-                ty::TypingEnv::post_analysis(self.tcx, self.id),
-            );
-        let receiver_place = if temporary_receiver {
-            // An owned non-place temporary cannot be observed after the call.
-            // It can therefore be materialized as a mutable machine slot; the
-            // needs_drop check above excludes an end-of-scope Drop effect.
-            let temporary = self.unique_local(format!(
-                "baMaTemp{}",
-                site.hir_id.local_id.as_u32()
-            ));
-            let rendered = self.ty(receiver_ty)?;
-            let value = self.expr(hir_args[0])?;
-            lines.push(format!("let {temporary}: {rendered} = {value}"));
-            temporary
+        let (receiver_ty, receiver_place) = if let Some((place, receiver_ty)) = bound_receiver {
+            (receiver_ty, place.to_owned())
         } else {
-            let Some(place) = self.exclusive_place(hir_args[0], &mut lines)? else {
-                return Ok(None);
+            let raw_receiver_ty = self.check.expr_ty(hir_args[0]);
+            let receiver_ty = crate::types::reveal_local_iterators_deep(self.tcx, raw_receiver_ty, 0);
+            let temporary_receiver = receiver_ty != raw_receiver_ty
+                && !receiver_ty.is_ref()
+                && !hir_args[0].is_syntactic_place_expr()
+                && !receiver_ty.needs_drop(
+                    self.tcx,
+                    ty::TypingEnv::post_analysis(self.tcx, self.id),
+                );
+            let place = if temporary_receiver {
+                // An owned non-place temporary cannot be observed after the call.
+                // It can therefore be materialized as a mutable machine slot; the
+                // needs_drop check above excludes an end-of-scope Drop effect.
+                let temporary = self.unique_local(format!(
+                    "baMaTemp{}",
+                    site.hir_id.local_id.as_u32()
+                ));
+                let rendered = self.ty(receiver_ty)?;
+                let value = self.expr(hir_args[0])?;
+                lines.push(format!("let {temporary}: {rendered} = {value}"));
+                temporary
+            } else {
+                let Some(place) = self.exclusive_place(hir_args[0], &mut lines)? else {
+                    return Ok(None);
+                };
+                place
             };
-            place
+            (receiver_ty, place)
         };
+        let ty::Ref(_, expected_receiver, hir::Mutability::Mut) = input_types[0].kind() else {
+            return Ok(None);
+        };
+        let receiver_matches = receiver_ty == *expected_receiver
+            || matches!(receiver_ty.kind(),
+                ty::Ref(_, inner, hir::Mutability::Mut) if *inner == *expected_receiver);
+        if !receiver_matches {
+            return Ok(None);
+        }
         let mut machine = MirInline {
             lower: self,
             body,
@@ -7857,7 +8080,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             .insert(mir::Local::from_usize(1), receiver_place);
         let mut env: HashMap<mir::Local, MirValue<'tcx>> = HashMap::new();
         let mut declarations = Vec::new();
-        for (index, arg) in hir_args.iter().enumerate().skip(1) {
+        let extra_args = if bound { hir_args } else { &hir_args[1..] };
+        for (extra_index, arg) in extra_args.iter().enumerate() {
+            let index = extra_index + 1;
             let input_ty = input_types[index];
             let local = mir::Local::from_usize(index + 1);
             let name = format!("baMa0x{}", local.as_usize());

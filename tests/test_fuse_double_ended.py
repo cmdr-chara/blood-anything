@@ -187,6 +187,39 @@ fn main() {
     let mut p = Wheel { next: 0, end: 2 }.pad_using(5, |i| 100 + i as u64);
     let ps: Vec<u64> = (0..6).map(|_| p.next_back().unwrap_or(999)).collect();
     println!("pad:{}", ps.iter().map(u64::to_string).collect::<Vec<_>>().join(","));
+    for (end, required) in [(0, 0), (0, 5), (2, 5), (5, 2), (4, 4)] {
+        for (front, back) in [(0, 0), (1, 0), (0, 1), (1, 1), (3, 0), (0, 3), (3, 3)] {
+            let mut fills = 0;
+            let mut input = Wheel { next: 0, end }.pad_using(required, |i| {
+                fills += 1;
+                fills * 10 + i as u64
+            });
+            for _ in 0..front { input.next(); }
+            for _ in 0..back { input.next_back(); }
+            let mut calls = 0;
+            let result = input.fold(7u64, |acc, item| {
+                calls += 1;
+                acc * 100 + item + calls
+            });
+            println!("fold {end} {required} {front} {back}:{result} {calls}");
+        }
+    }
+    for end in 0..=4 {
+        for taken in 0..=2 * end + 1 {
+            let mut separators = 0;
+            let mut input = Itertools::intersperse_with(Wheel { next: 0, end }, || {
+                separators += 1;
+                20 + separators
+            });
+            for _ in 0..taken { input.next(); }
+            let mut calls = 0;
+            let result = input.fold(7u64, |acc, item| {
+                calls += 1;
+                acc * 100 + item + calls
+            });
+            println!("intersperse {end} {taken}:{result} {calls}");
+        }
+    }
 }
 '''
 
@@ -201,6 +234,20 @@ pub struct Fill {  }
 impl BaFnMutV<u64, u64> for Fill {
     fn invoke(mut this: Self, move arg0: u64) -> u64 {
         100 + arg0
+    }
+}
+
+pub struct Counter { fills: u64 }
+impl BaTrait_intersperse_IntersperseElement<u64> for Counter {
+    fn generate_Item(mut this: Self) -> u64 {
+        this.fills += 1
+        20 + this.fills
+    }
+}
+impl BaFnMutV<u64, u64> for Counter {
+    fn invoke(mut this: Self, move arg0: u64) -> u64 {
+        this.fills += 1
+        this.fills * 10 + arg0
     }
 }
 '''
@@ -318,6 +365,67 @@ test "fuse len and next_back direct generic" {
             self.assertIsNone(items["<zip_longest::ZipLongest<T, U> as std::iter::DoubleEndedIterator>::next_back"]["todo"])
             self.assertIsNone(items["<pad_tail::PadUsing<I, F> as std::iter::DoubleEndedIterator>::next_back"]["todo"])
 
+            self.assertIsNone(items["<pad_tail::PadUsing<I, F> as std::iter::Iterator>::fold"]["todo"])
+            folds = []
+            for label, result in rows.items():
+                if not label.startswith("fold "):
+                    continue
+                _, end, required, front, back = label.split()
+                value, calls = result.split()
+                folds.append(f"""
+test "{label}" {{
+    let input = pad_using<u64, Wheel, Counter>(
+        move Wheel {{ next: 0, end: {end}, marks: 0 }}, {required}, move Counter {{ fills: 0 }})
+    for i in 0u64..{front}u64 {{
+        let taken = pad_tail__PadUsing_I__F__next<u64, Wheel, Counter>(mut input)
+    }}
+    for j in 0u64..{back}u64 {{
+        let taken = pad_tail__PadUsing_I__F__next_back<u64, Wheel, Counter>(mut input)
+    }}
+    let calls = 0u64
+    let result = pad_tail__PadUsing_I__F__fold<u64, Wheel, Counter, u64>(move input, move 7u64,
+        {{ (move a: u64, move x: u64) -> u64 => {{
+            calls += 1u64
+            a * 100u64 + x + calls
+        }} }})
+    assert result == {value}u64
+    assert calls == {calls}u64
+}}
+""")
+            self.assertEqual(len(folds), 35)
+            self.assertIsNone(items["<intersperse::IntersperseWith<I, ElemF> as std::iter::Iterator>::fold"]["todo"])
+            # IntersperseWith::next is still blocked. Reconstruct its three
+            # possible peek states after the prefix consumed by the Rust oracle.
+            for end in range(5):
+                for taken in range(2 * end + 2):
+                    label = f"intersperse {end} {taken}"
+                    value, calls = rows[label].split()
+                    cursor = ".None"
+                    peek = ".None" if taken == 0 else ".Some(Option<u64>.None)"
+                    if taken == 0 or taken < 2 * end:
+                        position = 0 if taken == 0 else taken // 2 + 1
+                        cursor = f".Some(Wheel {{ next: {position}, end: {end}, marks: 0 }})"
+                        if taken and taken % 2 == 0:
+                            peek = f".Some(Option<u64>.Some({position - 1}))"
+                    generated = min(taken // 2, max(0, end - 1))
+                    folds.append(f"""
+test "{label}" {{
+    let input = IntersperseWith<Wheel, Counter, u64> {{
+        iter: Ext_std__iter__Fuse<Wheel> {{ iter: {cursor} }},
+        element: Counter {{ fills: {generated} }},
+        peek: {peek}
+    }}
+    let calls = 0u64
+    let result = intersperse__IntersperseWith_I__ElemF__fold<u64, Wheel, Counter, u64>(move input, move 7u64,
+        {{ (move a: u64, move x: u64) -> u64 => {{
+            calls += 1u64
+            a * 100u64 + x + calls
+        }} }})
+    assert result == {value}u64
+    assert calls == {calls}u64
+}}
+""")
+
             def both(a, b):
                 return f"Option<EitherOrBoth<u64, u64>>.Some(EitherOrBoth<u64, u64>.Both {{ field0: {a}, field1: {b} }})"
             def right(b):
@@ -337,6 +445,7 @@ test "fuse len and next_back direct generic" {
                 "namespace baport\n"
                 + ITERTOOLS_WITNESS
                 + REAL_WITNESS_EXTRA
+                + "".join(folds)
                 + r"""
 fn encode_zip(x: Option<EitherOrBoth<u64, u64>>) -> u64 {
     match x {
@@ -359,8 +468,9 @@ fn encode_zip(x: Option<EitherOrBoth<u64, u64>>) -> u64 {
             )
             native, check = run_native_and_check(port, test)
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
+            self.assertIn("listed=0 picked=66 executed=66 passed=66 failed=0 skipped=0 refused=0", native.stdout)
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertTrue(json.loads(check.stdout)["ok"])
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
 
 

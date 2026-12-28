@@ -92,6 +92,8 @@ pub fn std_iter_adaptor(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<&'static str> {
         "std::iter::Enumerate" | "core::iter::Enumerate" => Some("enumerate"),
         "std::iter::Skip" | "core::iter::Skip" => Some("skip"),
         "std::iter::Take" | "core::iter::Take" => Some("take"),
+        "std::iter::Zip" | "core::iter::Zip" | "std::iter::adapters::zip::Zip"
+        | "core::iter::adapters::zip::Zip" => Some("zip"),
         _ => None,
     }
 }
@@ -194,6 +196,51 @@ pub fn reveal_local_iterator<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> 
         tcx.type_of(def_id).instantiate(tcx, alias.args).skip_normalization()
     } else {
         ty
+    }
+}
+
+// Opaque iterators are often nested inside a concrete standard adapter
+// (`Take<impl Iterator>` or `Zip<_, impl Iterator>`). Revealing only the
+// outer type leaves rustc trait resolution stuck at the opaque Self type.
+// Rebuild the ordinary type constructors here while replacing every local
+// opaque iterator leaf by its single hidden state type. Region erasure is
+// irrelevant to this operation; non-type arguments are preserved unchanged.
+pub fn reveal_local_iterators_deep<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: usize) -> Ty<'tcx> {
+    if depth > 16 {
+        return ty;
+    }
+    let revealed = reveal_local_iterator(tcx, ty);
+    if revealed != ty {
+        return reveal_local_iterators_deep(tcx, revealed, depth + 1);
+    }
+    match ty.kind() {
+        ty::Adt(def, args) => {
+            if !args.iter().any(|arg| arg.as_type().is_some_and(|part| part.has_aliases())) {
+                return ty;
+            }
+            let changed = tcx.mk_args_from_iter(args.iter().map(|arg| {
+                if let Some(part) = arg.as_type() {
+                    reveal_local_iterators_deep(tcx, part, depth + 1).into()
+                } else {
+                    arg
+                }
+            }));
+            Ty::new_adt(tcx, *def, changed)
+        }
+        ty::Ref(region, inner, mutable) => Ty::new_ref(
+            tcx,
+            *region,
+            reveal_local_iterators_deep(tcx, *inner, depth + 1),
+            *mutable,
+        ),
+        ty::Tuple(parts) => Ty::new_tup(
+            tcx,
+            &parts
+                .iter()
+                .map(|part| reveal_local_iterators_deep(tcx, part, depth + 1))
+                .collect::<Vec<_>>(),
+        ),
+        _ => ty,
     }
 }
 
@@ -643,6 +690,24 @@ pub(crate) fn extend_once_argument<'tcx>(
         && extend_method(tcx, method)
         && iter_export(tcx, "once")? == ctor)
         .then_some(item)
+}
+
+// The standard Enumerate adapter exposes the inner iterator as its first
+// type argument, a concrete state representation rather than a
+// structurally guessed user type.
+pub fn enumerate_cursor_inner<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let ty::Adt(def, args) = ty.kind() else {
+        return None;
+    };
+    if tcx.crate_name(def.did().krate).as_str() != "core"
+        || !matches!(
+            tcx.def_path_str(def.did()).as_str(),
+            "std::iter::Enumerate" | "core::iter::Enumerate"
+        )
+    {
+        return None;
+    }
+    args.types().next()
 }
 
 // Definition paths keep traits that share a name distinct.
@@ -2881,7 +2946,11 @@ impl<'tcx> Types<'tcx> {
             ty::Alias(_, alias)
                 if let ty::AliasTyKind::Projection { def_id } = alias.kind
                     && let ty::Param(owner) = alias.args.type_at(0).kind()
-                    && let name = projection_name(tcx, owner.name, def_id) =>
+                    && let name = projection_name(
+                        tcx,
+                        projection_owner_name(owner.name, owner.index),
+                        def_id,
+                    ) =>
             {
                 if let Some((_, substituted)) = self
                     .projection_substitutions
@@ -3113,6 +3182,81 @@ impl<'tcx> Types<'tcx> {
         }
     }
 
+    // True when dropping this type runs any user-written Drop impl. Trivial
+    // glue (owned standard containers, arrays, options of plain data) only
+    // releases memory, which Blood does not expose as an effect. Recursive
+    // types revisit themselves through those containers; the repeated type
+    // adds no new destructor beyond the occurrence already being inspected.
+    pub(crate) fn has_observable_drop(&self, ty: Ty<'tcx>, env: ty::TypingEnv<'tcx>) -> bool {
+        self.observable_drop_seen(ty, env, &[])
+    }
+
+    fn observable_drop_seen(
+        &self,
+        ty: Ty<'tcx>,
+        env: ty::TypingEnv<'tcx>,
+        seen: &[Ty<'tcx>],
+    ) -> bool {
+        let tcx = self.tcx;
+        if !ty.needs_drop(tcx, env) {
+            return false;
+        }
+        if seen.contains(&ty) {
+            return false;
+        }
+        if seen.len() > 8 {
+            return true;
+        }
+        let mut nested_seen = seen.to_vec();
+        nested_seen.push(ty);
+        match ty.kind() {
+            ty::Adt(def, args) => {
+                // Only ordinary owned allocations have an inert release.
+                // Shared handles can run callbacks or expose a count change.
+                if tcx.is_lang_item(def.did(), crate::LangItem::String) {
+                    return false;
+                }
+                if def.is_box() || tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) {
+                    return !self.global_allocator(args)
+                        || self.observable_drop_seen(args.type_at(0), env, &nested_seen);
+                }
+                let standard_owned_map = matches!(tcx.crate_name(def.did().krate).as_str(), "alloc" | "std")
+                    && matches!(
+                        tcx.def_path_str(def.did()).as_str(),
+                        "alloc::collections::BTreeMap"
+                            | "alloc::collections::BTreeSet"
+                            | "std::collections::BTreeMap"
+                            | "std::collections::BTreeSet"
+                    );
+                if standard_owned_map {
+                    if !self.global_allocator(args) {
+                        return true;
+                    }
+                    let contents = args.types().count().saturating_sub(1);
+                    return args
+                        .types()
+                        .take(contents)
+                        .any(|element| self.observable_drop_seen(element, env, &nested_seen));
+                }
+                // A non-generic struct can have drop-bearing fields too.
+                def.has_dtor(tcx) || def.all_fields().any(|field| {
+                    self.observable_drop_seen(
+                        field.ty(tcx, args).skip_normalization(),
+                        env,
+                        &nested_seen,
+                    )
+                })
+            }
+            ty::Tuple(elems) => elems
+                .iter()
+                .any(|elem| self.observable_drop_seen(elem, env, &nested_seen)),
+            ty::Array(elem, _) | ty::Slice(elem) => {
+                self.observable_drop_seen(*elem, env, &nested_seen)
+            }
+            _ => true,
+        }
+    }
+
     fn shared_element_freeze(&self, ty: Ty<'tcx>) -> bool {
         let env = self
             .typing_env
@@ -3221,15 +3365,7 @@ impl<'tcx> Types<'tcx> {
     // type argument. Pairing it with the slice snapshot above is a concrete
     // state representation, not a structurally guessed user type.
     pub fn enumerate_inner(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
-        let ty::Adt(def, args) = ty.kind() else {
-            return None;
-        };
-        if self.tcx.crate_name(def.did().krate).as_str() != "core"
-            || !matches!(self.tcx.def_path_str(def.did()).as_str(), "std::iter::Enumerate" | "core::iter::Enumerate")
-        {
-            return None;
-        }
-        args.types().next()
+        enumerate_cursor_inner(self.tcx, ty)
     }
 
     pub fn enumerate_slice_iter_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {

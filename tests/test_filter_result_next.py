@@ -282,6 +282,9 @@ fn encode(value: Option<Result<u32, u32>>) -> u32 {
     }
 }
 fn encode_vec(value: Option<Result<u32, u32>>) -> u32 { encode(value) }
+fn reduce(acc: u64, item: Result<u32, u32>) -> u64 {
+    acc * 100 + u64::from(encode(Some(item)))
+}
 fn main() {
     let input = vec![Err(9), Ok(1), Ok(2), Ok(4)];
     let mut calls = 0;
@@ -315,6 +318,23 @@ fn main() {
     let mut it = input.into_iter().filter_map_ok(mapper);
     let (a, b, c, d) = (it.next_back(), it.next_back(), it.next_back(), it.next_back());
     println!("{}:{}:{}:{}:{}", encode_vec(a), encode_vec(b), encode_vec(c), encode_vec(d), reverse_calls);
+    for index in 0..=4 {
+        let values = vec![Err(9), Ok(1), Ok(2), Ok(4)];
+        let forward = values.into_iter().skip(index).filter_ok(|x| *x >= 2).fold(7, reduce);
+        let reverse = BackStream { index: index as u32 }.filter_ok(|x| *x >= 2).rfold(7, reduce);
+        let values = vec![Err(9), Ok(vec![1u8]), Ok(vec![2, 2]), Ok(vec![3, 3, 3])];
+        let mut calls = 0;
+        let mapped = values.clone().into_iter().skip(index).filter_map_ok(|x| {
+            calls += 1;
+            (x.len() >= 2).then(|| x.len() as u32 + calls)
+        }).fold(7, reduce);
+        let mut calls = 0;
+        let reversed = values.into_iter().take(4 - index).filter_map_ok(|x| {
+            calls += 1;
+            (x.len() >= 2).then(|| x[0] as u32 * 10 + calls)
+        }).rfold(7, reduce);
+        println!("{forward}:{reverse}:{mapped}:{reversed}");
+    }
 }
 """
 
@@ -327,6 +347,216 @@ class FilterResultNext(unittest.TestCase):
         translated = subprocess.run(CLI + [src, port], capture_output=True, text=True)
         self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
         return port, json.loads((port / "translation.json").read_text())
+
+    def test_filtered_reductions_preserve_dispatch_through_forwarders(self):
+        source = r"""
+pub struct Source<I> {
+    pub iter: I,
+}
+pub fn sum<I: Iterator<Item = u32>, G: FnMut(u32, u32) -> u32>(
+    s: Source<I>,
+    init: u32,
+    f: G,
+) -> u32 {
+    s.iter.filter(|v| *v != 2).fold(init, f)
+}
+pub fn reverse<I: DoubleEndedIterator<Item = u32>, G: FnMut(u32, u32) -> u32>(
+    s: Source<I>,
+    init: u32,
+    f: G,
+) -> u32 {
+    s.iter
+        .filter_map(|v| if v == 2 { None } else { Some(v) })
+        .rfold(init, f)
+}
+pub struct Basic {
+    pub pos: u32,
+}
+impl Iterator for Basic {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.pos >= 3 {
+            return None;
+        }
+        self.pos += 1;
+        Some(self.pos)
+    }
+}
+impl DoubleEndedIterator for Basic {
+    fn next_back(&mut self) -> Option<u32> {
+        if self.pos >= 3 {
+            return None;
+        }
+        self.pos += 1;
+        Some(4 - self.pos)
+    }
+}
+pub struct Special {
+    pub pos: u32,
+}
+impl Iterator for Special {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        None
+    }
+    fn fold<B, F: FnMut(B, u32) -> B>(self, init: B, mut f: F) -> B {
+        f(init, 8)
+    }
+}
+impl DoubleEndedIterator for Special {
+    fn next_back(&mut self) -> Option<u32> {
+        None
+    }
+    fn rfold<B, F: FnMut(B, u32) -> B>(self, init: B, mut f: F) -> B {
+        f(init, 9)
+    }
+}
+pub struct Fused<I> { iter: std::iter::Fuse<I> }
+pub fn fused<I: Iterator<Item = u32>>(s: Fused<I>, init: u32) -> u32 {
+    s.iter.fold(init, |a, x| a * 10 + x)
+}
+pub fn fused_forward<I: Iterator<Item = u32>>(s: Fused<I>) -> u32 {
+    fused(s, 7)
+}
+pub fn fused_call() -> u32 {
+    fused_forward(Fused { iter: Basic { pos: 0 }.fuse() })
+}
+pub fn fused_empty() -> u32 {
+    fused_forward(Fused { iter: Empty.fuse() })
+}
+pub fn fused_override() -> u32 {
+    fused_forward(Fused { iter: Special { pos: 0 }.fuse() })
+}
+pub fn mapped<I: Iterator<Item = u32>, G: FnMut(u32, u32) -> u32>(
+    s: Source<I>, init: u32, f: G,
+) -> u32 {
+    s.iter.map(|v| v + 1).fold(init, f)
+}
+pub fn reduce_map<I: Iterator<Item = u32>>(s: Source<I>) -> u32 {
+    mapped(s, 7, |a, x| a * 10 + x)
+}
+pub fn forward<I: Iterator<Item = u32>>(s: Source<I>) -> u32 {
+    sum(s, 7, |a, x| a * 10 + x)
+}
+pub fn backward<I: DoubleEndedIterator<Item = u32>>(s: Source<I>) -> u32 {
+    reverse(s, 7, |a, x| a * 10 + x)
+}
+pub struct Empty;
+impl Iterator for Empty {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> { None }
+}
+impl DoubleEndedIterator for Empty {
+    fn next_back(&mut self) -> Option<u32> { None }
+}
+pub fn empty() -> u32 { forward(Source { iter: Empty }) }
+pub fn empty_back() -> u32 { backward(Source { iter: Empty }) }
+pub struct CustomFilter;
+impl Iterator for CustomFilter {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> { None }
+    fn map<B, F: FnMut(u32) -> B>(self, _: F) -> std::iter::Map<Self, F> {
+        panic!("custom map")
+    }
+    fn filter<P: FnMut(&u32) -> bool>(self, _: P) -> std::iter::Filter<Self, P> {
+        panic!("custom filter")
+    }
+}
+pub fn call() -> u32 { forward(Source { iter: Basic { pos: 0 } }) }
+pub fn back() -> u32 { backward(Source { iter: Basic { pos: 0 } }) }
+pub fn custom() -> u32 { forward(Source { iter: Special { pos: 0 } }) }
+pub fn overridden() -> u32 { backward(Source { iter: Special { pos: 0 } }) }
+pub fn indirect() -> u32 { custom() }
+pub fn trap() -> u32 { forward(Source { iter: CustomFilter }) }
+pub fn map_trap() -> u32 { reduce_map(Source { iter: CustomFilter }) }
+pub fn map_call() -> u32 { reduce_map(Source { iter: Basic { pos: 0 } }) }
+pub fn map_empty() -> u32 { reduce_map(Source { iter: Empty }) }
+pub fn map_custom() -> u32 { reduce_map(Source { iter: Special { pos: 0 } }) }
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            oracle = root / "dispatch.rs"
+            oracle.write_text(source + """
+fn main() {
+    assert_eq!(empty(), 7);
+    assert_eq!(empty_back(), 7);
+    assert_eq!(call(), 713);
+    assert_eq!(back(), 731);
+    assert_eq!(custom(), 78);
+    assert_eq!(overridden(), 79);
+    assert_eq!(indirect(), 78);
+    assert!(std::panic::catch_unwind(trap).is_err());
+    assert!(std::panic::catch_unwind(map_trap).is_err());
+    assert_eq!(map_call(), 7234);
+    assert_eq!(map_empty(), 7);
+    assert_eq!(map_custom(), 79);
+    assert_eq!(fused_call(), 7123);
+    assert_eq!(fused_empty(), 7);
+    assert_eq!(fused_override(), 78);
+}
+""")
+            binary = root / "dispatch"
+            subprocess.run(["rustc", f"+{TOOLCHAIN}", oracle, "-o", binary], check=True)
+            output = subprocess.run([binary], capture_output=True, text=True, check=True)
+            self.assertIn("custom filter", output.stderr)
+            port, report = self.translate(root, source)
+            items = {item["name"]: item for item in report["functions"]}
+            for name in ("custom", "overridden", "map_custom"):
+                self.assertEqual(items[name]["todo"], "concrete trait witness", name)
+            self.assertEqual(items["indirect"]["todo"], "blocked by custom")
+            self.assertEqual(items["fused_override"]["todo"], "concrete trait witness")
+            self.assertEqual(items["map_trap"]["todo"], "blocked by reduce_map__CustomFilter")
+            self.assertEqual(items["trap"]["todo"], "blocked by forward__CustomFilter")
+            self.assertEqual(
+                {item["name"]: item["todo"] for item in report["instances"]},
+                {"forward__Empty": None, "backward__Empty": None,
+                 "fused__Empty": None, "fused_forward__Empty": None,
+                 "reduce_map__Empty": None, "reduce_map__CustomFilter": "concrete trait witness",
+                 "forward__CustomFilter": "concrete trait witness"},
+            )
+            test = port / "dispatch_test.blood"
+            test.write_text("""namespace baport
+
+priv fn start() -> Source<Basic> { Source<Basic> { iter: Basic { pos: 0 } } }
+
+priv fn no_items() -> Fused<Empty> {
+    Fused<Empty> { iter: Ext_std__iter__Fuse<Empty> { iter: .Some(Empty {}) } }
+}
+
+test "filtered reductions check both the constructor and the reduction" {
+    let cursor = Fused<Basic> { iter: Ext_std__iter__Fuse<Basic> { iter: .Some(Basic { pos: 0 }) } }
+    assert fused<Basic>(move cursor, 7) == 7123
+    assert fused<Empty>(move no_items(), 7) == 7
+    assert fused__Empty(move no_items(), 7) == 7
+    assert fused_forward<Empty>(move no_items()) == 7
+    assert fused_forward__Empty(move no_items()) == 7
+    assert fused_call() == 7123
+    assert fused_empty() == 7
+    assert sum<Basic>(move start(), 7, { (a: u32, x: u32) -> u32 => a * 10 + x }) == 713
+    assert reverse<Basic>(move start(), 7, { (a: u32, x: u32) -> u32 => a * 10 + x }) == 731
+    assert forward<Basic>(move start()) == 713
+    assert backward<Basic>(move start()) == 731
+    assert forward<Empty>(move Source<Empty> { iter: Empty {} }) == 7
+    assert backward<Empty>(move Source<Empty> { iter: Empty {} }) == 7
+    assert forward__Empty(move Source<Empty> { iter: Empty {} }) == 7
+    assert backward__Empty(move Source<Empty> { iter: Empty {} }) == 7
+    assert empty() == 7
+    assert empty_back() == 7
+    assert mapped<Basic>(move start(), 7, { (a: u32, x: u32) -> u32 => a * 10 + x }) == 7234
+    assert reduce_map<Basic>(move start()) == 7234
+    assert reduce_map__Empty(move Source<Empty> { iter: Empty {} }) == 7
+    assert map_call() == 7234
+    assert map_empty() == 7
+    assert call() == 713
+    assert back() == 731
+}
+""")
+            native, check = run_native_and_check(port, test)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertTrue(json.loads(check.stdout)["ok"])
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
 
     def test_field_find_checks_the_concrete_override_through_forwarders(self):
         source = r"""
@@ -522,7 +752,9 @@ test "filter result next keeps mutable callback state and owned payloads" {
             (root / "oracle/src/main.rs").write_text(REAL_ORACLE)
             oracle_build = subprocess.run(["cargo", "run", "--quiet", "--manifest-path", root / "oracle/Cargo.toml"], capture_output=True, text=True)
             self.assertEqual(oracle_build.returncode, 0, oracle_build.stdout + oracle_build.stderr)
-            self.assertEqual(oracle_build.stdout.strip().splitlines(), ["59:2:4:3", "58:5:3:2", "59:4:6:3", "31:22:59:99:3"])
+            results = oracle_build.stdout.strip().splitlines()
+            self.assertEqual(len(results), 9)
+            self.assertEqual(results[:4], ["59:2:4:3", "58:5:3:2", "59:4:6:3", "31:22:59:99:3"])
 
             port = root / "port"
             translated = subprocess.run(
@@ -535,6 +767,31 @@ test "filter result next keeps mutable callback state and owned payloads" {
             self.assertIsNone(items["adaptors__FilterOk_I__F__next_back"]["todo"])
             self.assertIsNone(items["adaptors__FilterMapOk_I__F__next"]["todo"])
             self.assertIsNone(items["adaptors__FilterMapOk_I__F__next_back"]["todo"])
+
+            folds = [
+                ("FilterOk", "fold", "ScalarStream", "Pred", "u32, u32"),
+                ("FilterOk", "rfold", "ScalarStream", "Pred", "u32, u32"),
+                ("FilterMapOk", "fold", "VecStream", "Mapper", "Vec<u8>, u32, u32"),
+                ("FilterMapOk", "rfold", "VecStream", "ReverseMapper", "Vec<u8>, u32, u32"),
+            ]
+            cases = []
+            for index, line in enumerate(results[4:]):
+                for (owner, method, stream, mapper, types), expected in zip(
+                    folds, line.split(":"), strict=True
+                ):
+                    symbol = f"adaptors__{owner}_I__F__{method}"
+                    self.assertIsNone(items[symbol]["todo"])
+                    params = f"{stream}, {mapper}, {types}"
+                    constructor = "filter_ok" if owner == "FilterOk" else "filter_map_ok"
+                    cases.append(
+                        f'test "{owner} {method} from {index}" {{\n'
+                        f"    let cursor = {constructor}<{params}>(move {stream} {{ index: {index} }}, "
+                        f"move {mapper} {{ calls: 0 }})\n"
+                        f"    assert {symbol}<{params}, u64>(move cursor, 7u64, "
+                        "{ (move acc: u64, move item: std.Result<u32, u32>) -> u64 => "
+                        "acc * 100u64 + encode(Option<std.Result<u32, u32>>.Some(item)).to_u64() }"
+                        f") == {int(expected)}u64\n}}"
+                    )
 
             test = port / "itertools_filter_result_test.blood"
             test.write_text(r'''namespace baport
@@ -602,10 +859,8 @@ impl BaTrait_std_iter_DoubleEndedIterator<std.Result<Vec<u8>, u32>> for VecStrea
     }
     fn nth_back(mut this: VecStream, move at: u64) -> Option<std.Result<Vec<u8>, u32>> { assert false }
 }
-@derive(Copy)
-pub struct BackStream { index: u32 }
-impl BaTrait_std_iter_DoubleEndedIterator<std.Result<u32, u32>> for BackStream {
-    fn next_back(mut this: BackStream) -> Option<std.Result<u32, u32>> {
+impl BaTrait_std_iter_DoubleEndedIterator<std.Result<u32, u32>> for ScalarStream {
+    fn next_back(mut this: ScalarStream) -> Option<std.Result<u32, u32>> {
         let out: Option<std.Result<u32, u32>> = match this.index {
             0 => Option<std.Result<u32, u32>>.Some(std.Result<u32, u32>.Err(8)),
             1 => Option<std.Result<u32, u32>>.Some(std.Result<u32, u32>.Ok(5)),
@@ -616,7 +871,7 @@ impl BaTrait_std_iter_DoubleEndedIterator<std.Result<u32, u32>> for BackStream {
         if out.is_some() { this.index += 1 }
         out
     }
-    fn nth_back(mut this: BackStream, move at: u64) -> Option<std.Result<u32, u32>> { assert false }
+    fn nth_back(mut this: ScalarStream, move at: u64) -> Option<std.Result<u32, u32>> { assert false }
 }
 @derive(Copy)
 pub struct Pred { calls: u32 }
@@ -661,12 +916,12 @@ test "real itertools filter_ok and filter_map_ok next" {
     assert encode(adaptors__FilterOk_I__F__next<ScalarStream, Pred, u32, u32>(mut scalar)) == 4
     assert scalar.f.calls == 3
 
-    let back = filter_ok<BackStream, Pred, u32, u32>(move BackStream { index: 0 }, move Pred { calls: 0 })
-    assert encode(adaptors__FilterOk_I__F__next_back<BackStream, Pred, u32, u32>(mut back)) == 58
+    let back = filter_ok<ScalarStream, Pred, u32, u32>(move ScalarStream { index: 0 }, move Pred { calls: 0 })
+    assert encode(adaptors__FilterOk_I__F__next_back<ScalarStream, Pred, u32, u32>(mut back)) == 58
     assert back.f.calls == 0
-    assert encode(adaptors__FilterOk_I__F__next_back<BackStream, Pred, u32, u32>(mut back)) == 5
+    assert encode(adaptors__FilterOk_I__F__next_back<ScalarStream, Pred, u32, u32>(mut back)) == 5
     assert back.f.calls == 1
-    assert encode(adaptors__FilterOk_I__F__next_back<BackStream, Pred, u32, u32>(mut back)) == 3
+    assert encode(adaptors__FilterOk_I__F__next_back<ScalarStream, Pred, u32, u32>(mut back)) == 3
     assert back.f.calls == 2
 
     let vec_it = filter_map_ok<VecStream, Mapper, Vec<u8>, u32, u32>(move VecStream { index: 0 }, move Mapper { calls: 0 })
@@ -687,11 +942,12 @@ test "real itertools filter_ok and filter_map_ok next" {
     assert encode(adaptors__FilterMapOk_I__F__next_back<VecStream, ReverseMapper, Vec<u8>, u32, u32>(mut reverse)) == 99
     assert reverse.f.calls == 3
 }
-''')
+''' + "\n".join(cases))
             native, check = run_native_and_check(port, test)
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
+            self.assertIn("listed=0 picked=21 executed=21 passed=21 failed=0 skipped=0 refused=0", native.stdout)
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertTrue(json.loads(check.stdout)["ok"])
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
 
 

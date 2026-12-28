@@ -4777,9 +4777,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                             if !function.traits.contains(&(tr.def_id(), owner.index)) {
                                 continue;
                             }
+                            let root = crate::types::projection_owner_name(owner.name, owner.index);
                             for item in crate::types::associated_types(self.tcx, tr.def_id()) {
-                                if crate::types::projection_name(self.tcx, owner.name, item) != name
-                                {
+                                if crate::types::projection_name(self.tcx, &root, item) != name {
                                     continue;
                                 }
                                 let args = ty::EarlyBinder::bind(self.tcx, tr.trait_ref.args)
@@ -6196,14 +6196,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // A constructor can invoke a callback before moving it into its
         // result. This parameter still has the owner's generic type F.
+        // Inlined iterator closures also have a verified capture slot for
+        // FnMut. Outside that scope use the ordinary callback checks,
+        // including the constraints on projected return types.
         if matches!(self.check.expr_ty(fun).kind(), ty::Param(_))
             && matches!(fun.kind, E::Path(_))
-            && self
-                .check
+            && let Some(kind) = self.check
                 .type_dependent_def_id(e.hir_id)
                 .and_then(|method| self.tcx.trait_of_assoc(method))
                 .and_then(|owner| self.tcx.fn_trait_kind_from_def_id(owner))
-                == Some(ty::ClosureKind::Fn)
+            && (kind == ty::ClosureKind::Fn
+                || (kind == ty::ClosureKind::FnMut && self.in_closure && self.closure_output.is_none()))
         {
             return self.stored_callback(e, fun, args);
         }
@@ -10916,6 +10919,86 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.tuple_constructor(id, output, item).map(Some)
     }
 
+    // Result::map can receive &mut F where F is a stored callable. Reuse
+    // its slot and declared FnMut input mode, including higher-ranked &T.
+    fn mapped_callback(
+        &mut self,
+        callback: &'tcx Expr<'tcx>,
+        input: Ty<'tcx>,
+        payload: &str,
+    ) -> Result<Option<String>, String> {
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, slot) = callback.kind else {
+            return Ok(None);
+        };
+        let ty = self.check.expr_ty(slot);
+        let ty::Param(param) = ty.kind() else { return Ok(None) };
+        if self.expr_local(slot).is_none()
+            || self.program.functions[&self.key].callables.contains_key(&param.index)
+            || !self.check.expr_adjustments(callback).is_empty()
+        {
+            return Ok(None);
+        }
+        let tcx = self.tcx;
+        for clause in tcx.param_env(self.id).caller_bounds() {
+            let Some(bound) = clause.as_trait_clause() else { continue };
+            let reference = tcx.instantiate_bound_regions_with_erased(bound).trait_ref;
+            if reference.self_ty() != ty { continue; }
+            let Some((name, ty::ClosureKind::FnMut, [argument])) =
+                crate::program::field_callback::witness(tcx, reference)
+                    .map(|(name, kind, inputs)| (name, kind, inputs.as_slice()))
+            else { continue };
+            if tcx.erase_and_anonymize_regions(input) != tcx.erase_and_anonymize_regions(*argument) {
+                continue;
+            }
+            let receiver = self.expr(slot)?;
+            let mode = if input.is_ref() { "" } else { "move " };
+            self.propagated_refs.borrow_mut().push(reference);
+            return Ok(Some(format!("{name}.invoke(mut {receiver}, {mode}{payload})")));
+        }
+        Ok(None)
+    }
+
+    // The borrowed error from as_ref never escapes a map followed by
+    // unwrap_or. For a literal default, eager evaluation has no effects.
+    fn borrowed_result_map_default(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        fallback: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let E::MethodCall(_, borrowed, [callback], _) = receiver.kind else { return Ok(None) };
+        let E::MethodCall(_, source, [], _) = borrowed.kind else { return Ok(None) };
+        let core_method = |expr: &Expr<'tcx>, name: &str| {
+            self.check.type_dependent_def_id(expr.hir_id).is_some_and(|id| {
+                self.tcx.trait_of_assoc(id).is_none()
+                    && self.tcx.crate_name(id.krate).as_str() == "core"
+                    && self.tcx.item_name(id).as_str() == name
+            })
+        };
+        if !matches!(fallback.kind, E::Lit(_))
+            || !self.check.expr_ty(fallback).is_bool()
+            || !core_method(receiver, "map")
+            || !core_method(borrowed, "as_ref")
+            || self.expr_local(source).is_none()
+        {
+            return Ok(None);
+        }
+        let Some((ok, _)) = result_parts(self.tcx, self.check.expr_ty(source).peel_refs()) else {
+            return Ok(None);
+        };
+        let Some((input, _)) = result_parts(self.tcx, self.check.expr_ty(borrowed)) else {
+            return Ok(None);
+        };
+        if !matches!(input.kind(), ty::Ref(_, inner, hir::Mutability::Not) if *inner == ok) {
+            return Ok(None);
+        }
+        let payload = self.unique_local("baSuccess".into());
+        let Some(body) = self.mapped_callback(callback, input, &payload)? else { return Ok(None) };
+        // A non-moving match borrows the payload for the predicate only.
+        let source = self.expr(source)?;
+        let default = self.expr(fallback)?;
+        Ok(Some(format!("match {source} {{ .Ok({payload}) => {body}, .Err(_) => {default} }}")))
+    }
+
     // Combinators over a Result kept as a value. The error payload moves
     // through unchanged for and_then/map (same E); every arm reconstructs
     // the output variant so no borrowing of the subject survives.
@@ -10931,6 +11014,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some((ok, err)) = result_parts(self.tcx, ty) else {
             return Err("Result combinator receiver".into());
         };
+        if let ("unwrap_or", [fallback]) = (name, args)
+            && let Some(code) = self.borrowed_result_map_default(receiver, fallback)?
+        {
+            return Ok(code);
+        }
         let types = &self.program.types;
         if [ty, output].into_iter().any(|t| types.borrowed(t) && !types.owned_text(t)) {
             return Err("borrowed Result combinator".into());
@@ -10955,6 +11043,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("Result combinator arity".into());
                 };
                 let body = if let Some(body) = self.constructor_callback(arg, &payload)? {
+                    Ok(body)
+                } else if name == "map"
+                    && !ok.is_ref()
+                    && let Some(body) = self.mapped_callback(arg, ok, &payload)?
+                {
                     Ok(body)
                 } else {
                     let previous_cr = self.closure_result_value;
@@ -12490,8 +12583,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         let writeback = if direct_place.is_some() {
             String::new()
         } else {
-            self.loan_writeback_place(&owner_place, &loan, &loan_name)
+            self.loan_writeback_place(&owner_place, &loan, &loan_name, extraction, &mut setup)?
         };
+        // Only a match arm currently has a slot for the captured position.
+        if !setup.is_empty() {
+            return Err("indexed loan requires direct match".into());
+        }
         Ok(Some((loan_name, extraction_code, writeback, direct_place)))
     }
 
@@ -14688,13 +14785,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mut item = binder.clone();
             let mut steps = Vec::new();
             let mut setup = pre;
-            // Extend consumes the whole flattened iterator. When every callback
-            // result is an owned fixed array, indexed eager traversal preserves
-            // the exact order: callback once per outer item, then its elements
-            // before the next outer item is polled.
-            if let E::MethodCall(_, outer, [f], _) = source_arg.kind
-                && self.iterator_method(source_arg, "flat_map")
+            // Extend consumes the whole flattened iterator, so either an owned
+            // fixed array or another representable finite iterator can be
+            // drained after each outer item before the outer iterator is
+            // polled again.
+            let mut flat_source = source_arg;
+            let mut flat_key = None;
+            if let E::Path(ref path) = source_arg.kind
+                && let Res::Local(key) = self.check.qpath_res(path, source_arg.hir_id)
+                && let Some(init) = self.lazy_iterators.get(&key).copied()
             {
+                flat_key = Some(key);
+                flat_source = init;
+            }
+            if let E::MethodCall(_, outer, [f], _) = flat_source.kind
+                && self.iterator_method(flat_source, "flat_map")
+            {
+                if let Some(key) = flat_key {
+                    self.lazy_iterators.remove(&key);
+                }
                 let inner_output = match *self.check.expr_ty(f).kind() {
                     ty::Closure(_, parts) => parts.as_closure().sig().skip_binder().output(),
                     ty::FnDef(id, _)
@@ -14706,6 +14815,86 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                     _ => return Err("flat_map extend callback".into()),
                 };
+                if !matches!(inner_output.kind(), ty::Array(..)) {
+                    let env = ty::TypingEnv::post_analysis(tcx, self.id);
+                    let method = self.check.type_dependent_def_id(flat_source.hir_id)
+                        .ok_or("flat_map method")?;
+                    if !self.check.expr_adjustments(outer).is_empty()
+                        || super::traits::iterator_method_overridden(
+                            tcx, env, method, self.check.expr_ty(outer),
+                        )
+                    {
+                        return Err("flat_map dispatch".into());
+                    }
+                    // Extend consumes every flattened item, so a callback
+                    // whose body is itself a representable finite iterator can
+                    // be nested exactly: construct it after each outer item,
+                    // drain it, then poll the outer iterator again.
+                    let E::Closure(closure) = f.kind else {
+                        return Err("flat_map extend output".into());
+                    };
+                    if self
+                        .tcx
+                        .closure_captures(closure.def_id)
+                        .iter()
+                        .any(|capture| !capture.is_by_ref())
+                    {
+                        return Err("flat_map extend closure capture".into());
+                    }
+                    let body = self.tcx.hir_body(closure.body);
+                    let [param] = body.params else {
+                        return Err("flat_map extend closure arity".into());
+                    };
+                    let Some(inner_item_ty) = super::iter::recv_item(tcx, env, inner_output) else {
+                        return Err("flat_map extend iterator item".into());
+                    };
+                    let erased = |ty| tcx.erase_and_anonymize_regions(ty);
+                    let borrowed = inner_item_ty.walk().any(|arg| {
+                        arg.as_region().is_some()
+                            || arg.as_type().is_some_and(|ty| ty.is_ref())
+                    });
+                    if erased(inner_item_ty) != erased(element)
+                        || inner_item_ty.has_non_region_param()
+                        || borrowed
+                        || !tcx.type_is_copy_modulo_regions(env, inner_item_ty)
+                        || !self.plain_copy_data(inner_item_ty)
+                        || self.handwritten_clone(inner_item_ty)
+                    {
+                        return Err("flat_map extend iterator item".into());
+                    }
+                    let n = e.hir_id.local_id.as_u32();
+                    let binder = self.unique_local(format!("baItem{n}"));
+                    let mut item = binder.clone();
+                    let mut steps = Vec::new();
+                    let (source, _) =
+                        self.pipeline(outer, false, &mut setup, &mut steps, &mut item)?;
+                    self.seal_positions(&source, &mut steps);
+                    let previous_bindings = self.bindings.clone();
+                    if let Err(error) = self.bind_pattern(param.pat, &item, &mut steps) {
+                        self.bindings = previous_bindings;
+                        return Err(error);
+                    }
+                    let inner_binder = self.unique_local(format!("baFlatItem{n}"));
+                    let mut inner_item = inner_binder.clone();
+                    let mut inner_steps = Vec::new();
+                    let inner_source = self.pipeline(
+                        crate::program::strip_trivial_hir(body.value),
+                        false,
+                        &mut steps,
+                        &mut inner_steps,
+                        &mut inner_item,
+                    );
+                    self.bindings = previous_bindings;
+                    let (inner_source, _) = inner_source?;
+                    self.seal_positions(&inner_source, &mut inner_steps);
+                    inner_steps.push(format!("{place}.push({inner_item})"));
+                    steps.push(format!(
+                        "for {inner_binder} in {inner_source} {}",
+                        block(&inner_steps)
+                    ));
+                    setup.push(format!("for {binder} in {source} {}", block(&steps)));
+                    return Ok(block(&setup));
+                }
                 let ty::Array(inner_element, inner_len) = inner_output.kind() else {
                     return Err("flat_map extend output".into());
                 };
@@ -14801,7 +14990,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }) {
             let raw_args = self.check.node_args(e.hir_id);
             let self_ty = raw_args.type_at(0);
-            let hidden = crate::types::reveal_local_iterator(tcx, self_ty);
+            let hidden = crate::types::reveal_local_iterators_deep(tcx, self_ty, 0);
             let iterator_args = if hidden == self_ty {
                 raw_args
             } else {
