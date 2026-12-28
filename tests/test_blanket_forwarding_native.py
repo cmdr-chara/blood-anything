@@ -17,7 +17,7 @@ LIB_RS = """
 pub trait Tools: Iterator {
     fn total(mut self) -> u32
     where
-        Self: Sized,
+        Self: Sized + Iterator<Item = u32>,
     {
         let mut s = 0u32;
         while let Some(v) = self.next() { s = s * 10 + v; }
