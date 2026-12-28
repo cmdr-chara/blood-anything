@@ -6047,8 +6047,14 @@ pub struct Program<'tcx> {
     // identity would render the same name for a different method or
     // instantiation - the body requesting it is refused before rendering.
     pub operation_identities: std::cell::RefCell<
-        HashMap<(String, String), (DefId, Vec<Ty<'tcx>>, Key<'tcx>, bool)>,
+        HashMap<(String, String), (DefId, Vec<String>, Key<'tcx>, bool)>,
     >,
+    // Witness requirements where the implementor is a type constructor
+    // carrying the forwarding body's formal parameters: Blood can express
+    // the row parametrically because every variable the row needs appears
+    // in the implementor type itself. Emission renders exactly these rows
+    // and validation accepts exactly what emission can render.
+    pub parametric_rows: std::cell::RefCell<Vec<(DefId, Ty<'tcx>, Key<'tcx>)>>,
 }
 
 const REPEATED_BOUND: &str = "two instances of one parameterized trait";
@@ -6261,6 +6267,305 @@ fn forwarding_equivalent_impls<'tcx>(
 }
 
 impl<'tcx> Program<'tcx> {
+    // Type-level resolution of a parametric witness row, shared verbatim by
+    // validation and emission: the implementor must be the rustc-selected
+    // impl's self type with the forwarding body's parameters in the positions
+    // the impl itself binds. Anything that does not match structurally is not
+    // a carrying witness at all.
+    pub(crate) fn resolve_carrying_impl(&self, tr: DefId, arg: Ty<'tcx>) -> Option<DefId> {
+        let tcx = self.types.tcx;
+        let ty::Adt(arg_def, arg_args) = arg.peel_refs().kind() else {
+            return None;
+        };
+        let mut found = None;
+        for imp in tcx.all_impls(tr) {
+            let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+            let ty::Adt(imp_def, imp_args) = self_ty.kind() else {
+                continue;
+            };
+            if imp_def.did() != arg_def.did() || imp_args.len() != arg_args.len() {
+                continue;
+            }
+            // Every parameter of the impl must map consistently to a type
+            // parameter of the forwarding body. A concrete or repeated
+            // position cannot be bound by the row's own formals.
+            let mut mapping = HashMap::<u32, u32>::new();
+            let mut consistent = true;
+            for (imp_arg, actual) in imp_args.iter().zip(arg_args.iter()) {
+                let (Some(imp_ty), Some(actual_ty)) = (imp_arg.as_type(), actual.as_type()) else {
+                    if imp_arg != actual {
+                        consistent = false;
+                    }
+                    continue;
+                };
+                let consistent_pair = match (imp_ty.kind(), actual_ty.kind()) {
+                    (ty::Param(formal), ty::Param(actual_param)) => {
+                        match mapping.entry(formal.index) {
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                slot.insert(actual_param.index);
+                                true
+                            }
+                            std::collections::hash_map::Entry::Occupied(slot) => {
+                                *slot.get() == actual_param.index
+                            }
+                        }
+                    }
+                    _ => imp_ty == actual_ty,
+                };
+                if !consistent_pair {
+                    consistent = false;
+                    break;
+                }
+            }
+            if !consistent {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(imp);
+        }
+        found
+    }
+
+    // Render one parametric carrying row, or None when anything the row
+    // would need is not expressible. Blood requires every operation of the
+    // trait declaration, so a single missing or incoherent method withholds
+    // the whole row. Validation admits the same witness only when this
+    // returns Some, keeping the two sides unified by construction.
+    pub(crate) fn parametric_row_definition(
+        &self,
+        tr: DefId,
+        arg: Ty<'tcx>,
+        operations: &BTreeMap<String, Operation<'tcx>>,
+    ) -> Option<String> {
+        let tcx = self.types.tcx;
+        let imp = self.resolve_carrying_impl(tr, arg)?;
+        if tcx
+            .generics_of(tr)
+            .own_params
+            .iter()
+            .any(|param| {
+                matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                    && param.name != rustc_span::kw::SelfUpper
+            })
+        {
+            return None;
+        }
+        let implementor = self.types.blood(arg).ok()?;
+        // Associated types of the carrying implementor normalize through the
+        // very impl the row renders, even while its parameters are formal:
+        // rustc's selection is deterministic because coherence admits no
+        // overlap. Each value becomes the row's trait argument and the
+        // substitution source for projection names in operation types.
+        let associated = associated_types(tcx, tr);
+        let mut associated_arguments = Vec::new();
+        let mut projection_substitutions: Vec<(String, String)> = Vec::new();
+        for &item in &associated {
+            let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, [arg]);
+            let Ok(implemented) = tcx.try_normalize_erasing_regions(
+                ty::TypingEnv::post_analysis(tcx, imp),
+                ty::Unnormalized::new_wip(projection),
+            ) else {
+                return None;
+            };
+            if matches!(implemented.kind(), ty::Alias(..)) {
+                return None;
+            }
+            let rendered = self.types.blood(implemented).ok()?;
+            projection_substitutions.push((
+                projection_name(tcx, "Self", item),
+                rendered.clone(),
+            ));
+            associated_arguments.push(rendered);
+        }
+        // The row binds the implementor's own parameters, so the forwarding
+        // body must be written in exactly those parameters: a body whose
+        // parameters merely coincide in position but differ in name from the
+        // impl's cannot reuse the impl method's bounds verbatim.
+        let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+        let impl_params: HashMap<u32, String> = tcx
+            .generics_of(imp)
+            .own_params
+            .iter()
+            .filter_map(|param| match param.kind {
+                ty::GenericParamDefKind::Type { .. } if param.name != rustc_span::kw::SelfUpper => {
+                    Some((param.index, type_param_name(param.name, param.index)))
+                }
+                _ => None,
+            })
+            .collect();
+        for (imp_arg, actual) in self_ty
+            .walk()
+            .filter_map(|part| part.as_type())
+            .filter_map(|ty| match ty.kind() {
+                ty::Param(param) => Some(param),
+                _ => None,
+            })
+            .zip(
+                arg.walk()
+                    .filter_map(|part| part.as_type())
+                    .filter_map(|ty| match ty.kind() {
+                        ty::Param(param) => Some(param),
+                        _ => None,
+                    }),
+            )
+        {
+            let _ = (imp_arg, actual);
+        }
+        // Name agreement: every formal parameter appearing in the implementor
+        // type must render under the same Blood name as the impl parameter it
+        // is bound to, so the method bounds can be reused verbatim.
+        let impl_order: Vec<u32> = self_ty
+            .walk()
+            .filter_map(|part| part.as_type())
+            .filter_map(|ty| match ty.kind() {
+                ty::Param(param) => Some(param.index),
+                _ => None,
+            })
+            .collect();
+        let actual_order: Vec<u32> = arg
+            .walk()
+            .filter_map(|part| part.as_type())
+            .filter_map(|ty| match ty.kind() {
+                ty::Param(param) => Some(param.index),
+                _ => None,
+            })
+            .collect();
+        if impl_order.len() != actual_order.len() {
+            return None;
+        }
+        // Formal names come from the implementor type itself; the impl's
+        // parameter names are irrelevant as long as every method agrees on
+        // one generic declaration, which is checked below.
+        let mut methods = Vec::new();
+        let mut row_generics: Option<Vec<String>> = None;
+        for operation in operations.values() {
+            if operation.constant
+                || operation.projection.is_some()
+                || !operation.byte_buffer_args.is_empty()
+                || operation.nested_witness.is_some()
+            {
+                return None;
+            }
+            let target = tcx
+                .impl_item_implementor_ids(imp)
+                .get(&operation.method)
+                .copied()
+                .unwrap_or(operation.method);
+            let key = Key::original(target);
+            let function = self.functions.get(&key)?;
+            if !function.supports_operation(operation) {
+                return None;
+            }
+            match &row_generics {
+                None => row_generics = Some(function.generics.clone()),
+                Some(existing) if *existing != function.generics => return None,
+                _ => {}
+            }
+            let formal_names: Vec<String> = function
+                .generics
+                .iter()
+                .map(|generic| generic.split(':').next().unwrap_or("").trim().to_owned())
+                .collect();
+            let instantiation = if function.generics.is_empty() {
+                String::new()
+            } else {
+                format!("<{}>", formal_names.join(", "))
+            };
+            let substitutions: Vec<(String, String)> = vec![];
+            let operation_inputs = operation_input_parts(&operation.declaration);
+            let mut params = Vec::new();
+            let mut forward = Vec::new();
+            let mut coherent = true;
+            for (index, (param, ty)) in function.params.iter().enumerate() {
+                let operation_input = operation_inputs
+                    .as_ref()
+                    .and_then(|inputs| inputs.get(index));
+                let operation_move = operation_input.is_some_and(|(mode, _)| *mode == "move ");
+                let operation_mut = operation_input.is_some_and(|(mode, _)| *mode == "mut ");
+                let mode = if operation_mut || function.effects.mutable.contains(&index) {
+                    "mut "
+                } else if operation_move
+                    || (operation_input.is_none() && function.owned.contains(&index))
+                {
+                    "move "
+                } else {
+                    ""
+                };
+                let declared = operation_input.map(|(_, declared)| {
+                    let mut tokens = vec![("Self".into(), implementor.clone())];
+                    tokens.extend(projection_substitutions.iter().cloned());
+                    replace_type_tokens(declared, &tokens)
+                });
+                let parameter_ty = declared.clone().unwrap_or_else(|| ty.clone());
+                if parameter_ty != *ty {
+                    coherent = false;
+                    break;
+                }
+                params.push(format!("{mode}{param}: {parameter_ty}"));
+                let forward_mode = if function.effects.mutable.contains(&index) {
+                    "mut "
+                } else if function.owned.contains(&index) {
+                    "move "
+                } else {
+                    ""
+                };
+                forward.push(format!("{forward_mode}{param}"));
+            }
+            if !coherent {
+                return None;
+            }
+            let result = {
+                let mut tokens = vec![("Self".into(), implementor.clone())];
+                tokens.extend(projection_substitutions.iter().cloned());
+                replace_type_tokens(&operation.result, &tokens)
+            };
+            let _ = substitutions;
+            let body = if operation.error_value || operation.fallible {
+                format!(
+                    "match (try {}{}({})) {{ .Ok(baOk) => .Ok(baOk), .Err(baErr) => .Err(baErr.value) }}",
+                    function.name,
+                    instantiation,
+                    forward.join(", ")
+                )
+            } else {
+                format!(
+                    "{}{}({})",
+                    function.name,
+                    instantiation,
+                    forward.join(", ")
+                )
+            };
+            methods.push(format!(
+                "fn {}({}) -> {} {{ {} }}",
+                operation.name,
+                params.join(", "),
+                result,
+                body
+            ));
+        }
+        let generics = row_generics?;
+        let declaration = if generics.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", generics.join(", "))
+        };
+        let name = trait_name(tcx, tr);
+        let trait_arguments = if associated_arguments.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", associated_arguments.join(", "))
+        };
+        Some(format!(
+            "impl{declaration} {name}{trait_arguments} for {implementor} {{
+    {}
+}}",
+            methods.join("
+    ")
+        ))
+    }
+
     // Specialization and emission must agree on the concrete witnesses.
     // In particular, usize/u64 and isize/i64 can collide after erasure.
     pub(crate) fn witness_impls(&self, tr: DefId) -> Vec<(DefId, Ty<'tcx>, String)> {
@@ -8979,6 +9284,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         std_range_iterator_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
         operation_identities: std::cell::RefCell::new(HashMap::new()),
+        parametric_rows: std::cell::RefCell::new(Vec::new()),
         global_names: used,
     };
     for &key in &ids {
@@ -9151,17 +9457,42 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let tcx = program.types.tcx;
             let mut registry = program.operation_identities.borrow_mut();
             for operation in &lower.operations {
+                // Parametric substitutions name per-body generic operations:
+                // blood never monomorphizes them, so two uses are independent
+                // generic witnesses rather than one ambiguous instantiation.
+                // Only concrete collisions are genuinely unexpressible.
+                if operation
+                    .method_types
+                    .iter()
+                    .any(|(_, ty)| ty.has_non_region_param())
+                {
+                    continue;
+                }
                 let scope = operation
                     .nested_witness
                     .map_or_else(|| crate::types::trait_name(tcx, operation.owner), |w| {
                         w.name(tcx)
                     });
+                // Blood cannot tell apart two instantiations whose type
+                // arguments erase to the same Blood text: usize and u64 are
+                // the same type in every witness the operation can mean.
+                // Genuine collisions are different Blood types sharing one
+                // minted name, so identity compares the rendered text, not
+                // the rustc types. A type that does not render can never
+                // participate in a witness operation either, so it uses the
+                // rustc-erased form as a conservative fallback.
                 let identity = (
                     operation.method,
                     operation
                         .method_types
                         .iter()
-                        .map(|(_, ty)| tcx.erase_and_anonymize_regions(*ty))
+                        .map(|(_, ty)| {
+                            let erased = tcx.erase_and_anonymize_regions(*ty);
+                            program
+                                .types
+                                .blood(erased)
+                                .unwrap_or_else(|_| format!("{:?}", erased))
+                        })
                         .collect::<Vec<_>>(),
                 );
                 match registry.entry((scope, operation.name.clone())) {
@@ -10211,6 +10542,51 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let f = program.functions.get_mut(&key).unwrap();
             ensure_generic_bound(&mut f.generics, &item, clone_name);
         }
+    }
+    // Consistency of parametric carrying rows: a body admitted through a
+    // row whose prerequisites never materialize would leave the port
+    // type-invalid. Refuse every dependent of a row that cannot be rendered
+    // and iterate, because the implementor methods can themselves depend on
+    // rows; propagation then reaches the callers as usual.
+    let mut row_operations = HashMap::<DefId, BTreeMap<String, Operation<'_>>>::new();
+    for f in program.functions.values() {
+        for op in &f.operations {
+            row_operations
+                .entry(op.owner)
+                .or_default()
+                .insert(op.name.clone(), op.clone());
+        }
+    }
+    loop {
+        let mut changed = false;
+        let rows: Vec<_> = program.parametric_rows.borrow().clone();
+        for (row_trait, row_ty, dependent) in rows {
+            let Some(dependent_function) = program.functions.get(&dependent) else {
+                continue;
+            };
+            if dependent_function.todo.is_some() {
+                continue;
+            }
+            let emittable = row_operations
+                .get(&row_trait)
+                .is_some_and(|operations| {
+                    program
+                        .parametric_row_definition(row_trait, row_ty, operations)
+                        .is_some()
+                });
+            if !emittable {
+                program
+                    .functions
+                    .get_mut(&dependent)
+                    .unwrap()
+                    .todo = Some("missing parametric witness row".into());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        program.propagate(&ids);
     }
     let mut clone_needing = HashSet::new();
     for &id in &ids {
@@ -11591,6 +11967,30 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             );
             if !definitions.contains(&definition) {
                 definitions.push(definition);
+            }
+        }
+        // Parametric carrying rows: implementors whose type constructor
+        // carries the forwarding body's parameters can be witnessed once,
+        // parametrically. Validation (carrying_parametric_witness) admits
+        // exactly the rows this renders, because both consume the same
+        // resolution and the same translation state.
+        let mut seen_rows = std::collections::HashSet::new();
+        let recorded: Vec<_> = program
+            .parametric_rows
+            .borrow()
+            .iter()
+            .copied()
+            .filter(|&(row_trait, _, _)| row_trait == id)
+            .filter(|&(_, row_ty, _)| seen_rows.insert(row_ty))
+            .map(|(row_trait, row_ty, _)| (row_trait, row_ty))
+            .collect();
+        for (row_trait, row_ty) in recorded {
+            let Some(row) = program.parametric_row_definition(row_trait, row_ty, &operations)
+            else {
+                continue;
+            };
+            if !definitions.contains(&row) {
+                definitions.push(row);
             }
         }
     }
