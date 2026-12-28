@@ -6649,6 +6649,8 @@ impl<'tcx> Program<'tcx> {
             Err(reason)
         } else if dispatch_only {
             Err(REPEATED_BOUND.into())
+        } else if let Some(chain_next) = lower.chain_iter_next_body(body) {
+            Ok(chain_next)
         } else if let Some(drain) = lower.drain_body() {
             Ok(drain)
         } else if self.functions[&key].state_input || self.functions[&key].state_output {
