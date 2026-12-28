@@ -6048,8 +6048,60 @@ impl<'tcx> Program<'tcx> {
             if !supported {
                 return false;
             }
+            // Validation and emission must agree exactly: a conditional row
+            // can only forward to a target whose parameter bounds are all
+            // carried by the row itself, or the emitted package fails to
+            // typecheck. Checking here keeps the dependents blocked instead.
+            if let Some(impl_generics) = conditional_impl_generics(self.types.tcx, imp)
+                && !impl_generics.is_empty()
+                && let Some(target) = self.functions.get(&key)
+            {
+                let row_bounds = generic_param_bounds(&impl_generics);
+                let target_bounds = generic_param_bounds(&target.generics);
+                let covered = target_bounds.iter().all(|(param, needed)| {
+                    needed.is_empty()
+                        || row_bounds
+                            .get(param)
+                            .is_some_and(|available| needed.is_subset(available))
+                });
+                if !covered {
+                    return false;
+                }
+            }
         }
         true
+    }
+
+    // A conditional witness row can forward to a dependency method only
+    // when every trait bound the lowered target requires is already carried
+    // by the impl itself: the row is written in the impl's genericity and
+    // stronger bounds cannot be invented. This is the single acceptance
+    // rule shared by witness registration, caller retries and emission.
+    pub fn conditional_impl_forwardable(&self, imp: DefId) -> bool {
+        let tcx = self.types.tcx;
+        let Some(row_generics) = conditional_impl_generics(tcx, imp) else {
+            return false;
+        };
+        let row_bounds = generic_param_bounds(&row_generics);
+        tcx.associated_items(imp)
+            .in_definition_order()
+            .filter(|item| matches!(item.kind, ty::AssocKind::Fn { .. }))
+            .all(|item| {
+                let Some(target) = self.functions.get(&Key::original(item.def_id)) else {
+                    return false;
+                };
+                if target.todo.is_some() {
+                    return false;
+                }
+                generic_param_bounds(&target.generics)
+                    .iter()
+                    .all(|(param, needed)| {
+                        needed.is_empty()
+                            || row_bounds
+                                .get(param)
+                                .is_some_and(|have| needed.is_subset(have))
+                    })
+            })
     }
 
     fn validate_concrete_witnesses(
@@ -6444,6 +6496,28 @@ fn render_scalar(ty: ty::Ty<'_>, bits: u128, width: u64, suffix: &str) -> Result
 // outside simple direct bounds (extra type arguments, lifetimes in use,
 // const parameters, projection self types) has no witness representation
 // here and fails closed.
+// Parse generated generic entries of the form `R` or `R: B1 + B2` into a
+// per-parameter map of trait bound texts. Projection (`<T as X>`) entries
+// are not parameter bounds and never appear here.
+fn generic_param_bounds(generics: &[String]) -> HashMap<String, HashSet<String>> {
+    let mut map = HashMap::new();
+    for entry in generics {
+        let (name, bounds) = match entry.split_once(':') {
+            Some((name, bounds)) => (name.trim(), bounds),
+            None => (entry.trim(), ""),
+        };
+        map.insert(
+            name.to_owned(),
+            bounds
+                .split(" + ")
+                .filter(|bound| !bound.is_empty())
+                .map(|bound| bound.trim().to_owned())
+                .collect::<HashSet<_>>(),
+        );
+    }
+    map
+}
+
 fn conditional_impl_generics(tcx: TyCtxt<'_>, imp: DefId) -> Option<Vec<String>> {
     let own: Vec<_> = tcx
         .generics_of(imp)
@@ -8218,7 +8292,15 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut fused_items = Vec::new();
     let mut cascade_ready: HashSet<DefId> = HashSet::new();
     let mut cascade_retried: HashSet<(Key, DefId)> = HashSet::new();
-    while cursor < ids.len() {
+    // Demands are drained at the top of the iteration, so the loop cannot
+    // end while any are pending: the last element of the queue is exactly
+    // where a conditional caller usually sits, and its demand must join
+    // the worklist like any other. The drain empties the buffer, so a
+    // demand that produces no new key terminates the loop naturally.
+    while cursor < ids.len() || !program.external_method_demands.borrow().is_empty() {
+        if cursor == ids.len() && program.external_method_demands.borrow().is_empty() {
+            break;
+        }
         // External generic impl methods demanded by the conditional witness
         // surface join the worklist like any requested instance: rustc
         // encodes their MIR in every consumer crate.
@@ -8253,6 +8335,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             program.functions.insert(key, f);
             depths.push(0);
             ids.push(key);
+        }
+        if cursor == ids.len() {
+            // A drain that produced no new key (every demanded method was
+            // already in the worklist) ends the loop on the next condition
+            // check, since the buffer is now empty.
+            continue;
         }
         let id = ids[cursor];
         if program.functions[&id].todo.is_some() {
@@ -8446,47 +8534,51 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         // first lowering of a caller, before the demanded external methods
         // have been lowered. Impl readiness is monotone inside the worklist
         // (a lowered method is never re-lowered), so each impl turns ready
-        // at most once: exactly then its dependent callers are re-queued,
-        // wherever the cursor stands. A caller is retried at most once per
-        // impl it depends on — termination comes from the finite set of
-        // impls, not from any counter, and a blocked method simply never
-        // turns its impl ready, so no caller is ever reactivated by it.
-        let dependents = program.conditional_dependents.borrow().clone();
-        for (imp, caller) in dependents {
-            if cascade_ready.contains(&imp) {
+        // at most once: exactly then ALL its dependent callers are re-queued
+        // together, wherever the cursor stands. A caller is retried at most
+        // once per impl it depends on — termination comes from the finite
+        // set of impls, not from any counter, and a blocked method simply
+        // never turns its impl ready, so no caller is ever reactivated.
+        // Readiness also requires every trait bound the lowered methods
+        // demand to be carried by the impl itself, or the forwarding row
+        // could not be written at all.
+        let mut requeues: Vec<Key> = Vec::new();
+        {
+            let dependents = program.conditional_dependents.borrow();
+            if dependents.is_empty() {
                 continue;
             }
-            let ready = tcx
-                .associated_items(imp)
-                .in_definition_order()
-                .filter(|item| matches!(item.kind, ty::AssocKind::Fn { .. }))
-                .all(|item| {
-                    program
+            let mut by_impl: HashMap<DefId, Vec<DefId>> = HashMap::new();
+            for &(imp, caller) in dependents.iter() {
+                by_impl.entry(imp).or_default().push(caller);
+            }
+            for (imp, callers) in by_impl {
+                if cascade_ready.contains(&imp) || !program.conditional_impl_forwardable(imp) {
+                    continue;
+                }
+                cascade_ready.insert(imp);
+                for caller in callers {
+                    let retry_keys: Vec<Key> = program
                         .functions
-                        .get(&Key::original(item.def_id))
-                        .is_some_and(|function| function.todo.is_none())
-                });
-            if !ready {
-                continue;
-            }
-            cascade_ready.insert(imp);
-            let retry_keys: Vec<Key> = program
-                .functions
-                .keys()
-                .filter(|key| key.id == caller)
-                .copied()
-                .collect();
-            for key in retry_keys {
-                if program.functions[&key].todo.is_none() {
-                    continue;
+                        .keys()
+                        .filter(|key| key.id == caller)
+                        .copied()
+                        .collect();
+                    for key in retry_keys {
+                        if program.functions[&key].todo.is_none()
+                            || !cascade_retried.insert((key, imp))
+                        {
+                            continue;
+                        }
+                        requeues.push(key);
+                    }
                 }
-                if !cascade_retried.insert((key, imp)) {
-                    continue;
-                }
-                program.functions.get_mut(&key).unwrap().todo = None;
-                depths.push(0);
-                ids.push(key);
             }
+        }
+        for key in requeues {
+            program.functions.get_mut(&key).unwrap().todo = None;
+            depths.push(0);
+            ids.push(key);
         }
     }
 
@@ -10255,13 +10347,29 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 // on-demand lowered MIR bodies; local methods are translated
                 // in place. Either way the row forwards to a body that
                 // exists and passes.
-                let forwardable = if imp.is_local() {
-                    method_id.is_local() && target.todo.is_none()
-                } else {
-                    target.todo.is_none()
-                        && (program.types.imported_functions.contains(&method_id)
-                            || !method_id.is_local())
-                };
+                // The forwarding row calls the target inside the impl's own
+                // genericity, so every trait bound the target requires on a
+                // shared parameter must already be present on the row. A
+                // bound the impl does not carry — a specialization-internal
+                // requirement of a dependency body, for example — cannot be
+                // invented here, and emitting the row would only produce a
+                // missing witness in the final package.
+                let row_bounds = generic_param_bounds(&impl_generics);
+                let target_bounds = generic_param_bounds(&target.generics);
+                let bounds_covered = target_bounds.iter().all(|(param, needed)| {
+                    needed.is_empty()
+                        || row_bounds
+                            .get(param)
+                            .is_some_and(|available| needed.is_subset(available))
+                });
+                let forwardable = bounds_covered
+                    && if imp.is_local() {
+                        method_id.is_local() && target.todo.is_none()
+                    } else {
+                        target.todo.is_none()
+                            && (program.types.imported_functions.contains(&method_id)
+                                || !method_id.is_local())
+                    };
                 if !forwardable {
                     surface_supported = false;
                     break;

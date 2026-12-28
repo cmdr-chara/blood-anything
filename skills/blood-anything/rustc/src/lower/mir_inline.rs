@@ -4703,6 +4703,29 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         self.eval_machine_seeded(env, declarations, None)
     }
 
+    // An acyclic body executes every block at most once: the machine can
+    // then be emitted as a straight-line sequence of independent guards in
+    // topological order instead of a loop, which lets Blood prove single
+    // ownership of non-Copy machine locals. Computed over the whole body,
+    // so a cycle in unreachable cleanup code is disqualifying too.
+    fn machine_acyclic(&self) -> bool {
+        for bb in self.body.basic_blocks.indices() {
+            for target in self.body.basic_blocks[bb].terminator().successors() {
+                let mut back = vec![target];
+                let mut seen = HashSet::new();
+                while let Some(next) = back.pop() {
+                    if next == bb {
+                        return false;
+                    }
+                    if seen.insert(next) {
+                        back.extend(self.body.basic_blocks[next].terminator().successors());
+                    }
+                }
+            }
+        }
+        true
+    }
+
     // The machine loop over a pre-seeded environment. Closure evaluation uses
     // this with the capture environment as a shape-only first local, which
     // has no Blood type and therefore no declaration.
@@ -4727,9 +4750,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         {
             return Err("machine partial return with unknown drop state".into());
         }
+        let acyclic = self.machine_acyclic();
         if self.machine_zero(machine_return).is_err()
             || self.machine_local_type(machine_return).is_err()
-            || (!self.lower.program.types.is_copy(machine_return_data)
+            || (!acyclic
+                && !self.lower.program.types.is_copy(machine_return_data)
                 && !machine_return_data.is_unit()
                 && !self.lower.program.types.cloneable_data(machine_return_data)
                 && !self.lower.mir_partial_view_mirror(machine_return_data))
@@ -4830,11 +4855,50 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 }
             }
         }
+        // Topological order for the straight-line emission: every guard
+        // appears after the guards of all its predecessors, so a block
+        // fires exactly when control reaches it.
+        let mut topo = Vec::new();
+        {
+            let mut indegree: HashMap<mir::BasicBlock, usize> = HashMap::new();
+            for bb in reachable.iter().copied() {
+                indegree.entry(bb).or_insert(0);
+                for target in self.body.basic_blocks[bb].terminator().successors() {
+                    if reachable.contains(&target) {
+                        *indegree.entry(target).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut ready: Vec<_> = indegree
+                .iter()
+                .filter(|(_, degree)| **degree == 0)
+                .map(|(bb, _)| *bb)
+                .collect();
+            ready.sort_by_key(|bb| bb.as_u32());
+            while let Some(bb) = ready.pop() {
+                topo.push(bb);
+                for target in self.body.basic_blocks[bb].terminator().successors() {
+                    if let Some(degree) = indegree.get_mut(&target) {
+                        *degree -= 1;
+                        if *degree == 0 {
+                            ready.push(target);
+                        }
+                    }
+                }
+            }
+        }
+        let straight_line = acyclic && topo.len() == reachable.len();
         let mut arms = Vec::new();
-        for (bb, data) in self.body.basic_blocks.iter_enumerated() {
+        let emission_order: Vec<mir::BasicBlock> = if straight_line {
+            topo.clone()
+        } else {
+            self.body.basic_blocks.indices().collect()
+        };
+        for bb in emission_order {
             if !reachable.contains(&bb) {
                 continue;
             }
+            let data = &self.body.basic_blocks[bb];
             if cells.is_some() && data.is_cleanup {
                 // A failed borrow traps, so unwinding paths are unreachable.
                 continue;
@@ -5558,22 +5622,39 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
 
         let escape = if self.lower.program.types.is_copy(return_data) || return_data.is_unit() {
             result_name.clone()
+        } else if straight_line {
+            // Straight-line emission executes each block at most once, so
+            // the result slot is genuinely dead after the last guard: the
+            // value moves out with no duplication.
+            result_name.clone()
         } else {
             // A clone, not a move: the machine loop reassigns the slot, so
             // Blood cannot prove single ownership of the variable.
             format!("{result_name}.clone()")
         };
-        let machine = format!(
-            "let baMbb: u32 = 0u32
+        let machine = if straight_line {
+            format!(
+                "let baMbb: u32 = 0u32
+{}
+{escape}",
+                arms.join(
+                    "
+"
+                )
+            )
+        } else {
+            format!(
+                "let baMbb: u32 = 0u32
 while baMbb != 4294967295u32 {{
 {}
 }}
 {escape}",
-            arms.join(
-                "
+                arms.join(
+                    "
 else "
+                )
             )
-        );
+        };
         let mut all = declarations;
         all.push(machine);
         Ok(block(&all))

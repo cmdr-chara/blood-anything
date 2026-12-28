@@ -12434,19 +12434,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // those bodies are lowered cannot be corrected afterwards, so only
         // impls whose methods already lower cleanly are sound to register.
         {
-            let methods_available = self
-                .tcx
-                .associated_items(imp)
-                .in_definition_order()
-                .filter(|item| matches!(item.kind, ty::AssocKind::Fn { .. }))
-                .all(|item| {
-                    let key = crate::program::Key::original(item.def_id);
-                    self.program
-                        .functions
-                        .get(&key)
-                        .is_some_and(|function| function.todo.is_none())
-                });
-            if !methods_available {
+            if !self.program.conditional_impl_forwardable(imp) {
                 return false;
             }
         }
