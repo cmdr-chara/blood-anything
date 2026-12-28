@@ -6819,9 +6819,24 @@ impl<'tcx> Program<'tcx> {
                     }
                     selected = Some(imp);
                 }
-                // A blanket or reference implementor could apply to shapes
-                // this witness does not cover; refuse to guess.
-                ty::Param(_) | ty::Ref(..) => return None,
+                // A blanket implementor applies to the argument itself:
+                // the selection is ambiguous and no witness is sound.
+                ty::Param(_) => return None,
+                // A reference implementor can never apply to the plain
+                // data constructor this selection is interrogating — the
+                // caller already fixed `arg` to an Adt. For external
+                // traits its presence in the crate is therefore irrelevant
+                // to rustc's selection. The standard-library traits instead
+                // have dedicated witness machinery (clone shims, iterator
+                // pipelines) built on the historical selection behavior,
+                // and widening it changes which bodies the MIR references
+                // resolve to, so their poison rule is unchanged.
+                ty::Ref(..)
+                    if !matches!(
+                        tcx.crate_name(tr.krate).as_str(),
+                        "core" | "alloc" | "std"
+                    ) => {}
+                ty::Ref(..) => return None,
                 _ => {}
             }
         }

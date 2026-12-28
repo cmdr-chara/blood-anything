@@ -498,50 +498,67 @@ class LiftedCollision(unittest.TestCase):
             self.assertEqual(result["failed"], 0)
             self.assertEqual(result["refused"], 0)
 
-CONFLICT = """
-pub trait DuoG {
+def conflict_lib():
+    orders = [
+        ("ma::<X>", "mb::<Y>", "mc::<X>"),
+        ("ma::<X>", "mc::<X>", "mb::<Y>"),
+        ("mb::<Y>", "ma::<X>", "mc::<X>"),
+        ("mb::<Y>", "mc::<X>", "ma::<X>"),
+        ("mc::<X>", "ma::<X>", "mb::<Y>"),
+        ("mc::<X>", "mb::<Y>", "ma::<X>"),
+    ]
+    head = """
+pub trait TrioG {
     type Out;
     fn ma<E>(&self, v: u64) -> Result<u64, E>;
     fn mb<E>(&self, v: u64) -> Result<u64, E>;
+    fn mc<E>(&self, v: u64) -> Result<u64, E>;
 }
 pub struct G;
-impl DuoG for G {
+impl TrioG for G {
     type Out = u64;
     fn ma<E>(&self, v: u64) -> Result<u64, E> { Ok(v % 11) }
     fn mb<E>(&self, v: u64) -> Result<u64, E> { Ok(v % 13) }
-}
-
-// Both methods use a method parameter named E, but the caller feeds two
-// DIFFERENT type parameters into them: the same name would land at two
-// different positional slots, so no positional rule may apply. Variant 1:
-// ma first.
-pub fn conflict_ab<V: DuoG<Out = u64>, X, Y>(c: V, x: u64) -> u64 {
-    let a = match c.ma::<X>(x) { Ok(v) => v, Err(_) => 0 };
-    let b = match c.mb::<Y>(x) { Ok(v) => v, Err(_) => 0 };
-    a + b
-}
-
-// Variant 2: the same three-way shape in reversed call order must refuse
-// identically; the absorbing conflict cannot depend on operation order.
-pub fn conflict_ba<V: DuoG<Out = u64>, X, Y>(c: V, x: u64) -> u64 {
-    let b = match c.mb::<Y>(x) { Ok(v) => v, Err(_) => 0 };
-    let a = match c.ma::<X>(x) { Ok(v) => v, Err(_) => 0 };
-    a + b
-}
-
-// A monomorphic caller feeding one single error type to both methods is
-// fine: same name, same slot.
-pub fn fine<V: DuoG<Out = u64>, X>(c: V, x: u64) -> u64 {
-    let a = match c.ma::<X>(x) { Ok(v) => v, Err(_) => 0 };
-    let b = match c.mb::<X>(x) { Ok(v) => v, Err(_) => 0 };
-    a + b
+    fn mc<E>(&self, v: u64) -> Result<u64, E> { Ok(v % 17) }
 }
 
 pub struct ErrA;
+
+// Positive control: one single error type feeds every method, so the
+// same name lands on the same positional slot in every operation.
+pub fn fine<V: TrioG<Out = u64>, X>(c: V, x: u64) -> u64 {
+    let a = match c.ma::<X>(x) { Ok(v) => v, Err(_) => 0 };
+    let b = match c.mb::<X>(x) { Ok(v) => v, Err(_) => 0 };
+    let d = match c.mc::<X>(x) { Ok(v) => v, Err(_) => 0 };
+    a + b + d
+}
+
 pub fn use_fine(x: u32) -> u32 {
     fine::<G, ErrA>(G, (x % 100) as u64) as u32
 }
 """
+    # Six permutations of three operations whose slots are (X, Y, X):
+    # the two distinct type parameters named identically must conflict in
+    # every order, and the conflict must be absorbing: the third
+    # operation, agreeing with the first, can never repopulate it.
+    for index, (first, second, third) in enumerate(orders):
+        calls = {"ma::<X>": "a", "mb::<Y>": "b", "mc::<X>": "d"}
+        body = []
+        for call in (first, second, third):
+            body.append(
+                f"    let r{calls[call]} = match c.{call}(x) "
+                "{ Ok(v) => v, Err(_) => 0 };"
+            )
+        head += f"""
+pub fn conflict_{index}<V: TrioG<Out = u64>, X, Y>(c: V, x: u64) -> u64 {{
+{chr(10).join(body)}
+    ra + rb + rd
+}}
+"""
+    return head
+
+
+CONFLICT = conflict_lib()
 
 CONFLICT_MAIN = """
 fn main() {
@@ -567,6 +584,10 @@ class LiftedAbsorbingConflict(unittest.TestCase):
                 cwd=app, capture_output=True,
             )
             self.assertEqual(cargo.returncode, 0, cargo.stderr.decode()[-300:])
+            oracle = {}
+            for line in cargo.stdout.decode().splitlines():
+                tag, x, v = line.split()
+                oracle.setdefault(tag, []).append((int(x), int(v)))
             out = Path(tmp) / "out"
             translate = subprocess.run(
                 CLI + [str(app / "Cargo.toml"), str(out)],
@@ -574,11 +595,35 @@ class LiftedAbsorbingConflict(unittest.TestCase):
             )
             self.assertEqual(translate.returncode, 0, translate.stderr.decode()[-300:])
             port = (out / "port.blood").read_text()
-            # Both orderings refuse the conflicting generic body the same
-            # way; the consistent single-slot shape keeps translating.
-            self.assertNotIn("pub fn conflict_ab(", port)
-            self.assertNotIn("pub fn conflict_ba(", port)
+            # All six permutations refuse identically: no ordering can
+            # repopulate the absorbed conflict.
+            for index in range(6):
+                self.assertNotIn(f"pub fn conflict_{index}(", port)
+            # The positive control translates and executes correctly
+            # against the cargo oracle.
             self.assertIn("pub fn use_fine", port)
+            lines = ["namespace baport", 'test "diff" {']
+            for x, v in oracle["uf"]:
+                lines.append(f"    assert use_fine({x}u32) == {v}u32")
+            lines.append("}")
+            (out / "diff.blood").write_text("\n".join(lines) + "\n")
+            db = Path(tmp) / "db"
+            run = subprocess.run(
+                ["blood", "test", "--engine", "native", "--json", "--db", str(db), "diff.blood"],
+                cwd=out, capture_output=True,
+                env={"PATH": str(Path.home() / ".local/ba-tools") + ":/usr/bin:/bin",
+                     "BLOOD_NO_VERDICT_CACHE": "1"},
+            )
+            self.assertEqual(run.returncode, 0, f"blood test failed: {run.stderr[-200:]}")
+            result = json.loads(run.stdout.decode().strip().splitlines()[-1])
+            self.assertEqual(result["listed"], 0)
+            self.assertEqual(result["picked"], 1)
+            self.assertEqual(result["executed"], 1)
+            self.assertEqual(result["passed"], 1)
+            self.assertEqual(result["cached"], 0)
+            self.assertEqual(result["failed"], 0)
+            self.assertEqual(result["skipped"], 0)
+            self.assertEqual(result["refused"], 0)
 
 
 if __name__ == "__main__":
