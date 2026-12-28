@@ -6868,7 +6868,6 @@ impl<'tcx> Program<'tcx> {
     // synthesized_blanket_trait_forwarding; both must change together.
     fn unique_blanket_forwarding_supported(&self, tr: DefId, actual: Ty<'tcx>) -> bool {
         let tcx = self.types.tcx;
-        let erased = tcx.erase_and_anonymize_regions(actual);
         let operations: BTreeMap<String, Operation> = self
             .functions
             .values()
@@ -6877,51 +6876,15 @@ impl<'tcx> Program<'tcx> {
             .filter(|op| op.owner == tr)
             .map(|op| (op.name.clone(), op.clone()))
             .collect();
-        if operations.is_empty() {
+        // Validation uses exactly the emission map: an implementor is
+        // supported only when its forwarding impl would actually be
+        // emitted — same shape proof, same collision exclusion, same
+        // multiplicity, same projection resolution.
+        let implementors = unique_blanket_forwarding_impls(tcx, self, tr, &operations);
+        let Ok(implementor) = self.types.blood(actual) else {
             return false;
-        }
-        for operation in operations.values() {
-            if !crate::types::unique_blanket_dispatch(tcx, tr, operation.method) {
-                return false;
-            }
-            if operation.arg_count != 1 || !operation.declaration.contains("(move arg0: Self)") {
-                return false;
-            }
-            let mut found = false;
-            let mut multiplicity = 0usize;
-            for (key, f) in &self.functions {
-                if key.id != operation.method || key.args.is_none() || f.todo.is_some() {
-                    continue;
-                }
-                let args = key.args.unwrap();
-                if args.has_non_region_param() {
-                    continue;
-                }
-                if tcx.erase_and_anonymize_regions(args.type_at(0)) != erased {
-                    continue;
-                }
-                if !f.effects.needs.is_empty() || !f.effects.fails.is_empty() {
-                    continue;
-                }
-                let Ok(Some(instance)) = ty::Instance::try_resolve(
-                    tcx,
-                    ty::TypingEnv::fully_monomorphized(),
-                    operation.method,
-                    args,
-                ) else {
-                    continue;
-                };
-                if instance.def_id() != operation.method {
-                    continue;
-                }
-                multiplicity += 1;
-                found = true;
-            }
-            if !found || multiplicity != 1 {
-                return false;
-            }
-        }
-        true
+        };
+        implementors.contains_key(&implementor)
     }
 
     fn validate_concrete_witnesses(
@@ -8149,22 +8112,33 @@ fn affine_params_single_use(tcx: TyCtxt<'_>, id: DefId) -> bool {
 // * instance existence is the rustc proof that the blanket predicates
 //   hold for the implementor, and effects propagate unchanged because
 //   the forwarding body is a direct call to the typechecked instance.
-fn synthesized_blanket_trait_forwarding<'tcx>(
+// Shared unique-blanket forwarding analysis used by both emission
+// (synthesized_blanket_trait_forwarding) and validation
+// (unique_blanket_forwarding_supported): one proof, one map. Returns, for
+// every implementor whose forwarding impl can actually be emitted, the
+// row -> instance-name map and the resolved trait projection arguments.
+// Collision detection runs on Blood-erased implementor names before any
+// deduplication, so two distinct rustc types sharing one Blood type are
+// excluded everywhere — validation cannot accept an implementor the
+// emission would skip.
+fn unique_blanket_forwarding_impls<'tcx>(
     tcx: TyCtxt<'tcx>,
     program: &Program<'tcx>,
-    trait_name: &str,
     tr: DefId,
     operations: &BTreeMap<String, Operation<'tcx>>,
-) -> Vec<String> {
-    let mut definitions = Vec::new();
+) -> BTreeMap<String, (BTreeMap<String, String>, Vec<String>)> {
+    let mut proven: BTreeMap<String, (BTreeMap<String, String>, Vec<String>)> = BTreeMap::new();
+    if operations.is_empty() {
+        return proven;
+    }
     let mut implementors: BTreeMap<String, (Ty<'tcx>, Vec<(String, String)>)> = BTreeMap::new();
     let mut colliding: Vec<String> = Vec::new();
-    for (row, operation) in operations {
+    for operation in operations.values() {
         if tcx.trait_of_assoc(operation.method) != Some(tr) {
             continue;
         }
         if !crate::types::unique_blanket_dispatch(tcx, tr, operation.method) {
-            return Vec::new();
+            return proven;
         }
         // Demonstrated shape only: one receiver input moved in, nothing
         // else. Anything with additional arguments, borrowed receivers or
@@ -8172,7 +8146,7 @@ fn synthesized_blanket_trait_forwarding<'tcx>(
         if operation.arg_count != 1
             || !operation.declaration.contains("(move arg0: Self)")
         {
-            return Vec::new();
+            return proven;
         }
         for (key, f) in &program.functions {
             if key.id != operation.method || key.args.is_none() || f.todo.is_some() {
@@ -8216,19 +8190,19 @@ fn synthesized_blanket_trait_forwarding<'tcx>(
                 std::collections::btree_map::Entry::Vacant(slot) => {
                     slot.insert((implementor_ty, Vec::new()))
                         .1
-                        .push((row.clone(), f.name.clone()));
+                        .push((operation.name.clone(), f.name.clone()));
                 }
                 std::collections::btree_map::Entry::Occupied(mut slot) => {
                     if slot.get().0 != implementor_ty && !colliding.contains(slot.key()) {
                         colliding.push(slot.key().clone());
                     }
-                    slot.get_mut().1.push((row.clone(), f.name.clone()));
+                    slot.get_mut().1.push((operation.name.clone(), f.name.clone()));
                 }
             }
         }
     }
     if implementors.is_empty() {
-        return Vec::new();
+        return proven;
     }
     // Blood trait parameters are the trait's own type parameters followed
     // by the inherited associated-type projections Self_<Assoc>. Own type
@@ -8240,7 +8214,7 @@ fn synthesized_blanket_trait_forwarding<'tcx>(
                 && param.name != rustc_span::kw::SelfUpper
         });
     if encodes_own {
-        return Vec::new();
+        return proven;
     }
     let associated = crate::types::associated_types(tcx, tr);
     for (implementor, (implementor_ty, rows)) in implementors {
@@ -8301,27 +8275,42 @@ fn synthesized_blanket_trait_forwarding<'tcx>(
         if failed {
             continue;
         }
-        let mut methods = Vec::new();
-        for (row, operation) in operations {
-            let Some(instance) = row_map.get(row) else {
-                continue;
+        proven.insert(implementor, (row_map, trait_args));
+    }
+    proven
+}
+
+fn synthesized_blanket_trait_forwarding<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    program: &Program<'tcx>,
+    trait_name: &str,
+    tr: DefId,
+    operations: &BTreeMap<String, Operation<'tcx>>,
+) -> Vec<String> {
+    unique_blanket_forwarding_impls(tcx, program, tr, operations)
+        .into_iter()
+        .map(|(implementor, (row_map, trait_args))| {
+            let mut methods = Vec::new();
+            for (row, operation) in operations {
+                let Some(instance) = row_map.get(row) else {
+                    continue;
+                };
+                methods.push(format!("{} {{ {}(arg0) }}", operation.declaration, instance));
+            }
+            let args_text = if trait_args.is_empty() {
+                String::new()
+            } else {
+                format!("<{}>", trait_args.join(", "))
             };
-            methods.push(format!("{} {{ {}(arg0) }}", operation.declaration, instance));
-        }
-        let args_text = if trait_args.is_empty() {
-            String::new()
-        } else {
-            format!("<{}>", trait_args.join(", "))
-        };
-        definitions.push(format!(
-            "impl {trait_name}{args_text} for {implementor} {{
+            format!(
+                "impl {trait_name}{args_text} for {implementor} {{
     {}
 }}",
-            methods.join("
+                methods.join("
     "),
-        ));
-    }
-    definitions
+            )
+        })
+        .collect()
 }
 
 fn synthesized_blanket_into_iterators<'tcx>(
