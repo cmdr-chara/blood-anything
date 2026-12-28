@@ -41,6 +41,14 @@ pub fn mutable(dir: &mut PathBuf) -> &mut Path { dir }
 pub fn lossy(dir: &Path) -> std::borrow::Cow<'_, str> { dir.to_string_lossy() }
 #[cfg(unix)]
 pub fn text(dir: &PathBuf) -> String { Path::to_string_lossy(dir).into_owned() }
+#[cfg(unix)]
+pub fn debug_path<T>(dir: &Path, _: T) -> String { format!("{dir:?}") }
+#[cfg(unix)]
+pub fn debug_buf(dir: &PathBuf) -> String {
+    format!("{dir:?} {}", debug_path(dir, 0u8))
+}
+#[cfg(unix)]
+pub fn debug_outer(dir: &PathBuf) -> String { debug_buf(dir) }
 pub fn join(dir: &Path) -> PathBuf { dir.join("x") }
 pub fn joined(dir: &PathBuf, part: &Path) -> PathBuf { dir.join(part) }
 pub fn relative(dir: &Path, part: &str) -> PathBuf { Path::join(dir, part) }
@@ -66,6 +74,10 @@ fn main() {
     #[cfg(unix)] {
         use std::os::unix::ffi::OsStringExt;
         inputs.push(PathBuf::from(std::ffi::OsString::from_vec(vec![255, 47, 128])));
+        inputs.push(PathBuf::from(std::ffi::OsString::from_vec(
+            vec![0xf0, 0x9f, 0x80, 0x80, 0xed, 0xa0, 0x80, 0x61, 0xe2, 0x82]
+        )));
+        inputs.push("'\u{301}\"\\\t\n\r\u{7f}".into());
     }
     inputs.push("�".into());
     for (i, p) in inputs.into_iter().enumerate() {
@@ -104,6 +116,11 @@ fn main() {
         }
         #[cfg(unix)] {
             let decoded = lossy(&before);
+            let escaped = debug_path(&before, 0u8);
+            println!("    assert debug_path<u8>(before, 0u8) == \"{}\"", escaped.escape_unicode());
+            println!("    assert debug_path__u8(before, 0u8) == \"{}\"", escaped.escape_unicode());
+            println!("    assert debug_buf(c.dir) == \"{}\"", debug_buf(&before).escape_unicode());
+            println!("    assert debug_outer(c.dir) == \"{}\"", debug_outer(&before).escape_unicode());
             let absolute = rooted_wrapper(&before);
             println!("    assert rooted<u8>(before, 0u8) == {absolute}");
             println!("    assert rooted__u8(before, 0u8) == {absolute}");

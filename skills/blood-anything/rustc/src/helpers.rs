@@ -1149,43 +1149,9 @@ const DEBUG_HEX: &str = "fn baFmtDebugHex(mut buf: str, v: u64) {
     }
 }";
 
-// `string` selects the outer quote: Rust str Debug uses double quotes and
-// leaves single quotes unescaped, while char Debug does the opposite. All
-// non-printable scalar values use lowercase shortest-form hex inside \u{}.
-const DEBUG_TEXT: &str = r#"fn baFmtDebugText(s: str, string: bool) -> str {
-    let quote: str = if string { "\"" } else { "'" }
-    let out: str = quote.clone()
-    for c in s.chars() {
-        if c == 0 {
-            out.push("\\0")
-        } else if c == 9 {
-            out.push("\\t")
-        } else if c == 10 {
-            out.push("\\n")
-        } else if c == 13 {
-            out.push("\\r")
-        } else if c == 92 {
-            out.push("\\\\")
-        } else if string && c == 34 {
-            out.push("\\\"")
-        } else if !string && c == 39 {
-            out.push("\\'")
-        } else if baCharDebugPrintable(c) {
-            std.text.push_char(mut out, std.text.Char(c))
-        } else {
-            out.push("\\u{")
-            baFmtDebugHex(mut out, c.to_u64())
-            out.push("}")
-        }
-    }
-    out.push(quote)
-    out
-}"#;
-
-// `char::escape_debug` has no surrounding quotes and escapes both quote
-// characters, unlike the Debug representation of a char.
-const DEBUG_SCALAR: &str = r#"fn baCharEscapeDebug(c: u32) -> str {
-    let out: str = ""
+// Debug quotes strings and paths with double quotes and chars with single
+// quotes. char::escape_debug escapes both without adding a delimiter.
+const DEBUG_PUSH: &str = r#"fn baPushDebugScalar(mut out: str, c: u32, double_quote: bool, single_quote: bool) {
     if c == 0 {
         out.push("\\0")
     } else if c == 9 {
@@ -1196,9 +1162,9 @@ const DEBUG_SCALAR: &str = r#"fn baCharEscapeDebug(c: u32) -> str {
         out.push("\\r")
     } else if c == 92 {
         out.push("\\\\")
-    } else if c == 34 {
+    } else if double_quote && c == 34 {
         out.push("\\\"")
-    } else if c == 39 {
+    } else if single_quote && c == 39 {
         out.push("\\'")
     } else if baCharDebugPrintable(c) {
         std.text.push_char(mut out, std.text.Char(c))
@@ -1207,6 +1173,45 @@ const DEBUG_SCALAR: &str = r#"fn baCharEscapeDebug(c: u32) -> str {
         baFmtDebugHex(mut out, c.to_u64())
         out.push("}")
     }
+}"#;
+
+const DEBUG_SCALAR: &str = r#"fn baCharEscapeDebug(c: u32) -> str {
+    let out: str = ""
+    baPushDebugScalar(mut out, c, true, true)
+    out
+}"#;
+
+const DEBUG_TEXT: &str = r#"fn baFmtDebugText(s: str, string: bool) -> str {
+    let quote: str = if string { "\"" } else { "'" }
+    let out: str = quote.clone()
+    for c in s.chars() {
+        baPushDebugScalar(mut out, c, string, !string)
+    }
+    out.push(quote)
+    out
+}"#;
+
+// On Unix, OsStr Debug escapes each invalid byte separately as \xNN.
+const DEBUG_UNIX_PATH: &str = r#"fn baFmtDebugUnixPath(bytes: [u8]) -> str {
+    let out: str = "\""
+    let digits: [u32; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70]
+    let i: u64 = 0
+    while i < bytes.len() {
+        match (try std.bytes.decode_utf8_at(bytes, i)) {
+            .Ok(decoded) => {
+                baPushDebugScalar(mut out, decoded.c, true, false)
+                i += decoded.len
+            },
+            .Err(_) => {
+                let byte = bytes[i].to_u64()
+                out.push("\\x")
+                std.text.push_char(mut out, std.text.Char(digits[byte / 16]))
+                std.text.push_char(mut out, std.text.Char(digits[byte % 16]))
+                i += 1
+            },
+        }
+    }
+    out.push("\"")
     out
 }"#;
 
@@ -1259,18 +1264,18 @@ pub fn sources(name: &str) -> Vec<String> {
         "baJoinCowText" => return vec![join_text(name, "BaCowStr", "baCowStrRead(parts[i])")],
         _ => {}
     }
-    if name == "baFmtDebugText" {
+    let debug = match name {
+        "baFmtDebugText" => Some(DEBUG_TEXT),
+        "baFmtDebugUnixPath" => Some(DEBUG_UNIX_PATH),
+        "baCharEscapeDebug" => Some(DEBUG_SCALAR),
+        _ => None,
+    };
+    if let Some(source) = debug {
         return vec![
             char_table("baCharDebugPrintable", debug_printable),
             DEBUG_HEX.to_string(),
-            DEBUG_TEXT.to_string(),
-        ];
-    }
-    if name == "baCharEscapeDebug" {
-        return vec![
-            char_table("baCharDebugPrintable", debug_printable),
-            DEBUG_HEX.to_string(),
-            DEBUG_SCALAR.to_string(),
+            DEBUG_PUSH.to_string(),
+            source.to_string(),
         ];
     }
     for predicate in [

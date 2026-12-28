@@ -4896,6 +4896,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             ty::Adt(..) if debug => {
                 if self.fmt_debug_sequence_element(ty).is_some()
+                    || self.unix_debug_path(ty)
                     || self.program.types.slice_iter_element(ty).is_some()
                     || self.program.types.integer_range(ty)
                     || self.program.types.shared_text(ty)
@@ -5235,6 +5236,13 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         Ok(block(&lines))
     }
 
+    fn unix_debug_path(&self, ty: Ty<'tcx>) -> bool {
+        ty.ty_adt_def().is_some_and(|def| {
+            crate::types::is_std_path(self.tcx, def.did())
+                || crate::types::is_std_path_buf(self.tcx, def.did())
+        }) && self.tcx.sess.target.options.families.iter().any(|family| family == "unix")
+    }
+
     fn fmt_debug_push(
         &mut self,
         buf: &str,
@@ -5246,6 +5254,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         // dispatch selects anyway.
         let ty = self.check.expr_ty(arg).peel_refs();
         if matches!(ty.kind(), ty::Param(_) | ty::Alias(..))
+            || self.unix_debug_path(ty)
             || self.program.types.slice_iter_element(ty).is_some()
             || self.program.types.integer_range(ty)
             || self.program.types.shared_text(ty)
@@ -5403,6 +5412,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
     ) -> Result<(), String> {
         // Debug for every reference type forwards to its referent.
         let ty = ty.peel_refs();
+        if self.unix_debug_path(ty) {
+            self.helper("baFmtDebugUnixPath");
+            lines.push(format!("{buf}.push(baFmtDebugUnixPath(({value}).encoded[..]))"));
+            return Ok(());
+        }
         if matches!(ty.kind(), ty::Param(_) | ty::Alias(..)) {
             let debug = self.tcx.get_diagnostic_item(sym::Debug).ok_or("no Debug")?;
             let proven = match ty.kind() {
