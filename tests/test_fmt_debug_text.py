@@ -711,6 +711,15 @@ pub struct Parts<T, U>(pub T, pub U);
 pub struct Wrapper<T>(pub Parts<T, Vec<i32>>, pub Parts<T, Vec<bool>>);
 #[derive(Debug)]
 pub struct Bad<T>(pub Parts<T, Vec<std::cell::Cell<i32>>>);
+#[derive(Debug)]
+pub struct History<T>(pub std::collections::LinkedList<T>);
+pub fn history<T: core::fmt::Debug>(h: &History<T>) -> String { format!("{h:?}") }
+pub fn recent(h: &History<i32>) -> String { history(h) }
+pub fn recent_outer(h: &History<i32>) -> String { recent(h) }
+pub struct Manual<T>(pub T);
+impl<T> core::fmt::Debug for Manual<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result { f.write_str("manual") }
+}
 pub fn read<T: core::fmt::Debug>(w: &Wrapper<T>) -> String { format!("{w:?}") }
 pub fn direct(w: &Wrapper<u32>) -> String { read(w) }
 pub fn relay(w: &Wrapper<u32>) -> String { direct(w) }
@@ -738,13 +747,19 @@ fn main() {
     println!("{}", double(1e16));
     let w = Wrapper(Parts(17u32, vec![i32::MIN, 0, i32::MAX]), Parts(42, vec![false, true]));
     println!("{}", relay(&w));
+    let h = History(std::collections::LinkedList::from([i32::MIN, 1, i32::MAX]));
+    println!("{}", recent_outer(&h));
+    println!("{}", history(&History(std::collections::LinkedList::from([Manual(4)]))));
 }
 ''')
             subprocess.run(["rustc", runner, "-o", root / "runner"], check=True)
-            integer, boolean, record, unsigned, floating, exponent, wrapper = map(
+            integer, boolean, record, unsigned, floating, exponent, wrapper, history, manual = map(
                 blood_string, subprocess.check_output([root / "runner"], text=True).splitlines()
             )
             (port / "behavior.blood").write_text(f'''namespace baport
+impl BaTrait_std_fmt_Debug for Manual<i32> {{
+    fn debug_text(value: Self) -> str {{ Manual_T__fmt_debug<i32>(value) }}
+}}
 test "generic debug and concrete dispatch" {{
     let low = -2147483647i32 - 1i32
     assert show<i32>(low) == {integer}
@@ -781,6 +796,17 @@ test "generic debug and concrete dispatch" {{
     assert direct(w) == {wrapper}
     assert relay(w) == {wrapper}
     assert show<Vec<i32>>([]) == "[]"
+    let h = History<i32> {{ field0: [low, 1, 2147483647] }}
+    assert History_T__fmt_debug<i32>(h) == {history}
+    assert History_T__fmt_debug__i32(h) == {history}
+    assert history<i32>(h) == {history}
+    assert history__i32(h) == {history}
+    assert recent(h) == {history}
+    assert recent_outer(h) == {history}
+    let m = History<Manual<i32>> {{ field0: [Manual<i32> {{ field0: 4 }}] }}
+    assert history<Manual<i32>>(m) == {manual}
+    assert history<Manual<i32>>(m) == {manual}
+    assert m.field0[0].field0 == 4
 }}
 ''')
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
