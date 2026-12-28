@@ -6223,7 +6223,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(None);
             };
             let inputs = closure_parts2.as_closure().sig().skip_binder().inputs();
-            let Some(item_input) = inputs.get(1) else {
+            // Closures use the rust-call ABI: every parameter is packed into
+            // a single tuple input, so the scan closure's (&mut state, item)
+            // pair arrives as one tuple of two.
+            let item_input = if inputs.len() == 1
+                && let ty::Tuple(parts) = inputs[0].kind()
+            {
+                parts.get(1).copied()
+            } else {
+                inputs.get(1).copied()
+            };
+            let Some(item_input) = item_input else {
                 return Ok(None);
             };
             if parametric_enumerate.is_some() {
@@ -6235,7 +6245,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 Some(parts[1])
             } else {
-                Some(*item_input)
+                Some(item_input)
             }
         } else {
             element
