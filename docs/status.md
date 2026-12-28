@@ -27,7 +27,7 @@ Blood 0.0.25 passed 52 tooling tests and matched 0.0.23 on 32 recorded inputs an
 
 ## Cargo workspace translation
 
-Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.23, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 13,421 checked bodies out of 29,796 (45.04%) across 49 libraries and one binary. The remaining 16,375 bodies have TODOs. The checked subset includes 1,144 of 1,560 bodies in `pz-core` (73.21%) and 818 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
+Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.23, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 13,422 checked bodies out of 29,796 (45.05%) across 49 libraries and one binary. The remaining 16,374 bodies have TODOs. The checked subset includes 1,144 of 1,560 bodies in `pz-core` (73.21%) and 818 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
 
 The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. In the current run, all 1,362 native Blood tests passed. The fixtures contain 24,350 assertions, including direct calls to generic `GameCharacter<I>` getters, chat settings, table operations, radial menu angles and serialization. In a separate run, all 22 infallible getters tested with conflicting borrows trapped as expected.
 
@@ -289,7 +289,7 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 78.03% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,470 bodies (21.97%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 78.12% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,464 bodies (21.97%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
 All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,600 native Blood tests with Clang 19. Separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
@@ -302,10 +302,10 @@ All ten packages passed `blood check`. The checker ignores TODO comments. The ma
 | ryu | 40 | 40 | 0 | 100% | 66 |
 | regex | 311 | 208 | 103 | 66.88% | 73 |
 | log | 81 | 81 | 0 | 100% | 26 |
-| json | 1,009 | 911 | 98 | 90.29% | 621 |
+| json | 1,009 | 917 | 92 | 90.88% | 621 |
 | image | 1,441 | 824 | 617 | 57.18% | 228 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **5,222** | **1,470** | **78.03%** | **2,600** |
+| **Total** | **6,692** | **5,228** | **1,464** | **78.12%** | **2,600** |
 
 The [row tests](../tests/test_image_row_counts.py) compare the length and size hint of both row iterators with Rust at 21 positions, including empty images. The fixture consumes rows from both ends and compares the returned pixels with Rust. It also checks pixel coordinates, values and counts through exhaustion. The debug text matches Rust at 38 iterator positions. The histogram tests compare both equalization methods with Rust on six images. Rayon slice traversal runs sequentially when the callback uses only checked, independent scalar operations. The matrix formatter compares nested arrays against Rust for rectangular, square and empty shapes. Three generic folds match Rust in 94 cases, including early termination. The tests compare row coordinates and advance a cloned pixel iterator independently. The [chunk tests](../tests/test_sequence_cursors.py) check the incomplete tail and a zero-width panic. Row construction covers the generic body and four LumaA and Rgba specializations. The [reversed iterator tests](../tests/test_rev_peeking_next.py) check rejection, restoration through a custom clone, repeated calls and exhaustion.
 
