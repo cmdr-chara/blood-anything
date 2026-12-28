@@ -4771,8 +4771,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         {
             return Err("fmt debug sequence element".into());
         }
-        // Nested symbolic arrays require a separate proof for the Vec embedding.
-        if element.walk().any(|arg| {
+        // A symbolic array uses Vec storage. Formatting a nested row can
+        // borrow it directly because the recursive sequence formatter only
+        // indexes it and reads its length. Keep other containers conservative.
+        let array_row = matches!(element.kind(), ty::Array(..));
+        if !array_row && element.walk().any(|arg| {
             arg.as_type().is_some_and(|ty| {
                 matches!(ty.kind(), ty::Array(_, size) if matches!(size.kind(), ty::ConstKind::Param(_)))
             })
@@ -4782,7 +4785,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let at = self.unique_local("baFmtSeqAt".into());
         let mut inner = Vec::new();
         let mut item = format!("{value}[{at}]");
-        if !by_view {
+        if !by_view && !array_row {
             item.push_str(".clone()");
         }
         // The element expression still refers to this cursor inside nested

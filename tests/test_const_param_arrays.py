@@ -132,10 +132,13 @@ pub fn map_borrowed<'a, const N: usize>(a: [&'a u64; N]) -> [u64; N] { a.map(|x|
 pub struct LoanC<'a>(pub &'a Cell<u64>);
 pub fn map_cell<'a, const N: usize>(a: [LoanC<'a>; N]) -> [u64; N] { a.map(|x| x.0.get()) }
 pub fn show_nested<const N: usize>(x: [[u64; N]; N]) -> String { format!("{x:?}") }
+pub fn show_pair() -> String { show_nested([[1, 2], [3, 4]]) }
 '''
 
 STANDALONE_ORACLE_MAIN = r'''
 fn main() {
+    println!("nested:{}", show_pair());
+    println!("empty:{}", show_nested::<0>([]));
     println!("s0len:{}", storage::<0>().len());
     println!("s3len:{}", storage::<3>().len());
     println!("s3first:{}", storage::<3>()[0]);
@@ -324,7 +327,8 @@ class ConstParamArrays(unittest.TestCase):
             self.assertEqual(items["effectful_fn"]["todo"], "effectful array callback")
             self.assertEqual(items["map_borrowed"]["todo"], "borrowed symbolic array element")
             self.assertEqual(items["map_cell"]["todo"], "unsupported item LoanC")
-            self.assertEqual(items["show_nested"]["todo"], "nested symbolic array debug")
+            self.assertIsNone(items["show_nested"]["todo"])
+            self.assertIsNone(items["show_pair"]["todo"])
             self.assertEqual(items["replace_owned"]["todo"], "symbolic array assignment")
 
             test = port / "const_arrays_test.blood"
@@ -335,6 +339,10 @@ class ConstParamArrays(unittest.TestCase):
                 "struct K3 {}\nimpl BaConst_usize for K3 { fn value() -> u64 { 3 } }\n"
                 "struct K4 {}\nimpl BaConst_usize for K4 { fn value() -> u64 { 4 } }\n\n"
                 'test "symbolic arrays are length witness vectors" {\n'
+                f"    assert show_nested<K0>(move []) == {json.dumps(expected['empty'])}\n"
+                f"    assert show_nested<K2>(move [[1u64, 2u64], [3u64, 4u64]]) == {json.dumps(expected['nested'])}\n"
+                f"    assert show_nested__2([[1u64, 2u64], [3u64, 4u64]]) == {json.dumps(expected['nested'])}\n"
+                f"    assert show_pair() == {json.dumps(expected['nested'])}\n"
                 f"    assert storage<K0>().len() == {expected['s0len']}\n"
                 "    let stored = storage<K3>()\n"
                 f"    assert stored.len() == {expected['s3len']}\n"
@@ -470,6 +478,72 @@ class ConstParamArrays(unittest.TestCase):
             )
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+
+    def test_count_min_sketch_debug(self):
+        checkout = Path(os.environ.get("BA_ALGORITHMS_CHECKOUT", ROOT.parent / "clones" / "Rust"))
+        source = checkout / "src/data_structures/probabilistic/count_min_sketch.rs"
+        if not source.is_file():
+            self.skipTest("requires TheAlgorithms/Rust")
+        caller = """
+pub fn display_pair(sketch: &HashCountMinSketch<u8, 3, 2>) -> String {
+    format!("{sketch:?}")
+}
+"""
+        main = """
+fn main() {
+    for start in [0usize, 7, 99, 10000] {
+        let mut sketch = HashCountMinSketch::default();
+        sketch.counts = std::array::from_fn(|y| std::array::from_fn(|x| start + 3 * y + x));
+        println!("{}", display_pair(&sketch));
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = root / "sketch.rs"
+            fixture.write_text(source.read_text() + caller)
+            port = root / "port"
+            subprocess.run([*CLI, fixture, port], check=True, stdout=subprocess.DEVNULL)
+            oracle = root / "oracle.rs"
+            oracle.write_text(fixture.read_text() + main)
+            subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle, "-o", root / "oracle"],
+                check=True,
+            )
+            expected = subprocess.check_output([root / "oracle"], text=True).splitlines()
+            formatter = "HashCountMinSketch_Item__WIDTH__DEPTH__fmt_debug"
+            cases = ["namespace baport"]
+            for start, text in zip((0, 7, 99, 10000), expected, strict=True):
+                rows = [[start + 3 * y + x for x in range(3)] for y in range(2)]
+                # Debug reads only the counts. The hash states are inert in this test.
+                cases.append(f"""
+test "formatter at {start}" {{
+    let sketch = HashCountMinSketch<u8, BaConst_usize_3, BaConst_usize_2> {{
+        phantom: (),
+        counts: {rows},
+        hashers: [Ext_std__hash__RandomState {{ k0: 0, k1: 0 }},
+                  Ext_std__hash__RandomState {{ k0: 1, k1: 1 }}]
+    }}
+    assert {formatter}<u8, BaConst_usize_3, BaConst_usize_2>(sketch) == {json.dumps(text)}
+    assert {formatter}__u8_3_2(sketch) == {json.dumps(text)}
+    assert display_pair(sketch) == {json.dumps(text)}
+}}
+""")
+            (port / "sketch_test.blood").write_text("\n".join(cases))
+            check = subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check-db"],
+                cwd=port, capture_output=True, text=True, env=blood_env(),
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            verdict = json.loads(check.stdout)
+            self.assertTrue(verdict["ok"])
+            self.assertEqual(verdict["diagnostics"], [])
+            native = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "native-db"],
+                cwd=port, capture_output=True, text=True, env=blood_env(),
+            )
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0", native.stdout)
 
     @unittest.skipUnless((CHECKOUT / "Cargo.toml").is_file(), "requires the pinned itertools checkout")
     def test_itertools_array_constructors_size_hints_and_ring(self):
