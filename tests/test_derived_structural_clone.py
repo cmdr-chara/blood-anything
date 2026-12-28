@@ -171,6 +171,91 @@ def run_native_and_check(port, test):
 
 @unittest.skipUnless(installed(), "requires Blood and rustup")
 class DerivedStructuralClone(unittest.TestCase):
+    def test_shared_variant_clones_disjoint_fields_at_the_constructor(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "variant.rs"
+            source.write_text("""
+pub struct Inc(pub u64);
+impl Clone for Inc {
+    fn clone(&self) -> Self { Inc(self.0 + 1) }
+}
+#[derive(Clone)]
+pub struct Slot<T> { pub top: Option<T>, pub value: T }
+pub enum State<T> { Both(usize, Slot<T>, Slot<T>), Empty }
+pub fn duplicate<T: Clone>(s: &State<T>) -> State<T> {
+    match s {
+        State::Both(n, x, y) => State::Both(*n, x.clone(), y.clone()),
+        State::Empty => State::Empty,
+    }
+}
+pub fn direct(s: &State<Inc>) -> State<Inc> { duplicate(s) }
+pub fn indirect(s: &State<Inc>) -> State<Inc> { direct(s) }
+pub fn scalar(s: &State<u64>) -> State<u64> { duplicate(s) }
+pub fn repeated<T: Clone>(s: &State<T>) -> State<T> {
+    match s {
+        State::Both(n, x, _) => State::Both(*n, x.clone(), x.clone()),
+        State::Empty => State::Empty,
+    }
+}
+pub fn repeated_inc(s: &State<Inc>) -> State<Inc> { repeated(s) }
+pub struct Counter { count: std::cell::Cell<u64> }
+impl Clone for Counter {
+    fn clone(&self) -> Self {
+        self.count.set(self.count.get() + 1);
+        Counter { count: std::cell::Cell::new(self.count.get()) }
+    }
+}
+pub enum Record { Value(Counter), Empty }
+pub fn mutating(s: &Record) -> Record {
+    match s {
+        Record::Value(c) => Record::Value(c.clone()),
+        Record::Empty => Record::Empty,
+    }
+}
+""")
+            port = root / "port"
+            translated = subprocess.run([*CLI, source, port], capture_output=True, text=True)
+            self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            blocked = {item["rust"] for item in report["functions"] if item["todo"]}
+            self.assertEqual(blocked, {"repeated_inc", "mutating"})
+            test = port / "variant_test.blood"
+            test.write_text("""namespace baport
+priv fn verifyClone(s: State<Inc>, delta: u64) {
+    match s {
+        .Both { field0: n, field1: x, field2: y } => {
+            assert n == 7
+            assert x.value.field0 == 11 + delta
+            assert y.value.field0 == 12 + delta
+            assert y.top is .None
+            match x.top { .Some(t) => { assert t.field0 == 3 + delta }, .None => { assert false } }
+        },
+        .Empty => { assert false }
+    }
+}
+test "structural clone preserves both field witnesses" {
+    let s = State<Inc>.Both {
+        field0: 7,
+        field1: Slot<Inc> { top: .Some(Inc { field0: 3 }), value: Inc { field0: 11 } },
+        field2: Slot<Inc> { top: .None, value: Inc { field0: 12 } }
+    }
+    verifyClone(duplicate<Inc>(s), 1)
+    verifyClone(direct(s), 1)
+    verifyClone(indirect(s), 1)
+    verifyClone(s, 0)
+    let empty = State<u64>.Empty
+    assert duplicate<u64>(empty) is .Empty
+    assert duplicate__u64(empty) is .Empty
+    assert scalar(empty) is .Empty
+}
+""")
+            native, check = run_native_and_check(port, test)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
+
     def test_derived_vec_clone_deep_effects_direct_generic_and_negative(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

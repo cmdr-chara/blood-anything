@@ -3359,7 +3359,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         )
     }
 
-    fn builtin_read(check: &TypeckResults<'tcx>, expr: &Expr<'tcx>) -> bool {
+    pub(super) fn builtin_read(check: &TypeckResults<'tcx>, expr: &Expr<'tcx>) -> bool {
         check.expr_adjustments(expr).iter().all(|adjustment| {
             matches!(
                 adjustment.kind,
@@ -13862,7 +13862,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         ])))
     }
 
-    fn structural_clone_struct(&self, ty: Ty<'tcx>) -> bool {
+    pub(super) fn structural_clone_struct(&self, ty: Ty<'tcx>) -> bool {
         let ty::Adt(def, _) = ty.kind() else {
             return false;
         };

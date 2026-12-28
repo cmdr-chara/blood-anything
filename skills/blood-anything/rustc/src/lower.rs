@@ -8777,6 +8777,78 @@ let {pair} = {value}[{at}].clone()
         Ok(format!("{name} if {test}"))
     }
 
+    // A shared field can feed a single Clone witness in a constructor.
+    // Keep the arm binding itself as the receiver. Projecting the payload
+    // again would evaluate the match subject twice, and a snapshot could
+    // hide mutations through the reference.
+    fn immediate_field_clone(&self, key: hir::HirId) -> bool {
+        let mut parents = self.tcx.hir_parent_iter(key);
+        let Some((_, hir::Node::Pat(pattern))) = parents.next() else {
+            return false;
+        };
+        let PatKind::TupleStruct(_, fields, _) = pattern.kind else {
+            return false;
+        };
+        let Some((_, hir::Node::Arm(arm))) = parents.next() else {
+            return false;
+        };
+        let Some((_, hir::Node::Expr(owner))) = parents.next() else {
+            return false;
+        };
+        let E::Match(head, _, hir::MatchSource::Normal) = owner.kind else {
+            return false;
+        };
+        if arm.guard.is_some()
+            || !self.fixed_local(head)
+            || !matches!(self.check.expr_ty(head).kind(), ty::Ref(_, _, hir::Mutability::Not))
+        {
+            return false;
+        }
+        let E::Call(callee, args) = arm.body.kind else {
+            return false;
+        };
+        if !matches!(callee.kind, E::Path(ref path)
+            if matches!(self.check.qpath_res(path, callee.hir_id), Res::Def(DefKind::Ctor(..), _)))
+        {
+            return false;
+        }
+        let mut bindings = HashSet::new();
+        for field in fields {
+            match field.kind {
+                PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::REF, id, _, None) => {
+                    bindings.insert(id);
+                }
+                PatKind::Wild => {}
+                _ => return false,
+            }
+        }
+        // Accept only disjoint fields, each used once. In particular an
+        // earlier constructor argument cannot mutate a later receiver.
+        for arg in args {
+            let source = match arg.kind {
+                E::Lit(_) => continue,
+                E::Unary(UnOp::Deref, value)
+                    if self.check.expr_ty(arg).is_primitive()
+                        && self.check.type_dependent_def_id(arg.hir_id).is_none()
+                        && self.expr_local(value) != Some(key) => value,
+                E::MethodCall(_, receiver, [], _)
+                    if Self::builtin_read(&self.check, receiver)
+                        && self.check.type_dependent_def_id(arg.hir_id) == self.tcx.lang_items().clone_fn()
+                        && matches!(self.check.expr_ty(receiver).kind(),
+                            ty::Ref(_, inner, hir::Mutability::Not) if *inner == self.check.expr_ty(arg))
+                        && self.structural_clone_struct(self.check.expr_ty(arg)) =>
+                {
+                    receiver
+                }
+                _ => return false,
+            };
+            if !self.expr_local(source).is_some_and(|id| bindings.remove(&id)) {
+                return false;
+            }
+        }
+        !bindings.contains(&key)
+    }
+
     fn pattern(&mut self, pat: &'tcx Pat<'tcx>) -> Code {
         match pat.kind {
             PatKind::Binding(
@@ -8800,7 +8872,8 @@ let {pair} = {value}[{at}].clone()
                     && (*mutability == hir::Mutability::Mut
                         || (!inner
                             .is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
-                            && !self.program.types.cloneable_data(*inner)))
+                            && !self.program.types.cloneable_data(*inner)
+                            && !self.immediate_field_clone(key)))
                 {
                     return Err("mutable pattern alias".into());
                 }
