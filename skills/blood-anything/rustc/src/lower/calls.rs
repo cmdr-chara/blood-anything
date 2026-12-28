@@ -2047,8 +2047,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         target: DefId,
         args: ty::GenericArgsRef<'tcx>,
     ) -> Result<Key<'tcx>, String> {
-        if !target.is_local() || args.iter().all(|a| a.as_region().is_some()) {
+        if args.iter().all(|a| a.as_region().is_some()) {
             return Ok(Key::original(target));
+        }
+        if !target.is_local() {
+            // External generics cannot dispatch through a local body. When
+            // rustc hands a fully concrete substitution the instance key is
+            // the exact body rustc selected; the machine renders it from MIR.
+            let concrete = args.iter().all(|arg| {
+                arg.as_region().is_some()
+                    || arg
+                        .as_type()
+                        .is_some_and(|ty| !ty.has_non_region_param() && !ty.is_closure())
+            });
+            if !concrete {
+                return Ok(Key::original(target));
+            }
+            let key = Key {
+                id: target,
+                args: Some(self.tcx.erase_and_anonymize_regions(args)),
+                array_views: 0,
+            };
+            self.propagation_key_edges.borrow_mut().push((key, args));
+            return Ok(key);
         }
         // A closure substitution gives the generic body a concrete callee:
         // lowering the instance inlines the closure body at the call, which

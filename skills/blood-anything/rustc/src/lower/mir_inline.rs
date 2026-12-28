@@ -7647,6 +7647,35 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
         {
             return Err("machine call expansion limit".into());
         }
+        if self.lower.standalone_machine
+            && resolved == self.lower.key.id
+            && inputs
+                .iter()
+                .all(|input| input.ty.is_numeric() || input.ty.is_bool() || input.ty.is_char())
+        {
+            let key_args = self
+                .lower
+                .key
+                .args
+                .unwrap_or_else(|| ty::GenericArgs::identity_for_item(self.tcx(), resolved));
+            let instantiated = ty::EarlyBinder::bind(self.tcx(), resolved_args)
+                .instantiate(self.tcx(), self.args)
+                .skip_normalization();
+            let same = self.tcx().erase_and_anonymize_regions(key_args)
+                == self.tcx().erase_and_anonymize_regions(instantiated);
+            if same && let Some(name) = self.lower.program.functions.get(&self.lower.key).map(|f| f.name.clone()) {
+                let text = format!(
+                    "{}({})",
+                    name,
+                    inputs.iter().map(|input| input.text.as_str()).collect::<Vec<_>>().join(", ")
+                );
+                return Ok(MirValue {
+                    text,
+                    ty: dest_ty,
+                    shape: MirShape::Plain,
+                });
+            }
+        }
         let mut nested = MirInline {
             lower: self.lower,
             body,
@@ -8331,6 +8360,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(format!("{{\n    {}\n}}", result.text));
         }
+        self.standalone_machine = true;
         let mut machine = MirInline {
             lower: self,
             body,

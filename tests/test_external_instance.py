@@ -1,0 +1,113 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+CLI = [
+    "python3",
+    "/tmp/ba-extwit/skills/blood-anything/scripts/ba.py",
+    "translate",
+    "--rustc",
+]
+
+DEP = '''
+pub fn generic_count<T: Copy>(n: u32, tag: T) -> u32 {
+    if n == 0 {
+        0
+    } else {
+        1 + generic_count(n - 1, tag)
+    }
+}
+'''
+
+APP = '''
+pub fn probe(x: u32) -> u32 {
+    gxdep::generic_count(x % 8, 0u8)
+}
+'''
+
+# A parametric caller keeps the substitution non-concrete: the original
+# key cannot instance and the body must stay a hard TODO.
+APP_PARAMETRIC = '''
+pub fn probe<T: Copy>(x: u32, tag: T) -> u32 {
+    gxdep::generic_count(x % 8, tag)
+}
+'''
+
+
+def build_crates(root: Path, app_source: str) -> Path:
+    dep = root / "dep"
+    app = root / "app"
+    (dep / "src").mkdir(parents=True)
+    (app / "src").mkdir(parents=True)
+    (dep / "Cargo.toml").write_text(
+        '[package]\nname = "gxdep"\nversion = "0.1.0"\nedition = "2021"\n'
+    )
+    (dep / "src/lib.rs").write_text(DEP)
+    (app / "Cargo.toml").write_text(
+        '[package]\nname = "gxapp"\nversion = "0.1.0"\nedition = "2021"\n'
+        "\n[dependencies]\ngxdep = { path = \"../dep\" }\n"
+    )
+    (app / "src/lib.rs").write_text(app_source)
+    return app / "Cargo.toml"
+
+
+class ExternalInstance(unittest.TestCase):
+    def translate(self, root: Path, app_source: str):
+        manifest = build_crates(root, app_source)
+        out = root / "out"
+        subprocess.run(CLI + [str(manifest), str(out)], capture_output=True, timeout=280)
+        data = json.loads((out / "translation.json").read_text())
+        return data, out
+
+    def test_recursive_external_generic_instances_and_matches_rust(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data, out = self.translate(Path(tmp), APP)
+            probe = next(f for f in data["functions"] if f["name"] == "probe")
+            self.assertIsNone(probe.get("todo"), probe.get("todo"))
+            inst = next(
+                (i for i in data.get("instances", []) if "generic_count" in i["name"]), None
+            )
+            self.assertIsNotNone(inst, "concrete instance missing")
+            self.assertIsNone(inst.get("todo"), inst.get("todo"))
+            port = (out / "port.blood").read_text()
+            # The instance is monomorphic: no leftover type parameters.
+            self.assertIn("pub fn Ext_gxdep__generic_count__u8(arg0: u32, arg1: u8)", port)
+            # The recursion is a positional self-call, not an expansion.
+            self.assertIn("Ext_gxdep__generic_count__u8(baMa0x5, baMa0x2)", port)
+            test = out / "direct_test.blood"
+            test.write_text(
+                "namespace baport\n\n"
+                'test "probe_diff" {\n'
+                "    assert probe(0u32) == 0u32\n"
+                "    assert probe(7u32) == 7u32\n"
+                "    assert probe(8u32) == 0u32\n"
+                "    assert probe(23u32) == 7u32\n"
+                "    assert probe(100u32) == 4u32\n"
+                "}\n"
+            )
+            run = subprocess.run(
+                ["blood", "test", "--engine", "native", "--json", "--db", str(out / "dbt"), str(test)],
+                capture_output=True,
+                timeout=240,
+                cwd=out,
+                env={"PATH": "/home/ubuntu/.local/ba-tools:/usr/bin:/bin", "BLOOD_NO_VERDICT_CACHE": "1"},
+            )
+            report = json.loads(run.stdout)
+            self.assertEqual(report.get("passed"), 1, run.stdout[:400])
+            self.assertEqual(report.get("failed"), 0)
+
+    def test_parametric_substitution_stays_todo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data, _ = self.translate(Path(tmp), APP_PARAMETRIC)
+            probe = next(f for f in data["functions"] if f["name"] == "probe")
+            self.assertIsNotNone(probe.get("todo"), "parametric external call must not instance")
+            self.assertFalse(
+                any("generic_count" in i["name"] for i in data.get("instances", [])),
+                "no instance may be seeded for a non-concrete substitution",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

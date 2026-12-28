@@ -3761,6 +3761,11 @@ impl<'tcx> Function<'tcx> {
         }
         let generics = tcx.generics_of(id);
         for i in 0..generics.count() {
+            if key.args.is_some() {
+                // An instance substitutes every parameter: the concrete
+                // signature must not redeclare them.
+                break;
+            }
             let param = generics.param_at(i, tcx);
             match param.kind {
                 ty::GenericParamDefKind::Lifetime => (),
@@ -9126,7 +9131,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         let (body, lower) = lowered;
         if let Some(key) = lower.request {
-            let mut stem = program.types.names[&key.id].clone();
+            let mut stem = program
+                .types
+                .names
+                .get(&key.id)
+                .cloned()
+                .unwrap_or_else(|| program.types.external_name(key.id));
             if let Some(args) = key.args {
                 let suffix = args
                     .iter()
