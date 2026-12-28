@@ -6136,12 +6136,35 @@ let {pair} = {value}[{at}].clone()
             }
             root = base;
         }
+        // A match through a mutable reference still names the same enum
+        // storage. Follow only built-in reference dereferences to prove that
+        // the root is fixed local storage; overloaded dereferences can compute
+        // a different object on every use.
+        let mut dereferences = 0usize;
+        while let E::Unary(UnOp::Deref, inner) = root.kind {
+            if dereferences != 0
+                || !matches!(
+                    self.check.expr_ty(inner).kind(),
+                    ty::Ref(_, _, hir::Mutability::Mut)
+                )
+            {
+                return None;
+            }
+            dereferences += 1;
+            root = inner;
+        }
         let E::Path(ref head_path) = root.kind else {
             return None;
         };
         let Res::Local(scrut) = self.check.qpath_res(head_path, root.hir_id) else {
             return None;
         };
+        if dereferences != 0
+            && (!matches!(self.tcx.parent_hir_node(scrut), hir::Node::Param(_))
+                || !self.fixed_local(root))
+        {
+            return None;
+        }
         let scrut_ty = self.check.expr_ty(head);
         let ty::Adt(adt, args) = scrut_ty.peel_refs().kind() else {
             return None;
@@ -6397,12 +6420,35 @@ let {pair} = {value}[{at}].clone()
             }
             root = base;
         }
+        // A match through a mutable reference still names the same enum
+        // storage. Follow only built-in reference dereferences to prove that
+        // the root is fixed local storage; overloaded dereferences can compute
+        // a different object on every use.
+        let mut dereferences = 0usize;
+        while let E::Unary(UnOp::Deref, inner) = root.kind {
+            if dereferences != 0
+                || !matches!(
+                    self.check.expr_ty(inner).kind(),
+                    ty::Ref(_, _, hir::Mutability::Mut)
+                )
+            {
+                return None;
+            }
+            dereferences += 1;
+            root = inner;
+        }
         let E::Path(ref head_path) = root.kind else {
             return None;
         };
         let Res::Local(scrut) = self.check.qpath_res(head_path, root.hir_id) else {
             return None;
         };
+        if dereferences != 0
+            && (!matches!(self.tcx.parent_hir_node(scrut), hir::Node::Param(_))
+                || !self.fixed_local(root))
+        {
+            return None;
+        }
         let scrut_ty = self.check.expr_ty(head);
         let ty::Adt(adt, _) = scrut_ty.peel_refs().kind() else {
             return None;
@@ -15520,6 +15566,21 @@ impl<'tcx> intravisit::Visitor<'tcx> for WritebackScan<'_, 'tcx> {
                     self.violation = true;
                 }
             }
+            // Passing the copied mutable payload to a unit-returning call is
+            // not an escape: safe Rust cannot outlive the non-static borrow,
+            // while every write the callee performs is committed by defer.
+            E::Call(_, [arg]) if self.check.expr_ty(e).is_unit() => {
+                if let E::Path(ref path) = arg.kind
+                    && matches!(
+                        self.check.qpath_res(path, arg.hir_id),
+                        Res::Local(id) if id == self.key
+                    )
+                {
+                    self.allowed.insert(arg.hir_id);
+                    intravisit::walk_expr(self, e);
+                    return;
+                }
+            }
             E::MethodCall(_, receiver, args, _) => {
                 if let E::Path(ref path) = receiver.kind
                     && matches!(
@@ -15533,6 +15594,18 @@ impl<'tcx> intravisit::Visitor<'tcx> for WritebackScan<'_, 'tcx> {
                     }
                     return;
                 }
+            }
+            // Indexing a copied mutable payload is still confined to that
+            // copy: neither the container nor the element reference escapes.
+            // The deferred reconstruction commits every element write once.
+            E::Index(base, _, _)
+                if let E::Path(ref path) = base.kind
+                    && matches!(
+                        self.check.qpath_res(path, base.hir_id),
+                        Res::Local(id) if id == self.key
+                    ) =>
+            {
+                self.allowed.insert(base.hir_id);
             }
             E::Unary(UnOp::Deref, inner) => {
                 if let E::Path(ref path) = inner.kind
