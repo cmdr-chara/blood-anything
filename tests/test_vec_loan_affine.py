@@ -154,6 +154,7 @@ impl It {
 }
 pub struct MP {
     buf: VecDeque<It>,
+    other: It,
 }
 impl MP {
     pub fn via_deref_alias(&mut self) {
@@ -164,9 +165,15 @@ impl MP {
     }
     pub fn via_reassign(&mut self) {
         if let Some(r) = self.buf.front() {
-            let mut y = r;
+            let mut y = &self.other;
             y = r;
             y.bump();
+        }
+    }
+    pub fn via_fnptr(&mut self) {
+        if let Some(r) = self.buf.front() {
+            let f: fn(&It) = It::bump;
+            f(r);
         }
     }
     pub fn via_cell_set(&mut self) {
@@ -182,7 +189,7 @@ class VecLoanAliasMutationTest(unittest.TestCase):
     def test_alias_and_cell_mutations_refused(self):
         data, _ = translate(ALIAS_SRC)
         body = {f["rust"].split("(")[0]: f["todo"] for f in data["functions"]}
-        for name in ("via_deref_alias", "via_reassign", "via_cell_set"):
+        for name in ("via_deref_alias", "via_reassign", "via_cell_set", "via_fnptr"):
             key = [k for k in body if name in k][0]
             self.assertIsNotNone(body[key], (name, "must refuse"))
 
