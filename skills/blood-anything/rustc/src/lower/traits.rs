@@ -1292,7 +1292,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         );
         let adaptor = crate::types::std_iter_adaptor(self.tcx, output)?;
         if matches!(adaptor, "cycle" | "fuse" | "enumerate" | "peekable" | "cloned") != args.is_empty()
-            || matches!(adaptor, "chain" | "skip" | "take" | "zip") != (args.len() == 1)
+            || matches!(adaptor, "chain" | "skip" | "take" | "zip" | "map") != (args.len() == 1)
         {
             return None;
         }
@@ -1468,6 +1468,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             "fuse" => format!("iter: .Some({value})"),
             "peekable" => format!("iter: {value}, peeked: .None"),
             "enumerate" => format!("iter: {value}, count: 0"),
+            "map" => {
+                let callback = self.expr(&args[0]).ok()?;
+                format!("iter: {value}, f: {callback}")
+            }
             "skip" | "take" => {
                 let limit = self.direct_value(&args[0]).ok()?;
                 format!("iter: {value}, n: {limit}")

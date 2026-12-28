@@ -9833,23 +9833,23 @@ fn map_iterator_implementation<'tcx>(
     BaTrait_std_iter_Iterator.size_hint<I>(arg0.iter)
 }"
             .into(),
-            "count" => format!(
-                "fn count(move arg0: Self) -> u64 {{
-    BaTrait_std_iter_Iterator.count<I>(move arg0.iter)
-}}"
-            ),
-            "item_clone" => "fn item_clone(arg0: B) -> B { arg0 }".into(),
-            "item_cmp" => format!(
-                "fn item_cmp(arg0: B, arg1: B) -> Ext_std__cmp__Ordering {{
-    if BaTrait_std_cmp_PartialOrd.lt(arg0, arg1) {{
-        Ext_std__cmp__Ordering.Less
-    }} else if BaTrait_std_cmp_PartialOrd.lt(arg1, arg0) {{
-        Ext_std__cmp__Ordering.Greater
-    }} else {{
-        Ext_std__cmp__Ordering.Equal
-    }}
-}}"
-            ),
+            "count" => "fn count(move arg0: Self) -> u64 {
+    let baMapN: u64 = 0u64
+    loop {
+        match Self.next(mut arg0) {
+            .Some(baMapCountItem) => baMapN += 1u64,
+            .None => break,
+        }
+    }
+    baMapN
+}"
+            .into(),
+            // A generic item_clone is unsound: blood copies the value, but a
+            // Rust manual clone can diverge observably. item_cmp is Ord::cmp,
+            // which two lt applications cannot reproduce for a PartialOrd
+            // inconsistent with Ord. Both rows must resolve against the
+            // concrete output item at instantiation instead.
+            "item_clone" | "item_cmp" => return None,
             "item_eq" => "fn item_eq(arg0: B, arg1: B) -> bool {
     BaTrait_std_cmp_PartialEq.eq(arg0, arg1)
 }"
