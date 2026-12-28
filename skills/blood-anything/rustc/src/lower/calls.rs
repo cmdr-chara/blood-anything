@@ -15730,7 +15730,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if string
             && matches!(
                 name,
-                "push" | "push_str" | "insert" | "insert_str" | "replace_range"
+                "push" | "push_str" | "insert" | "insert_str" | "replace_range" | "remove"
             )
             && tcx.crate_name(id.krate).as_str() == "alloc"
             && tcx.trait_of_assoc(id).is_none()
@@ -16043,7 +16043,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.push("()".into());
                 return Ok(block(&lines));
             }
-            if let Some((base, start, end)) = self.subslice_dest(receiver, &mut lines)? {
+            let alias_copy_exact = !wide_int(elem)
+                && (elem.is_numeric()
+                    || elem.is_bool()
+                    || elem.is_char()
+                    || elem.peel_refs().is_str()
+                    || elem
+                        .ty_adt_def()
+                        .is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::String)));
+            let alias_subslice = if alias_copy_exact {
+                self.mutable_range_alias(receiver)
+                    .map(|alias| (alias.base, alias.start, alias.end))
+            } else {
+                None
+            };
+            let subslice = if alias_subslice.is_some() {
+                alias_subslice
+            } else {
+                self.subslice_dest(receiver, &mut lines)?
+            };
+            if let Some((base, start, end)) = subslice {
                 // A Blood slice view is shared, so the ordered copy is
                 // written back element by element. Scalars copy bitwise, and
                 // the bounds have already been asserted above.
@@ -18342,6 +18361,27 @@ let {mapped}: {output_text} = {value}
         } else {
             return Err("string edit requires a direct receiver".into());
         };
+        if name == "remove" {
+            let [at] = args else {
+                return Err("string remove arguments".into());
+            };
+            let index = self.unique_local(format!("baRemoveIndex{}", at.hir_id.local_id.as_u32()));
+            let width = self.unique_local(format!("baRemoveWidth{}", at.hir_id.local_id.as_u32()));
+            let scalar = self.unique_local(format!("baRemoveScalar{}", at.hir_id.local_id.as_u32()));
+            lines.push(format!("let {index}: u64 = {}", self.expr(at)?));
+            lines.push(format!(
+                "assert {index} < {recv}.len() && std.text.is_char_boundary({recv}, {index})"
+            ));
+            lines.push(format!("let {scalar}: u32 = std.text.scalar_at({recv}, {index})"));
+            lines.push(format!(
+                "let {width}: u64 = if {scalar} < 128u32 {{ 1u64 }} else if {scalar} < 2048u32 {{ 2u64 }} else if {scalar} < 65536u32 {{ 3u64 }} else {{ 4u64 }}"
+            ));
+            lines.push(format!(
+                "{recv} = std.text.concat({recv}[0..{index}], {recv}[{index} + {width}..{recv}.len()])"
+            ));
+            lines.push(format!("{scalar}"));
+            return Ok(block(&lines));
+        }
         let (bounds, item) = match args {
             [item] => (None, item),
             [range, item] if name == "replace_range" => {
