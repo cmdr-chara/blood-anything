@@ -10952,8 +10952,11 @@ let {pair} = {value}[{at}].clone()
             }
         };
         let mut scan = ViewMutation {
+            tcx: self.tcx,
             check: &self.check,
+            program: self.program,
             key,
+            aliases: std::collections::HashSet::new(),
             mutation: false,
         };
         intravisit::Visitor::visit_expr(&mut scan, some_arm.body);
@@ -11041,8 +11044,11 @@ let {pair} = {value}[{at}].clone()
             format!("{len} == 0u64")
         };
         let mut scan = ViewMutation {
+            tcx: self.tcx,
             check: &self.check,
+            program: self.program,
             key,
+            aliases: std::collections::HashSet::new(),
             mutation: false,
         };
         intravisit::Visitor::visit_expr(&mut scan, yes);
@@ -15833,8 +15839,11 @@ struct ActiveWriteback {
 // through it counts as a mutation use. Passing the payload on as a shared
 // reference and reading fields or indices are exact read-only uses.
 struct ViewMutation<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
     check: &'a Checked<'tcx>,
+    program: &'a crate::program::Program<'tcx>,
     key: hir::HirId,
+    aliases: std::collections::HashSet<hir::HirId>,
     mutation: bool,
 }
 
@@ -15844,7 +15853,9 @@ impl<'a, 'tcx> ViewMutation<'a, 'tcx> {
         loop {
             match cursor.kind {
                 E::Path(ref path) => {
-                    return self.check.qpath_res(path, cursor.hir_id) == Res::Local(self.key);
+                    let res = self.check.qpath_res(path, cursor.hir_id);
+                    return res == Res::Local(self.key)
+                        || matches!(res, Res::Local(other) if self.aliases.contains(&other));
                 }
                 E::Field(inner, _) | E::Index(inner, _, _) | E::Unary(hir::UnOp::Deref, inner) => {
                     cursor = inner;
@@ -15855,11 +15866,83 @@ impl<'a, 'tcx> ViewMutation<'a, 'tcx> {
     }
 }
 
+impl<'a, 'tcx> ViewMutation<'a, 'tcx> {
+    // Writes through an affine indexed view are silently dropped by Blood, so
+    // the payload may only flow into callee inputs that Blood treats as
+    // read-only. A shared-reference input whose callee never writes it is
+    // exact; anything the callee writes would diverge here.
+    fn input_writes(&self, id: rustc_span::def_id::DefId, index: usize) -> bool {
+        self.program
+            .functions
+            .get(&crate::program::Key::original(id))
+            .is_some_and(|function| function.effects.mutable.contains(&index))
+    }
+
+    fn scan_call(&mut self, id: rustc_span::def_id::DefId, inputs: &[&'tcx Expr<'tcx>]) {
+        for (index, input) in inputs.iter().enumerate() {
+            if self.is_key(input) {
+                if !self.program.functions.contains_key(&crate::program::Key::original(id)) {
+                    // Without an effects table the callee's writes are
+                    // invisible here, so any application is refused.
+                    self.mutation = true;
+                } else if self.input_writes(id, index) {
+                    self.mutation = true;
+                }
+            }
+        }
+    }
+}
+
 impl<'a, 'tcx> intravisit::Visitor<'tcx> for ViewMutation<'a, 'tcx> {
+    fn visit_stmt(&mut self, stmt: &'tcx hir::Stmt<'tcx>) {
+        if let hir::StmtKind::Let(local) = stmt.kind
+            && let Some(init) = local.init
+            && self.is_key(init)
+            && let PatKind::Binding(_, alias, _, None) = local.pat.kind
+        {
+            // `let y = x` copies the shared reference: writes through the
+            // alias hit the same confined payload.
+            self.aliases.insert(alias);
+        }
+        intravisit::walk_stmt(self, stmt);
+    }
+
     fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        if let E::Closure(closure) = e.kind {
+            // The capture inside a nested closure writes the same payload:
+            // intravisit does not cross body boundaries on its own.
+            let body = self.tcx.hir_body(closure.body);
+            self.visit_expr(body.value);
+            return;
+        }
         match e.kind {
-            E::MethodCall(_, receiver, _, _) if self.is_key(receiver) => {
+            E::MethodCall(_, receiver, args, _) if self.is_key(receiver) => {
+                // Method calls on the payload itself are refused outright:
+                // even a read-only looking receiver can mutate through
+                // interior mutability behind a shared reference.
                 self.mutation = true;
+            }
+            E::MethodCall(_, receiver, args, _) => {
+                if let Some(id) = self.check.type_dependent_def_id(e.hir_id) {
+                    let mut inputs: Vec<&'tcx Expr<'tcx>> = vec![receiver];
+                    inputs.extend(args.iter());
+                    self.scan_call(id, &inputs);
+                }
+            }
+            E::Call(fun, args) => {
+                let id = match fun.kind {
+                    E::Path(ref path) => match self.check.qpath_res(path, fun.hir_id) {
+                        Res::Def(_, id) => Some(id),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(id) = id {
+                    self.scan_call(id, &args.iter().collect::<Vec<_>>());
+                }
+                // Closure and callee-indirect applications pass the payload
+                // as a shared reference: any mutation inside is rejected by
+                // the Blood checker in the callee body itself.
             }
             E::Assign(target, _, _) | E::AssignOp(_, target, _) if self.is_key(target) => {
                 self.mutation = true;
