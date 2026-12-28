@@ -382,7 +382,7 @@ pub struct Lower<'a, 'tcx> {
     temporary_loan_roots: HashMap<hir::HirId, String>,
     indexed_loan_arms: HashSet<hir::HirId>,
     wrapper_aliases: HashMap<hir::HirId, String>,
-    loan_claimed: bool,
+    pub(crate) loan_claimed: bool,
     suppress_box_copy: bool,
     in_closure: bool,
     closure_output: Option<Ty<'tcx>>,
@@ -10361,7 +10361,7 @@ let {pair} = {value}[{at}].clone()
         let loan = function
             .loan_projection
             .as_ref()
-            .ok_or("mutable loan projection")?;
+.ok_or("mutable loan projection")?;
         let owner = function.params[loan.input].0.clone();
         match &loan.kind {
             crate::program::LoanProjectionKind::Whole(_)
@@ -10762,6 +10762,7 @@ let {pair} = {value}[{at}].clone()
                 loan,
                 Some(crate::program::LoanProjection {
                     input: 0,
+                    forwarding: false,
                     kind: crate::program::LoanProjectionKind::Indexed(_),
                     ..
                 })

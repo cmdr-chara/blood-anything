@@ -221,6 +221,72 @@ pub fn probe(x: u32) -> u32 { x }
 """)
         self.assertIsNotNone(todos.get("obj_get_mut"))
 
+    def test_forwarding_loan_composition(self):
+        """A whole-body forward to another loan-projected function is the
+        same loan one level up: callers consume it identically and the
+        writeback reaches the owner through both levels."""
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+
+pub fn obj_get_mut<'a>(v: &'a mut Val, key: &str) -> Option<&'a mut Val> {
+    match v {
+        Val::Obj(map) => map.get_mut(key),
+        _ => None,
+    }
+}
+
+pub fn string_get_mut<'a>(v: &'a mut Val, key: &String) -> Option<&'a mut Val> {
+    obj_get_mut(v, &key[..])
+}
+
+pub fn probe(x: u32) -> u32 {
+    let mut map = BTreeMap::new();
+    map.insert("k".to_string(), Val::N(1));
+    map.insert("z".to_string(), Val::N(2));
+    let mut v = Val::Obj(map);
+    let key = if x % 2 == 0 { "k".to_string() } else { "z".to_string() };
+    match string_get_mut(&mut v, &key) {
+        Some(found) => *found = Val::N(x % 13),
+        None => (),
+    }
+    // A second loan through the direct function observes the writeback.
+    let before = match obj_get_mut(&mut v, "absent") { Some(_) => 100, None => 0 };
+    match v {
+        Val::Obj(map) => before + map.values().map(|it| match it { Val::N(n) => *n, _ => 0 }).sum::<u32>(),
+        _ => 0,
+    }
+}
+""")
+        self.assertIsNone(todos["obj_get_mut"])
+        self.assertIsNone(todos["string_get_mut"])
+        self.assertIsNone(todos["probe"])
+
+    def test_negative_forwarding_effectful_body(self):
+        """A forwarder that does anything beyond the single forwarding call
+        is not a transparent loan."""
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+
+pub fn obj_get_mut<'a>(v: &'a mut Val, key: &str) -> Option<&'a mut Val> {
+    match v {
+        Val::Obj(map) => map.get_mut(key),
+        _ => None,
+    }
+}
+
+pub fn effectful_get_mut<'a>(v: &'a mut Val, key: &String) -> Option<&'a mut Val> {
+    let _watch = key.len();
+    obj_get_mut(v, &key[..])
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        self.assertIsNotNone(todos.get("effectful_get_mut"))
+
     def test_negative_guarded_arm(self):
         """A guarded match arm can run arbitrary effects and change which arm
         fires, so the whole loan shape is rejected."""

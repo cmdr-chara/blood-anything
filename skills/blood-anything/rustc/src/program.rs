@@ -146,6 +146,10 @@ pub struct LoanProjection<'tcx> {
     pub input: usize,
     pub payload: ty::Ty<'tcx>,
     pub kind: LoanProjectionKind,
+    // A whole-body forward to another loan-projected function: callers
+    // consume the projection identically, but the body itself lowers
+    // naturally as the forwarding call instead of a synthesized copy-out.
+    pub forwarding: bool,
 }
 
 #[derive(Default)]
@@ -2835,6 +2839,149 @@ fn loan_projection<'tcx>(
     key: Key<'tcx>,
     sig: ty::FnSig<'tcx>,
 ) -> Option<LoanProjection<'tcx>> {
+    loan_projection_core(tcx, types, key, sig)
+        .or_else(|| loan_forward_projection(tcx, types, key, sig))
+}
+
+// A body that wholly forwards to another loan-projected function, passing
+// the owner and the key or index through unchanged, is the same loan one
+// level up: the callee's copy-out body already carries the semantics, so
+// the forwarder lowers naturally and only its callers need the projection.
+// The positions are remapped from the callee's parameters to the
+// forwarder's own. Only a direct core projection composes; chains of
+// forwarders are rejected rather than recursed into.
+fn loan_forward_projection<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    key: Key<'tcx>,
+    _sig: ty::FnSig<'tcx>,
+) -> Option<LoanProjection<'tcx>> {
+    if !key.id.is_local() {
+        return None;
+    }
+    let body = tcx.hir_maybe_body_owned_by(key.id.expect_local())?;
+    let check = tcx.typeck(body.id().hir_id.owner.def_id);
+    let tail = direct_tail(body.value)?;
+    let mut cursor = tail;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = cursor.kind {
+        cursor = inner;
+    }
+    // Both `callee(receiver, args..)` and `receiver.method(args..)` shapes.
+    let (callee, callee_args, call_args) = match cursor.kind {
+        hir::ExprKind::MethodCall(_, receiver, rest, _) => {
+            let callee = check.type_dependent_def_id(cursor.hir_id)?;
+            let mut all = vec![receiver];
+            all.extend(rest.iter());
+            (callee, check.node_args(cursor.hir_id), all)
+        }
+        hir::ExprKind::Call(fun, args) => {
+            let ty::FnDef(callee, _) = *check.expr_ty(fun).kind() else {
+                return None;
+            };
+            (callee, check.node_args(cursor.hir_id), args.iter().collect())
+        }
+        _ => return None,
+    };
+    // A trait method call records the trait declaration; the statically
+    // resolved impl body is the actual callee at this edge.
+    let (callee, callee_args) = if tcx.trait_of_assoc(callee).is_some() {
+        let env = ty::TypingEnv::post_analysis(tcx, key.id);
+        match ty::Instance::try_resolve(tcx, env, callee, callee_args) {
+            Ok(Some(instance)) => (instance.def_id(), instance.args),
+            _ => return None,
+        }
+    } else {
+        (callee, callee_args)
+    };
+    // The callee's own signature, instantiated like the caller sees it.
+    let callee_sig = tcx.fn_sig(callee).instantiate(tcx, callee_args).skip_binder();
+    let callee_key = Key {
+        id: callee,
+        args: None,
+        array_views: 0,
+    };
+    if !callee.is_local() || tcx.hir_maybe_body_owned_by(callee.expect_local()).is_none() {
+        return None;
+    }
+    let projection = loan_projection_core(tcx, types, callee_key, callee_sig)?;
+    // Every callee argument that matters must be exactly one of the
+    // forwarder's own parameters, possibly behind transparent reborrows,
+    // dereferences of plain references or full-range slicing of text.
+    let outer_param = |expr: &hir::Expr<'tcx>| -> Option<usize> {
+        let mut cursor = expr;
+        loop {
+            while matches!(cursor.kind, hir::ExprKind::DropTemps(_) | hir::ExprKind::Use(..)) {
+                cursor = match cursor.kind {
+                    hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) => inner,
+                    _ => unreachable!(),
+                };
+            }
+            match cursor.kind {
+                hir::ExprKind::AddrOf(hir::BorrowKind::Ref, _, inner)
+                | hir::ExprKind::Unary(hir::UnOp::Deref, inner) => {
+                    // Only builtin dereferences of plain references are
+                    // transparent; an overloaded Deref runs user code.
+                    if matches!(cursor.kind, hir::ExprKind::Unary(..))
+                        && !matches!(check.expr_ty(inner).kind(), ty::Ref(..))
+                    {
+                        return None;
+                    }
+                    cursor = inner;
+                }
+                hir::ExprKind::Index(base, index, _) => {
+                    // `self[..]` on text is the whole string again, whether
+                    // the receiver is str or a std String borrowing through
+                    // its transparent slice representation.
+                    let full_range = matches!(index.kind, hir::ExprKind::Struct(ref path, [], _)
+                        if matches!(check.qpath_res(path, index.hir_id), Res::Def(_, id)
+                            if Some(id) == tcx.lang_items().range_full_struct()));
+                    let base_ty = check.expr_ty(base).peel_refs();
+                    let text = base_ty.is_str()
+                        || matches!(base_ty.kind(), ty::Adt(def, _)
+                            if tcx.is_lang_item(def.did(), crate::LangItem::String));
+                    if !full_range || !text {
+                        return None;
+                    }
+                    cursor = base;
+                }
+                hir::ExprKind::Path(ref path) => {
+                    let Res::Local(local) = check.qpath_res(path, cursor.hir_id) else {
+                        return None;
+                    };
+                    return body.params.iter().position(|param| {
+                        matches!(param.pat.kind, PatKind::Binding(_, binding, _, None) if binding == local)
+                    });
+                }
+                _ => return None,
+            }
+        }
+    };
+    let positions: Vec<Option<usize>> = call_args.iter().map(|arg| outer_param(arg)).collect();
+    // The owner input must remap; the key or index position must remap.
+    let input = positions.get(projection.input).copied().flatten()?;
+    let kind = match projection.kind {
+        LoanProjectionKind::EnumVariantIndexed(variant, index, param) => {
+            LoanProjectionKind::EnumVariantIndexed(variant, index, positions.get(param).copied().flatten()?)
+        }
+        LoanProjectionKind::EnumVariantKeyed(variant, key_id, param, field) => {
+            LoanProjectionKind::EnumVariantKeyed(variant, key_id, positions.get(param).copied().flatten()?, field)
+        }
+        _ => return None,
+    };
+    Some(LoanProjection {
+        input,
+        payload: projection.payload,
+        kind,
+        forwarding: true,
+    })
+}
+
+fn loan_projection_core<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    key: Key<'tcx>,
+    sig: ty::FnSig<'tcx>,
+) -> Option<LoanProjection<'tcx>> {
     if !key.id.is_local() {
         return None;
     }
@@ -2866,6 +3013,7 @@ fn loan_projection<'tcx>(
         return Some(LoanProjection {
             input: input_index,
             payload: pair,
+            forwarding: false,
             kind: LoanProjectionKind::MapValue(lookup),
         });
     }
@@ -2888,6 +3036,7 @@ fn loan_projection<'tcx>(
         return Some(LoanProjection {
             input: input_index,
             payload: args.type_at(0).peel_refs(),
+            forwarding: false,
             kind: LoanProjectionKind::Indexed(root),
         });
     }
@@ -2935,6 +3084,7 @@ fn loan_projection<'tcx>(
             return Some(LoanProjection {
                 input: input_index,
                 payload,
+                forwarding: false,
                 kind: LoanProjectionKind::Whole(tail.hir_id),
             });
         }
@@ -2954,6 +3104,7 @@ fn loan_projection<'tcx>(
         return Some(LoanProjection {
             input: input_index,
             payload,
+            forwarding: false,
             kind: LoanProjectionKind::Indexed(root),
         });
     }
@@ -2968,6 +3119,7 @@ fn loan_projection<'tcx>(
             return Some(LoanProjection {
                 input: input_index,
                 payload,
+                forwarding: false,
                 kind: LoanProjectionKind::OptionalField(field),
             });
         }
@@ -2981,6 +3133,7 @@ fn loan_projection<'tcx>(
         return Some(LoanProjection {
             input: input_index,
             payload,
+            forwarding: false,
             kind: LoanProjectionKind::Field(fields),
         });
     }
@@ -3052,11 +3205,13 @@ fn loan_projection<'tcx>(
             input: input_index,
             payload,
             kind,
+            forwarding: false,
         });
     }
     Some(LoanProjection {
         input: input_index,
         payload,
+        forwarding: false,
         kind: LoanProjectionKind::EnumVariant(variant?),
     })
 }
@@ -4049,6 +4204,7 @@ impl<'tcx> Function<'tcx> {
             Some(LoanProjection {
                 input: 0,
                 payload: view.element(types, view.args).ok_or("unproven slice container")?,
+                forwarding: false,
                 kind: LoanProjectionKind::Indexed(root),
             })
         } else if crate::types::mutable_unit(sig.output()) {
@@ -4066,6 +4222,7 @@ impl<'tcx> Function<'tcx> {
                 Some(LoanProjection {
                     input: 0,
                     payload: inner,
+                    forwarding: false,
                     kind: LoanProjectionKind::Field(vec![field.clone()]),
                 })
             } else {
@@ -4079,6 +4236,7 @@ impl<'tcx> Function<'tcx> {
             let view_tail = match &view_loan {
                 Some(LoanProjection {
                     input,
+                    forwarding: false,
                     kind: LoanProjectionKind::Whole(tail),
                     ..
                 }) if *input == index => Some(*tail),
@@ -4613,6 +4771,7 @@ impl<'tcx> Function<'tcx> {
         } else if let Some(snapshot) = snapshot_borrow_type {
             snapshot
         } else if let Some(LoanProjection {
+            forwarding: false,
             kind: LoanProjectionKind::Indexed(_) | LoanProjectionKind::MapValue(_),
             payload,
             ..
@@ -4626,6 +4785,7 @@ impl<'tcx> Function<'tcx> {
             }
         } else if let Some(LoanProjection {
             input,
+            forwarding: false,
             kind: LoanProjectionKind::Whole(_),
             payload,
         }) = &self.loan_projection
@@ -5346,6 +5506,7 @@ impl<'tcx> Function<'tcx> {
         if self.any_type_id.is_some() {
             head.push_str(" from { this }");
         } else if let Some(LoanProjection {
+            forwarding: false,
             kind: LoanProjectionKind::Indexed(_) | LoanProjectionKind::MapValue(_),
             input,
             ..
@@ -6443,13 +6604,14 @@ impl<'tcx> Program<'tcx> {
             .loan_projection
             .as_ref()
             .is_some_and(|loan| {
-                matches!(
-                    loan.kind,
-                    LoanProjectionKind::Field(_) | LoanProjectionKind::EnumVariant(_)
-                        | LoanProjectionKind::EnumVariantIndexed(..)
-                        | LoanProjectionKind::EnumVariantKeyed(..)
-                        | LoanProjectionKind::OptionalField(_)
-                )
+                !loan.forwarding
+                    && matches!(
+                        loan.kind,
+                        LoanProjectionKind::Field(_) | LoanProjectionKind::EnumVariant(_)
+                            | LoanProjectionKind::EnumVariantIndexed(..)
+                            | LoanProjectionKind::EnumVariantKeyed(..)
+                            | LoanProjectionKind::OptionalField(_)
+                    )
             })
         {
             lower.mutable_loan_body()
@@ -6463,6 +6625,17 @@ impl<'tcx> Program<'tcx> {
         {
             Err("mutable loan projection".into())
         } else {
+            // A whole-body forwarder returns the callee's loan result
+            // directly: the writeback responsibility transfers unchanged to
+            // the forwarder's own caller through the projection metadata, so
+            // the single forwarding call is a claimed loan use.
+            if self.functions[&key]
+                .loan_projection
+                .as_ref()
+                .is_some_and(|loan| loan.forwarding)
+            {
+                lower.loan_claimed = true;
+            }
             lower.expr(body.value)
         })
         .map(|code| lower.wrap_prologue(code));
