@@ -11704,6 +11704,66 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             return Ok(block(&lines));
         }
+        // Option::as_ref only lends its payload, and filter only tests it:
+        // the payload passes through unchanged into the reconstructed
+        // option. Reading it in place and sharing it into the result needs
+        // no copy at all: Blood values are immutable, so the shared payload
+        // is indistinguishable from the loan, and the borrow checker keeps
+        // every Rust use of the view inside the region where the owner
+        // cannot change. The predicate runs exactly once, inside Some, in
+        // the same order as Rust.
+        if name == "filter"
+            && let E::MethodCall(_, source, [], _) = receiver.kind
+            && let Some(method) = self.check.type_dependent_def_id(receiver.hir_id)
+            && self.is_option_method(method)
+            && self.tcx.item_name(method).as_str() == "as_ref"
+            && let ty::Adt(source_option, source_args) =
+                self.check.expr_ty(source).peel_refs().kind()
+            && self.tcx.is_lang_item(source_option.did(), LangItem::Option)
+            && let ty::Adt(view_option, view_args) = self.check.expr_ty(receiver).kind()
+            && self.tcx.is_lang_item(view_option.did(), LangItem::Option)
+            && let ty::Ref(_, view_payload, hir::Mutability::Not) =
+                view_args.type_at(0).kind()
+            && self.tcx.erase_and_anonymize_regions(*view_payload)
+                == self
+                    .tcx
+                    .erase_and_anonymize_regions(source_args.type_at(0))
+            // Duplicating the loan into the result is transparent only for
+            // data rustc proves Copy and Freeze in this environment: no
+            // identity can be observed, no interior mutability (including
+            // mutation through a shared &Cell inside the payload) can
+            // diverge, and the Clone witness the copy needs is propagated
+            // into the caller signature rather than assumed.
+            && self.solver_copy_freeze_data(view_args.type_at(0))
+            // Shared references inside the payload make any mutation of the
+            // referent observable through aliases (including mutation
+            // through a &Cell): a duplicated snapshot would diverge, so the
+            // copy is only sound when the payload carries no references at
+            // all. Generic parameters stay admissible because the Rust
+            // borrow checker confines the loan and every use in this
+            // encoding is a read of the same immutable value.
+            && !view_payload.walk().any(|part| {
+                part.as_type().is_some_and(|t| t.is_ref() || matches!(t.kind(), ty::RawPtr(..)))
+            })
+        {
+            if let Some(clone) = self.tcx.lang_items().clone_trait() {
+                self.propagated_refs.borrow_mut().push(ty::TraitRef::new(
+                    self.tcx,
+                    clone,
+                    [*view_payload],
+                ));
+            }
+            let n = e.hir_id.local_id.as_u32();
+            let payload = self.unique_local(format!("baPayload{n}"));
+            let mut lines = Vec::new();
+            let body = self.iterator_callback(arg, &[&payload], &mut lines)?;
+            let source = self.expr(source)?;
+            let output = self.ty(output)?;
+            lines.push(format!(
+                "match {source} {{ .Some({payload}) => if {body} {{ {output}.Some({payload}.clone()) }} else {{ {output}.None }}, .None => {output}.None }}"
+            ));
+            return Ok(block(&lines));
+        }
         let input_snapshot = self.composite_option_snapshot(ty)?;
         let output_snapshot = self.composite_option_snapshot(output)?;
         self.with_option_snapshot(input_snapshot || output_snapshot, |lower| {
