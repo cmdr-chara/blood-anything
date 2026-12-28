@@ -8566,8 +8566,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ty::Ref(_, _, hir::Mutability::Not) => !self.program.types.snapshot_ref(*input),
                     _ if input.has_escaping_bound_vars() => true,
                     _ => {
+                        // A by-value input is consumed by the call exactly
+                        // once, so the same owned-move discipline applies
+                        // here as in the machine: linearly copyable data can
+                        // cross the boundary bitwise.
                         !self.program.types.is_copy(*input)
                             && !self.program.types.cloneable_data(*input)
+                            && !(!matches!(input.kind(), ty::Ref(..))
+                                && self.program.types.linear_copy_data(*input))
                             && !self.mir_partial_view_mirror(*input)
                     }
                 })

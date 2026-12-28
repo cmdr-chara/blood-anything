@@ -168,6 +168,10 @@ pub fn copy_or_err_drop(out: &mut Buffer, src: &Buffer) -> bool {
 pub fn copy_or_err_ptr(out: &mut Buffer, src: &Buffer) -> bool {
     out.copy_ptr_err(src).is_ok()
 }
+
+pub fn unwrap_copy(out: &mut Buffer, src: &Buffer, note: String) {
+    out.copy_str_err(src, 0, note).unwrap();
+}
 """
 
 ORACLE_MAIN = r"""
@@ -214,6 +218,9 @@ fn main() {
     let mut linw_out = buffer(&[0, 0, 0]);
     println!("linw {}", mainprobe::copy_or_err_str(&mut linw_out, &short, "w".to_string()));
     println!("linwd {:?}", linw_out.data);
+    let mut un_out = buffer(&[0, 0, 0]);
+    mainprobe::unwrap_copy(&mut un_out, &src, "u".to_string());
+    println!("unw {:?}", un_out.data);
 }
 """
 
@@ -267,7 +274,8 @@ class DependencyCopySlice(unittest.TestCase):
         report = json.loads((port / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
         for name in ["copy_or_err", "range_copy", "tail_copy", "empty_copy",
-                     "twice_copy", "full_copy", "indirect_copy", "copy_or_err_str"]:
+                     "twice_copy", "full_copy", "indirect_copy", "copy_or_err_str",
+                     "unwrap_copy"]:
             self.assertIsNone(items[name]["todo"], f"{name}: {items[name]['todo']}")
         # A custom Drop implementation anywhere in the error tree makes
         # destruction observable, so linear copies stay rejected there.
@@ -373,6 +381,14 @@ test "linear copy short source" {{
     let src = {buf('[5]')}
     assert copy_or_err_str(mut out, src, "w") == {rows['linw']}
     assert out.data == {vec(rows['linwd'])}
+}}
+""")
+        tests.append(f"""
+test "unwrap copy writes" {{
+    let out = {buf('[0, 0, 0]')}
+    let src = {buf('[7, 8, 9]')}
+    unwrap_copy(mut out, src, "u")
+    assert out.data == {vec(rows['unw'])}
 }}
 """)
         test = port / "depcopy_test.blood"
