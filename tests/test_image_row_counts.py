@@ -55,6 +55,7 @@ fn main() {
         let mut pixels = image.enumerate_pixels();
         print!("{width} {height}");
         for _ in 0..width * height + 2 {
+            print!("|{pixels:?}|");
             let (low, high) = pixels.size_hint();
             print!(" {} {low} {}", pixels.len(), high.unwrap());
             match pixels.next() {
@@ -135,13 +136,17 @@ test "remaining rows {width} by {height} after {step}" {{
 
 
 def pixel_case(line):
-    width, height, *states = map(int, line.split())
+    dimensions, *states = line.split("|")
+    width, height = map(int, dimensions.split())
+    assert len(states) == 2 * (width * height + 2)
     data = ", ".join(f"Luma<u8> {{ field0: [{i + 7}u8] }}" for i in range(width * height))
     prefix = "images__buffer__EnumeratePixels__a__P"
     checks = []
-    for index in range(0, len(states), 6):
-        length, low, high, x, y, value = states[index:index + 6]
+    for index in range(0, len(states), 2):
+        debug, values = states[index:index + 2]
+        length, low, high, x, y, value = map(int, values.split())
         checks.extend([
+            f'    assert images__buffer__EnumeratePixels_____P__fmt_debug<Luma<u8>>(it) == "{debug}"',
             f"    assert {prefix}__len<Luma<u8>>(it) == {length}u64",
             f"    assert {prefix}__size_hint<Luma<u8>>(it) == ({low}u64, Option<u64>.Some({high}u64))",
             f"    let item{index} = {prefix}__next<Luma<u8>>(mut it)",
@@ -197,6 +202,9 @@ image = {{ path = "{IMAGE.resolve().as_posix()}", default-features = false }}
             fixture.write_text("""namespace baport
 impl BaTrait_std_marker_Copy for Luma<u8> {
     fn copy_value(value: Luma<u8>) -> Luma<u8> { value }
+}
+impl BaTrait_std_fmt_Debug for Luma<u8> {
+    fn debug_text(value: Luma<u8>) -> str { color__Luma_T__fmt_debug<u8>(value) }
 }
 """ + "".join(map(constructor_case, lines[:4]))
                 + "".join(map(row_case, lines[4:25]))

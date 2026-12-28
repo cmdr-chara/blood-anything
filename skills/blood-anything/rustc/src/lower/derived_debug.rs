@@ -10,7 +10,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         value: String,
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
-        if !self.program.types.inert_snapshot_element(element) {
+        // A generic Debug witness reads the indexed place directly. No
+        // element snapshot or Clone is needed to format the remaining view.
+        if !matches!(element.kind(), ty::Param(_))
+            && !self.program.types.inert_snapshot_element(element)
+        {
             return Err("fmt debug slice iterator element".into());
         }
         let iter = self.unique_local("baDebugIter".into());

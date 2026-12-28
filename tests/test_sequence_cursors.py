@@ -27,6 +27,8 @@ class SequenceCursors(unittest.TestCase):
     def test_generic_slice_cursor_reads_require_copy(self):
         source = """
 use std::slice::Iter;
+pub fn show<T: std::fmt::Debug>(c: &Iter<'_, T>) -> String { format!("{c:?}") }
+pub fn show_bytes(c: &Iter<'_, u8>) -> String { show(c) }
 pub fn read_back<T: Copy>(c: &mut Iter<'_, T>) -> Option<T> {
     c.next_back().copied()
 }
@@ -43,11 +45,12 @@ pub fn no_copy<'a, T>(c: &mut Iter<'a, T>) -> Option<&'a T> { c.next() }
 """
         oracle = """
 fn main() {
-    let mut c = [11u8, 3, 8, 7, 5].iter();
+    let mut c = [11u8, 3, 0, 7, 5].iter();
     for _ in 0..4 {
         for value in [front_byte(&mut c), back_byte(&mut c)] {
-            println!("{}", value.unwrap_or_default());
+            println!("{value:?}");
         }
+        println!("{}", show_bytes(&c));
     }
 }
 """
@@ -63,22 +66,23 @@ fn main() {
             rust.write_text(source + oracle)
             subprocess.run(["rustc", "+" + TOOLCHAIN, rust, "-o", root / "oracle"], check=True)
             expected = subprocess.check_output([root / "oracle"], text=True).splitlines()
-            self.assertEqual(len(expected), 8)
+            self.assertEqual(len(expected), 12)
             cases = ["namespace baport"]
-            for front, back in [
-                ("read_front<u8>", "read_back<u8>"),
-                ("read_front__u8", "read_back__u8"),
-                ("front_byte", "back_byte"),
+            for front, back, show in [
+                ("read_front<u8>", "read_back<u8>", "show<u8>"),
+                ("read_front__u8", "read_back__u8", "show__u8"),
+                ("front_byte", "back_byte", "show_bytes"),
             ]:
                 cases.extend([
                     f'test "alternating {front} and {back}" {{',
-                    "    let data: Vec<u8> = [11u8, 3u8, 8u8, 7u8, 5u8]",
+                    "    let data: Vec<u8> = [11u8, 3u8, 0u8, 7u8, 5u8]",
                     "    let c = (move data, (0u64, 5u64))",
                 ])
-                for index, value in enumerate(expected):
-                    method = (front, back)[index % 2]
-                    result = "None" if value == "0" else f"Some({value}u8)"
-                    cases.append(f"    assert {method}(mut c) == Option<u8>.{result}")
+                for index in range(0, len(expected), 3):
+                    first, last, remaining = expected[index:index + 3]
+                    for method, value in [(front, first), (back, last)]:
+                        cases.append(f"    assert {method}(mut c) == Option<u8>.{value}")
+                    cases.append(f'    assert {show}(c) == "{remaining}"')
                 cases.append("    assert c.1.0 == 3u64 && c.1.1 == 3u64\n}")
             (port / "cursor_test.blood").write_text("\n".join(cases))
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
