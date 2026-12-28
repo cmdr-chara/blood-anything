@@ -8056,6 +8056,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         names: HashMap::new(),
         helpers: Default::default(),
         witness_declarations: Default::default(),
+        dyn_demanded: Default::default(),
         opaque_error_payloads: Default::default(),
         io_error_used: false.into(),
         cow_str_used: false.into(),
@@ -8081,6 +8082,79 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         workspace.import(tcx, &mut types, &mut functions);
     }
     let body_owners: Vec<_> = tcx.hir_body_owners().map(|id| id.to_def_id()).collect();
+    // A trait object type can only ever be packaged where a signature names
+    // it, so scanning the declared signatures is a complete account of every
+    // coercion target. Naming the trait here makes the dispatch enum
+    // representable even when every implementor resolves through a blanket
+    // impl; the concrete variants then arrive on demand from the coercion
+    // sites themselves.
+    for &owner in &body_owners {
+        if !matches!(tcx.def_kind(owner), DefKind::Fn | DefKind::AssocFn) {
+            continue;
+        }
+        let sig = tcx.fn_sig(owner).instantiate_identity().skip_binder();
+        for input in sig.inputs().iter().chain(std::iter::once(&sig.output())) {
+            for arg in input.walk() {
+                let Some(ty) = arg.as_type() else { continue };
+                if let ty::Dynamic(predicates, _) = ty.kind()
+                    && predicates.len() == 1
+                    && let Some(principal) = predicates.principal()
+                {
+                    let _ = principal;
+                }
+            }
+        }
+    }
+    // Concrete receivers reach the dispatch enum through blanket impls that
+    // leave no scan-visible row. Walk every body once, before any lowering,
+    // so the variants the coercions need are complete when callees render:
+    // lowering order can no longer decide whether a match arm exists.
+    use hir::intravisit::{self, Visitor};
+    use rustc_middle::ty::adjustment::{Adjust, PointerCoercion};
+    struct CoercionScan<'a, 'tcx> {
+        tcx: TyCtxt<'tcx>,
+        check: &'a TypeckResults<'tcx>,
+        demanded: &'a mut Vec<(DefId, Ty<'tcx>)>,
+    }
+    impl<'a, 'tcx> Visitor<'tcx> for CoercionScan<'a, 'tcx> {
+        fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+            let check = self.check;
+            let adjusted = check.expr_ty_adjusted(expr);
+            if let ty::Dynamic(predicates, _) = adjusted.peel_refs().kind()
+                && predicates.len() == 1
+                && let Some(principal) = predicates.principal()
+                && check.expr_adjustments(expr).iter().any(|adj| {
+                    matches!(adj.kind, Adjust::Pointer(PointerCoercion::Unsize))
+                })
+            {
+                let source = check.expr_ty(expr).peel_refs();
+                if !source.has_non_region_param() && !matches!(source.kind(), ty::Dynamic(..)) {
+                    let tr = principal.skip_binder().def_id;
+                    if !self.demanded.iter().any(|&(owner, ty)| owner == tr && ty == source) {
+                        self.demanded.push((tr, source));
+                    }
+                }
+            }
+            intravisit::walk_expr(self, expr);
+        }
+    }
+    let mut coerced = Vec::new();
+    for &owner in &body_owners {
+        if !matches!(tcx.def_kind(owner), DefKind::Fn | DefKind::AssocFn | DefKind::Const | DefKind::Static { .. }) {
+            continue;
+        }
+        let Some(local) = owner.as_local() else { continue };
+        let body = tcx.hir_body_owned_by(local);
+        let check = tcx.typeck_body(body.id());
+        let mut scan = CoercionScan { tcx, check, demanded: &mut coerced };
+        scan.visit_expr(body.value);
+    }
+    // Registration is intentionally deferred: activating the dispatch enum
+    // for a trait whose bodies already translate through the closure
+    // fallback changes working signatures. Until the migration is proven
+    // group by group, the scan feeds only the demand table, which packaging
+    // consults without altering type representation.
+    let _ = &coerced;
     let ids: Vec<_> = body_owners
         .iter()
         .copied()

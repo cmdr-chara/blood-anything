@@ -2311,14 +2311,26 @@ impl<'tcx> Lower<'_, 'tcx> {
     pub(super) fn trait_object(&self, tr: DefId, receiver: Ty<'tcx>, value: &str) -> Code {
         let name = self.program.types.name(tr)?;
         let implementations = self.program.types.implementations.get(&tr);
-        if !implementations.into_iter().flatten().any(|&imp| {
+        let exact = implementations.into_iter().flatten().any(|&imp| {
             self.tcx
                 .type_of(imp)
                 .instantiate_identity()
                 .skip_normalization()
                 == receiver
-        }) {
-            return Err(format!("missing dispatch variant for {receiver} in {name}"));
+        });
+        if !exact {
+            // A blanket implementation never appears as a concrete row, but
+            // at a monomorphic coercion site rustc can still prove the bound
+            // for this concrete receiver. The variant is registered on
+            // demand so the enum declaration covers exactly the types real
+            // coercions package.
+            if receiver.has_non_region_param() || !self.trait_bound_proven(tr, receiver) {
+                return Err(format!("missing dispatch variant for {receiver} in {name}"));
+            }
+            let mut demanded = self.program.types.dyn_demanded.borrow_mut();
+            if !demanded.iter().any(|&(owner, ty)| owner == tr && ty == receiver) {
+                demanded.push((tr, receiver));
+            }
         }
         let concrete = self.ty(receiver)?;
         // Same 128-byte identifier limit as the enum declaration: a variant
@@ -2338,26 +2350,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         // observable. The copy is exact only for a derived Clone of data
         // without drop glue and without interior mutability, where cloning
         // is a structural reproduction of the contents.
-        let structural_clone = |receiver: Ty<'tcx>| {
-            let Some(clone) = self.tcx.lang_items().clone_trait() else {
-                return false;
-            };
-            let erased = self.tcx.erase_and_anonymize_regions(receiver);
-            self.tcx.all_impls(clone).any(|imp| {
-                self.tcx.is_automatically_derived(imp)
-                    && self.tcx.erase_and_anonymize_regions(
-                        self.tcx
-                            .impl_trait_ref(imp)
-                            .instantiate_identity()
-                            .skip_normalization()
-                            .self_ty(),
-                    ) == erased
-            })
-        };
+        // The leaf walk rejects a handwritten Clone nested anywhere in the
+        // shape: a derived outer Clone still forwards to user behavior for
+        // such a field, so only a fully inert tree copies exactly.
         let cloneable = !copy
             && receiver.is_freeze(self.tcx, env)
             && !receiver.needs_drop(self.tcx, env)
-            && structural_clone(receiver);
+            && self
+                .tcx
+                .lang_items()
+                .clone_trait()
+                .is_some_and(|clone| self.trait_bound_proven(clone, receiver))
+            && !self
+                .program
+                .types
+                .handwritten_clone_in_tree(receiver, 0, &mut std::collections::HashSet::new());
         let value = if cloneable {
             format!("({value}).clone()")
         } else {
@@ -5333,7 +5340,66 @@ impl<'tcx> Lower<'_, 'tcx> {
                     array_views: 0,
                 }
             };
-            targets.push((imp, target));
+            let variant_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+            targets.push((variant_ty, target));
+        }
+        // Demanded variants implement the trait through a blanket impl, so
+        // no concrete row exists. Resolve each one to the impl rustc selects
+        // for its concrete type, instantiating the implementing method with
+        // the substitution the match proves. Ambiguity or a missing explicit
+        // method leaves the variant without an arm, exactly like an
+        // unresolvable row.
+        if owner == tr {
+            let demanded: Vec<Ty<'tcx>> = self
+                .program
+                .types
+                .dyn_demanded
+                .borrow()
+                .iter()
+                .filter(|&&(owner, _)| owner == tr)
+                .map(|&(_, x)| x)
+                .collect();
+            for x in demanded {
+                if targets.iter().any(|&(variant, _)| variant == x) {
+                    continue;
+                }
+                let mut matched = None;
+                for imp in tcx.all_impls(tr) {
+                    let pattern = tcx.type_of(imp).instantiate_identity().skip_normalization();
+                    let mut map = HashMap::new();
+                    if Self::match_impl_type(pattern, x, &mut map) {
+                        if matched.is_some() {
+                            matched = None;
+                            break;
+                        }
+                        matched = Some((imp, map));
+                    }
+                }
+                let Some((imp, map)) = matched else { continue };
+                let Some(&impl_method) = tcx.impl_item_implementor_ids(imp).get(&method) else {
+                    continue;
+                };
+                let generics = tcx.generics_of(impl_method);
+                let mut args = Vec::new();
+                let mut complete = true;
+                for index in 0..generics.count() as u32 {
+                    match map.get(&index) {
+                        Some(&ty) => args.push(ty::GenericArg::from(ty)),
+                        None => {
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+                if !complete || args.is_empty() && generics.count() != 0 {
+                    continue;
+                }
+                targets.push((x, Key {
+                    id: impl_method,
+                    args: Some(tcx.mk_args(&args)),
+                    array_views: 0,
+                }));
+            }
         }
         // Moving the enum requires restoring its payload on every branch,
         // even when just one implementor uses interior mutability.
@@ -5367,12 +5433,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             // return in an argument could skip restoration altogether.
             return Err("mutable default dispatch expression".into());
         }
-        for (imp, target) in targets {
-            let variant = self.ty(self
-                .tcx
-                .type_of(imp)
-                .instantiate_identity()
-                .skip_normalization())?;
+        for (variant_source, target) in targets {
+            let variant = self.ty(variant_source)?;
             let start = self.calls.len();
             let mut call = self.invoke(target, args, Some("baPayload"))?;
             // Catch the selected method in each arm. Failures evaluating

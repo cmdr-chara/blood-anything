@@ -969,6 +969,10 @@ pub struct Types<'tcx> {
     pub panic_location_used: std::cell::Cell<bool>,
     pub helpers: RefCell<BTreeSet<String>>,
     pub witness_declarations: RefCell<BTreeMap<String, String>>,
+    // Concrete types packaged at coercion sites whose trait implementation
+    // resolves through a blanket impl rustc proves, rather than a concrete
+    // impl row the scan can enumerate. They become dispatch variants too.
+    pub dyn_demanded: RefCell<Vec<(DefId, Ty<'tcx>)>>,
     // Associated types declared as parameters of the current function.
     pub projections: RefCell<BTreeSet<String>>,
     pub nested_projections: RefCell<HashMap<Ty<'tcx>, (Option<DefId>, String)>>,
@@ -2900,7 +2904,7 @@ impl<'tcx> Types<'tcx> {
             && expansion.macro_def_id.is_some_and(|id| id.krate == clone_fn.krate)
     }
 
-    fn handwritten_clone_in_tree(
+    pub(crate) fn handwritten_clone_in_tree(
         &self,
         value: Ty<'tcx>,
         depth: u32,
@@ -3626,9 +3630,12 @@ impl<'tcx> Types<'tcx> {
         } else {
             self.external_name(id)
         };
-        if let Some(impls) = self.implementations.get(&id) {
-            let variants = impls
-                .iter()
+        let demanded = self.dyn_demanded.borrow();
+        let rows = self.implementations.get(&id);
+        if rows.is_some() || demanded.iter().any(|&(owner, _)| owner == id) {
+            let mut variants = rows
+                .into_iter()
+                .flatten()
                 .map(|&item| {
                     let ty = self.blood(
                         tcx.type_of(item)
@@ -3638,7 +3645,13 @@ impl<'tcx> Types<'tcx> {
                     Ok((ty.clone(), format!("As{ty} {{ value: {ty} }}")))
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            let mut variants = variants;
+            for &(owner, demanded_ty) in demanded.iter() {
+                if owner != id {
+                    continue;
+                }
+                let ty = self.blood(demanded_ty)?;
+                variants.push((ty.clone(), format!("As{ty} {{ value: {ty} }}")));
+            }
             // An uninhabited implementor maps to unit and can never be the
             // receiver of a real dispatch, so its variant is dropped exactly.
             // Two implementors collapsing onto the same Blood type instead
@@ -3649,6 +3662,15 @@ impl<'tcx> Types<'tcx> {
             // never package, and the packaging site must reject them with
             // the same rule so emission and declaration agree exactly.
             variants.retain(|(ty, _)| ty.len() + 2 <= 128);
+            // A demanded type already present as a concrete row is the same
+            // implementor reached two ways, not an ambiguity.
+            let mut unique = Vec::new();
+            for variant in variants {
+                if !unique.contains(&variant) {
+                    unique.push(variant);
+                }
+            }
+            let variants = unique;
             let mut seen = std::collections::HashSet::new();
             if !variants.iter().all(|(ty, _)| seen.insert(ty.clone())) {
                 return Err(format!("colliding witness implementors for {name}"));
