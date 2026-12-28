@@ -6269,45 +6269,36 @@ impl<'tcx> Lower<'_, 'tcx> {
             let ty::Param(param) = param_ty.kind() else {
                 return Ok(None);
             };
-            let owner = self
-                .tcx
-                .get_diagnostic_item(sym::IntoIterator)
-                .ok_or("IntoIterator")?;
-            let into_iter_assoc = self
-                .tcx
-                .associated_items(owner)
-                .in_definition_order()
-                .find(|item| item.name().as_str() == "IntoIter")
-                .map(|item| item.def_id)
-                .ok_or("IntoIterator::IntoIter")?;
-            let args = self.tcx.mk_args(&[param_ty.into()]);
-            let iterator_trait = self.tcx.lang_items().iterator_trait().ok_or("Iterator")?;
+            // The parameter is itself an Iterator, so pulling needs no
+            // IntoIterator roundtrip: core's blanket impl means the witness
+            // operation is the trait's own next, exactly the method rustc
+            // dispatches for a direct pull on the opaque value.
+            let owner = self.tcx.lang_items().iterator_trait().ok_or("Iterator")?;
             let Some(next) = self
                 .tcx
-                .associated_items(iterator_trait)
+                .associated_items(owner)
                 .in_definition_order()
                 .find(|item| item.name().as_str() == "next")
             else {
                 return Ok(None);
             };
-            let projection = (into_iter_assoc, args);
             if !self.operations.iter().any(|operation| {
                 operation.owner == owner
                     && operation.method == next.def_id
-                    && operation.projection == Some(projection)
+                    && operation.projection.is_none()
             }) {
                 self.operations.push(Operation {
                     owner,
                     method: next.def_id,
-                    name: "into_iter_next".into(),
-                    declaration: "fn into_iter_next(mut arg0: Self_IntoIter) -> Option<Self_Item>"
+                    name: "next".into(),
+                    declaration: "fn next(mut arg0: Self) -> Option<Self_Item>"
                         .into(),
                     result: "Option<Self_Item>".into(),
                     arg_count: 1,
                     fallible: false,
                     error_value: false,
                     constant: false,
-                    projection: Some(projection),
+                    projection: None,
                     method_types: Vec::new(),
                     concrete_witness: false,
                     nested_witness: None,
@@ -6321,7 +6312,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 format!("{place}.0")
             };
-            let witness_pull = format!("{owner_name}.into_iter_next<{implementor}>(mut {cursor})");
+            let witness_pull = format!("{owner_name}.next<{implementor}>(mut {cursor})");
             if parametric_enumerate.is_some() {
                 let count = format!("{place}.0.1");
                 let pair = self.unique_local(format!("baScanPair{n}"));

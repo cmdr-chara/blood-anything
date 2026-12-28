@@ -1528,6 +1528,24 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
         }
         match expr.kind {
             hir::ExprKind::MethodCall(_, receiver, args, _) => {
+                // A scan machine stores its source iterator opaquely in the
+                // machine tuple: building one over a type parameter keeps
+                // the parameter an opaque cursor, since the slice
+                // substitution could no longer reconstruct the machine.
+                if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
+                    && self.tcx.item_name(method).as_str() == "scan"
+                    && self.tcx.trait_of_assoc(method).is_some_and(|tr| {
+                        self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
+                    })
+                    && matches!(
+                        self.check.expr_ty(receiver).peel_refs().kind(),
+                        ty::Param(_)
+                    )
+                {
+                    if let ty::Param(param) = self.check.expr_ty(receiver).peel_refs().kind() {
+                        self.iterator_cursors.insert(param.index);
+                    }
+                }
                 if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
                     && let Some(tr) = self.tcx.trait_of_assoc(method)
                 {
