@@ -6897,6 +6897,27 @@ impl<'tcx> Program<'tcx> {
             .filter(|operation| operation.owner == owner)
             .map(|operation| (operation.name.clone(), operation.clone()))
             .collect();
+        // A derived Clone row exists exactly when the emission proof can
+        // render it: validation and emission consume the same object, so a
+        // dependent of a row that cannot render is refused here rather than
+        // leaving the port type-invalid.
+        if tcx.is_lang_item(owner, crate::LangItem::Clone)
+            && tcx.is_automatically_derived(imp)
+        {
+            let Ok(implementor) = self.types.blood(implementor_ty) else {
+                return false;
+            };
+            return derived_clone_row(
+                tcx,
+                self,
+                imp,
+                implementor_ty,
+                &implementor,
+                &trait_name(tcx, owner),
+                &operations,
+            )
+            .is_some();
+        }
         for operation in operations.values() {
             if operation.name == "into_iter_next" {
                 if !self.composite_into_iter_next_supported(operation, owner, implementor_ty) {
@@ -8709,6 +8730,190 @@ fn fuse_iterator_implementation<'tcx>(
     ))
 }
 
+// Render one field clone inside a derived Clone row exactly the way the
+// derive expansion dispatches it: clone-inert data uses Blood's structural
+// clone, a type whose rustc-selected Clone implementation is a local impl —
+// handwritten or itself derived — dispatches to that implementor's witness
+// row, and anything else refuses the whole row. Container shapes whose
+// elements need user dispatch are not approximated: the row is refused
+// rather than cloning past a handwritten implementation.
+fn derived_clone_field<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    program: &Program<'tcx>,
+    ty: Ty<'tcx>,
+    value: &str,
+    witness: &str,
+    depth: u32,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    // A reference field clones to a copy of the reference in Rust, but the
+    // row result would borrow the parameter in Blood's ownership encoding.
+    if ty.walk()
+        .any(|part| part.as_type().is_some_and(|part| part.is_ref()))
+        || ty.has_regions()
+    {
+        return None;
+    }
+    let clone_fn = tcx.lang_items().clone_fn()?;
+    if program.types.cloneable_data(ty)
+        && !program
+            .types
+            .handwritten_clone_in_tree(ty, 0, &mut HashSet::new())
+    {
+        return Some(format!("({value}).clone()"));
+    }
+    if ty.has_non_region_param() {
+        return None;
+    }
+    let env = ty::TypingEnv::fully_monomorphized();
+    let instance = ty::Instance::try_resolve(tcx, env, clone_fn, tcx.mk_args(&[ty.into()]))
+        .ok()
+        .flatten()?;
+    let imp = tcx.impl_of_assoc(instance.def_id())?;
+    if !imp.is_local() {
+        return None;
+    }
+    let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+    if self_ty.has_non_region_param() {
+        return None;
+    }
+    // The row exists only when the implementor is itself representable.
+    program.types.blood(ty).ok()?;
+    Some(format!("{witness}.clone_op({value})"))
+}
+
+// A derived Clone row clones every field in declaration order through the
+// dispatch rustc proves for the exactly selected impl. Enum variants clone
+// their own payloads. clone_from is the trait default for every derived
+// impl — a fresh clone assigned wholesale — because derive never overrides
+// it; the effects are the clone effects in order and nothing else.
+fn derived_clone_row<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    program: &Program<'tcx>,
+    imp: DefId,
+    implementor_ty: Ty<'tcx>,
+    implementor: &str,
+    name: &str,
+    operations: &BTreeMap<String, Operation>,
+) -> Option<String> {
+    let ty::Adt(def, args) = implementor_ty.kind() else {
+        return None;
+    };
+    // A type carrying references borrows past the clone boundary in Blood's
+    // ownership encoding: cloning the reference is a copy in Rust, but the
+    // returned value would borrow the parameter without a view the row
+    // signature cannot declare. Refuse rather than approximate.
+    if implementor_ty
+        .walk()
+        .any(|part| part.as_type().is_some_and(|ty| ty.is_ref()))
+        || implementor_ty.has_regions()
+    {
+        return None;
+    }
+    let witness = name;
+    let mut methods = Vec::new();
+    for operation in operations.values() {
+        match operation.name.as_str() {
+            "clone_op" => {
+                let body = if def.is_struct() {
+                    let variant = def.non_enum_variant();
+                    if variant.fields.is_empty() {
+                        format!("{implementor} {{}}")
+                    } else {
+                        let mut fields = Vec::new();
+                        for field in &variant.fields {
+                            let raw = tcx.item_name(field.did);
+                            let field_name = if raw.as_str().chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                                format!("field{raw}")
+                            } else {
+                                crate::types::ident(raw.as_str())
+                            };
+                            let field_ty = tcx
+                                .type_of(field.did)
+                                .instantiate(tcx, args)
+                                .skip_normalization();
+                            let dispatch = derived_clone_field(
+                                tcx,
+                                program,
+                                field_ty,
+                                &format!("arg0.{field_name}"),
+                                witness,
+                                0,
+                            )?;
+                            fields.push(format!("{field_name}: {dispatch}"));
+                        }
+                        format!("{implementor} {{ {} }}", fields.join(", "))
+                    }
+                } else if def.is_enum() {
+                    let mut arms = Vec::new();
+                    for variant in def.variants() {
+                        let variant_name = crate::types::ident(tcx.item_name(variant.def_id).as_str());
+                        let mut bindings = Vec::new();
+                        let mut rebuilt = Vec::new();
+                        for (index, field) in variant.fields.iter().enumerate() {
+                            let binding = format!("baCloneV{index}");
+                            let raw = tcx.item_name(field.did);
+                            let field_name = if raw.as_str().chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                                format!("field{raw}")
+                            } else {
+                                crate::types::ident(raw.as_str())
+                            };
+                            let field_ty = tcx
+                                .type_of(field.did)
+                                .instantiate(tcx, args)
+                                .skip_normalization();
+                            let dispatch = derived_clone_field(
+                                tcx,
+                                program,
+                                field_ty,
+                                &binding,
+                                witness,
+                                0,
+                            )?;
+                            bindings.push(format!("{field_name}: {binding}"));
+                            rebuilt.push(format!("{field_name}: {dispatch}"));
+                        }
+                        let variant_path = format!("{implementor}.{variant_name}");
+                        if bindings.is_empty() {
+                            arms.push(format!(".{variant_name} => {variant_path}"));
+                        } else {
+                            arms.push(format!(
+                                ".{variant_name} {{ {} }} => {variant_path} {{ {} }}",
+                                bindings.join(", "),
+                                rebuilt.join(", ")
+                            ));
+                        }
+                    }
+                    format!("match arg0 {{ {} }}", arms.join(", "))
+                } else {
+                    return None;
+                };
+                methods.push(format!(
+                    "fn clone_op(arg0: {implementor}) -> {implementor} {{ {body} }}"
+                ));
+            }
+            "clone_from" => {
+                methods.push(format!(
+                    "fn clone_from(mut arg0: {implementor}, arg1: {implementor}) -> () {{ arg0 = {witness}.clone_op(arg1) }}"
+                ));
+            }
+            _ => return None,
+        }
+    }
+    if methods.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "impl {name} for {implementor} {{
+    {}
+}}",
+        methods.join("
+    ")
+    ))
+}
+
 // Cloning Fuse clones the live inner iterator when one remains. A fused-out
 // adapter stays fused out.
 fn fuse_clone_implementation(
@@ -8909,11 +9114,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         .or_default()
                         .push(id);
                 }
-                // A handwritten Clone implementation is user behavior, not a
-                // structural copy. Register concrete local implementors so a
-                // Clone witness can forward to the actual method body.
+                // A Clone implementation selected by rustc — handwritten or
+                // derived — is the exact body the dispatch means. Register
+                // concrete local implementors so a Clone witness can forward
+                // to the actual method body. Derived bodies are fieldwise
+                // clones generated inside this crate, so they lower through
+                // the same structural machinery as any local body.
                 if tcx.is_lang_item(tr.def_id, crate::LangItem::Clone)
-                    && !tcx.is_automatically_derived(id)
                     && matches!(tr.self_ty().kind(), ty::Adt(adt, _) if adt.did().is_local())
                     && !tr.self_ty().has_non_region_param()
                 {
@@ -11217,6 +11424,22 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
         }
         for (imp, implementor_ty, implementor) in local_impls {
+            if tcx.is_lang_item(id, crate::LangItem::Clone)
+                && tcx.is_automatically_derived(imp)
+            {
+                if let Some(row) = derived_clone_row(
+                    tcx,
+                    &program,
+                    imp,
+                    implementor_ty,
+                    &implementor,
+                    &name,
+                    &operations,
+                ) {
+                    definitions.push(row);
+                }
+                continue;
+            }
             let imp_trait = tcx
                 .impl_trait_ref(imp)
                 .instantiate_identity()

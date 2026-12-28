@@ -3019,6 +3019,19 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             nested_witness: None,
             byte_buffer_args: Vec::new(),
         });
+        // A concrete implementor needs its witness row in the port. Register
+        // the requirement so validation refuses this body when the row
+        // cannot be emitted, instead of leaving a dispatch without a row.
+        if !implementor_ty.has_non_region_param()
+            && implementor_ty
+                .peel_refs()
+                .ty_adt_def()
+                .is_some_and(|def| def.did().is_local())
+        {
+            self.lower
+                .concrete_witnesses
+                .push((owner, implementor_ty));
+        }
         let owner_name = trait_name(self.tcx(), owner);
         let implementor = if let ty::Param(param) = implementor_ty.kind() {
             type_param_name(param.name, param.index)
