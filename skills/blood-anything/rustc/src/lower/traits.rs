@@ -981,6 +981,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !self.projection_operands(owner, implementor, ty, &mut replacements, nested)
             || replacements.is_empty()
         {
+            if std::env::var("BA_DEBUG_GTO").is_ok() {
+                eprintln!(
+                    "gto owner={:?} implementor={:?} ty={:?}",
+                    self.tcx.def_path_str(owner),
+                    implementor.map(|t| t.to_string()),
+                    ty.to_string(),
+                );
+            }
             return Err("generic trait operation".into());
         }
         let mut declarations = std::collections::HashSet::new();
@@ -1262,7 +1270,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         );
         let adaptor = crate::types::std_iter_adaptor(self.tcx, output)?;
         if matches!(adaptor, "cycle" | "fuse" | "enumerate" | "peekable" | "cloned") != args.is_empty()
-            || matches!(adaptor, "chain" | "skip" | "take" | "zip" | "map") != (args.len() == 1)
+            || matches!(adaptor, "chain" | "skip" | "take" | "zip") != (args.len() == 1)
         {
             return None;
         }
@@ -1438,10 +1446,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             "fuse" => format!("iter: .Some({value})"),
             "peekable" => format!("iter: {value}, peeked: .None"),
             "enumerate" => format!("iter: {value}, count: 0"),
-            "map" => {
-                let callback = self.expr(&args[0]).ok()?;
-                format!("iter: {value}, f: {callback}")
-            }
             "skip" | "take" => {
                 let limit = self.direct_value(&args[0]).ok()?;
                 format!("iter: {value}, n: {limit}")
@@ -3512,6 +3516,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && let Some(call) = self.visitor_operation(method, args, e, capture)
             {
                 return Ok(call);
+            }
+            if std::env::var("BA_DEBUG_GTO").is_ok() {
+                eprintln!(
+                    "gto-dispatch method={:?} owner={:?} site={:?}",
+                    self.tcx.def_path_str(method),
+                    self.tcx.def_path_str(owner),
+                    site.iter().filter_map(|a| a.as_type()).map(|t| t.to_string()).collect::<Vec<_>>(),
+                );
             }
             return Err("generic trait operation".into());
         }
