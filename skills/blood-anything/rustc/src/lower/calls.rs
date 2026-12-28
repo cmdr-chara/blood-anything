@@ -3004,6 +3004,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // needed on top of its concrete types.
         let closure_check = crate::lower::Checked {
             raw: self.tcx.typeck(local),
+            poisoned: false,
             tcx: self.tcx,
             args: None,
         };
@@ -3864,6 +3865,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let (binding, tail) = crate::types::views::getter_tail(body)?;
         let check = Checked {
             raw: tcx.typeck(local),
+            poisoned: false,
             tcx,
             args: Some(instance.args),
         };

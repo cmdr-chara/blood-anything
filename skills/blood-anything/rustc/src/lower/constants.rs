@@ -49,6 +49,7 @@ impl<'tcx> ConstantExpr<'tcx> {
         let check = Checked {
             tcx,
             raw: tcx.typeck(local),
+            poisoned: false,
             args: Some(args),
         };
         let expr = tcx.hir_body_owned_by(local).value;
@@ -329,6 +330,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let check = Checked {
             tcx,
             raw: tcx.typeck(local),
+            poisoned: false,
             args: Some(instance.args),
         };
         let expr = tcx.hir_body_owned_by(local).value;

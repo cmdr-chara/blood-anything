@@ -72,6 +72,7 @@ fn array_regroup<'tcx>(
     let check = super::Checked {
         tcx,
         raw: tcx.typeck_body(body.id()),
+        poisoned: false,
         args: key.args,
     };
     let E::Block(block, _) = body.value.kind else {
@@ -185,6 +186,7 @@ pub(crate) fn returns_regrouped_slice<'tcx>(tcx: TyCtxt<'tcx>, key: Key<'tcx>) -
         let check = super::Checked {
             tcx,
             raw: tcx.typeck_body(body.id()),
+            poisoned: false,
             args: current.args,
         };
         let E::Block(block, _) = body.value.kind else {

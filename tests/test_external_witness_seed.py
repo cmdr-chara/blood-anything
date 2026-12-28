@@ -16,6 +16,7 @@ pub struct Number(pub u64);
 pub trait Deserializer {
     type Error;
     fn any(self) -> Result<Number, Self::Error>;
+    fn unused_extra(self) -> Result<Number, Self::Error>;
 }
 pub struct I128Deserializer<E> {
     value: u64,
@@ -30,6 +31,9 @@ impl<E> Deserializer for I128Deserializer<E> {
     type Error = E;
     fn any(self) -> Result<Number, E> {
         Ok(Number(self.value))
+    }
+    fn unused_extra(self) -> Result<Number, E> {
+        Ok(Number(self.value + 1))
     }
 }
 '''
@@ -95,6 +99,8 @@ class ExternalWitnessSeed(unittest.TestCase):
             by_name = {f["name"]: f for f in report["functions"]}
             seeded = [n for n in by_name if "I128Deserializer" in n and n.endswith("__any")]
             self.assertEqual(len(seeded), 1, f"missing seeded method: {list(by_name)}")
+            unused = [n for n in by_name if "unused_extra" in n]
+            self.assertEqual(unused, [], "unexercised impl method must not be seeded")
             self.assertIsNone(by_name[seeded[0]].get("todo"))
             self.assertIsNone(by_name["visit_i128"].get("todo"))
             self.assertIsNone(by_name["probe"].get("todo"))

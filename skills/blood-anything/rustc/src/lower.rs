@@ -134,11 +134,20 @@ struct Checked<'tcx> {
     raw: &'tcx TypeckResults<'tcx>,
     tcx: TyCtxt<'tcx>,
     args: Option<ty::GenericArgsRef<'tcx>>,
+    // External standalone translations have no typeck of their own. The
+    // field carries a placeholder only because the reference type demands
+    // one; any actual read is a bug in the machine evaluator, so it fails
+    // loudly here instead of answering with another body's tables.
+    poisoned: bool,
 }
 
 impl<'tcx> std::ops::Deref for Checked<'tcx> {
     type Target = TypeckResults<'tcx>;
     fn deref(&self) -> &Self::Target {
+        assert!(
+            !self.poisoned,
+            "external translation consulted typeck tables"
+        );
         self.raw
     }
 }
@@ -750,6 +759,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             .expect("external translation needs one local body"),
                     )
                 },
+                poisoned: !id.is_local(),
                 tcx,
                 args: key.args.or_else(|| {
                     program.functions[&key].field_slice.as_ref().map(|view| view.args)

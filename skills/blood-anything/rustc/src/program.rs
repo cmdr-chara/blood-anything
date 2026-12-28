@@ -3810,6 +3810,12 @@ impl<'tcx> Function<'tcx> {
         if output.is_ref() {
             return Err("external reference output".into());
         }
+        if output
+            .walk()
+            .any(|arg| arg.as_type().is_some_and(|inner| inner.is_ref()))
+        {
+            return Err("external borrowed output data".into());
+        }
         let mut output = output;
         if let Some((value, error)) = crate::types::result_parts(tcx, output) {
             let vb = types.signature_type(value)?;
@@ -9291,11 +9297,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 if imp.is_local() {
                     continue;
                 }
-                for item in tcx.associated_items(imp).in_definition_order() {
-                    if !matches!(item.kind, rustc_middle::ty::AssocKind::Fn { .. }) {
+                // Seed exactly the methods the exercised operations forward
+                // to - nothing more. An operation with no caller never
+                // reaches the witness, so its impl method stays untranslated
+                // and unemitted.
+                let implementors = tcx.impl_item_implementor_ids(imp);
+                for operation in program.exercised_operations(tr).values() {
+                    let Some(&method) = implementors.get(&operation.method) else {
                         continue;
-                    }
-                    let key = Key::original(item.def_id);
+                    };
+                    let key = Key::original(method);
                     if !program.functions.contains_key(&key) && !seeds.contains(&key) {
                         seeds.push(key);
                     }
