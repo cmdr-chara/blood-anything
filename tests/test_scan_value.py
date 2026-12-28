@@ -1,4 +1,6 @@
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -158,6 +160,15 @@ def oracle():
         return [float(x) for x in out.stdout.strip().split("|")]
 
 
+def installed():
+    return shutil.which("rustup") and shutil.which("blood")
+
+
+def blood_env():
+    return {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"}
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc nightly")
 class ScanValue(unittest.TestCase):
     def test_linear_witness_negatives(self):
         lib = """
@@ -293,10 +304,9 @@ pub fn reborrow_negative() -> f64 {
                 ["blood", "test", "--engine", "native", "--db", str(root / "db"),
                  str(test)],
                 cwd=target, capture_output=True, text=True, timeout=240,
-                env={"PATH": "/tmp/blood-tools:/usr/bin:/bin",
-                     "BLOOD_NO_VERDICT_CACHE": "1"},
+                env=blood_env(),
             )
-            self.assertIn("executed=7 passed=7 failed=0 skipped=0 refused=0", out.stdout + out.stderr)
+            self.assertIn("listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0", out.stdout + out.stderr)
 
 
 if __name__ == "__main__":

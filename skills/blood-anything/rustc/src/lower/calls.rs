@@ -14345,6 +14345,35 @@ impl<'tcx> Lower<'_, 'tcx> {
             // A vec::IntoIter source is its backing Vec by representation:
             // the constructor value is the owned remainder and pulls consume
             // it in place from the front, exactly like core's cursor.
+            // A bare vec::IntoIter source (no enumerate) is the backing Vec
+            // alone in the machine tuple.
+            if !enumerated
+                && self
+                    .program
+                    .types
+                    .vec_into_iter_item(source_ty)
+                    .is_some_and(|item| item.is_numeric() || item.is_bool())
+            {
+                let ty::Adt(_, scan_args) = scan_ty.kind() else {
+                    return Err("scan value".into());
+                };
+                let mut out = format!("({}, {}", self.expr(iter_call)?, self.expr(init)?);
+                if let ty::Closure(closure_did, _) = *scan_args.type_at(2).kind()
+                    && let Some(closure_local) = closure_did.as_local()
+                {
+                    for capture in self.tcx.closure_captures(closure_local).iter() {
+                        let key = capture.get_root_variable();
+                        let source = self
+                            .bindings
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_else(|| self.local_name(key));
+                        out.push_str(&format!(", {source}"));
+                    }
+                }
+                out.push(')');
+                return Ok(out);
+            }
             if vec_backed && enumerated {
                 let ty::Adt(_, scan_args) = scan_ty.kind() else {
                     return Err("scan value".into());

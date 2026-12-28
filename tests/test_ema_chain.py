@@ -2,6 +2,8 @@
 enumerate+scan with captures, opaque return, cross-function consumption,
 error path. Oracle values are rustc-verified bit-exact."""
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -119,6 +121,15 @@ def oracle():
         return vals
 
 
+def installed():
+    return shutil.which("rustup") and shutil.which("blood")
+
+
+def blood_env():
+    return {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"}
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc nightly")
 class EmaChain(unittest.TestCase):
     def test_ema_real_chain(self):
         chain, error_path, collect_total, partial = oracle()
@@ -160,10 +171,9 @@ class EmaChain(unittest.TestCase):
                 ["blood", "test", "--engine", "native", "--db", str(root / "db"),
                  str(test)],
                 cwd=target, capture_output=True, text=True, timeout=240,
-                env={"PATH": "/tmp/blood-tools:/usr/bin:/bin",
-                     "BLOOD_NO_VERDICT_CACHE": "1"},
+                env=blood_env(),
             )
-            self.assertIn("executed=4 passed=4 failed=0 skipped=0 refused=0", out.stdout + out.stderr)
+            self.assertIn("listed=0 picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0", out.stdout + out.stderr)
 
 
 if __name__ == "__main__":

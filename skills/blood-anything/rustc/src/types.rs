@@ -2774,9 +2774,16 @@ impl<'tcx> Types<'tcx> {
                         .enumerate_inner(source)
                         .and_then(|inner| self.vec_into_iter_item(inner))
                         .filter(|item| item.is_numeric() || item.is_bool());
+                    let bare_vec = if enumerated.is_none() && enumerated_vec.is_none() {
+                        self.vec_into_iter_item(source)
+                            .filter(|item| item.is_numeric() || item.is_bool())
+                    } else {
+                        None
+                    };
                     if self.slice_iter_element(source).is_none()
                         && enumerated.is_none()
                         && enumerated_vec.is_none()
+                        && bare_vec.is_none()
                     {
                         return Err("scan representation source".into());
                     }

@@ -6069,6 +6069,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &'tcx [Expr<'tcx>],
         method: Option<rustc_span::def_id::DefId>,
     ) -> Result<Option<String>, String> {
+        self.scan_terminal_place(recv, name, args, method, None)
+    }
+
+    pub(super) fn scan_terminal_place(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+        method: Option<rustc_span::def_id::DefId>,
+        place_override: Option<&str>,
+    ) -> Result<Option<String>, String> {
         if name != "next" || !args.is_empty() {
             return Ok(None);
         }
@@ -6149,15 +6160,29 @@ impl<'tcx> Lower<'_, 'tcx> {
             .enumerate_inner(source_ty)
             .and_then(|inner| self.program.types.vec_into_iter_item(inner))
             .filter(|item| item.is_numeric() || item.is_bool());
+        let bare_vec = if enumerated_inner.is_none() && enumerated_vec.is_none() {
+            self.program
+                .types
+                .vec_into_iter_item(source_ty)
+                .filter(|item| item.is_numeric() || item.is_bool())
+        } else {
+            None
+        };
         if self.program.types.slice_iter_element(source_ty).is_none()
             && enumerated_inner.is_none()
             && enumerated_vec.is_none()
+            && bare_vec.is_none()
         {
             return Ok(None);
         }
         let n = recv.hir_id.local_id.as_u32();
         let mut lines = Vec::new();
-        let Some(place) = self.exclusive_place(recv, &mut lines)? else {
+        let resolved = if let Some(fixed) = place_override {
+            Some(fixed.to_owned())
+        } else {
+            self.exclusive_place(recv, &mut lines)?
+        };
+        let Some(place) = resolved else {
             return Ok(None);
         };
         // Pull the inner slice cursor exactly like slice_terminal: the
@@ -6168,7 +6193,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             enumerated_inner
                 .and_then(|inner| self.program.types.slice_iter_element(inner))
         });
-        let element = element.or(enumerated_vec);
+        let element = element.or(enumerated_vec).or(bare_vec);
         let Some(element) = element else {
             return Ok(None);
         };
@@ -6211,6 +6236,14 @@ impl<'tcx> Lower<'_, 'tcx> {
     {count} += 1
     let {pair}: (u64, {item}) = ({index}, {value})
     Option<(u64, {item})>.Some({pair}) }}"
+            ));
+        } else if bare_vec.is_some() {
+            // The backing Vec is consumed in place from the front, exactly
+            // like core's cursor advancing.
+            let vec = format!("{place}.0");
+            lines.push(format!(
+                "let {pulled}: Option<{item}> = if {vec}.len() == 0 {{ Option<{item}>.None }} else {{ let {value}: {item} = match (try {vec}.remove(0)) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}
+    Option<{item}>.Some({value}) }}"
             ));
         } else {
             lines.push(format!(
@@ -11083,6 +11116,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         // A scan machine is a fully materialized value: even when the
         // receiver syntactically sits under a trailing adapter shape, its
         // pulls already include every step, so no separate mapper applies.
+        eprintln!("COLLDBG mc scan={}", self.program.types.scan_parts(iterator_ty).is_some());
         if self.program.types.scan_parts(iterator_ty).is_some()
             && self.program.types.blood(iterator_ty).is_ok()
         {
@@ -11116,10 +11150,17 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             }
             let next_id = self.tcx.lang_items().get(crate::LangItem::IteratorNext);
             let pull_result = match next_id {
-                Some(next_id) => self.scan_terminal(source, "next", &[], Some(next_id)),
+                Some(next_id) => self.scan_terminal_place(
+                    source,
+                    "next",
+                    &[],
+                    Some(next_id),
+                    Some(&iterator),
+                ),
                 None => Ok(None),
             };
             let pull = pull_result?;
+            eprintln!("COLLDBG pull-now={}", pull.is_some());
             let Some(pull) = pull else {
                 return Ok(None);
             };
@@ -11136,6 +11177,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 };
                 option_args.type_at(0)
             };
+            eprintln!("COLLDBG yield-passed");
             if yield_ty != out_args.type_at(0) {
                 return Ok(None);
             }
