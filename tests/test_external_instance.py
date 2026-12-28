@@ -64,6 +64,23 @@ pub fn fill_early<T: Copy>(v: u8, tag: T) -> u8 {
     }
     arr[0]
 }
+
+fn write_head(buf: &mut [u8], v: u8) {
+    buf[0] = v;
+}
+
+pub fn fill_call<T: Copy>(v: u8, tag: T) -> u8 {
+    let mut arr = [0u8; 58];
+    write_head(&mut arr, v);
+    arr[0]
+}
+
+pub fn fill_call_indirect<T: Copy>(v: u8, tag: T) -> u8 {
+    let mut arr = [0u8; 58];
+    let buf: &mut [u8] = &mut arr;
+    write_head(buf, v);
+    arr[0]
+}
 '''
 
 APP_MUT = '''
@@ -77,6 +94,14 @@ pub fn probe_len1(x: u32) -> u32 {
 
 pub fn probe_early(x: u32) -> u32 {
     gxdep::fill_early((x % 100) as u8, 0u8) as u32
+}
+
+pub fn probe_call(x: u32) -> u32 {
+    gxdep::fill_call((x % 100) as u8, 0u8) as u32
+}
+
+pub fn probe_indirect(x: u32) -> u32 {
+    gxdep::fill_call_indirect((x % 100) as u8, 0u8) as u32
 }
 '''
 
@@ -235,6 +260,10 @@ class ExternalInstance(unittest.TestCase):
                 "    assert probe_early(30u32) == 30u32\n"
                 "    assert probe_early(60u32) == 60u32\n"
                 "    assert probe_early(100u32) == 255u32\n"
+                "    assert probe_call(42u32) == 42u32\n"
+                "    assert probe_call(123u32) == 23u32\n"
+                "    assert probe_indirect(7u32) == 7u32\n"
+                "    assert probe_indirect(250u32) == 50u32\n"
                 "}\n"
             )
             run = subprocess.run(
