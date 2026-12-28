@@ -6039,6 +6039,16 @@ pub struct Program<'tcx> {
     // (trait, impl block, self type).
     pub cross_impls:
         std::cell::RefCell<Vec<(rustc_span::def_id::DefId, rustc_span::def_id::DefId, String)>>,
+    // Witness operations are named methods of the synthetic Blood trait,
+    // so the name must be identical by construction for identical uses:
+    // keyed by (trait scope, operation name), the value pins the rustc
+    // method DefId and the exact region-erased method type substitutions
+    // of the first use. A second use with the same key but a different
+    // identity would render the same name for a different method or
+    // instantiation - the body requesting it is refused before rendering.
+    pub operation_identities: std::cell::RefCell<
+        HashMap<(String, String), (DefId, Vec<Ty<'tcx>>)>,
+    >,
 }
 
 const REPEATED_BOUND: &str = "two instances of one parameterized trait";
@@ -8968,6 +8978,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         std_to_string_impls: std::cell::RefCell::new(Vec::new()),
         std_range_iterator_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
+        operation_identities: std::cell::RefCell::new(HashMap::new()),
         global_names: used,
     };
     for &key in &ids {
@@ -9130,6 +9141,45 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         for (target, args) in propagation_key_edges {
             composite_edge_list.push((id, target, args));
+        }
+        // Identity-by-construction enforcement, before any rendering: the
+        // operation name a body computed must denote exactly one rustc
+        // method at exactly one substitution across the whole crate.
+        let mut operation_collision = false;
+        {
+            let tcx = program.types.tcx;
+            let mut registry = program.operation_identities.borrow_mut();
+            for operation in &lower.operations {
+                let scope = operation
+                    .nested_witness
+                    .map_or_else(|| crate::types::trait_name(tcx, operation.owner), |w| {
+                        w.name(tcx)
+                    });
+                let identity = (
+                    operation.method,
+                    operation
+                        .method_types
+                        .iter()
+                        .map(|(_, ty)| tcx.erase_and_anonymize_regions(*ty))
+                        .collect::<Vec<_>>(),
+                );
+                match registry.entry((scope, operation.name.clone())) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(identity);
+                    }
+                    std::collections::hash_map::Entry::Occupied(existing) => {
+                        if existing.get() != &identity {
+                            operation_collision = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if operation_collision {
+            program.functions.get_mut(&id).unwrap().todo =
+                Some("ambiguous trait operation instantiation".into());
+            continue;
         }
         let (effects, calls, operations, concrete_witnesses) = (
             lower.effects,
