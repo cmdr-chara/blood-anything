@@ -6104,7 +6104,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(closure_local) = closure_did.as_local() else {
             return Ok(None);
         };
-        if !self.tcx.closure_captures(closure_local).is_empty() {
+        if self.program.types.scan_capture_types(recv_ty).is_none() {
             return Ok(None);
         }
         if !matches!(
@@ -6174,6 +6174,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         let closure_root = self.tcx.typeck_root_def_id(closure_did).expect_local();
         let names = [state_place.as_str(), value.as_str()];
         let mut setup = Vec::new();
+        // Captured scalars are read from the machine tuple fields, never
+        // from the constructor's locals: the constructor may be another
+        // function entirely. The inline copies each field into a pull-local
+        // slot, which is exact because admitted captures are immutable Copy
+        // scalars.
+        let outer_bindings = self.bindings.clone();
+        for (i, capture) in self.tcx.closure_captures(closure_local).iter().enumerate() {
+            let key = capture.get_root_variable();
+            self.bindings.insert(key, format!("{place}.{}", 2 + i));
+        }
         let lowered = if closure_root == self.id.expect_local() {
             self.closure(closure_expr, &names, &mut setup)
         } else {
@@ -6189,6 +6199,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.check = saved;
             lowered
         };
+        self.bindings = outer_bindings;
         let inlined = lowered.map_err(|e| if e.is_empty() { "scan closure".into() } else { e })?;
         // The closure runs only inside the Some arm, never on exhaustion:
         // every setup line and the inlined body stay inside the match arm so
@@ -6198,10 +6209,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         // pulls whose result is None.
         let mut arm = String::new();
         for line in setup {
-            arm.push_str(&format!(" {line}"));
+            arm.push_str(&format!("\n    {line}"));
         }
         lines.push(format!(
-            "let {output}: Option<{yield_item}> = match {pulled} {{ .Some({value}) => {{{arm} {inlined} }}, .None => Option<{yield_item}>.None }}"
+            "let {output}: Option<{yield_item}> = match {pulled} {{ .Some({value}) => {{{arm}\n    {inlined} }}, .None => Option<{yield_item}>.None }}"
         ));
         lines.push(output);
         Ok(Some(block(&lines)))

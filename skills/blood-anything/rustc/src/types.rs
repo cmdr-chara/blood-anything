@@ -2749,24 +2749,21 @@ impl<'tcx> Types<'tcx> {
                 if let Some((source, state)) = self.scan_parts(ty) {
                     // The closure parameter is erased: every pull of a
                     // representable scan re-inlines the closure statically
-                    // resolved from the type, so the environment must be
-                    // reconstructible. Capture-free closures over a
-                    // representable source and owned Copy state are exact;
-                    // captures and dropping state stay rejected.
+                    // resolved from the type. Capture-free closures and
+                    // closures moving plain scalars are exact: the scalar
+                    // captures live as extra machine tuple fields, copied at
+                    // construction and read at every pull. Dropping state,
+                    // mutable captures and reference captures stay rejected.
                     let ty::Adt(_, args) = ty.kind() else {
                         return Err("scan representation".into());
                     };
                     let closure_ty = args.type_at(2);
-                    let ty::Closure(closure_id, _) = *closure_ty.kind() else {
+                    let ty::Closure(_, _) = *closure_ty.kind() else {
                         return Err("scan representation closure".into());
                     };
-                    if !self
-                        .tcx
-                        .closure_captures(closure_id.expect_local())
-                        .is_empty()
-                    {
+                    let Some(captures) = self.scan_capture_types(ty) else {
                         return Err("scan representation captures".into());
-                    }
+                    };
                     if !state.is_numeric() && !state.is_bool() {
                         return Err("scan representation state".into());
                     }
@@ -2775,7 +2772,12 @@ impl<'tcx> Types<'tcx> {
                     }
                     let source = self.blood(source)?;
                     let state = self.blood(state)?;
-                    return Ok(format!("({source}, {state})"));
+                    let mut out = format!("({source}, {state}");
+                    for capture in captures {
+                        out.push_str(&format!(", {}", self.blood(capture)?));
+                    }
+                    out.push(')');
+                    return Ok(out);
                 }
                 if let Some(element) = self.slice_iter_element(ty) {
                     // An existing cursor can expose its indices without
@@ -3402,6 +3404,95 @@ impl<'tcx> Types<'tcx> {
         } else {
             None
         }
+    }
+
+    // Capture types admitted into a scan machine tuple. A capture must move
+    // a plain owned scalar: anything else either aliases memory the machine
+    // never owned or is mutated state whose updates the erased copy could
+    // not route back into the machine fields.
+    pub fn scan_capture_types(&self, ty: Ty<'tcx>) -> Option<Vec<Ty<'tcx>>> {
+        struct Mutation {
+            roots: hir::HirIdSet,
+            bad: bool,
+        }
+        impl<'tcx> hir::intravisit::Visitor<'tcx> for Mutation {
+            fn visit_expr(&mut self, e: &'tcx hir::Expr<'tcx>) {
+                if let hir::ExprKind::Assign(target, _, _)
+                | hir::ExprKind::AssignOp(_, target, _) = e.kind
+                {
+                    let mut base = target;
+                    while let hir::ExprKind::Field(inner, _)
+                    | hir::ExprKind::Index(inner, _, _)
+                    | hir::ExprKind::Unary(hir::UnOp::Deref, inner) = base.kind
+                    {
+                        base = inner;
+                    }
+                    if let hir::ExprKind::Path(hir::QPath::Resolved(None, path)) = base.kind
+                        && let hir::def::Res::Local(key) = path.res
+                        && self.roots.contains(&key)
+                    {
+                        self.bad = true;
+                    }
+                }
+                hir::intravisit::walk_expr(self, e);
+            }
+        }
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if self.tcx.crate_name(def.did().krate).as_str() != "core"
+            || !matches!(
+                self.tcx.def_path_str(def.did()).as_str(),
+                "std::iter::Scan" | "core::iter::Scan"
+            )
+        {
+            return None;
+        }
+        let ty::Closure(closure_id, _) = *args.type_at(2).kind() else {
+            return None;
+        };
+        let local = closure_id.as_local()?;
+        let mut out = Vec::new();
+        for capture in self.tcx.closure_captures(local).iter() {
+            if !matches!(capture.info.capture_kind, ty::UpvarCapture::ByValue) {
+                return None;
+            }
+            if !capture.place.projections.is_empty() {
+                return None;
+            }
+            let cap_ty = capture.place.ty();
+            if !(cap_ty.is_numeric() || cap_ty.is_bool()) {
+                return None;
+            }
+            out.push(cap_ty);
+        }
+        // A capture mutated inside the closure persists across pulls in
+        // Rust because it lives in the closure object. The erased machine
+        // copies the field at every pull instead, so mutation would be
+        // silently dropped: reject it.
+        if !out.is_empty() {
+            let hir_id = self.tcx.local_def_id_to_hir_id(local);
+            let node = self.tcx.hir_node(hir_id);
+            let hir::Node::Expr(expr) = node else {
+                return None;
+            };
+            let hir::ExprKind::Closure(closure) = expr.kind else {
+                return None;
+            };
+            let body = self.tcx.hir_body(closure.body);
+            let roots: hir::HirIdSet = self
+                .tcx
+                .closure_captures(local)
+                .iter()
+                .map(|capture| capture.get_root_variable())
+                .collect();
+            let mut scan = Mutation { roots, bad: false };
+            hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
+            if scan.bad {
+                return None;
+            }
+        }
+        Some(out)
     }
 
     // Keep the standard adapter's structural representation. MIR for

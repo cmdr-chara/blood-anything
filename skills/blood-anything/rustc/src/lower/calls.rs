@@ -14216,7 +14216,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             if let E::MethodCall(_, data, [], _) = iter_call.kind
                 && let Some(code) = self.slice_iter_snapshot(iter_call, data)?
             {
-                return Ok(format!("({code}, {})", self.expr(init)?));
+                // Scalar captures move into the machine tuple in capture
+                // order, copied once at construction exactly like core
+                // moving them into the closure object.
+                let mut out = format!("({code}, {}", self.expr(init)?);
+                let ty::Adt(_, scan_args) = scan_ty.kind() else {
+                    return Err("scan value".into());
+                };
+                if let ty::Closure(closure_did, _) = *scan_args.type_at(2).kind()
+                    && let Some(closure_local) = closure_did.as_local()
+                {
+                    for capture in self.tcx.closure_captures(closure_local).iter() {
+                        let key = capture.get_root_variable();
+                        let source = self
+                            .bindings
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_else(|| self.local_name(key));
+                        out.push_str(&format!(", {source}"));
+                    }
+                }
+                out.push(')');
+                return Ok(out);
             }
             return Err("scan value source".into());
         }

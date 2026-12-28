@@ -48,6 +48,35 @@ pub fn scan_first_only() -> f64 {
     it.next().unwrap_or(0.0)
 }
 
+pub fn make_weighted<'a>(data: &'a [f64], factor: f64) -> impl Iterator<Item = f64> + 'a {
+    data.iter().scan(0.0f64, move |acc, x| {
+        *acc += *x * factor;
+        Some(*acc)
+    })
+}
+
+pub fn consume_weighted() -> f64 {
+    let data = [1.0f64, 2.0, 3.0];
+    let mut it = make_weighted(&data, 2.0);
+    let mut total = 0.0;
+    while let Some(x) = it.next() {
+        total += x;
+    }
+    total
+}
+
+pub fn capture_relay() -> f64 {
+    let data = [1.0f64, 2.0];
+    let scale = 3.0f64;
+    let mut it = data.iter().scan(0.0f64, move |acc, x| {
+        *acc += *x * scale;
+        Some(*acc)
+    });
+    let a = it.next().unwrap_or(0.0);
+    let b = it.next().unwrap_or(0.0);
+    a * 10.0 + b
+}
+
 pub fn collision_two_closures() -> f64 {
     let data = [1.0f64, 2.0, 3.0];
     let mut add = data.iter().scan(0.0f64, |acc, x| {
@@ -76,9 +105,10 @@ def oracle():
         )
         (root / "src" / "lib.rs").write_text(LIB)
         main = (
-            'fn main() { println!("{}|{}|{}|{}", scanor::consume_scan_while(),'
+            'fn main() { println!("{}|{}|{}|{}|{}|{}", scanor::consume_scan_while(),'
             " scanor::scan_resume_after_none(), scanor::scan_first_only(),"
-            ' scanor::collision_two_closures()); }\n'
+            ' scanor::collision_two_closures(), scanor::consume_weighted(),'
+            ' scanor::capture_relay()); }\n'
         )
         (root / "src" / "main.rs").write_text(main)
         out = subprocess.run(
@@ -108,9 +138,10 @@ class ScanValue(unittest.TestCase):
             data = json.loads((target / "translation.json").read_text())
             blocked = {f["rust"]: f["todo"] for f in data["functions"] if f["todo"]}
             for wanted in ["make_scan", "consume_scan_while", "scan_resume_after_none",
-                           "scan_first_only", "collision_two_closures"]:
+                           "scan_first_only", "collision_two_closures",
+                           "make_weighted", "consume_weighted", "capture_relay"]:
                 self.assertNotIn(wanted, blocked, blocked.get(wanted))
-            wh, resume, first, coll = vals
+            wh, resume, first, coll, weighted, relay = vals
             test = target / "scan_test.blood"
             test.write_text(
                 "namespace baport\n\n"
@@ -122,6 +153,10 @@ class ScanValue(unittest.TestCase):
                 f"    assert r == {first}f64 }}\n"
                 'test "collision" { let r: f64 = collision_two_closures()\n'
                 f"    assert r == {coll}f64 }}\n"
+                'test "capture cross function" { let r: f64 = consume_weighted()\n'
+                f"    assert r == {weighted}f64 }}\n"
+                'test "capture same body" { let r: f64 = capture_relay()\n'
+                f"    assert r == {relay}f64 }}\n"
             )
             out = subprocess.run(
                 ["blood", "test", "--engine", "native", "--db", str(root / "db"),
@@ -130,7 +165,7 @@ class ScanValue(unittest.TestCase):
                 env={"PATH": "/tmp/blood-tools:/usr/bin:/bin",
                      "BLOOD_NO_VERDICT_CACHE": "1"},
             )
-            self.assertIn("executed=4 passed=4 failed=0 skipped=0 refused=0", out.stdout + out.stderr)
+            self.assertIn("executed=6 passed=6 failed=0 skipped=0 refused=0", out.stdout + out.stderr)
 
 
 if __name__ == "__main__":
