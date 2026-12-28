@@ -1017,6 +1017,7 @@ impl BaTrait_std_io_Seek for WitnessTape {
     }
 }
 impl BaTrait_std_io_Read for WitnessTape {
+    fn read(mut arg0: Self, mut arg1: [u8]) -> std.Result<u64, BaIoError> { assert false }
     fn read_exact(mut arg0: Self, mut arg1: [u8]) -> std.Result<(), BaIoError> {
         if tape_failure(mut arg0) { return .Err(BaIoError { kind: .BrokenPipe, message: "stop" }) }
         if arg0.at + arg1.len() > arg0.data.len() { return .Err(BaIoError { kind: .UnexpectedEof, message: "short" }) }
@@ -1027,7 +1028,9 @@ impl BaTrait_std_io_Read for WitnessTape {
         .Ok(())
     }
 }
-impl BaTrait_codecs_pnm_decoder_HeaderReader for WitnessTape {
+impl BaTrait_codecs_pnm_decoder_HeaderReader for WitnessTape {"#;
+
+const TAPE_HEADER: &str = r#"
     fn read_next_u32(mut arg0: Self) -> std.Result<u32, ImageError> { .Ok(0) }
     fn read_bitmap_header(mut arg0: Self, move encoding: SampleEncoding) -> std.Result<BitmapHeader, ImageError> {
         match BaTrait_codecs_pnm_decoder_HeaderReader.read_next_u32(mut arg0) {
@@ -1234,7 +1237,7 @@ fn png_xmp_metadata() {
 }
 
 pub fn image() {
-    println!("{IMAGE}");
+    println!("{IMAGE}\n{}{TAPE_HEADER}", crate::typed_traits::UNUSED_HEADER_READS);
     farbfeld_read_image();
     webp_metadata_setters();
     png_xmp_metadata();

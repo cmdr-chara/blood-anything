@@ -251,6 +251,13 @@ struct HeaderValues {
     fail_at: u32,
 }
 
+// Both fixtures exercise the numeric reader and bitmap header only.
+// Fail immediately if the generated code dispatches to another reader.
+pub const UNUSED_HEADER_READS: &str = r#"    fn read_arbitrary_header(mut arg0: Self) -> std.Result<ArbitraryHeader, ImageError> { assert false }
+    fn read_graymap_header(mut arg0: Self, move encoding: SampleEncoding) -> std.Result<GraymapHeader, ImageError> { assert false }
+    fn read_magic_constant(mut arg0: Self) -> std.Result<[u8; 2], ImageError> { assert false }
+    fn read_pixmap_header(mut arg0: Self, move encoding: SampleEncoding) -> std.Result<PixmapHeader, ImageError> { assert false }"#;
+
 impl CopiedHeaderReader for HeaderValues {
     fn read_next_u32(&mut self) -> ImageResult<u32> {
         if self.at == self.fail_at {
@@ -1156,6 +1163,7 @@ pub fn image_trait_defaults() {
     println!("        let i = this.at\n        this.at = this.at + 1");
     println!("        std.Result<u32, ImageError>.Ok(this.values[i])\n    }}\n}}");
     println!("impl BaTrait_codecs_pnm_decoder_HeaderReader for HeaderValues {{");
+    println!("{UNUSED_HEADER_READS}");
     println!(
         "    fn read_next_u32(mut arg0: Self) -> std.Result<u32, ImageError> {{ next_header_value(mut arg0) }}"
     );
