@@ -67,6 +67,14 @@ impl Iterator for Countdown {
 pub fn zip_user(v: Vec<u8>) -> Vec<(u8, u8)> {
     Countdown(3).zip(v).collect()
 }
+
+pub fn zip_rangefrom_vec(v: Vec<u8>) -> Vec<(usize, u8)> {
+    (0..).zip(v).collect()
+}
+
+pub fn zip_vec_rangefrom(v: Vec<u8>) -> Vec<(u8, usize)> {
+    v.into_iter().zip(0..).collect()
+}
 '''
 
 ORACLE = r'''
@@ -179,6 +187,14 @@ class ZipPureInert(unittest.TestCase):
             self.assertIsNone(instance["todo"])
             self.assertIsNotNone(functions["zip_user"]["todo"])
             self.assertEqual(functions["zip_generic"]["todo"], "collect element")
+            self.assertEqual(
+                functions["zip_rangefrom_vec"]["todo"],
+                "iterator source std::ops::RangeFrom<usize>",
+            )
+            self.assertEqual(
+                functions["zip_vec_rangefrom"]["todo"],
+                "iterator source std::ops::RangeFrom<usize>",
+            )
 
             oracle_source = root / "oracle.rs"
             oracle_source.write_text(SOURCE + ORACLE)

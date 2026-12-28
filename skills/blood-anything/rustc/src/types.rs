@@ -186,7 +186,10 @@ pub fn reveal_local_iterator<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> 
 // exhausted. For two such iterators the random-access Zip specialization
 // and the default Zip implementation yield the very same output sequence,
 // because the only difference between them is how many pulls reach the
-// (unobservable, zip-owned) source cursors.
+// (unobservable, zip-owned) source cursors. RangeFrom is deliberately not
+// in this family: the default implementation's extra left pull increments
+// the unbounded cursor one more time than the specialized scan, and that
+// increment can overflow.
 pub fn pure_inert_iterator<'tcx>(types: &Types<'tcx>, ty: Ty<'tcx>, depth: usize) -> bool {
     if depth > 8 {
         return false;
@@ -195,13 +198,10 @@ pub fn pure_inert_iterator<'tcx>(types: &Types<'tcx>, ty: Ty<'tcx>, depth: usize
         return true;
     }
     if let ty::Adt(def, args) = ty.kind() {
-        if types
-            .tcx
-            .is_lang_item(def.did(), crate::LangItem::RangeFrom)
-            && args.type_at(0).is_numeric()
-        {
-            return true;
-        }
+        // RangeFrom is excluded even though it has no TRA impl: the default
+        // Zip pulls the left side once more after the right side is empty,
+        // and that extra increment of an unbounded cursor can overflow where
+        // the specialized scan would never perform it.
         if types
             .vec_into_iter_item(ty)
             .is_some_and(|item| types.is_copy(item))
