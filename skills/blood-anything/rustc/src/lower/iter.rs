@@ -5882,7 +5882,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let is_map = self.iterator_method(recv, "map");
         let is_filter = self.iterator_method(recv, "filter");
-        if !is_map && !is_filter {
+        let is_skip = self.iterator_method(recv, "skip");
+        if !is_map && !is_filter && !is_skip {
             return Ok(None);
         }
         // The chain recurses inward: a map/filter receiver is either the
@@ -5923,6 +5924,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         if is_filter {
             let test = self.iterator_callback(mapper, &[&input], setup)?;
             steps.push(format!("if !({test}) {{ continue }}"));
+            return Ok(Some(next_call));
+        }
+        // skip(n) discards the first n polled items. Every item is still
+        // polled exactly once in order — the same polls the Rust adapter
+        // performs — so a post-poll discard counter is exact; take would
+        // need pre-poll control instead and stays out.
+        if is_skip {
+            let ty::Uint(_) = self.check.expr_ty(mapper).kind() else {
+                return Ok(None);
+            };
+            let bound = self.expr(mapper)?;
+            let counter = self.unique_local(format!("baSkip{suffix}"));
+            setup.push(format!("let {counter}: u64 = {bound}"));
+            steps.push(format!(
+                "if {counter} > 0 {{ {counter} -= 1; continue }}"
+            ));
             return Ok(Some(next_call));
         }
         let mapped = if let E::Path(_) = mapper.kind

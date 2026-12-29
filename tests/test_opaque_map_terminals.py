@@ -14,8 +14,9 @@ Pins:
   forwarding exactly, verified bitwise including the all-filtered case.
 - map/filter chains of any length meet every item in the Rust chaining
   order, verified bitwise in both composition orders.
-- adapters outside the map/filter pair (take, skip, inspect) stay honest
-  refusals.
+- skip discards the first n items through a post-poll counter: poll order
+  is unchanged, so the discard is exact including the skip-everything
+  case. take needs pre-poll control and stays an honest refusal.
 """
 
 import os
@@ -209,7 +210,46 @@ pub fn drive_mmf() -> u64 {
     mmf_max(CountIt::new(vec![1, 2, 3, 4]))
 }
 
-// Frontier pin: unsupported adapters in the chain stay refused.
+// skip discards the first n polled items; every item is still polled
+// exactly once in order, so the post-poll discard counter is exact.
+pub fn skip_sum<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().skip(2).sum::<u64>()
+}
+
+pub fn skip_map_sum<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().skip(1).map(|x| x * 2).sum::<u64>()
+}
+
+pub fn map_skip_sum<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().map(|x| x * 2).skip(1).sum::<u64>()
+}
+
+pub fn skip_filter_max<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().skip(2).filter(|x| x % 2 == 0).max().unwrap_or(99)
+}
+
+pub fn drive_skip() -> u64 {
+    skip_sum(CountIt::new(vec![10, 20, 1, 2]))
+}
+
+pub fn drive_skip_all() -> u64 {
+    skip_sum(CountIt::new(vec![10]))
+}
+
+pub fn drive_skip_map() -> u64 {
+    skip_map_sum(CountIt::new(vec![5, 3, 1]))
+}
+
+pub fn drive_map_skip() -> u64 {
+    map_skip_sum(CountIt::new(vec![5, 3, 1]))
+}
+
+pub fn drive_skip_filter() -> u64 {
+    skip_filter_max(CountIt::new(vec![9, 9, 4, 3, 8]))
+}
+
+// Frontier pin: unsupported adapters in the chain stay refused — take
+// needs pre-poll control the loop shape has no representation for.
 pub fn take_sum<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
     a.into_iter().map(|x| x + 1).take(2).sum::<u64>()
 }
@@ -242,6 +282,11 @@ fn main() {
     println!("drive_mf value {}", drive_mf());
     println!("drive_fm value {}", drive_fm());
     println!("drive_mmf value {}", drive_mmf());
+    println!("drive_skip value {}", drive_skip());
+    println!("drive_skip_all value {}", drive_skip_all());
+    println!("drive_skip_map value {}", drive_skip_map());
+    println!("drive_map_skip value {}", drive_map_skip());
+    println!("drive_skip_filter value {}", drive_skip_filter());
 }
 """
 
@@ -307,6 +352,11 @@ class OpaqueMapTerminalsTest(unittest.TestCase):
         self.assertEqual(oracle.get("drive_mf"), 6, oracle)
         self.assertEqual(oracle.get("drive_fm"), 8, oracle)
         self.assertEqual(oracle.get("drive_mmf"), 9, oracle)
+        self.assertEqual(oracle.get("drive_skip"), 3, oracle)
+        self.assertEqual(oracle.get("drive_skip_all"), 0, oracle)
+        self.assertEqual(oracle.get("drive_skip_map"), 8, oracle)
+        self.assertEqual(oracle.get("drive_map_skip"), 8, oracle)
+        self.assertEqual(oracle.get("drive_skip_filter"), 8, oracle)
 
         target = work / "out"
         result = subprocess.run(
