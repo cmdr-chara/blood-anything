@@ -838,6 +838,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !tcx.is_mir_available(method) {
             return false;
         }
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
         let mut impls = tcx.all_impls(owner);
         let Some(only) = impls.next() else {
             return false;
@@ -845,18 +850,71 @@ impl<'tcx> Lower<'_, 'tcx> {
         if impls.next().is_some() {
             return false;
         }
-        let blanket = tcx.impl_trait_ref(only).instantiate_identity().skip_normalization();
-        if !matches!(blanket.self_ty().kind(), ty::Param(_)) {
-            return false;
-        }
-        if tcx
-            .associated_items(only)
-            .in_definition_order()
-            .any(|item| item.def_id == method)
+        // A specializable impl is never proof: a downstream specialization
+        // would dispatch a different body for some receiver. Negative impls
+        // implement nothing.
+        if tcx.impl_polarity(only) != ty::ImplPolarity::Positive
+            || !tcx.defaultness(only).is_final()
         {
             return false;
         }
-        true
+        let blanket = tcx.impl_trait_ref(only).instantiate_identity().skip_normalization();
+        let ty::Param(self_param) = blanket.self_ty().kind() else {
+            return false;
+        };
+        // The impl overrides the method exactly when its implementor map
+        // links the trait method to an impl body: comparing DefIds directly
+        // is meaningless because an overriding impl method is a different
+        // item whose whole point is replacing the default.
+        if tcx.impl_item_implementor_ids(only).contains_key(&method) {
+            return false;
+        }
+        // Blanket coverage alone proves nothing about dispatch: a second
+        // impl cannot overlap the blanket only for receivers actually
+        // satisfying the blanket's own clauses. Every clause of the impl,
+        // instantiated with the real receiver, must be provable in the
+        // caller's environment; anything ambiguous, erroneous or conditional
+        // on unproven bounds refuses rather than guessing the default body.
+        let receiver = self.check.node_args(call.hir_id).type_at(0);
+        let imp_count = tcx.generics_of(only).count() as u32;
+        let mut instantiation = Vec::new();
+        for index in 0..imp_count {
+            instantiation.push(if index == self_param.index {
+                receiver.into()
+            } else {
+                ty::GenericArg::from(tcx.types.unit)
+            });
+        }
+        // Any other type parameter of the impl would be ambiguous here, so a
+        // blanket taking more than its self parameter is not provable.
+        if imp_count != self_param.index + 1 {
+            return false;
+        }
+        let impl_args = tcx.mk_args(&instantiation);
+        let infcx = tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+        let param_env = tcx.param_env(self.id);
+        let clauses = tcx.clauses_of(only).instantiate(tcx, impl_args);
+        for (clause, _) in clauses {
+            let obligation = Obligation::new(
+                tcx,
+                ObligationCause::dummy(),
+                param_env,
+                clause.skip_normalization(),
+            );
+            if !infcx.predicate_must_hold_modulo_regions(&obligation) {
+                return false;
+            }
+        }
+        // The receiver's own obligation to the trait must hold through this
+        // very impl: selection ambiguity or error is a refusal, never a
+        // fallback guess.
+        let trait_ref = ty::TraitRef::new(
+            tcx,
+            owner,
+            [receiver],
+        );
+        let obligation = Obligation::new(tcx, ObligationCause::dummy(), param_env, trait_ref);
+        infcx.predicate_must_hold_modulo_regions(&obligation)
     }
 
     // Require the default method itself, not an implementation override,
