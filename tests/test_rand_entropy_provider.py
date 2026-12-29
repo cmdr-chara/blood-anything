@@ -105,6 +105,80 @@ class RandEntropyProvider(unittest.TestCase):
             "executed=1 passed=1", run.stdout, (run.stdout + run.stderr)[-500:]
         )
 
+    def test_edge_draws_bit_exact(self):
+        # boundary arithmetic: the maximum legal draw (bound - 1) must reach
+        # the range end minus one, and a single-element range yields its
+        # only value — no off-by-one in the shift or the width
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        crate = tmp / "c"
+        (crate / "src").mkdir(parents=True)
+        (crate / "src/lib.rs").write_text(
+            """
+pub fn edge_max() -> u64 {
+    use rand::RngExt;
+    let mut rng = rand::rng();
+    rng.random_range(10..20)
+}
+pub fn edge_one() -> u64 {
+    use rand::RngExt;
+    let mut rng = rand::rng();
+    rng.random_range(42..43)
+}
+"""
+        )
+        (crate / "Cargo.toml").write_text(
+            '[package]\nname = "c"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nrand = "0.10.5"\n'
+        )
+        env_offline = dict(os.environ)
+        env_offline["CARGO_NET_OFFLINE"] = "true"
+        check = subprocess.run(
+            ["cargo", "check", "--offline", "--quiet"],
+            cwd=crate, capture_output=True, text=True, env=env_offline,
+        )
+        if check.returncode != 0:
+            self.skipTest("rand crate not available offline")
+        scripts = pathlib.Path(__file__).parent.parent / "skills/blood-anything/scripts"
+        out = tmp / "out"
+        subprocess.run(
+            ["python3", "ba.py", "translate", str(crate / "Cargo.toml"), str(out), "--rustc"],
+            cwd=scripts, capture_output=True, text=True, env=env_offline,
+        )
+        rep = json.loads((out / "translation.json").read_text())
+        todos = {f["name"]: f.get("todo") for f in rep["functions"]}
+        self.assertIsNone(todos.get("edge_max"), todos.get("edge_max"))
+        self.assertIsNone(todos.get("edge_one"), todos.get("edge_one"))
+        work = tmp / "work"
+        shutil.copytree(out, work)
+        (work / "edge_test.blood").write_text(
+            """
+namespace baport
+layer Scripted: BaRandom {
+    fn next_below_u64(bound: u64) -> u64 {
+        if bound == 10u64 { return 9u64 }
+        if bound == 1u64 { return 0u64 }
+        0u64
+    }
+}
+test "edges" {
+    provide { Scripted } {
+        assert edge_max() == 19u64
+        assert edge_one() == 42u64
+    }
+}
+"""
+        )
+        env = dict(os.environ)
+        env["BLOOD_NO_VERDICT_CACHE"] = "1"
+        run = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", str(work / "db")],
+            cwd=work, capture_output=True, text=True, env=env,
+        )
+        self.assertIn(
+            "executed=1 passed=1", run.stdout, (run.stdout + run.stderr)[-400:]
+        )
+
+
 
 if __name__ == "__main__":
     unittest.main()
