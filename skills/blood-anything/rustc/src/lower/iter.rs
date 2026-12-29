@@ -3224,6 +3224,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && matches!(self.tcx.crate_name(id.krate).as_str(), "std" | "alloc" | "core")
                 && (self.program.types.hash_map(ty) || self.program.types.hash_set(ty))
             {
+                // Host-backed borrowed scalar maps: the parameter arrived as
+                // the u64 token and the scan proved every use read-only, so
+                // the keys view is the exact host iteration order collected
+                // through the extern service. The collection is frozen for
+                // the whole iteration, hence the eager gather is
+                // indistinguishable from the lazy walk even on early exit.
+                if self.program.types.hash_map(ty)
+                    && op.as_str() == "keys"
+                    && let Some(binding) = self.expr_local_through_refs(recv)
+                    && self.host_token_binding(binding)
+                {
+                    let token = self.expr(recv)?;
+                    self.effects.needs.insert("BaHashHost".into());
+                    self.helper("baHostKeysU64");
+                    return Ok((format!("baHostKeysU64({token})"), false));
+                }
                 if self.hash_reduce == 0 {
                     return Err("hash iteration order".into());
                 }
@@ -8887,6 +8903,22 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             return None;
         }
         Self::single_pattern_binding(key)
+    }
+
+    // Whether the binding is one of the current function's parameters typed
+    // as a host token backing a borrowed scalar hash map.
+    pub(super) fn host_token_binding(&self, binding: hir::HirId) -> bool {
+        let body = self.tcx.hir_body_owned_by(self.id.expect_local());
+        for (index, param) in body.params.iter().enumerate() {
+            if let PatKind::Binding(_, key, _, None) = param.pat.kind
+                && key == binding
+            {
+                return self.program.functions[&self.key]
+                    .hash_host_params
+                    .contains(&(index as u32));
+            }
+        }
+        false
     }
 
     pub(super) fn expr_local_through_refs(&self, e: &Expr<'tcx>) -> Option<hir::HirId> {

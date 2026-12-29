@@ -214,6 +214,9 @@ pub struct Function<'tcx> {
     // Type parameters for which the generated Blood signature requires Copy.
     // This includes both Rust Copy bounds and the conservative legacy fallback.
     pub copies: BTreeSet<u32>,
+    // Parameter indexes typed as u64 host tokens backing a borrowed scalar
+    // hash map: the body reads the real host collection through the service.
+    pub hash_host_params: BTreeSet<u32>,
     // Borrowed key parameters of a String map are represented as text.
     pub text_queries: BTreeSet<u32>,
     // The defining workspace crate supplies the standard Into<String> impl.
@@ -1295,6 +1298,137 @@ struct TraitUses {
     shared_methods: HashSet<(DefId, u32)>,
     direct: HashSet<(DefId, u32)>,
     nested: HashSet<(NestedProjection, u32)>,
+    // Parameter indexes proven host-backed: borrowed scalar hash maps only
+    // ever read through keys/values/iter/get, typed as u64 host tokens.
+    hash_host: HashSet<u32>,
+}
+
+// Increment 1 of the host-backed hash provider: a borrowed `&HashMap<K, V>`
+// parameter with scalar key and value types may be typed as a u64 host token
+// when every use of the parameter in the body is exactly the receiver of a
+// read-only `keys`/`values`/`iter`/`get` call — iteration then scans the real
+// host collection through the extern service and observes the true order.
+// Any other use (mutation, escape, capture, wholesale read) disqualifies it.
+struct HashHostScan<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    check: &'a TypeckResults<'tcx>,
+    // param index -> binding HirId for hash-map-reference params
+    candidates: Vec<(u32, hir::HirId)>,
+    // binding -> disqualified
+    bad: HashSet<hir::HirId>,
+}
+
+impl<'tcx> hir::intravisit::Visitor<'tcx> for HashHostScan<'_, 'tcx> {
+    fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        if let hir::ExprKind::MethodCall(seg, receiver, _args, _) = expr.kind {
+            let base = {
+                let mut inner = receiver;
+                while let hir::ExprKind::AddrOf(_, hir::Mutability::Not, next) = inner.kind {
+                    inner = next;
+                }
+                inner
+            };
+            if let hir::ExprKind::Path(ref qpath) = base.kind
+                && let Res::Local(binding) = self.check.qpath_res(qpath, base.hir_id)
+                && self.candidates.iter().any(|(_, key)| *key == binding)
+            {
+                let name = seg.ident.as_str();
+                let genuine = self
+                    .check
+                    .type_dependent_def_id(expr.hir_id)
+                    .is_some_and(|method| {
+                        self.tcx.trait_of_assoc(method).is_none()
+                            && matches!(self.tcx.crate_name(method.krate).as_str(), "std" | "alloc" | "core")
+                    });
+                if !(genuine && matches!(name, "keys" | "values" | "iter" | "get")) {
+                    self.bad.insert(binding);
+                }
+                hir::intravisit::walk_expr(self, expr);
+                return;
+            }
+        }
+        if let hir::ExprKind::Path(ref qpath) = expr.kind
+            && let Res::Local(binding) = self.check.qpath_res(qpath, expr.hir_id)
+            && self.candidates.iter().any(|(_, key)| *key == binding)
+        {
+            // any path use not matched above as an approved method receiver
+            // disqualifies: passes the map elsewhere or reads it wholesale
+            let parent = self.tcx.parent_hir_node(expr.hir_id);
+            let approved_receiver = matches!(
+                parent,
+                hir::Node::Expr(hir::Expr {
+                    kind: hir::ExprKind::MethodCall(..),
+                    ..
+                })
+            ) || matches!(
+                parent,
+                hir::Node::Expr(hir::Expr {
+                    kind: hir::ExprKind::AddrOf(_, hir::Mutability::Not, _),
+                    ..
+                })
+            );
+            if !approved_receiver {
+                self.bad.insert(binding);
+            }
+        }
+        hir::intravisit::walk_expr(self, expr);
+    }
+}
+
+// Scalar types encodable in the u64 cell protocol of increment 1.
+fn hash_host_scalar(ty: Ty<'_>) -> bool {
+    matches!(
+        ty.kind(),
+        ty::Uint(_) | ty::Int(_) | ty::Bool | ty::Char
+    )
+}
+
+// The parameter indexes of a function body that qualify for host backing.
+fn hash_host_params<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    body: &hir::Body<'tcx>,
+    types: &Types<'tcx>,
+) -> HashSet<u32> {
+    let mut candidates = Vec::new();
+    for (index, param) in body.params.iter().enumerate() {
+        let ty = check.pat_ty(param.pat);
+        let ty::Ref(_, referent, hir::Mutability::Not) = *ty.kind() else {
+            continue;
+        };
+        if !types.hash_map(referent) {
+            continue;
+        }
+        let ty::Adt(_, args) = referent.kind() else {
+            continue;
+        };
+        // increment 1 supports exactly the u64/u64 cell shape: wider or
+        // signed encodings need the packing protocol first
+        if !matches!(args.type_at(0).kind(), ty::Uint(ty::UintTy::U64))
+            || !matches!(args.type_at(1).kind(), ty::Uint(ty::UintTy::U64))
+        {
+            continue;
+        }
+        let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = param.pat.kind else {
+            continue;
+        };
+        candidates.push((index as u32, binding));
+    }
+    if candidates.is_empty() {
+        return HashSet::new();
+    }
+    let mut scan = HashHostScan {
+        tcx,
+        check,
+        candidates: candidates.clone(),
+        bad: HashSet::new(),
+    };
+    hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
+    candidates
+        .into_iter()
+        .filter(|(_, binding)| !scan.bad.contains(binding))
+        .map(|(index, _)| index)
+        .collect()
 }
 
 struct TraitUseScan<'a, 'tcx> {
@@ -2254,6 +2388,7 @@ fn needed_trait_uses<'tcx>(
             all_trait_impls: &types.all_trait_impls,
         };
         hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
+        let hash_host = hash_host_params(tcx, check, body, types);
         let sig = tcx
             .liberate_late_bound_regions(id, tcx.fn_sig(id).instantiate_identity().skip_norm_wip());
         let absent = direct_tail(body.value).is_some_and(|tail| loan_option_none(tcx, check, tail));
@@ -2344,6 +2479,7 @@ fn needed_trait_uses<'tcx>(
         scans.insert(
             id,
             TraitUses {
+                hash_host,
                 comparisons: scan.comparisons,
                 iterator_cursors: scan.iterator_cursors,
                 direct: scan.uses,
@@ -4523,6 +4659,17 @@ impl<'tcx> Function<'tcx> {
         self.hook_dispatch = crate::lower::HookDispatch::prove(types, body);
         self.rc_projection = crate::lower::RcProjection::prove(types, body);
         for (index, (param, &ty)) in body.params.iter().zip(sig.inputs()).enumerate() {
+            // A proven host-backed borrowed hash map arrives as the u64 token:
+            // the collection never leaves the host, and the body reads it
+            // through the extern service in the owner-imposed order.
+            if key.args.is_none() && uses.hash_host.contains(&(index as u32)) {
+                let PatKind::Binding(_, _, host_name, None) = param.pat.kind else {
+                    return Err("host token parameter shape".into());
+                };
+                self.params.push((ident(host_name), "u64".into()));
+                self.hash_host_params.insert(index as u32);
+                continue;
+            }
             let view_tail = match &view_loan {
                 Some(LoanProjection {
                     input,
@@ -8930,6 +9077,16 @@ pub fn libm_symbol(symbol: &str, output: Ty<'_>, arity: usize) -> bool {
     })
 }
 
+// The extern service backing host-owned borrowed hash maps: increment 1
+// covers exactly the u64/u64 scalar cell shape, read-only.
+fn hash_host_service() -> String {
+    let mut service = String::from("extern service BaHashHost {\n");
+    service.push_str("    fn map_len(token: u64) -> u64 = \"map_len\"\n");
+    service.push_str("    fn map_key_at(token: u64, at: u64) -> u64 = \"map_key_at\"\n");
+    service.push('}');
+    service
+}
+
 fn libm_service() -> String {
     let mut service = String::from("extern service BaFfi {\n");
     for (ty, suffix) in [("f64", ""), ("f32", "f")] {
@@ -11844,6 +12001,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             .collect::<Vec<_>>()
             .join("\n")
     );
+    if used_external.contains("BaHashHost.") {
+        definitions.insert(0, hash_host_service());
+    }
     if used_external.contains("BaFfi.") {
         // typed.py lists these symbols in the package manifest.
         definitions.insert(0, libm_service());
