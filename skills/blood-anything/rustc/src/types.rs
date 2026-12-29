@@ -623,7 +623,7 @@ pub fn result_parts<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, 
 
 // Resolve public exports from the Iterator lang item's defining module tree.
 // This includes reexports and imports under another name at the call site.
-fn iter_export(tcx: TyCtxt<'_>, name: &str) -> Option<DefId> {
+pub(crate) fn iter_export(tcx: TyCtxt<'_>, name: &str) -> Option<DefId> {
     let root = tcx.lang_items().iterator_trait()?.krate.as_def_id();
     if root.is_local() {
         return None;
@@ -2846,6 +2846,13 @@ impl<'tcx> Types<'tcx> {
             _ if ty.is_primitive() => Some(false),
             _ => None,
         }
+    }
+
+    // A computed receiver can be stabilized before dispatching Clone
+    // only if its snapshot contains no references or identity-bearing handles.
+    pub(crate) fn owned_snapshot_data(&self, ty: Ty<'tcx>) -> bool {
+        self.snapshot_cloneable_data(ty)
+            && self.structural_snapshot_data(ty, 0, &mut Vec::new()) == Some(false)
     }
 
     // Immutable borrowed data can be copied at an input boundary regardless

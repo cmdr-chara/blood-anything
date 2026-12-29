@@ -282,6 +282,59 @@ pub fn lookup(x: u8) -> u32 {
         self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
         self.assertIn("executed=1 passed=1", native.stdout)
 
+    def test_concrete_equality_for_generic_keys_and_derived_records(self):
+        report = self.translate(r"""
+use std::marker::PhantomData;
+pub struct Entry<T> { serial: u32, tag: PhantomData<fn() -> T> }
+impl<T> Copy for Entry<T> {}
+impl<T> Clone for Entry<T> { fn clone(&self) -> Self { panic!("copy only") } }
+impl<T> PartialEq for Entry<T> {
+    fn eq(&self, needle: &Self) -> bool {
+        if self.serial == 255 { panic!("late comparison"); }
+        self.serial % 7 == needle.serial % 7
+    }
+}
+pub struct Owner { data: Vec<u32> }
+#[derive(Copy, Clone, PartialEq)]
+pub struct Slot { key: Entry<Owner>, z: u32 }
+fn insert<T: PartialEq>(out: &mut Vec<T>, item: T) {
+    if !out.contains(&item) { out.push(item); }
+}
+fn key(serial: u32) -> Entry<Owner> { Entry { serial, tag: PhantomData } }
+pub fn lookup(v: &[Entry<Owner>], item: Entry<Owner>) -> bool { v.contains(&item) }
+pub fn probe(n: u8) -> u32 {
+    let k = key(n as u32);
+    let found = lookup(&[key(1), key(2), key(3)], k);
+    let mut slots = vec![Slot { key: key(4), z: 1 }, Slot { key: key(5), z: 2 }];
+    insert(&mut slots, Slot { key: k, z: (n % 3) as u32 });
+    let early = lookup(&[key(0),key(255)], key(7));
+    (found as u32) + 2 * (early as u32) + 4 * slots.len() as u32
+}
+""", "--verify", "--edges", "--count", "256")
+        self.assertEqual(report["verified_symbols"], ["probe"])
+        self.assertEqual(report["verified_samples"], 256)
+        instances = {f["name"] for f in report["instances"] if not f["todo"]}
+        self.assertTrue({"insert__Slot", "Entry_T__eq__Owner"} <= instances)
+        (self.port / "keys_test.blood").write_text("""namespace baport
+test "direct key equality and specialized insertion" {
+    let a = Entry<u16> { serial: 3, tag: () }
+    let b = Entry<u16> { serial: 10, tag: () }
+    assert Entry_T__eq<u16>(a, b)
+    let ids: Vec<Slot> = []
+    insert__Slot(mut ids, Slot { key: key(3), z: 8 })
+    insert__Slot(mut ids, Slot { key: key(10), z: 8 })
+    insert__Slot(mut ids, Slot { key: key(10), z: 9 })
+    assert ids.len() == 2 && ids[0].key.serial == 3 && ids[1].z == 9
+    assert !lookup([], key(255))
+}
+""")
+        native = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.port.parent / "keys-db"],
+            cwd=self.port, check=True, capture_output=True, text=True,
+            env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
+        )
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout + native.stderr)
+
     def test_manual_partial_eq_order_trap_matches_rust(self):
         report = self.translate(TRAP_SOURCE)
         functions = {item["rust"]: item for item in report["functions"]}

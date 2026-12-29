@@ -1151,8 +1151,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("{recv}{copy}.contains({needle})"));
         }
 
-        // Local types do not automatically implement Blood Eq. Compare
-        // derived, Copy values by their fields or variant, never by identity.
+        // A local Copy type can implement equality independently of Clone.
+        // Use the selected PartialEq instance for concrete element types
+        // without a Blood witness, including generic wrappers.
         let unsupported = "contains of a non-scalar element";
         if !self.program.types.is_copy(elem) {
             return Err(unsupported.into());
@@ -1162,9 +1163,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             .map(|name| self.unique_local(format!("baContains{name}{n}")));
         let equal = if let Some(witness) = self.slice_equality_witness(elem) {
             format!("{witness}.eq({item}, {needle})")
-        } else if !matches!(elem.kind(), ty::Adt(def, _) if def.did().is_local())
-            || !elem.is_structural_eq_shallow(self.tcx)
+        } else if !matches!(elem.kind(), ty::Adt(def, _) if def.did().is_local()) {
+            return Err(unsupported.into());
+        } else if !elem.has_non_region_param()
+            && elem.is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
+            && self.program.types.snapshot_cloneable_data(elem)
         {
+            self.typed_equality_test(&[receiver, value], elem, &item, &needle)?
+        } else if !elem.is_structural_eq_shallow(self.tcx) {
             return Err(unsupported.into());
         } else if let ty::Adt(def, _) = elem.kind()
             && def.is_enum() && def.all_fields().next().is_none()
@@ -2133,9 +2139,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 snapshot = args.get(param.index as usize).and_then(|arg| arg.as_type());
             }
-            // A proven Vec field projection remains a slice of its lender
-            // even after specialization. Arrays still take the generic path.
-            if (crate::types::mutable_view(self.tcx, output) || crate::types::mutable_unit(output))
+            // A type used both for the stored item and as a phantom key
+            // needs distinct Blood arguments. Re-prove the indexed loan
+            // with its concrete payload, just as for Vec field projections.
+            let keyed_item = matches!(output.kind(), ty::Ref(_, inner, hir::Mutability::Mut)
+                if matches!(inner.kind(), ty::Param(p) if marker_params.contains(&(p.index as usize))));
+            if !keyed_item
+                && (crate::types::mutable_view(self.tcx, output) || crate::types::mutable_unit(output))
                 && self.program.functions.get(&Key::original(target))
                     .and_then(|f| f.field_slice.as_ref())
                     .and_then(|view| view.element(&self.program.types, args))
@@ -14920,6 +14930,45 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
+    // A shared read through Index or a getter can compute the owner.
+    // Stabilize its plain data once before dispatching Clone in field
+    // order. Blood's storage snapshot does not invoke the Rust witnesses.
+    fn projected_clone(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        ty: Ty<'tcx>,
+    ) -> Result<Option<String>, String> {
+        if ty.has_non_region_param()
+            || self.program.types.is_partial_view(ty)
+            || !self.program.types.owned_snapshot_data(ty)
+            || !crate::program::builtin_reborrow(self.check.expr_adjustments(receiver))
+        {
+            return Ok(None);
+        }
+        let mut place = receiver;
+        while let E::Field(base, _) = place.kind {
+            if !crate::program::builtin_reborrow(self.check.expr_adjustments(base)) {
+                return Ok(None);
+            }
+            place = base;
+        }
+        match place.kind {
+            E::Index(base, ..) if self.local_field_place(base)
+                && crate::program::builtin_reborrow(self.check.expr_adjustments(base)) => {}
+            E::Call(..) | E::MethodCall(..)
+                if matches!(self.check.expr_ty(place).kind(), ty::Ref(_, _, hir::Mutability::Not)) => {}
+            _ => return Ok(None),
+        }
+        let source = self.expr(receiver)?;
+        let owned = self.unique_local("baCloneOwner".into());
+        let rendered = self.ty(ty)?;
+        let cloned = self.structural_witness_clone(owned.clone(), ty, 0)?;
+        Ok(Some(block(&[
+            format!("let {owned}: {rendered} = ({source}).clone()"),
+            cloned,
+        ])))
+    }
+
     // Clone a composed immutable container by reproducing the standard
     // structural implementation. Generic leaves go through the caller's
     // Clone witness; concrete inert leaves use Blood's structural clone.
@@ -15121,11 +15170,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("clone of a type with a handwritten Clone impl".into());
                 }
                 let key = self.call_key(instance.def_id(), instance.args)?;
-                let function = self
-                    .program
-                    .functions
-                    .get(&key)
-                    .ok_or("clone of a type with a handwritten Clone impl")?;
+                let Some(function) = self.program.functions.get(&key) else {
+                    if !key.is_original() && self.program.functions.contains_key(&Key::original(key.id)) {
+                        self.request = Some(key);
+                    }
+                    return Err("clone of a type with a handwritten Clone impl".into());
+                };
                 self.calls.push(crate::program::Call {
                     target: key,
                     handles_error: false,
@@ -16590,6 +16640,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && self.check.expr_ty(e) == ty
             {
                 if !self.update_place(receiver) {
+                    if self.closed_copy(params.type_at(0))
+                        && let Some(cloned) = self.projected_clone(receiver, ty)?
+                    {
+                        return Ok(cloned);
+                    }
                     return Err("clone of a temporary vector".into());
                 }
                 let source = self.expr(receiver)?;
@@ -16623,6 +16678,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || crate::types::is_std_iter_peekable(tcx, ty))
                     && !self.update_place(receiver)
                 {
+                    if self.structural_clone_struct(ty)
+                        && let Some(cloned) = self.projected_clone(receiver, ty)?
+                    {
+                        return Ok(cloned);
+                    }
                     return Err("structural Clone requires a stable receiver".into());
                 }
                 let source = self.expr(receiver)?;
@@ -17661,12 +17721,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         let vec_deque = is(rustc_span::Symbol::intern("VecDeque"));
         let deque = vec_deque || is(rustc_span::Symbol::intern("LinkedList"));
         let vector = is(sym::Vec) || deque;
-        if name == "push"
-            && is(sym::Vec)
-            && tcx.crate_name(id.krate).as_str() == "alloc"
-            && tcx.trait_of_assoc(id).is_none()
-            && let [item] = args
-        {
+        if self.inherent_vec_method(id, &["push"]) && let [item] = args {
+            if matches!(receiver.kind, E::Field(..))
+                && let ty::Adt(_, params) = self.check.expr_ty(receiver).kind()
+                && self.program.types.vec_element(self.check.expr_ty(receiver)) == Some(self.check.expr_ty(item))
+                && self.program.types.global_allocator(params)
+                && self.closed_copy(self.check.expr_ty(item))
+                && crate::program::builtin_reborrow(self.check.expr_adjustments(receiver))
+                && let Some((binding, field)) = self.projected_slot_field(receiver, args)?
+            {
+                let value = self.value(item)?;
+                return Ok(block(&[binding, format!("{field}.push({value})")]));
+            }
             if let Some(source) = self.branch_push_source(e) {
                 let mut setup = Vec::new();
                 let place = self.exclusive_place(receiver, &mut setup)?.ok_or("branch stack place")?;

@@ -32,6 +32,7 @@ mod dynamic_output;
 pub(crate) use dynamic_output::DynamicOutput;
 mod integer;
 mod indexed_read;
+mod indexed_slice;
 pub(crate) use indexed_read::IndexedRead;
 mod iter;
 mod loan_operation;
@@ -10200,6 +10201,18 @@ let {pair} = {value}[{at}].clone()
                 _ => break,
             }
         }
+        if matches!(base.kind, E::Index(..))
+            && op == "="
+            && self.closed_copy(self.check.expr_ty(place))
+            && let Some((binding, field)) = self.projected_slot_field(place, &[])?
+        {
+            let rhs = self.unique_local(format!("baAssigned{}", place.hir_id.local_id.as_u32()));
+            return Ok(Some(block(&[
+                format!("let {rhs}: {} = {}", self.ty(self.check.expr_ty(place))?, self.value(value)?),
+                binding,
+                format!("{field} = {rhs}"),
+            ])));
+        }
         let ty = self.check.expr_ty(place);
         if !matches!(base.kind, E::Call(..) | E::MethodCall(..))
             || ty.has_non_region_param()
@@ -12123,18 +12136,15 @@ let {pair} = {value}[{at}].clone()
         Some(*inner)
     }
 
-    // An overloaded `IndexMut` place can still be exact when the translated
-    // method returns Blood's one-element mutable view. Bind the view once,
-    // then write element zero: this preserves the write-through connection.
-    fn overloaded_index_assignment(
+    // Only a one-element slice can be forwarded or used to project fields.
+    // Direct assignment also supports the map's (key, value) storage and
+    // ordinary mutable unit views without a loan descriptor.
+    fn index_mut_view(
         &mut self,
-        place: &'tcx Expr<'tcx>,
-        value: &'tcx Expr<'tcx>,
-    ) -> Result<Option<String>, String> {
-        let mut cursor = place;
-        while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
-            cursor = inner;
-        }
+        cursor: &'tcx Expr<'tcx>,
+        require_indexed: bool,
+    ) -> Result<Option<(String, Option<crate::program::LoanProjectionKind>)>, String> {
+        use crate::program::LoanProjectionKind;
         let E::Index(base, index, _) = cursor.kind else {
             return Ok(None);
         };
@@ -12151,18 +12161,101 @@ let {pair} = {value}[{at}].clone()
             return Ok(None);
         }
         let key = self.call_key(target, types)?;
-        let map_value = self.program.functions.get(&key)
-            .and_then(|f| f.loan_projection.as_ref())
-            .filter(|loan| matches!(loan.kind, crate::program::LoanProjectionKind::MapValue(_)));
-        let binding = self.unique_local(format!("baIndexAssign{}", place.hir_id.local_id.as_u32()));
-        let (annotation, slot) = if let Some(loan) = map_value {
-            if !self.local_field_place(base)
-                || self.check.expr_ty_adjusted(base).peel_refs() != self.check.expr_ty(base).peel_refs()
-            {
-                return Err("computed map index owner".into());
+        let Some(function) = self.program.functions.get(&key) else {
+            // Retry once the concrete signature and its loan are available.
+            if !key.is_original() && self.program.functions.contains_key(&Key::original(key.id)) {
+                self.request = Some(key);
             }
-            self.loan_claimed = true;
-            (String::new(), loan.kind.slot(&binding))
+            return Err("missing IndexMut instance".into());
+        };
+        let loan = function.loan_projection.as_ref().filter(|loan| loan.input == 0);
+        if require_indexed
+            && !loan.is_some_and(|loan| matches!(loan.kind, LoanProjectionKind::Indexed(_)))
+        {
+            return Ok(None);
+        }
+        if let Some(loan) = loan {
+            if matches!(loan.kind, LoanProjectionKind::MapValue(_)) {
+                if !self.local_field_place(base)
+                    || self.check.expr_ty_adjusted(base).peel_refs() != self.check.expr_ty(base).peel_refs()
+                {
+                    return Err("computed map index owner".into());
+                }
+            } else if !matches!(loan.kind, LoanProjectionKind::Indexed(_))
+                || loan.payload != self.check.expr_ty(cursor)
+                || !self.local_field_place(base)
+                || !crate::program::builtin_reborrow(self.check.expr_adjustments(base))
+            {
+                return Err("unproven indexed assignment loan".into());
+            }
+        }
+        let kind = loan.map(|loan| loan.kind.clone());
+        let outer = std::mem::replace(&mut self.loan_claimed, kind.is_some());
+        let call = self.invoke_instantiated(key, &[base, index], None, Some(types), None, None);
+        self.loan_claimed = outer;
+        Ok(Some((call?, kind)))
+    }
+
+    fn projected_slot_field(
+        &mut self,
+        place: &'tcx Expr<'tcx>,
+        arguments: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<(String, String)>, String> {
+        let mut cursor = place;
+        while let E::Field(parent, _) = cursor.kind {
+            let receiver = self.check.expr_ty(parent);
+            if !crate::program::builtin_reborrow(self.check.expr_adjustments(parent))
+                || !matches!(receiver.peel_refs().kind(),
+                    ty::Adt(def, _) if def.is_struct() && def.did().is_local())
+                || (receiver.is_ref() && !matches!(parent.kind, E::Call(..) | E::MethodCall(..)))
+            {
+                return Ok(None);
+            }
+            cursor = parent;
+        }
+        if cursor.hir_id == place.hir_id {
+            return Ok(None);
+        }
+        let (name, view) = if let Some((view, _)) = self.index_mut_view(cursor, true)? {
+            (self.unique_local(format!("baSlot{}", cursor.hir_id.local_id.as_u32())), view)
+        } else if let Some((loan, _)) = self.loan_source(cursor)
+            && matches!(loan.kind, crate::program::LoanProjectionKind::Indexed(_))
+            && let Some((name, view, writeback, None)) = self.mutable_loan_receiver(cursor, arguments)?
+            && writeback.is_empty()
+        {
+            (name, view)
+        } else {
+            return Ok(None);
+        };
+        let mut setup = Vec::new();
+        self.loan_receivers.insert(cursor.hir_id, format!("{name}[0]"));
+        let field = self.exclusive_place(place, &mut setup);
+        self.loan_receivers.remove(&cursor.hir_id);
+        if !setup.is_empty() {
+            return Err("computed slot field".into());
+        }
+        Ok(Some((format!("let {name} = {view}"), field?.ok_or("slot field")?)))
+    }
+
+    // An overloaded `IndexMut` place can still be exact when the translated
+    // method returns Blood's one-element mutable view. Bind the view once,
+    // then write element zero: this preserves the write-through connection.
+    fn overloaded_index_assignment(
+        &mut self,
+        place: &'tcx Expr<'tcx>,
+        value: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let mut cursor = place;
+        while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
+            cursor = inner;
+        }
+        let Some((view, kind)) = self.index_mut_view(cursor, false)? else {
+            return Ok(None);
+        };
+        let binding = self.unique_local(format!("baIndexAssign{}", place.hir_id.local_id.as_u32()));
+        let (annotation, slot) = if let Some(kind @ crate::program::LoanProjectionKind::MapValue(_)) = kind
+        {
+            (String::new(), kind.slot(&binding))
         } else {
             let item = self.check.expr_ty(cursor);
             let element = self.ty(item.peel_refs())?;
@@ -12173,14 +12266,6 @@ let {pair} = {value}[{at}].clone()
             }
             (format!(": [{element}]"), format!("{binding}[0]"))
         };
-        let view = self.invoke_instantiated(
-            key,
-            &[base, index],
-            None,
-            Some(types),
-            None,
-            None,
-        )?;
         // Rust evaluates the RHS before the index expression. Infer the
         // pair view from the call, including under generic substitution.
         let first = self.unique_local(format!("baAssigned{}", place.hir_id.local_id.as_u32()));
@@ -12215,6 +12300,14 @@ let {pair} = {value}[{at}].clone()
         Ok(Some((code, ty)))
     }
 
+    fn mutable_parameter_root(&self, place: &'tcx Expr<'tcx>) -> bool {
+        let Some(root) = self.place_root(place) else { return false };
+        self.tcx.hir_body_owned_by(self.id.expect_local()).params.iter().any(|param| {
+            matches!(param.pat.kind, PatKind::Binding(_, local, _, None) if local == root)
+                && matches!(self.check.pat_ty(param.pat).kind(), ty::Ref(_, _, hir::Mutability::Mut))
+        })
+    }
+
     // A mutable reference to one contiguous element leaves the function as a
     // one-element mutable slice. Blood then keeps the exact write-through
     // connection without needing a general mutable scalar reference type.
@@ -12227,12 +12320,31 @@ let {pair} = {value}[{at}].clone()
         while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
             cursor = inner;
         }
+        if let E::MethodCall(_, owner, _, _) = cursor.kind
+            && self.mutable_unit_source(cursor) == Some(output.peel_refs())
+            && self.fixed_local(owner)
+            && crate::program::builtin_reborrow(self.check.expr_adjustments(owner))
+            && self.mutable_parameter_root(owner)
+        {
+            return self.expr(cursor).map(Some);
+        }
         let E::AddrOf(_, hir::Mutability::Mut, place) = cursor.kind else {
             return Err("mutable unit view source".into());
         };
         let E::Index(base, index, _) = place.kind else {
             return Err("mutable unit view place".into());
         };
+        // A parametric or scalar IndexMut output already uses the same
+        // mutable unit view ABI. Root the reborrow in a mutable parameter
+        // and forward the selected implementation, including its effects.
+        if self.check.expr_ty(place) == output.peel_refs()
+            && self.local_field_place(base)
+            && crate::program::builtin_reborrow(self.check.expr_adjustments(base))
+            && self.mutable_parameter_root(base)
+            && let Some((view, None)) = self.index_mut_view(place, false)?
+        {
+            return Ok(Some(view));
+        }
         let base_ty = self.check.expr_ty(base).peel_refs();
         // Blood can hand out a mutable view of vector/slice storage. Array
         // storage works only while the element remains generic: a concrete
@@ -12321,6 +12433,13 @@ let {pair} = {value}[{at}].clone()
                 Ok(format!(".Some({})", self.indexed_loan_return(arg, root)?))
             }
             E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place)
+                if let E::Index(base, ..) = place.kind
+                    && self.place_root(base) == Some(root)
+                    && let Some((view, _)) = self.index_mut_view(place, true)? =>
+            {
+                Ok(view)
+            }
+            E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place)
                 if let E::Index(base, index, _) = place.kind
                     && self.check.expr_ty(index).is_usize() =>
             {
@@ -12383,6 +12502,27 @@ let {pair} = {value}[{at}].clone()
                     && self.tcx.is_lang_item(option.did(), crate::LangItem::Option) =>
             {
                 self.unwrap_indexed_loan(source, fallback, root)
+            }
+            E::MethodCall(_, owner, _, _)
+                if self.place_root(owner) == Some(root)
+                    && self.fixed_local(owner)
+                    && crate::program::builtin_reborrow(self.check.expr_adjustments(owner))
+                    && matches!(self.check.expr_ty(expr).kind(), ty::Ref(_, _, hir::Mutability::Mut)) =>
+            {
+                // Invoking first requests any missing specialization. Only
+                // propagate the slice after checking its concrete source.
+                let claim = std::mem::replace(&mut self.loan_claimed, true);
+                let result = self.expr(expr);
+                self.loan_claimed = claim;
+                let value = result?;
+                let (loan, _) = self.loan_source(expr).ok_or("indexed loan callee")?;
+                if loan.input != 0
+                    || !matches!(loan.kind, crate::program::LoanProjectionKind::Indexed(_))
+                    || loan.payload != self.check.expr_ty(expr).peel_refs()
+                {
+                    return Err("indexed loan source".into());
+                }
+                Ok(value)
             }
             _ => Err("mutable loan projection".into()),
         }
@@ -12515,6 +12655,9 @@ let {pair} = {value}[{at}].clone()
             return Ok(result);
         }
         if let Some(result) = self.mutable_unit_return(expr)? {
+            return Ok(result);
+        }
+        if let Some(result) = self.indexed_slice_return(expr)? {
             return Ok(result);
         }
         if self.program.functions[&self.key].snapshot_borrows {
