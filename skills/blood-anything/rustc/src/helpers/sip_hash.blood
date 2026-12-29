@@ -1,7 +1,7 @@
 // Bit-exact SipHash-1-3 as used by Rust std DefaultHasher with keys (0,0).
 // Reference: core/src/hash/sip.rs of the pinned toolchain.
 
-struct BaSip {
+priv struct BaSip {
     v0: u64,
     v1: u64,
     v2: u64,
@@ -11,7 +11,7 @@ struct BaSip {
     ntail: u64,
 }
 
-fn baSipNew() -> BaSip {
+priv fn baSipNew() -> BaSip {
     BaSip {
         v0: 0x736f6d6570736575u64,
         v1: 0x646f72616e646f6du64,
@@ -23,7 +23,7 @@ fn baSipNew() -> BaSip {
     }
 }
 
-fn baSipCompress(mut h: BaSip) {
+priv fn baSipCompress(mut h: BaSip) {
     h.v0 = h.v0.wrapping_add(h.v1)
     h.v2 = h.v2.wrapping_add(h.v3)
     h.v1 = h.v1.rotate_left(13u64) ^ h.v0
@@ -36,7 +36,7 @@ fn baSipCompress(mut h: BaSip) {
     h.v2 = h.v2.rotate_left(32u64)
 }
 
-fn baSipLoadLe(bytes: [u8], start: u64, len: u64) -> u64 {
+priv fn baSipLoadLe(bytes: [u8], start: u64, len: u64) -> u64 {
     let out: u64 = 0u64
     let i: u64 = 0u64
     while i < len {
@@ -47,7 +47,7 @@ fn baSipLoadLe(bytes: [u8], start: u64, len: u64) -> u64 {
     out
 }
 
-fn baSipWrite(mut h: BaSip, msg: [u8]) {
+priv fn baSipWrite(mut h: BaSip, msg: [u8]) {
     let length: u64 = msg.len()
     h.len = h.len.wrapping_add(length)
     let needed: u64 = 0u64
@@ -79,7 +79,7 @@ fn baSipWrite(mut h: BaSip, msg: [u8]) {
     h.ntail = left
 }
 
-fn baSipFinish(h: BaSip) -> u64 {
+priv fn baSipFinish(h: BaSip) -> u64 {
     let v0 = h.v0
     let v1 = h.v1
     let v2 = h.v2
@@ -96,7 +96,7 @@ fn baSipFinish(h: BaSip) -> u64 {
     st.v0 ^ st.v1 ^ st.v2 ^ st.v3
 }
 
-fn baSipWriteU32(mut h: BaSip, x: u32) {
+priv fn baSipWriteU32(mut h: BaSip, x: u32) {
     // Rust's default write_u32 writes the native-endian bytes; this machine
     // is little-endian so the low byte comes first.
     baSipWrite(mut h, [
@@ -107,7 +107,7 @@ fn baSipWriteU32(mut h: BaSip, x: u32) {
     ])
 }
 
-fn baSipWriteU64(mut h: BaSip, x: u64) {
+priv fn baSipWriteU64(mut h: BaSip, x: u64) {
     // Native-endian byte write on this little-endian target, matching the
     // default Hasher::write_u64 of the pinned Rust core.
     baSipWrite(mut h, [
@@ -122,6 +122,6 @@ fn baSipWriteU64(mut h: BaSip, x: u64) {
     ])
 }
 
-fn baSipWriteU8(mut h: BaSip, x: u8) {
+priv fn baSipWriteU8(mut h: BaSip, x: u8) {
     baSipWrite(mut h, [x])
 }

@@ -6740,14 +6740,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .tcx
                 .impl_of_assoc(callee)
                 .is_some_and(|imp| {
-                    self.tcx
-                        .type_of(imp)
-                        .skip_binder()
-                        .ty_adt_def()
-                        .is_some_and(|adt| {
-                            self.tcx.crate_name(adt.did().krate).as_str() == "std"
-                                && self.tcx.item_name(adt.did()).as_str() == "DefaultHasher"
-                        })
+                    // Only the inherent constructor: a trait impl can define
+                    // its own `new` on the type with arbitrary semantics.
+                    self.tcx.trait_of_assoc(callee).is_none()
+                        && self
+                            .tcx
+                            .type_of(imp)
+                            .skip_binder()
+                            .ty_adt_def()
+                            .is_some_and(|adt| {
+                                self.tcx.crate_name(adt.did().krate).as_str() == "std"
+                                    && self.tcx.item_name(adt.did()).as_str() == "DefaultHasher"
+                            })
                 })
         {
             self.helper("baSipNew");
@@ -18680,21 +18684,37 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             let receiver_ty = self.check.expr_ty_adjusted(receiver).peel_refs();
             let scalar = match receiver_ty.kind() {
-                ty::Uint(ty::UintTy::U8) | ty::Int(ty::IntTy::I8) => "u8",
-                ty::Uint(ty::UintTy::U32) | ty::Int(ty::IntTy::I32) => "u32",
-                ty::Uint(ty::UintTy::U64) | ty::Int(ty::IntTy::I64) => "u64",
+                ty::Uint(ty::UintTy::U8) => "u8",
+                ty::Int(ty::IntTy::I8) => "i8",
+                ty::Uint(ty::UintTy::U32) => "u32",
+                ty::Int(ty::IntTy::I32) => "i32",
+                ty::Uint(ty::UintTy::U64) => "u64",
+                ty::Int(ty::IntTy::I64) => "i64",
                 ty::Bool => "bool",
                 _ => return Err("hash receiver type".into()),
             };
-            let _ = scalar;
-            self.helper("baSipWrite");
+            // Rust evaluates the receiver before the argument expressions.
+            // The witness call inlines both, so the receiver is materialized
+            // ahead of the hasher-place setup: a receiver reading state that
+            // the place evaluation writes must observe the earlier value.
             let item = self.expr(receiver)?;
-            let mut setup = Vec::new();
+            let serial = receiver.hir_id.local_id.as_u32();
+            let item_local = self.unique_local(format!("baHashItem{serial}"));
+            let mut setup = vec![format!("let {item_local} = {item}")];
             let Some(place) = self.exclusive_place(&args[0], &mut setup)? else {
                 return Err("hash hasher place".into());
             };
+            // Same-width signed and unsigned writes share the native byte
+            // pattern through the bitwise widening conversion; emission is
+            // driven by the typed set of dispatched concrete receivers.
+            self.program
+                .types
+                .hash_scalar_impls
+                .borrow_mut()
+                .insert(scalar.to_string());
+            self.helper("baSipWrite");
             setup.push(format!(
-                "BaTrait_std_hash_Hash.hash_std__hash__DefaultHasher({item}, mut {place})"
+                "BaTrait_std_hash_Hash.hash_std__hash__DefaultHasher({item_local}, mut {place})"
             ));
             return Ok(block(&setup));
         }
