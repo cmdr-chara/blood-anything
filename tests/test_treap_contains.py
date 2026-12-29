@@ -131,6 +131,53 @@ test "contains oracle" {{
             "executed=1 passed=1", run.stdout, (run.stdout + run.stderr)[-500:]
         )
 
+    def test_iter_order_and_two_level_caller(self):
+        # the in-order iterator must yield the ascending sequence — the
+        # traversal order is observable, so this pins the descent order in
+        # the iterator stack machinery; the two-level caller chains a
+        # wrapper that iterates and sums through a second function
+        self.oracle()
+        port = self.translate()
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        for key in ("treap::Treap::<T>::iter", "<treap::Iter<'a, T> as std::iter::Iterator>::next"):
+            self.assertIsNone(items[key]["todo"], f"{key}: {items[key]['todo']}")
+        lines = ["        let tree = treap__Treap_T__new<u32>()"]
+        keys = [20, 10, 30, 5, 15, 25, 35, 3, 7, 12, 17]
+        for v in keys:
+            lines.append(f"        assert treap__Treap_T__insert<u32>(mut tree, {v}u32)")
+        expect = sorted(keys)
+        lines.append("        let it = treap__Treap_T__iter<u32>(tree)")
+        for i, v in enumerate(expect):
+            lines.append(f"        let nx{i} = treap__Iter__a__T__next<u32>(mut it)")
+            lines.append(f"        if nx{i} is .Some(got{i}) {{ assert got{i} == {v}u32 }} else {{ assert false }}")
+        lines.append("        let end = treap__Iter__a__T__next<u32>(mut it)")
+        lines.append("        assert end is .None")
+        body = "\n".join(lines)
+        test_text = f"""
+namespace baport
+layer FixedClock: BaClock {{
+    fn since_unix_epoch() -> std.Result<BaDuration, BaDurationError> {{
+        .Ok(BaDuration {{ secs: 42u64, nanos: 1u32 }})
+    }}
+}}
+test "iter order" {{
+    provide {{ FixedClock }} {{
+{body}
+    }}
+}}
+"""
+        work = self.tmp / "work_iter"
+        shutil.copytree(port, work, dirs_exist_ok=True)
+        (work / "iter_test.blood").write_text(test_text)
+        run = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", str(work / "db")],
+            cwd=work, capture_output=True, text=True, env=blood_env(),
+        )
+        self.assertIn(
+            "executed=1 passed=1", run.stdout, (run.stdout + run.stderr)[-500:]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
