@@ -7,7 +7,7 @@ mod enums;
 mod payload;
 mod optional_rc;
 mod rc_cell;
-pub(crate) use rc_cell::snapshot_literal;
+pub(crate) use rc_cell::{snapshot_field, snapshot_literal};
 mod rc_collection;
 mod rc_loan;
 pub(crate) use rc_loan::RcLoan;

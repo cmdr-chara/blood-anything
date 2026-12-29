@@ -14423,6 +14423,11 @@ let {pair} = {value}[{at}].clone()
                 Ok(block(&lines))
             }
             E::Field(x, field) => {
+                if matches!(x.kind, E::MethodCall(_, _, [], _))
+                    && let Some(read) = self.thread_owner_field(e, x)?
+                {
+                    return Ok(read);
+                }
                 let node = self.check.expr_ty_adjusted(x).peel_refs();
                 if let Some(tree) = self.program.types.binary_edge(node, field.name) {
                     let item = self.tree_item(node)?;
