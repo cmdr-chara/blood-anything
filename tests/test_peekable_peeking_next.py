@@ -315,7 +315,7 @@ test "affine vec items stay conservative" {
             report = json.loads((port / "translation.json").read_text())
             items = {item["rust"]: item for item in report["functions"]}
             self.assertIsNone(items["<std::iter::Peekable<I> as peeking_take_while::PeekingNext>::peeking_next"]["todo"])
-            self.assertIsNotNone(items["<multipeek_impl::MultiPeek<I> as peeking_take_while::PeekingNext>::peeking_next"]["todo"])
+            self.assertIsNone(items["<multipeek_impl::MultiPeek<I> as peeking_take_while::PeekingNext>::peeking_next"]["todo"])
 
             test = port / "itertools_peeking_next_test.blood"
             test.write_text(

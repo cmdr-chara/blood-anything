@@ -1,8 +1,41 @@
 use super::{Code, Lower, block, literal_condition, with_setup};
 use crate::program::{local_path_binding, strip_trivial_hir};
+use hir::intravisit::{self, Visitor};
 use hir::{BinOpKind, Expr, ExprKind as E, PatKind, StmtKind};
 use rustc_ast::LitKind;
 use rustc_middle::ty::{self, Ty};
+use rustc_span::def_id::DefId;
+
+// The width computation can operate on a logical count exactly when the
+// constructor never observes the backing elements. Keep all length checks.
+struct ChunkLengths<'tcx> {
+    tcx: ty::TyCtxt<'tcx>,
+    check: &'tcx ty::TypeckResults<'tcx>,
+    root: hir::HirId,
+    receiver: hir::HirId,
+    reads: Vec<hir::HirId>,
+    invalid: bool,
+}
+
+impl<'tcx> Visitor<'tcx> for ChunkLengths<'tcx> {
+    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        if e.hir_id == self.receiver {
+            return;
+        }
+        if let E::MethodCall(_, input, [], _) = e.kind
+            && local_path_binding(self.check, input) == Some(self.root)
+            && self.check.type_dependent_def_id(e.hir_id)
+                .is_some_and(|id| crate::program::inherent_slice_method(self.tcx, id, &["len"]))
+        {
+            self.reads.push(e.hir_id);
+            return;
+        }
+        if matches!(e.kind, E::Closure(..)) || local_path_binding(self.check, e) == Some(self.root) {
+            self.invalid = true;
+        }
+        intravisit::walk_expr(self, e);
+    }
+}
 
 fn shared_ref_to<'tcx>(part: Ty<'tcx>, target: Ty<'tcx>) -> bool {
     matches!(part.kind(), ty::Ref(_, inner, hir::Mutability::Not) if *inner == target)
@@ -25,7 +58,277 @@ fn cursor_binding(body: &hir::Body<'_>) -> Option<hir::HirId> {
     }
 }
 
+// A field taken away from the wrapper would lose its separate slice.
+// Accept only the cursor operations which consume both parts together.
+struct ChunkUses<'a, 'b, 'tcx> {
+    lower: &'a Lower<'b, 'tcx>,
+    unsupported: bool,
+}
+
+impl<'tcx> Visitor<'tcx> for ChunkUses<'_, '_, 'tcx> {
+    fn visit_pat(&mut self, pat: &'tcx hir::Pat<'tcx>) {
+        if matches!(pat.kind, PatKind::Struct(..) | PatKind::TupleStruct(..))
+            && self.lower.chunk_wrapper(self.lower.check.pat_ty(pat))
+        {
+            self.unsupported = true;
+        }
+        intravisit::walk_pat(self, pat);
+    }
+
+    fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+        let lower = self.lower;
+        if let E::MethodCall(_, receiver, [], _) = expr.kind
+            && let Some(base) = lower.chunk_base(receiver)
+            && local_path_binding(&lower.check, base).is_some()
+            && let Some(method) = lower.check.type_dependent_def_id(expr.hir_id)
+            && let Some(owner) = lower.tcx.trait_of_assoc(method)
+            && lower.cursor_trait_method(owner, lower.tcx.item_name(method).as_str())
+            && lower.check.node_args(expr.hir_id).type_at(0) == lower.check.expr_ty(receiver)
+        {
+            return;
+        }
+        match expr.kind {
+            E::Closure(closure) => self.visit_body(lower.tcx.hir_body(closure.body)),
+            E::Field(base, _) if lower.chunk_wrapper(lower.check.expr_ty_adjusted(base)) => {
+                self.unsupported = true;
+            }
+            E::Struct(_, _, hir::StructTailExpr::Base(_))
+                if lower.chunk_wrapper(lower.check.expr_ty(expr)) => self.unsupported = true,
+            _ => {}
+        }
+        intravisit::walk_expr(self, expr);
+    }
+}
+
 impl<'a, 'tcx> Lower<'a, 'tcx> {
+    pub(super) fn mapped_item_view(&mut self, proof: crate::program::MappedItem<'tcx>) -> Code {
+        use crate::program::MappedLoan;
+        let (cursor, reverse) = match proof.loan {
+            MappedLoan::Item { cursor, reverse } => (cursor, reverse),
+            MappedLoan::Slice { source, iterator } => {
+                return self.mapped_chunk_view(proof, source, iterator);
+            }
+        };
+        let mut lines = Vec::new();
+        let place = self.exclusive_place(cursor, &mut lines)?.ok_or("mutable slice cursor")?;
+        let output = &self.program.functions[&self.key].output;
+        let at = self.unique_local("baItemIndex".into());
+        let mut fields = Vec::new();
+        for (index, field) in proof.fields.iter().enumerate() {
+            if index == proof.item {
+                fields.push(format!("{place}.0[{at}..({at} + 1)]"));
+            } else {
+                fields.push(self.expr(field)?);
+            }
+        }
+        let (position, advance) = if reverse {
+            (format!("{place}.1.1 - 1"), format!("{place}.1.1 -= 1"))
+        } else {
+            (format!("{place}.1.0"), format!("{place}.1.0 += 1"))
+        };
+        let step = block(&[
+            format!("let {at} = {position}"),
+            advance,
+            format!("{output}.Some(({}))", fields.join(", ")),
+        ]);
+        lines.push(format!("if {place}.1.0 >= {place}.1.1 {{ {output}.None }} else {step}"));
+        Ok(block(&lines))
+    }
+
+    fn mapped_chunk_view(
+        &mut self,
+        proof: crate::program::MappedItem<'tcx>,
+        source: &'tcx Expr<'tcx>,
+        iterator: hir::HirId,
+    ) -> Code {
+        // Let normal dispatch choose the concrete implementation, then
+        // require its returned slice to be borrowed from this receiver.
+        let before = self.calls.len();
+        let call = self.expr(source)?;
+        let [edge] = &self.calls[before..] else { return Err("unproven chunk producer".into()) };
+        let function = &self.program.functions[&edge.target];
+        if !function.mutable_view_output || function.shared_view_input != Some(0)
+            || edge.origins.as_slice() != [Some(proof.input)]
+        {
+            return Err("unproven chunk origin".into());
+        }
+        let chunk = self.unique_local("baChunk".into());
+        let mut tuple = Vec::new();
+        for (index, expr) in proof.fields.iter().enumerate() {
+            if index != proof.item {
+                tuple.push(self.expr(expr)?);
+                continue;
+            }
+            let E::Struct(_, fields, _) = expr.kind else { return Err("missing cursor record".into()) };
+            let mut entries = Vec::new();
+            for field in fields {
+                let value = if field.expr.hir_id == iterator {
+                    format!("({chunk}[..], (0u64, {chunk}.len()))")
+                } else {
+                    self.expr(field.expr)?
+                };
+                entries.push(format!("{}: {value}", super::ident(field.ident)));
+            }
+            let record = self.constructor_name(expr)?;
+            tuple.push(format!("{record} {{ {} }}", entries.join(", ")));
+        }
+        let output = &self.program.functions[&self.key].output;
+        Ok(format!(
+            "match {call} {{ .Some({chunk}) => {output}.Some(({})), .None => {output}.None }}",
+            tuple.join(", ")
+        ))
+    }
+
+    fn chunk_wrapper(&self, ty: Ty<'tcx>) -> bool {
+        ty.peel_refs().ty_adt_def().is_some_and(|def| self.program.types.chunk_wrapper(def.did()))
+    }
+
+    fn chunk_base(&self, receiver: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+        let E::Field(base, _) = receiver.kind else { return None };
+        self.chunk_wrapper(self.check.expr_ty(base)).then_some(base)
+    }
+
+    pub(crate) fn check_chunk_views(&self, body: &'tcx hir::Body<'tcx>) -> Result<(), String> {
+        if !self.program.types.mutable_chunk_sources.is_empty() {
+            let mut scan = ChunkUses { lower: self, unsupported: false };
+            scan.visit_body(body);
+            if scan.unsupported {
+                return Err("detached mutable chunk field".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn snapshot_holder_value(
+        &mut self,
+        cursor: hir::HirId,
+        fields: &'tcx [hir::ExprField<'tcx>],
+        ty: Ty<'tcx>,
+    ) -> Code {
+        let def = ty.ty_adt_def().ok_or("missing owned cursor record")?;
+        let name = format!("BaOwned_{}", self.program.types.name(def.did())?);
+        let mut declarations = Vec::new();
+        let mut entries = Vec::new();
+        for field in fields {
+            let label = crate::types::ident(field.ident);
+            let field_ty = if field.expr.hir_id == cursor {
+                "BaOwnedChunks<T>".to_string()
+            } else {
+                self.ty(self.check.expr_ty_adjusted(field.expr))?
+            };
+            declarations.push(format!("{label}: {field_ty}"));
+            entries.push(format!("{label}: {}", self.expr(field.expr)?));
+        }
+        self.program.types.witness_declarations.borrow_mut().insert(name.clone(),
+            format!("pub struct {name}<T> {{ {} }}", declarations.join(", ")));
+        let output = &self.program.functions[&self.key].output;
+        Ok(format!("{output} {{ {} }}", entries.join(", ")))
+    }
+
+    fn projected_chunk_width(&self, factory: DefId) -> Code {
+        use crate::program::{Function, Key};
+        let key = Key::original(factory);
+        let f = self.program.functions.get(&key).ok_or("missing chunk constructor")?;
+        let source = &self.program.types.mutable_chunk_sources[&factory];
+        let body = self.tcx.hir_body_owned_by(factory.expect_local());
+        if body.params.len() != f.params.len() || self.tcx.fn_sig(factory).skip_binder().safety().is_unsafe() {
+            return Err("unsupported chunk constructor".into());
+        }
+        let E::Block(block, _) = body.value.kind else { return Err("chunk constructor block".into()) };
+        let tail = block.expr.ok_or("chunk constructor result")?;
+        let E::Struct(_, [field], _) = tail.kind else { return Err("chunk constructor record".into()) };
+        let E::MethodCall(_, receiver, [width], _) = field.expr.kind else {
+            return Err("chunk constructor width".into());
+        };
+        let check = self.tcx.typeck_body(body.id());
+        let root = local_path_binding(check, receiver).ok_or("chunk constructor slice")?;
+        let mut scan = ChunkLengths {
+            tcx: self.tcx, check, root, receiver: receiver.hir_id, reads: Vec::new(), invalid: false,
+        };
+        scan.visit_body(body);
+        if scan.invalid {
+            return Err("chunk constructor observes projected elements".into());
+        }
+        let mut params = f.params.clone();
+        params[source.input].1 = "u64".into();
+        let mut nested = Lower::new(self.program, key);
+        for site in scan.reads {
+            nested.expr_substitutions.insert(site, params[source.input].0.clone());
+        }
+        let value = nested.expr(width)?;
+        nested.expr_substitutions.insert(source.constructor, value);
+        let result = nested.expr(body.value)?;
+        if nested.blocked.is_some() || nested.request.is_some() || !nested.operations.is_empty()
+            || !nested.calls.is_empty() || !nested.method_witnesses.is_empty()
+        {
+            return Err("unsupported chunk metadata dependencies".into());
+        }
+        let helper = Function {
+            name: format!("baChunkWidth_{}", f.name),
+            params,
+            output: "u64".into(),
+            ..Function::default()
+        };
+        let code = helper.code(&nested.wrap_prologue(result), false, true, None, false);
+        self.program.types.witness_declarations.borrow_mut().insert(helper.name.clone(), code);
+        Ok(helper.name)
+    }
+
+    pub(super) fn projected_chunk_value(
+        &mut self,
+        factory: DefId,
+        lender: DefId,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        let function = &self.program.functions[&self.key];
+        let view = function.field_slice.as_ref().ok_or("missing projected chunks")?;
+        let input = self.program.types.mutable_chunk_sources[&factory].input;
+        let helper = self.projected_chunk_width(factory)?;
+        let mut lines = Vec::new();
+        let mut params = Vec::new();
+        let data = self.unique_local("baProjectedData".into());
+        for (i, arg) in args.iter().enumerate() {
+            if i == input {
+                let slice = self.projected_slice_value(lender, view.args)?;
+                lines.push(format!("let {data} = {slice}"));
+                params.push(format!("{data}.len"));
+            } else {
+                let name = self.unique_local(format!("baChunkArg{i}"));
+                let ty = self.ty(self.check.expr_ty_adjusted(arg))?;
+                lines.push(format!("let {name}: {ty} = {}", self.value(arg)?));
+                params.push(name);
+            }
+        }
+        let size = self.unique_local("baChunkSize".into());
+        lines.push(format!("let {size}: u64 = {helper}({})", params.join(", ")));
+        lines.push(format!("assert {size} != 0"));
+        lines.push(format!("{} {{ data: {data}, width: {size}, front: 0, back: 0 }}", function.output));
+        self.program.types.witness_declarations.borrow_mut().insert("BaProjectedChunks".into(),
+            "pub struct BaProjectedChunks<T, P> { data: BaSliceProjection<T, P>, width: u64, front: u64, back: u64 }".into());
+        Ok(block(&lines))
+    }
+
+    pub(super) fn live_chunk_constructor(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        field: &'tcx hir::ExprField<'tcx>,
+    ) -> Code {
+        let E::MethodCall(_, receiver, [width], _) = field.expr.kind else {
+            return Err("mutable chunk initializer".into());
+        };
+        let size = self.unique_local("baChunkSize".into());
+        let data = self.expr(receiver)?;
+        let cursor = self.ty(self.check.expr_ty(field.expr))?;
+        let wrapper = self.constructor_name(e)?;
+        let name = crate::types::ident(field.ident);
+        let slice = self.ty(self.check.expr_ty(receiver))?;
+        Ok(block(&[
+            format!("let {size}: u64 = {}", self.expr(width)?),
+            format!("assert {size} != 0"),
+            format!("{wrapper} {{ {name}: {cursor} {{ data: [], width: {size}, front: 0 }}, baChunkView: Option<{slice}>.Some({data}[..]) }}"),
+        ]))
+    }
+
     // `Peekable` over an owned Vec cursor uses the same remaining-vector
     // representation. The standard constructor is the identity in that
     // representation; `peek` snapshots the first remaining element without
@@ -415,6 +718,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let cursor_ty = self.check.expr_ty(e);
         let receiver_ty = self.check.expr_ty(receiver).peel_refs();
         if name == "into_iter"
+            && let ty::Array(element, _) = *self.check.expr_ty(receiver).kind()
+            && self.check.expr_adjustments(receiver).is_empty()
+            && element.is_primitive()
+            && self.program.types.contiguous_into_iter_item(cursor_ty) == Some(element)
+        {
+            // The standard owned array iterator starts with all N slots
+            // initialized. Snapshot the receiver once, including for N = 0.
+            let data = self.unique_local(format!("baArrayData{}", e.hir_id.local_id.as_u32()));
+            let array_ty = self.ty(receiver_ty)?;
+            let source = self.expr(receiver)?;
+            return Ok(Some(block(&[
+                format!("let {data}: {array_ty} = {source}"),
+                format!("({data}[..]).to_vec()"),
+            ])));
+        }
+        if name == "into_iter"
             && let Some(element) = self.program.types.tree_set_parts(receiver_ty)
             && self
                 .program
@@ -432,6 +751,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let Some((key, value)) = self.program.types.tree_map_parts(receiver_ty) else {
             return Ok(None);
         };
+        if self.program.types.shared_table_cursor(cursor_ty) {
+            // Creating a new snapshot reads both sides even for keys/values.
+            // The cursor's own Copy subset only covers reads after creation.
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            for part in [key, value] {
+                if matches!(part.kind(), ty::Param(_))
+                    && !self.tcx.type_is_copy_modulo_regions(env, part)
+                {
+                    return Err("ordered cursor snapshot element".into());
+                }
+            }
+        }
         let shape_ok = match name {
             "iter" => pair_shape(item)
                 .is_some_and(|(k, v)| shared_ref_to(k, key) && shared_ref_to(v, value)),
@@ -502,6 +833,24 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // Cursor movement consumes the remaining sequence in place. This preserves
     // fused ordered iteration exactly and never fabricates a reference into
     // the original map.
+    fn cursor_trait_method(&self, owner: hir::def_id::DefId, name: &str) -> bool {
+        match name {
+            "next" | "size_hint" => self.tcx.is_lang_item(owner, crate::LangItem::Iterator),
+            "next_back" => self.tcx.crate_name(owner.krate).as_str() == "core"
+                && self.tcx.item_name(owner).as_str() == "DoubleEndedIterator",
+            "len" => self.exact_size_trait(owner),
+            _ => false,
+        }
+    }
+
+    fn chunk_data_len(&self, place: &str, wrapper: Option<&str>) -> String {
+        let owned = format!("{place}.data.len()");
+        match wrapper {
+            Some(base) => format!("(match {base}.baChunkView {{ .Some(s) => s.len(), .None => {owned} }})"),
+            None => owned,
+        }
+    }
+
     pub(super) fn sequence_cursor_method(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -514,12 +863,32 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Ok(None);
         }
         let cursor_ty = self.check.expr_ty(receiver).peel_refs();
-        // IntoIter stores only the unconsumed elements. Its inherent as_slice
+        let text_drain = self.program.types.string_drain(cursor_ty)
+            && matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, _, hir::Mutability::Mut))
+            && self.expr_local(receiver).is_some();
+        if text_drain
+            && name == "as_str"
+            && self.tcx.trait_of_assoc(id).is_none()
+            && shared_ref_to(self.check.expr_ty(e), self.tcx.types.str_)
+        {
+            let cursor = self.direct_value(receiver)?;
+            return Ok(Some(format!("({cursor}.0[{cursor}.1..])")));
+        }
+        let contiguous = self.program.types.contiguous_into_iter_item(cursor_ty).or_else(|| {
+            if matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                && self.expr_local(receiver).is_some()
+            {
+                self.program.types.vec_drain_item(cursor_ty)
+            } else {
+                None
+            }
+        });
+        // The cursor stores only the unconsumed elements. Its inherent as_slice
         // borrows exactly that range, even after alternating next/next_back.
         if name == "as_slice"
-            && let Some(item) = self.program.types.vec_into_iter_item(cursor_ty)
+            && let Some(item) = contiguous
             && self.tcx.trait_of_assoc(id).is_none()
-            && self.tcx.crate_name(id.krate).as_str() == "alloc"
+            && cursor_ty.ty_adt_def().is_some_and(|def| def.did().krate == id.krate)
             && shared_ref_to(self.check.expr_ty(e), Ty::new_slice(self.tcx, item))
             && self.expr_local(receiver).is_some()
         {
@@ -531,20 +900,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let Some(owner) = self.tcx.trait_of_assoc(id) else {
             return Ok(None);
         };
-        let iterator = self
-            .tcx
-            .lang_items()
-            .get(crate::LangItem::Iterator)
-            .is_some_and(|iterator| owner == iterator);
-        let double_ended = self.tcx.crate_name(owner.krate).as_str() == "core"
-            && self.tcx.item_name(owner).as_str() == "DoubleEndedIterator";
-        let expected = match name {
-            "next" | "size_hint" => iterator,
-            "next_back" => double_ended,
-            "len" => self.exact_size_trait(owner),
-            _ => false,
-        };
-        if !expected {
+        if !self.cursor_trait_method(owner, name) {
             return Ok(None);
         }
         if name == "next"
@@ -554,7 +910,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             && !self.chars_snapshots.contains(&key)
         {
             let indexed = crate::types::is_char_indices(self.tcx, def.did());
-            if indexed || Some(def.did()) == crate::types::str_chars_def(self.tcx) {
+            if indexed || text_drain || Some(def.did()) == crate::types::str_chars_def(self.tcx) {
                 let place = self.direct_value(receiver)?;
                 let chars = if indexed { format!("{place}.iter") } else { place.clone() };
                 let offset = self.unique_local(format!("baCharOffset{}", e.hir_id.local_id.as_u32()));
@@ -577,10 +933,70 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 return Ok(Some(block(&lines)));
             }
         }
-        // The remaining whole chunks occupy v[front..back]. The incomplete
-        // tail stays in rem even when the cursor is exhausted.
+        if matches!(name, "len" | "size_hint")
+            && self.program.types.mutable_slice_iter_element(cursor_ty).is_some()
+            && self.check.node_args(e.hir_id).type_at(0) == cursor_ty
+        {
+            let bounds = self.unique_local("baSliceBounds".into());
+            let count = self.unique_local("baSliceCount".into());
+            let result = if name == "len" {
+                count.clone()
+            } else {
+                format!("({count}, Option<u64>.Some({count}))")
+            };
+            return Ok(Some(block(&[
+                format!("let {bounds} = ({}).1", self.expr(receiver)?),
+                format!("let {count}: u64 = {bounds}.1 - {bounds}.0"),
+                result,
+            ])));
+        }
+        // A direct return borrows the caller's exclusive cursor. Restrict
+        // the loan to that cursor and advance before handing out the slice.
+        if matches!(name, "next" | "next_back")
+            && let ty::Adt(def, _) = cursor_ty.kind()
+            && crate::types::is_chunks_exact_mut(self.tcx, def.did())
+            && self.check.node_args(e.hir_id).type_at(0) == cursor_ty
+            && self.program.functions[&self.key].mutable_view_output
+            && self.program.functions[&self.key].shared_view_input.is_some()
+            && let Some(local) = self.id.as_local()
+            && crate::program::direct_tail(self.tcx.hir_body_owned_by(local).value)
+                .is_some_and(|tail| tail.hir_id == e.hir_id)
+        {
+            let mut lines = Vec::new();
+            let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+                return Ok(None);
+            };
+            let result = self.program.types.mutable_view_type(self.check.expr_ty(e))?;
+            let front = self.unique_local("baChunkFront".into());
+            let width = self.unique_local("baChunkWidth".into());
+            let end = self.unique_local("baChunkEnd".into());
+            lines.push(format!("let {front} = {place}.front"));
+            lines.push(format!("let {width} = {place}.width"));
+            let wrapper = self.chunk_base(receiver).map(|base| self.expr(base)).transpose()?;
+            let len = self.chunk_data_len(&place, wrapper.as_deref());
+            lines.push(format!("let {end} = {len} / {width} - {place}.back"));
+            let (side, at) = if name == "next" {
+                ("front", front.clone())
+            } else {
+                ("back", format!("({end} - 1)"))
+            };
+            let range = format!("({at} * {width})..(({at} + 1) * {width})");
+            let owned = format!("{result}.Some({place}.data[{range}])");
+            let row = if let Some(base) = wrapper {
+                format!("match {base}.baChunkView {{ .Some(s) => {result}.Some(s[{range}]), .None => {owned} }}")
+            } else {
+                owned
+            };
+            let step = block(&[format!("{place}.{side} += 1"), row]);
+            lines.push(format!("if {front} == {end} {{ {result}.None }} else {step}"));
+            return Ok(Some(block(&lines)));
+        }
+        // Both exact cursors exclude the incomplete tail. The mutable
+        // representation counts consumed chunks, not offsets into the slice.
         if let ty::Adt(def, _) = cursor_ty.kind()
-            && crate::types::is_chunks_exact(self.tcx, def.did())
+            && (crate::types::is_chunks_exact(self.tcx, def.did())
+                || (matches!(name, "len" | "size_hint")
+                    && crate::types::is_chunks_exact_mut(self.tcx, def.did())))
             && self.check.node_args(e.hir_id).type_at(0) == cursor_ty
         {
             let serial = e.hir_id.local_id.as_u32();
@@ -612,7 +1028,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             let chunks = self.unique_local(format!("baChunks{serial}"));
             let mut lines = vec![format!("let {chunks} = {}", self.expr(receiver)?)];
-            let len = format!("(({chunks}.back - {chunks}.front) / {chunks}.chunk_size)");
+            let len = if crate::types::is_chunks_exact_mut(self.tcx, def.did()) {
+                let wrapper = self.chunk_base(receiver).map(|base| self.expr(base)).transpose()?;
+                let len = self.chunk_data_len(&chunks, wrapper.as_deref());
+                format!("({len} / {chunks}.width - {chunks}.front - {chunks}.back)")
+            } else {
+                format!("(({chunks}.back - {chunks}.front) / {chunks}.chunk_size)")
+            };
             if name == "len" {
                 return Ok(Some(with_setup(lines, len)));
             }
@@ -623,7 +1045,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         let (item, direct_vec) = if let Some(item) = self.program.types.sequence_cursor_item(cursor_ty) {
             (item, false)
-        } else if let Some(item) = self.program.types.vec_into_iter_item(cursor_ty)
+        } else if let Some(item) = contiguous
             .or_else(|| self.program.types.tree_set_into_iter_item(cursor_ty))
             .or_else(|| self.program.types.vec_peekable_item(cursor_ty))
         {

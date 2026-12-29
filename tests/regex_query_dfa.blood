@@ -1,0 +1,160 @@
+namespace baport
+
+// Dense rows have a column for each byte class and a final EOI transition.
+// These fixtures use a single start state after any lookbehind byte.
+struct Dfa {
+    first: u64,
+    later: u64,
+    width: u64,
+    classes: Vec<u64>,
+    edges: Vec<u64>,
+    accepting: Vec<bool>,
+    count: u64,
+    matches: Vec<bool>
+}
+
+fn first_end(table: Dfa, input: Ext_regex_automata__Input) -> Option<u64> {
+    assert match input.anchored { .No => true, _ => false }
+    assert input.span.end == input.haystack.len()
+    let i = input.span.start
+    let state = if i == 0 { table.first } else { table.later }
+    // Match states are delayed by one byte, including at end-of-input.
+    while i <= input.span.end {
+        let col = if i == input.span.end { table.width - 1 } else {
+            table.classes[input.haystack[i].to_u64()]
+        }
+        state = table.edges[state * table.width + col]
+        if table.accepting[state] { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+impl BaQuery_Ext_regex_automata__meta__Regex__is_match_Ext_regex_automata__Input for Dfa {
+    fn invoke(this: Dfa, input: Ext_regex_automata__Input) -> bool {
+        assert !input.earliest
+        first_end(this, input).is_some()
+    }
+}
+
+impl BaQuery_Ext_regex_automata__meta__Regex__search_half_Ext_regex_automata__Input for Dfa {
+    fn invoke(this: Dfa, input: Ext_regex_automata__Input) -> Option<Ext_regex_automata__HalfMatch> {
+        assert input.earliest
+        let id = Ext_regex_automata__PatternID {
+            field0: Ext_regex_automata__util__primitives__SmallIndex { field0: 0 }
+        }
+        match first_end(this, input) {
+            .Some(n) => .Some(Ext_regex_automata__HalfMatch { pattern: id, offset: n }),
+            .None => .None
+        }
+    }
+}
+
+// With MatchKind::All, a DFA state can match several patterns at once.
+// Keep all of them and count a pattern only on its first visit.
+impl BaQuery_Ext_regex_automata__meta__Regex__which_overlapping_matches_Ext_regex_automata__Input_Ext_reg_bab3ad4d9547a8ba60 for Dfa {
+    fn capacity(this: Dfa) -> u64 { this.count }
+
+    fn invoke(this: Dfa, input: Ext_regex_automata__Input, mut output: Ext_regex_automata__PatternSet) {
+        assert !input.earliest
+        assert match input.anchored { .No => true, _ => false }
+        assert input.span.end == input.haystack.len()
+        assert output.which.len() == this.count
+        assert output.len == 0
+        let k: u64 = 0
+        while k < this.count {
+            assert !output.which[k]
+            k += 1
+        }
+        let i = input.span.start
+        let state = if i == 0 { this.first } else { this.later }
+        while i <= input.span.end {
+            let col = if i == input.span.end { this.width - 1 } else {
+                this.classes[input.haystack[i].to_u64()]
+            }
+            state = this.edges[state * this.width + col]
+            let j: u64 = 0
+            while j < this.count {
+                if this.matches[state * this.count + j] && !output.which[j] {
+                    output.which[j] = true
+                    output.len += 1
+                }
+                j += 1
+            }
+            i += 1
+        }
+    }
+}
+
+// Try an anchored leftmost-first DFA at each position. Its last accepting
+// transition before the dead state (or EOI) fixes the preferred end.
+impl BaQuery_Ext_regex_automata__meta__Regex__find_Ext_regex_automata__Input for Dfa {
+    fn invoke(this: Dfa, input: Ext_regex_automata__Input) -> Option<Ext_regex_automata__Match> {
+        assert !input.earliest
+        assert match input.anchored { .No => true, _ => false }
+        assert input.span.end == input.haystack.len()
+        let id = Ext_regex_automata__PatternID {
+            field0: Ext_regex_automata__util__primitives__SmallIndex { field0: 0 }
+        }
+        let start = input.span.start
+        while start <= input.span.end {
+            let i = start
+            let state = if start == 0 { this.first } else { this.later }
+            let found: Option<u64> = .None
+            while i <= input.span.end {
+                let col = if i == input.span.end { this.width - 1 } else {
+                    this.classes[input.haystack[i].to_u64()]
+                }
+                state = this.edges[state * this.width + col]
+                if this.accepting[state] { found = .Some(i) }
+                i += 1
+            }
+            match found {
+                .Some(end) => {
+                    let span = Ext_regex_automata__Span { start: start, end: end }
+                    return .Some(Ext_regex_automata__Match { pattern: id, span: span })
+                },
+                .None => {}
+            }
+            start += 1
+        }
+        .None
+    }
+}
+
+fn location_slot(n: u64) -> Option<Ext_regex_automata__util__primitives__NonMaxUsize> {
+    .Some(Ext_regex_automata__util__primitives__NonMaxUsize { field0: n + 1 })
+}
+
+// One explicit group around the entire pattern. Both the implicit
+// group zero and the enclosing group span the same bytes.
+impl RetainedQuery for Dfa {
+    fn metadata(this: Dfa) -> Option<u64> { .Some(2) }
+    fn allocate(this: Dfa) -> Ext_regex_automata__util__captures__Captures {
+        let start = Ext_regex_automata__util__primitives__SmallIndex { field0: 2 }
+        let end = Ext_regex_automata__util__primitives__SmallIndex { field0: 4 }
+        let info = Ext_regex_automata__util__captures__GroupInfoInner {
+            slot_ranges: [(start, end)], name_to_index: [Map.new()],
+            index_to_name: [[.None, .None]], memory_extra: 0
+        }
+        Ext_regex_automata__util__captures__Captures {
+            group_info: Ext_regex_automata__util__captures__GroupInfo { field0: move info },
+            pid: .None, slots: [.None, .None, .None, .None]
+        }
+    }
+    fn invoke(this: Dfa, input: Ext_regex_automata__Input, mut output: Ext_regex_automata__util__captures__Captures) {
+        assert output.slots.len() == 4
+        assert output.pid.is_none()
+        let found = BaQuery_Ext_regex_automata__meta__Regex__find_Ext_regex_automata__Input.invoke(this, input)
+        match found {
+            .Some(m) => {
+                output.pid = .Some(m.pattern)
+                output.slots[0] = location_slot(m.span.start)
+                output.slots[1] = location_slot(m.span.end)
+                output.slots[2] = location_slot(m.span.start)
+                output.slots[3] = location_slot(m.span.end)
+            },
+            .None => {}
+        }
+    }
+}

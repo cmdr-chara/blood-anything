@@ -28,6 +28,8 @@ INTRINSICS = {
     "zmij": ("1.0.23", "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b", "src/lib.rs"),
 }
 
+RAND_0_10_5 = ("0.10.5", "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7", "src/lib.rs")
+
 
 def verified_source(units, name, version, checksum, definition):
     targets = {(unit["pkg_id"], unit["target"]["src_path"]) for unit in units
@@ -54,6 +56,24 @@ def verified_source(units, name, version, checksum, definition):
     return str(root / definition)
 
 
+def verify_rand_config(units, env):
+    matches = [unit for unit in units if unit["target"]["name"] == "rand"]
+    if len(matches) != 1:
+        return
+    features = set(matches[0].get("features", []))
+    # `thread_rng` proves the canonical handle exists. `unbiased` selects a
+    # different integer sampler and therefore a different consumption order;
+    # the lowering is only proven for the default biased sampler.
+    if "thread_rng" not in features or "unbiased" in features:
+        return
+    try:
+        verified = verified_source(units, "rand", *RAND_0_10_5)
+    except (OSError, ValueError, KeyError, IndexError, tarfile.TarError):
+        return
+    if verified:
+        env["BA_RAND_0_10_5_BIASED"] = "1"
+
+
 def verify_intrinsics(command, cwd, env):
     # Use the same root, features and Cargo config as the translation. A
     # path patch can keep both the crate name and the package version.
@@ -71,6 +91,7 @@ def verify_intrinsics(command, cwd, env):
             continue
         if verified:
             env["BA_VERIFIED_" + name.upper().replace("-", "_")] = verified
+    verify_rand_config(units, env)
 
 
 def analyze(source, stage, edition, workspace=False):
@@ -96,6 +117,7 @@ def analyze(source, stage, edition, workspace=False):
     env.pop("BA_WORKSPACE", None)
     for name in INTRINSICS:
         env.pop("BA_VERIFIED_" + name.upper().replace("-", "_"), None)
+    env.pop("BA_RAND_0_10_5_BIASED", None)
     loader = {"darwin": "DYLD_LIBRARY_PATH", "win32": "PATH"}.get(sys.platform, "LD_LIBRARY_PATH")
     lib = Path(sysroot) / ("bin" if os.name == "nt" else "lib")
     env[loader] = os.pathsep.join(filter(None, [str(lib), env.get(loader)]))

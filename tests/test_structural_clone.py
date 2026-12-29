@@ -107,7 +107,34 @@ fn main() {
 
 REAL_ORACLE = r'''
 use itertools::Itertools;
+
+struct Label(u64);
+impl Clone for Label {
+    fn clone(&self) -> Self { Label(self.0 + 1) }
+}
+
+struct Row(std::ops::Range<u64>);
+impl Iterator for Row {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> { self.0.next() }
+}
+impl Clone for Row {
+    fn clone(&self) -> Self { Row(self.0.start + 1..self.0.end) }
+}
+
 fn main() {
+    for (left, right) in [(0, 3), (3, 1), (1, 2), (2, 4), (3, 3)] {
+        for prefix in 0..=7 {
+            let mut pairs = (0..left).map(Label).cartesian_product(Row(0..right));
+            for _ in 0..prefix { pairs.next(); }
+            let mut calls = 0;
+            let result = pairs.fold(7, |acc, (a, b)| {
+                calls += 1;
+                acc * 100 + 10 * a.0 + b + calls
+            });
+            println!("product:{left}:{right}:{prefix}:{result}");
+        }
+    }
     let mut it = vec![1u64, 1, 3]
         .into_iter()
         .coalesce(|t, item| if t == item { Ok(t + item) } else { Err((t, item)) });
@@ -116,11 +143,55 @@ fn main() {
     let cl = it.clone();
     println!("clone:{:?}", cl);
     for end in 0..=8u64 {
+        let trace = std::cell::Cell::new(0u64);
+        let mut joined = (0..end).coalesce(|a, b| {
+            trace.set(trace.get() * 10 + b);
+            if b % 3 == 0 { Err((a + 10, b + 20)) } else { Ok(a + b) }
+        });
+        for step in 0..=end + 1 {
+            let item = joined.next().unwrap_or(999);
+            println!("poll:{end}:{step}:{item}:{}:{joined:?}", trace.get());
+        }
+        for prefix in 0..=4 {
+            let mut pairs = 0;
+            let mut groups = (0..end).coalesce(|a, b| {
+                pairs += 1;
+                if b % 3 == 0 { Err((a + 10, b + 20)) } else { Ok(a + b) }
+            });
+            for _ in 0..prefix { groups.next(); }
+            let mut calls = 0;
+            let folded = groups.fold(7u64, |acc, item| {
+                calls += 1;
+                acc * 100 + item + calls
+            });
+            assert_eq!(pairs, end.saturating_sub(1));
+            println!("fold:{end}:{prefix}:{folded}");
+        }
         let mut stream = (0..end).coalesce(|a, b| Err((a, b)));
         for step in 0..=end + 1 {
             println!("state:{end}:{step}:{stream:?}");
             stream.next();
         }
+    }
+}
+'''
+
+COALESCE_WITNESS = r'''
+impl BaTrait_adaptors_coalesce_CountItem<u64, u64> for NoCount {
+    fn new_T(move arg0: u64) -> u64 { adaptors__coalesce__NoCount_new<u64>(arg0) }
+}
+struct Combine { calls: u64 }
+impl BaFnMutVV<u64, u64, u64> for Combine {
+    fn invoke(mut this: Self, move arg0: u64, move arg1: u64) -> u64 {
+        this.calls += 1
+        arg0 * 100 + arg1 + this.calls
+    }
+}
+struct Join { trace: u64 }
+impl BaTrait_adaptors_coalesce_CoalescePredicate<u64, u64> for Join {
+    fn coalesce_pair_Item_T(mut arg0: Self, move arg1: u64, move arg2: u64) -> std.Result<u64, (u64, u64)> {
+        arg0.trace = arg0.trace * 10 + arg2
+        if arg2 % 3 == 0 { .Err((arg1 + 10, arg2 + 20)) } else { .Ok(arg1 + arg2) }
     }
 }
 '''
@@ -182,6 +253,22 @@ impl BaTrait_std_iter_Iterator<u64> for Nums {
     fn size_hint(arg0: Self) -> (u64, Option<u64>) {
         let remaining = arg0.end - arg0.index
         (remaining, .Some(remaining))
+    }
+}
+'''
+
+# The two custom Clone operations in the Rust product oracle are
+# observable on both the left item and the right iterator.
+PRODUCT_WITNESS = NUMS_WITNESS.replace("Nums", "Row").replace(
+    "index: arg0.index, end: arg0.end", "index: arg0.index + 1, end: arg0.end"
+).replace(
+    "fn item_clone(arg0: u64) -> u64 { arg0 }", "fn item_clone(arg0: u64) -> u64 { arg0 + 1 }"
+) + r'''
+struct PairTrace { calls: u64 }
+impl BaFnMutVV<u64, (u64, u64), u64> for PairTrace {
+    fn invoke(mut this: Self, move acc: u64, move pair: (u64, u64)) -> u64 {
+        this.calls += 1
+        acc * 100 + 10 * pair.0 + pair.1 + this.calls
     }
 }
 '''
@@ -423,6 +510,207 @@ fn main() {
             self.assertEqual(negative_check.returncode, 0, negative_check.stdout + negative_check.stderr)
             self.assertEqual(json.loads(negative_check.stdout)["diagnostics"], [])
 
+    def test_pending_slot_transfer(self):
+        source = r"""
+pub fn drain<T>(slot: &mut Option<Option<T>>) -> Option<T> {
+    match slot {
+        Some(v) => v.take(),
+        None => { *slot = Some(None); None }
+    }
+}
+pub fn concrete(slot: &mut Option<Option<u32>>) -> Option<u32> { drain(slot) }
+pub fn guarded<T>(slot: &mut Option<Option<T>>, allow: bool) -> Option<T> {
+    match slot {
+        Some(v) if allow => v.take(),
+        _ => None,
+    }
+}
+pub fn replace<T>(slot: &mut Option<Option<T>>, item: T) -> Option<T> {
+    match slot {
+        Some(v) => v.replace(item),
+        _ => None,
+    }
+}
+pub trait Source { type Value; }
+pub fn identity<S: Source>(v: Result<S::Value, S::Value>) -> S::Value {
+    v.unwrap_or_else(|e| e)
+}
+pub fn change<S: Source>(v: Result<S::Value, S::Value>, alt: S::Value) -> S::Value {
+    v.unwrap_or_else(|_| alt)
+}
+"""
+        oracle = """
+struct Num;
+impl Source for Num { type Value = u32; }
+fn main() {
+    for mut slot in [None, Some(None), Some(Some(17))] {
+        let v = concrete(&mut slot);
+        assert_eq!(slot, Some(None));
+        println!("{}", v.unwrap_or(999));
+    }
+    for v in [Ok(42), Err(83)] {
+        println!("{}", identity::<Num>(v));
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "state.rs"
+            src.write_text(source)
+            main = root / "main.rs"
+            main.write_text(source + oracle)
+            subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2024", main], cwd=root, check=True)
+            values = iter(subprocess.check_output([root / "main"], text=True).splitlines())
+            port = root / "port"
+            subprocess.run([*CLI, src, port], stdout=subprocess.PIPE, check=True)
+            report = json.loads((port / "translation.json").read_text())
+            todo = {f["name"]: f["todo"] for f in report["functions"] + report["instances"]}
+            for name in ("drain", "drain__u32", "concrete", "identity"):
+                self.assertIsNone(todo[name], name)
+            for name in ("guarded", "replace", "change"):
+                self.assertTrue(todo[name], name)
+            test = port / "pending_test.blood"
+            code = "namespace baport\nstruct Num { tag: u32 }\nimpl BaTrait_Source<u32> for Num {}\n"
+            for index, slot in enumerate((".None", ".Some(.None)", ".Some(.Some(17))")):
+                expected = next(values)
+                value = "Option<u32>.None" if expected == "999" else f"Option<u32>.Some({expected})"
+                for fn in ("drain<u32>", "drain__u32", "concrete"):
+                    code += f"""
+test "take slot {index} via {fn}" {{
+    let pending: Option<Option<u32>> = {slot}
+    assert {fn}(mut pending) == {value}
+    assert match pending {{ .Some(.None) => true, _ => false }}
+}}
+"""
+            code += f"""
+test "identity forwards both projected payloads" {{
+    assert identity<u32, Num>(move std.Result<u32, u32>.Ok(42)) == {next(values)}
+    assert identity<u32, Num>(move std.Result<u32, u32>.Err(83)) == {next(values)}
+}}
+"""
+            test.write_text(code)
+            native, check = check_and_native(port, root, test)
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("executed=10 passed=10 failed=0 skipped=0 refused=0", native.stdout)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+
+    def test_affine_tuple_fold(self):
+        source = r"""
+pub struct Counter {
+    pub n: u32,
+}
+impl Iterator for Counter {
+    type Item = u32;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.n == 0 {
+            None
+        } else {
+            self.n -= 1;
+            Some(self.n)
+        }
+    }
+}
+pub struct Custom;
+impl Iterator for Custom {
+    type Item = u32;
+    fn next(&mut self) -> Option<Self::Item> {
+        None
+    }
+    fn fold<B, F>(self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, u32) -> B,
+    {
+        f(init, 42)
+    }
+}
+pub fn pair<I: Iterator, A>(src: I, left: A, right: A) -> (A, A) {
+    src.fold((left, right), |(x, y), _| (y, x))
+}
+pub fn custom() -> (u32, u32) {
+    pair(Custom, 11, 12)
+}
+pub fn simple(n: u32) -> (u32, u32) {
+    pair(Counter { n }, 14, 15)
+}
+pub fn pair_with<I: Iterator, A, B, F: FnMut(A, I::Item) -> A>(
+    src: I,
+    left: A,
+    right: B,
+    mut op: F,
+) -> (A, B) {
+    src.fold((left, right), |(x, y), v| (op(x, v), y))
+}
+pub fn borrowed<I: Iterator, A: Clone, B>(src: I, left: A, right: B) -> (A, B) {
+    src.fold((left, right), |(ref x, y), _| (x.clone(), y))
+}
+pub fn change(acc: u32, v: u32) -> u32 {
+    acc * 10 + v
+}
+pub fn run(n: u32) -> (u32, u32) {
+    pair_with(Counter { n }, 3, 5, change)
+}
+pub fn run_override() -> (u32, u32) {
+    pair_with(Custom, 3, 5, change)
+}
+pub fn last_value<I: Iterator<Item = A>, A>(src: I, initial: A) -> A {
+    src.fold(initial, |_acc, item| item)
+}
+pub fn overridden() -> u32 { last_value(Custom, 7) }
+pub fn direct(n: u32) -> u32 { last_value(Counter { n }, 7) }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "pairs.rs"
+            src.write_text(source)
+            main = root / "main.rs"
+            main.write_text(source + r"""
+fn main() {
+    for n in 0..6 {
+        println!("{:?}|{:?}|{}", simple(n), run(n), direct(n));
+    }
+    assert_eq!(run_override(), (72, 5));
+    println!("{:?}|{}", custom(), overridden());
+}
+""")
+            subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2024", main], cwd=root, check=True)
+            rows = subprocess.check_output([root / "main"], text=True).splitlines()
+            port = root / "port"
+            subprocess.run([*CLI, src, port], stdout=subprocess.PIPE, check=True)
+            report = json.loads((port / "translation.json").read_text())
+            todo = {f["name"]: f["todo"] for f in report["functions"] + report["instances"]}
+            for name in ("pair", "pair__Custom_u32", "pair_with", "simple", "custom", "run",
+                         "last_value", "last_value__Custom_u32", "overridden", "direct"):
+                self.assertIsNone(todo[name], name)
+            for name in ("borrowed", "run_override"):
+                self.assertTrue(todo[name], name)
+            test = port / "tuple_test.blood"
+            code = "namespace baport\n"
+            for n, row in enumerate(rows[:-1]):
+                pair, result, last = row.split("|")
+                code += f"""
+test "tuple accumulation {n}" {{
+    assert simple({n}) == {pair}
+    assert pair<u32, Counter, u32>(move Counter {{ n: {n} }}, move 14u32, move 15u32) == {pair}
+    assert run({n}) == {result}
+    assert direct({n}) == {last}u32
+    assert last_value<Counter, u32>(move Counter {{ n: {n} }}, move 7u32) == {last}u32
+}}
+"""
+            pair, last = rows[-1].split("|")
+            code += f"""
+test "custom fold dispatch" {{
+    assert custom() == {pair}
+    assert pair__Custom_u32(move Custom {{}}, 11, 12) == {pair}
+    assert overridden() == {last}u32
+    assert last_value__Custom_u32(move Custom {{}}, 7) == {last}u32
+}}
+"""
+            test.write_text(code)
+            native, check = check_and_native(port, root, test)
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("executed=7 passed=7 failed=0 skipped=0 refused=0", native.stdout)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+
     @unittest.skipUnless((CHECKOUT / "Cargo.toml").is_file(), "requires the pinned itertools checkout")
     def test_itertools_coalesce_clone_real_shape(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -454,6 +742,63 @@ fn main() {
             self.assertIsNone(items["<adaptors::coalesce::CoalesceBy<I, F, C> as std::fmt::Debug>::fmt"]["todo"])
             self.assertIsNone(items["<flatten_ok::FlattenOk<I, T, E> as std::clone::Clone>::clone"]["todo"])
 
+            self.assertIsNone(items["<adaptors::coalesce::CoalesceBy<I, F, C> as std::iter::Iterator>::next"]["todo"])
+            self.assertIsNone(items["<adaptors::coalesce::CoalesceBy<I, F, C> as std::iter::Iterator>::fold"]["todo"])
+            self.assertIsNone(items["<adaptors::Product<I, J> as std::iter::Iterator>::fold"]["todo"])
+            products = []
+            for row in oracle.stdout.splitlines():
+                if not row.startswith("product:"):
+                    continue
+                _, left, right, prefix, expected = row.split(":")
+                products.append(f"""
+test "product {left} by {right} after {prefix} polls" {{
+    let stream = cartesian_product<u64, Row, Row>(
+        move Row {{ index: 0, end: {left} }}, move Row {{ index: 0, end: {right} }}
+    )
+""")
+                for _ in range(int(prefix)):
+                    products.append("    adaptors__Product_I__J__next<u64, Row, u64, Row>(mut stream)\n")
+                products.append(f"""
+    assert adaptors__Product_I__J__fold<u64, Row, u64, Row, u64, PairTrace>(
+        move stream, move 7u64, move PairTrace {{ calls: 0 }}
+    ) == {expected}u64
+}}
+""")
+            folds = []
+            for row in oracle.stdout.splitlines():
+                if not row.startswith("fold:"):
+                    continue
+                _, end, prefix, folded = row.split(":")
+                folds.append(f"""
+test "fold up to {end} after {prefix} polls" {{
+    let stream = coalesce<u64, Nums, Join>(move Nums {{ index: 0, end: {end} }}, move Join {{ trace: 0 }})
+""")
+                for _ in range(int(prefix)):
+                    folds.append("    adaptors__coalesce__CoalesceBy_I__F__C__next<u64, Nums, Join, u64, NoCount>(mut stream)\n")
+                folds.append(f"""
+    assert adaptors__coalesce__CoalesceBy_I__F__C__fold<u64, Nums, Join, u64, NoCount, u64, Combine>(
+        move stream, move 7u64, move Combine {{ calls: 0 }}
+    ) == {folded}
+}}
+""")
+            polls = []
+            for row in oracle.stdout.splitlines():
+                if not row.startswith("poll:"):
+                    continue
+                _, end, step, item, trace, expected = row.split(":", 5)
+                if step == "0":
+                    polls.append(f"""
+test "coalesce and resume up to {end}" {{
+    let stream = coalesce<u64, Nums, Join>(move Nums {{ index: 0, end: {end} }}, move Join {{ trace: 0 }})
+""")
+                value = "Option<u64>.None" if item == "999" else f"Option<u64>.Some({item})"
+                polls.append(f"""
+    assert adaptors__coalesce__CoalesceBy_I__F__C__next<u64, Nums, Join, u64, NoCount>(mut stream) == {value}
+    assert stream.f.trace == {trace}
+    assert adaptors__coalesce__CoalesceBy_I__F__C__fmt_debug<u64, Nums, Join, u64, NoCount>(stream) == {json.dumps(expected)}
+""")
+                if int(step) == int(end) + 1:
+                    polls.append("}\n")
             debug_cases = []
             for row in oracle.stdout.splitlines():
                 if not row.startswith("state:"):
@@ -479,7 +824,11 @@ fn main() {
                 "namespace baport\n"
                 + NUMS_WITNESS
                 + NUMS_DEBUG
-                + '\nimpl BaTrait_adaptors_coalesce_CountItem<u64, u64> for NoCount {\n}\n'
+                + COALESCE_WITNESS
+                + PRODUCT_WITNESS
+                + "".join(products)
+                + "".join(polls)
+                + "".join(folds)
                 + INTOITER_WITNESS + '\n'
                 + 'test "coalesce clone preserves the real state shape" {\n'
                 + "".join(debug_cases)
@@ -505,7 +854,7 @@ fn main() {
             )
             native, check = check_and_native(port, root, test)
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
+            self.assertIn("listed=0 picked=95 executed=95 passed=95 failed=0 skipped=0 refused=0", native.stdout)
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
 

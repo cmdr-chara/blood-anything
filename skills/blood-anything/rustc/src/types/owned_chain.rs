@@ -20,6 +20,7 @@ pub(crate) struct Chain<'tcx> {
 pub(crate) struct ChainIter<'tcx> {
     pub chain: Chain<'tcx>,
     pub field: DefId,
+    pub mode: hir::Mutability,
     pub element: ty::EarlyBinder<'tcx, Ty<'tcx>>,
 }
 
@@ -45,6 +46,21 @@ pub(crate) fn last<'tcx>(
 }
 
 impl<'tcx> Types<'tcx> {
+    pub(crate) fn mutable_chain_cursor(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = *ty.kind() else {
+            return None;
+        };
+        let iter = self.chain_iters.get(&def.did())?;
+        if !iter.mode.is_mut() {
+            return None;
+        }
+        let element = iter
+            .element
+            .instantiate(self.tcx, args)
+            .skip_normalization();
+        self.chain_loan_element(element)
+    }
+
     // A caller can instantiate the generic body directly, without a separate
     // concrete signature. Check its actual element before erasing wrappers.
     pub(crate) fn chain_view_element(&self, owner: Ty<'tcx>) -> Option<Ty<'tcx>> {
@@ -52,7 +68,10 @@ impl<'tcx> Types<'tcx> {
             return None;
         };
         self.owned_chains.get(&def.did())?;
-        let element = args.type_at(0);
+        self.chain_loan_element(args.type_at(0))
+    }
+
+    fn chain_loan_element(&self, element: Ty<'tcx>) -> Option<Ty<'tcx>> {
         let env = self
             .typing_env
             .borrow()
@@ -225,8 +244,8 @@ impl<'tcx> Types<'tcx> {
 }
 
 impl<'tcx> Types<'tcx> {
-    // A chain iterator is the crate-local single-field struct holding
-    // `Option<&Node>` that implements Iterator by walking the shared links.
+    // A chain iterator holds a single optional node reference. Mutable cursors
+    // retain an exclusive slice and a count of the remaining nodes.
     // During the shared borrow the chain cannot change, so an owned copy of
     // the flat payload buffer observed at creation is the exact machine:
     // the head sits at the back, hence pop order is the iteration order.
@@ -252,7 +271,7 @@ impl<'tcx> Types<'tcx> {
         if !tcx.is_lang_item(option.did(), LangItem::Option) {
             return None;
         }
-        let ty::Ref(_, node_ty, hir::Mutability::Not) = *option_args.type_at(0).kind() else {
+        let ty::Ref(region, node_ty, mode) = *option_args.type_at(0).kind() else {
             return None;
         };
         let ty::Adt(node, node_args) = *node_ty.kind() else {
@@ -353,7 +372,7 @@ impl<'tcx> Types<'tcx> {
             .type_of(chain.payload)
             .instantiate(tcx, node_args)
             .skip_normalization();
-        // The impl must yield exactly the shared reference to that payload.
+        // The impl must yield exactly the corresponding reference to that payload.
         let item = tcx
             .associated_items(owner_impl)
             .in_definition_order()
@@ -367,15 +386,17 @@ impl<'tcx> Types<'tcx> {
             .type_of(item.def_id)
             .instantiate_identity()
             .skip_normalization();
-        let ty::Ref(_, item_payload, hir::Mutability::Not) = *item_ty.kind() else {
+        let ty::Ref(item_region, item_payload, item_mode) = *item_ty.kind() else {
             return None;
         };
-        if item_payload != payload {
+        if item_payload != payload || mode != item_mode || (mode.is_mut() && region != item_region)
+        {
             return None;
         }
         Some(ChainIter {
             chain,
             field: field.did,
+            mode,
             // The node arguments above express the payload in terms of
             // the cursor parameters, even if they are reordered or nested.
             element: ty::EarlyBinder::bind(tcx, payload),

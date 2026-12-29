@@ -14,7 +14,76 @@ SKILL = ROOT / "skills/blood-anything"
 CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
 
 LIB = r'''
-use std::slice::ChunksExactMut;
+use std::slice::{ChunksExactMut, IterMut};
+
+pub fn bounds<T>(c: &IterMut<T>) -> (usize, (usize, Option<usize>)) {
+    (c.len(), c.size_hint())
+}
+
+pub fn byte_bounds(c: &IterMut<u8>) -> (usize, (usize, Option<usize>)) {
+    bounds(c)
+}
+
+pub fn tag<'a, T>(c: &mut IterMut<'a, T>, mark: u32) -> Option<(u32, &'a mut T)> {
+    c.next().map(|item| (mark, item))
+}
+
+pub fn tag_back<'a, T>(c: &mut IterMut<'a, T>, mark: u32) -> Option<(&'a mut T, u32)> {
+    c.next_back().map(|item| (item, mark))
+}
+
+pub fn tag_byte<'a>(c: &mut IterMut<'a, u8>, mark: u32) -> Option<(u32, &'a mut u8)> {
+    tag(c, mark)
+}
+
+pub fn tag_last<'a>(c: &mut IterMut<'a, u8>, mark: u32) -> Option<(&'a mut u8, u32)> {
+    tag_back(c, mark)
+}
+
+pub fn other_item<'a>(c: &mut IterMut<'a, u8>, other: &'a mut u8, mark: u32)
+    -> Option<(u32, &'a mut u8)> {
+    c.next().map(|_| (mark, other))
+}
+
+pub fn callback_write<'a>(c: &mut IterMut<'a, u8>, mark: u32) -> Option<(u32, &'a mut u8)> {
+    c.next().map(|item| { *item += 1; (mark, item) })
+}
+
+pub fn escape_item<'a, T>(c: &mut IterMut<'a, T>) -> Option<&'a mut T> {
+    let first = c.next();
+    let _ = c.next_back();
+    first
+}
+
+pub fn observe<T>(c: &ChunksExactMut<T>) -> (usize, (usize, Option<usize>)) {
+    (c.len(), c.size_hint())
+}
+
+pub fn observe_byte(c: &ChunksExactMut<u8>) -> (usize, (usize, Option<usize>)) {
+    observe(c)
+}
+
+pub fn take_front<'a, T>(c: &mut ChunksExactMut<'a, T>) -> Option<&'a mut [T]> {
+    c.next()
+}
+
+pub fn take_byte<'a>(c: &mut ChunksExactMut<'a, u8>) -> Option<&'a mut [u8]> {
+    take_front(c)
+}
+
+pub fn take_back<'a, T>(c: &mut ChunksExactMut<'a, T>) -> Option<&'a mut [T]> {
+    c.next_back()
+}
+
+pub fn last_byte<'a>(c: &mut ChunksExactMut<'a, u8>) -> Option<&'a mut [u8]> {
+    take_back(c)
+}
+
+pub fn overlap<'a>(c: &mut ChunksExactMut<'a, u8>) -> Option<&'a mut [u8]> {
+    let first = c.next();
+    let _ = c.next();
+    first
+}
 
 pub fn paint(cursor: &mut ChunksExactMut<u8>, values: &[u8]) -> bool {
     for &value in values {
@@ -98,8 +167,96 @@ fn emit(case: usize, initial: &[u8], width: usize, actual: &[u8], call: &str) {
 }
 fn main() {
     println!("namespace baport");
+    println!("fn cursor<T>(mut raw: [T]) -> ([T], (u64,u64)) from {{ raw }} {{ (raw[..], (0u64, raw.len())) }}");
     println!("test \u{22}mutable chunk pass\u{22} {{");
+    for (i, (front, back)) in [
+        ("tag<u8>", "tag_back<u8>"),
+        ("tag__u8", "tag_back__u8"),
+        ("tag_byte", "tag_last"),
+    ].into_iter().enumerate() {
+        let mut data = [19u8, 5, 9, 14, 12];
+        println!("    let raw{i}x: Vec<u8> = [{}]", u8s(&data));
+        println!("    let it{i} = cursor<u8>(mut raw{i}x[..])");
+        let mut it = data.iter_mut();
+        for step in 0..7 {
+            let mark = step + 41;
+            let (name, pattern, result) = if step % 2 == 0 {
+                (front, "(tagged, item)", tag_byte(&mut it, mark))
+            } else {
+                (back, "(item, tagged)", tag_last(&mut it, mark).map(|(p,n)| (n,p)))
+            };
+            println!("    match {name}(mut it{i}, {mark}u32) {{");
+            if let Some((tag, p)) = result {
+                println!("        .Some({pattern}) => {{");
+                println!("            assert tagged == {tag}u32");
+                println!("            assert item.len() == 1u64 && item[0] == {p}u8");
+                *p += mark as u8;
+                println!("            item[0] += {mark}u8");
+                println!("        }}, .None => {{ assert false }},");
+            } else {
+                println!("        .Some(_) => {{ assert false }}, .None => (),");
+            }
+            println!("    }}");
+            println!("    assert bounds<u8>(it{i}).0 == {}u64", it.len());
+        }
+        for (j, byte) in data.into_iter().enumerate() {
+            println!("    assert raw{i}x[{j}] == {byte}u8");
+        }
+    }
     let initial: Vec<u8> = (0u8..15).map(|x| x * 3 + 1).collect();
+    let mut data = initial.clone();
+    let mut remaining = data.iter_mut();
+    println!("    let storage: Vec<u8> = [{}]", u8s(&initial));
+    let (mut start, mut end) = (0, initial.len());
+    for i in 0..=initial.len()+1 {
+        let (len, (low, high)) = byte_bounds(&remaining);
+        let high = high.unwrap();
+        println!("    let cursor{i} = (storage[..], ({start}u64, {end}u64))");
+        for call in ["bounds<u8>", "bounds__u8", "byte_bounds"] {
+            println!("    assert {call}(cursor{i}) == ({len}u64, ({low}u64, Option<u64>.Some({high}u64)))");
+        }
+        if i % 2 == 0 {
+            start += usize::from(remaining.next().is_some());
+        } else {
+            end -= usize::from(remaining.next_back().is_some());
+        }
+    }
+    for (i, (forward, reverse)) in [
+        ("take_front<u8>", "take_back<u8>"),
+        ("take_front__u8", "take_back__u8"),
+        ("take_byte", "last_byte"),
+    ].into_iter().enumerate() {
+        let mut data = initial.clone();
+        let mut cursor = data.chunks_exact_mut(4);
+        println!("    let t{i} = Ext_std__slice__ChunksExactMut<u8> {{ data: [{}], width: 4, front: 0 }}", u8s(&initial));
+        for step in 0..5 {
+            let (call, next) = if step % 2 == 0 {
+                (reverse, last_byte(&mut cursor))
+            } else {
+                (forward, take_byte(&mut cursor))
+            };
+            println!("    match {call}(mut t{i}) {{");
+            if let Some(row) = next {
+                println!("        .Some(s) => {{");
+                println!("            assert s.len() == {}u64", row.len());
+                for (j, value) in row.iter_mut().enumerate() {
+                    println!("            assert s[{j}] == {value}u8");
+                    *value += 1 + step;
+                    println!("            s[{j}] += {}u8", 1 + step);
+                }
+                println!("        }}, .None => {{ assert false }},");
+            } else {
+                println!("        .Some(_) => {{ assert false }}, .None => (),");
+            }
+            println!("    }}");
+            println!("    assert observe_byte(t{i}).0 == {}u64", cursor.len());
+        }
+        let ok = paint(&mut cursor, &[99]);
+        println!("    assert paint(mut t{i}, [99u8]) == {ok}");
+        for (j, value) in data.iter().enumerate() {
+            println!("    assert t{i}.data[{j}] == {value}u8");
+        }
+    }
     for (case, width) in [(0usize, 3usize), (1, 4)] {
         let mut actual = initial.clone();
         pass_chunks(&mut actual, width);
@@ -131,9 +288,133 @@ fn main() {
             println!("    let ids{i}x{step}: Vec<u8> = [{}]", u8s(&input));
             println!("    assert {name}(mut c{i}, ids{i}x{step}) == {ok}");
             println!("    assert c{i}.front == {}u64", total - remaining);
+            let (n, (low, high)) = observe_byte(&cursor);
+            let high = high.unwrap();
+            for call in ["observe<u8>", "observe__u8", "observe_byte"] {
+                println!("    assert {call}(c{i}) == ({n}u64, ({low}u64, Option<u64>.Some({high}u64)))");
+            }
         }
         for (index, value) in data.iter().enumerate() {
             println!("    assert c{i}.data[{index}] == {value}u8");
+        }
+    }
+    println!("}}");
+}
+'''
+
+CONSTRUCTORS = r'''
+pub struct Batches<'a, T> {
+    parts: ChunksExactMut<'a, T>,
+}
+
+pub fn split<T>(width: usize, values: &mut [T]) -> Batches<'_, T> {
+    Batches { parts: values.chunks_exact_mut(width) }
+}
+
+pub fn split_bytes(width: usize, values: &mut [u8]) -> Batches<'_, u8> {
+    split(width, values)
+}
+
+pub fn count<T>(c: &Batches<T>) -> usize { c.parts.len() }
+pub fn end<'a, T>(c: &mut Batches<'a, T>) -> Option<&'a mut [T]> { c.parts.next_back() }
+pub fn start<'a, T>(c: &mut Batches<'a, T>) -> Option<&'a mut [T]> { c.parts.next() }
+
+impl<'a, T> Iterator for Batches<'a, T> {
+    type Item = &'a mut [T];
+    fn next(&mut self) -> Option<Self::Item> { self.parts.next() }
+}
+
+pub struct Segment<'a, T> {
+    cells: IterMut<'a, T>,
+    batch: u32,
+}
+
+pub fn number<'a, T>(c: &mut Batches<'a, T>, id: u32) -> Option<(Segment<'a, T>, u32)> {
+    c.next().map(|s| (Segment { cells: s.iter_mut(), batch: id }, id))
+}
+
+pub fn number_bytes<'a>(c: &mut Batches<'a, u8>, id: u32) -> Option<(Segment<'a, u8>, u32)> {
+    number(c, id)
+}
+
+pub fn wrong_source<'a>(c: &mut Batches<'a, u8>, other: &'a mut [u8], id: u32)
+    -> Option<(Segment<'a, u8>, u32)> {
+    c.next().map(|_| (Segment { cells: other.iter_mut(), batch: id }, id))
+}
+
+pub fn modified_chunk<'a>(c: &mut Batches<'a, u8>, id: u32) -> Option<(Segment<'a, u8>, u32)> {
+    c.next().map(|s| {
+        s[0] += 1;
+        (Segment { cells: s.iter_mut(), batch: id }, id)
+    })
+}
+
+pub fn detached(c: &mut Batches<u8>) -> bool { paint(&mut c.parts, &[1]) }
+pub fn unpack(c: Batches<u8>) -> usize {
+    let Batches { parts } = c;
+    parts.len()
+}
+
+pub fn switched<'a, T>(mut a: &'a mut [T], b: &'a mut [T], flag: bool) -> Batches<'a, T> {
+    if flag { a = b; }
+    Batches { parts: a.chunks_exact_mut(2) }
+}
+'''
+
+LIVE_ORACLE = r'''
+fn main() {
+    println!("namespace baport");
+    println!("test \"live exact chunks\" {{");
+    for (i, call) in ["number<u8>", "number__u8", "number_bytes"].into_iter().enumerate() {
+        let mut data = [7u8, 4, 1, 12, 8];
+        let mut cursor = split_bytes(2, &mut data);
+        println!("    let raw{i}: Vec<u8> = [7u8,4u8,1u8,12u8,8u8]");
+        println!("    let cursor{i} = split_bytes(2u64, mut raw{i}[..])");
+        for id in 10..14 {
+            println!("    match {call}(mut cursor{i}, {id}u32) {{");
+            if let Some((mut segment, tag)) = number_bytes(&mut cursor, id) {
+                println!("        .None => {{ assert false }}, .Some((part, label)) => {{");
+                println!("            assert label == {tag}u32 && part.batch == {}u32", segment.batch);
+                let (item, mark) = tag_last(&mut segment.cells, tag).unwrap();
+                println!("            match tag_last(mut part.cells, {tag}u32) {{");
+                println!("                .None => {{ assert false }}, .Some((cell, mark)) => {{");
+                println!("                    assert mark == {mark}u32 && cell[0] == {item}u8");
+                println!("                    cell[0] += 2u8");
+                *item += 2;
+                println!("                }} }}");
+                println!("        }}");
+            } else {
+                println!("        .None => {{}}, .Some(_) => {{ assert false }}");
+            }
+            println!("    }}");
+        }
+        for (j, value) in data.into_iter().enumerate() {
+            println!("    assert raw{i}[{j}] == {value}u8");
+        }
+    }
+    let mut serial = 0;
+    for call in ["split<u8>", "split__u8", "split_bytes"] {
+        for width in [2, 3, 4, 11] {
+            let mut data = [3u8, 2, 4, 8, 9, 6, 1, 7, 5];
+            let i = serial;
+            serial += 1;
+            println!("    let v{i}: Vec<u8> = [3u8,2u8,4u8,8u8,9u8,6u8,1u8,7u8,5u8]");
+            println!("    let c{i} = {call}({width}u64, mut v{i}[..])");
+            let mut c = split_bytes(width, &mut data);
+            println!("    assert count<u8>(c{i}) == {}u64", count(&c));
+            for (name, index, value) in [("start", 0, 11), ("end", 1, 27)] {
+                let next = if index == 0 { start(&mut c) } else { end(&mut c) };
+                if let Some(row) = next {
+                    row[index] = value;
+                    println!("    match {name}<u8>(mut c{i}) {{ .Some(row) => {{ row[{index}] = {value}u8 }}, .None => {{ assert false }} }}");
+                } else {
+                    println!("    assert match {name}<u8>(mut c{i}) {{ .Some(_) => false, .None => true }}");
+                }
+            }
+            println!("    assert count<u8>(c{i}) == {}u64", count(&c));
+            for (j, value) in data.into_iter().enumerate() {
+                println!("    assert v{i}[{j}] == {value}u8");
+            }
         }
     }
     println!("}}");
@@ -155,11 +436,23 @@ def installed():
 @unittest.skipUnless(installed(), "requires rustc and Blood")
 class MutableExactChunkPass(unittest.TestCase):
     def test_chunk_arguments_match_rust(self):
+        self.check_chunks(LIB, ORACLE)
+
+    def test_live_chunks_match_rust(self):
+        items = self.check_chunks(LIB + CONSTRUCTORS, LIVE_ORACLE)
+        self.assertTrue(items["switched"]["todo"])
+        self.assertTrue(items["wrong_source"]["todo"])
+        self.assertTrue(items["modified_chunk"]["todo"])
+        for name in ("detached", "unpack"):
+            self.assertEqual(items[name]["todo"], "detached mutable chunk field")
+        self.check_chunks(LIB + CONSTRUCTORS, ORACLE)
+
+    def check_chunks(self, source, oracle_source):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "src").mkdir()
             (root / "Cargo.toml").write_text(MANIFEST)
-            (root / "src/lib.rs").write_text(LIB)
+            (root / "src/lib.rs").write_text(source)
             port = root / "port"
             translated = subprocess.run(
                 [*CLI, root / "Cargo.toml", port], capture_output=True, text=True
@@ -179,8 +472,12 @@ class MutableExactChunkPass(unittest.TestCase):
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
             self.assertIn("cursor overlap", items["replace"]["todo"])
             self.assertTrue(items["escape"]["todo"])
+            self.assertTrue(items["overlap"]["todo"])
+            self.assertTrue(items["escape_item"]["todo"])
+            self.assertTrue(items["other_item"]["todo"])
+            self.assertTrue(items["callback_write"]["todo"])
 
-            (root / "oracle.rs").write_text(LIB + ORACLE)
+            (root / "oracle.rs").write_text(source + oracle_source)
             subprocess.run(["rustc", "--edition=2021", "oracle.rs"], cwd=root, check=True)
             oracle = subprocess.run(
                 [root / "oracle"], cwd=root, check=True, capture_output=True, text=True
@@ -203,6 +500,7 @@ class MutableExactChunkPass(unittest.TestCase):
                 "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0",
                 output,
             )
+            return items
 
 
 if __name__ == "__main__":

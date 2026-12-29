@@ -4,10 +4,14 @@ use rustc_span::sym;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+pub(crate) fn rand_0_10_5_biased_configured() -> bool {
+    std::env::var_os("BA_RAND_0_10_5_BIASED").is_some()
+}
+
 pub(crate) mod views;
 pub(crate) mod owned_chain;
 mod vector_tree;
-pub(crate) use vector_tree::{BinaryTree, VectorTree};
+pub(crate) use vector_tree::{BinaryTree, MapTree, VectorTree};
 
 pub type Code = Result<String, String>;
 
@@ -51,6 +55,45 @@ pub fn uninhabited_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: usize) -> bo
         }
         _ => false,
     }
+}
+
+// TrustedLen is an unstable unsafe trait in core::iter with no lang item
+// or diagnostic entry. Discover it once by walking the core crate modules;
+// the trait is public, so item_children exposes it.
+pub fn trusted_len_def(tcx: TyCtxt<'_>) -> Option<rustc_span::def_id::DefId> {
+    use rustc_span::def_id::DefId;
+    let core = tcx
+        .crates(())
+        .iter()
+        .copied()
+        .find(|&cnum| tcx.crate_name(cnum).as_str() == "core")?;
+    let root = DefId {
+        krate: core,
+        index: rustc_span::def_id::DefIndex::from_u32(0),
+    };
+    let mut stack = vec![root];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(module) = stack.pop() {
+        if !visited.insert(module) || visited.len() > 2000 {
+            continue;
+        }
+        if !matches!(tcx.def_kind(module), hir::def::DefKind::Mod) {
+            continue;
+        }
+        for child in tcx.module_children(module).iter() {
+            let did = child.res.def_id();
+            if tcx.def_kind(did) == hir::def::DefKind::Trait
+                && tcx.item_name(did).as_str() == "TrustedLen"
+                && tcx.crate_name(did.krate).as_str() == "core"
+            {
+                return Some(did);
+            }
+            if matches!(tcx.def_kind(did), hir::def::DefKind::Mod) {
+                stack.push(did);
+            }
+        }
+    }
+    None
 }
 
 pub fn str_chars_def(tcx: TyCtxt<'_>) -> Option<rustc_span::def_id::DefId> {
@@ -1182,15 +1225,25 @@ pub(crate) fn replace_type_token(ty: &str, token: &str, replacement: &str) -> St
     out
 }
 
+pub struct ChunkSource {
+    pub wrapper: DefId,
+    pub constructor: hir::HirId,
+    pub input: usize,
+}
+
 pub struct Types<'tcx> {
+    pub mutable_chunk_sources: HashMap<DefId, ChunkSource>,
     pub parameterized_traits: RefCell<HashMap<DefId, bool>>,
     pub key_tables: HashSet<(DefId, rustc_span::Symbol)>,
+    pub visit_set: Option<String>,
+    pub map_trees: HashMap<DefId, MapTree>,
     pub vector_trees: HashMap<DefId, VectorTree>,
     pub binary_trees: HashMap<DefId, BinaryTree>,
     pub chain_iters: HashMap<DefId, owned_chain::ChainIter<'tcx>>,
     pub owned_chains: HashMap<DefId, owned_chain::Chain<'tcx>>,
     pub views: HashMap<DefId, views::View>,
     pub enum_views: HashMap<DefId, String>,
+    pub initial_records: HashMap<DefId, String>,
     pub imported_crates: HashSet<hir::def_id::CrateNum>,
     pub imported_functions: HashSet<DefId>,
     pub imported_boxes: HashMap<DefId, crate::lower::BoxReceiver>,
@@ -1706,6 +1759,27 @@ impl<'tcx> Types<'tcx> {
             }
         }
         true
+    }
+
+    // Recursive link vectors can hold opaque pointer-sized words. Only
+    // thin pointers to the same node type qualify. Bare raw pointers remain
+    // unrepresentable, including the elements of any other container.
+    pub fn recursive_link(&self, element: Ty<'tcx>) -> bool {
+        let ty::RawPtr(node, hir::Mutability::Mut) = *element.kind() else {
+            return false;
+        };
+        let ty::Adt(def, args) = *node.kind() else {
+            return false;
+        };
+        let tcx = self.tcx;
+        tcx.data_layout.pointer_size().bits() == 64
+            && def.did().is_local()
+            && def.is_struct()
+            && node.is_sized(tcx, ty::TypingEnv::fully_monomorphized())
+            && def.all_fields().any(|field| {
+                let ty = tcx.type_of(field.did).instantiate(tcx, args).skip_normalization();
+                self.vec_element(ty) == Some(element)
+            })
     }
 
     // Blood 0.0.19 accepts Vec.with_capacity<Node<T>> during checking but
@@ -2650,7 +2724,7 @@ impl<'tcx> Types<'tcx> {
         if !matches!(ty.kind(), ty::Alias(..)) {
             return None;
         }
-        // alloc's Vec IntoIter implements Iterator with Item exactly equal to
+        // Vec and array IntoIter implement Iterator with Item exactly equal to
         // its element parameter. Typeck can leave that projection rigid in a
         // generic body even though the impl is structural.
         if let ty::Alias(_, alias) = ty.kind()
@@ -2658,7 +2732,8 @@ impl<'tcx> Types<'tcx> {
             && self
                 .tcx
                 .is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)
-            && let Some(item) = self.vec_into_iter_item(alias.args.type_at(0))
+            && let Some(item) = self.contiguous_into_iter_item(alias.args.type_at(0))
+                .or_else(|| self.vec_drain_item(alias.args.type_at(0)))
         {
             return Some(item);
         }
@@ -2691,8 +2766,26 @@ impl<'tcx> Types<'tcx> {
         .then_some(item)
     }
 
-    // Ordered-map cursor iterators are finite snapshots of their remaining
-    // sequence. The vector representation consumes elements as `next` or
+    pub fn shared_table_cursor(&self, ty: Ty<'tcx>) -> bool {
+        let ty::Adt(def, _) = ty.kind() else {
+            return false;
+        };
+        matches!(
+            (self.tcx.crate_name(def.did().krate).as_str(), self.tcx.def_path_str(def.did()).as_str()),
+            ("alloc", "std::collections::btree_map::Iter"
+                | "std::collections::btree_map::Keys"
+                | "std::collections::btree_map::Values")
+            | ("std", "std::collections::hash_map::Iter"
+                | "std::collections::hash_map::Keys"
+                | "std::collections::hash_map::Values"
+                | "std::collections::hash_set::Iter")
+        )
+    }
+
+    // An existing cursor supplies its remaining sequence in Rust iteration
+    // order, including any randomized hash table order. This does not prove
+    // an order for constructing a cursor from a Blood Map or Set.
+    // The vector representation consumes elements as `next` or
     // `next_back` yields them, so no copying out of a generic view is needed.
     // Mutable iterators are excluded: yielding `&mut` elements would be a
     // stored loan rather than ownership of the remaining sequence.
@@ -2706,7 +2799,8 @@ impl<'tcx> Types<'tcx> {
             return None;
         }
         let path = tcx.def_path_str(def.did());
-        let supported = ["Iter", "Keys", "Values", "IntoIter", "IntoValues"]
+        let shared = self.shared_table_cursor(ty);
+        let supported = shared || ["Iter", "Keys", "Values", "IntoIter", "IntoValues"]
             .iter()
             .any(|name| {
                 path.ends_with(&format!("collections::btree::map::{name}"))
@@ -2715,25 +2809,46 @@ impl<'tcx> Types<'tcx> {
         if !supported {
             return None;
         }
-        // Keys and Values project just one half, but constructing the
-        // snapshot reads both. IntoValues also discards the keys up front.
-        let mut params = args.types();
-        let (key, value) = (params.next()?, params.next()?);
-        if (params.next().is_some() && !self.global_allocator(args))
-            || !self.snapshot_cloneable_data(key)
-            || !self.snapshot_cloneable_data(value)
-        {
+        let arity = if path == "std::collections::hash_set::Iter" { 1 } else { 2 };
+        if args.types().count() > arity && !self.global_allocator(args) {
+            return None;
+        }
+        // An existing shared cursor already owns the snapshot. Its abstract
+        // key and value need no Clone dispatch. Construction from a map is
+        // checked separately in sequence_cursor_constructor.
+        let parts = || args.types().take(arity);
+        let generic = shared && parts().all(|part| matches!(part.kind(), ty::Param(_)));
+        if !generic && !parts().all(|part| self.snapshot_cloneable_data(part)) {
             return None;
         }
         let item = tcx.get_diagnostic_item(sym::IteratorItem)?;
-        let projected = Ty::new_projection(tcx, ty::IsRigid::No, item, [ty]);
-        let env = self
-            .typing_env
-            .borrow()
-            .unwrap_or_else(ty::TypingEnv::fully_monomorphized);
+        // Prove the shared Item projection in the iterator definition's
+        // environment even while preparing a caller signature without an env.
+        let (source, env) = if generic {
+            (
+                tcx.type_of(def.did()).instantiate_identity().skip_normalization(),
+                ty::TypingEnv::post_analysis(tcx, def.did()),
+            )
+        } else {
+            let env = self.typing_env.borrow().unwrap_or_else(ty::TypingEnv::fully_monomorphized);
+            (ty, env)
+        };
+        let projected = Ty::new_projection(tcx, ty::IsRigid::No, item, [source]);
         let item = tcx
             .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(projected))
             .ok()?;
+        if generic {
+            let item = ty::EarlyBinder::bind(tcx, item).instantiate(tcx, args).skip_normalization();
+            let shared = |part: Ty<'tcx>| {
+                matches!(part.kind(), ty::Ref(_, inner, hir::Mutability::Not)
+                    if parts().any(|part| *inner == part))
+            };
+            let valid = match item.kind() {
+                ty::Tuple(fields) => fields.len() == 2 && fields.iter().all(shared),
+                _ => shared(item),
+            };
+            return valid.then_some(item);
+        }
         if item
             .walk()
             .filter_map(|arg| arg.as_type())
@@ -2848,6 +2963,11 @@ impl<'tcx> Types<'tcx> {
             // flat payload buffer, consumed from the back in iteration order.
             ty::Adt(def, args) if self.chain_iters.contains_key(&def.did()) => {
                 let iter = &self.chain_iters[&def.did()];
+                // An exclusive cursor cannot be stored or copied as owned data.
+                // Only its constructor and Iterator::next admit this loan.
+                if iter.mode.is_mut() {
+                    return Err("mutable chain cursor escape".into());
+                }
                 let element = iter.element.instantiate(self.tcx, args).skip_normalization();
                 Ok(format!("Vec<{}>", self.blood(element)?))
             }
@@ -2911,7 +3031,12 @@ impl<'tcx> Types<'tcx> {
                 if Some(id) == str_chars_def(tcx) {
                     return Ok("(str, u64)".into());
                 }
-                if let Some(element) = self.slice_iter_element(ty) {
+                if let Some(element) = self.mutable_slice_iter_element(ty) {
+                    // Retain the backing slice as a loan. Observers read the
+                    // half-open bounds without materializing its elements.
+                    return Ok(format!("([{}], (u64, u64))", self.blood(element)?));
+                }
+                if let Some(element) = self.sequence_iter_element(ty) {
                     // An existing cursor can expose its indices without
                     // materializing or copying any of its elements.
                     if wide_int(element)
@@ -2923,11 +3048,21 @@ impl<'tcx> Types<'tcx> {
                     let element = self.blood(element)?;
                     return Ok(format!("(Vec<{element}>, (u64, u64))"));
                 }
-                if self.vec_into_iter(ty) || self.tree_set_into_iter_item(ty).is_some() {
+                if self.contiguous_into_iter_item(ty).is_some()
+                    || self.tree_set_into_iter_item(ty).is_some()
+                {
                     return Ok(format!("Vec<{}>", self.blood(args.type_at(0))?));
                 }
                 if let Some(item) = self.vec_peekable_item(ty) {
                     return Ok(format!("Vec<{}>", self.blood(item)?));
+                }
+                if let Some(name) = &self.visit_set
+                    && let Some(key) = self.visit_key(ty)
+                {
+                    return Ok(format!("Vec<{name}<{}>>", self.blood(key)?));
+                }
+                if tcx.is_diagnostic_item(sym::Vec, id) && self.recursive_link(args.type_at(0)) {
+                    return Ok("Vec<u64>".into());
                 }
                 if tcx.is_diagnostic_item(sym::Vec, id)
                     || tcx.is_lang_item(id, crate::LangItem::Option)
@@ -2971,6 +3106,13 @@ impl<'tcx> Types<'tcx> {
                 }
                 if let Some(element) = self.tree_set_parts(ty) {
                     return Ok(format!("Vec<{}>", self.blood(element)?));
+                }
+                if self.thread_rng(ty) {
+                    self.witness_declarations.borrow_mut().insert(
+                        "BaRngHandle".into(),
+                        "pub struct BaRngHandle {}".to_string(),
+                    );
+                    return Ok("BaRngHandle".into());
                 }
                 if self.hash_map(ty) {
                     // The storage type itself has no Eq/Hash requirement.
@@ -3495,11 +3637,19 @@ impl<'tcx> Types<'tcx> {
         self.shared_handle_target(ty).is_some_and(|target| target.is_str())
     }
 
-    // A shared slice iterator is represented as a snapshot of the immutable
-    // slice plus its half-open cursor. The exact std type is recognized by
-    // crate and canonical path; user types with the same path in another
-    // crate do not match. Interior mutability or non-cloneable elements are
-    // rejected by the representation gate at use sites.
+    // Only the standard allocator, RandomState and plain, injectively
+    // represented integer keys may cross an ordered visit boundary.
+    pub(crate) fn visit_key(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(_, args) = *ty.kind() else { return None };
+        let set = self.vec_element(ty)?;
+        let ty::Adt(_, item) = *set.kind() else { return None };
+        if !self.global_allocator(args) || !self.hash_set(set) {
+            return None;
+        }
+        let key = item.type_at(0);
+        (key.is_integral() && !wide_int(key)).then_some(key)
+    }
+
     pub fn vec_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         match ty.kind() {
             ty::Adt(def, args) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
@@ -3507,6 +3657,45 @@ impl<'tcx> Types<'tcx> {
             }
             _ => None,
         }
+    }
+
+    pub fn mutable_slice_iter_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if self.tcx.crate_name(def.did().krate).as_str() == "core"
+            && matches!(self.tcx.def_path_str(def.did()).as_str(), "std::slice::IterMut" | "core::slice::IterMut")
+        {
+            args.types().next()
+        } else {
+            None
+        }
+    }
+
+    // A shared, exact double-ended sequence cursor is a snapshot in iteration
+    // order plus a half-open interval. For a heap this is the backing array
+    // order, and for a deque it spans both runs in logical order. Slice-only
+    // APIs such as as_slice must still require the actual core iterator.
+    pub fn sequence_iter_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        self.slice_iter_element(ty).or_else(|| self.collection_iter_element(ty))
+    }
+
+    pub fn collection_iter_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if self.tcx.crate_name(def.did().krate).as_str() == "alloc"
+            && matches!(
+                self.tcx.def_path_str(def.did()).as_str(),
+                "std::collections::linked_list::Iter"
+                    | "std::collections::vec_deque::Iter"
+                    | "std::collections::binary_heap::Iter"
+                    | "std::collections::btree_set::Iter"
+            )
+        {
+            return args.types().next();
+        }
+        None
     }
 
     pub fn slice_iter_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
@@ -3680,6 +3869,64 @@ impl<'tcx> Types<'tcx> {
 
     pub fn vec_into_iter(&self, ty: Ty<'tcx>) -> bool {
         self.vec_into_iter_item(ty).is_some()
+    }
+
+    // rand's thread generator handle carries no state Blood can observe:
+    // every handle shares the one entropy source behind the BaRandom service.
+    // Bind the canonical item while Cargo metadata independently proves the
+    // sole resolved rand crate is the official 0.10.5 registry package built
+    // without `unbiased`. Unknown or homonymous builds stay unsupported.
+    pub fn thread_rng(&self, ty: Ty<'tcx>) -> bool {
+        let ty::Adt(def, _) = ty.kind() else {
+            return false;
+        };
+        let id = def.did();
+        self.tcx.def_path_str(id) == "rand::prelude::ThreadRng"
+            && rand_0_10_5_biased_configured()
+    }
+
+    pub fn vec_drain_item(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if self.tcx.crate_name(def.did().krate).as_str() != "alloc"
+            || !matches!(self.tcx.def_path_str(def.did()).as_str(),
+                "std::vec::Drain" | "alloc::vec::Drain")
+            || !self.global_allocator(args)
+        {
+            return None;
+        }
+        let item = args.types().next()?;
+        (matches!(item.kind(), ty::Param(_)) || (item.is_primitive() && !wide_int(item)))
+            .then_some(item)
+    }
+
+    pub fn string_drain(&self, ty: Ty<'tcx>) -> bool {
+        ty.ty_adt_def().is_some_and(|def| {
+            self.tcx.crate_name(def.did().krate).as_str() == "alloc"
+                && matches!(self.tcx.def_path_str(def.did()).as_str(),
+                    "std::string::Drain" | "alloc::string::Drain")
+        })
+    }
+
+    // The initialized part of an array cursor is its remaining slice. Its
+    // length can be strictly smaller than the original const capacity N.
+    pub fn contiguous_into_iter_item(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        if let Some(item) = self.vec_into_iter_item(ty) {
+            return Some(item);
+        }
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if self.tcx.crate_name(def.did().krate).as_str() != "core"
+            || !matches!(self.tcx.def_path_str(def.did()).as_str(),
+                "std::array::IntoIter" | "core::array::IntoIter")
+        {
+            return None;
+        }
+        let item = args.type_at(0);
+        (matches!(item.kind(), ty::Param(_)) || (item.is_primitive() && !wide_int(item)))
+            .then_some(item)
     }
 
     // Peekable<Vec::IntoIter<T>> has the same finite remaining sequence as
@@ -4033,7 +4280,7 @@ impl<'tcx> Types<'tcx> {
         result
     }
 
-    fn projection_scope<'a>(&'a self, types: Vec<Ty<'tcx>>) -> impl Drop + use<'a, 'tcx> {
+    pub(crate) fn projection_scope<'a>(&'a self, types: Vec<Ty<'tcx>>) -> impl Drop + use<'a, 'tcx> {
         struct Guard<'a, 'tcx> {
             types: &'a Types<'tcx>,
             projections: BTreeSet<String>,
@@ -4262,6 +4509,10 @@ impl<'tcx> Types<'tcx> {
         self.blood(ty)
     }
 
+    pub fn chunk_wrapper(&self, id: DefId) -> bool {
+        self.mutable_chunk_sources.values().any(|source| source.wrapper == id)
+    }
+
     pub fn declaration(&self, id: DefId) -> Code {
         let tcx = self.tcx;
         let name = if id.is_local() {
@@ -4277,8 +4528,10 @@ impl<'tcx> Types<'tcx> {
             ));
         }
         if is_chunks_exact_mut(tcx, id) {
+            // Count complete chunks consumed at each end. Forward-only
+            // callers can keep constructing the cursor with just front.
             return Ok(format!(
-                "pub struct {name}<T> {{ data: Vec<T>, width: u64, front: u64 }}"
+                "pub struct {name}<T> {{ data: Vec<T>, width: u64, front: u64, back: u64 = 0 }}"
             ));
         }
         if let Some(impls) = self.implementations.get(&id) {
@@ -4376,6 +4629,14 @@ impl<'tcx> Types<'tcx> {
         } else {
             format!("{name}<{}>", params.join(", "))
         };
+        if let Some(tree) = self.map_trees.get(&id) {
+            let edges = ident(tree.edges);
+            let values = ident(tree.payload);
+            return Ok(format!(
+                "pub struct {name} {{ {edges}: Vec<Map<{}, u64>>, {values}: Vec<Option<{}>> }}",
+                params[0], params[1]
+            ));
+        }
         let text_snapshot = def.all_fields().any(|field| {
             shared_str(
                 tcx.type_of(field.did)
@@ -4460,6 +4721,12 @@ impl<'tcx> Types<'tcx> {
                     return Err(format!("copy array stored as vector {}.{}", name, field.name));
                 }
                 fields.push(format!("{}: {storage}", ident(field.name)));
+                // Keep raw cursors owned. A proven single-field wrapper also
+                // carries the original slice when built from a mutable input.
+                if self.chunk_wrapper(id) && let ty::Adt(_, args) = ty.kind() {
+                    let element = self.blood(args.types().next().ok_or("chunk view element")?)?;
+                    fields.push(format!("baChunkView: Option<[{element}]> = .None"));
+                }
             }
             let fields = fields.join(", ");
             if def.is_struct() {
@@ -4564,6 +4831,25 @@ fn in_std_io(tcx: TyCtxt<'_>, id: DefId, name: &str) -> bool {
 /// `std::io::Error`, never a same-named type of the program or a dependency.
 pub fn is_io_error(tcx: TyCtxt<'_>, id: DefId) -> bool {
     in_std_io(tcx, id, "Error")
+}
+
+
+// A trait whose only implementation in the whole crate graph is a single
+// blanket over a bare type parameter can never have a competing concrete
+// witness: coherence rejects every overlapping impl for the covered types,
+// so each dispatch on a covered receiver selects the blanket. Forwarding
+// rows can reproduce only the trait default bodies, which is sound exactly
+// when the blanket itself implements no items.
+pub fn unique_blanket_trait(tcx: TyCtxt<'_>, tr: DefId) -> bool {
+    let mut impls = tcx.all_impls(tr);
+    let Some(imp) = impls.next() else {
+        return false;
+    };
+    if impls.next().is_some() {
+        return false;
+    }
+    let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+    matches!(self_ty.kind(), ty::Param(_))
 }
 
 pub fn is_io_error_kind(tcx: TyCtxt<'_>, id: DefId) -> bool {

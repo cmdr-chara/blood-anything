@@ -490,22 +490,26 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             held.clone()
         };
-        let big_endian = self.big_endian_bytes(name);
-        let bytes: Vec<String> = (0..width / 8)
-            .map(|i| {
-                let shift = if big_endian { width - 8 - 8 * i } else { 8 * i };
-                if width == 8 {
-                    bits.clone()
-                } else {
-                    format!("(({bits} >> {shift}) & 255{unsigned}).to_u8()")
-                }
-            })
-            .collect();
+        let bytes = Self::byte_expressions(&bits, width, self.big_endian_bytes(name));
         Ok(block(&[
             format!("let {held}: {} = {}", self.ty(number)?, self.expr(receiver)?),
             format!("let {bits}: {unsigned} = {conversion}"),
             format!("[{}]", bytes.join(", ")),
         ]))
+    }
+
+    pub(super) fn byte_expressions(bits: &str, width: u64, big_endian: bool) -> Vec<String> {
+        let unsigned = format!("u{width}");
+        (0..width / 8)
+            .map(|i| {
+                let shift = if big_endian { width - 8 - 8 * i } else { 8 * i };
+                if width == 8 {
+                    bits.to_owned()
+                } else {
+                    format!("(({bits} >> {shift}) & 255{unsigned}).to_u8()")
+                }
+            })
+            .collect()
     }
 
     pub(super) fn integer(

@@ -1,0 +1,49 @@
+// Display for the single-line syntax errors exercised by the Rust oracle.
+priv fn diagnostic(pattern: str, span: Ext_regex_syntax__ast__Span, message: str) -> str {
+    let text = "regex parse error:\n    ".clone()
+    text.push(pattern)
+    text.push("\n    ")
+    for i in 1u64..span.start.column { text.push(" ") }
+    for i in span.start.column..span.end.column { text.push("^") }
+    text.push("\nerror: ")
+    text.push(message)
+    text
+}
+
+priv layer SyntaxDisplay: BaDisplay_Ext_regex_syntax__Error {
+    fn render(value: Ext_regex_syntax__Error) -> str {
+        match value {
+            .Parse { field0: err } => match err.kind {
+                .GroupUnclosed => diagnostic(err.pattern, err.span, "unclosed group"),
+                .ClassUnclosed => diagnostic(err.pattern, err.span, "unclosed character class"),
+                _ => { assert false }
+            },
+            .Translate { field0: err } => match err.kind {
+                .UnicodePropertyNotFound => diagnostic(err.pattern, err.span, "Unicode property not found"),
+                _ => { assert false }
+            }
+        }
+    }
+}
+
+priv layer MetaDisplay: BaDisplay_Ext_regex_automata__meta__BuildError {
+    fn render(value: Ext_regex_automata__meta__BuildError) -> str {
+        match value.kind {
+            .NFA { field0: err } => {
+                assert match err.kind { .InvalidCaptureIndex { .. } => true, _ => false }
+                "error building NFA".clone()
+            },
+            _ => { assert false }
+        }
+    }
+}
+
+priv fn nfa_error(move cause: Ext_regex_automata__nfa__thompson__error__BuildErrorKind) -> Ext_regex_automata__meta__BuildError {
+    let nfa = Ext_regex_automata__nfa__thompson__BuildError { kind: move cause }
+    Ext_regex_automata__meta__BuildError { kind: .NFA { field0: move nfa } }
+}
+
+priv fn syntax_error(id: u32, move cause: Ext_regex_syntax__Error) -> Ext_regex_automata__meta__BuildError {
+    let pattern = Ext_regex_automata__PatternID { field0: Ext_regex_automata__util__primitives__SmallIndex { field0: id } }
+    Ext_regex_automata__meta__BuildError { kind: .Syntax { pid: pattern, err: move cause } }
+}

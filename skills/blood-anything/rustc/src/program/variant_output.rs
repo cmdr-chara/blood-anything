@@ -144,3 +144,84 @@ impl VariantOutput {
         Some((proof, witness?))
     }
 }
+
+impl VariantOutput {
+    pub(super) fn initial<'tcx>(
+        types: &Types<'tcx>,
+        body: &'tcx hir::Body<'tcx>,
+        output: Ty<'tcx>,
+    ) -> Option<(Self, String)> {
+        let ty::Adt(def, args) = *output.kind() else {
+            return None;
+        };
+        let name = types.initial_records.get(&def.did())?;
+        let check = types.tcx.typeck_body(body.id());
+        let tail = direct_tail(body.value)?;
+        let mut exits = Exits::default();
+        exits.visit_expr(body.value);
+        if exits.unsupported || !exits.values.is_empty() || !check.expr_adjustments(tail).is_empty()
+        {
+            return None;
+        }
+        let mut proof = Self::default();
+        match tail.kind {
+            ExprKind::Struct(_, fields, hir::StructTailExpr::None) => {
+                if def.has_dtor(types.tcx) {
+                    for field in fields {
+                        let expr = field.expr;
+                        let ty = check.expr_ty(expr);
+                        if !check.expr_adjustments(expr).is_empty()
+                            || !(initial_record::zero(expr)
+                                || loan_option_none(types.tcx, check, expr)
+                                || ty.ty_adt_def().is_some_and(|d| d.is_phantom_data())
+                                    && matches!(expr.kind, ExprKind::Path(ref path)
+                                        if matches!(check.qpath_res(path, expr.hir_id), Res::Def(DefKind::Ctor(..), _))))
+                        {
+                            return None;
+                        }
+                    }
+                }
+                proof.constructors.insert(tail.hir_id);
+            }
+            ExprKind::Call(fun, _)
+                if let ExprKind::Path(ref path) = fun.kind
+                    && let Res::Def(DefKind::Fn | DefKind::AssocFn, target) =
+                        check.qpath_res(path, fun.hir_id) =>
+            {
+                let target = if types
+                    .tcx
+                    .is_diagnostic_item(rustc_span::sym::default_fn, target)
+                {
+                    let env =
+                        ty::TypingEnv::post_analysis(types.tcx, body.value.hir_id.owner.def_id);
+                    ty::Instance::try_resolve(
+                        types.tcx,
+                        env,
+                        target,
+                        types.tcx.mk_args(&[output.into()]),
+                    )
+                    .ok()??
+                    .def_id()
+                } else {
+                    target
+                };
+                if !target.is_local() || types.tcx.trait_of_assoc(target).is_some() {
+                    return None;
+                }
+                proof.calls.insert(tail.hir_id, target);
+            }
+            _ => return None,
+        }
+        let params = args
+            .types()
+            .map(|t| types.blood(t))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let suffix = if params.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", params.join(", "))
+        };
+        Some((proof, format!("{name}{suffix}")))
+    }
+}

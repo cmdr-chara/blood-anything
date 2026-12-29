@@ -206,6 +206,28 @@ impl Count for Acc {
     fn add(&mut self, n: u32) { self.v = self.v * 10 + n; }
 }
 pub fn loan<T>(v: &mut T) -> Lease<'_, T> { Lease(&mut *v) }
+pub struct Container<T> { pub value: T, pub count: u32 }
+pub struct View<'a, T> { pub source: &'a mut Container<T> }
+pub fn lend<T>(v: &mut Container<T>) -> View<'_, T> { View { source: v } }
+pub fn noisy<T>(v: &mut Container<T>) -> View<'_, T> {
+    v.count += 1;
+    View { source: v }
+}
+impl View<'_, u32> {
+    fn bump(self) {
+        self.source.count += 7;
+        self.source.value += self.source.count;
+    }
+}
+pub fn use_view(v: &mut Container<u32>) -> u32 {
+    let w = lend(v);
+    w.bump();
+    v.value
+}
+pub fn wrapped(seed: u32) -> u32 {
+    let mut v = Container { value: seed % 100, count: 1 };
+    use_view(&mut v)
+}
 pub fn through<T: Count>(a: &mut T) {
     let mut r = loan(a);
     r.touch(8);
@@ -268,9 +290,9 @@ pub fn computed(pair: &mut [Acc; 2], i: usize) {
 """
         with tempfile.TemporaryDirectory() as root:
             report, items, out = translate(source, root, "--verify", "--edges", "--count", "64")
-            self.assertTrue({"run", "concrete"} <= set(report["verified_symbols"]))
-            self.assertGreaterEqual(report["verified_samples"], 128)
-            for name in ("generic", "Bad_borrow", "via_bad", "capture", "stored",
+            self.assertTrue({"run", "concrete", "wrapped"} <= set(report["verified_symbols"]))
+            self.assertGreaterEqual(report["verified_samples"], 192)
+            for name in ("generic", "Bad_borrow", "via_bad", "capture", "stored", "noisy",
                          "guarded", "effect", "computed"):
                 self.assertTrue(items[name]["todo"], name)
             (out / "direct.blood").write_text("""namespace baport
@@ -287,6 +309,13 @@ test "direct, specialized and in-place loans share one owner" {
     let d = loan__Acc(mut owner)
     generic__Acc(mut d[0])
     assert owner[0].v == 168377
+    let state: [Container<u32>; 1] = [Container<u32> { value: 4, count: 1 }]
+    let first = lend<u32>(mut state)
+    first[0].count += 7
+    let second = lend<u32>(mut state)
+    second[0].value += second[0].count
+    assert state[0].value == wrapped(4)
+    assert state[0].count == 8
 }
 """)
             result = subprocess.run(

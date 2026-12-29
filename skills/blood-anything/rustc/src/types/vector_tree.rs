@@ -5,6 +5,14 @@
 use super::*;
 use rustc_span::Symbol;
 
+// Parallel vectors represent a private recursive map. Index zero is
+// the root and each edge points at a distinct, later index.
+#[derive(Clone, Copy)]
+pub(crate) struct MapTree {
+    pub edges: Symbol,
+    pub payload: Symbol,
+}
+
 pub(crate) struct VectorTree {
     pub children: Symbol,
     payload: Symbol,
@@ -24,6 +32,7 @@ pub(crate) struct BinaryTree {
 
 enum BinaryPayload {
     Leading(Symbol),
+    Optional(Symbol),
     Pair {
         leading: bool,
         value: Symbol,
@@ -54,6 +63,53 @@ impl<'tcx> Types<'tcx> {
                 .all(|field| !self.tcx.visibility(field.did).is_public())
     }
 
+    pub(crate) fn map_tree_args(&self, ty: Ty<'tcx>) -> Option<ty::GenericArgsRef<'tcx>> {
+        if self.map_trees.is_empty() {
+            return None;
+        }
+        let ty::Ref(_,inner,_) = *ty.kind() else { return None };
+        let ty::Adt(def,args) = *inner.kind() else { return None };
+        if !def.is_struct() || !def.did().is_local() {
+            return None;
+        }
+        def.all_fields().find_map(|field| {
+            let field = field.ty(self.tcx,args).skip_normalization();
+            let ty::Adt(node,params) = *field.kind() else { return None };
+            self.map_trees.contains_key(&node.did()).then_some(params)
+        })
+    }
+
+    pub(crate) fn map_tree(&self, id: DefId) -> Option<MapTree> {
+        let tcx = self.tcx;
+        if !id.is_local() || tcx.def_kind(id) != hir::def::DefKind::Struct
+            || tcx.generics_of(id).count() != 2
+        {
+            return None;
+        }
+        let def = tcx.adt_def(id);
+        let fields = &def.non_enum_variant().fields;
+        if !self.private_tree_node(def) || def.has_dtor(tcx)
+            || fields.len() != 2 || def.non_enum_variant().ctor.is_some()
+        {
+            return None;
+        }
+        let node = tcx.type_of(id).instantiate_identity().skip_normalization();
+        let mut edges = None;
+        let mut payload = None;
+        for field in fields {
+            let ty = tcx.type_of(field.did).instantiate_identity().skip_normalization();
+            if let ty::Adt(_, args) = *ty.kind()
+                && self.hash_map(ty) && args.type_at(0).is_param(0)
+                && args.type_at(1) == node
+            {
+                edges = Some(field.name);
+            } else if self.option_payload(ty)?.is_param(1) {
+                payload = Some(field.name);
+            }
+        }
+        Some(MapTree { edges: edges?, payload: payload? })
+    }
+
     pub(crate) fn binary_tree(
         &self,
         id: DefId,
@@ -74,6 +130,14 @@ impl<'tcx> Types<'tcx> {
                     && matches!(field_type(value).kind(), ty::Param(_)) =>
             {
                 ([left, right], BinaryPayload::Leading(value.name))
+            }
+            [value, left, right]
+                if fields
+                    .iter()
+                    .all(|field| !tcx.visibility(field.did).is_public())
+                    && matches!(self.option_payload(field_type(value))?.kind(), ty::Param(_)) =>
+            {
+                ([left, right], BinaryPayload::Optional(value.name))
             }
             [value, metadata, left, right]
                 if self.private_tree_node(def)
@@ -126,11 +190,16 @@ impl<'tcx> Types<'tcx> {
                 return None;
             }
         }
+        let suffix = if matches!(payload, BinaryPayload::Optional(_)) {
+            "Optional"
+        } else {
+            "Branch"
+        };
         Some(BinaryTree {
             children: children.map(|field| field.name),
+            pack: unique(format!("baPack{suffix}")),
+            open: unique(format!("baOpen{suffix}")),
             payload,
-            pack: unique("baPackBranch".into()),
-            open: unique("baOpenBranch".into()),
         })
     }
 
@@ -188,6 +257,7 @@ impl BinaryTree {
     pub fn storage(&self, element: &str) -> String {
         match &self.payload {
             BinaryPayload::Leading(_) => format!("Vec<({element}, u64)>"),
+            BinaryPayload::Optional(_) => format!("Vec<(Option<{element}>, u64)>"),
             BinaryPayload::Pair {
                 scalar,
                 leading: true,
@@ -221,7 +291,7 @@ impl BinaryTree {
         // Pop their root before reversing the descendants for the split.
         let pop = "let first = match (try rows.pop()) { .Ok(v) => v, .Err(_) => { assert false } }";
         let (write, read, init) = match payload {
-            BinaryPayload::Leading(value) => {
+            BinaryPayload::Leading(value) | BinaryPayload::Optional(value) => {
                 let value = ident(value);
                 (
                     format!("rows.push((node.{value}, size))\n        {append}"),

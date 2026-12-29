@@ -30,6 +30,58 @@ use std::collections::{BTreeSet, BTreeMap, HashMap, HashSet};
 
 pub const RC_IDENTITY: &str = "BaOpaqueRcIdentity";
 
+// A method-generic predicate can only read the item for the duration of
+// the call. No part of its environment may appear in the returned value.
+pub(crate) fn cursor_predicate(tcx: ty::TyCtxt<'_>, method: DefId) -> bool {
+    let Some(owner) = tcx.trait_of_assoc(method) else { return false };
+    let Some(iterator) = tcx.lang_items().iterator_trait() else { return false };
+    if !method.is_local() || !super::trait_includes(tcx, owner, iterator)
+        || tcx.generics_of(owner).count() != 1 || tcx.generics_of(method).own_params.len() != 1
+    {
+        return false;
+    }
+    let sig = tcx.instantiate_bound_regions_with_erased(tcx.fn_sig(method).instantiate_identity().skip_normalization());
+    let [receiver, predicate] = sig.inputs() else { return false };
+    let Some(item) = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem) else { return false };
+    let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, [tcx.types.self_param]);
+    if sig.safety().is_unsafe()
+        || !matches!(receiver.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if *inner == tcx.types.self_param)
+        || !matches!(predicate.kind(), ty::Param(p) if p.index == 1)
+        || !matches!(sig.output().kind(), ty::Adt(def, args)
+            if tcx.is_lang_item(def.did(), LangItem::Option) && args.type_at(0) == projection)
+    {
+        return false;
+    }
+    let mut callable = false;
+    let mut boolean = false;
+    for (clause, _) in tcx.explicit_clauses_of(method).clauses {
+        if let Some(bound) = clause.as_trait_clause() {
+            let bound = bound.skip_binder();
+            if tcx.is_lang_item(bound.def_id(), LangItem::Sized) { continue; }
+            if bound.self_ty() != *predicate || !tcx.is_lang_item(bound.def_id(), LangItem::FnOnce)
+                || !matches!(bound.trait_ref.args.type_at(1).kind(), ty::Tuple(inputs)
+                    if matches!(inputs.as_slice(), [arg] if matches!(arg.kind(),
+                        ty::Ref(region, value, hir::Mutability::Not) if region.is_bound() && *value == projection)))
+            {
+                return false;
+            }
+            callable = true;
+        } else if let Some(bound) = clause.as_projection_clause() {
+            let bound = bound.skip_binder();
+            if !tcx.is_lang_item(tcx.parent(bound.def_id()), LangItem::FnOnce)
+                || bound.projection_term.self_ty() != *predicate
+                || bound.term.as_type() != Some(tcx.types.bool)
+            {
+                return false;
+            }
+            boolean = true;
+        } else {
+            return false;
+        }
+    }
+    callable && boolean
+}
+
 pub struct CellSetter<'tcx> {
     pub cell: String,
     pub field: String,
@@ -457,7 +509,7 @@ impl<'tcx> Types<'tcx> {
         );
     }
 
-    // A single exclusive borrow plus scalar state can cross a mutable
+    // A single exclusive borrow plus separate state can cross a mutable
     // boundary as one record. Its owner supplies the referent in place,
     // so neither construction nor returning the record by value is valid.
     pub(crate) fn exclusive_view_field(&self, id: DefId) -> Option<Symbol> {
@@ -485,6 +537,26 @@ impl<'tcx> Types<'tcx> {
             || def.non_enum_variant().fields.len() < 2
         {
             return None;
+        }
+        // A parametric exclusive owner and its separate state are a
+        // borrow-only input. Check every use of the loan below before the
+        // ordinary trait lowerer can see the projected cursor value.
+        if def.non_enum_variant().fields.len() == 2 {
+            let mut fields = def.all_fields().map(|field| {
+                let ty = tcx.type_of(field.did).instantiate_identity().skip_normalization();
+                (field.name, ty)
+            });
+            let a = fields.next()?;
+            let b = fields.next()?;
+            for ((name, loan), (_, state)) in [(a, b), (b, a)] {
+                if let ty::Ref(_, target, hir::Mutability::Mut) = *loan.kind()
+                    && matches!(target.kind(), ty::Param(_))
+                    && matches!(state.kind(), ty::Param(_))
+                    && state != target
+                {
+                    return Some((name, loan));
+                }
+            }
         }
         let mut loan = None;
         for field in def.all_fields() {
@@ -1281,6 +1353,174 @@ impl<'tcx> Types<'tcx> {
         })
     }
 
+    // A borrowed Result slot must travel with the independent cursor on
+    // mutable calls. Keep the ordinary read-only projection for shared calls.
+    fn result_slot(&self, root: DefId, inner: Ty<'tcx>) -> Option<(Symbol, String)> {
+        let tcx = self.tcx;
+        let def = tcx.adt_def(root);
+        if !root.is_local() || !def.is_struct() || def.has_dtor(tcx)
+            || self.names.contains_key(&root) || def.non_enum_variant().fields.len() != 2
+        {
+            return None;
+        }
+        let mut fields = def.all_fields().map(|f| {
+            (f.name, tcx.type_of(f.did).instantiate_identity().skip_normalization())
+        });
+        let a = fields.next()?;
+        let b = fields.next()?;
+        let ty::Adt(_, args) = inner.kind() else { return None };
+        for ((slot, loan), (cursor, state)) in [(a, b), (b, a)] {
+            if let ty::Ref(_, target, hir::Mutability::Mut) = *loan.kind()
+                && let Some((ok, err)) = super::result_parts(tcx, target)
+                && ok.is_unit()
+                && let ty::Param(e) = err.kind()
+                && let ty::Param(i) = state.kind()
+                && i.index != e.index
+                && self.views.get(&root)?.fields.contains_key(&cursor)
+            {
+                let name = format!("Ba{}Mut", self.views[&root].name);
+                let state = args.type_at(i.index as usize);
+                let error = args.type_at(e.index as usize);
+                if self.borrowed(state) || self.borrowed(error)
+                    || !(matches!(error.kind(), ty::Param(_))
+                        || (error.is_primitive() && !super::wide_int(error)))
+                {
+                    return None;
+                }
+                let mapped = applied(&name, &[self.blood(state).ok()?, self.blood(error).ok()?]);
+                self.witness_declarations.borrow_mut().entry(name.clone()).or_insert_with(|| {
+                    format!("pub struct {name}<I, E> {{ {}: I, {}: std.Result<(), E> }}",
+                        ident(cursor), ident(slot))
+                });
+                return Some((slot, mapped));
+            }
+        }
+        None
+    }
+
+    // Consuming a wrapper moves its exclusive result loan into a local.
+    // Only the cursor may be polled, and the loan must only be written.
+    pub(crate) fn result_reduction(
+        &self, body: &'tcx hir::Body<'tcx>, owner: Ty<'tcx>,
+    ) -> Option<(String, hir::HirId, hir::HirId)> {
+        let tcx = self.tcx;
+        let root = owner.ty_adt_def()?.did();
+        let E::Block(block, None) = body.value.kind else { return None };
+        let [stmt] = block.stmts else { return None };
+        let hir::StmtKind::Let(local) = stmt.kind else { return None };
+        let PatKind::Binding(hir::BindingMode::NONE, alias, _, None) = local.pat.kind else { return None };
+        let PatKind::Binding(_, input, _, None) = body.params[0].pat.kind else { return None };
+        let init = local.init?;
+        let E::Field(base, field) = init.kind else { return None };
+        let E::MethodCall(_, reduce, _, _) = block.expr?.kind else { return None };
+        let E::MethodCall(_, cursor, [_, callback], _) = reduce.kind else { return None };
+        let E::Field(place, other) = cursor.kind else { return None };
+        let check = tcx.typeck_body(body.id());
+        let method = check.type_dependent_def_id(reduce.hir_id)?;
+        let tr = tcx.trait_of_assoc(method)?;
+        let forward = tcx.lang_items().iterator_trait() == Some(tr)
+            && tcx.item_name(method).as_str() == "try_fold";
+        let reverse = tcx.crate_name(tr.krate).as_str() == "core"
+            && tcx.item_name(tr).as_str() == "DoubleEndedIterator"
+            && tcx.item_name(method).as_str() == "try_rfold";
+        let E::Closure(closure) = callback.kind else { return None };
+        if !(forward || reverse) || local.els.is_some()
+            || !local_path(base, input) || !local_path(place, input)
+            || !check.expr_adjustments(base).is_empty() || !check.expr_adjustments(place).is_empty()
+            || check.pat_ty(local.pat) != check.expr_ty(init)
+            || check.node_args(reduce.hir_id).type_at(0) != check.expr_ty(cursor)
+        {
+            return None;
+        }
+        // An owned cursor is consumed after the callback. Copy rules out
+        // observable destruction when its storage remains in the caller.
+        let state = check.expr_ty(cursor);
+        let env = ty::TypingEnv::post_analysis(tcx, body.value.hir_id.owner.def_id);
+        if !matches!(state.kind(), ty::Param(_))
+            && (state.has_non_region_param() || !tcx.type_is_copy_modulo_regions(env, state)
+                || crate::lower::iterator_method_overridden(tcx, env, method, state))
+        {
+            return None;
+        }
+        let (slot, mapped) = self.result_slot(root, owner)?;
+        if field.name != slot || other.name == slot {
+            return None;
+        }
+        struct Uses<'tcx> {
+            tcx: ty::TyCtxt<'tcx>,
+            input: hir::HirId,
+            place: hir::HirId,
+            alias: hir::HirId,
+            callback: hir::def_id::LocalDefId,
+            invalid: bool,
+        }
+        impl<'tcx> Visitor<'tcx> for Uses<'tcx> {
+            fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+                if let E::Assign(lhs, rhs, _) = expr.kind
+                    && let E::Unary(hir::UnOp::Deref, path) = lhs.kind
+                    && local_path(path, self.alias)
+                    && self.tcx.hir_parent_iter(path.hir_id).find_map(|(_, node)| {
+                        if let hir::Node::Expr(e) = node && let E::Closure(c) = e.kind {
+                            Some(c.def_id)
+                        } else {
+                            None
+                        }
+                    }) == Some(self.callback)
+                {
+                    self.visit_expr(rhs);
+                    return;
+                }
+                self.invalid |= local_path(expr, self.alias)
+                    || (local_path(expr, self.input) && expr.hir_id != self.place);
+                if let E::Closure(c) = expr.kind {
+                    self.visit_body(self.tcx.hir_body(c.body));
+                } else {
+                    hir::intravisit::walk_expr(self, expr);
+                }
+            }
+        }
+        let mut scan = Uses {
+            tcx, input, place: place.hir_id, alias, callback: closure.def_id, invalid: false,
+        };
+        scan.visit_expr(block.expr?);
+        (!scan.invalid).then_some((mapped, alias, reduce.hir_id))
+    }
+
+    fn derived_result_debug(&self, body: &'tcx hir::Body<'tcx>, inner: Ty<'tcx>) -> bool {
+        let tcx = self.tcx;
+        let Some(debug) = tcx.get_diagnostic_item(rustc_span::sym::Debug) else { return false };
+        let id = body.value.hir_id.owner.def_id.to_def_id();
+        let derived = |method| {
+            matches!(tcx.def_kind(method), DefKind::AssocFn)
+                && tcx.impl_of_assoc(method).is_some_and(|imp| {
+                    tcx.is_automatically_derived(imp)
+                        && tcx.impl_opt_trait_ref(imp).is_some_and(|r| {
+                            let bound = r.instantiate_identity().skip_normalization();
+                            bound.def_id == debug && bound.self_ty().ty_adt_def() == inner.ty_adt_def()
+                                && self.automatic_impl(bound.self_ty(), debug, rustc_span::sym::Debug)
+                        })
+                })
+        };
+        if derived(id) {
+            return true;
+        }
+        // A direct formatter forwarder must pass the same full view.
+        let E::Block(block, None) = body.value.kind else { return false };
+        let Some(call) = block.expr.filter(|_| block.stmts.is_empty()) else { return false };
+        let E::Call(callee, [value, formatter]) = call.kind else { return false };
+        let check = tcx.typeck_body(body.id());
+        let ty::FnDef(method, args) = *check.expr_ty(callee).kind() else { return false };
+        let env = ty::TypingEnv::post_analysis(tcx, id);
+        let [input, output] = body.params else { return false };
+        let PatKind::Binding(_, binding, _, None) = input.pat.kind else { return false };
+        let PatKind::Binding(_, dest, _, None) = output.pat.kind else { return false };
+        matches!(tcx.def_kind(method), DefKind::AssocFn)
+            && tcx.trait_of_assoc(method) == Some(debug)
+            && local_path(value, binding) && local_path(formatter, dest)
+            && matches!(ty::Instance::try_resolve(tcx, env, method, args.skip_binder()),
+                Ok(Some(instance)) if derived(instance.def_id()))
+    }
+
     pub fn input_type(
         &self,
         body: &'tcx hir::Body<'tcx>,
@@ -1393,6 +1633,19 @@ impl<'tcx> Types<'tcx> {
         {
             return self.view_type(root, inner);
         }
+        // The built-in Debug derive only formats fields through shared
+        // references. It needs the complete slot as well as the cursor.
+        if mutability == hir::Mutability::Not && index == 0 && loan.is_none() && rc.is_none()
+            && self.derived_result_debug(body, inner)
+            && let Some((_, mapped)) = self.result_slot(root, inner)
+        {
+            return Ok(mapped);
+        }
+        let result_slot = if mutability == hir::Mutability::Mut && loan.is_none() && rc.is_none() {
+            self.result_slot(root, inner)
+        } else {
+            None
+        };
         match pat.kind {
             PatKind::Binding(hir::BindingMode::NONE, binding, _, None) => {
                 let mut scan = Uses {
@@ -1403,6 +1656,7 @@ impl<'tcx> Types<'tcx> {
                     wrapped: loan.map(|_| (binding_root, root)),
                     view_tail: view_tail.filter(|_| loan.is_none()),
                     complete: view.is_none().then_some(root),
+                    result_slot: result_slot.as_ref().map(|(field, _)| *field),
                     shared_projection: rc.is_some() || loan.is_some(),
                     optional_projection: false,
                     error: None,
@@ -1442,7 +1696,9 @@ impl<'tcx> Types<'tcx> {
             PatKind::Wild => (),
             _ => return Err("destructuring partial struct".into()),
         }
-        if view.is_some() {
+        if let Some((_, mapped)) = result_slot {
+            Ok(mapped)
+        } else if view.is_some() {
             self.view_type(root, inner)
         } else {
             self.signature_type(inner)
@@ -1579,6 +1835,7 @@ struct Uses<'a, 'tcx> {
     wrapped: Option<(DefId, DefId)>,
     view_tail: Option<hir::HirId>,
     complete: Option<DefId>,
+    result_slot: Option<Symbol>,
     shared_projection: bool,
     optional_projection: bool,
     error: Option<String>,
@@ -1630,6 +1887,42 @@ impl<'tcx> Uses<'_, 'tcx> {
         let tcx = self.types.tcx;
         let check = self.check;
         self.check_adjustments(expr)?;
+        if let Some(slot) = self.result_slot {
+            if tcx.hir_parent_iter(expr.hir_id).any(|(_, node)| {
+                matches!(node, hir::Node::Expr(e) if matches!(e.kind, E::Closure(_)))
+            }) {
+                return Err("captured result loan".into());
+            }
+            // No aliases, replacement of the lender or whole-value transfers.
+            // A local mutable receiver is checked independently at its entry.
+            let hir::Node::Expr(parent) = tcx.parent_hir_node(expr.hir_id) else {
+                return Err("stored result loan".into());
+            };
+            match parent.kind {
+                E::Field(_, field) if field.name == slot => {
+                    let hir::Node::Expr(place) = tcx.parent_hir_node(parent.hir_id) else {
+                        return Err("stored result slot".into());
+                    };
+                    if matches!(place.kind, E::Unary(hir::UnOp::Deref, _))
+                        && check.type_dependent_def_id(place.hir_id).is_none()
+                        && check.expr_adjustments(parent).is_empty()
+                        && let hir::Node::Expr(write) = tcx.parent_hir_node(place.hir_id)
+                        && matches!(write.kind, E::Assign(lhs, _, _) if lhs.hir_id == place.hir_id)
+                    {
+                        return Ok(());
+                    }
+                    return Err("unproven result slot write".into());
+                }
+                E::Field(..) => (),
+                E::MethodCall(_, receiver, _, _) if receiver.hir_id == expr.hir_id
+                    && self.borrowed_input(parent, expr.hir_id) == Some(current)
+                    && let Some(method) = check.type_dependent_def_id(parent.hir_id)
+                    && method.is_local() && tcx.trait_of_assoc(method).is_none()
+                    && matches!(check.expr_ty_adjusted(expr).kind(),
+                        ty::Ref(_, _, hir::Mutability::Mut)) => return Ok(()),
+                _ => return Err("unsupported result loan use".into()),
+            }
+        }
         if self
             .types
             .rc_leaf_adjustment(check.expr_ty(expr), check.expr_ty_adjusted(expr))
@@ -1690,6 +1983,7 @@ impl<'tcx> Uses<'_, 'tcx> {
             match parent.kind {
                 E::Assign(place, rhs, _)
                     if self.wrapped.is_none()
+                        && self.types.exclusive_view_field(current).is_none()
                         && place.hir_id == child
                         && check.expr_ty_adjusted(place).peel_refs().ty_adt_def().map(|d| d.did())
                             == Some(current)
@@ -1771,6 +2065,19 @@ impl<'tcx> Uses<'_, 'tcx> {
                             if !matches!(base.kind, E::Path(_)) {
                                 break;
                             }
+                            if matches!(target.kind(), ty::Param(_)) {
+                                if check.expr_ty(base).is_ref() && self.debug_field(parent) {
+                                    return Ok(());
+                                }
+                                if self.cursor_loan(base, parent, target) {
+                                    self.shared_projection |= matches!(
+                                        check.expr_ty(base).kind(),
+                                        ty::Ref(_, _, hir::Mutability::Not)
+                                    );
+                                    return Ok(());
+                                }
+                                break;
+                            }
                             if matches!(
                                 check.expr_ty(base).kind(),
                                 ty::Ref(_, _, hir::Mutability::Mut)
@@ -1848,6 +2155,89 @@ impl<'tcx> Uses<'_, 'tcx> {
             "whole use of partial struct {}",
             tcx.def_path_str(current)
         ))
+    }
+
+    // DebugStruct::field reads the referent immediately via Debug for
+    // &mut T. The shared reborrow cannot escape through the formatter.
+    fn debug_field(&self, field: &hir::Expr<'tcx>) -> bool {
+        let tcx = self.types.tcx;
+        let check = self.check;
+        let hir::Node::Expr(parent) = tcx.parent_hir_node(field.hir_id) else { return false };
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, _) = parent.kind else {
+            return false;
+        };
+        let hir::Node::Expr(call) = tcx.parent_hir_node(parent.hir_id) else { return false };
+        let E::MethodCall(_, builder, [_, value], _) = call.kind else { return false };
+        let Some(method) = check.type_dependent_def_id(call.hir_id) else { return false };
+        let Some(def) = check.expr_ty_adjusted(builder).peel_refs().ty_adt_def() else {
+            return false;
+        };
+        value.hir_id == parent.hir_id
+            && !method.is_local()
+            && tcx.trait_of_assoc(method).is_none()
+            && tcx.item_name(method).as_str() == "field"
+            && matches!(tcx.def_path_str(def.did()).as_str(),
+                "core::fmt::DebugStruct" | "std::fmt::DebugStruct")
+    }
+
+    // The owner slot is the cursor itself. Permit trait dispatch on that
+    // slot and writes through the reference, never a change of referent.
+    fn cursor_loan(
+        &self,
+        base: &hir::Expr<'tcx>,
+        field: &hir::Expr<'tcx>,
+        target: Ty<'tcx>,
+    ) -> bool {
+        let tcx = self.types.tcx;
+        let check = self.check;
+        let ty::Ref(_, _, mode) = *check.expr_ty(base).kind() else { return false };
+        let hir::Node::Expr(parent) = tcx.parent_hir_node(field.hir_id) else { return false };
+        if let E::MethodCall(_, receiver, [_], _) = parent.kind
+            && receiver.hir_id == field.hir_id
+            && mode.is_mut()
+            && matches!(check.expr_ty_adjusted(field).kind(),
+                ty::Ref(_, inner, hir::Mutability::Mut) if *inner == target)
+            && let Some(method) = check.type_dependent_def_id(parent.hir_id)
+            && cursor_predicate(tcx, method)
+            && check.node_args(parent.hir_id).type_at(0) == target
+            && !self.types.borrowed(check.expr_ty(parent))
+        {
+            return true;
+        }
+        if !tcx.param_env(field.hir_id.owner.def_id).caller_bounds().any(|clause| {
+            clause.as_trait_clause().is_some_and(|bound| {
+                let bound = bound.skip_binder();
+                bound.self_ty() == target && tcx.is_lang_item(bound.def_id(), LangItem::Iterator)
+            })
+        }) {
+            return false;
+        }
+        if let E::Unary(hir::UnOp::Deref, _) = parent.kind {
+            return mode == hir::Mutability::Mut
+                && matches!(tcx.parent_hir_node(parent.hir_id),
+                    hir::Node::Expr(hir::Expr {kind: E::Assign(place, rhs, _), ..})
+                    if place.hir_id == parent.hir_id
+                        && check.expr_ty(rhs) == target
+                        && check.expr_adjustments(rhs).is_empty());
+        }
+        let E::MethodCall(_, receiver, [], _) = parent.kind else { return false };
+        let Some(method) = check.type_dependent_def_id(parent.hir_id) else { return false };
+        let ty::Ref(_, inner, access) = *check.expr_ty_adjusted(field).kind() else { return false };
+        if receiver.hir_id != field.hir_id || (!mode.is_mut() && access.is_mut()) {
+            return false;
+        }
+        if tcx.is_lang_item(method, LangItem::CloneFn) {
+            return inner == target;
+        }
+        if tcx.trait_of_assoc(method) != tcx.lang_items().iterator_trait() {
+            return false;
+        }
+        match tcx.item_name(method).as_str() {
+            "next" => inner == target,
+            // The standard Iterator impl for &mut I forwards size_hint to I.
+            "size_hint" => inner == target || inner == check.expr_ty(field),
+            _ => false,
+        }
     }
 
     // A shared borrow of the holder can only lend its &mut field as &T.

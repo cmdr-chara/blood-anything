@@ -62,12 +62,72 @@ impl std::iter::FusedIterator for Marked {}
 pub fn poll_twice<I: Iterator>(mut it: std::iter::Peekable<std::iter::Fuse<I>>) -> bool {
     next_direct(&mut it).is_some() || some_direct(&mut it)
 }
+pub struct Custom;
+impl Iterator for Custom {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> { None }
+    fn fold<B, F>(self, init: B, mut f: F) -> B where F: FnMut(B, u64) -> B { f(init, 9) }
+}
+pub fn digits<I: Iterator<Item = u64>>(p: std::iter::Peekable<std::iter::Fuse<I>>, seed: u64) -> u64 {
+    p.fold(seed, |acc, x| acc * 10 + x)
+}
+pub fn unsupported() -> u64 { digits(Custom.fuse().peekable(), 7) }
+pub enum Action { Enter(u64), Exit }
+pub fn actions<I: Iterator<Item = u64>>(src: std::iter::Fuse<I>) -> u64 {
+    let seed = 7u64;
+    src.map(Action::Enter).fold(seed, |acc, action| match action {
+        Action::Enter(x) => acc * 10 + x,
+        Action::Exit => acc,
+    })
+}
+pub fn ordinary(end: u64) -> u64 { actions(Wheel { next: 0, end }.fuse()) }
+pub fn override_map() -> u64 { actions(Custom.fuse()) }
+pub fn computed_map<I: Iterator<Item = u64>>(src: std::iter::Fuse<I>, calls: &mut u64) -> u64 {
+    let seed = 7u64;
+    src.map({ *calls += 1; Action::Enter }).fold(seed, |acc, action| match action {
+        Action::Enter(x) => acc * 10 + x,
+        Action::Exit => acc,
+    })
+}
+impl DoubleEndedIterator for Wheel {
+    fn next_back(&mut self) -> Option<u64> {
+        if self.next >= self.end { None } else { self.end -= 1; Some(self.end) }
+    }
+}
+impl DoubleEndedIterator for Custom {
+    fn next_back(&mut self) -> Option<u64> { None }
+    fn rfold<B, F>(self, init: B, mut f: F) -> B where F: FnMut(B, u64) -> B { f(init, 8) }
+}
+pub fn reverse<I: DoubleEndedIterator<Item = u64>>(mut src: std::iter::Fuse<I>, n: usize) -> u64 {
+    let seed = 7u64;
+    let prefix = src.by_ref().rev().take(n).map(Action::Enter).fold(seed, |acc, action| match action {
+        Action::Enter(x) => acc * 10 + x,
+        Action::Exit => acc,
+    });
+    let tagged = prefix * 10 + 9;
+    src.rfold(tagged, |acc, x| acc * 10 + x)
+}
+pub fn backwards(end: u64, n: usize) -> u64 { reverse(Wheel { next: 0, end }.fuse(), n) }
+pub fn override_reverse() -> u64 { reverse(Custom.fuse(), 0) }
+pub fn swap_item<I: Iterator>(mut it: I, mut head: I::Item) -> I::Item {
+    if let Some(mut next) = it.next() {
+        std::mem::swap(&mut head, &mut next);
+    }
+    head
+}
+pub fn swap_wheel(end: u64) -> u64 { swap_item(Wheel { next: 0, end }, 55) }
 pub fn marked_caller() -> bool { poll_twice(make(Marked(false))) }
 '''
 
 ORACLE_TAIL = r'''
 fn main() {
     assert!(std::panic::catch_unwind(marked_caller).is_err());
+    assert_eq!(unsupported(), 79);
+    assert_eq!(override_map(), 79);
+    assert_eq!(override_reverse(), 798);
+    let mut calls = 0;
+    assert_eq!(computed_map(Wheel { next: 0, end: 0 }.fuse(), &mut calls), 7);
+    assert_eq!(calls, 1);
     let mut p = make(Wheel { next: 0, end: 3 });
     let h0 = p.size_hint().0;
     let s0 = p.peek().is_some() as u64;
@@ -87,6 +147,14 @@ fn main() {
     let v0 = next_bare(&mut v).unwrap_or_default();
     let v1 = next_bare(&mut v).unwrap_or_default();
     println!("vec:{}:{}:{}:{}:{}", vs as u64, v0[0], v0[1], v1[0], v1[1]);
+    for end in 0..=4 {
+        let mut p = make(Wheel { next: 0, end });
+        let present = some_direct(&mut p);
+        println!("{end}:{present}:{}:{}:{}", digits(p, 7), swap_wheel(end), ordinary(end));
+        for count in 0..=5 {
+            println!("reverse:{end}:{count}:{}", backwards(end, count));
+        }
+    }
 }
 '''
 
@@ -111,6 +179,20 @@ impl Iterator for Wheel {
         self.next += 1;
         Some(self.next - 1)
     }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = (self.end - self.next) as usize;
+        (n, Some(n))
+    }
+}
+impl DoubleEndedIterator for Wheel {
+    fn next_back(&mut self) -> Option<u64> {
+        if self.next == self.end { return None; }
+        self.end -= 1;
+        Some(self.end)
+    }
+}
+impl ExactSizeIterator for Wheel {
+    fn len(&self) -> usize { (self.end - self.next) as usize }
 }
 fn encode(x: Option<(itertools::Position, u64)>) -> u64 {
     match x {
@@ -119,6 +201,45 @@ fn encode(x: Option<(itertools::Position, u64)>) -> u64 {
     }
 }
 fn main() {
+    for (left, right) in [(0, 0), (0, 4), (3, 0), (2, 5), (5, 1), (4, 4)] {
+        for prefix in 0..=6 {
+            let build = || {
+                let mut stream = Wheel { next: 0, end: left }
+                    .zip_longest(Wheel { next: 5, end: right + 5 });
+                for _ in 0..prefix { stream.next(); }
+                stream
+            };
+            let trace = || {
+                let mut calls = 0u64;
+                move |acc, item| {
+                    calls += 1;
+                    use itertools::EitherOrBoth::*;
+                    let code = match item {
+                        Both(a, b) => 100 + 10 * a + b,
+                        Left(a) => 200 + a,
+                        Right(b) => 300 + b,
+                    };
+                    acc * 1000 + code + calls
+                }
+            };
+            let folded = build().fold(1u64, trace());
+            let reversed = build().rfold(1u64, trace());
+            println!("zip-{left}-{right}-{prefix}:{folded}");
+            println!("rev-{left}-{right}-{prefix}:{reversed}");
+        }
+    }
+    for end in 0..=6 {
+        for prefix in 0..=end+1 {
+            let mut stream = Wheel { next: 0, end }.with_position();
+            for _ in 0..prefix { stream.next(); }
+            let mut calls = 0u64;
+            let result = stream.fold(1u64, |acc, item| {
+                calls += 1;
+                acc * 1000 + encode(Some(item)) + calls
+            });
+            println!("fold-{end}-{prefix}:{result}");
+        }
+    }
     let mut empty = (0..0).with_position();
     println!("empty:{}:{},", empty.size_hint().0, encode(empty.next()));
     let mut one = (0..1).with_position();
@@ -189,6 +310,49 @@ impl BaTrait_std_iter_Iterator<u64> for Wheel {
     }
 }
 
+impl BaTrait_std_iter_ExactSizeIterator for Wheel {
+    fn len(arg0: Self) -> u64 { arg0.end - arg0.next }
+}
+impl BaTrait_std_iter_DoubleEndedIterator<u64> for Wheel {
+    fn next_back(mut arg0: Self) -> Option<u64> {
+        if arg0.next == arg0.end {
+            Option<u64>.None
+        } else {
+            arg0.end -= 1
+            Option<u64>.Some(arg0.end)
+        }
+    }
+    fn nth_back(mut arg0: Self, move count: u64) -> Option<u64> {
+        if count >= arg0.end - arg0.next {
+            arg0.end = arg0.next
+            Option<u64>.None
+        } else {
+            arg0.end -= count + 1
+            Option<u64>.Some(arg0.end)
+        }
+    }
+}
+
+struct ZipTrace { calls: u64 }
+impl BaFnMutVV<u64, EitherOrBoth<u64, u64>, u64> for ZipTrace {
+    fn invoke(mut this: Self, move acc: u64, move item: EitherOrBoth<u64, u64>) -> u64 {
+        this.calls += 1
+        let code = match item {
+            .Both { field0: a, field1: b } => 100u64 + 10u64 * a + b,
+            .Left { field0: a } => 200u64 + a,
+            .Right { field0: b } => 300u64 + b,
+        }
+        acc * 1000 + code + this.calls
+    }
+}
+
+struct PositionTrace { calls: u64 }
+impl BaFnMutVV<u64, (Position, u64), u64> for PositionTrace {
+    fn invoke(mut this: Self, move acc: u64, move item: (Position, u64)) -> u64 {
+        this.calls += 1
+        acc * 1000 + encode_wp(Option<(Position, u64)>.Some(item)) + this.calls
+    }
+}
 fn encode_wp(x: Option<(Position, u64)>) -> u64 {
     match x {
         .None => 0,
@@ -262,13 +426,41 @@ class Peekable(unittest.TestCase):
                 self.assertIsNone(items[name]["todo"], name)
             self.assertIsNotNone(items["concrete_inner"]["todo"])
             self.assertIsNone(items["poll_twice"]["todo"])
-            for name in ["marked_next", "marked_peek", "marked_caller"]:
+            for name in ["marked_next", "marked_peek", "marked_caller", "unsupported", "override_map", "computed_map", "override_reverse"]:
                 self.assertIsNotNone(items[name]["todo"], name)
 
+            for name in ["swap_item", "swap_wheel", "digits", "actions", "ordinary", "reverse", "backwards"]:
+                self.assertIsNone(items[name]["todo"], name)
+            cached = []
+            for row in rows[2:]:
+                if row.startswith("reverse:"):
+                    _, end, count, expected = row.split(":")
+                    cached.append(f"""
+test "reverse {count} of {end} and then resume" {{
+    let source = Ext_std__iter__Fuse<Wheel> {{ iter: .Some(Wheel {{ next: 0, end: {end} }}) }}
+    assert reverse<Wheel>(move source, {count}) == {expected}u64
+    assert backwards({end}, {count}) == {expected}u64
+}}
+""")
+                    continue
+                end, present, expected, swapped, mapped = row.split(":")
+                cached.append(f"""
+test "cached reduction {end}" {{
+    let p = make<u64, Wheel>(move Wheel {{ next: 0, end: {end} }})
+    assert some_direct<u64, Wheel>(mut p) == {present}
+    assert digits<Wheel>(move p, 7) == {expected}u64
+    assert swap_item<u64, Wheel>(move Wheel {{ next: 0, end: {end} }}, move 55u64) == {swapped}u64
+    assert swap_wheel({end}) == {swapped}u64
+    let source = Ext_std__iter__Fuse<Wheel> {{ iter: .Some(Wheel {{ next: 0, end: {end} }}) }}
+    assert actions<Wheel>(move source) == {mapped}u64
+    assert ordinary({end}) == {mapped}u64
+}}
+""")
             test = port / "peekable_test.blood"
             test.write_text(
                 "namespace baport\n"
                 + STANDALONE_WITNESS
+                + "".join(cached)
                 + r'''
 test "peekable direct generic fused" {
     let p = make<u64, Wheel>(move Wheel { next: 0, end: 3 })
@@ -296,7 +488,7 @@ test "peekable bare affine item" {
             )
             native, check = run_native_and_check(port, test)
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0", native.stdout)
+            self.assertIn("listed=0 picked=37 executed=37 passed=37 failed=0 skipped=0 refused=0", native.stdout)
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
 
@@ -337,6 +529,44 @@ test "peekable bare affine item" {
             self.assertIsNone(items["<with_position::WithPosition<I> as std::fmt::Debug>::fmt"]["todo"])
 
             test = port / "with_position_test.blood"
+            self.assertIsNone(items["<with_position::WithPosition<I> as std::iter::Iterator>::fold"]["todo"])
+            folds = []
+            for end in range(7):
+                for prefix in range(end + 2):
+                    expected = rows[f"fold-{end}-{prefix}"]
+                    folds.append(f"""
+test "position fold up to {end} after {prefix} items" {{
+    let stream = with_position<u64, Wheel>(move Wheel {{ next: 0, end: {end} }})
+""")
+                    for _ in range(prefix):
+                        folds.append("    with_position__WithPosition_I__next<u64, Wheel>(mut stream)\n")
+                    folds.append(f"""
+    assert with_position__WithPosition_I__fold<u64, Wheel, u64, PositionTrace>(
+        move stream, move 1u64, move PositionTrace {{ calls: 0 }}
+    ) == {expected}u64
+}}
+""")
+            self.assertIsNone(items["<zip_longest::ZipLongest<T, U> as std::iter::Iterator>::fold"]["todo"])
+            self.assertIsNone(items["<zip_longest::ZipLongest<T, U> as std::iter::DoubleEndedIterator>::rfold"]["todo"])
+            for label, expected in rows.items():
+                if not label.startswith(("zip-", "rev-")):
+                    continue
+                direction, left, right, prefix = label.split("-")
+                terminal = "fold" if direction == "zip" else "rfold"
+                folds.append(f"""
+test "zip {terminal} {left} by {right} after {prefix} items" {{
+    let stream = zip_longest<u64, Wheel, u64, Wheel>(
+        move Wheel {{ next: 0, end: {left} }}, move Wheel {{ next: 5, end: {int(right) + 5} }}
+    )
+""")
+                for _ in range(int(prefix)):
+                    folds.append("    zip_longest__ZipLongest_T__U__next<u64, Wheel, u64, Wheel>(mut stream)\n")
+                folds.append(f"""
+    assert zip_longest__ZipLongest_T__U__{terminal}<u64, Wheel, u64, Wheel, u64, ZipTrace>(
+        move stream, move 1u64, move ZipTrace {{ calls: 0 }}
+    ) == {expected}u64
+}}
+""")
             observations = []
             for i in range(5):
                 expected = json.dumps(rows[f"debug{i}"])
@@ -348,6 +578,7 @@ test "peekable bare affine item" {
             test.write_text(
                 "namespace baport\n"
                 + REAL_WITNESS
+                + "".join(folds)
                 + r'''
 test "with position direct generic" {
     let empty = with_position<u64, Wheel>(move Wheel { next: 0, end: 0 })
@@ -371,7 +602,7 @@ test "with position direct generic" {
             )
             native, check = run_native_and_check(port, test)
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
+            self.assertIn("listed=0 picked=120 executed=120 passed=120 failed=0 skipped=0 refused=0", native.stdout)
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
 

@@ -161,6 +161,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     pub(super) fn fmt_debug_slice_iter(
         &mut self,
         buf: &str,
+        name: &str,
         element: ty::Ty<'tcx>,
         value: String,
         lines: &mut Vec<String>,
@@ -176,7 +177,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let remaining = self.unique_local("baDebugRemaining".into());
         lines.push(format!("let {iter} = {value}"));
         lines.push(format!("let {remaining} = {iter}.0[{iter}.1.0..{iter}.1.1]"));
-        lines.push(format!("{buf}.push(\"Iter(\")"));
+        lines.push(format!("{buf}.push(\"{name}(\")"));
         self.fmt_debug_push_sequence(buf, element, remaining, lines)?;
         lines.push(format!("{buf}.push(\")\")"));
         Ok(())

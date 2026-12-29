@@ -49,7 +49,6 @@ pub(super) fn bound<'tcx>(
         if ty.is_ref() || wide_int(ty) || ty.has_escaping_bound_vars() {
             return None;
         }
-        let text = propagation_type_string(tcx, types, ty).ok()?;
         for arg in ty.walk().filter_map(|arg| arg.as_type()) {
             if matches!(arg.kind(), ty::Param(_) | ty::Alias(..))
                 && !heads.contains(&propagation_type_string(tcx, types, arg).ok()?)
@@ -57,7 +56,10 @@ pub(super) fn bound<'tcx>(
                 return None;
             }
         }
-        Some(text)
+        // Composite arguments may mention several associated types.
+        // Render them only after checking each projection against the signature.
+        let _scope = types.projection_scope(ty.walk().filter_map(|arg| arg.as_type()).collect());
+        propagation_type_string(tcx, types, ty).ok()
     };
     let receiver = match kind {
         ty::ClosureKind::Fn => "this: Self",

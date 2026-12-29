@@ -64,6 +64,57 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && crate::types::shared_str(params.type_at(0)))
     }
 
+    pub(super) fn owned_text_local(&self, expr: &Expr<'tcx>) -> bool {
+        self.expr_local(expr).is_some_and(|key| {
+            !self.origins.contains_key(&key)
+                && self.check.expr_ty(expr).ty_adt_def()
+                    .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+        })
+    }
+
+    // In stdin().read_line(&mut buffer).expect(literal), the error is
+    // observable only as a panic. A provider returns Some(line), including
+    // the newline when present, Some("") at EOF, and None on an I/O or
+    // decoding failure. Append once and return the number of bytes read.
+    pub(super) fn stdin_expect(
+        &mut self,
+        call: &Expr<'tcx>,
+        read: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let E::MethodCall(_, input, [arg], _) = read.kind else { return Ok(None) };
+        let E::Call(fun, []) = input.kind else { return Ok(None) };
+        let ty::FnDef(stdin, _) = *self.check.expr_ty(fun).kind() else { return Ok(None) };
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = arg.kind else {
+            return Ok(None);
+        };
+        let Some(expect) = self.check.type_dependent_def_id(call.hir_id) else { return Ok(None) };
+        if !matches!(fun.kind, E::Path(_))
+            || stdin.is_local()
+            || self.tcx.crate_name(stdin.krate).as_str() != "std"
+            || self.tcx.def_path_str(stdin) != "std::io::stdin"
+            || !self.inherent_std_call(read, "read_line")
+            || self.tcx.crate_name(expect.krate).as_str() != "core"
+            || self.tcx.trait_of_assoc(expect).is_some()
+            || self.tcx.item_name(expect).as_str() != "expect"
+            || result_parts(self.tcx, self.check.expr_ty(read)).is_none()
+            || !self.owned_text_local(place)
+            || !self.check.expr_adjustments(place).is_empty()
+            || !crate::program::builtin_reborrow(self.check.expr_adjustments(arg))
+        {
+            return Ok(None);
+        }
+        let buffer = self.expr(place)?;
+        let line = self.unique_local("baInputLine".into());
+        self.program.types.witness_declarations.borrow_mut().insert(
+            "BaStdin".into(),
+            "pub service BaStdin {\n    fn read_line() -> Option<str>;\n}".into(),
+        );
+        self.effects.needs.insert("BaStdin".into());
+        Ok(Some(format!(
+            "match BaStdin.read_line() {{ .None => {{ assert false }}, .Some({line}) => {{ {buffer}.push({line})\n{line}.len() }} }}"
+        )))
+    }
+
     pub(super) fn str_method(&self, id: DefId, name: &str) -> bool {
         self.tcx.item_name(id).as_str() == name && self.inherent_str_method(id)
     }

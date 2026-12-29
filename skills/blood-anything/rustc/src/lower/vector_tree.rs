@@ -12,6 +12,7 @@ struct FieldUses<'tcx> {
     whole: HashSet<hir::HirId>,
     cursors: HashMap<hir::HirId, Vec<&'tcx Expr<'tcx>>>,
     captured: HashSet<hir::HirId>,
+    selected: HashSet<hir::HirId>,
     unsupported: bool,
 }
 
@@ -21,6 +22,13 @@ struct Scan<'a, 'b, 'tcx> {
 }
 
 impl<'tcx> Visitor<'tcx> for Scan<'_, '_, 'tcx> {
+    fn visit_block(&mut self, block: &'tcx hir::Block<'tcx>) {
+        if let Some(selected) = self.lower.selected_slot(block) {
+            self.uses.selected.extend(selected.fields);
+        }
+        intravisit::walk_block(self, block);
+    }
+
     fn visit_pat(&mut self, pat: &'tcx Pat<'tcx>) {
         let types = &self.lower.program.types;
         if let PatKind::Struct(_, fields, _) = pat.kind
@@ -55,6 +63,12 @@ impl<'tcx> Visitor<'tcx> for Scan<'_, '_, 'tcx> {
                         || lower.branch_node(node).is_some())
                 {
                     self.uses.cursors.entry(key).or_default().push(expr);
+                }
+                if node.is_box()
+                    && lower.stack_child(key).is_some()
+                    && (self.uses.captured.contains(&key) || !lower.stack_push_use(expr))
+                {
+                    self.uses.unsupported = true;
                 }
                 if node.is_box()
                     && lower.branch_cursor(key).is_some()
@@ -93,6 +107,8 @@ impl<'tcx> Visitor<'tcx> for Scan<'_, '_, 'tcx> {
                     .types
                     .binary_edge(lower.check.expr_ty_adjusted(base).peel_refs(), field.name)
                     .is_some()
+                    && lower.stack_edge(expr).is_none()
+                    && !self.uses.selected.contains(&expr.hir_id)
                     && !lower.binary_edge_use(expr, base) =>
             {
                 self.uses.unsupported = true;
@@ -104,7 +120,7 @@ impl<'tcx> Visitor<'tcx> for Scan<'_, '_, 'tcx> {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
-    fn branch_node(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    pub(super) fn branch_node(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         let boxed = self.program.types.option_payload(ty)?;
         let ty::Adt(_, args) = boxed.kind() else {
             return None;
@@ -142,7 +158,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         };
         let def = node.ty_adt_def()?;
-        (self.binary_node(node) && self.program.types.private_tree_node(def)).then_some(node)
+        (self.binary_node(node)
+            && def
+                .all_fields()
+                .all(|field| !self.tcx.visibility(field.did).is_public()))
+        .then_some(node)
     }
 
     // Vec<&Node<T>> stores detached snapshots. Only a private stack field
@@ -189,9 +209,153 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.shared_branch_node(args.type_at(0))
     }
 
+    // A private stack of shared nodes contains owned snapshots. Only
+    // unwrap a pop directly into a fixed local, or read the last node
+    // immediately before projecting a packed field.
+    fn stack_read(&self, expr: &Expr<'tcx>, pop: bool) -> Option<&'tcx Expr<'tcx>> {
+        let E::MethodCall(_, source, [], _) = expr.kind else {
+            return None;
+        };
+        let E::MethodCall(_, stack, [], _) = source.kind else {
+            return None;
+        };
+        let method = self.check.type_dependent_def_id(source.hir_id)?;
+        if !self.real_option_method(self.check.type_dependent_def_id(expr.hir_id)?, "unwrap")
+            || self.check.expr_ty(expr).peel_refs() != self.branch_stack(stack)?
+        {
+            return None;
+        }
+        if pop {
+            let hir::Node::LetStmt(local) = self.tcx.parent_hir_node(expr.hir_id) else {
+                return None;
+            };
+            if !self.inherent_vec_method(method, &["pop"])
+                || !matches!(
+                    local.pat.kind,
+                    PatKind::Binding(hir::BindingMode::NONE, _, _, None)
+                )
+                || local.els.is_some()
+            {
+                return None;
+            }
+        } else if !self.inherent_slice_method(method, &["last"]) {
+            return None;
+        }
+        Some(stack)
+    }
+
+    pub(super) fn pop_snapshot(&mut self, expr: &Expr<'tcx>) -> Option<Code> {
+        let stack = self.stack_read(expr, true)?;
+        let node = self.branch_stack(stack)?;
+        Some((|| {
+            self.require_tree_snapshot(node, true)?;
+            let mut lines = Vec::new();
+            let place = self
+                .exclusive_place(stack, &mut lines)?
+                .ok_or("branch stack place")?;
+            lines.push(format!(
+                "match (try {place}.pop()) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
+            ));
+            Ok(block(&lines))
+        })())
+    }
+
+    fn stack_edge(&self, edge: &Expr<'tcx>) -> Option<hir::HirId> {
+        let E::Field(base, name) = edge.kind else {
+            return None;
+        };
+        let node = self.check.expr_ty_adjusted(base);
+        self.program.types.binary_edge(node, name.name)?;
+        if self.stack_read(base, false).is_none() && self.popped_branch(base)? != node {
+            return None;
+        }
+        let hir::Node::Expr(borrow) = self.tcx.parent_hir_node(edge.hir_id) else {
+            return None;
+        };
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, _) = borrow.kind else {
+            return None;
+        };
+        let hir::Node::Expr(cond) = self.tcx.parent_hir_node(borrow.hir_id) else {
+            return None;
+        };
+        let E::Let(binding) = cond.kind else {
+            return None;
+        };
+        self.some_binding(binding.pat)
+    }
+
+    fn stack_child(&self, id: hir::HirId) -> Option<Ty<'tcx>> {
+        let hir::Node::Expr(cond) = self.tcx.hir_parent_iter(id).nth(1)?.1 else {
+            return None;
+        };
+        let E::Let(binding) = cond.kind else {
+            return None;
+        };
+        let E::AddrOf(_, _, edge) = binding.init.kind else {
+            return None;
+        };
+        if self.stack_edge(edge)? != id {
+            return None;
+        }
+        self.branch_node(self.check.expr_ty(edge))
+    }
+
+    // Check both the target Vec and the Box dereference before erasing
+    // a reborrow. A user-supplied Deref could observe or replace the node.
+    fn stack_push(&self, push: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+        let E::MethodCall(_, stack, [item], _) = push.kind else {
+            return None;
+        };
+        if !self.inherent_vec_method(self.check.type_dependent_def_id(push.hir_id)?, &["push"]) {
+            return None;
+        }
+        let node = self.branch_stack(stack)?;
+        let source = match item.kind {
+            E::Path(_) => item,
+            E::MethodCall(_, receiver, [], _)
+                if self
+                    .tcx
+                    .trait_of_assoc(self.check.type_dependent_def_id(item.hir_id)?)?
+                    == self.tcx.lang_items().deref_trait()?
+                    && self.check.node_args(item.hir_id).type_at(0).boxed_ty()? == node =>
+            {
+                receiver
+            }
+            _ => return None,
+        };
+        (self.stack_child(self.expr_local(source)?)? == node
+            && self.shared_branch_node(self.check.expr_ty_adjusted(item))? == node
+            && self.check.expr_ty(source).peel_refs().boxed_ty()? == node)
+            .then_some(source)
+    }
+
+    fn stack_push_use(&self, expr: &Expr<'tcx>) -> bool {
+        self.tcx.hir_parent_iter(expr.hir_id).take(2).any(|(_,parent)|
+            matches!(parent, hir::Node::Expr(push) if self.stack_push(push).is_some_and(|source| source.hir_id == expr.hir_id)))
+    }
+
+    pub(super) fn stack_top_field(&mut self, edge: &Expr<'tcx>, base: &Expr<'tcx>) -> Option<Code> {
+        self.stack_edge(edge)?;
+        let stack = self.stack_read(base, false)?;
+        let node = self.branch_stack(stack)?;
+        Some((|| {
+            self.require_tree_snapshot(node, true)?;
+            let stack = self.expr(stack)?;
+            let index = self.unique_local(format!("baLast{}", edge.hir_id.local_id.as_u32()));
+            Ok(block(&[
+                format!("assert !{stack}.is_empty()"),
+                format!("let {index} = {stack}.len() - 1u64"),
+                format!("{stack}[{index}].clone()"),
+            ]))
+        })())
+    }
+
     // Require the standard Box-to-inner AsRef coercion and the actual
     // Vec::push receiver. A custom conversion may run arbitrary code.
     pub(super) fn branch_push_source(&self, push: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+        if let Some(source) = self.stack_push(push) {
+            return Some(source);
+        }
         let E::MethodCall(_, stack, [item], _) = push.kind else {
             return None;
         };
@@ -233,13 +397,59 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.branch_stack(receiver)
     }
 
-    // The popped snapshot may start a new traversal or be passed on as
-    // an Option. No other borrow, address observation or capture is valid.
+    // The only borrowed field result admitted for a popped snapshot
+    // is its optional payload at a function exit. The stack witness
+    // already required the payload to be a frozen Copy value.
+    fn copied_branch_value(&self, base: &Expr<'tcx>, field: &Expr<'tcx>) -> bool {
+        let ty::Adt(_, args) = *self.check.expr_ty_adjusted(base).kind() else {
+            return false;
+        };
+        if self.program.types.option_payload(self.check.expr_ty(field)) != Some(args.type_at(0)) {
+            return false;
+        }
+        let hir::Node::Expr(call) = self.tcx.parent_hir_node(field.hir_id) else {
+            return false;
+        };
+        if !matches!(call.kind, E::MethodCall(_, _, [], _))
+            || !self
+                .check
+                .type_dependent_def_id(call.hir_id)
+                .is_some_and(|id| self.real_option_method(id, "as_ref"))
+        {
+            return false;
+        }
+        let mut tail = call;
+        while !self.is_body_tail(tail) {
+            let hir::Node::Block(block) = self.tcx.parent_hir_node(tail.hir_id) else {
+                return false;
+            };
+            if block.expr.is_none_or(|e| e.hir_id != tail.hir_id) {
+                return false;
+            }
+            let hir::Node::Expr(arm) = self.tcx.parent_hir_node(block.hir_id) else {
+                return false;
+            };
+            let hir::Node::Expr(choice) = self.tcx.parent_hir_node(arm.hir_id) else {
+                return false;
+            };
+            if !matches!(choice.kind,E::If(_,yes,Some(no)) if arm.hir_id == yes.hir_id || arm.hir_id == no.hir_id)
+            {
+                return false;
+            }
+            tail = choice;
+        }
+        true
+    }
+
+    // A popped snapshot may start a traversal or yield a copied value.
+    // Only the existing if-let cursor path may also yield the whole node.
     fn popped_branch_use(&self, base: &Expr<'tcx>) -> bool {
         let hir::Node::Expr(parent) = self.tcx.parent_hir_node(base.hir_id) else {
             return false;
         };
         match parent.kind {
+            E::Field(_, _) if self.stack_edge(parent).is_some() => true,
+            E::Field(_, _) if self.copied_branch_value(base, parent) => true,
             E::Field(_, name) => {
                 let hir::Node::Expr(borrow) = self.tcx.parent_hir_node(parent.hir_id) else {
                     return false;
@@ -259,7 +469,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .binary_edge(self.check.expr_ty_adjusted(base), name.name)
                     .is_some()
             }
-            E::Call(callee, [arg]) if arg.hir_id == base.hir_id => {
+            E::Call(callee, [arg])
+                if arg.hir_id == base.hir_id
+                    && self.expr_local(base).is_some_and(|key| {
+                        !matches!(self.tcx.parent_hir_node(key), hir::Node::LetStmt(_))
+                    }) =>
+            {
                 matches!(self.check.expr_ty(callee).kind(), ty::FnDef(ctor, _)
                     if self.tcx.is_lang_item(self.tcx.parent(*ctor), crate::LangItem::OptionSome))
                     && matches!(self.tcx.parent_hir_node(parent.hir_id), hir::Node::Block(block)
@@ -271,6 +486,9 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     fn popped_branch(&self, base: &Expr<'tcx>) -> Option<Ty<'tcx>> {
         let key = self.expr_local(base)?;
+        if let hir::Node::LetStmt(local) = self.tcx.parent_hir_node(key) {
+            return self.branch_stack(self.stack_read(local.init?, true)?);
+        }
         let mut parents = self.tcx.hir_parent_iter(key);
         let (_, hir::Node::Pat(_)) = parents.next()? else {
             return None;
@@ -474,6 +692,39 @@ impl<'tcx> Lower<'_, 'tcx> {
         )))
     }
 
+    // conditional_writeback moves the Some payload into a local Box,
+    // checks every use of the pattern binding and restores it on exit.
+    // Other &mut Box paths might still refer to a borrowed snapshot.
+    pub(super) fn branch_box(&self, base: &Expr<'tcx>) -> Option<Ty<'tcx>> {
+        let ty = self.check.expr_ty(base);
+        let ty::Ref(_, boxed, hir::Mutability::Mut) = *ty.kind() else {
+            return Some(ty);
+        };
+        let key = self.expr_local(base)?;
+        let mut ancestors = self.tcx.hir_parent_iter(key).filter_map(|(_, node)| {
+            if let hir::Node::Expr(expr) = node {
+                Some(expr)
+            } else {
+                None
+            }
+        });
+        let cond = ancestors.next()?;
+        let E::Let(local) = cond.kind else {
+            return None;
+        };
+        let E::If(test, ..) = ancestors.next()?.kind else {
+            return None;
+        };
+        if test.hir_id != cond.hir_id || self.some_binding(local.pat)? != key {
+            return None;
+        }
+        let ty::Ref(_, option, hir::Mutability::Mut) = *self.check.expr_ty(local.init).kind()
+        else {
+            return None;
+        };
+        (self.program.types.option_payload(option)? == boxed).then_some(boxed)
+    }
+
     // An explicit first-argument borrow starts before the remaining operands.
     // Only open a real owned Box at a direct call, never a borrowed snapshot,
     // a coerced argument, or an erased node from a branch projection.
@@ -481,14 +732,34 @@ impl<'tcx> Lower<'_, 'tcx> {
         let E::Call(fun, [arg, rest @ ..]) = site.kind else {
             return None;
         };
-        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, edge) = arg.kind else {
+        let (base, edge) = match arg.kind {
+            E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, edge) => {
+                let E::Field(base, field) = edge.kind else {
+                    return None;
+                };
+                self.program.types.binary_edge(self.check.expr_ty_adjusted(base), field.name)?;
+                (base, edge)
+            }
+            E::MethodCall(..) => {
+                let (base, selector, _) = self.branch_choice_projection(arg)?;
+                // A two-phase receiver borrow can overlap reads in the
+                // selector. Keep the receiver inert until selection ends.
+                if !self.fixed_local(base) || !self.box_copy_adjustment(base)
+                    || self.check.expr_ty(selector) != self.check.expr_ty_adjusted(selector)
+                {
+                    return None;
+                }
+                (base, arg)
+            }
+            _ => return None,
+        };
+        let node = self.check.expr_ty_adjusted(base).peel_refs();
+        let ty::Ref(_, slot, hir::Mutability::Mut) = *self.check.expr_ty(arg).kind() else {
             return None;
         };
-        let E::Field(base, field) = edge.kind else {
+        if self.branch_node(slot)? != node {
             return None;
-        };
-        let node = self.check.expr_ty_adjusted(base);
-        self.program.types.binary_edge(node, field.name)?;
+        }
         let root = self.expr_local(base)?;
         let E::Path(ref path) = fun.kind else {
             return None;
@@ -498,7 +769,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         if !id.is_local()
             || self.erased_box_local(base)
-            || self.program.types.boxed_value(self.check.expr_ty(base)) != Some(node)
+            || self.program.types.boxed_value(self.branch_box(base)?) != Some(node)
             || self.check.expr_ty(arg) != self.check.expr_ty_adjusted(arg)
             || !self.owns_call_result(site)
         {
@@ -517,14 +788,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             found: false,
         };
         for other in rest {
-            // Even a disjoint sibling read would see an empty Box. Scalar
-            // operands cannot carry a reference into the branch out of scope.
-            if !self
-                .check
-                .expr_ty_adjusted(other)
-                .peel_refs()
-                .is_primitive()
-            {
+            // Reject all references to the owner, even disjoint sibling reads.
+            // Permit scalars and direct data arguments of the node's item
+            // type. Do not allow nested references or mutable generic sinks.
+            let actual = self.check.expr_ty_adjusted(other);
+            let ty = match *actual.kind() {
+                ty::Ref(_, inner, _) => inner,
+                _ => actual,
+            };
+            let item = matches!(node.kind(), ty::Adt(_, args) if args.type_at(0) == ty)
+                && !self.borrowed_ty(ty)
+                && !matches!(actual.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                && self.expr_local(other).is_some();
+            if !ty.is_primitive() && !item {
                 return None;
             }
             scan.visit_expr(other);
@@ -573,6 +849,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if let Some((_, hir::Node::LetStmt(local))) = context
                     && local.init.is_some_and(|init| init.hir_id == parent.hir_id)
                     && self.popped_branch(base).is_some()
+                {
+                    return true;
+                }
+                if let Some((_, hir::Node::Expr(choice))) = context
+                    && matches!(choice.kind, E::Match(arg, _, hir::MatchSource::Normal) if arg.hir_id == parent.hir_id)
+                    && self.shared_branch_match(choice, base)
                 {
                     return true;
                 }
@@ -1040,11 +1322,57 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&[open, restore, result?]))
     }
 
+    // Shared child projections can read an opened snapshot provided the
+    // element admits a scalar witness and the borrow ends at a direct call.
+    fn shared_tree_use(&self, field: &Expr<'tcx>) -> Option<(hir::HirId, bool)> {
+        let mut parents = self.tcx.hir_parent_iter(field.hir_id);
+        let (_, hir::Node::Expr(access)) = parents.next()? else {
+            return None;
+        };
+        let (_, hir::Node::Expr(borrow)) = parents.next()? else {
+            return None;
+        };
+        let last = match (access.kind, borrow.kind) {
+            (E::Index(base, at, _), E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, _))
+                if base.hir_id == field.hir_id && self.check.expr_ty(at).is_usize() => false,
+            (E::MethodCall(_, base, [], _), E::MethodCall(_, _, [], _))
+                if base.hir_id == field.hir_id
+                    && self.inherent_slice_method(self.check.type_dependent_def_id(access.hir_id)?, &["last"])
+                    && self.real_option_method(self.check.type_dependent_def_id(borrow.hir_id)?, "unwrap") => true,
+            _ => return None,
+        };
+        let (_, hir::Node::Expr(call)) = parents.next()? else {
+            return None;
+        };
+        let E::Call(fun, args) = call.kind else {
+            return None;
+        };
+        let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+            return None;
+        };
+        let index = args.iter().position(|arg| arg.hir_id == borrow.hir_id)?;
+        if !id.is_local() || !self.owns_call_result(call) {
+            return None;
+        }
+        let sig = normalized_signature(self.tcx, Key::original(id)).ok()?;
+        let ty::Ref(_, node, hir::Mutability::Not) = *self.check.expr_ty(borrow).kind() else {
+            return None;
+        };
+        if !matches!(sig.inputs().get(index)?.kind(), ty::Ref(_, _, hir::Mutability::Not))
+            || self.check.expr_ty_adjusted(borrow) != self.check.expr_ty(borrow)
+            || node != self.packed_field(field)?
+        {
+            return None;
+        }
+        Some((borrow.hir_id, last))
+    }
+
     pub(crate) fn prepare_tree_fields(
         &mut self,
         body: &'tcx hir::Body<'tcx>,
     ) -> Result<(), String> {
-        if self.program.types.vector_trees.is_empty() && self.program.types.binary_trees.is_empty()
+        if self.program.functions[&self.key].branch_choice.is_some()
+            || (self.program.types.vector_trees.is_empty() && self.program.types.binary_trees.is_empty())
         {
             return Ok(());
         }
@@ -1113,6 +1441,34 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                 };
                 self.loan_receivers.insert(field.hir_id, local.clone());
+            } else if let Some(key) = self.expr_local(base)
+                && let Some(&index) = self.origins.get(&key)
+                && let ty::Ref(_, node, hir::Mutability::Not) = *self.check.expr_ty(base).kind()
+                && let Some(tree) = self.program.types.tree(node)
+                && self.fixed_local(base)
+                && let Some((borrow, last)) = self.shared_tree_use(field)
+            {
+                let local = match opened.entry(key) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        self.require_tree_snapshot(node, true)?;
+                        let local = self.unique_local(format!("baSubtrees{index}"));
+                        let rows = self.unique_local(format!("baRows{index}"));
+                        let item = self.tree_item(node)?;
+                        let source = &self.program.functions[&self.key].params[index].0;
+                        self.prologues.push(format!("let {rows} = {source}.{}.clone()", ident(name)));
+                        self.prologues.push(format!("let {local} = {}<{item}>(mut {rows})", tree.open));
+                        entry.insert(local)
+                    }
+                };
+                if last {
+                    self.expr_substitutions.insert(borrow, block(&[
+                        format!("assert !{local}.is_empty()"),
+                        format!("{local}[{local}.len() - 1u64].clone()"),
+                    ]));
+                } else {
+                    self.loan_receivers.insert(field.hir_id, local.clone());
+                }
             } else if self
                 .expr_local(base)
                 .is_some_and(|key| self.tree_cursors.contains(&key))

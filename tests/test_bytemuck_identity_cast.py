@@ -14,10 +14,17 @@ pub fn byte_copy(xs: &[u8]) -> Vec<u8> { bytemuck::cast_slice(xs).to_owned() }
 pub fn byte_len_plus(xs: &[u8], extra: usize) -> usize {
     bytemuck::cast_slice::<u8, u8>(xs).len() + extra
 }
+pub fn wide_view(xs: &[u16]) -> &[u8] { bytemuck::cast_slice(xs) }
+pub fn ordered<'a>(xs: &'a [u32], trace: &mut u32) -> &'a [u8] {
+    bytemuck::cast_slice({ *trace += 1; xs })
+}
+pub fn double(xs: &[f64]) -> &[u8] { bytemuck::cast_slice(xs) }
+pub fn words(xs: &[u64]) -> &[u8] { bytemuck::cast_slice(xs) }
 """
 
 NEGATIVE = r"""
-pub fn wide_view(xs: &[u16]) -> &[u8] { bytemuck::cast_slice(xs) }
+pub fn regroup(xs: &[u16]) -> &[u32] { bytemuck::cast_slice(xs) }
+pub fn non_tail(xs: &[u16]) -> usize { bytemuck::cast_slice::<u16, u8>(xs).len() }
 pub fn signed_view(xs: &[i8]) -> &[u8] { bytemuck::cast_slice(xs) }
 """
 
@@ -43,6 +50,22 @@ fn main() {
     println!("}}");
     println!("test \"pod byte identity length\" {{");
     println!("    assert byte_len_plus([0u8, 1u8, 127u8, 128u8, 255u8], 2u64) == {}u64", byte_len_plus(&input, 2));
+    println!("}}");
+    println!("test \"wide samples\" {{");
+    print_assertions("wide_view([1u16, 513u16, 65535u16])", wide_view(&[1, 513, 65535]));
+    println!("}}");
+    println!("test \"snapshot evaluates its input once\" {{");
+    println!("    let trace = 6u32");
+    let mut trace = 6;
+    print_assertions("ordered([305419896u32, 0u32], mut trace)", ordered(&[0x12345678, 0], &mut trace));
+    println!("    assert trace == {trace}u32");
+    println!("}}");
+    println!("test \"double bits\" {{");
+    print_assertions("double([f64.from_bits(9221120237041090561u64)])",
+                     double(&[f64::from_bits(0x7ff8000000000001)]));
+    println!("}}");
+    println!("test \"wide words\" {{");
+    print_assertions("words([18364758544493064720u64])", words(&[0xfedcba9876543210]));
     println!("}}");
 }
 """
@@ -89,7 +112,7 @@ bytemuck = {dependency}
         )
         self.assertEqual(oracle.returncode, 0, oracle.stderr)
         (port / "pod_test.blood").write_text(oracle.stdout)
-        self.check_native(root, port, 3)
+        self.check_native(root, port, 7)
 
     def check_native(self, root, port, expected):
         env = dict(os.environ)
@@ -111,22 +134,25 @@ bytemuck = {dependency}
             output,
         )
 
-    def test_wider_and_signed_elements_stay_conservative(self):
+    def test_unproven_borrowed_casts_stay_conservative(self):
         _, _, report = self.translate(NEGATIVE)
         items = {item["name"]: item for item in report["functions"]}
-        self.assertEqual(items["wide_view"]["todo"], "unsupported pod byte cast")
+        self.assertEqual(items["regroup"]["todo"], "unsupported pod byte cast")
+        self.assertEqual(items["non_tail"]["todo"], "unsupported pod byte cast")
         self.assertEqual(items["signed_view"]["todo"], "unsupported pod byte cast")
 
     def test_same_named_dependency_cannot_claim_the_identity_cast(self):
         root, port, _ = self.translate(
-            "pub fn size(xs: &[u8]) -> usize { bytemuck::cast_slice::<u8, u8>(xs).len() }",
+            "pub fn size(xs: &[u8]) -> usize { bytemuck::cast_slice::<u8, u8>(xs).len() }\n"
+            "pub fn wide(xs: &[u16]) -> usize { bytemuck::cast_slice::<u16, u8>(xs).len() }",
             local_dependency=True,
         )
         # The local implementation returns an empty slice even on nonempty input.
         (port / "pod_test.blood").write_text(
             'namespace baport\ntest "local cast" { assert size([1u8, 2u8]) == 0u64 }\n'
+            'test "local wide cast" { assert wide([17u16]) == 0u64 }\n'
         )
-        self.check_native(root, port, 1)
+        self.check_native(root, port, 2)
 
 
 if __name__ == "__main__":

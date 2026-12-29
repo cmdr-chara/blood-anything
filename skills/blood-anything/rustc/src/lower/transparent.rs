@@ -67,6 +67,7 @@ fn array_regroup<'tcx>(
     tcx: TyCtxt<'tcx>,
     key: Key<'tcx>,
     env: ty::TypingEnv<'tcx>,
+    mode: Mutability,
 ) -> Option<ArrayRegroup<'tcx>> {
     let body = tcx.hir_maybe_body_owned_by(key.id.as_local()?)?;
     let check = super::Checked {
@@ -84,8 +85,11 @@ fn array_regroup<'tcx>(
     let ty::FnDef(id, _) = *check.expr_ty(fun).kind() else {
         return None;
     };
-    if !matches!(fun.kind, E::Path(_))
-        || !tcx.is_diagnostic_item(rustc_span::sym::slice_from_raw_parts, id)
+    let (constructor, pointer_method) = match mode {
+        Mutability::Not => (rustc_span::sym::slice_from_raw_parts, "as_ptr"),
+        Mutability::Mut => (rustc_span::sym::slice_from_raw_parts_mut, "as_mut_ptr"),
+    };
+    if !matches!(fun.kind, E::Path(_)) || !tcx.is_diagnostic_item(constructor, id)
     {
         return None;
     }
@@ -99,11 +103,11 @@ fn array_regroup<'tcx>(
     if !body.params.iter().any(|p| {
         matches!(p.pat.kind,
         hir::PatKind::Binding(hir::BindingMode::NONE, binding, _, None) if binding == input)
-    }) || !inherent_slice_method(tcx, check.type_dependent_def_id(ptr.hir_id)?, &["as_ptr"])
+    }) || !inherent_slice_method(tcx, check.type_dependent_def_id(ptr.hir_id)?, &[pointer_method])
     {
         return None;
     }
-    let ty::Ref(_, slice, Mutability::Not) = *check.expr_ty(source).kind() else {
+    let ty::Ref(_, slice, access) = *check.expr_ty(source).kind() else {
         return None;
     };
     let ty::Slice(src) = *slice.kind() else {
@@ -112,7 +116,8 @@ fn array_regroup<'tcx>(
     let ty::Slice(dst) = *check.expr_ty(call).peel_refs().kind() else {
         return None;
     };
-    if !matches!(*check.expr_ty(pointer).kind(), ty::RawPtr(t, Mutability::Not) if t == dst)
+    if access != mode
+        || !matches!(*check.expr_ty(pointer).kind(), ty::RawPtr(t, m) if t == dst && m == mode)
         || !tcx.type_is_copy_modulo_regions(env, src)
         || !tcx.type_is_copy_modulo_regions(env, dst)
     {
@@ -168,6 +173,17 @@ fn array_regroup<'tcx>(
     })
 }
 
+
+pub(super) fn mutable_pack_width<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    key: Key<'tcx>,
+    source: Ty<'tcx>,
+    target: Ty<'tcx>,
+) -> Option<u64> {
+    let group = array_regroup(tcx, key, ty::TypingEnv::fully_monomorphized(), Mutability::Mut)?;
+    (group.pack && group.layout.wrapper == target && group.layout.element == source)
+        .then_some(group.layout.width)
+}
 
 pub(crate) struct VirtualSliceConversion<'tcx> {
     pub call: hir::HirId,
@@ -286,7 +302,7 @@ pub(crate) fn returns_regrouped_slice<'tcx>(
     let mut visited = std::collections::HashSet::new();
     let env = ty::TypingEnv::post_analysis(tcx, key.id);
     while visited.insert(current.id) && current.id.is_local() {
-        if array_regroup(tcx, current, env).is_some()
+        if array_regroup(tcx, current, env, Mutability::Not).is_some()
             || virtual_slice_conversion(tcx, types, current).is_some()
         {
             return true;
@@ -305,6 +321,9 @@ pub(crate) fn returns_regrouped_slice<'tcx>(
         let Some(tail) = block.expr.map(strip_trivial_hir) else {
             break;
         };
+        if super::calls::pod_byte_snapshot(&check, tail).is_some() {
+            return true;
+        }
         let (mut id, mut args) = match tail.kind {
             E::Call(fun, _) => {
                 let ty::FnDef(id, args) = *check.expr_ty(fun).kind() else {
@@ -345,6 +364,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             self.tcx,
             self.key,
             ty::TypingEnv::post_analysis(self.tcx, self.id),
+            Mutability::Not,
         ) else {
             return Ok(None);
         };

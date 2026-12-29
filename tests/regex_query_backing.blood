@@ -1,0 +1,130 @@
+namespace baport
+
+extern service Trace {
+    fn same(base: [u8], seen: [u8], start: u64, end: u64) -> u64 = "same"
+    fn sizing() -> u64 = "sizing"
+    fn metadata_seen() -> u64 = "metadata_seen"
+    fn compare(original: [u8], seen: [u8], start: u64, end: u64, earliest: bool) -> u64 = "compare"
+}
+
+fn observe(original: [u8], q: Ext_regex_automata__Input) needs { Trace } {
+    assert match q.anchored { .No => true, _ => false }
+    assert Trace.compare(original, q.haystack, q.span.start, q.span.end, q.earliest) == 1
+}
+
+@export("inspect_query")
+pub fn inspect_query(mode: u8, x: [u8], start: u64) -> bool {
+    let text = match (try std.text.from_utf8_slice(x)) { .Ok(s) => s, _ => return true }
+    let single = single_table()
+    let many = many_table()
+    provide { Trace } {
+        match mode {
+            0 => regex__bytes__Regex_is_match_at<Dfa>(single, x, start),
+            1 => regex__bytes__Regex_shortest_match_at<Dfa>(single, x, start).is_some(),
+            2 => regexset__bytes__RegexSet_is_match_at<Dfa>(many, x, start),
+            3 => regex__string__Regex_is_match_at<Dfa>(single, text, start),
+            4 => regex__string__Regex_shortest_match_at<Dfa>(single, text, start).is_some(),
+            5 => regexset__string__RegexSet_is_match_at<Dfa>(many, text, start),
+            6 => regexset__bytes__SetMatches_matched_any(regexset__bytes__RegexSet_matches_at<Dfa>(many, x, start)),
+            _ => regexset__string__SetMatches_matched_any(regexset__string__RegexSet_matches_at<Dfa>(many, text, start))
+        }
+    }
+}
+
+fn trace_is_match<Q: BaQuery_Ext_regex_automata__meta__Regex__is_match_Ext_regex_automata__Input>(original: [u8], receiver: Q, input: Ext_regex_automata__Input) -> bool needs { Trace } {
+    observe(original, input)
+    BaQuery_Ext_regex_automata__meta__Regex__is_match_Ext_regex_automata__Input.invoke(receiver, input)
+}
+
+fn trace_search_half<Q: BaQuery_Ext_regex_automata__meta__Regex__search_half_Ext_regex_automata__Input>(original: [u8], receiver: Q, input: Ext_regex_automata__Input) -> Option<Ext_regex_automata__HalfMatch> needs { Trace } {
+    observe(original, input)
+    BaQuery_Ext_regex_automata__meta__Regex__search_half_Ext_regex_automata__Input.invoke(receiver, input)
+}
+
+fn trace_fill<Q: BaQuery_Ext_regex_automata__meta__Regex__which_overlapping_matches_Ext_regex_automata__Input_Ext_reg_bab3ad4d9547a8ba60>(original: [u8], receiver: Q, input: Ext_regex_automata__Input, mut output: Ext_regex_automata__PatternSet) needs { Trace } {
+    observe(original, input)
+    BaQuery_Ext_regex_automata__meta__Regex__which_overlapping_matches_Ext_regex_automata__Input_Ext_reg_bab3ad4d9547a8ba60.invoke(receiver, input, mut output)
+}
+
+fn trace_size<Q: BaQuery_Ext_regex_automata__meta__Regex__which_overlapping_matches_Ext_regex_automata__Input_Ext_reg_bab3ad4d9547a8ba60>(receiver: Q) -> u64 needs { Trace } {
+    assert Trace.sizing() == 1
+    BaQuery_Ext_regex_automata__meta__Regex__which_overlapping_matches_Ext_regex_automata__Input_Ext_reg_bab3ad4d9547a8ba60.capacity(receiver)
+}
+
+@export("inspect_flags")
+pub fn inspect_flags(mode: u8, x: [u8], start: u64, mut dst: [bool]) -> bool {
+    let text = match (try std.text.from_utf8_slice(x)) { .Ok(s) => s, _ => return true }
+    let many = many_table()
+    provide { Trace } {
+        match mode {
+            0 => regexset__bytes__RegexSet_matches_read_at<Dfa>(many, mut dst, x, start),
+            1 => regexset__bytes__RegexSet_read_matches_at<Dfa>(many, mut dst, x, start),
+            2 => regexset__string__RegexSet_matches_read_at<Dfa>(many, mut dst, text, start),
+            _ => regexset__string__RegexSet_read_matches_at<Dfa>(many, mut dst, text, start)
+        }
+    }
+}
+
+@export("inspect_match")
+pub fn inspect_match(direct: bool, x: [u8], start: u64) -> u64 {
+    let table = exact_table()
+    provide { Trace } {
+        let result = if direct {
+            regex__bytes__Regex_find<Dfa>(table, x)
+        } else {
+            regex__bytes__Regex_find_at<Dfa>(table, x, start)
+        }
+        match result {
+            .Some(m) => {
+                assert Trace.same(x, m.haystack, 0, x.len()) == 1
+                assert Trace.same(x, regex__bytes__Match__h__as_bytes(m), m.start, m.end) == 1
+                1 + m.start * 1024 + m.end
+            },
+            .None => 0
+        }
+    }
+}
+
+fn trace_allocate<Q: RetainedQuery>(receiver: Q) -> Ext_regex_automata__util__captures__Captures needs { Trace } {
+    assert Trace.sizing() == 1
+    RetainedQuery.allocate(receiver)
+}
+
+fn trace_metadata<Q: RetainedQuery>(receiver: Q) -> Option<u64> needs { Trace } {
+    assert Trace.metadata_seen() == 1
+    RetainedQuery.metadata(receiver)
+}
+
+fn trace_retained<Q: RetainedQuery>(original: [u8], receiver: Q, input: Ext_regex_automata__Input, mut output: Ext_regex_automata__util__captures__Captures) needs { Trace } {
+    observe(original, input)
+    RetainedQuery.invoke(receiver, input, mut output)
+}
+
+@export("inspect_retained")
+pub fn inspect_retained(direct: bool, x: [u8], start: u64) -> u64 {
+    let table = exact_table()
+    provide { Trace } {
+        let result = if direct {
+            regex__bytes__Regex_captures<Dfa>(table, x)
+        } else {
+            regex__bytes__Regex_captures_at<Dfa>(table, x, start)
+        }
+        match result {
+            .Some(v) => {
+                assert Trace.same(x, v.haystack, 0, x.len()) == 1
+                assert v.static_captures_len == Option<u64>.Some(2)
+                assert regex__bytes__Captures__h__len(v) == 2
+                let whole = regex__bytes__Captures__h__get_match(v)
+                assert Trace.same(x, regex__bytes__Match__h__as_bytes(whole), whole.start, whole.end) == 1
+                match regex__bytes__Captures__h__get(v, 1) {
+                    .Some(group) => {
+                        assert Trace.same(x, regex__bytes__Match__h__as_bytes(group), whole.start, whole.end) == 1
+                    },
+                    .None => { assert false }
+                }
+                1 + whole.start * 1024 + whole.end
+            },
+            .None => 0
+        }
+    }
+}

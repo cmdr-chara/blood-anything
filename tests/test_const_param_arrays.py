@@ -52,6 +52,37 @@ pub fn bump<const N: usize>(mut a: [u64; N]) -> [u64; N] {
     a
 }
 pub fn maparr<const N: usize>(a: [u64; N]) -> [u64; N] { a.map(|x| x + 1) }
+pub fn unpack<const N: usize>(a: [Option<u64>; N]) -> [u64; N] { a.map(Option::unwrap) }
+pub fn unpack_pair() -> u64 { unpack([Some(5), Some(9)])[1] }
+pub fn effectful_unpack<const N: usize>(a: [Option<u64>; N], n: &mut u64) -> [u64; N] {
+    a.map({ *n += 1; Option::unwrap })
+}
+pub struct Slot<T, const N: usize> { values: [T; N], pos: usize }
+pub struct Cache<I: Iterator, const N: usize> { state: Option<Slot<I::Item, N>>, iter: I }
+pub fn visit<I: Iterator, const N: usize>(cache: &mut Cache<I, N>) -> Option<[I::Item; N]> {
+    match &mut cache.state {
+        None => None,
+        Some(slot) => { slot.pos += 1; None }
+    }
+}
+pub fn relay<I: Iterator, const N: usize>(cache: &mut Cache<I, N>) -> Option<[I::Item; N]> {
+    visit(cache)
+}
+pub fn noncopy<const N: usize>(cache: &mut Cache<std::vec::IntoIter<Vec<u8>>, N>) -> Option<[Vec<u8>; N]> {
+    visit(cache)
+}
+pub fn swap_alias<I: Iterator, const N: usize>(cache: &mut Cache<I, N>) -> Option<[I::Item; N]> {
+    match &mut cache.state {
+        None => None,
+        Some(slot) => { let alias = slot; alias.pos += 1; None }
+    }
+}
+pub fn capture_slot<I: Iterator, const N: usize>(cache: &mut Cache<I, N>) -> Option<[I::Item; N]> {
+    match &mut cache.state {
+        None => None,
+        Some(slot) => { cache.iter.next().map(|_| slot.pos += 1); None }
+    }
+}
 pub fn maparr_caller() -> u64 { maparr::<2>([4, 5])[1] }
 pub fn reuse<const N: usize>(a: [u64; N]) -> u64 {
     let b = a.map(|x| x + 1);
@@ -154,6 +185,10 @@ fn main() {
     println!("bump0:{}", bump::<0>([]).len());
     println!("bump3:{}", bump::<3>([4, 5, 6])[0]);
     println!("mapcaller:{}", maparr_caller());
+    println!("unpack:{}", unpack_pair());
+    let mut cache = Cache { iter: 0..1u64, state: Some(Slot { values: [2, 3], pos: 4 }) };
+    let result = relay(&mut cache);
+    println!("pos:{}:{}", result.is_none(), cache.state.unwrap().pos);
     println!("reuse:{}", reuse::<3>([4, 5, 6]));
     println!("reuse0:{}", reuse::<0>([]));
     println!("reuselocal:{}", reuse_local::<3>());
@@ -211,6 +246,26 @@ mod lazy_buffer;
 mod windows {
     include!("__ARRAY_IMPL__");
 
+    #[derive(Copy)]
+    struct Tick(u64);
+    impl Clone for Tick {
+        fn clone(&self) -> Self { Tick(self.0 + 100) }
+    }
+
+    pub fn circular<const N: usize>(n: u64) {
+        let mut it = circular_array_windows::<_, N>((0..n).map(Tick));
+        for step in 0..n + 2 {
+            let window = it.next();
+            let values = |a: &[Tick; N]| a.iter().map(|t| t.0).collect::<Vec<_>>();
+            print!("round{N}_{n}_{step}:{}", window.as_ref().map_or("none".into(), |a| format!("{:?}", values(a))));
+            if let Some(inner) = &it.inner {
+                print!(":{}:{}:{:?}:{:?}", inner.prefix_pos, inner.arraywin.window_start,
+                       values(&inner.prefix), values(&inner.arraywin.window));
+            }
+            println!();
+        }
+    }
+
     pub fn probe() {
         let mut ring = ArrayWindowsInner { window: [1usize, 2, 3], window_start: 1 };
         let made = ring.make_window();
@@ -247,6 +302,12 @@ fn main() {
         cwr::<0>(n, "0"); cwr::<1>(n, "1"); cwr::<2>(n, "2"); cwr::<3>(n, "3");
     }
     windows::probe();
+    for n in [0, 1, 2, 4, 6] {
+        windows::circular::<0>(n);
+        windows::circular::<1>(n);
+        windows::circular::<3>(n);
+        windows::circular::<5>(n);
+    }
     let mut pool = lazy_buffer::LazyBuffer::new(0usize..5);
     pool.prefill(3);
     let got = pool.get_array([2, 0, 1]);
@@ -318,6 +379,7 @@ class ConstParamArrays(unittest.TestCase):
             for name in [
                 "storage", "fill_sum", "counted", "use_zero", "use_three", "ident", "ident_caller", "bump",
                 "twice", "separate",
+                "unpack", "unpack_pair", "visit", "relay",
                 "write", "reborrow", "reborrow_caller", "replace", "replace_caller",
                 "maparr", "maparr_caller", "reuse", "reuse_local", "map_count", "from_fn_count", "lengths", "boxes", "plus_seven",
                 "map_fp", "idx_plus", "from_fp", "capture", "map_ref", "map_ref_gen", "copy_out", "copy_gen", "copy_gen_caller", "map_struct_loan", "reuse_loan", "map_string_loan",
@@ -325,6 +387,10 @@ class ConstParamArrays(unittest.TestCase):
                 self.assertIsNone(items[name]["todo"], name)
             self.assertEqual(items["capture_move"]["todo"], "escaping closure")
             self.assertEqual(items["effectful_fn"]["todo"], "effectful array callback")
+            self.assertEqual(items["effectful_unpack"]["todo"], "effectful array callback")
+            for rejected in ("swap_alias", "capture_slot"):
+                self.assertEqual(items[rejected]["todo"], "unsafe Option::as_mut alias use")
+            self.assertIsNotNone(items["noncopy"]["todo"])
             self.assertEqual(items["map_borrowed"]["todo"], "borrowed symbolic array element")
             self.assertEqual(items["map_cell"]["todo"], "unsupported item LoanC")
             self.assertIsNone(items["show_nested"]["todo"])
@@ -338,7 +404,14 @@ class ConstParamArrays(unittest.TestCase):
                 "struct K2 {}\nimpl BaConst_usize for K2 { fn value() -> u64 { 2 } }\n"
                 "struct K3 {}\nimpl BaConst_usize for K3 { fn value() -> u64 { 3 } }\n"
                 "struct K4 {}\nimpl BaConst_usize for K4 { fn value() -> u64 { 4 } }\n\n"
+                "struct Counter {}\nimpl BaTrait_std_iter_Iterator<u64> for Counter {}\n"
                 'test "symbolic arrays are length witness vectors" {\n'
+                f"    assert unpack_pair() == {expected['unpack']}\n"
+                f"    assert unpack<K2>(move [.Some(5u64), .Some(9u64)])[1] == {expected['unpack']}\n"
+                "    let cache = Cache<Counter, K2, u64> { iter: Counter {}, "
+                "state: .Some(Slot<u64, K2> { values: [2, 3], pos: 4 }) }\n"
+                f"    assert relay<u64, Counter, K2>(mut cache).is_none() == {expected['pos'].split(':')[0]}\n"
+                f"    assert match cache.state {{ .Some(s) => s.pos == {expected['pos'].split(':')[1]}, .None => false }}\n"
                 f"    assert show_nested<K0>(move []) == {json.dumps(expected['empty'])}\n"
                 f"    assert show_nested<K2>(move [[1u64, 2u64], [3u64, 4u64]]) == {json.dumps(expected['nested'])}\n"
                 f"    assert show_nested__2([[1u64, 2u64], [3u64, 4u64]]) == {json.dumps(expected['nested'])}\n"
@@ -587,6 +660,7 @@ test "formatter at {start}" {{
                 "<array_impl::ArrayWindows<I, N> as std::iter::Iterator>::size_hint",
                 "array_impl::array_windows",
                 "array_impl::circular_array_windows",
+                "<array_impl::CircularArrayWindows<I, N> as std::iter::Iterator>::next",
                 "combinations_with_replacement::array_combinations_with_replacement",
                 "Itertools::array_windows",
                 "Itertools::circular_array_windows",
@@ -647,6 +721,48 @@ impl BaTrait_std_iter_Iterator<u64> for Nums {
 }
 
 impl BaTrait_Itertools<u64> for Nums {}
+
+@derive(Copy)
+struct Tick { value: u64 }
+impl BaTrait_std_clone_Clone for Tick {
+    fn clone_op(arg0: Tick) -> Tick { Tick { value: arg0.value + 100 } }
+}
+struct Ticks { index: u64, end: u64 }
+impl BaTrait_std_iter_Iterator<Tick> for Ticks {
+    fn item_clone(x: Tick) -> Tick { BaTrait_std_clone_Clone.clone_op(x) }
+    fn item_cmp(a: Tick, b: Tick) -> Ext_std__cmp__Ordering {
+        if a.value < b.value { .Less } else if a.value == b.value { .Equal } else { .Greater }
+    }
+    fn item_eq(a: Tick, b: Tick) -> bool { a.value == b.value }
+    fn item_lt(a: Tick, b: Tick) -> bool { a.value < b.value }
+    fn item_ne(a: Tick, b: Tick) -> bool { a.value != b.value }
+    fn count(move it: Self) -> u64 { it.end - it.index }
+    fn item_collect_Vec_Self_Item_(move it: Self) -> Vec<Tick> {
+        let items: Vec<Tick> = []
+        for i in it.index..it.end { items.push(Tick { value: i }) }
+        items
+    }
+    fn last(move it: Self) -> Option<Tick> {
+        if it.index < it.end { .Some(Tick { value: it.end - 1 }) } else { .None }
+    }
+    fn next(mut it: Self) -> Option<Tick> {
+        if it.index < it.end {
+            let item = Tick { value: it.index }
+            it.index += 1
+            .Some(item)
+        } else { .None }
+    }
+    fn nth(mut it: Self, move n: u64) -> Option<Tick> {
+        if n < it.end - it.index {
+            it.index += n + 1
+            .Some(Tick { value: it.index - 1 })
+        } else {
+            it.index = it.end
+            .None
+        }
+    }
+    fn size_hint(it: Self) -> (u64, Option<u64>) { (it.end - it.index, .Some(it.end - it.index)) }
+}
 '''
             lines = ["namespace baport", nums]
             for n in [0, 1, 2, 3, 5]:
@@ -760,6 +876,35 @@ impl BaTrait_Itertools<u64> for Nums {}
                 f"    assert ring.window_start == {ring[3]}",
                 "}",
             ])
+            def ticks(name, values):
+                expected = json.loads(values)
+                checks = [f"{name}.len() == {len(expected)}"]
+                checks.extend(f"{name}[{i}].value == {v}" for i, v in enumerate(expected))
+                return " && ".join(checks)
+
+            for n in [0, 1, 2, 4, 6]:
+                for k in [0, 1, 3, 5]:
+                    lines.extend([
+                        f'test "circular array length {k} input {n}" {{',
+                        f"    let it = circular_array_windows<Tick, Ticks, K{k}>(move Ticks {{ index: 0, end: {n} }})",
+                    ])
+                    for step in range(n + 2):
+                        window, *state = oracle_rows[f"round{k}_{n}_{step}"]
+                        found = "false" if window == "none" else ticks("v", window)
+                        lines.append(
+                            f"    assert match array_impl__CircularArrayWindows_I__N__next<Tick, Ticks, K{k}>(mut it)"
+                            f" {{ .Some(v) => {found}, .None => {str(window == 'none').lower()} }}"
+                        )
+                        if state:
+                            pos, start, prefix, ring = state
+                            lines.append(
+                                f"    assert match it.inner {{ .Some(s) => s.prefix_pos == {pos}"
+                                f" && s.arraywin.window_start == {start} && {ticks('s.prefix', prefix)}"
+                                f" && {ticks('s.arraywin.window', ring)}, .None => false }}"
+                            )
+                        else:
+                            lines.append("    assert it.inner.is_none()")
+                    lines.append("}")
             test = port / "const_iter_arrays_test.blood"
             test.write_text("\n".join(lines) + "\n")
             env = blood_env()
@@ -771,7 +916,7 @@ impl BaTrait_Itertools<u64> for Nums {}
                 env=env,
             )
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
+            self.assertIn("listed=0 picked=21 executed=21 passed=21 failed=0 skipped=0 refused=0", native.stdout)
             check = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check-db"],
                 cwd=port,

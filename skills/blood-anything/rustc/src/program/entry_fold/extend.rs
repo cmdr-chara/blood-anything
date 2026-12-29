@@ -5,7 +5,7 @@ use super::*;
 pub(crate) struct Extend {
     key: String,
     output: String,
-    growth: bool,
+    pub(super) growth: bool,
 }
 
 impl Extend {

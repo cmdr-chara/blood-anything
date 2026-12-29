@@ -62,7 +62,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
                 if self.erased_boxes.contains(&key)))
     }
 
-    fn branch_choice_projection(
+    pub(super) fn branch_choice_projection(
         &self,
         expr: &Expr<'tcx>,
     ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>, BranchChoice)> {
@@ -79,6 +79,84 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             .get(&crate::program::Key::original(id))?;
         let pairs = function.branch_choice.as_ref()?;
         Some((receiver, selector, pairs.clone()))
+    }
+
+    // A loan is an owned slot plus the information required to restore
+    // it. The parent is inaccessible until the caller repacks the slot.
+    pub(crate) fn branch_choice_body(&mut self, pairs: &BranchChoice) -> Code {
+        let function = &self.program.functions[&self.key];
+        let owner = &function.params[0].0;
+        let selector = &function.params[1].0;
+        let ty = normalized_signature(self.tcx, self.key)?.inputs()[0].peel_refs();
+        let tree = self.program.types.binary_trees
+            .get(&ty.ty_adt_def().ok_or("branch receiver")?.did())
+            .ok_or("branch receiver")?;
+        let item = self.tree_item(ty)?;
+        let mut arms = Vec::new();
+        for (index, (variant, field)) in pairs.iter().enumerate() {
+            let open = &tree.open;
+            let first = index == 0;
+            arms.push(format!(
+                ".{variant} => ({first}, {open}<{item}>(mut {owner}.{field}))"
+            ));
+        }
+        Ok(block(&[format!("match {selector} {{ {} }}", arms.join(", "))]))
+    }
+
+    // Borrow exactly the rows chosen by a proven mutable projection.
+    // Evaluate its Copy selector once, before opening the Box and before
+    // evaluating the remaining arguments. Repack the same branch on exit.
+    pub(super) fn invoke_selected_branch(
+        &mut self,
+        projection: &'tcx Expr<'tcx>,
+        base: &'tcx Expr<'tcx>,
+        selector: &'tcx Expr<'tcx>,
+        pairs: BranchChoice,
+        binding: String,
+        call: String,
+    ) -> Code {
+        let serial = base.hir_id.local_id.as_u32();
+        let selected = self.unique_local(format!("baSide{serial}"));
+        let node = self.unique_local(format!("baBoxNode{serial}"));
+        let ty = self.check.expr_ty_adjusted(base).peel_refs();
+        let item = self.tree_item(ty)?;
+        let tree = self.program.types.binary_trees
+            .get(&ty.ty_adt_def().ok_or("branch receiver")?.did())
+            .ok_or("branch receiver")?;
+        let [(_, left), (_, right)] = pairs;
+        let left = ident(&left);
+        let right = ident(&right);
+        let sel = self.expr(selector)?;
+        let previous = std::mem::replace(&mut self.suppress_box_copy, true);
+        let mut setup = Vec::new();
+        let owner = self.exclusive_place(base, &mut setup);
+        self.suppress_box_copy = previous;
+        let owner = owner?.ok_or("branch receiver place")?;
+        if !setup.is_empty() {
+            return Err("computed branch receiver".into());
+        }
+        let pack = &tree.pack;
+        let id = self.check.type_dependent_def_id(projection.hir_id).ok_or("branch projection")?;
+        let types = self.check.node_args(projection.hir_id);
+        let key = self.call_key(id, types)?;
+        let side = self.unique_local(format!("baSelector{serial}"));
+        let outer = std::mem::replace(&mut self.loan_claimed, true);
+        let loan = self.invoke_instantiated(
+            key, &[base, selector], None, Some(types), Some(&[&node, &side]),
+            Some((projection.hir_id, projection.span)),
+        );
+        let unclaimed = std::mem::replace(&mut self.loan_claimed, outer);
+        let loan = loan?;
+        if unclaimed {
+            return Err("unproved branch projection".into());
+        }
+        Ok(block(&[
+            format!("let {side} = {sel}"),
+            format!("let {node}: {} = {owner}.take()", self.ty(ty)?),
+            format!("let ({selected}, {binding}) = {loan}"),
+            format!("defer {{ if {selected} {{ {node}.{left} = {pack}<{item}>(move {binding}) }} else {{ {node}.{right} = {pack}<{item}>(move {binding}) }}; {owner}.set(move {node}) }}"),
+            call,
+        ]))
     }
 
     // Whether the expression is the combined take+unwrap shape: the blood
@@ -108,7 +186,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
 
     // The method must be the real core Option one: a user method named
     // take or unwrap on another type can carry arbitrary effects.
-    fn real_option_method(&self, id: DefId, name: &str) -> bool {
+    pub(super) fn real_option_method(&self, id: DefId, name: &str) -> bool {
         self.tcx.item_name(id).as_str() == name && self.program.types.is_option_method(id)
     }
 

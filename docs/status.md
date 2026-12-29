@@ -325,25 +325,35 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 81.95% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,208 bodies (18.05%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 85.30% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 984 bodies (14.70%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
-All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,603 native Blood tests with Clang 19. Separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
+All ten packages passed `blood check --json --all-errors`. The checker ignores TODO comments. The main generated fixtures passed 2,603 native Blood tests with Clang 19. Separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
 | Library | Active bodies | Generated | Blocked | Generated share | Native tests passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 1,168 | 169 | 87.36% | 486 |
-| imageproc | 504 | 381 | 123 | 75.60% | 93 |
-| itertools | 914 | 676 | 238 | 73.96% | 63 |
+| Rust | 1,337 | 1,232 | 105 | 92.15% | 486 |
+| imageproc | 504 | 411 | 93 | 81.55% | 93 |
+| itertools | 914 | 732 | 182 | 80.09% | 63 |
 | itoa | 26 | 26 | 0 | 100% | 304 |
 | ryu | 40 | 40 | 0 | 100% | 66 |
-| regex | 311 | 228 | 83 | 73.31% | 73 |
+| regex | 311 | 259 | 52 | 83.28% | 73 |
 | log | 81 | 81 | 0 | 100% | 26 |
-| json | 1,009 | 932 | 77 | 92.37% | 621 |
-| image | 1,441 | 923 | 518 | 64.05% | 229 |
+| json | 1,009 | 934 | 75 | 92.57% | 621 |
+| image | 1,441 | 964 | 477 | 66.90% | 229 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **5,484** | **1,208** | **81.95%** | **2,603** |
+| **Total** | **6,692** | **5,708** | **984** | **85.30%** | **2,603** |
 
-Compared with `2652d81a`, the driver adds `serde_json::Map::retain` and preserves all previous signatures, bodies and 1,142 implementation blocks. Sequential translation took 17.66 seconds. Rust oracle generation and native testing took 18.47 seconds.
+Compared with `339c8abd`, the driver generates 224 more bodies and preserves all 7,119 previous function signatures and 1,142 implementation declarations. The two graph implementations gain methods for inserting nodes and restoring borrowed maps. The 11 revised bodies cover six binary search tree methods, four BMP decoders and `draw_cross`. Four `Enumerate` implementations, nine scalar `BaCrossPartialEq` implementations and one `Canvas` implementation bring the total to 1,156. Sequential translation took 32.01 seconds. Rust oracle generation and native testing took 19.00 seconds.
+
+The [indexed list tests](../tests/test_link_index.py) compare traversal by node identity and reads of copyable values. The [tree lookup tests](../tests/test_tree_lookup.py) use zero for null and one-based indices for live nodes. The tested lookups use scalar keys and copyable values. The [cycle tests](../tests/test_link_view.py) supply one row per distinct live node and use row indices for shared links. [Graph traversal](../tests/test_map_visit.py) requires the key sequence observed on the same Rust map. Blood checks that each key occurs exactly once. [Edges](../tests/test_map_entries.py) preserve traversal order and return copies of the text. Callers that observe pointer identity require a different representation.
+
+The [tree tests](../tests/test_indexed_map.py) compare trie lookups and UTF-8 boundaries in `word_break`. [Graph tests](../tests/test_map_projection.py) cover duplicate edges, self-loops and map restoration on early return. Where hash order affects the result, the [provider](../tests/test_set_visit.py) supplies Rust’s visit order. Collecting graph keys supports membership tests. Iteration over the collected set remains blocked. Deletion preserves the observed iteration order only for the audited standard library build (strict hash `93b66ee497ecde7fba7e1a99f6bd49f8`).
+
+[Pixel tests](../tests/test_image_projected_pixels.py) exercise projected channel ranges, indexed writes, bounds checks and grayscale conversion to RGB. Conversion requires a copyable input, a destination backed by a vector and a single update per pair of pixels. The fixture accesses the projected pixels through a layout witness. [Edge detection and thresholding](../tests/test_imageproc_edges.py) compare output pixels and panic cases with Rust. The [byte layout tests](../tests/test_image_encodable_layout.py) compare native byte order for 16-bit samples and 32-bit floats. Direct shared returns use an owned byte snapshot, so callers requiring storage identity remain blocked. The [drawing tests](../tests/test_imageproc_unit_result.py) compare antialiasing, callback order and traps. Translated Rust callers exercise line and polygon drawing with the generated `Canvas` implementation for the test image. Unchecked writes require valid coordinates and a proven channel layout.
+
+[Regex error conversion](../tests/test_regex_error.py) borrows the syntax error and needs two caller-provided display implementations. The fixture supplies the messages for the tested cases. The [regex cursor tests](../tests/test_regex_cursor.py) supply the external iterator through a trait and check the backing addresses of byte matches after advancing again. Three byte capture methods that write to reusable storage remain blocked because Blood rejects a live match across a second write. [Iterator tests](../tests/test_cursor_loan.py) cover partial consumption, predicate order and resumption. Rust retains ownership of active drain iterators and restores the tail on drop. `MultiPeek` and `PeekNth` require copyable snapshots. The [circular window tests](../tests/test_const_param_arrays.py) distinguish an explicit `Clone` call from an implicit copy and compare the prefix and ring after each step. The [tuple buffer tests](../tests/test_itertools_tuple_windows.py) check the length, size hint and remaining slots when the visible slice starts at an offset. The [result folds](../tests/test_result_slot.py) require copyable cursors, items, errors and accumulators and the standard `try_fold` or `try_rfold` implementation. [Iterator equality](../tests/test_eq_counterproofs.py) excludes pairs with the standard `TrustedLen` specialization.
+
+[Random draws](../tests/test_rand_semantic_binding.py) use a caller-supplied stream of 32-bit words. The driver verifies the registry source for rand 0.10.5 with `thread_rng` enabled and `unbiased` disabled. The [input provider](../tests/test_stdin_find.py) returns a line including its terminator, an empty string at EOF or `.None` on error.
 
 The [ordered map tests](../tests/test_ordered_map_collect.py) call the generic predicate wrapper directly and through a closure that updates a counter. The driver checks that the wrapper forwards its predicate to the standard `BTreeMap::retain` method. It snapshots the key and passes the stored value by mutable reference. Separate Rust comparisons exercised all 256 combinations of input and retention masks over four keys, including empty and multibyte strings. Predicates with moved captures and values with observable destructors remain blocked on this path.
 
@@ -353,9 +363,9 @@ The [pixel write tests](../tests/test_image_put_pixel.py) compare two writes on 
 
 Compared with `d4dca919`, the driver translates 19 more bodies. The [AVL tests](../tests/test_recursive_branch_argument.py) check that `take_min` and `merge` restore borrowed branches. The [const trait tests](../tests/test_const_generic_trait_hmac.py) call four generic HMAC methods with a test hasher and reject ambiguous implementations.
 
-The [image view tests](../tests/test_image_shared_result.py) compare `try_view` on a copyable image. The [drawing tests](../tests/test_imageproc_unit_result.py) exercise `draw_cross` and check five expected traps, including four dimension mismatches in the underlying copy operation. Handwritten implementations of the generated imageproc `GenericImageView` trait now supply `pixel_CHANNEL_COUNT`.
+The [image view tests](../tests/test_image_shared_result.py) compare `try_view` on a copyable image. The [byte layout tests](../tests/test_image_encodable_layout.py) compare native byte order for 16-bit samples and 32-bit floats. Direct shared returns use an owned byte snapshot, so callers requiring storage identity remain blocked. The [drawing tests](../tests/test_imageproc_unit_result.py) exercise `draw_cross` and check five expected traps, including four dimension mismatches in the underlying copy operation. Handwritten implementations of the generated imageproc `GenericImageView` trait now supply `pixel_CHANNEL_COUNT`.
 
-The [iterator tests](../tests/test_key_table.py) cover construction and size hints for `Unique` and `UniqueBy`. Their `next`, `next_back` and `count` methods remain blocked. The [regex tests](../tests/test_regex_reborrow.py) alternate byte and text `Replacer::by_ref` calls on the same receiver.
+The [iterator tests](../tests/test_key_table.py) cover construction, size hints, `next`, `next_back` and `count` for `Unique` and `UniqueBy`. The [regex tests](../tests/test_regex_reborrow.py) alternate byte and text `Replacer::by_ref` calls on the same receiver.
 
 The two earlier `image` bodies are `GifEncoder::new` and `GifEncoder::new_with_speed`. Twenty Rust and Blood ABI comparisons covered the writer token, speed bounds and initial repeat state.
 
@@ -629,7 +639,7 @@ The JSON fixtures compare bytes, error messages and write counts with Rust when 
 
 The builder fixtures check the receiver and the returned value after 72 syntax updates across the four regex builders and eight setters on `log::RecordBuilder`. A mutable partial view can return the original receiver when rustc identifies a unique mutable input and the final expression names that input.
 
-Compared with `6185539`, 93 previously generated signatures changed. The counts are 18 in TheAlgorithms/Rust, 17 in `imageproc`, one in `json`, 43 in `image` and 14 in `libm`. Changes include explicit return provenance for shared slices and updated generic bounds. The driver retained 722 of the 723 baseline `impl` lines and added 419. Handwritten `Pixel` implementations supply `apply`, `apply2` and `apply_with_alpha`. The `map_without_alpha` fixture calls the generic body directly and supplies a `map_with_alpha` implementation that passes the alpha value by move.
+Compared with `6185539`, 93 previously generated signatures changed. The counts are 18 in TheAlgorithms/Rust, 17 in `imageproc`, one in `json`, 43 in `image` and 14 in `libm`. Changes include explicit return provenance for shared slices and updated generic bounds. The ten libraries now contain 1,156 `impl` lines, up from 723 in that baseline. Handwritten `Pixel` implementations supply `apply`, `apply2` and `apply_with_alpha`. The `map_without_alpha` fixture calls the generic body directly and supplies a `map_with_alpha` implementation that passes the alpha value by move.
 
 The driver emits the two `Float` implementations for `libm`, including `IMPLICIT_BIT`. The tests invoke all three generic `Norm` functions for both float widths and compare the f64 specialization. Another 42 bitwise checks cover direct calls to generic `sqrt` and `sqrt_round` and both `sqrt_round` specializations, including signed zero, subnormals and positive infinity.
 
@@ -637,7 +647,7 @@ At [libm 8f7436d](https://github.com/rust-lang/libm/tree/8f7436d260f000f05404254
 
 The 642 native `libm` tests run 41,795 assertions. They call generic `fma_round` directly on 72 inputs across both float widths and all four `Round` arguments, comparing result bits and status with the original Rust body. This revision ignores the rounding argument. The formatter tests compare 255 strings with Rust, including direct calls to `fmt_any_hex`, `LowerHex`, `Display` and `Debug` for scalars and pairs. They cover signed zeros, subnormals, infinities and both NaN signs.
 
-The ten reports list 1,262 local instances under `instances`. The driver emitted 919 of them, including five private array variants, and recorded a TODO for 343. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
+The ten reports list 1,267 local instances under `instances`. The driver emitted 929 of them, including five private array variants, and recorded a TODO for 338. The driver emitted 465 of 516 derived methods. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
@@ -647,11 +657,12 @@ Follow the [typed setup](../skills/blood-anything/references/automation.md#typed
 
 ~~~sh
 set -e
-for name in Rust imageproc itertools itoa ryu regex log json image libm; do
+export RUSTUP_TOOLCHAIN=nightly-2026-10-01 BLOOD_NO_VERDICT_CACHE=1 CARGO_PROFILE_DEV_DEBUG=0
+for name in Rust image imageproc itertools itoa ryu regex log json libm; do
     crate="../clones/$name"
     if [ "$name" = libm ]; then crate="$crate/libm"; fi
     python3 skills/blood-anything/scripts/ba.py translate "$crate/Cargo.toml" "port-$name" --rustc
-    (cd "port-$name" && blood check)
+    (cd "port-$name" && blood check --json --all-errors)
 done
 ~~~
 

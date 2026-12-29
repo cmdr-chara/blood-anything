@@ -5,12 +5,15 @@ use super::*;
 use hir::ExprKind as E;
 use rustc_span::sym;
 
+mod cursor;
 mod extend;
+mod set;
 
 const KEY_BOUND: &str = "K: Copy + Eq + Hash + BaEntryKey";
 
 enum Update {
     Increment,
+    IncrementBy { input: String, pointer: bool },
     Push,
     PushBy,
 }
@@ -18,6 +21,8 @@ enum Update {
 pub(crate) enum EntryFold {
     Build(Build),
     Extend(extend::Extend),
+    Cursor(cursor::Cursor),
+    AllInserted(set::AllInserted),
 }
 
 impl EntryFold {
@@ -25,6 +30,8 @@ impl EntryFold {
         match self {
             Self::Build(fold) => fold.signature(function),
             Self::Extend(fold) => fold.signature(function),
+            Self::Cursor(fold) => fold.signature(function),
+            Self::AllInserted(fold) => fold.signature(function),
         }
     }
 
@@ -32,6 +39,8 @@ impl EntryFold {
         match self {
             Self::Build(fold) => fold.render(),
             Self::Extend(fold) => fold.render(),
+            Self::Cursor(fold) => fold.render(),
+            Self::AllInserted(fold) => fold.render(),
         }
     }
 }
@@ -47,7 +56,7 @@ pub(crate) struct Build {
 impl Build {
     fn payload(&self) -> String {
         match self.update {
-            Update::Increment => self.value.clone(),
+            Update::Increment | Update::IncrementBy { .. } => self.value.clone(),
             Update::Push | Update::PushBy => format!("Vec<{}>", self.value),
         }
     }
@@ -55,6 +64,7 @@ impl Build {
     pub(super) fn signature(&self, function: &mut Function<'_>) {
         let item = match self.update {
             Update::Increment => self.key.clone(),
+            Update::IncrementBy { ref input, .. } => input.clone(),
             Update::Push => format!("({}, {})", self.key, self.value),
             Update::PushBy => self.value.clone(),
         };
@@ -66,6 +76,12 @@ impl Build {
             function.params.push((
                 "project".into(),
                 format!("fn({}) -> {}", self.value, self.key),
+            ));
+        } else if let Update::IncrementBy { input, pointer } = &self.update {
+            let kind = if *pointer { "fn" } else { "" };
+            function.params.push((
+                "project".into(),
+                format!("{kind}({input}) -> {}", self.key),
             ));
         }
         function.owned.extend([0, function.params.len()]);
@@ -80,6 +96,12 @@ impl Build {
             Update::Increment => format!(
                 "let count = result.remove(item).unwrap_or(0{0})
         result.insert(move item, count + 1{0})",
+                self.value
+            ),
+            Update::IncrementBy { .. } => format!(
+                "let key = project(item)
+        let count = result.remove(key).unwrap_or(0{0})
+        result.insert(move key, count + 1{0})",
                 self.value
             ),
             Update::Push | Update::PushBy => {
@@ -118,8 +140,16 @@ pub(super) fn prove<'tcx>(
     sig: ty::FnSig<'tcx>,
 ) -> Option<EntryFold> {
     let tcx = types.tcx;
+    if sig.output() == tcx.types.bool {
+        return set::prove(types, key, sig).map(EntryFold::AllInserted);
+    }
+    if types.option_payload(sig.output()).is_some() {
+        return cursor::prove(types, key, sig).map(EntryFold::Cursor);
+    }
     if sig.output() == tcx.types.usize {
-        return extend::prove(types, key, sig).map(EntryFold::Extend);
+        return extend::prove(types, key, sig)
+            .map(EntryFold::Extend)
+            .or_else(|| cursor::prove(types, key, sig).map(EntryFold::Cursor));
     }
     let &[source, ref callbacks @ .., state] = sig.inputs() else {
         return None;
@@ -133,7 +163,6 @@ pub(super) fn prove<'tcx>(
     {
         return None;
     }
-    let update = reduction(tcx, key.id, map.did(), true)?;
     let random = default_builder(tcx, map.did(), args);
     let iterator_item = tcx.get_diagnostic_item(sym::IteratorItem)?;
     let item = tcx
@@ -174,7 +203,40 @@ pub(super) fn prove<'tcx>(
     } else {
         primitive_key(types, k)?
     };
+    let update = reduction(tcx, key.id, map.did(), true).or_else(|| {
+        let &[callback] = callbacks else { return None };
+        if payload != tcx.types.usize || !mapped_count(tcx, key.id, map.did()) {
+            return None;
+        }
+        let input = if generic {
+            if !matches!(callback.kind(), ty::Param(_))
+                || [source, state, k, item].contains(&callback)
+                || !matches!(item.kind(), ty::Alias(_, alias)
+                    if matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if def_id == iterator_item)
+                    && alias.args.type_at(0) == source)
+            {
+                return None;
+            }
+            if item == k {
+                key_name.clone()
+            } else {
+                generics.push("V: Copy".into());
+                "V".into()
+            }
+        } else {
+            if !matches!(callback.kind(), ty::FnPtr(..)) {
+                return None;
+            }
+            let sig = tcx.instantiate_bound_regions_with_erased(callback.fn_sig(tcx));
+            if sig.inputs() != [item] || sig.output() != k {
+                return None;
+            }
+            primitive_key(types, item)?
+        };
+        Some(Update::IncrementBy { input, pointer: !generic })
+    })?;
     let value = match update {
+        Update::IncrementBy { .. } => types.blood(payload).ok()?,
         Update::Increment if item == k && payload == tcx.types.usize => {
             types.blood(payload).ok()?
         }
@@ -421,6 +483,39 @@ fn reduction(tcx: TyCtxt<'_>, id: DefId, map: DefId, forward: bool) -> Option<Up
     ) && local(receiver) == Some(result)
         && local(index) == Some(key))
     .then_some(update)
+}
+
+// Resolve the reduction on Map<I, F> before fusing the projection. The trait
+// declaration alone is insufficient: a concrete impl can replace its body.
+fn mapped_count(tcx: TyCtxt<'_>, id: DefId, map: DefId) -> bool {
+    let Some(local) = id.as_local() else { return false };
+    let body = tcx.hir_body_owned_by(local);
+    let [source, projection, state] = body.params else { return false };
+    let Some(tail) = direct_tail(body.value) else { return false };
+    let E::MethodCall(_, mapped, [builder], _) = tail.kind else { return false };
+    let E::MethodCall(_, input, [callback], _) = mapped.kind else { return false };
+    let check = tcx.typeck(local);
+    let Some(method) = check.type_dependent_def_id(mapped.hir_id) else { return false };
+    if tcx.trait_of_assoc(method) != tcx.lang_items().iterator_trait()
+        || tcx.item_name(method).as_str() != "map"
+        || !check.expr_adjustments(mapped).is_empty()
+        || ![(input, source), (callback, projection), (builder, state)]
+            .iter()
+            .all(|(expr, param)| {
+                matches!(expr.kind, E::Path(_))
+                    && check.expr_adjustments(expr).is_empty()
+                    && by_value(param.pat).is_some_and(|key| local_path_binding(check, expr) == Some(key))
+            })
+    {
+        return false;
+    }
+    let Some(target) = check.type_dependent_def_id(tail.hir_id) else { return false };
+    let env = ty::TypingEnv::post_analysis(tcx, local);
+    let Ok(Some(instance)) = ty::Instance::try_resolve(tcx, env, target, check.node_args(tail.hir_id))
+    else { return false };
+    let resolved = instance.def_id();
+    resolved.as_local().is_some_and(|method| tcx.hir_maybe_body_owned_by(method).is_some())
+        && matches!(reduction(tcx, resolved, map, false), Some(Update::Increment))
 }
 
 // Fuse Iterator::map only when the closure borrows the current element for

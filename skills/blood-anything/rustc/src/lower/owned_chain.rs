@@ -363,7 +363,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 let (chain, _, owner) = self.chain_place(place)?;
                 let iter = types.chain_iters.get(&iter_adt.did())?;
-                if iter.chain.head != chain.head {
+                if iter.mode.is_mut() || iter.chain.head != chain.head {
                     return None;
                 }
                 let element = iter
@@ -386,12 +386,68 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    // The Iterator::next body of a chain iterator advances the shared
-    // cursor and copies the payload out of the node. The erased machine is
-    // the owned snapshot copy itself, so advancing is a pop from the back
-    // (the head end) and the payload comes with it: one exact operation.
-    // Only the canonical `self.next.map(|node| { self.next = ...; &node.elem })`
-    // shape proves the order; anything else keeps the body unsupported.
+    pub(crate) fn mutable_cursor_body(&mut self, body: &'tcx hir::Body<'tcx>) -> Code {
+        if let Some(start) = self.mutable_chain_start(body) {
+            return Ok(start);
+        }
+        // Direct forwarding preserves the cursor's lender. Each call to
+        // next borrows the cursor, so a second step with a live slot is
+        // deliberately outside this representation.
+        let reason = "unproven mutable chain cursor";
+        let tail = crate::program::direct_tail(body.value).ok_or(reason)?;
+        let E::MethodCall(_, arg, [], _) = tail.kind else {
+            return Err(reason.into());
+        };
+        let root = binding(body.params[0].pat).ok_or(reason)?;
+        if self.expr_local(arg) != Some(root)
+            || !self.chain_reborrow(arg, hir::Mutability::Mut)
+            || !self.check.expr_adjustments(tail).is_empty()
+        {
+            return Err(reason.into());
+        }
+        let code = self.expr(tail)?;
+        if !matches!(self.calls.as_slice(), [call]
+            if self.program.functions.get(&call.target).is_some_and(|f| f.chain_cursor))
+        {
+            return Err(reason.into());
+        }
+        Ok(block(&[code]))
+    }
+
+    fn mutable_chain_start(&mut self, body: &'tcx hir::Body<'tcx>) -> Option<String> {
+        let [param] = body.params else { return None };
+        let tail = crate::program::direct_tail(body.value)?;
+        let E::Struct(_, [field], hir::StructTailExpr::None) = tail.kind else {
+            return None;
+        };
+        let id = self.check.expr_ty(tail).ty_adt_def()?.did();
+        let types = &self.program.types;
+        let iter = types.chain_iters.get(&id)?;
+        let E::MethodCall(_, place, [], _) = field.expr.kind else {
+            return None;
+        };
+        let method = self.check.type_dependent_def_id(field.expr.hir_id)?;
+        let (chain, root, owner) = self.chain_place(place)?;
+        if !iter.mode.is_mut()
+            || chain.head != iter.chain.head
+            || root != binding(param.pat)?
+            || !types.is_option_method(method)
+            || self.tcx.item_name(method).as_str() != "as_deref_mut"
+            || !self.check.expr_adjustments(field.expr).is_empty()
+        {
+            return None;
+        }
+        self.chain_uses.extend([tail.hir_id, place.hir_id]);
+        let size = self.unique_local("baRemaining".into());
+        Some(block(&[
+            format!("let {size} = {owner}.len()"),
+            format!("({owner}.slice_mut(0, {size}), {size})"),
+        ]))
+    }
+
+    // Shared cursors pop a payload from their snapshot. Mutable cursors
+    // take the node reference and lend its payload in the original storage.
+    // Both require the same advance to the immediate successor.
     pub(crate) fn chain_iter_next_body(&mut self, body: &'tcx hir::Body<'tcx>) -> Option<String> {
         let owner_impl = self.tcx.impl_of_assoc(self.id)?;
         let self_ty = self
@@ -425,7 +481,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Shape proof: the tail expression is a map over the cursor field
         // whose closure reseats the cursor to the node link and yields the
         // payload reference. Only the exact order of the canonical loop is
-        // proven; the payload copy is inert data either way. A plain body
+        // proven. A plain body
         // block around the expression carries no meaning of its own.
         let mut value = body.value;
         while let E::Block(inner, None) = value.kind {
@@ -451,9 +507,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         };
         let self_hir = binding(self_param.pat)?;
-        if types.chain_field(self.check.raw, receiver, iter.field)? != self_hir {
-            return None;
-        }
+        let cursor = if iter.mode.is_mut() {
+            if !self.program.functions[&self.key].chain_cursor
+                || types.taken_field(self.check.raw, receiver, iter.field)? != self_hir
+            {
+                return None;
+            }
+            let E::MethodCall(_, cursor, [], _) = receiver.kind else {
+                return None;
+            };
+            cursor
+        } else {
+            if types.chain_field(self.check.raw, receiver, iter.field)? != self_hir {
+                return None;
+            }
+            receiver
+        };
         let E::Closure(closure) = closure.kind else {
             return None;
         };
@@ -477,7 +546,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         // The destination is the cursor field on self again; the source is
         // the node link observed through as_deref, and the yield is the
-        // payload behind a shared reference. Rebinding details are proven
+        // payload behind the corresponding reference. Rebinding details are proven
         // by the types: payload and link fields come from the chain proof.
         if types.chain_field(self.check.raw, dest, iter.field)? != self_hir {
             return None;
@@ -486,25 +555,40 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         };
         let as_deref = self.check.type_dependent_def_id(source.hir_id)?;
+        let borrow = if iter.mode.is_mut() {
+            "as_deref_mut"
+        } else {
+            "as_deref"
+        };
         if !self.program.types.is_option_method(as_deref)
-            || self.tcx.item_name(as_deref).as_str() != "as_deref"
+            || self.tcx.item_name(as_deref).as_str() != borrow
         {
             return None;
         }
         // A field behind an overloaded dereference can invoke user code.
         // Require both paths to refer directly to the node binding.
-        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, payload) = yield_expr.kind else {
+        let E::AddrOf(hir::BorrowKind::Ref, mode, payload) = yield_expr.kind else {
             return None;
         };
-        if types.chain_field(self.check.raw, link_place, iter.chain.next)? != node_hir
+        if mode != iter.mode
+            || types.chain_field(self.check.raw, link_place, iter.chain.next)? != node_hir
             || types.chain_field(self.check.raw, payload, iter.chain.payload)? != node_hir
             || !self.check.expr_adjustments(payload).is_empty()
             || !self.check.expr_adjustments(yield_expr).is_empty()
         {
             return None;
         }
-        self.chain_uses.extend([receiver.hir_id, dest.hir_id]);
+        self.chain_uses.extend([cursor.hir_id, dest.hir_id]);
         let name = &self.program.functions[&self.key].params[0].0;
+        if iter.mode.is_mut() {
+            // The head is last. Advance before lending that slot. Never
+            // remove it from the owner's storage or copy the payload.
+            return Some(block(&[
+                format!("if {name}.1 == 0 {{ return .None }}"),
+                format!("{name}.1 -= 1"),
+                format!(".Some({name}.0[{name}.1..{name}.1 + 1])"),
+            ]));
+        }
         Some(block(&[format!("(try {name}.pop()).ok()")]))
     }
 
