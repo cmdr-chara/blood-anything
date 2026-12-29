@@ -1561,8 +1561,16 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         self.body.local_decls[place.local].ty
                     )
                 })?;
-            if place.projection.is_empty() && matches!(base.shape, MirShape::Plain) {
-                base.text = self.wrap_option_read(place.local, &base.text);
+            if self.option_wrapped.borrow().contains(&place.local) {
+                // A parametric payload has no projectable structure: any
+                // projection of the wrapped slot is unproven and refuses
+                // rather than reading the raw Option representation.
+                if !place.projection.is_empty() {
+                    return Err("machine projected option slot".into());
+                }
+                if matches!(base.shape, MirShape::Plain) {
+                    base.text = self.wrap_option_read(place.local, &base.text);
+                }
             }
             base
         };
@@ -5296,6 +5304,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         place: mir::Place<'tcx>,
         env: &HashMap<mir::Local, MirValue<'tcx>>,
     ) -> Result<(String, MirShape<'tcx>), String> {
+        // Writes through a projection of an Option-wrapped parametric slot
+        // have no proven meaning: the payload is opaque, so neither field
+        // nor deref paths can target inside it.
+        if !place.projection.is_empty() && self.option_wrapped.borrow().contains(&place.local) {
+            return Err("machine projected option slot write".into());
+        }
         if let [mir::PlaceElem::Deref] = place.projection.as_slice() {
             let base = if let Some(target) = self.aliases.borrow().get(&place.local) {
                 MirValue {
