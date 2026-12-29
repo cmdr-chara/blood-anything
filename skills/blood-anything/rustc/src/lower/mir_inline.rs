@@ -74,6 +74,16 @@ fn mir_input_drop_free<'tcx>(
     })
 }
 
+pub(super) struct SliceReborrow<'a, 'tcx> {
+    pub wrapper: Ty<'tcx>,
+    pub element: Ty<'tcx>,
+    pub project: DefId,
+    pub args: ty::GenericArgsRef<'tcx>,
+    pub bounds: &'a str,
+    pub statements: &'a mut Vec<String>,
+    pub at_access: Option<&'a mut Vec<String>>,
+}
+
 #[derive(Clone)]
 struct MirValue<'tcx> {
     text: String,

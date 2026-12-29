@@ -10294,6 +10294,113 @@ let {pair} = {value}[{at}].clone()
         Ok(Some(block(&lines)))
     }
 
+    fn scoped_view_call(
+        &mut self,
+        block: &'tcx hir::Block<'tcx>,
+        index: usize,
+        local: &'tcx hir::LetStmt<'tcx>,
+    ) -> Result<Option<Vec<String>>, String> {
+        let Some(init) = local.init else { return Ok(None) };
+        let E::Struct(_, fields, hir::StructTailExpr::None) = init.kind else {
+            return Ok(None);
+        };
+        let ty = self.check.expr_ty(init);
+        let types = &self.program.types;
+        let Some(loan) = types.exclusive_loan(ty) else {
+            return Ok(None);
+        };
+        let PatKind::Binding(hir::BindingMode::MUT, key, _, None) = local.pat.kind else {
+            return Ok(None);
+        };
+        let Some(hir::Stmt { kind: StmtKind::Semi(call), .. }) = block.stmts.get(index + 1) else {
+            return Ok(None);
+        };
+        let E::Call(fun, args) = call.kind else { return Ok(None) };
+        if local.els.is_some() || !self.check.expr_ty(call).is_unit()
+            || !matches!(self.check.expr_ty(fun).kind(), ty::FnDef(id, _) if id.is_local())
+        {
+            return Ok(None);
+        }
+        let check = &self.check;
+        let plain_borrow = |arg: &Expr<'tcx>| {
+            check.expr_ty(arg) == check.expr_ty_adjusted(arg)
+                && check.expr_adjustments(arg).iter().all(|adj| {
+                    matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_))
+                })
+        };
+        // Other arguments cannot provide another loan that could be
+        // exchanged with this one or retain it after the call.
+        let mut borrowed = false;
+        for arg in args {
+            let E::AddrOf(hir::BorrowKind::Ref, mode, place) = arg.kind else {
+                return Ok(None);
+            };
+            let Some(binding) = self.expr_local(place) else { return Ok(None) };
+            if !plain_borrow(arg) {
+                return Ok(None);
+            }
+            if binding == key {
+                if borrowed || mode != hir::Mutability::Mut {
+                    return Ok(None);
+                }
+                borrowed = true;
+            } else if mode == hir::Mutability::Mut && types.borrowed(check.expr_ty(place)) {
+                return Ok(None);
+            }
+        }
+        let mut scan = KeyUseScan { check: &self.check, key, found: false };
+        for stmt in &block.stmts[index + 2..] {
+            intravisit::Visitor::visit_stmt(&mut scan, stmt);
+        }
+        if let Some(tail) = block.expr {
+            intravisit::Visitor::visit_expr(&mut scan, tail);
+        }
+        if !borrowed || scan.found {
+            return Ok(None);
+        }
+        let Some(field) = fields.iter().find(|field| field.ident.name == loan) else {
+            return Ok(None);
+        };
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, owner) = field.expr.kind else {
+            return Ok(None);
+        };
+        let Some(source) = self.expr_local(owner) else { return Ok(None) };
+        let target = check.expr_ty(owner);
+        if !matches!(self.tcx.parent_hir_node(source), hir::Node::LetStmt(_))
+            || target.is_ref()
+            || types.is_partial_view(target)
+            || !types.snapshot_cloneable_data(target)
+            || !plain_borrow(field.expr)
+            || !check.expr_adjustments(owner).is_empty()
+        {
+            return Ok(None);
+        }
+        let slot = self.expr(owner)?;
+        let name = self.local_name(key);
+        let restore = format!("{slot} = move {name}.{}", ident(field.ident));
+        let mut entries = Vec::new();
+        for field in fields {
+            let label = ident(field.ident);
+            let value = if field.ident.name == loan {
+                format!("move {slot}")
+            } else {
+                if !matches!(field.expr.kind, E::Path(_) | E::Lit(_)) {
+                    return Ok(None);
+                }
+                self.expr(field.expr)?
+            };
+            entries.push(format!("{label}: {value}"));
+        }
+        let view = types.partial_view_type(ty)?;
+        self.bindings.insert(key, name.clone());
+        Ok(Some(vec![
+            format!("let {name}: {view} = {view} {{ {} }}", entries.join(", ")),
+            self.expr(call)?,
+            restore,
+        ]))
+    }
+
+
     fn statement_lines(&mut self, b: &'tcx hir::Block<'tcx>) -> Result<Vec<String>, String> {
         // The unsafe keyword itself does not change evaluation. Operations that
         // require unsafe proof still have to lower through an exact or safely

@@ -6788,8 +6788,8 @@ impl<'tcx> Program<'tcx> {
                 continue;
             }
             if !tcx.impl_item_implementor_ids(imp).contains_key(&operation.method)
-                && (iterator_reduction_trait_default(tcx, operation, &operations).is_some()
-                    || iterator_find_trait_default(tcx, operation, &operations).is_some())
+                && (iterator_reduction_trait_default(tcx, operation, &collected).is_some()
+                    || iterator_find_trait_default(tcx, operation, &collected).is_some())
                 && !crate::lower::iterator_try_fold_overridden(
                     tcx, ty::TypingEnv::fully_monomorphized(), owner, implementor_ty,
                 )
