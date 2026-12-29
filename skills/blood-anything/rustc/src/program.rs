@@ -6033,6 +6033,7 @@ pub struct Program<'tcx> {
         std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String)>>,
     // Concrete integer Range implementors whose Iterator cursor is the exact
     // half-open tuple representation: (trait, implementor, item, default reductions).
+    pub enumerate_witness_required: std::cell::Cell<bool>,
     pub std_range_iterator_impls:
         std::cell::RefCell<Vec<(DefId, String, String, bool)>>,
     // Dependency-crate impls required by concrete instantiations:
@@ -6697,15 +6698,44 @@ impl<'tcx> Program<'tcx> {
             && crate::types::is_std_iter_fuse(tcx, actual)
             && let ty::Adt(def, args) = actual.kind()
         {
-            let operations = self.functions.values()
+            let operations: BTreeMap<String, Operation> = self.functions.values()
                 .filter(|f| f.todo.is_none())
                 .flat_map(|f| &f.operations)
                 .filter(|op| op.owner == owner)
                 .map(|op| (op.name.clone(), op.clone()))
                 .collect();
             let fuse = self.types.external_name(def.did());
+            let collect_exact = !operations
+                .values()
+                .any(|operation| iterator_collect_row(tcx, operation))
+                || collect_size_hint_exact(self, owner, actual, 0);
             return fuse_iterator_implementation(tcx, &trait_name(tcx, owner), &fuse, &operations).is_some()
-                && self.concrete_local_witness_supported(owner, args.type_at(0));
+                && self.concrete_local_witness_supported(owner, args.type_at(0))
+                && collect_exact;
+        }
+        if tcx.lang_items().iterator_trait() == Some(owner)
+            && let Some(inner) = crate::types::enumerate_cursor_inner(tcx, actual)
+            && let ty::Adt(def, args) = actual.kind()
+        {
+            let _ = inner;
+            let operations: BTreeMap<String, Operation> = self.functions.values()
+                .filter(|f| f.todo.is_none())
+                .flat_map(|f| &f.operations)
+                .filter(|op| op.owner == owner)
+                .map(|op| (op.name.clone(), op.clone()))
+                .collect();
+            let enumerate = self.types.external_name(def.did());
+            let generatable = enumerate_iterator_implementation(tcx, &trait_name(tcx, owner), &enumerate, &operations).is_some();
+            let rec = self.concrete_local_witness_supported(owner, args.type_at(0));
+            let collect_exact = !operations
+                .values()
+                .any(|operation| iterator_collect_row(tcx, operation))
+                || collect_size_hint_exact(self, owner, actual, 0);
+            let supported = generatable && rec && collect_exact;
+            if supported {
+                self.enumerate_witness_required.set(true);
+            }
+            return supported;
         }
         if (tcx.is_diagnostic_item(rustc_span::sym::Borrow, owner)
             || tcx.is_diagnostic_item(rustc_span::sym::BorrowMut, owner))
@@ -6937,7 +6967,9 @@ impl<'tcx> Program<'tcx> {
                                         let env = ty::TypingEnv::post_analysis(tcx, id.id);
                                         crate::lower::iterator_try_fold_overridden(
                                             self.types.tcx, env, owner, actual,
-                                        )
+                                        ) && !(crate::types::enumerate_cursor_inner(tcx, actual)
+                                            .is_some()
+                                            && self.concrete_local_witness_supported(owner, actual))
                                     } else {
                                         !self.concrete_local_witness_supported(owner, actual)
                                     }
@@ -10288,6 +10320,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         std_vec_deref_blanket: std::cell::Cell::new(false),
         std_deref_impls: std::cell::RefCell::new(Vec::new()),
         std_to_string_impls: std::cell::RefCell::new(Vec::new()),
+        enumerate_witness_required: std::cell::Cell::new(false),
         std_range_iterator_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
         global_names: used,
@@ -10355,7 +10388,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     )
                     .is_some()
             });
-        if (lowered.0.is_err() || trait_risk)
+        if (lowered.0.is_err()
+            || (trait_risk && !affine_params_single_use(tcx, id.id)))
             && program.functions[&id].copy_relaxed
             && lowered.1.request.is_none()
             && !lowered.1.fatal
@@ -12126,6 +12160,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         if tcx.crate_name(id.krate).as_str() == "core"
             && tcx.is_lang_item(id, crate::LangItem::Iterator)
+            && program.enumerate_witness_required.get()
             && let Some(enumerate) = &enumerate_type
             && let Some(implementation) = enumerate_iterator_implementation(tcx, &name, enumerate, &operations)
         {
