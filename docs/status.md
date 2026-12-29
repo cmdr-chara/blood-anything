@@ -27,9 +27,9 @@ Blood 0.0.25 passed 52 tooling tests and matched 0.0.23 on 32 recorded inputs an
 
 ## Cargo workspace translation
 
-Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.23, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 14,747 checked bodies out of 29,796 (49.49%) across 49 libraries and one binary. The remaining 15,049 bodies have TODOs. The checked subset includes 1,172 of 1,560 bodies in `pz-core` (75.13%) and 844 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
+Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.23, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 14,759 checked bodies out of 29,796 (49.53%) across 49 libraries and one binary. The remaining 15,037 bodies have TODOs. The checked subset includes 1,172 of 1,560 bodies in `pz-core` (75.13%) and 844 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
 
-The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. The current port passed 4,477 native Blood tests with test providers. The [workspace oracle](../benchmarks/pz_workspace_oracle.rs) generated 1,248 of these tests with 23,800 assertions, including direct calls to generic `GameCharacter<I>` getters, chat settings, table operations, radial menu angles and serialization. In a separate run, all 22 infallible getters tested with conflicting borrows trapped as expected.
+The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. The current port passed 4,494 native Blood tests with test providers. The [workspace oracle](../benchmarks/pz_workspace_oracle.rs) generated 1,248 of these tests with 23,800 assertions, including direct calls to generic `GameCharacter<I>` getters, chat settings, table operations, radial menu angles and serialization. In a separate run, all 22 infallible getters tested with conflicting borrows trapped as expected.
 
 ~~~sh
 git clone https://github.com/H4ZM47/pz-rs.git ../pz-rs
@@ -249,11 +249,13 @@ The earlier run at `b15811d2` took 235.47 seconds for workspace translation and 
 
 Compared with `9babfe4b`, `b15811d2` added 76 workspace bodies and retained all previous signatures. A native run with test providers passed 3,762 cases, including the 1,362 workspace tests. Rust comparisons check callback captures after registration, audio channel access under a mutex, deferred physics operations, thread-local clones and `Rc` identity.
 
-Compared with `b15811d2`, the driver added 324 workspace bodies and retained all previous function signatures and 455 implementation declarations. The [host tests](../tests/test_typed_thread_local.py) exercise one-shot callbacks, callback replacement, shared and exclusive borrows, and ownership transfer across crates. The [constructor tests](../tests/test_typed_fmt_partial_empty.py) check that omitted fields start empty. The [loan wrapper tests](../tests/test_loan_wrappers.py) cover exclusive loans held in transparent wrappers. Two native tests exercised 25 AStar methods and compared 36 node states with Rust. Moving verified [optional snapshots](../tests/test_structural_snapshots.py) into returning branches added 45 pathfinding methods. Twenty-one native tests compared 2,121 observations and paths with Rust.
+Compared with `b15811d2`, the driver added 336 workspace bodies and retained all previous function signatures and 455 implementation declarations. The [host tests](../tests/test_typed_thread_local.py) exercise one-shot callbacks, callback replacement, shared and exclusive borrows, and ownership transfer across crates. The [constructor tests](../tests/test_typed_fmt_partial_empty.py) check that omitted fields start empty. The [loan wrapper tests](../tests/test_loan_wrappers.py) cover exclusive loans held in transparent wrappers. Two native tests exercised 25 AStar methods and compared 36 node states with Rust. Moving verified [optional snapshots](../tests/test_structural_snapshots.py) into returning branches added 45 pathfinding methods. Twenty-one native tests compared 2,121 observations and paths with Rust.
 
 The [typed arena tests](../tests/test_typed_option_payload.py) exercise slot reuse through generic keys. Supporting these keys added 14 pathfinding bodies and 35 specializations. Nineteen native tests checked 478 pool operations and results. A separate ABI run matched Rust in 60 cases, including 36 panics that trapped in Blood.
 
 For concrete local `Copy` elements with a safe snapshot, [slice membership](../tests/test_slice_contains.py) calls the `PartialEq` implementation selected by rustc. This added four pathfinding bodies and two specializations. Sixteen tests checked 260 results against Rust. A separate run compared 15 loops in 14 existing bodies with their previous behavior in 5,925 cases. All 96 ABI comparisons matched, including 38 Rust panics that trapped in Blood.
+
+The [indexed slice tests](../tests/test_indexed_slice.py) check that shared views borrow the original vector and that writes through `IndexMut` reach the selected element, including a mutation before an error and a mutation inside a return expression. This added 12 pathfinding bodies and two specializations. The workspace now translates `ring_edges` and `graph_rects`. Seventeen native tests compared 574 results with Rust. A separate ABI run matched all 120 cases, including 76 panic and trap pairs.
 
 For a move into a thread-local `RefCell`, the generated store service takes a ticket for one strong `Rc` reference. Its Rust provider consumes the ticket once, opens the original key and replaces the value under the exclusive borrow. The [host tests](../tests/rc_thread_host.rs) compare aliasing, reference counts, conflicts, destructor order and recovery after panic. Separate tests exercised 32 translated functions with two replacements each.
 
@@ -288,8 +290,8 @@ The following packages use separate checkouts and inventories. Translate each un
 
 | Source | Checked bodies | Native tests | Rust comparisons |
 | --- | ---: | ---: | ---: |
-| [Chess TUI](https://github.com/thomas-mauran/chess-tui/tree/cf5da9050939de8a52e944492b8cf9c239a3a392) | 144/511 | 66 | 4,126 |
-| [ripgrep](https://github.com/BurntSushi/ripgrep/tree/af60c2de9d85e7f3d81c78601669468cf02dabab) | 1,193/2,095 | 3 | 12 |
+| [Chess TUI](https://github.com/thomas-mauran/chess-tui/tree/cf5da9050939de8a52e944492b8cf9c239a3a392) | 150/511 | 66 | 4,126 |
+| [ripgrep](https://github.com/BurntSushi/ripgrep/tree/af60c2de9d85e7f3d81c78601669468cf02dabab) | 1,207/2,095 | 3 | 12 |
 | [OpenFoot Manager engine](https://github.com/openfootmanager/openfootmanager/tree/5ad9039343f7256bc44d160cffece45d920927c1/src-tauri/crates/engine) | 134/210 | 6 | 72 |
 | [OpenFoot Manager domain](https://github.com/openfootmanager/openfootmanager/tree/5ad9039343f7256bc44d160cffece45d920927c1/src-tauri/crates/domain) | 118/168 | 4 | 84 |
 

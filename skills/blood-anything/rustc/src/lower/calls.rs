@@ -2138,9 +2138,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 snapshot = args.get(param.index as usize).and_then(|arg| arg.as_type());
             }
-            // A proven Vec field projection remains a slice of its lender
-            // even after specialization. Arrays still take the generic path.
-            if (crate::types::mutable_view(self.tcx, output) || crate::types::mutable_unit(output))
+            // A type used both for the stored item and as a phantom key
+            // needs distinct Blood arguments. Re-prove the indexed loan
+            // with its concrete payload, just as for Vec field projections.
+            let keyed_item = matches!(output.kind(), ty::Ref(_, inner, hir::Mutability::Mut)
+                if matches!(inner.kind(), ty::Param(p) if marker_params.contains(&(p.index as usize))));
+            if !keyed_item
+                && (crate::types::mutable_view(self.tcx, output) || crate::types::mutable_unit(output))
                 && self.program.functions.get(&Key::original(target))
                     .and_then(|f| f.field_slice.as_ref())
                     .and_then(|view| view.element(&self.program.types, args))

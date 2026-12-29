@@ -3374,7 +3374,15 @@ fn loan_projection<'tcx>(
         && let ty::Adt(def, _) = payload.kind()
         && def.is_struct()
         && def.did().is_local()
-        && indexed_loan_tail(tail)
+        // A specialized &mut T can forward its one-element slice. Lower
+        // checks the resolved callee and lender for every return path.
+        && (indexed_loan_tail(tail)
+            || (!optional && key.args.is_some()
+                && matches!(tail.kind, hir::ExprKind::MethodCall(_, receiver, _, _)
+                    if loan_path_local(check, receiver) == Some(root))
+                && normalized_signature(tcx, Key::original(key.id)).is_ok_and(|sig|
+                    matches!(sig.output().kind(), ty::Ref(_, inner, hir::Mutability::Mut)
+                        if matches!(inner.kind(), ty::Param(_))))))
     {
         return Some(LoanProjection {
             input: input_index,
