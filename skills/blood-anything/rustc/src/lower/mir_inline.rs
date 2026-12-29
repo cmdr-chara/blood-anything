@@ -698,6 +698,24 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     });
                 }
                 let value = self.eval_place(*place, env)?;
+                if self.machine
+                    && matches!(operand, mir::Operand::Move(_))
+                    && !place.projection.is_empty()
+                    && place.local.as_usize() != 0
+                    && place.local.as_usize() <= self.body.arg_count
+                    && !matches!(value.ty.kind(), ty::Ref(..))
+                    && (matches!(value.ty.kind(), ty::Param(_))
+                        || !self.machine_erased_copy(value.ty, 0))
+                {
+                    // The machine is a repeatable loop. Moving an affine
+                    // field out of a function input inside that loop would
+                    // require reinitializing the input projection, but a
+                    // parametric affine type has no inert zero. Structured
+                    // linear bodies can represent the same MIR exactly;
+                    // when they cannot, refuse instead of emitting a move
+                    // Blood must reject.
+                    return Err("machine affine input projection".into());
+                }
                 // Machine variables outlive a MIR move: a block can run again,
                 // so a moved non-Copy value must be duplicated.
                 // Shared references are Copy in Rust, but Blood erases them
@@ -10045,6 +10063,38 @@ impl<'tcx> Lower<'_, 'tcx> {
         for (local, target) in aliases {
             inline.aliases.borrow_mut().insert(local, target);
         }
-        inline.eval_machine_seeded(env, Vec::new(), None)
+        // MIR parameters are mutable Rust locals even when the erased Blood
+        // signature only needs a read borrow. A reassigned Copy scalar such
+        // as advance_by's count therefore needs its own machine slot; moving
+        // a read parameter directly would either mutate through the borrow
+        // or consume the caller's value. Move-mode parameters seed the slot
+        // exactly once; read-mode parameters must be duplicable, otherwise
+        // the body is not representable as a machine.
+        let mut declarations = Vec::new();
+        for (index, (name, _)) in function.params.iter().enumerate() {
+            let local = mir::Local::from_usize(index + 1);
+            if inline.assignments(local) <= 1 {
+                continue;
+            }
+            let Some(input) = env.get(&local).cloned() else {
+                continue;
+            };
+            let shadow = format!("baMa{}x{}", inline.depth, local.as_usize());
+            let rendered = inline.machine_local_type(input.ty)?;
+            let initial = if name.starts_with("move ") {
+                input.text.clone()
+            } else {
+                inline.machine_duplicated_text(&input)?
+            };
+            declarations.push(format!("let {shadow}: {rendered} = {initial}"));
+            env.insert(
+                local,
+                MirValue {
+                    text: shadow,
+                    ..input
+                },
+            );
+        }
+        inline.eval_machine_seeded(env, declarations, None)
     }
 }

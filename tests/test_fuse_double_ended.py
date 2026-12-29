@@ -10,6 +10,7 @@ import unittest
 from test_rev_nth_back import ITERTOOLS_WITNESS, CHECKOUT, CLI, TOOLCHAIN, blood_env
 
 STANDALONE = r'''
+#![feature(iter_advance_by)]
 pub struct Wrap<I> { iter: std::iter::Fuse<I> }
 pub fn make<I: Iterator>(it: I) -> Wrap<I> { Wrap { iter: it.fuse() } }
 impl<I: Iterator> Iterator for Wrap<I> {
@@ -85,6 +86,15 @@ pub fn external_probe() -> u64 {
     let back = x.next_back().unwrap_or(99);
     first_len * 100 + back
 }
+pub fn advance_probe() -> u64 {
+    let mut x = LocalWheel { next: 0, end: 4 };
+    let ok = x.advance_by(2).is_ok() as u64;
+    let two = x.next().unwrap_or(99);
+    let mut y = LocalWheel { next: 0, end: 2 };
+    let remaining = y.advance_by(5).err().map_or(99, |remaining| remaining.get() as u64);
+    let end = y.next().unwrap_or(99);
+    ok * 10000 + two * 1000 + remaining * 100 + end
+}
 '''
 
 ORACLE_TAIL = r'''
@@ -114,7 +124,7 @@ fn main() {
     let indirect = other.indirect().unwrap_or(99);
     let mut odd = make(OddWheel { next: 0, end: 2 });
     let odd_back = odd.next_back().unwrap_or(88);
-    println!("{one}:{two}:{three}:{four}:{five}:{indirect}:{}:{odd_back}", concrete_probe());
+    println!("{one}:{two}:{three}:{four}:{five}:{indirect}:{}:{odd_back}:{}", concrete_probe(), advance_probe());
 }
 '''
 
@@ -289,7 +299,7 @@ class FuseDoubleEnded(unittest.TestCase):
             oracle = subprocess.run([oracle_bin], capture_output=True, text=True)
             self.assertEqual(oracle.returncode, 0, oracle.stdout + oracle.stderr)
             expected = oracle.stdout.strip()
-            self.assertEqual(expected, "3:0:2:1:99:7:4330:88")
+            self.assertEqual(expected, "3:0:2:1:99:7:4330:88:12399")
 
             port = root / "port"
             translated = subprocess.run([*CLI, source, port], capture_output=True, text=True)
@@ -300,6 +310,7 @@ class FuseDoubleEnded(unittest.TestCase):
             self.assertIsNone(items["Wrap::<I>::indirect"]["todo"])
             self.assertIsNotNone(items["through_smart"]["todo"])
             self.assertIsNone(items["concrete_probe"]["todo"])
+            self.assertIsNone(items["advance_probe"]["todo"])
             self.assertIsNotNone(items["external_probe"]["todo"])
             self.assertIn(
                 "impl BaTrait_std_iter_ExactSizeIterator for OddWheel {",
@@ -311,6 +322,19 @@ class FuseDoubleEnded(unittest.TestCase):
                 "namespace baport\n"
                 + STANDALONE_WITNESS
                 + r'''
+impl BaTrait_std_iter_Iterator_advance_by_SpecAdvanceBy for LocalWheel {
+    fn spec_advance_by(mut arg0: Self, arg1: u64) -> std.Result<(), u64> {
+        let remaining = arg1
+        while remaining > 0u64 {
+            match LocalWheel_next(mut arg0) {
+                .Some(_) => remaining -= 1u64,
+                .None => break,
+            }
+        }
+        if remaining == 0u64 { .Ok(()) } else { .Err(remaining) }
+    }
+}
+
 test "fuse len and next_back direct generic" {
     let it = make<u64, Wheel>(move Wheel { next: 0, end: 4 })
     assert Wrap_I__next_back<u64, Wheel>(mut it) == Option<u64>.Some(3)
@@ -321,6 +345,7 @@ test "fuse len and next_back direct generic" {
     let other = make<u64, Wheel>(move Wheel { next: 5, end: 8 })
     assert Wrap_I__indirect<u64, Wheel>(mut other) == Option<u64>.Some(7)
     assert concrete_probe() == 4330
+    assert advance_probe() == 12399
     let odd = make<u64, OddWheel>(move OddWheel { next: 0, end: 2 })
     assert Wrap_I__next_back<u64, OddWheel>(mut odd) == Option<u64>.None
 }
