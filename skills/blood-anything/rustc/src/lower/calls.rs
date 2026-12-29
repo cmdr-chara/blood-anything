@@ -2831,6 +2831,40 @@ impl<'tcx> Lower<'_, 'tcx> {
     // bound after lowering.
     // `Enumerate<P>` forwards the inner parameter's Iterator witness
     // through the synthesized blanket implementation, exactly like Fuse.
+    // std::iter::Map<I, F> — the only std adapter whose item is not the
+    // inner one: its Iterator impl requires both `I: Iterator` and
+    // `F: FnMut(I::Item) -> B`, so no forwarding answer is ever given
+    // from the inner parameter alone. The rustc solver proof of the
+    // whole obligation on the map type in the caller environment covers
+    // exactly the instantiated bounds, the same proof monomorphization
+    // relies on. For unique blanket traits the same coherence argument
+    // as enumerate applies: the single blanket is the only dispatch
+    // rustc can select, and the blanket must not override any item.
+    fn structural_map_forwarded(&self, tr: DefId, ty: Ty<'tcx>) -> bool {
+        if crate::types::std_iter_adaptor(self.tcx, ty) != Some("map") {
+            return false;
+        }
+        let ty::Adt(_, args) = ty.kind() else {
+            return false;
+        };
+        if !matches!(args.type_at(0).peel_refs().kind(), ty::Param(_)) {
+            return false;
+        }
+        if self.tcx.is_lang_item(tr, crate::LangItem::Iterator) {
+            return self.trait_bound_proven(tr, ty);
+        }
+        if !crate::types::unique_blanket_trait(self.tcx, tr) {
+            return false;
+        }
+        let Some(imp) = self.tcx.all_impls(tr).next() else {
+            return false;
+        };
+        if !self.tcx.impl_item_implementor_ids(imp).is_empty() {
+            return false;
+        }
+        self.trait_bound_proven(tr, ty)
+    }
+
     fn structural_enumerate_forwarded(&self, tr: DefId, ty: Ty<'tcx>) -> bool {
         if crate::types::enumerate_cursor_inner(self.tcx, ty).is_none() {
             return false;
@@ -2959,6 +2993,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || structural_trait_implementation(self.tcx, tr, arg)
                     || self.structural_fuse_forwarded(tr, arg)
                     || self.structural_enumerate_forwarded(tr, arg)
+                    || self.structural_map_forwarded(tr, arg)
                     || matches!(arg.kind(), ty::Param(param)
                         if self.tcx.param_env(self.id).caller_bounds().any(|clause| {
                             let Some(bound) = clause.as_trait_clause() else {
