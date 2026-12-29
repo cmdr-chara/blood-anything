@@ -884,6 +884,91 @@ test "recursive marker reused after extraction" {
 """)
         subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
 
+    def test_phantom_specialization_keeps_stored_arguments(self):
+        source = self.root / "arena.rs"
+        source.write_text("""
+use std::marker::PhantomData;
+pub struct Key<T> { index: u32, tag: PhantomData<fn() -> T> }
+impl<T> Copy for Key<T> {}
+impl<T> Clone for Key<T> { fn clone(&self) -> Self { *self } }
+impl<T> Key<T> {
+    fn new(index: u32) -> Self { Key { index, tag: PhantomData } }
+    fn read(self) -> u32 { self.index }
+}
+pub struct Arena<T> { data: Vec<T>, free: Vec<u32> }
+impl<T> Arena<T> {
+    fn insert(&mut self, element: T) -> Key<T> {
+        if let Some(index) = self.free.pop() {
+            self.data[index as usize] = element;
+            Key::new(index)
+        } else {
+            self.data.push(element);
+            Key::new((self.data.len() - 1) as u32)
+        }
+    }
+    fn release(&mut self, key: Key<T>) {
+        assert!(!self.free.contains(&key.index));
+        self.free.push(key.index)
+    }
+}
+pub struct A { payload: Vec<u32>, other: Option<Key<A>> }
+pub struct B { payload: Vec<u32> }
+fn transfer<T, U>(src: &mut Arena<T>, dst: &mut Arena<U>, key: Key<T>, data: U) -> Option<Key<U>> {
+    src.release(key);
+    Some(dst.insert(data))
+}
+pub fn probe(value: u8) -> u32 {
+    let mut a = Arena { data: vec![], free: vec![] };
+    let mut b = Arena { data: vec![], free: vec![] };
+    let first = a.insert(A { payload: vec![1], other: None });
+    let second = a.insert(A { payload: vec![2], other: Some(first) });
+    let chosen = if value % 2 == 0 { first } else { second };
+    let third = transfer(&mut a, &mut b, chosen, B { payload: vec![value as u32] }).unwrap();
+    let fourth = a.insert(A { payload: vec![8], other: Some(chosen) });
+    let v = b.data[third.read() as usize].payload[0];
+    v + 1000 * a.data[0].payload[0] + 100 * a.data[1].payload[0] + fourth.read()
+}
+
+pub struct Bad { n: std::cell::Cell<u32> }
+pub struct Dropping(u32);
+impl Drop for Dropping { fn drop(&mut self) { panic!("observed") } }
+pub fn bad(a: &mut Arena<Bad>, b: Bad) -> Key<Bad> { a.insert(b) }
+pub fn dropping(a: &mut Arena<Dropping>, b: Dropping) -> Key<Dropping> { a.insert(b) }
+""")
+        report, items = self.translate(
+            source, self.root / "port", "--verify", "--edges", "--count", "256"
+        )
+        self.assertEqual(report["verified_symbols"], ["probe"])
+        self.assertEqual(report["verified_samples"], 256)
+        self.assertIsNone(items["transfer"]["todo"])
+        self.assertIsNone(items["probe"]["todo"])
+        self.assertIsNotNone(items["bad"]["todo"])
+        self.assertIsNotNone(items["dropping"]["todo"])
+        concrete = {item["name"] for item in report["instances"] if not item["todo"]}
+        self.assertTrue({"transfer__A_B", "Arena_T__insert__A", "Arena_T__insert__B",
+                         "Arena_T__release__A"} <= concrete)
+
+        port = self.root / "port"
+        with (port / "module.blood").open("a") as out:
+            out.write("""
+test "generic transfer and slot reuse" {
+    let a = Arena<u32> { data: [], free: [] }
+    let b = Arena<u8> { data: [], free: [] }
+    let original = Arena_T__insert<u32>(mut a, 77u32)
+    let k = transfer<u32, u8>(mut a, mut b, original, 8u8)
+    assert match k { .Some(id) => Key_T__read<u8>(id) == 0, .None => false }
+    assert a.free.len() == 1 && b.data[0] == 8
+    let again = Arena_T__insert<u32>(mut a, 11u32)
+    assert Key_T__read<u32>(again) == 0 && a.data.len() == 1 && a.data[0] == 11
+}
+""")
+        native = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=port, check=True, capture_output=True, text=True,
+            env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
+        )
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout + native.stderr)
+
     def test_phantom_marker_does_not_hide_fields_or_drop(self):
         source = self.root / "marker_reject.rs"
         source.write_text("""
