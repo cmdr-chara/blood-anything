@@ -256,6 +256,97 @@ test "structural clone preserves both field witnesses" {
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
             self.assertIn("picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
 
+    def test_projected_clones_dispatch_each_element_after_one_receiver_read(self):
+        source_text = r"""
+use std::marker::PhantomData;
+pub struct Key<T> { value: u32, tag: PhantomData<fn() -> T> }
+impl<T> Copy for Key<T> {}
+impl<T> Clone for Key<T> {
+    fn clone(&self) -> Self {
+        assert!(self.value != 77);
+        Self { value: self.value * 2 + 3, tag: PhantomData }
+    }
+}
+#[derive(Clone)]
+pub struct Group {
+    entries: Vec<Key<u8>>,
+    last: Option<Key<u32>>,
+}
+pub struct Storage { data: Vec<Group> }
+impl Storage {
+    fn get(&self, pos: usize) -> &Group { &self.data[pos] }
+}
+fn decode(values: &[Key<u8>]) -> u32 {
+    let mut out = 0;
+    for x in values { out = out * 64 + x.value; }
+    out
+}
+pub fn inspect(i: u8) -> u32 {
+    let k = Key::<u8> { value: (i % 9) as u32, tag: PhantomData };
+    let a = Group {
+        entries: vec![k, Key { value: 11, tag: PhantomData }],
+        last: Some(Key { value: 1, tag: PhantomData }),
+    };
+    let b = Group { entries: Vec::new(), last: None };
+    let mut store = Storage { data: vec![a,b] };
+    let pos = (i % 2) as usize;
+    let mut seen = 1u32;
+    let direct = store.data[{ seen += 3; pos }].entries.clone();
+    let via_get = store.get({ seen *= 5; pos }).clone();
+    let full = store.data[{ seen += 1; pos }].clone();
+    store.data[pos].entries.push(k);
+    decode(&direct) + decode(&via_get.entries) * 100 + decode(&full.entries) * 10000
+        + decode(&store.data[pos].entries) + (match via_get.last { Some(v) => v.value, None => 9 }) * 100000000
+        + seen
+}
+pub struct Indirect { inner: Group }
+impl std::ops::Deref for Indirect {
+    type Target = Group;
+    fn deref(&self) -> &Group { panic!("must call") }
+}
+pub fn overloaded(data: &[Indirect]) -> Vec<Key<u8>> {
+    data[0].entries.clone()
+}
+#[derive(Clone)]
+pub struct Borrowed<'a> { entries: Vec<Key<u8>>, active: &'a u32 }
+pub fn borrowed<'a>(data: &[Borrowed<'a>]) -> Borrowed<'a> {
+    data[0].clone()
+}
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "projected.rs"
+            source.write_text(source_text)
+            port = root / "port"
+            translated = subprocess.run(
+                [*CLI, source, port, "--verify", "--count", "256", "--edges"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            self.assertEqual(report["verified_symbols"], ["inspect"])
+            self.assertEqual(report["verified_samples"], 256)
+            self.assertEqual(
+                {f["name"] for f in report["functions"] if f["todo"]},
+                {"overloaded", "borrowed"},
+            )
+            test = port / "projected_test.blood"
+            test.write_text(r"""
+namespace baport
+test "element clone direct and specialized" {
+    let x = Key<u8> { value: 7, tag: () }
+    assert Key_T__clone<u8>(x).value == 17
+    assert Key_T__clone__u8(x).value == 17
+    assert Key_T__clone__u32(Key<u32> { value: 11, tag: () }).value == 25
+    assert x.value == 7
+}
+""")
+            native, check = run_native_and_check(port, test)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
+
     def test_derived_vec_clone_deep_effects_direct_generic_and_negative(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

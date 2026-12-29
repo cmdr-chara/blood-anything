@@ -2421,6 +2421,13 @@ impl<'tcx> Types<'tcx> {
         }
     }
 
+    // A computed receiver can be stabilized before dispatching Clone
+    // only if its snapshot contains no references or identity-bearing handles.
+    pub(crate) fn owned_snapshot_data(&self, ty: Ty<'tcx>) -> bool {
+        self.snapshot_cloneable_data(ty)
+            && self.structural_snapshot_data(ty, 0, &mut Vec::new()) == Some(false)
+    }
+
     // Immutable borrowed data can be copied at an input boundary regardless
     // of whether it is static: unlike an output snapshot, the copy does not
     // need a caller lifetime to outlive.
