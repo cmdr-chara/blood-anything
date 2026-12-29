@@ -178,6 +178,7 @@ pub struct Function<'tcx> {
     pub cell_setter: Option<crate::types::views::CellSetter<'tcx>>,
     pub rc_loan: Option<crate::types::views::RcLoan>,
     pub rc_dispatch: Option<crate::lower::RcDispatch>,
+    pub indexed_read: Option<crate::lower::IndexedRead<'tcx>>,
     pub rc_slots: Option<crate::lower::RcSlots<'tcx>>,
     pub thread_owner: Option<crate::lower::ThreadOwner>,
     pub thread_load: Option<crate::lower::ThreadLoad>,
@@ -4573,6 +4574,14 @@ impl<'tcx> Function<'tcx> {
                 self.effects.mutable.insert(index);
                 self.erased_borrows = true;
                 self.rc_dispatch = Some(dispatch);
+                continue;
+            }
+            if index == 0
+                && let Some(read) = crate::lower::IndexedRead::prove(types, body, ty)
+            {
+                self.params.push((name, read.input(types)));
+                self.erased_borrows = true;
+                self.indexed_read = Some(read);
                 continue;
             }
             if index == 0

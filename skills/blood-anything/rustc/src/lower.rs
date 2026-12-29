@@ -14,6 +14,8 @@ mod cursors;
 mod decimal;
 mod derived_debug;
 mod integer;
+mod indexed_read;
+pub(crate) use indexed_read::IndexedRead;
 mod iter;
 mod loan_operation;
 mod state_loan;

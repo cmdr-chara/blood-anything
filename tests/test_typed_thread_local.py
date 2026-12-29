@@ -1168,6 +1168,120 @@ pub fn dispatch(mode: i32, n: i32) -> i32 {
         self.run_owner_host(source, bridge, "rc_dispatch_host.rs",
                             ["dispatch", "acquire_guard", "execute", "release_guard"])
 
+    def test_indexed_temporary_conversion(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{cell::RefCell, rc::Rc};
+
+thread_local! { static LOG: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) }; }
+fn log(b: u8) { LOG.with_borrow_mut(|l| l.push(b)) }
+pub struct Trace(Rc<RefCell<Vec<u8>>>, usize);
+impl Drop for Trace {
+    fn drop(&mut self) {
+        log(128 + self.1 as u8);
+        if self.1 == 4 { panic!("drop"); }
+    }
+}
+pub enum Item { Absent, Active(Trace), Byte(u8) }
+pub struct Source { offset: usize, data: Rc<RefCell<Vec<u8>>> }
+impl Source {
+    pub fn get(&self, i: usize) -> Item {
+        log(i as u8);
+        match i {
+            0 => Item::Absent,
+            3 => panic!("read"),
+            _ => Item::Active(Trace(self.data.clone(), self.offset + i)),
+        }
+    }
+    pub fn position(&self) -> usize { self.offset }
+}
+pub fn extract(v: &Item) -> Option<i32> {
+    match v {
+        Item::Active(t) => {
+            log(Rc::strong_count(&t.0) as u8);
+            let byte = t.0.borrow()[t.1];
+            log(byte);
+            if byte == 17 { panic!("conversion"); }
+            Some(byte as i32 - 99)
+        }
+        _ => None,
+    }
+}
+fn matches_byte(v: &Item) -> bool { matches!(v, Item::Byte(_)) }
+fn read<T: Copy>(s: &Source, i: usize, _tag: T) -> i32 { extract(&s.get(i)).unwrap_or(13) }
+fn wide(s: &Source, i: usize) -> i64 {
+    match extract(&s.get(i)) { Some(n) => n as i64, None => 77 }
+}
+fn optional(s: &Source, i: usize) -> Option<i32> { extract(&s.get(i)) }
+fn middle(s: &Source, i: usize) -> i32 { read(s, i, 2u8) }
+fn outer(s: &Source, i: usize) -> i32 { middle(s, i) }
+fn pair(s: &Source, i: usize) -> i32 { outer(s, i) + outer(s, i + 1) }
+fn fallback() -> i32 { log(99); 0 }
+fn effect(s: &Source, i: usize) -> i32 { extract(&s.get(i)).unwrap_or(fallback()) }
+fn with_guard(s: &Source, i: usize) -> i32 {
+    match extract(&s.get(i)) { Some(n) if fallback() == 0 => n, _ => 0 }
+}
+fn capture(s: &Source, i: usize) -> i32 { let f = || outer(s, i); f() }
+fn alias(s: &Source, i: usize) -> i32 { let other = s; outer(other, i) }
+fn escaped(s: &Source, i: usize) -> Item { s.get(i) }
+fn wrong(s: &Source, i: usize) -> i32 { outer(s, i) + s.position() as i32 }
+#[track_caller]
+pub fn tracked(v: &Item) -> Option<i32> { log(28); extract(v) }
+fn caller(s: &Source, i: usize) -> Option<i32> { tracked(&s.get(i)) }
+trait Shadow { fn load(&self, i: usize) -> Item; }
+impl Shadow for Source { fn load(&self, i: usize) -> Item { self.get(i) } }
+fn via_trait(s: &Source, i: usize) -> Option<i32> { extract(&s.load(i)) }
+struct Wrapper { inner: Source, id: usize }
+impl std::ops::Deref for Wrapper {
+    type Target = Source;
+    fn deref(&self) -> &Source { log(19); &self.inner }
+}
+fn via_deref(s: &Wrapper, i: usize) -> Option<i32> { extract(&s.get(i)) }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        service, = functions["read"]["needs"]
+        for name in ("read", "middle", "outer", "pair", "wide", "optional"):
+            self.assertIsNone(functions[name]["todo"], name)
+            self.assertEqual(functions[name]["needs"], [service])
+        for name in ("effect", "with_guard", "capture", "alias", "escaped", "wrong",
+                     "caller", "via_trait", "via_deref"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "read"]
+        self.assertIsNone(instance["todo"])
+        self.assertEqual(instance["needs"], [service])
+        bridge = r"""
+namespace baport
+extern service Host {
+    fn get(token: u64, index: u64) -> i64 = "indexed_load"
+}
+layer Reader: SERVICE needs { Host } {
+    fn run(token: u64, index: u64) -> Option<Option<i32>> {
+        let n = Host.get(token, index)
+        if n == 9000i64 { return .None }
+        let result: Option<i32> = if n == 9001i64 { .None } else { .Some(n.to_i32()) }
+        .Some(result)
+    }
+}
+@export("read_item")
+pub fn read_item(token: u64, mode: i32, i: u64) -> i32 {
+    provide { Host } {
+        provide { Reader } {
+            let s = OWNER { token: token }
+            if mode == 0 { return read<u8>(s, i, move 2u8) }
+            if mode == 1 { return SPECIAL(s, i, 2u8) }
+            if mode == 2 { return outer(s, i) }
+            if mode == 3 { return wide(s, i).to_i32() }
+            if mode == 4 { return optional(s, i).unwrap_or(88) }
+            pair(s, i)
+        }
+    }
+}
+"""
+        bridge = bridge.replace("OWNER", service.split("Get")[0]).replace("SERVICE", service)
+        self.run_owner_host(source, bridge.replace("SPECIAL", instance["name"]),
+                            "indexed_read_host.rs", ["indexed_load", "read_item"])
+
     def test_shared_record_operations(self):
         source = r"""
 #![allow(dead_code)]

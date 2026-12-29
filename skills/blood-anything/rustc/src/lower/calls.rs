@@ -4240,7 +4240,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.cell_setter.is_some() {
             return Err("RefCell setter requires an exclusive host borrow".into());
         }
-        if let Some(slots) = &function.rc_slots {
+        if let Some(read) = &function.indexed_read {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].indexed_read.as_ref()
+                    .is_some_and(|caller| caller.forwards(read, key.id, args))
+            {
+                return Err("unproved indexed read receiver".into());
+            }
+        } else if let Some(slots) = &function.rc_slots {
             if bound_args.is_some() || payload.is_some()
                 || !self.program.functions[&self.key].rc_slots.as_ref()
                     .is_some_and(|caller| caller.forwards(slots, key.id, args))
@@ -6570,6 +6577,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         fun: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let Some(read) = &self.program.functions[&self.key].indexed_read
+            && let Some(op) = &read.operation
+            && op.site == e.hir_id
+        {
+            return self.indexed_read(op, self.check.expr_ty(e));
+        }
         if let [callback] = args
             && matches!(callback.kind, E::Closure(_))
             && let Some(code) = self.thread_adapter(fun, callback)?
