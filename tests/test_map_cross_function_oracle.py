@@ -70,6 +70,14 @@ pub fn consume_overread<I: Iterator<Item = u64>>(mut it: I) -> u64 {
 }
 
 pub fn drive_overread() -> u64 { consume_overread(make_double(vec![1, 2, 3])) }
+
+pub fn make_panic(v: Vec<u64>) -> std::iter::Map<std::vec::IntoIter<u64>, fn(u64) -> u64> {
+    v.into_iter().map(|x| if x > 4 { panic!("big") } else { x * 2u64 })
+}
+
+pub fn drive_panic_mid() -> u64 { consume_sum(make_panic(vec![1, 5, 3])) }
+
+pub fn drive_panic_first() -> u64 { consume_sum(make_panic(vec![6, 1, 1])) }
 """
 
 ORACLE = LIB + """
@@ -81,6 +89,15 @@ fn main() {
     println!("drive_empty {}", drive_empty());
     println!("drive_two_callers {}", drive_two_callers());
     println!("drive_overread {}", drive_overread());
+    for (name, f) in [
+        ("drive_panic_mid", drive_panic_mid as fn() -> u64),
+        ("drive_panic_first", drive_panic_first),
+    ] {
+        match std::panic::catch_unwind(f) {
+            Ok(v) => println!("{name} value {v}"),
+            Err(_) => println!("{name} panic"),
+        }
+    }
 }
 """
 
@@ -123,11 +140,19 @@ class MapCrossFunctionOracleTest(unittest.TestCase):
         if build.returncode != 0:
             raise AssertionError(f"oracle compile failed: {build.stderr[-300:]}")
         run = subprocess.run([str(work / "oracle_bin")], capture_output=True, text=True)
-        oracle = dict(line.split() for line in run.stdout.strip().splitlines())
-        self.assertEqual(len(oracle), 7, oracle)
+        oracle = {}
+        for line in run.stdout.strip().splitlines():
+            parts = line.split()
+            if len(parts) < 2 or not parts[0].startswith("drive_"):
+                continue
+            oracle[parts[0]] = ("panic", None) if parts[1] == "panic" else ("value", int(parts[-1]))
+        self.assertEqual(len(oracle), 9, oracle)
+        kinds = {k: v[0] for k, v in oracle.items()}
+        self.assertIn("panic", kinds.values())
+        self.assertIn("value", kinds.values())
         # The oracle itself must discriminate: weighted values must differ
         # from their commutative reductions, otherwise order is unproven.
-        self.assertNotEqual(int(oracle["drive_weighted"]), 0)
+        self.assertNotEqual(oracle["drive_weighted"][1], 0)
 
         probe_src = work / "probe.rs"
         probe_src.write_text(LIB)
@@ -141,11 +166,11 @@ class MapCrossFunctionOracleTest(unittest.TestCase):
         port = (target / "port.blood").read_text()
         env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
 
-        for name, expected in sorted(oracle.items()):
+        for name, (kind, expected) in sorted(oracle.items()):
             self.assertNotIn(f"TODO {name}", port, f"{name} stayed TODO")
             probe = target / f"probe_{name}.blood"
             probe.write_text(
-                f'test "probe {name}" {{\n    assert baport.{name}() == {expected}u64\n}}\n'
+                f'test "probe {name}" {{\n    assert baport.{name}() == {expected or 0}u64\n}}\n'
             )
             db = work / f"db_{name}"
             db.mkdir()
@@ -153,16 +178,23 @@ class MapCrossFunctionOracleTest(unittest.TestCase):
                 [blood, "--db", str(db), "test", "--engine", "native", probe.name],
                 capture_output=True, text=True, cwd=target, env=env,
             )
-            counts = parse_counters(outcome.stdout)
+            counts = parse_counters(outcome.stdout + outcome.stderr)
             for counter in COUNTERS:
                 self.assertIn(counter, counts, f"{name}: counter {counter} missing in {outcome.stdout[-200:]}")
-            self.assertEqual(
-                counts,
-                {"listed": counts["listed"], "picked": 1, "executed": 1, "passed": 1,
-                 "failed": 0, "skipped": 0, "refused": 0},
-                f"{name}: counters {counts} in {outcome.stdout[-200:]}{outcome.stderr[-200:]}",
-            )
-            self.assertEqual(outcome.returncode, 0, f"{name}: {outcome.stdout[-200:]}{outcome.stderr[-200:]}")
+            if kind == "value":
+                self.assertEqual(
+                    counts,
+                    {"listed": counts["listed"], "picked": 1, "executed": 1, "passed": 1,
+                     "failed": 0, "skipped": 0, "refused": 0},
+                    f"{name}: counters {counts} in {outcome.stdout[-200:]}{outcome.stderr[-200:]}",
+                )
+                self.assertEqual(outcome.returncode, 0, f"{name}: {outcome.stdout[-200:]}{outcome.stderr[-200:]}")
+            else:
+                # The closure panics mid-consumption in cargo; the blood run
+                # must fail the same way rather than returning any value.
+                self.assertEqual(counts.get("executed"), 1, f"{name}: {counts}")
+                self.assertEqual(counts.get("passed"), 0, f"{name}: {counts}")
+                self.assertNotEqual(outcome.returncode, 0, f"{name}: expected panic, run succeeded")
 
         self.assertIn("impl BaTrait_std_iter_Iterator<u64> for BaVecIter<u64>", port)
         self.assertIn("impl BaTrait_std_iter_IntoIterator<u64,", port)
