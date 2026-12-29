@@ -1209,6 +1209,60 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    fn fixed_array_view_use_exact(&self, e: &'tcx Expr<'tcx>) -> bool {
+        let mut current = e.hir_id;
+        loop {
+            let hir::Node::Expr(parent) = self.tcx.parent_hir_node(current) else {
+                return false;
+            };
+            match parent.kind {
+                E::Use(inner, _) | E::DropTemps(inner) if inner.hir_id == current => {
+                    current = parent.hir_id;
+                }
+                E::Index(base, ..) if base.hir_id == current => return true,
+                E::MethodCall(_, receiver, ..) if receiver.hir_id == current => {
+                    let Some(method) = self.check.type_dependent_def_id(parent.hir_id) else {
+                        return false;
+                    };
+                    return self.inherent_slice_method(method, &["iter", "iter_mut", "len", "is_empty"]);
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    // A conversion to `&mut [T; N]` is represented as an exact-length mutable
+    // slice view. That representation preserves indexing and slice iteration,
+    // but cannot be passed where Rust still expects the fixed array reference
+    // type. Scan the whole body, including closure bodies, and reject every
+    // other use instead of emitting ill-typed Blood.
+    fn fixed_array_view_uses_exact(&self, block: &'tcx hir::Block<'tcx>, key: hir::HirId) -> bool {
+        struct Scan<'a, 'b, 'tcx> {
+            lower: &'a Lower<'b, 'tcx>,
+            key: hir::HirId,
+            exact: bool,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for Scan<'_, '_, 'tcx> {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                if !self.exact {
+                    return;
+                }
+                if let E::Closure(closure) = e.kind {
+                    self.visit_expr(self.lower.tcx.hir_body(closure.body).value);
+                    return;
+                }
+                if self.lower.expr_local(e) == Some(self.key) {
+                    self.exact = self.lower.fixed_array_view_use_exact(e);
+                    return;
+                }
+                intravisit::walk_expr(self, e);
+            }
+        }
+        let mut scan = Scan { lower: self, key, exact: true };
+        intravisit::Visitor::visit_block(&mut scan, block);
+        scan.exact
+    }
+
     fn local_reassigned(&self, block: &'tcx hir::Block<'tcx>, key: hir::HirId) -> bool {
         struct Scan<'a, 'b, 'tcx> {
             lower: &'a Lower<'b, 'tcx>,
@@ -11144,6 +11198,30 @@ let {pair} = {value}[{at}].clone()
                             if let Some(root) = self.place_root(receiver) {
                                 self.aliases.insert(key, root);
                             }
+                            continue;
+                        }
+                        if let Some(init) = local.init
+                            && local.els.is_none()
+                            && let PatKind::Binding(
+                                hir::BindingMode::NONE | hir::BindingMode::MUT,
+                                key,
+                                _,
+                                None,
+                            ) = local.pat.kind
+                            && let ty::Ref(_, array, hir::Mutability::Mut) = ty.kind()
+                            && matches!(array.kind(), ty::Array(..))
+                            && let Some((place, whole_vec)) = self.mutable_array_try_into_view(init)?
+                            && whole_vec
+                            && self.fixed_array_view_uses_exact(b, key)
+                        {
+                            let ty::Array(element, _) = array.kind() else {
+                                return Err("mutable array conversion type".into());
+                            };
+                            lines.push(format!(
+                                "let {}: [{}] = {place}",
+                                self.local_name(key),
+                                self.ty(*element)?
+                            ));
                             continue;
                         }
                         if crate::types::mutable_view(self.tcx, ty)

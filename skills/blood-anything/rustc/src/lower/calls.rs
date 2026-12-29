@@ -18,6 +18,7 @@ struct MutableArrayConversion<'tcx> {
     start: Option<&'tcx Expr<'tcx>>,
     end: Option<&'tcx Expr<'tcx>>,
     count: u64,
+    whole_vec: bool,
 }
 
 fn structural_trait_implementation<'tcx>(tcx: TyCtxt<'tcx>, tr: DefId, ty: Ty<'tcx>) -> bool {
@@ -3924,6 +3925,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         while let E::Use(inner, _) | E::DropTemps(inner) | E::AddrOf(_, _, inner) = target.kind {
             target = inner;
         }
+        // `Vec::as_mut_slice` is the exact whole backing slice of the Vec.
+        // Keep the owner place rather than treating the temporary slice
+        // method result as an independent mutable alias.
+        let mut whole_vec = false;
+        if let E::MethodCall(_, owner, [], _) = target.kind
+            && let Some(method) = self.check.type_dependent_def_id(target.hir_id)
+            && self.inherent_vec_method(method, &["as_mut_slice"])
+        {
+            target = owner;
+            whole_vec = true;
+        }
         let (base, start, end) = if let E::Index(base, index, _) = target.kind {
             if self.range_full(index) {
                 (base, None, None)
@@ -3972,13 +3984,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("mutable array conversion source".into());
         }
-        Ok(Some(MutableArrayConversion { base, start, end, count }))
+        Ok(Some(MutableArrayConversion { base, start, end, count, whole_vec }))
     }
 
-    fn mutable_array_try_into_view(
+    pub(super) fn mutable_array_try_into_view(
         &mut self,
         e: &'tcx Expr<'tcx>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<(String, bool)>, String> {
         let Some(view) = self.mutable_array_conversion(e)? else {
             return Ok(None);
         };
@@ -3992,8 +4004,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             Some(end) => self.slice_bound(end)?,
             None => String::new(),
         };
-        Ok(Some(format!(
-            "baTryArrayMut({count}, mut {base}[{start}..{end}])"
+        Ok(Some((
+            format!("baTryArrayMut({count}, mut {base}[{start}..{end}])"),
+            view.whole_vec,
         )))
     }
 
@@ -4797,7 +4810,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.byte_buffer_cast_arg(arg)?
             } else if key.array_view(index)
                 && function.effects.mutable.contains(&index)
-                && let Some(place) = self.mutable_array_try_into_view(arg)?
+                && let Some((place, _)) = self.mutable_array_try_into_view(arg)?
             {
                 place
             } else if matches!(self.check.expr_ty_adjusted(arg).kind(), ty::Ref(_, _, hir::Mutability::Not))
@@ -14422,6 +14435,38 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             self.helper("baVecLoan");
             return Ok(format!("baVecLoan(mut {})", self.expr(receiver)?));
+        }
+        if args.is_empty()
+            && self.inherent_vec_method(id, &["into_flattened"])
+            && let ty::Adt(def, vec_args) = self.check.expr_ty_adjusted(receiver).peel_refs().kind()
+            && tcx.is_diagnostic_item(sym::Vec, def.did())
+            && self.program.types.global_allocator(vec_args)
+            && let ty::Array(element, _) = vec_args.type_at(0).kind()
+            && (element.is_numeric() || element.is_bool() || element.is_char())
+            && !crate::types::wide_int(*element)
+        {
+            // Vec::into_flattened is a row-major reinterpretation of the same
+            // allocation. Scalar Copy elements have neither drop nor clone
+            // effects, so materializing that order elementwise is exact.
+            let source = self.direct_value(receiver)?;
+            let source = if matches!(receiver.kind, E::Path(_) | E::Field(..)) {
+                format!("move {source}")
+            } else {
+                source
+            };
+            let n = e.hir_id.local_id.as_u32();
+            let input = self.unique_local(format!("baFlattenInput{n}"));
+            let output = self.unique_local(format!("baFlattenOutput{n}"));
+            let row = self.unique_local(format!("baFlattenRow{n}"));
+            let value = self.unique_local(format!("baFlattenValue{n}"));
+            let vec_ty = self.ty(self.check.expr_ty_adjusted(receiver).peel_refs())?;
+            let element_ty = self.ty(*element)?;
+            return Ok(block(&[
+                format!("let {input}: {vec_ty} = {source}"),
+                format!("let {output}: Vec<{element_ty}> = []"),
+                format!("for {row} in move {input} {{ for {value} in {row} {{ {output}.push({value}) }} }}"),
+                output,
+            ]));
         }
         if self.inherent_slice_method(id, &["len", "is_empty"])
             && let Some(vector) = self.borrowed_vector(&self.check, receiver)
