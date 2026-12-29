@@ -6662,9 +6662,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let [callback] = args
             && matches!(callback.kind, E::Closure(_))
-            && let Some(code) = self.thread_adapter(fun, callback)?
         {
-            return Ok(code);
+            if let Some(code) = self.thread_adapter(fun, callback)? {
+                return Ok(code);
+            }
+            if let Some(code) = self.deferred_call(e, fun, callback)? {
+                return Ok(code);
+            }
         }
         if let Some(&index) = self.program.functions[&self.key].virtual_calls.get(&e.hir_id) {
             return self.bound_callback(index, args);

@@ -10,7 +10,7 @@ struct Access<'tcx> {
     path: String,
 }
 
-fn binding(body: &hir::Body<'_>) -> Option<hir::HirId> {
+pub(super) fn binding(body: &hir::Body<'_>) -> Option<hir::HirId> {
     let [param] = body.params else { return None };
     let PatKind::Binding(hir::BindingMode::NONE, id, _, None) = param.pat.kind else {
         return None;
@@ -18,11 +18,11 @@ fn binding(body: &hir::Body<'_>) -> Option<hir::HirId> {
     Some(id)
 }
 
-fn local(expr: &Expr<'_>, id: hir::HirId) -> bool {
+pub(super) fn local(expr: &Expr<'_>, id: hir::HirId) -> bool {
     matches!(expr.kind, E::Path(hir::QPath::Resolved(_, path)) if path.res == Res::Local(id))
 }
 
-fn tail<'tcx>(check: &TypeckResults<'tcx>, mut expr: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+pub(super) fn tail<'tcx>(check: &TypeckResults<'tcx>, mut expr: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
     while let E::Block(block, None) = expr.kind {
         if !check.expr_adjustments(expr).is_empty() {
             return None;

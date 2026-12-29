@@ -5275,6 +5275,181 @@ pub fn record_byte(token: u64, mode: i32, x: u8) -> i32 {
         bridge = bridge.replace("OWNER", owner).replace("SPECIAL", instance["name"])
         self.run_owner_host(source, bridge, "rc_slots_host.rs", ["record_byte", "stream_op"])
 
+    def test_deferred_virtual_methods(self):
+        source = r"""
+#![allow(dead_code)]
+use std::cell::{Cell, RefCell};
+pub trait Target {
+    fn put(&mut self, key: i32, value: u8) -> Result<(), u8>;
+    fn mark(&mut self, key: i32) -> Result<i32, u8>;
+}
+type Job = Box<dyn FnOnce(&mut dyn Target)>;
+thread_local! {
+    static FAIL: Cell<bool> = const { Cell::new(false) };
+    static RECORD: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static JOBS: RefCell<Vec<Job>> = {
+        assert!(!FAIL.get());
+        RefCell::new(Vec::new())
+    };
+}
+fn enqueue(f: impl FnOnce(&mut dyn Target) -> Result<(), u8> + 'static) -> Result<(), u8> {
+    JOBS.with(|q| {
+        q.borrow_mut().push(Box::new(move |t: &mut dyn Target| {
+            if let Err(e) = f(t) {
+                RECORD.with_borrow_mut(|r| r.push(e));
+            }
+        }))
+    });
+    Ok(())
+}
+fn wrap(f: impl FnOnce(&mut dyn Target) -> Result<i32, u8> + 'static) -> Result<i32, u8> {
+    enqueue(move |t| f(t).map(|_| ()))?;
+    Ok(7)
+}
+pub fn schedule<T: Copy>(byte: u8, n: i32, _tag: T) -> Result<(), u8> {
+    use self::enqueue as store;
+    store(move |t| t.put(n, byte))
+}
+pub fn inner(n: i32) -> Result<(), u8> {
+    schedule(255, n, 1u8)
+}
+pub fn outer(n: i32) -> Result<(), u8> {
+    inner(n)
+}
+pub fn mark(n: i32) -> Result<i32, u8> {
+    wrap(move |t| t.mark(n))
+}
+pub fn checked(n: i32) -> Result<i32, u8> {
+    if n == 11 {
+        return Err(3);
+    }
+    outer(n)?;
+    mark(n)
+}
+pub fn payload(n: i32) -> Result<(), u8> {
+    enqueue(move |t| t.put(n, 1u8))
+}
+pub fn arithmetic(n: i32) -> Result<i32, u8> {
+    wrap(move |t| t.mark(n + 1))
+}
+pub fn before(n: i32) -> Result<i32, u8> {
+    wrap(move |t| {
+        FAIL.set(true);
+        t.mark(n)
+    })
+}
+pub fn borrowed(n: &'static i32) -> Result<i32, u8> {
+    wrap(move |t| t.mark(*n))
+}
+#[track_caller]
+fn tracked(f: impl FnOnce(&mut dyn Target) -> Result<(), u8> + 'static) -> Result<(), u8> {
+    JOBS.with(|q| {
+        q.borrow_mut().push(Box::new(move |t| {
+            let _ = f(t);
+        }))
+    });
+    Ok(())
+}
+pub fn located(n: i32, v: u8) -> Result<(), u8> {
+    tracked(move |t| t.put(n, v))
+}
+fn inspect(f: impl FnOnce(&mut dyn Target) -> Result<(), u8> + 'static) -> Result<(), u8> {
+    JOBS.with(|q| {
+        q.borrow_mut().push(Box::new(move |t| {
+            RECORD.with_borrow_mut(|r| r.push(std::mem::size_of_val(&f) as u8));
+            let _ = f(t);
+        }))
+    });
+    Ok(())
+}
+pub fn exposed(n: i32, v: u8) -> Result<(), u8> {
+    inspect(move |t| t.put(n, v))
+}
+fn immediate(f: impl FnOnce(&mut dyn Target) -> Result<(), u8> + 'static) -> Result<(), u8> {
+    RECORD.with_borrow_mut(|r| r.push(2));
+    enqueue(f)
+}
+pub fn extra(n: i32, v: u8) -> Result<(), u8> {
+    immediate(move |t| t.put(n, v))
+}
+struct Custom(Vec<Job>);
+impl Custom {
+    fn push(&mut self, value: Job) {
+        self.0.insert(0, value);
+    }
+}
+thread_local! { static BAD: RefCell<Custom> = const { RefCell::new(Custom(Vec::new())) }; }
+fn prepend(f: impl FnOnce(&mut dyn Target) -> Result<(), u8> + 'static) -> Result<(), u8> {
+    BAD.with(|q| {
+        q.borrow_mut().push(Box::new(move |t| {
+            let _ = f(t);
+        }))
+    });
+    Ok(())
+}
+pub fn reversed(n: i32, v: u8) -> Result<(), u8> {
+    prepend(move |t| t.put(n, v))
+}
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("schedule", "inner", "outer", "mark", "checked"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("arithmetic", "before", "borrowed", "located", "exposed", "extra", "reversed"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "schedule"]
+        self.assertIsNone(instance["todo"])
+        put, = functions["schedule"]["needs"]
+        mark, = functions["mark"]["needs"]
+        self.assertNotEqual(put, mark)
+        self.assertEqual(set(functions["checked"]["needs"]), {put, mark})
+        for function in (instance, functions["inner"], functions["outer"]):
+            self.assertEqual(function["needs"], [put])
+        code = (self.port / "port.blood").read_text()
+        self.assertIn("Target::put via enqueue on JOBS", code)
+        self.assertIn("Target::mark via wrap on JOBS", code)
+        bridge = r"""
+namespace baport
+extern service Host {
+    fn send(mode: i32, key: i32, data: u8) -> bool = "submit_job"
+}
+layer Put: PUT_SERVICE needs { Host } {
+    fn enqueue(arg0: i32, arg1: u8) -> bool { Host.send(0, arg0, arg1) }
+}
+layer Mark: MARK_SERVICE needs { Host } {
+    fn enqueue(arg0: i32) -> bool { Host.send(1, arg0, 0u8) }
+}
+@export("queue_job")
+pub fn queue_job(mode: i32, n: i32, fail: i32) -> i32 {
+    provide { Host } {
+        provide { Put, Mark } {
+            let result: i32 = if mode == 0 {
+                schedule<u8>(255u8, n, move 1u8) catch { BaError0 { value: e } => { return e.to_i32() } }
+                0
+            } else if mode == 1 {
+                SPECIAL(255u8, n, 1u8) catch { BaError0 { value: e } => { return e.to_i32() } }
+                0
+            } else if mode == 2 {
+                inner(n) catch { BaError0 { value: e } => { return e.to_i32() } }
+                0
+            } else if mode == 3 {
+                outer(n) catch { BaError0 { value: e } => { return e.to_i32() } }
+                0
+            } else if mode == 4 {
+                mark(n) catch { BaError0 { value: e } => e.to_i32() }
+            } else {
+                checked(n) catch { BaError0 { value: e } => e.to_i32() }
+            }
+            assert fail == 0i32
+            result
+        }
+    }
+}
+"""
+        bridge = bridge.replace("PUT_SERVICE", put).replace("MARK_SERVICE", mark)
+        bridge = bridge.replace("SPECIAL", instance["name"])
+        self.run_owner_host(source, bridge, "deferred_host.rs", ["queue_job", "submit_job"])
+
     def test_one_shot_thread_adapters(self):
         source = r"""
 use std::cell::{Cell, RefCell};
