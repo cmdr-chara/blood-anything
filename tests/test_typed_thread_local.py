@@ -1486,6 +1486,198 @@ pub fn route(owner: u64, context: u64, mode: i32, x: i32, y: i32) -> i32 {
             for name in ("tagged", "middle", "outer", "Node_show"):
                 self.assertTrue(functions[name]["todo"], name)
 
+    def test_shared_write(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{cell::RefCell, rc::Rc};
+type Events = Rc<RefCell<Vec<(u8, bool, bool)>>>;
+pub struct Value {
+    id: u8,
+    trace: Events,
+    cell: std::rc::Weak<RefCell<State>>,
+    fail: bool,
+}
+impl Drop for Value {
+    fn drop(&mut self) {
+        let held = self.cell.upgrade().is_some_and(|c| c.try_borrow().is_err());
+        self.trace
+            .borrow_mut()
+            .push((self.id, held, std::thread::panicking()));
+        if self.fail {
+            panic!("old value")
+        }
+    }
+}
+struct State {
+    value: Option<Rc<Value>>,
+    ready: bool,
+}
+pub struct Store {
+    first: Rc<RefCell<State>>,
+    second: Rc<RefCell<State>>,
+    cached: RefCell<Option<Rc<Value>>>,
+}
+pub fn tagged<T: Copy>(s: &Store, v: Option<Rc<Value>>, _tag: T) {
+    s.first.borrow_mut().value = v;
+}
+pub fn middle(s: &Store, v: Option<Rc<Value>>) {
+    tagged(s, v, 9u8)
+}
+pub fn outer(s: &Store, v: Option<Rc<Value>>) {
+    middle(s, v);
+}
+pub fn replace(s: &Store, v: Rc<Value>) {
+    s.second.borrow_mut().value = Some(v);
+}
+pub fn replace_all(s: &Store, v: Option<Rc<Value>>) {
+    *s.cached.borrow_mut() = v;
+}
+pub fn mark(s: &Store) {
+    s.first.borrow_mut().ready = true;
+}
+pub fn flag(s: &Store, v: bool) {
+    s.second.borrow_mut().ready = v;
+}
+fn effect(s: &Store, v: Rc<Value>) {
+    s.first.borrow_mut().value = Some(v.clone());
+}
+fn skip(s: &Store, v: Rc<Value>, b: bool) {
+    if b {
+        replace(s, v)
+    }
+}
+fn changed(s: &Store, v: Option<Rc<Value>>) {
+    middle(s, v.clone())
+}
+fn other(_s: &Store, t: &Store, v: Option<Rc<Value>>) {
+    middle(t, v)
+}
+fn double(s: &Store, v: Option<Rc<Value>>) {
+    s.first.borrow_mut().value = v;
+    s.first.borrow_mut().ready = true;
+}
+fn discarded(s: &Store, v: Option<Rc<Value>>, extra: String) {
+    drop(extra);
+    middle(s, v)
+}
+fn indirect(s: &Store, v: Option<Rc<Value>>, f: fn(&Store, Option<Rc<Value>>)) {
+    f(s, v)
+}
+struct Fake;
+impl Fake {
+    fn borrow_mut(&self) -> State {
+        panic!("fake")
+    }
+}
+struct Wrapper(Fake);
+fn decoy(s: &Wrapper, v: Option<Rc<Value>>) {
+    s.0.borrow_mut().value = v;
+}
+struct Proxy(Store);
+impl std::ops::Deref for Proxy {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        panic!("proxy")
+    }
+}
+fn custom(p: &Proxy, v: Option<Rc<Value>>) {
+    p.first.borrow_mut().value = v;
+}
+struct Borrowed<'a>(RefCell<&'a str>);
+fn escaped<'a>(s: &Borrowed<'a>, v: &'a str) {
+    *s.0.borrow_mut() = v;
+}
+trait Hook {}
+impl Hook for Value {}
+struct Callbacks {
+    hook: RefCell<Option<Rc<dyn Hook>>>,
+}
+struct Panel(Rc<Callbacks>);
+fn install(p: &Panel, callback: Rc<dyn Hook>) {
+    *p.0.hook.borrow_mut() = Some(callback);
+}
+fn installed(p: &Panel) -> Option<Rc<dyn Hook>> {
+    p.0.hook.borrow().clone()
+}
+fn coerce(p: &Panel, callback: Rc<Value>) {
+    *p.0.hook.borrow_mut() = Some(callback);
+}
+struct Scoped<'a>(RefCell<Rc<dyn Hook + 'a>>);
+fn retained<'a>(p: &Scoped<'a>, callback: Rc<dyn Hook + 'a>) {
+    *p.0.borrow_mut() = callback;
+}
+struct Masked(Proxy);
+fn hidden(s: &Masked, v: Option<Rc<Value>>) {
+    s.0.first.borrow_mut().value = v;
+}
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("tagged", "middle", "outer", "replace", "replace_all", "mark", "flag"):
+            self.assertIsNone(functions[name]["todo"], name)
+        self.assertRegex(functions["install"]["needs"][0], r"^BaSharedWrite\w+Via\w+Wrap")
+        self.assertRegex(functions["installed"]["needs"][0], r"^BaSharedRead\w+Via\w+Clone")
+        for name in ("effect", "skip", "changed", "other", "double", "discarded",
+                     "indirect", "decoy", "custom", "escaped", "coerce", "retained", "hidden"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        store = re.search(r"fn mark\(s: (\w+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn start_write(token: u64, op: i32, ticket: u64) -> i32 = "start_write"
+    fn finish_write(token: u64) -> i32 = "finish_write"
+}
+"""]
+        layers = []
+        values = {}
+        for op, name in enumerate(("tagged", "replace", "replace_all", "mark", "flag")):
+            service, = functions[name]["needs"]
+            lease = service + "Lease"
+            layer = f"Assign{op}"
+            layers.append(layer)
+            if op < 3:
+                param = f"move value: {service}Value"
+                take = f"let {service}Value {{ ticket: id }} = move value"
+                values[name] = f"move {service}Value {{ ticket: 73u64 }}"
+            else:
+                param = "value: bool"
+                take = "let id = if value { 1u64 } else { 0u64 }"
+            bridge.append(f"""
+layer {layer}: {service} needs {{ Host }} {{
+    fn begin(token: u64, {param}) -> Option<{lease}> {{
+        {take}
+        if Host.start_write(token, {op}, id) == 0 {{ .None }}
+        else {{ .Some(move {lease} {{ ticket: token }}) }}
+    }}
+    fn store(move guard: {lease}) {{
+        let {lease} {{ ticket: token }} = move guard
+        assert Host.finish_write(token) == 1
+    }}
+}}""")
+        bridge.append(f"""
+@export("shared_write")
+pub fn shared_write(token: u64, mode: i32) {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {store} {{ token: token }}
+            if mode == 0 {{ tagged<u8>(s, {values["tagged"]}, move 9u8) }}
+            else if mode == 1 {{ {instance['name']}(s, {values["tagged"]}, 9u8) }}
+            else if mode == 2 {{ middle(s, {values["tagged"]}) }}
+            else if mode == 3 {{ outer(s, {values["tagged"]}) }}
+            else if mode == 4 {{ replace(s, {values["replace"]}) }}
+            else if mode == 5 {{ replace_all(s, {values["replace_all"]}) }}
+            else if mode == 6 {{ mark(s) }}
+            else {{ flag(s, mode == 7) }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "shared_write_host.rs",
+                            ["shared_write", "start_write", "finish_write"])
+
     def test_shared_read(self):
         source = r"""
 #![allow(dead_code)]

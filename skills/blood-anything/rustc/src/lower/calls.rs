@@ -4240,7 +4240,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.cell_setter.is_some() {
             return Err("RefCell setter requires an exclusive host borrow".into());
         }
-        if let Some(read) = &function.shared_read {
+        if let Some(write) = &function.shared_write {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].shared_write.as_ref()
+                    .is_some_and(|caller| caller.forwards(write, key.id, args))
+            {
+                return Err("unproved shared cell assignment".into());
+            }
+        } else if let Some(read) = &function.shared_read {
             if bound_args.is_some() || payload.is_some()
                 || !self.program.functions[&self.key].shared_read.as_ref()
                     .is_some_and(|caller| caller.forwards(read, key.id, args))
@@ -4694,6 +4701,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut uninit_writebacks = Vec::new();
         let mut read_name = None;
         for (index, &arg) in args.iter().enumerate() {
+            if index == 1 && function.shared_write.as_ref().is_some_and(|write| write.linear()) {
+                values.push(format!("move {}", self.program.functions[&self.key].params[1].0));
+                continue;
+            }
             if index == 0 && function.dynamic_output.as_ref().is_some_and(|output| output.linear()) {
                 values.push(format!("move {}", self.program.functions[&self.key].params[0].0));
                 continue;

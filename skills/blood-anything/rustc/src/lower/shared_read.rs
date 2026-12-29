@@ -1,6 +1,7 @@
 //! Borrow a RefCell reached by a statically resolved field path. A host
 //! guard refers to the live cell, including when several fields alias it.
 //! Read consumes the guard so the host can release it even on unwind.
+use super::cell_path::CellPath;
 use super::dynamic_field::identity;
 use super::rc_dispatch::{parameter, scalar};
 use super::*;
@@ -15,8 +16,7 @@ enum Access {
 }
 
 pub(crate) struct SharedRead<'tcx> {
-    root: DefId,
-    path: Vec<DefId>,
+    pub(crate) path: CellPath,
     access: Access,
     args: Vec<usize>,
     result: Ty<'tcx>,
@@ -36,31 +36,6 @@ fn cloneable<'tcx>(types: &Types<'tcx>, ty: Ty<'tcx>) -> bool {
             && types
                 .vec_element(ty)
                 .is_some_and(|element| text(types.tcx, element) || scalar(element)))
-}
-
-fn field_path<'tcx>(
-    body: &hir::Body<'tcx>,
-    check: &TypeckResults<'tcx>,
-    mut place: &'tcx Expr<'tcx>,
-) -> Option<Vec<DefId>> {
-    let mut fields = Vec::new();
-    while let E::Field(base, _) = place.kind {
-        let owner = check.expr_ty_adjusted(base);
-        let def = owner.ty_adt_def()?;
-        if !def.is_struct()
-            || !builtin_reborrow(check.expr_adjustments(base))
-            || check.expr_ty(base).peel_refs() != owner
-        {
-            return None;
-        }
-        fields.push(def.non_enum_variant().fields[check.field_index(place.hir_id)].did);
-        place = base;
-    }
-    if fields.is_empty() || parameter(body, place) != Some(0) {
-        return None;
-    }
-    fields.reverse();
-    Some(fields)
 }
 
 impl<'tcx> SharedRead<'tcx> {
@@ -106,7 +81,10 @@ impl<'tcx> SharedRead<'tcx> {
                 return None;
             }
             let tail = direct_tail(body.value)?;
-            if !check.expr_adjustments(tail).is_empty() || check.expr_ty(tail) != result {
+            if !super::cell_path::unchanged(tcx, check, tail)
+                || tcx.erase_and_anonymize_regions(check.expr_ty(tail))
+                    != tcx.erase_and_anonymize_regions(result)
+            {
                 return None;
             }
             if let E::Call(fun, [base, others @ ..]) = tail.kind {
@@ -134,9 +112,6 @@ impl<'tcx> SharedRead<'tcx> {
                 E::Field(guard, _) | E::MethodCall(_, guard, _, _) => guard,
                 _ => return None,
             };
-            let E::MethodCall(_, place, [], _) = guard.kind else {
-                return None;
-            };
             // Existing field snapshots also serve callers that already hold
             // a partial view. Prefer them whenever the field is represented.
             if types.cell_read(body).is_some()
@@ -145,14 +120,7 @@ impl<'tcx> SharedRead<'tcx> {
             {
                 return None;
             }
-            let path = field_path(body, check, place)?;
-            let handle = check.expr_ty(place).peel_refs();
-            let cell = types.rc_target(handle).unwrap_or(handle);
-            let payload = types.cell_guard_payload(check, guard, cell, "borrow")?;
-            if !matches!(*check.expr_ty_adjusted(place).kind(),ty::Ref(_,t,hir::Mutability::Not) if t==cell)
-            {
-                return None;
-            }
+            let (path, payload) = CellPath::prove(types, body, guard, "borrow")?;
             let mut args = Vec::new();
             let access = match tail.kind {
                 E::Field(..) if scalar(result) && check.expr_ty_adjusted(guard) == payload => {
@@ -173,7 +141,8 @@ impl<'tcx> SharedRead<'tcx> {
                     if tcx.is_lang_item(id, crate::LangItem::CloneFn) {
                         if !operands.is_empty()
                             || check.node_args(tail.hir_id).type_at(0) != payload
-                            || result != payload
+                            || tcx.erase_and_anonymize_regions(result)
+                                != tcx.erase_and_anonymize_regions(payload)
                             || !cloneable(types, result)
                         {
                             return None;
@@ -216,7 +185,6 @@ impl<'tcx> SharedRead<'tcx> {
                 _ => return None,
             };
             return Some(Self {
-                root: def.did(),
                 path,
                 access,
                 args,
@@ -229,7 +197,6 @@ impl<'tcx> SharedRead<'tcx> {
 
     pub(super) fn forwards(&self, next: &Self, id: DefId, args: &[&Expr<'_>]) -> bool {
         self.path == next.path
-            && self.root == next.root
             && self.access == next.access
             && self.result == next.result
             && args
@@ -237,30 +204,12 @@ impl<'tcx> SharedRead<'tcx> {
                 .is_some_and(|arg| self.forward == Some((id, arg.hir_id)))
     }
 
-    pub(crate) fn input(&self, types: &Types<'tcx>) -> String {
-        let name = format!("BaSharedInput{}", identity(self.root));
-        types
-            .witness_declarations
-            .borrow_mut()
-            .entry(name.clone())
-            .or_insert_with(|| format!("pub struct {name} {{ token: u64 }}"));
-        name
-    }
-
-    fn path_name(&self) -> String {
-        self.path
-            .iter()
-            .map(|&id| identity(id))
-            .collect::<Vec<_>>()
-            .join("Via")
-    }
-
     pub(crate) fn output(&self, types: &Types<'tcx>) -> Code {
         let optional = types.option_payload(self.result);
         if types.rc_target(optional.unwrap_or(self.result)).is_none() {
             return types.blood(self.result);
         }
-        let name = format!("BaSharedOwner{}", self.path_name());
+        let name = format!("BaSharedOwner{}", self.path.name());
         types
             .witness_declarations
             .borrow_mut()
@@ -288,17 +237,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             Access::Method(id) => (format!("Method{}", identity(id)), self.tcx.def_path_str(id)),
             Access::Clone => ("Clone".into(), "Clone::clone".into()),
         };
-        let name = format!("BaSharedRead{}{operation}", proof.path_name());
+        let name = format!("BaSharedRead{}{operation}", proof.path.name());
         if self.unique_local(name.clone()) != name {
             return Err("shadowed shared read provider".into());
         }
         let lease = format!("{name}Lease");
-        let path = proof
-            .path
-            .iter()
-            .map(|&id| self.tcx.def_path_str(id))
-            .collect::<Vec<_>>()
-            .join(" -> ");
+        let path = proof.path.describe(self.tcx);
         let result = proof.output(&self.program.types)?;
         let function = &self.program.functions[&self.key];
         let guard = self.unique_local("baGuard".into());

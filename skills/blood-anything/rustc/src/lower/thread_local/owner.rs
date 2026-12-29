@@ -2,6 +2,7 @@
 //! unconditional move from a parameter to a real thread-local slot. No Rc
 //! contents or reference counts are reconstructed in Blood.
 use super::*;
+use crate::lower::cell_path::unchanged;
 use crate::types::Types;
 
 pub(crate) struct ThreadOwner {
@@ -10,24 +11,6 @@ pub(crate) struct ThreadOwner {
     optional: bool,
     wrap: bool,
     site: hir::HirId,
-}
-
-// rustc inserts Unsize for some moves of dyn objects that only change
-// lifetimes. Reject changes to the pointee, metadata or allocator.
-fn unchanged<'tcx>(tcx: TyCtxt<'tcx>, check: &TypeckResults<'tcx>, expr: &Expr<'_>) -> bool {
-    match check.expr_adjustments(expr) {
-        [] => true,
-        [adj]
-            if matches!(
-                adj.kind,
-                Adjust::Pointer(ty::adjustment::PointerCoercion::Unsize)
-            ) =>
-        {
-            tcx.erase_and_anonymize_regions(check.expr_ty(expr))
-                == tcx.erase_and_anonymize_regions(adj.target)
-        }
-        _ => false,
-    }
 }
 
 fn local<'tcx>(

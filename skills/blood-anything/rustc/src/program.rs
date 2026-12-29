@@ -185,6 +185,7 @@ pub struct Function<'tcx> {
     pub dynamic_output: Option<crate::lower::DynamicOutput<'tcx>>,
     pub indexed_read: Option<crate::lower::IndexedRead<'tcx>>,
     pub rc_slots: Option<crate::lower::RcSlots<'tcx>>,
+    pub shared_write: Option<crate::lower::SharedWrite>,
     pub shared_read: Option<crate::lower::SharedRead<'tcx>>,
     pub thread_owner: Option<crate::lower::ThreadOwner>,
     pub thread_load: Option<crate::lower::ThreadLoad>,
@@ -4647,6 +4648,19 @@ impl<'tcx> Function<'tcx> {
                 self.cell_setter = Some(setter);
                 continue;
             }
+            if index == 0 && sig.output().is_unit()
+                && let Some(write) = crate::lower::SharedWrite::prove(types, body)
+            {
+                self.params.push((name, write.path.input(types)));
+                self.erased_borrows = true;
+                self.shared_write = Some(write);
+                continue;
+            }
+            if index == 1 && let Some(write) = &self.shared_write && write.linear() {
+                self.params.push((name, write.value_type(types)));
+                self.owned.insert(index);
+                continue;
+            }
             if index == 0
                 && let ty::Ref(_, inner, hir::Mutability::Mut) = *ty.kind()
                 && let Some((loan, _)) = crate::lower::state_loan(tcx, inner)
@@ -4850,7 +4864,7 @@ impl<'tcx> Function<'tcx> {
                         && let Some(read) = crate::lower::SharedRead::prove(types, body, sig.output()) =>
                     {
                         self.erased_borrows = true;
-                        self.params.push((name, read.input(types)));
+                        self.params.push((name, read.path.input(types)));
                         self.shared_read = Some(read);
                         continue;
                     }
@@ -7093,6 +7107,8 @@ impl<'tcx> Program<'tcx> {
             ))
         } else if let Some(loan) = &self.functions[&key].rc_loan {
             lower.rc_loan_body(body, loan)
+        } else if let Some(write) = &self.functions[&key].shared_write {
+            lower.shared_write_body(body, write)
         } else if let Some(read) = &self.functions[&key].shared_read {
             lower.shared_read_body(body, read)
         } else if let Some(constructor) = &self.functions[&key].dynamic_output {

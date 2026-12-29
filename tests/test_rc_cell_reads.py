@@ -322,8 +322,13 @@ struct Owner { inner: Rc<RefCell<Data>>, n: i32 }
 fn custom_clone(s: &Owner) -> Option<Custom> { s.inner.borrow().val.clone() }
 """)
         for name in ("before", "after", "early", "reenter", "leak", "retry", "other", "twice",
-                     "ambiguous", "indirect", "impostor", "custom_clone"):
+                     "indirect", "impostor", "custom_clone"):
             self.assertTrue(todos[name], name)
+
+        self.assertIsNone(todos["ambiguous"])
+        code = (self.port / "port.blood").read_text()
+        self.assertIn("// Two::a. Hold value across borrow_mut", code)
+        self.assertIn("// Assign to State::ready under the guard", code)
 
     def test_reject_overflowing_snapshot_literals(self):
         todos = self.translate(SOURCE + """
