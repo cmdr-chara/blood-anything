@@ -38,11 +38,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             alias_shapes: Default::default(),
             closures: Default::default(),
             closure_refs: Default::default(),
+            machine_in_entry_prelude: std::cell::Cell::new(false),
+            machine_loop_writes: Default::default(),
+            machine_emitted_sound: true,
             machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
             mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
         })
     }
 
@@ -189,7 +193,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         && inputs.iter().all(|v| v.ty.is_integral() || v.ty.ty_adt_def()
                             .is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::Option)))
                     {
-                        let value = self.machine_call(id, site, inputs, dest)?;
+                        let value = self.machine_call(id, site, inputs, dest, &[])?;
                         let name = self.lower.chunk_local("baChunkLimit");
                         setup.push(format!("let {name}: {} = {}", self.lower.ty(dest)?, value.text));
                         self.value(name, dest)
@@ -248,7 +252,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 .ok_or("chunk map witness")?
                         }
                     } else {
-                        self.machine_call(method, site, vec![input], output)?
+                        self.machine_call(method, site, vec![input], output, &[])?
                     };
                     result = Some(value.text);
                     current = local;

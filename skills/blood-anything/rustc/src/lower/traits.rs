@@ -1011,7 +1011,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !self.projection_operands(owner, implementor, ty, &mut replacements, nested)
             || replacements.is_empty()
         {
-            return Err("generic trait operation".into());
+            if std::env::var("BA_DEBUG_GTO").is_ok() {
+                eprintln!(
+                    "gto owner={:?} implementor={:?} ty={:?}",
+                    self.tcx.def_path_str(owner),
+                    implementor.map(|t| t.to_string()),
+                    ty.to_string(),
+                );
+            }
+            return Err("generic trait operation projections".into());
         }
         let mut declarations = std::collections::HashSet::new();
         if !replacements
@@ -3679,7 +3687,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Ok(call);
             }
-            return Err("generic trait operation".into());
+            if std::env::var("BA_DEBUG_GTO").is_ok() {
+                eprintln!(
+                    "gto-dispatch method={:?} owner={:?} site={:?}",
+                    self.tcx.def_path_str(method),
+                    self.tcx.def_path_str(owner),
+                    site.iter().filter_map(|a| a.as_type()).map(|t| t.to_string()).collect::<Vec<_>>(),
+                );
+            }
+            return Err("generic trait operation dispatch".into());
         }
         if sig.inputs().len() != args.len() + usize::from(payload.is_some()) {
             return Err("unsupported trait operation".into());

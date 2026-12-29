@@ -98,6 +98,7 @@ pub fn std_iter_adaptor(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<&'static str> {
         "std::iter::Peekable" | "core::iter::Peekable" => Some("peekable"),
         "std::iter::Rev" | "core::iter::Rev" => Some("rev"),
         "std::iter::Enumerate" | "core::iter::Enumerate" => Some("enumerate"),
+        "std::iter::Map" | "core::iter::Map" => Some("map"),
         "std::iter::Skip" | "core::iter::Skip" => Some("skip"),
         "std::iter::Take" | "core::iter::Take" => Some("take"),
         "std::iter::Zip" | "core::iter::Zip" | "std::iter::adapters::zip::Zip"
@@ -801,6 +802,46 @@ fn trait_has_impl_collision(tcx: TyCtxt<'_>, tr: DefId) -> bool {
             .insert(arguments);
     }
     implementors.values().any(|set| set.len() > 1)
+}
+
+// The dispatch of a provided trait method is statically unique when the
+// trait has exactly one implementation in the whole crate graph and that
+// implementation blankets a bare type parameter: coherence forbids every
+// competing or overriding impl for the covered types, so each call selects
+// the provided body. Anything else — no impl, several impls, a concrete or
+// partially concrete implementor — leaves the dispatch genuinely open.
+// A trait whose only implementation in the whole crate graph is a single
+// blanket over a bare type parameter can never have a concrete witness
+// impl: every covered type dispatches through the blanket. The only blood
+// witness possible is forwarding to the monomorphic instances of the
+// default bodies, which requires the concrete dispatch chain to exist.
+pub fn unique_blanket_trait(tcx: TyCtxt<'_>, tr: DefId) -> bool {
+    let mut impls = tcx.all_impls(tr);
+    let Some(imp) = impls.next() else {
+        return false;
+    };
+    if impls.next().is_some() {
+        return false;
+    }
+    let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+    matches!(self_ty.kind(), ty::Param(_))
+}
+
+pub fn unique_blanket_dispatch(tcx: TyCtxt<'_>, tr: DefId, method: DefId) -> bool {
+    if !unique_blanket_trait(tcx, tr) {
+        return false;
+    }
+    // A single blanket over a bare parameter makes the coherence overlap
+    // check reject every competing impl for covered types, but the blanket
+    // itself may still override the method. Dispatch would then select the
+    // overriding body, so the provided default is unique only when the
+    // blanket leaves the method to the trait. When it does, rustc resolution
+    // on any covered receiver necessarily selects the trait default body:
+    // there is no other candidate in the graph.
+    let Some(imp) = tcx.all_impls(tr).next() else {
+        return false;
+    };
+    !tcx.impl_item_implementor_ids(imp).contains_key(&method)
 }
 
 // Blood accepts one implementation of a trait per type, so a parameter bound
@@ -3265,6 +3306,24 @@ impl<'tcx> Types<'tcx> {
                     return !self.global_allocator(args)
                         || self.observable_drop_seen(args.type_at(0), env, &nested_seen);
                 }
+                // The vector draining iterators release only the backing
+                // allocation: their drop glue is inert deallocation with the
+                // global allocator, exactly like Vec itself. Blood has no
+                // allocation model, so the release is unobservable.
+                // Only the owning iterator qualifies: vec::IntoIter consumes
+                // the vector wholly, so its drop glue is pure deallocation of
+                // the backing storage. Drain is excluded deliberately — its
+                // drop moves the unyielded tail back into the source vector,
+                // which is observable even for trivially droppable elements.
+                let standard_vec_iter = matches!(tcx.crate_name(def.did().krate).as_str(), "alloc" | "std")
+                    && matches!(
+                        tcx.def_path_str(def.did()).as_str(),
+                        "alloc::vec::into_iter::IntoIter" | "std::vec::IntoIter"
+                    );
+                if standard_vec_iter {
+                    return !self.global_allocator(args)
+                        || self.observable_drop_seen(args.type_at(0), env, &nested_seen);
+                }
                 let standard_owned_map = matches!(tcx.crate_name(def.did().krate).as_str(), "alloc" | "std")
                     && matches!(
                         tcx.def_path_str(def.did()).as_str(),
@@ -3284,13 +3343,14 @@ impl<'tcx> Types<'tcx> {
                         .any(|element| self.observable_drop_seen(element, env, &nested_seen));
                 }
                 // A non-generic struct can have drop-bearing fields too.
-                def.has_dtor(tcx) || def.all_fields().any(|field| {
+                let hit = def.has_dtor(tcx) || def.all_fields().any(|field| {
                     self.observable_drop_seen(
                         field.ty(tcx, args).skip_normalization(),
                         env,
                         &nested_seen,
                     )
-                })
+                });
+                hit
             }
             ty::Tuple(elems) => elems
                 .iter()

@@ -118,6 +118,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             alias_shapes: RefCell::default(),
             closures: RefCell::default(),
             closure_refs: RefCell::default(),
+            machine_in_entry_prelude: std::cell::Cell::new(false),
+            machine_loop_writes: Default::default(),
+            machine_emitted_sound: true,
             // All non-Copy values here are indices. A MIR move transfers the
             // index without cloning the underlying Rust value.
             machine: false,
@@ -125,6 +128,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             enum_constraints: Vec::new(),
             fmt_tail: false,
             mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
         };
         let rendered = machine.lower.ty(payload)?;
         let zero = machine.machine_zero(payload)?;

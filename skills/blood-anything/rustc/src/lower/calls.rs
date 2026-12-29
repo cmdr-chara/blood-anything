@@ -792,6 +792,151 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    // The receiver is a type parameter, so trait selection cannot pick the
+    // impl. Soundness instead comes from the trait structure itself: the
+    // method is a default body and the trait has exactly one impl, the
+    // blanket over `I: Iterator` with no method overrides beyond what the
+    // resolver can see. Anything more specific (a second impl or an
+    // overriding blanket member) disqualifies the consumer.
+    // A trait method call executes the default body only when rustc trait
+    // selection proves exactly that instance. Selection cannot always resolve
+    // calls on type-parameter receivers, but when it does, the instance is
+    // authoritative: `instance.def_id()` is the trait method itself precisely
+    // when no overriding impl body exists for that receiver. Overrides are
+    // detected structurally — an overriding impl method is a different DefId
+    // whose `trait_item_def_id` points back at the trait method, so comparing
+    // the resolved DefId with the trait method is exact in both directions.
+    pub(super) fn resolved_default_instance(
+        &self,
+        call: &Expr<'tcx>,
+        method: DefId,
+    ) -> bool {
+        let tcx = self.tcx;
+        if tcx.trait_of_assoc(method).is_none() {
+            return false;
+        }
+        // Selection failure is never a fallback: Err is a hard refusal.
+        // Ok(None) only means no static instance exists, which is expected
+        // exactly for type-parameter receivers — anything else stops here.
+        let receiver_ty = self.check.node_args(call.hir_id).type_at(0);
+        match ty::Instance::try_resolve(
+            tcx,
+            ty::TypingEnv::post_analysis(tcx, self.id),
+            method,
+            self.check.node_args(call.hir_id),
+        ) {
+            Ok(Some(instance)) => {
+                return instance.def_id() == method && tcx.is_mir_available(method);
+            }
+            Ok(None) if matches!(receiver_ty.kind(), ty::Param(_) | ty::Alias(..)) => {}
+            _ => return false,
+        }
+        // Trait selection cannot resolve an instance for a type-parameter
+        // receiver: no static impl exists. The dispatch is still exact when
+        // coherence leaves exactly one possible implementation — a single
+        // blanket impl over a type parameter, which downstream crates cannot
+        // overlap — and that blanket does not reimplement the method, so the
+        // trait default body is what every receiver executes.
+        let Some(owner) = tcx.trait_of_assoc(method) else {
+            return false;
+        };
+        if !tcx.is_mir_available(method) {
+            return false;
+        }
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+        let mut impls = tcx.all_impls(owner);
+        let Some(only) = impls.next() else {
+            return false;
+        };
+        if impls.next().is_some() {
+            return false;
+        }
+        // A specializable impl is never proof: a downstream specialization
+        // would dispatch a different body for some receiver. Negative impls
+        // implement nothing.
+        if tcx.impl_polarity(only) != ty::ImplPolarity::Positive
+            || !tcx.defaultness(only).is_final()
+        {
+            return false;
+        }
+        let blanket = tcx.impl_trait_ref(only).instantiate_identity().skip_normalization();
+        let ty::Param(self_param) = blanket.self_ty().kind() else {
+            return false;
+        };
+        // The impl overrides the method exactly when its implementor map
+        // links the trait method to an impl body: comparing DefIds directly
+        // is meaningless because an overriding impl method is a different
+        // item whose whole point is replacing the default.
+        if tcx.impl_item_implementor_ids(only).contains_key(&method) {
+            return false;
+        }
+        // Blanket coverage alone proves nothing about dispatch: a second
+        // impl cannot overlap the blanket only for receivers actually
+        // satisfying the blanket's own clauses. Every clause of the impl,
+        // instantiated with the real receiver, must be provable in the
+        // caller's environment; anything ambiguous, erroneous or conditional
+        // on unproven bounds refuses rather than guessing the default body.
+        let receiver = receiver_ty;
+        // Exactly one type parameter at index 0 and nothing else: a lifetime
+        // or a second parameter would make the substitution below ambiguous
+        // (and substituting unit for a type parameter is a type error, not a
+        // proof). The blanket must implement the trait the method belongs
+        // to, not merely some trait over a type parameter.
+        let imp_generics = tcx.generics_of(only);
+        if imp_generics.count() != 1
+            || self_param.index != 0
+            || !imp_generics.own_params.iter().all(|param| {
+                matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+            })
+        {
+            return false;
+        }
+        if tcx
+            .impl_trait_ref(only)
+            .instantiate_identity()
+            .skip_normalization()
+            .def_id
+            != owner
+        {
+            return false;
+        }
+        // The trait itself must take no parameter beyond Self: a generic
+        // trait argument could make the receiver's obligation differ from
+        // the blanket's coverage.
+        if tcx.generics_of(owner).count() != 1 {
+            return false;
+        }
+        let impl_args = tcx.mk_args(&[receiver.into()]);
+        let infcx = tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+        let param_env = tcx.param_env(self.id);
+        let clauses = tcx.clauses_of(only).instantiate(tcx, impl_args);
+        for (clause, _) in clauses {
+            let obligation = Obligation::new(
+                tcx,
+                ObligationCause::dummy(),
+                param_env,
+                clause.skip_normalization(),
+            );
+            if !infcx.predicate_must_hold_modulo_regions(&obligation) {
+                return false;
+            }
+        }
+        // The receiver's own obligation to the trait must hold through this
+        // very impl: selection ambiguity or error is a refusal, never a
+        // fallback guess.
+        let trait_ref = ty::TraitRef::new(
+            tcx,
+            owner,
+            [receiver],
+        );
+        let obligation = Obligation::new(tcx, ObligationCause::dummy(), param_env, trait_ref);
+        infcx.predicate_must_hold_modulo_regions(&obligation)
+    }
+
     // Require the default method itself, not an implementation override,
     // an inherent method, or an unresolved trait call.
     pub(super) fn itertools_default(&self, call: &Expr<'tcx>, method: DefId) -> bool {
@@ -2684,6 +2829,28 @@ impl<'tcx> Lower<'_, 'tcx> {
     // The synthetic Iterator trait also carries item operations in ports that
     // use them, so the caller is strengthened with the corresponding item
     // bound after lowering.
+    // `Enumerate<P>` forwards the inner parameter's Iterator witness
+    // through the synthesized blanket implementation, exactly like Fuse.
+    fn structural_enumerate_forwarded(&self, tr: DefId, ty: Ty<'tcx>) -> bool {
+        if crate::types::enumerate_cursor_inner(self.tcx, ty).is_none() {
+            return false;
+        }
+        let ty::Adt(_, args) = ty.kind() else {
+            return false;
+        };
+        let ty::Param(param) = args.type_at(0).peel_refs().kind() else {
+            return false;
+        };
+        self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
+            && self.caller_param_has_trait(param.index, tr)
+    }
+
+    // The generated Map witness is structural: `Map<I, F>: Iterator` is
+    // available when the inner iterator witness is available and rustc
+    // proves the caller's `F: FnMut` bound — the same proof rustc uses for
+    // the std impl. The output item type is the closure result, so no item
+    // operation can be forwarded from the inner iterator: item rows are
+    // resolved against the concrete output type at instantiation.
     fn structural_fuse_forwarded(&self, tr: DefId, ty: Ty<'tcx>) -> bool {
         if !crate::types::is_std_iter_fuse(self.tcx, ty) {
             return false;
@@ -2756,6 +2923,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || (!function.component_ops.is_empty() && self.component_type(tr, arg).is_some())
                     || structural_trait_implementation(self.tcx, tr, arg)
                     || self.structural_fuse_forwarded(tr, arg)
+                    || self.structural_enumerate_forwarded(tr, arg)
                     || matches!(arg.kind(), ty::Param(param)
                         if self.tcx.param_env(self.id).caller_bounds().any(|clause| {
                             let Some(bound) = clause.as_trait_clause() else {
@@ -4132,6 +4300,27 @@ impl<'tcx> Lower<'_, 'tcx> {
         caller_site: Option<rustc_span::Span>,
     ) -> Code {
         let key = self.array_view_key(key, args, instantiation)?;
+        // A fully concrete instantiation of a generic callee resolves to
+        // its monomorphic seed when one was lowered: rustc instantiates
+        // generic bodies by substitution, so the seeded body IS the same
+        // computation with the chain resolved concretely — and it carries
+        // no witness requirements the generic signature would demand.
+        let key = if key.args.is_none()
+            && let Some(instantiated) = instantiation
+            && !instantiated.has_non_region_param()
+        {
+            let seed = Key {
+                id: key.id,
+                args: Some(instantiated),
+                array_views: 0,
+            };
+            match self.program.functions.get(&seed) {
+                Some(seeded) if seeded.todo.is_none() => seed,
+                _ => key,
+            }
+        } else {
+            key
+        };
         let Some(function) = self.program.functions.get(&key) else {
             if !key.is_original() && self.program.functions.contains_key(&Key::original(key.id)) {
                 // A concrete Result may need a different error wrapper, and a
@@ -4379,10 +4568,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .peel_refs()
                     .ty_adt_def()
                     .is_some_and(|def| def.did().is_local());
-                if owner.is_local() && !actual.has_non_region_param() {
+                let blanket_seed = !actual.has_non_region_param()
+                    && self.program.concrete_local_witness(owner, actual).is_none()
+                    && crate::types::unique_blanket_trait(self.tcx, owner)
+                    && key.args.is_none();
+                // A unique blanket covers every type through one impl in the
+                // defining crate, so no other impl can ever exist for a
+                // covered receiver — locality does not change the dispatch.
+                // The monomorphic seed therefore resolves the chain just as
+                // concretely for a dependency blanket as for a local one.
+                if (owner.is_local() || blanket_seed) && !actual.has_non_region_param() {
                     // A blanket impl for a dependency type has no concrete
                     // witness. Specialize a proven shared read at this site.
-                    if concrete_external
+                    if owner.is_local()
+                        && concrete_external
                         && !local
                         && self.program.concrete_local_witness(owner, actual).is_none()
                     {
@@ -4399,7 +4598,29 @@ impl<'tcx> Lower<'_, 'tcx> {
                         }
                         return Err("local trait witness".into());
                     }
-                    self.concrete_witnesses.push((owner, actual));
+                    if owner.is_local() || !blanket_seed {
+                        self.concrete_witnesses.push((owner, actual));
+                    }
+                    if blanket_seed {
+                        // No concrete impl exists anywhere and the single
+                        // blanket covers every type: the only possible blood
+                        // witness forwards to the monomorphic instances of
+                        // the default bodies. Those exist only when the
+                        // concrete dispatch chain is built, so seed the
+                        // instance of this very callee and lower the body
+                        // again once it is available; the retried lowering
+                        // resolves the chain concretely and the witness
+                        // requirement disappears.
+                        let seed = Key {
+                            id: key.id,
+                            args: Some(instantiation),
+                            array_views: 0,
+                        };
+                        if !self.program.functions.contains_key(&seed) {
+                            self.request = Some(seed);
+                            return Err("unique blanket instance seed".into());
+                        }
+                    }
                 }
                 if self.tcx.is_diagnostic_item(sym::IntoIterator, owner)
                     && !actual.has_non_region_param()
@@ -11162,9 +11383,68 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     fn exact_option_snapshot(&self, value: Ty<'tcx>) -> Result<bool, String> {
         let types = &self.program.types;
+        // Copy+Freeze proven in the caller environment makes the borrowed
+        // payload indistinguishable from an owned copy: shared references
+        // erase to values in Blood and duplicating them is transparent. The
+        // Copy witness requirement is propagated through the same channel as
+        // every other witness, so the signature either carries it or the
+        // function is rejected when the requirement cannot be written.
+        if types.borrowed(value)
+            && self.solver_copy_freeze_data(value)
+            && types.snapshot_type(value)? == self.ty(value)?
+        {
+            return Ok(true);
+        }
         Ok(types.snapshot_borrowed_output(value)
             && types.cloneable_data(value)
             && types.snapshot_type(value)? == self.ty(value)?)
+    }
+
+    // A generic parameter carries no structure for the copyability scan, but
+    // an explicit Copy bound in the caller environment proves duplication is
+    // transparent and Freeze proves no interior mutability can be observed
+    // through the copy. rustc discharges both obligations for every valid
+    // instantiation of the caller, so snapshotting the data is sound. The
+    // blood side needs the Copy witness in the signature: propagate the
+    // requirement instead of silently relying on the proof.
+    fn solver_copy_freeze_data(&self, value: Ty<'tcx>) -> bool {
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+        let inner = match value.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) => *inner,
+            _ => value,
+        };
+        if !inner.has_non_region_param() {
+            return false;
+        }
+        let param_env = self.tcx.param_env(self.id);
+        let prove = |tr: DefId| {
+            let infcx = self.tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+            let obligation = Obligation::new(
+                self.tcx,
+                ObligationCause::dummy(),
+                param_env,
+                ty::TraitRef::new(self.tcx, tr, [inner]),
+            );
+            infcx.predicate_must_hold_modulo_regions(&obligation)
+        };
+        let Some(copy_trait) = self.tcx.lang_items().copy_trait() else {
+            return false;
+        };
+        let copy = prove(copy_trait);
+        let freeze = self.tcx.lang_items().freeze_trait().is_some_and(prove);
+        if copy && freeze {
+            // The referent must be copyable in Blood as well: the propagated
+            // reference carries the requirement into the caller signature and
+            // along the call graph, rejecting whatever cannot write it.
+            self.propagated_refs
+                .borrow_mut()
+                .push(ty::TraitRef::new(self.tcx, copy_trait, [inner]));
+        }
+        copy && freeze
     }
 
     fn unwrap_option_call(&self, value: Ty<'tcx>, receiver: &str, method_receiver: bool) -> Code {
@@ -11943,6 +12223,66 @@ impl<'tcx> Lower<'_, 'tcx> {
             let output = self.ty(output)?;
             lines.push(format!(
                 "match {source} {{ .Some({payload}) => {output}.Some({body}), .None => {output}.None }}"
+            ));
+            return Ok(block(&lines));
+        }
+        // Option::as_ref only lends its payload, and filter only tests it:
+        // the payload passes through unchanged into the reconstructed
+        // option. Reading it in place and sharing it into the result needs
+        // no copy at all: Blood values are immutable, so the shared payload
+        // is indistinguishable from the loan, and the borrow checker keeps
+        // every Rust use of the view inside the region where the owner
+        // cannot change. The predicate runs exactly once, inside Some, in
+        // the same order as Rust.
+        if name == "filter"
+            && let E::MethodCall(_, source, [], _) = receiver.kind
+            && let Some(method) = self.check.type_dependent_def_id(receiver.hir_id)
+            && self.is_option_method(method)
+            && self.tcx.item_name(method).as_str() == "as_ref"
+            && let ty::Adt(source_option, source_args) =
+                self.check.expr_ty(source).peel_refs().kind()
+            && self.tcx.is_lang_item(source_option.did(), LangItem::Option)
+            && let ty::Adt(view_option, view_args) = self.check.expr_ty(receiver).kind()
+            && self.tcx.is_lang_item(view_option.did(), LangItem::Option)
+            && let ty::Ref(_, view_payload, hir::Mutability::Not) =
+                view_args.type_at(0).kind()
+            && self.tcx.erase_and_anonymize_regions(*view_payload)
+                == self
+                    .tcx
+                    .erase_and_anonymize_regions(source_args.type_at(0))
+            // Duplicating the loan into the result is transparent only for
+            // data rustc proves Copy and Freeze in this environment: no
+            // identity can be observed, no interior mutability (including
+            // mutation through a shared &Cell inside the payload) can
+            // diverge, and the Clone witness the copy needs is propagated
+            // into the caller signature rather than assumed.
+            && self.solver_copy_freeze_data(view_args.type_at(0))
+            // Shared references inside the payload make any mutation of the
+            // referent observable through aliases (including mutation
+            // through a &Cell): a duplicated snapshot would diverge, so the
+            // copy is only sound when the payload carries no references at
+            // all. Generic parameters stay admissible because the Rust
+            // borrow checker confines the loan and every use in this
+            // encoding is a read of the same immutable value.
+            && !view_payload.walk().any(|part| {
+                part.as_type().is_some_and(|t| t.is_ref() || matches!(t.kind(), ty::RawPtr(..)))
+            })
+        {
+            if let Some(clone) = self.tcx.lang_items().clone_trait() {
+                self.propagated_refs.borrow_mut().push(ty::TraitRef::new(
+                    self.tcx,
+                    clone,
+                    [*view_payload],
+                ));
+            }
+            let n = e.hir_id.local_id.as_u32();
+            let payload = self.unique_local(format!("baPayload{n}"));
+            let mut lines = Vec::new();
+            let body = self.iterator_callback(arg, &[&payload], &mut lines)?;
+            let source = self.expr(source)?;
+            let output = self.ty(output)?;
+            lines.push(format!(
+                "match {source} {{ .Some({payload}) => if {body} {{ {output}.Some({payload}.clone()) }} else {{ {output}.None }}, .None => {output}.None }}"
             ));
             return Ok(block(&lines));
         }
@@ -15358,7 +15698,35 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(value) = self.split_terminal(e, id, receiver, args)? {
             return Ok(value);
         }
-        if let Some(code) = self.trait_operation(e, false) {
+        // A trait method proven by rustc selection to execute its default
+        // body can be lowered from that body's real MIR: the instance is
+        // authoritative for this call site, including overrides. Inlining is
+        // the exact consumer IR — no witness synthesis and no name matching.
+        // It is strictly a fallback: the witness dispatch is the correct
+        // translation whenever it applies, and inlining only rescues calls
+        // the witness path cannot express (adapter chains whose composite
+        // iterator has no Blood witness).
+        let operation_result = self.trait_operation(e, false);
+        let inline_rescue = match &operation_result {
+            Some(Err(_)) => {
+                let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
+                if self.resolved_default_instance(e, target) {
+                    let mut all: Vec<&Expr<'tcx>> = vec![receiver];
+                    all.extend(args.iter());
+                    match self.inline_mir_call(target, types, e, &all) {
+                        Ok(Some(code)) => Some(code),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(code) = inline_rescue {
+            return Ok(code);
+        }
+        if let Some(code) = operation_result {
             return code;
         }
         if let Some(code) = self.str_get(e, receiver, args, id)? {

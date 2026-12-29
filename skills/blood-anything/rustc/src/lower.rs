@@ -886,7 +886,27 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         {
             return Ok("str".into());
         }
-        self.program.types.blood(ty)
+        let rendered = self.program.types.blood(ty)?;
+        // Callable type parameters are erased from the Blood generics and
+        // represented by their function type instead: any occurrence of the
+        // parameter token inside a rendered type is the rust parameter and
+        // must be substituted, or the port would reference an unbound name.
+        let callables = &self.program.functions[&self.key].callables;
+        if callables.is_empty() {
+            return Ok(rendered);
+        }
+        let mut out = rendered;
+        for param in self.tcx.generics_of(self.id).own_params.iter() {
+            if let Some(callable) = callables.get(&param.index) {
+                let token = crate::types::type_param_name(param.name, param.index);
+                out = crate::types::replace_type_token(
+                    &out,
+                    &token,
+                    &format!("fn{}", callable.text),
+                );
+            }
+        }
+        Ok(out)
     }
 
     fn constructor_param_slice(&self, ty: Ty<'tcx>, field: &hir::ExprField<'_>) -> bool {
@@ -10298,6 +10318,92 @@ let {pair} = {value}[{at}].clone()
         ]))
     }
 
+    // A discarded `x?` statement whose value is `source.as_ref().filter(cb)`
+    // never observes the loan payload: the borrow checker confines the loan
+    // to the predicate, and Blood reads the owner in place. Emitting only the
+    // boolean test avoids reconstructing any Option around the payload, so
+    // no copy, clone or move is needed for any payload type and no view of
+    // the owner survives the expression.
+    fn discarded_try_filter_loan(&mut self, x: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let E::Match(head, _, MatchSource::TryDesugar(_)) = x.kind else {
+            return Ok(None);
+        };
+        let E::Call(_, [value]) = head.kind else {
+            return Ok(None);
+        };
+        if !self.check.expr_ty(value).ty_adt_def().is_some_and(|d| {
+            self.tcx.is_lang_item(d.did(), crate::LangItem::Option)
+        }) {
+            return Ok(None);
+        }
+        let ret = match self.closure_output {
+            Some(output) => output,
+            None => normalized_signature(self.tcx, self.key)?.output(),
+        };
+        if !ret
+            .ty_adt_def()
+            .is_some_and(|d| self.tcx.is_lang_item(d.did(), crate::LangItem::Option))
+        {
+            return Ok(None);
+        }
+        let E::MethodCall(_, receiver, [arg], _) = value.kind else {
+            return Ok(None);
+        };
+        let Some(filter_method) = self.check.type_dependent_def_id(value.hir_id) else {
+            return Ok(None);
+        };
+        if !self.is_option_method(filter_method)
+            || self.tcx.item_name(filter_method).as_str() != "filter"
+        {
+            return Ok(None);
+        }
+        let E::MethodCall(_, source, [], _) = receiver.kind else {
+            return Ok(None);
+        };
+        let Some(as_ref_method) = self.check.type_dependent_def_id(receiver.hir_id) else {
+            return Ok(None);
+        };
+        if !self.is_option_method(as_ref_method)
+            || self.tcx.item_name(as_ref_method).as_str() != "as_ref"
+        {
+            return Ok(None);
+        }
+        let ty::Adt(source_option, source_args) = self.check.expr_ty(source).peel_refs().kind()
+        else {
+            return Ok(None);
+        };
+        if !self.tcx.is_lang_item(source_option.did(), crate::LangItem::Option) {
+            return Ok(None);
+        }
+        let ty::Adt(view_option, view_args) = self.check.expr_ty(receiver).kind() else {
+            return Ok(None);
+        };
+        if !self.tcx.is_lang_item(view_option.did(), crate::LangItem::Option) {
+            return Ok(None);
+        }
+        let ty::Ref(_, view_payload, hir::Mutability::Not) = view_args.type_at(0).kind() else {
+            return Ok(None);
+        };
+        if self.tcx.erase_and_anonymize_regions(*view_payload)
+            != self
+                .tcx
+                .erase_and_anonymize_regions(source_args.type_at(0))
+        {
+            return Ok(None);
+        }
+        let n = x.hir_id.local_id.as_u32();
+        let payload = self.unique_local(format!("baPayload{n}"));
+        let test = self.unique_local(format!("baLoanTest{n}"));
+        let mut lines = Vec::new();
+        let body = self.iterator_callback(arg, &[&payload], &mut lines)?;
+        let source = self.expr(source)?;
+        lines.push(format!(
+            "let {test}: bool = match {source} {{ .Some({payload}) => {body}, .None => false }}"
+        ));
+        lines.push(format!("if !{test} {{ return .None }}"));
+        Ok(Some(block(&lines)))
+    }
+
     fn statement_lines(&mut self, b: &'tcx hir::Block<'tcx>) -> Result<Vec<String>, String> {
         // The unsafe keyword itself does not change evaluation. Operations that
         // require unsafe proof still have to lower through an exact or safely
@@ -11533,6 +11639,18 @@ let {pair} = {value}[{at}].clone()
                         lines.push(write);
                         continue;
                     }
+                    // A discarded try on an Option filter over as_ref never
+                    // observes the payload: the loan only feeds the
+                    // predicate. Test it in place and return early on
+                    // rejection, without reconstructing any Option around
+                    // the borrowed payload. Nothing is copied or moved, no
+                    // view of the owner survives the expression, and the
+                    // predicate runs exactly once inside Some, in the
+                    // original order.
+                    if let Some(test) = self.discarded_try_filter_loan(x)? {
+                        lines.push(test);
+                        continue;
+                    }
                     // A discarded loan needs no writeback: the callee has
                     // already changed the owner in place.
                     let callee = match x.kind {
@@ -11585,6 +11703,246 @@ let {pair} = {value}[{at}].clone()
             lines.push(restore);
         }
         Ok(lines)
+    }
+
+    // A match on `place.front()`, `place.back()` or `place.get(index)` of a
+    // Vec or VecDeque whose element cannot be snapshotted: rustc confines the
+    // borrow to the arms, so reading the element in place as a Blood view is
+    // exact for every use the borrow checker accepts. Anything Blood cannot
+    // represent (escape, mutation of the owner while the view is live) is
+    // rejected by the Blood checker itself, so the translation fails closed.
+    fn vec_loan_match_candidate(&self, head: &'tcx Expr<'tcx>) -> bool {
+        let E::MethodCall(segment, receiver, args, _) = head.kind else {
+            return false;
+        };
+        if !matches!(segment.ident.name.as_str(), "front" | "back" | "get") {
+            return false;
+        }
+        let Some(id) = self.check.type_dependent_def_id(head.hir_id) else {
+            return false;
+        };
+        if self.tcx.trait_of_assoc(id).is_some() {
+            return false;
+        }
+        let ty = self.check.expr_ty_adjusted(receiver).peel_refs();
+        let ty::Adt(def, params) = ty.kind() else {
+            return false;
+        };
+        let vec = self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did());
+        let deque = self
+            .tcx
+            .is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did());
+        if !vec && !deque {
+            return false;
+        }
+        if vec && !matches!(segment.ident.name.as_str(), "get") {
+            return false;
+        }
+        if matches!(segment.ident.name.as_str(), "get") != (args.len() == 1) {
+            return false;
+        }
+        if segment.ident.name.as_str() == "get" {
+            // Vec get indexes elements; VecDeque shares the same emulation.
+            if !self.check.expr_ty(&args[0]).is_usize() {
+                return false;
+            }
+        }
+        let element = params.type_at(0);
+        !self.program.types.cloneable_data(element)
+    }
+
+    fn vec_loan_match(
+        &mut self,
+        head: &'tcx Expr<'tcx>,
+        arms: &'tcx [hir::Arm<'tcx>],
+    ) -> Code {
+        let E::MethodCall(segment, receiver, args, _) = head.kind else {
+            return Err("vector loan match".into());
+        };
+        let name = segment.ident.name.as_str();
+        if arms.len() != 2 {
+            return Err("vector loan match arms".into());
+        }
+        // The receiver must be a pure place: it is evaluated once in Rust but
+        // appears in both the length test and the indexed read here.
+        let mut base = receiver;
+        while let E::DropTemps(inner) | E::Use(inner, _) = base.kind {
+            base = inner;
+        }
+        let mut cursor = base;
+        loop {
+            match cursor.kind {
+                E::Path(_) => break,
+                E::Field(inner, _) => cursor = inner,
+                _ => return Err("computed vector loan receiver".into()),
+            }
+        }
+        // Split the arms into the payload arm and the empty arm.
+        let mut payload_arm = None;
+        let mut empty_arm = None;
+        for arm in arms {
+            if arm.guard.is_some() {
+                return Err("vector loan match guard".into());
+            }
+            match arm.pat.kind {
+                PatKind::TupleStruct(ref qpath, [pat], _)
+                    if matches!(
+                        self.check.qpath_res(qpath, arm.pat.hir_id),
+                        Res::Def(hir::def::DefKind::Ctor(..), ctor)
+                            if self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionSome)
+                    ) =>
+                {
+                    let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = pat.kind else {
+                        return Err("vector loan payload pattern".into());
+                    };
+                    payload_arm = Some((arm, key));
+                }
+                PatKind::Struct(ref qpath, [], _)
+                    if matches!(
+                        self.check.qpath_res(qpath, arm.pat.hir_id),
+                        Res::Def(hir::def::DefKind::Ctor(..), ctor)
+                            if self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionNone)
+                    ) =>
+                {
+                    empty_arm = Some(arm);
+                }
+                PatKind::Wild => empty_arm = Some(arm),
+                _ => return Err("vector loan match pattern".into()),
+            }
+        }
+        let (Some((some_arm, key)), Some(none_arm)) = (payload_arm, empty_arm) else {
+            return Err("vector loan match arms".into());
+        };
+        let n = head.hir_id.local_id.as_u32();
+        let len = self.unique_local(format!("baVecLen{n}"));
+        let view = self.unique_local(format!("baVecView{n}"));
+        let recv = self.expr(receiver)?;
+        let mut lines = Vec::new();
+        lines.push(format!("let {len}: u64 = {recv}.len()"));
+        let index = match name {
+            "front" => "0u64".to_string(),
+            "back" => format!("{len} - 1u64"),
+            _ => {
+                let at = self.unique_local(format!("baVecAt{n}"));
+                let value = self.expr(&args[0])?;
+                lines.push(format!("let {at}: u64 = {value}"));
+                at
+            }
+        };
+        let mut scan = ViewMutation {
+            tcx: self.tcx,
+            check: &self.check,
+            program: self.program,
+            key,
+            aliases: std::collections::HashSet::new(),
+            mutation: false,
+        };
+        intravisit::Visitor::visit_expr(&mut scan, some_arm.body);
+        if scan.mutation {
+            return Err("vector loan payload mutation".into());
+        }
+        let empty = self.expr(none_arm.body)?;
+        self.bindings.insert(key, view.clone());
+        let yes = self.expr(some_arm.body);
+        let yes = yes?;
+        let out_of_range = if name == "get" {
+            format!("{index} >= {len}")
+        } else {
+            format!("{len} == 0u64")
+        };
+        lines.push(format!(
+            "(if {out_of_range} {{ {empty} }} else {{ let {view} = {recv}[{index}]\n{yes} }})"
+        ));
+        Ok(block(&lines))
+    }
+
+    // The if-let form of the confined vector loan: `if let Some(x) =
+    // place.front()/back()/get(i)` with an affine element reads the element
+    // in place as a Blood view inside the taken branch only.
+    fn vec_loan_conditional(
+        &mut self,
+        cond: &'tcx Expr<'tcx>,
+        yes: &'tcx Expr<'tcx>,
+        no: Option<&'tcx Expr<'tcx>>,
+    ) -> Result<Option<String>, String> {
+        let E::Let(local) = cond.kind else {
+            return Ok(None);
+        };
+        if !self.vec_loan_match_candidate(local.init) {
+            return Ok(None);
+        }
+        let E::MethodCall(segment, receiver, args, _) = local.init.kind else {
+            return Ok(None);
+        };
+        let name = segment.ident.name.as_str();
+        let PatKind::TupleStruct(ref qpath, [pat], _) = local.pat.kind else {
+            return Err("vector loan conditional pattern".into());
+        };
+        if !matches!(
+            self.check.qpath_res(qpath, local.pat.hir_id),
+            Res::Def(hir::def::DefKind::Ctor(..), ctor)
+                if self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionSome)
+        ) {
+            return Err("vector loan conditional constructor".into());
+        }
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = pat.kind else {
+            return Err("vector loan conditional binding".into());
+        };
+        let mut base = receiver;
+        while let E::DropTemps(inner) | E::Use(inner, _) = base.kind {
+            base = inner;
+        }
+        let mut cursor = base;
+        loop {
+            match cursor.kind {
+                E::Path(_) => break,
+                E::Field(inner, _) => cursor = inner,
+                _ => return Err("computed vector loan receiver".into()),
+            }
+        }
+        let n = local.init.hir_id.local_id.as_u32();
+        let len = self.unique_local(format!("baVecLen{n}"));
+        let view = self.unique_local(format!("baVecView{n}"));
+        let recv = self.expr(receiver)?;
+        let mut lines = Vec::new();
+        lines.push(format!("let {len}: u64 = {recv}.len()"));
+        let index = match name {
+            "front" => "0u64".to_string(),
+            "back" => format!("{len} - 1u64"),
+            _ => {
+                let at = self.unique_local(format!("baVecAt{n}"));
+                let value = self.expr(&args[0])?;
+                lines.push(format!("let {at}: u64 = {value}"));
+                at
+            }
+        };
+        let out_of_range = if name == "get" {
+            format!("{index} >= {len}")
+        } else {
+            format!("{len} == 0u64")
+        };
+        let mut scan = ViewMutation {
+            tcx: self.tcx,
+            check: &self.check,
+            program: self.program,
+            key,
+            aliases: std::collections::HashSet::new(),
+            mutation: false,
+        };
+        intravisit::Visitor::visit_expr(&mut scan, yes);
+        if scan.mutation {
+            return Err("vector loan payload mutation".into());
+        }
+        self.bindings.insert(key, view.clone());
+        let yes = self.expr(yes)?;
+        let branch = format!("{{ let {view} = {recv}[{index}]\n{yes} }}");
+        let test = if no.is_some() {
+            format!("if {out_of_range} {} else {branch}", self.expr(no.unwrap())?)
+        } else {
+            format!("if !({out_of_range}) {branch}")
+        };
+        lines.push(test);
+        Ok(Some(block(&lines)))
     }
 
     fn statements(&mut self, b: &'tcx hir::Block<'tcx>) -> Code {
@@ -13847,10 +14205,16 @@ let {pair} = {value}[{at}].clone()
                         // operand order and treating None as incomparable.
                         if target == id
                             && left == right
-                            && left.ty_adt_def().is_some_and(|d| {
-                                d.is_enum() && d.all_fields().next().is_none()
-                            })
-                            && self.program.types.is_copy(left)
+                            && left.ty_adt_def().is_some()
+                            && {
+                                // Copying the operands into the comparison is
+                                // transparent only for pure data: no Drop glue
+                                // and no interior mutability, so a duplicated
+                                // value cannot diverge from the borrowed
+                                // original Rust compares through.
+                                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                                !left.needs_drop(self.tcx, env) && left.is_freeze(self.tcx, env)
+                            }
                             && matches!(ty::Instance::try_resolve(
                                 self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id), id, types
                             ), Ok(Some(default)) if default.def_id() == id)
@@ -15196,6 +15560,11 @@ let {pair} = {value}[{at}].clone()
                 Ok(code)
             }
             E::If(cond, yes, no)
+                if let Some(code) = self.vec_loan_conditional(cond, yes, no)? =>
+            {
+                Ok(code)
+            }
+            E::If(cond, yes, no)
                 if let Some(code) = self.conditional_writeback(cond, yes, no)? =>
             {
                 Ok(code)
@@ -15591,6 +15960,11 @@ let {pair} = {value}[{at}].clone()
                 // converted error unchanged, which is exactly map_err in a
                 // propagation position.
                 self.map_err_block(head, receiver, conversion)
+            }
+            E::Match(head, arms, MatchSource::Normal)
+                if self.vec_loan_match_candidate(head) =>
+            {
+                return self.vec_loan_match(head, arms);
             }
             E::Match(head, arms, MatchSource::Normal) => {
                 // A unit pattern covers every possible value. Blood rejects
@@ -16445,6 +16819,130 @@ struct ActiveWriteback {
 
 // Accept direct field reads and writes, or a dereferenced scalar. Borrowing
 // the copy mutably or capturing it could hide a write from the assignment path.
+// Scan for uses of a confined affine view binding that Blood cannot write
+// through: writes through affine indexed views are silently dropped by Blood,
+// so any mutation use would diverge and the body must be refused instead.
+// Conservative: any method call on the payload, mutable borrow, or assignment
+// through it counts as a mutation use. Passing the payload on as a shared
+// reference and reading fields or indices are exact read-only uses.
+struct ViewMutation<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    check: &'a Checked<'tcx>,
+    program: &'a crate::program::Program<'tcx>,
+    key: hir::HirId,
+    aliases: std::collections::HashSet<hir::HirId>,
+    mutation: bool,
+}
+
+impl<'a, 'tcx> ViewMutation<'a, 'tcx> {
+    fn is_key(&self, e: &Expr<'tcx>) -> bool {
+        let mut cursor = e;
+        loop {
+            match cursor.kind {
+                E::Path(ref path) => {
+                    let res = self.check.qpath_res(path, cursor.hir_id);
+                    return res == Res::Local(self.key)
+                        || matches!(res, Res::Local(other) if self.aliases.contains(&other));
+                }
+                E::Field(inner, _) | E::Index(inner, _, _) | E::Unary(hir::UnOp::Deref, inner) => {
+                    cursor = inner;
+                }
+                _ => return false,
+            }
+        }
+    }
+}
+
+impl<'a, 'tcx> ViewMutation<'a, 'tcx> {
+    // Writes through an affine indexed view are silently dropped by Blood, so
+    // the payload may only flow into callee inputs that Blood treats as
+    // read-only. A shared-reference input whose callee never writes it is
+    // exact; anything the callee writes would diverge here.
+    fn input_writes(&self, id: rustc_span::def_id::DefId, index: usize) -> bool {
+        self.program
+            .functions
+            .get(&crate::program::Key::original(id))
+            .is_some_and(|function| function.effects.mutable.contains(&index))
+    }
+
+    fn scan_call(&mut self, id: rustc_span::def_id::DefId, inputs: &[&'tcx Expr<'tcx>]) {
+        for (index, input) in inputs.iter().enumerate() {
+            if self.is_key(input) {
+                if !self.program.functions.contains_key(&crate::program::Key::original(id)) {
+                    // Without an effects table the callee's writes are
+                    // invisible here, so any application is refused.
+                    self.mutation = true;
+                } else if self.input_writes(id, index) {
+                    self.mutation = true;
+                }
+            }
+        }
+    }
+}
+
+impl<'a, 'tcx> intravisit::Visitor<'tcx> for ViewMutation<'a, 'tcx> {
+    fn visit_stmt(&mut self, stmt: &'tcx hir::Stmt<'tcx>) {
+        if let hir::StmtKind::Let(local) = stmt.kind
+            && let Some(init) = local.init
+            && self.is_key(init)
+            && let PatKind::Binding(_, alias, _, None) = local.pat.kind
+        {
+            // `let y = x` copies the shared reference: writes through the
+            // alias hit the same confined payload.
+            self.aliases.insert(alias);
+        }
+        intravisit::walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        if let E::Closure(closure) = e.kind {
+            // The capture inside a nested closure writes the same payload:
+            // intravisit does not cross body boundaries on its own.
+            let body = self.tcx.hir_body(closure.body);
+            self.visit_expr(body.value);
+            return;
+        }
+        match e.kind {
+            E::MethodCall(_, receiver, args, _) if self.is_key(receiver) => {
+                // Method calls on the payload itself are refused outright:
+                // even a read-only looking receiver can mutate through
+                // interior mutability behind a shared reference.
+                self.mutation = true;
+            }
+            E::MethodCall(_, receiver, args, _) => {
+                if let Some(id) = self.check.type_dependent_def_id(e.hir_id) {
+                    let mut inputs: Vec<&'tcx Expr<'tcx>> = vec![receiver];
+                    inputs.extend(args.iter());
+                    self.scan_call(id, &inputs);
+                }
+            }
+            E::Call(fun, args) => {
+                let id = match fun.kind {
+                    E::Path(ref path) => match self.check.qpath_res(path, fun.hir_id) {
+                        Res::Def(_, id) => Some(id),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(id) = id {
+                    self.scan_call(id, &args.iter().collect::<Vec<_>>());
+                }
+                // Closure and callee-indirect applications pass the payload
+                // as a shared reference: any mutation inside is rejected by
+                // the Blood checker in the callee body itself.
+            }
+            E::Assign(target, _, _) | E::AssignOp(_, target, _) if self.is_key(target) => {
+                self.mutation = true;
+            }
+            E::AddrOf(_, hir::Mutability::Mut, inner) if self.is_key(inner) => {
+                self.mutation = true;
+            }
+            _ => {}
+        }
+        intravisit::walk_expr(self, e);
+    }
+}
+
 struct PayloadUses<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     check: &'a Checked<'tcx>,
