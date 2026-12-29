@@ -7513,8 +7513,7 @@ impl<'tcx> Program<'tcx> {
             // MIR, with every HIR facility rejecting explicitly.
             // A program without any local body cannot have a caller for an
             // external one either, so the placeholder always exists.
-            let mut lower = Lower::external_mir(self, key)
-                .expect("external body demanded without any local context");
+            let mut lower = Lower::external_mir(self, key);
             let mut code = lower.external_mir_body().map(|text| lower.wrap_prologue(text));
             self.types
                 .projection_substitutions

@@ -345,9 +345,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let value = self.check.expr_ty(field);
         let body = tcx.hir_body_owned_by(self.id.expect_local());
         let read = direct_tail(body.value)
-            .and_then(|e| crate::types::views::snapshot_field(tcx, self.check.raw, e));
+            .and_then(|e| crate::types::views::snapshot_field(tcx, self.check.hir(), e));
         let payload =
-            types.rc_guard_payload(self.check.raw, guard, self.check.expr_ty(handle), "borrow");
+            types.rc_guard_payload(self.check.hir(), guard, self.check.expr_ty(handle), "borrow");
         if read.is_none_or(|e| e.hir_id != field.hir_id)
             || payload != Some(self.check.expr_ty_adjusted(guard))
             || !payload
