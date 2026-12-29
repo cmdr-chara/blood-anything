@@ -4636,10 +4636,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .peel_refs()
                     .ty_adt_def()
                     .is_some_and(|def| def.did().is_local());
-                if owner.is_local() && !actual.has_non_region_param() {
+                let blanket_seed = !actual.has_non_region_param()
+                    && self.program.concrete_local_witness(owner, actual).is_none()
+                    && crate::types::unique_blanket_trait(self.tcx, owner)
+                    && key.args.is_none();
+                // A unique blanket covers every type through one impl in the
+                // defining crate, so no other impl can ever exist for a
+                // covered receiver — locality does not change the dispatch.
+                // The monomorphic seed therefore resolves the chain just as
+                // concretely for a dependency blanket as for a local one.
+                if (owner.is_local() || blanket_seed) && !actual.has_non_region_param() {
                     // A blanket impl for a dependency type has no concrete
                     // witness. Specialize a proven shared read at this site.
-                    if concrete_external
+                    if owner.is_local()
+                        && concrete_external
                         && !local
                         && self.program.concrete_local_witness(owner, actual).is_none()
                     {
@@ -4656,7 +4666,29 @@ impl<'tcx> Lower<'_, 'tcx> {
                         }
                         return Err("local trait witness".into());
                     }
-                    self.concrete_witnesses.push((owner, actual));
+                    if owner.is_local() || !blanket_seed {
+                        self.concrete_witnesses.push((owner, actual));
+                    }
+                    if blanket_seed {
+                        // No concrete impl exists anywhere and the single
+                        // blanket covers every type: the only possible blood
+                        // witness forwards to the monomorphic instances of
+                        // the default bodies. Those exist only when the
+                        // concrete dispatch chain is built, so seed the
+                        // instance of this very callee and lower the body
+                        // again once it is available; the retried lowering
+                        // resolves the chain concretely and the witness
+                        // requirement disappears.
+                        let seed = Key {
+                            id: key.id,
+                            args: Some(instantiation),
+                            array_views: 0,
+                        };
+                        if !self.program.functions.contains_key(&seed) {
+                            self.request = Some(seed);
+                            return Err("unique blanket instance seed".into());
+                        }
+                    }
                 }
                 if self.tcx.is_diagnostic_item(sym::IntoIterator, owner)
                     && !actual.has_non_region_param()
