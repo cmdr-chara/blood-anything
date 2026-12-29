@@ -8962,6 +8962,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         imported_variants: HashMap::new(),
         names: HashMap::new(),
         helpers: Default::default(),
+        hash_scalar_impls: Default::default(),
         witness_declarations: Default::default(),
         opaque_error_payloads: Default::default(),
         io_error_used: false.into(),
@@ -11850,24 +11851,26 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
     }
     // Primitive witnesses for the core Hash trait on the SipHash support
-    // type. The semantics are the pinned core impls: integers write their
-    // native-endian bytes (little-endian on this target), bool writes one
-    // byte, str writes its bytes plus the 0xff terminator. Emission is
-    // conditional on the dispatch being used at all.
-    if used_external.contains("BaTrait_std_hash_Hash.hash_std__hash__DefaultHasher(") {
-        let method = "hash_std__hash__DefaultHasher";
-        for (scalar, write) in [
-            ("u8", "baSipWriteU8(mut arg1, arg0)"),
-            ("u32", "baSipWriteU32(mut arg1, arg0)"),
-            ("u64", "baSipWriteU64(mut arg1, arg0)"),
-            ("bool", "baSipWriteU8(mut arg1, if arg0 { 1u8 } else { 0u8 })"),
-        ] {
-            definitions.push(format!(
-                "impl BaTrait_std_hash_Hash for {scalar} {{ fn {method}(arg0: Self, mut arg1: BaSip) -> () {{
+    // type, emitted exactly for the concrete receivers the lowering
+    // dispatched. The semantics are the pinned core impls: integers write
+    // their native-endian bytes — signed and unsigned of one width share the
+    // byte pattern through the bitwise conversion — and bool writes one byte.
+    for scalar in program.types.hash_scalar_impls.borrow().iter() {
+        let write = match scalar.as_str() {
+            "u8" => "baSipWriteU8(mut arg1, arg0)".to_string(),
+            "u32" => "baSipWriteU32(mut arg1, arg0)".to_string(),
+            "u64" => "baSipWriteU64(mut arg1, arg0)".to_string(),
+            "i8" => "baSipWriteU8(mut arg1, arg0.to_u8())".to_string(),
+            "i32" => "baSipWriteU32(mut arg1, arg0.to_u32())".to_string(),
+            "i64" => "baSipWriteU64(mut arg1, arg0.to_u64())".to_string(),
+            "bool" => "baSipWriteU8(mut arg1, if arg0 { 1u8 } else { 0u8 })".to_string(),
+            _ => continue,
+        };
+        definitions.push(format!(
+            "impl BaTrait_std_hash_Hash for {scalar} {{ fn hash_std__hash__DefaultHasher(arg0: Self, mut arg1: BaSip) -> () {{
     {write}
 }} }}"
-            ));
-        }
+        ));
     }
     let scalars = ["bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"];
     if display_text {

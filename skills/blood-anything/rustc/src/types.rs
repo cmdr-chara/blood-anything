@@ -1161,6 +1161,10 @@ pub struct Types<'tcx> {
     pub fmt_arguments_used: std::cell::Cell<bool>,
     pub panic_location_used: std::cell::Cell<bool>,
     pub helpers: RefCell<BTreeSet<String>>,
+    // Concrete (receiver, scalar) pairs whose Hash witness impls the lowering
+    // actually dispatched on the SipHash support type: emission generates
+    // exactly these, nothing more.
+    pub hash_scalar_impls: RefCell<BTreeSet<String>>,
     pub witness_declarations: RefCell<BTreeMap<String, String>>,
     // Associated types declared as parameters of the current function.
     pub projections: RefCell<BTreeSet<String>>,
