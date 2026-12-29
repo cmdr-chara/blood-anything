@@ -5686,7 +5686,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             let mut slots = Vec::new();
             let mut possible = true;
             for (index, field_def) in variant_def.fields.iter().enumerate() {
-                let field_ty = self.instantiate_ty(
+                // dest_args are already instantiated in this frame's terms
+                // (place_ty instantiates), so the field type they produce is
+                // final: re-instantiating would substitute outer-frame
+                // parameters through the wrong frame's arguments.
+                let field_ty = self.normalize_ty(
                     field_def.ty(self.tcx(), dest_args).skip_normalization(),
                 );
                 let name = format!(
@@ -5725,7 +5729,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     if slot.is_none()
                         && matches!(scan_shape.fields.get(index), Some(ConstructorField::Input(_)))
                     {
-                        let field_ty = self.instantiate_ty(
+                        let field_ty = self.normalize_ty(
                             variant_def.fields[rustc_abi::FieldIdx::from_usize(index)].ty(self.tcx(), dest_args).skip_normalization(),
                         );
                         if !Self::type_may_bear_closure(field_ty, 0) {
@@ -5743,7 +5747,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             scan_shape.fields.get(index),
                             Some(ConstructorField::Input(input)) if hoist_inputs.contains_key(input)
                         ) && self.machine_zero(
-                            self.instantiate_ty(
+                            self.normalize_ty(
                                 variant_def.fields[rustc_abi::FieldIdx::from_usize(index)]
                                     .ty(self.tcx(), dest_args)
                                     .skip_normalization(),
