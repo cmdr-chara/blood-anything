@@ -96,6 +96,86 @@ fn main() {
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class ParseResultMatch(unittest.TestCase):
+    def test_unsigned_parse_maps_the_original_error_before_from(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "input.rs"
+            source.write_text(r'''
+pub struct Invalid { text: String, error: std::num::ParseIntError }
+pub struct Failure { bad: Invalid }
+impl From<Invalid> for Failure {
+    fn from(bad: Invalid) -> Self { Self { bad } }
+}
+pub fn field(text: &str, slot: &mut Option<u8>, calls: &mut u32) -> Result<(), Failure> {
+    let value = text.trim().parse().map_err(|error| {
+        *calls += 1;
+        Invalid { text: text.to_owned(), error }
+    })?;
+    *slot = Some(value);
+    Ok(())
+}
+pub fn number(text: &str) -> Result<u64, Failure> {
+    let value = text.parse().map_err(|error| Invalid { text: text.to_owned(), error })?;
+    Ok(value)
+}
+''')
+            oracle = root / "oracle.rs"
+            oracle.write_text(r'''
+include!("input.rs");
+fn main() {
+    for text in ["", " ", "+", "-0", "  +00042 ", "255", "256", "25x", "256x",
+                 "9999999999999", "18446744073709551615", "18446744073709551616",
+                 "１２", "1_2", "000000000000000000000003"] {
+        let mut slot = Some(71);
+        let mut calls = 0;
+        let kind = |result: Result<(), Failure>| match result {
+            Ok(()) => "ok".to_string(),
+            Err(e) => {
+                assert_eq!(e.bad.text, text);
+                format!("{:?}", e.bad.error.kind())
+            }
+        };
+        let error = kind(field(text, &mut slot, &mut calls));
+        let wide = number(text);
+        let value = wide.as_ref().ok().copied().unwrap_or(0);
+        println!("{text}|{}|{calls}|{error}|{value}|{}", slot.unwrap(), kind(wide.map(drop)));
+    }
+}
+''')
+            exe = root / "oracle"
+            subprocess.run(["rustc", f"+{TOOLCHAIN}", oracle, "-o", exe], check=True)
+            rows = subprocess.check_output([exe], text=True).splitlines()
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True)
+            report = json.loads((port / "translation.json").read_text())
+            self.assertEqual(report["blocked"], 0, report["functions"])
+            tests = ["namespace baport"]
+            for i, row in enumerate(rows):
+                text, slot, calls, error, value, wide_error = row.split("|")
+                literal = json.dumps(text, ensure_ascii=False)
+                tests.extend([f'test "parse mapped error {i}" {{',
+                              "    let slot: Option<u8> = .Some(71)",
+                              "    let calls: u32 = 0"])
+                for call, kind, success in [
+                    (f"field({literal}, mut slot, mut calls)", error, "true"),
+                    (f"number({literal})", wide_error, f"v == {value}u64"),
+                ]:
+                    expected = f".Ok(v) => {success}" if kind == "ok" else (
+                        f".Err(e) => e.value.bad.text == {literal} && "
+                        f"match e.value.bad.error.kind {{ .{kind} => true, _ => false }}"
+                    )
+                    tests.append(f"    assert match (try {call}) {{ {expected}, _ => false }}")
+                tests.extend([f"    assert calls == {calls}",
+                              f"    assert match slot {{ .Some(n) => n == {slot}, _ => false }}", "}"])
+            (port / "mapped_test.blood").write_text("\n".join(tests) + "\n")
+            run = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "db", "mapped_test.blood"],
+                env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"), cwd=port,
+                text=True, capture_output=True,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn(f"executed={len(rows)} passed={len(rows)} failed=0", run.stdout + run.stderr)
+
     def test_result_match_discarding_parse_error(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

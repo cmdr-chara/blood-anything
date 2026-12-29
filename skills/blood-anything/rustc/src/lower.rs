@@ -1,5 +1,7 @@
 mod atomic;
 mod branch_choice;
+mod box_dispatch;
+pub(crate) use box_dispatch::BoxDispatch;
 mod byte_cursor;
 mod byte_search;
 pub(crate) use atomic::atomic_store_wrapper;
@@ -9,11 +11,19 @@ pub(crate) use component::{ComponentKind, ComponentOp};
 mod clock;
 mod constants;
 mod global_objects;
+mod hook_dispatch;
+pub(crate) use hook_dispatch::HookDispatch;
 pub(crate) use global_objects::static_handle_writer;
 mod cursors;
 mod decimal;
 mod derived_debug;
+mod dynamic_field;
+pub(crate) use dynamic_field::DynamicField;
+mod dynamic_output;
+pub(crate) use dynamic_output::DynamicOutput;
 mod integer;
+mod indexed_read;
+pub(crate) use indexed_read::IndexedRead;
 mod iter;
 mod loan_operation;
 mod state_loan;
@@ -31,6 +41,8 @@ pub(crate) use range_reader::{shared_read_call, shared_read_wrapper};
 mod projected_slice;
 mod rc_dispatch;
 pub(crate) use rc_dispatch::RcDispatch;
+mod rc_slots;
+pub(crate) use rc_slots::RcSlots;
 mod text;
 mod thread_local;
 pub(crate) use thread_local::{ThreadLoad, ThreadOwner};
@@ -41,6 +53,32 @@ pub(crate) use transparent::returns_regrouped_slice;
 mod vector_tree;
 mod wide;
 mod wide_division;
+
+// Callers check the result coercion independently (e.g. Rc unsizing).
+fn new_argument<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    expr: &'tcx Expr<'tcx>,
+    item: rustc_span::Symbol,
+) -> Option<&'tcx Expr<'tcx>> {
+    let E::Call(ctor, [value]) = expr.kind else {
+        return None;
+    };
+    let E::Path(ref path) = ctor.kind else {
+        return None;
+    };
+    let Res::Def(DefKind::AssocFn, id) = check.qpath_res(path, ctor.hir_id) else {
+        return None;
+    };
+    let owner = tcx
+        .type_of(tcx.impl_of_assoc(id)?)
+        .skip_binder()
+        .ty_adt_def()?;
+    (tcx.is_diagnostic_item(item, owner.did())
+        && tcx.trait_of_assoc(id).is_none()
+        && tcx.item_name(id).as_str() == "new")
+    .then_some(value)
+}
 
 pub(crate) fn debug_sequence(buf: &str, value: &str, at: &str, item: &str) -> String {
     format!(
@@ -936,6 +974,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return view.output_type(&self.program.types, self.check.expr_ty(expr));
         }
         if function.output_constructor == Some(expr.hir_id)
+            || function.variant_output.as_ref().is_some_and(|proof| proof.constructs(expr.hir_id))
             || function.field_slice.as_ref().is_some_and(|view| view.constructor() == Some(expr.hir_id))
         {
             return Ok(function.output.clone());
@@ -1019,7 +1058,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         };
         let types = &self.program.types;
         // A non-Copy update on a place constructs a fresh record. Explicit
-        // fields are evaluated below, and copy_update_fields checks each
+        // fields are evaluated below, and update_fields checks each
         // inherited field, so the old record need not itself be cloneable.
         let fieldwise = !types.is_copy(ty)
             && self.update_place(base)
@@ -1060,7 +1099,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let initial = if self.update_place(base) {
             let place = self.expr(base)?;
             if !types.is_copy(ty) {
-                let value = self.copy_update_fields(ty, &place, &overrides)?;
+                let value = self.update_fields(ty, base, &place, &overrides)?;
                 return Ok(with_setup(lines, value));
             }
             format!("({place}).clone()")
@@ -1085,10 +1124,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     // A non-Copy base may remain usable, or even be partially moved already.
-    // Read only the fields Rust copies and leave the others with their owner.
-    fn copy_update_fields(
+    // Read only inherited fields. Rust forbids using a moved field again
+    // until it has been reinitialized, but other fields remain accessible.
+    fn update_fields(
         &self,
         ty: Ty<'tcx>,
+        base: &Expr<'tcx>,
         place: &str,
         overrides: &[(String, String)],
     ) -> Code {
@@ -1104,6 +1145,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 continue;
             }
             let inner = field.ty(self.tcx, args).skip_normalization();
+            // Transfer the original allocation after all overrides ran. The
+            // empty replacement has no elements or user-visible destructor.
+            if matches!(base.kind, E::Path(_))
+                && self.check.expr_adjustments(base).is_empty()
+                && types.vec_element(inner).is_some()
+                && !types.borrowed(inner)
+                && types.snapshot_cloneable_data(inner)
+                && !types.has_observable_drop(inner, ty::TypingEnv::post_analysis(self.tcx, self.id))
+            {
+                entries.push(format!("{key}: std.mem.replace(mut {place}.{key}, [])"));
+                continue;
+            }
             // The shared field already contains the snapshot that a direct
             // constructor would produce. Copy that value without dispatching
             // the Rust Clone implementation of the referent.

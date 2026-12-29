@@ -64,6 +64,13 @@ pub fn bad_collect(value: &str) -> usize {
     let _ = it.next();
     it.count()
 }
+
+pub fn words(value: &str, counter: &mut Counter) -> Option<(String, String, bool)> {
+    let mut parts = { add(counter, 3); value }.split_whitespace();
+    let first = parts.next()?.to_owned();
+    let second = parts.next()?.to_owned();
+    Some((first, second, parts.next().is_none() && parts.next().is_none()))
+}
 '''
 
 ORACLE = SOURCE + r'''
@@ -87,6 +94,10 @@ fn main() {
     let mut counter = Counter { value: 0 };
     assert!(receiver_effect(&mut counter, "x"));
     assert_eq!(counter.value, 7);
+    assert_eq!(words(" \tα\u{2003}\u{a0}b  ", &mut counter), Some(("α".into(), "b".into(), true)));
+    assert_eq!(words("ab c d", &mut counter), Some(("ab".into(), "c".into(), false)));
+    assert_eq!(words("\u{3000}", &mut counter), None);
+    assert_eq!(counter.value, 7333);
     assert_eq!(independent("a,b", "x,y").as_ref().map(|(a, b)| (a.as_str(), b.as_str())), Some(("a", "x")));
 }
 '''
@@ -111,7 +122,7 @@ class SplitCursor(unittest.TestCase):
             subprocess.run([*CLI, input_rs, port], check=True)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["parse_spawn", "string_parts", "receiver_effect", "independent"]:
+            for name in ["parse_spawn", "string_parts", "receiver_effect", "independent", "words"]:
                 self.assertIsNone(items[name]["todo"], name)
             self.assertIsNotNone(items["bad_collect"]["todo"])
 
@@ -132,6 +143,10 @@ test "stored split cursor" {
     let counter = Counter { value: 0u32 }
     assert receiver_effect(mut counter, "x")
     assert counter.value == 7u32
+    assert match words(" \\tα\\u{2003}\\u{a0}b  ", mut counter) { .Some(t) => t.0 == "α" && t.1 == "b" && t.2, .None => false }
+    assert match words("ab c d", mut counter) { .Some(t) => t.0 == "ab" && t.1 == "c" && !t.2, .None => false }
+    assert match words("\\u{3000}", mut counter) { .Some(_) => false, .None => true }
+    assert counter.value == 7333u32
     assert match independent("a,b", "x,y") { .Some(t) => t.0 == "a" && t.1 == "x", .None => false }
 }
 ''')

@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -30,6 +31,39 @@ pub mod geom {
     }
     pub fn ident<T>(x: T) -> T { x }
     pub fn text(value: impl Into<String>) -> String { value.into() }
+    pub enum Fault {
+        Diagnostic { message: String, class: &'static str },
+        Other(i32),
+        WithCause(std::rc::Rc<Fault>),
+    }
+    impl Fault {
+        pub fn new(value: impl Into<String>) -> Self {
+            Self::Diagnostic { message: value.into(), class: "runtime" }
+        }
+    }
+    pub fn branch(early: bool, s: &str) -> Fault {
+        if early { return Fault::new(s); }
+        Fault::new(format!("late {s}"))
+    }
+    pub fn tagged<T: Copy>(_n: T, s: &str) -> Fault { branch(s.is_empty(), s) }
+    pub fn specialized(s: &str) -> Fault { tagged(23u8, s) }
+    pub fn validate(s: &str) -> Fault {
+        assert!(!s.is_empty());
+        Fault::new(s)
+    }
+    pub fn either(b: bool) -> Fault {
+        if b { return Fault::Other(3); }
+        Fault::new("diagnostic")
+    }
+    pub fn nested_return(b: bool) -> Fault {
+        Fault::new(if b { return Fault::Other(4) } else { "text" })
+    }
+    #[allow(unconditional_recursion)]
+    pub fn recurse() -> Fault { recurse() }
+    pub fn retained(e: std::rc::Rc<Fault>) -> Fault { Fault::WithCause(e) }
+    pub enum Drops { Message(String), Hidden(std::rc::Rc<()>) }
+    impl Drop for Drops { fn drop(&mut self) { update(1337); } }
+    pub fn drops(s: String) -> Drops { Drops::Message(s) }
     pub struct Counter { pub count: i32, pub hidden: std::rc::Rc<i32> }
     impl Counter {
         pub fn add(&mut self, n: i32) { self.count += n; }
@@ -43,6 +77,18 @@ pub mod geom {
 MID = """
 use renamed::geom::*;
 pub use renamed::geom::{Board, Counter};
+pub use renamed::geom::Fault;
+pub fn fault(s: &str) -> Fault { Fault::new(s) }
+pub fn owned_fault(s: String) -> Fault { Fault::new(s) }
+pub fn validate(s: &str) -> Fault { renamed::geom::validate(s) }
+pub fn selected(b: bool, s: &str) -> Fault {
+    if b { fault(s) } else { specialized(s) }
+}
+pub fn updated(n: i64) -> Fault { update(n); Fault::new("updated") }
+pub fn wrong_variant(b: bool) -> Fault { either(b) }
+pub fn bad_witness() -> Fault { Fault::new(Prefix) }
+pub fn hidden_input(e: Fault) -> Fault { e }
+pub fn discard(s: &str) -> i32 { let _ = fault(s); 3 }
 pub fn tick(n: i64) -> i64 {
     let old = count();
     update(old + n);
@@ -71,6 +117,10 @@ pub fn wrong() -> usize { unhandled() }
 """
 
 TOP = """
+pub fn report(b: bool, s: &str) -> mid::Fault { mid::selected(b, s) }
+pub fn validate(s: &str) -> mid::Fault { mid::validate(s) }
+pub fn through(n: i64) -> mid::Fault { mid::updated(n) }
+pub fn wrong_variant(b: bool) -> mid::Fault { mid::wrong_variant(b) }
 pub fn advance(n: i64) -> i64 { mid::tick(n) }
 pub fn again(c: &mut mid::Counter) -> i32 { mid::bump(c) + c.count }
 pub use mid::nested;
@@ -81,11 +131,30 @@ pub fn blocked() -> usize { mid::wrong() }
 
 ORACLE = r'''
 fn main() {
+    assert!(std::panic::catch_unwind(|| top::validate("")).is_err());
     println!("namespace baport\ntest \"linked workspace\" {{");
     println!("    provide {{ CounterLayer }} {{");
     for n in [6, -9, 0, 7] {
         println!("        assert ba_top.advance({n}i64) == {}i64", top::advance(n));
     }
+    println!("    }}");
+    for s in ["", "é", "猫", "one two"] {
+        for (call, value) in [
+            (format!("ba_low.geom__Fault_new<str>(move {s:?}.clone())"), mid::Fault::new(s)),
+            (format!("ba_low.tagged<u8>(move 23u8, {s:?})"), mid::selected(false, s)),
+            (format!("ba_low.tagged__u8(23u8, {s:?})"), mid::selected(false, s)),
+            (format!("ba_mid.owned_fault(move {s:?}.clone())"), mid::owned_fault(s.to_string())),
+            (format!("ba_top.report(true, {s:?})"), top::report(true, s)),
+            (format!("ba_top.report(false, {s:?})"), top::report(false, s)),
+        ] {
+            let mid::Fault::Diagnostic { message, class } = value else { panic!() };
+            println!("    assert (match {call} {{ .Diagnostic {{ message: m, class: c }} => m == {message:?} && c == {class:?} }})");
+        }
+    }
+    let mid::Fault::Diagnostic { message, .. } = top::through(31) else { panic!() };
+    println!("    provide {{ CounterLayer }} {{");
+    println!("        assert (match ba_top.through(31i64) {{ .Diagnostic {{ message: m, class: _ }} => m == {message:?} }})");
+    println!("        assert ba_low.count() == {}i64", mid::tick(0));
     println!("    }}");
     for s in ["", "é", "hello"] {
         println!("    assert ba_low.text<str>(move {s:?}.clone()) == {s:?}");
@@ -151,6 +220,13 @@ class WorkspaceTranslation(unittest.TestCase):
             self.assertIn("ba_low.mk", functions["ba_mid.answer"]["calls"])
             self.assertIn("ba_low.text", functions["ba_mid.borrowed"]["calls"])
             self.assertIn("ba_low.text", functions["ba_mid.owned"]["calls"])
+            self.assertIn("ba_low.geom__Fault_new", functions["ba_mid.fault"]["calls"])
+            self.assertIn("ba_mid.selected", functions["ba_top.report"]["calls"])
+            for name in ("ba_low.either", "ba_low.nested_return", "ba_low.recurse",
+                         "ba_low.retained", "ba_low.drops", "ba_mid.wrong_variant",
+                         "ba_mid.bad_witness", "ba_mid.hidden_input", "ba_mid.discard",
+                         "ba_top.wrong_variant"):
+                self.assertTrue(functions[name]["todo"], name)
             self.assertIn("ba_mid.answer", functions["ba_top.double"]["calls"])
             self.assertIn("ba_mid.bump", functions["ba_top.again"]["calls"])
             self.assertIn("ba_low.geom__Counter_add", functions["ba_mid.bump"]["calls"])
@@ -173,8 +249,16 @@ layer CounterLayer: ba_low.{service} {{
 """
             (port / "linked_test.blood").write_text(oracle + layer)
             subprocess.run(["blood", "check", "--db", root / "check"], cwd=port, check=True)
-            subprocess.run(["blood", "test", "--engine", "native", "--db", root / "native"],
-                           cwd=port, check=True)
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            result = subprocess.run(["blood", "test", "--engine", "native", "--db", root / "native"],
+                                    cwd=port, check=True, capture_output=True, text=True, env=env)
+            self.assertIn("executed=1 passed=1", result.stdout + result.stderr)
+            trap = port / "variant_panic_test.blood"
+            trap.write_text('test "invalid message" { let ignored = ba_top.validate("") }\n')
+            result = subprocess.run(["blood", "test", "--engine", "native", "--db", root / "panic", trap],
+                                    cwd=port, capture_output=True, text=True, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("blood trap: assertion_failed", result.stdout + result.stderr)
 
     def test_rejected_body_blocks_callers(self):
         sys.path.insert(0, str(SCRIPTS))

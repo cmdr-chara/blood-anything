@@ -1142,6 +1142,7 @@ pub struct Types<'tcx> {
     pub enum_views: HashMap<DefId, String>,
     pub imported_crates: HashSet<hir::def_id::CrateNum>,
     pub imported_functions: HashSet<DefId>,
+    pub imported_variants: HashMap<DefId, String>,
     pub opaque_error_payloads: RefCell<Option<BTreeMap<String, String>>>,
     pub io_error_used: std::cell::Cell<bool>,
     pub cow_str_used: std::cell::Cell<bool>,
@@ -3984,14 +3985,19 @@ impl<'tcx> Types<'tcx> {
             return Some("str".into());
         }
         let ty::Adt(def, args) = *ty.kind() else { return None };
-        if !def.did().is_local()
-            || !args.is_empty()
+        if !args.is_empty()
             || self.structural_snapshot_data(ty, 0, &mut Vec::new()) != Some(false)
             || (!self.is_copy(ty) && self.handwritten_clone_data(ty))
         {
             return None;
         }
-        self.names.get(&def.did()).cloned()
+        if def.did().is_local() {
+            return self.names.get(&def.did()).cloned();
+        }
+        // Only a structural declaration can carry the complete external
+        // error. Exclude types lowered to a handle or another representation.
+        let name = self.external_type(def.did()).ok()?;
+        (self.blood(ty).ok()? == name).then_some(name)
     }
 
     pub fn register_opaque_error(&self, name: String) -> String {

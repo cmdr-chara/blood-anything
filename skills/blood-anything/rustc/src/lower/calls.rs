@@ -4207,7 +4207,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         payload: Option<&str>,
         instantiation: Option<ty::GenericArgsRef<'tcx>>,
         bound_args: Option<&[&str]>,
-        caller_site: Option<rustc_span::Span>,
+        caller_site: Option<(hir::HirId, rustc_span::Span)>,
     ) -> Code {
         let key = self.array_view_key(key, args, instantiation)?;
         let Some(function) = self.program.functions.get(&key) else {
@@ -4256,10 +4256,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("unproven reference field".into());
         }
-        // An unresolved call may select an override and a concrete generic
-        // impl may lack a Blood witness. Keep the new defaults standalone
-        // until we can prove both dispatch and witness availability.
-        if function.output_constructor.is_some() {
+        // Only the exact HIR return site may use a narrowed enum ABI.
+        // Conversions and generic witnesses are still checked below.
+        if function.variant_output.is_some() {
+            let caller = &self.program.functions[&self.key];
+            if caller.output != function.output
+                || !caller_site.is_some_and(|(site, _)| caller.variant_output.as_ref()
+                    .is_some_and(|proof| proof.forwards(site, key.id)))
+            {
+                return Err("unproved output-only variant call".into());
+            }
+        } else if function.output_constructor.is_some() {
             return Err("output-only enum variant".into());
         }
         if function.state_input || function.state_output {
@@ -4301,7 +4308,49 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             None
         };
-        if let Some(operation) = &function.rc_dispatch {
+        if let Some(constructor) = &function.dynamic_output {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].dynamic_output.as_ref()
+                    .is_some_and(|caller| caller.forwards(constructor, key.id, args))
+            {
+                return Err("unproved dynamic constructor transfer".into());
+            }
+        } else if let Some(field) = &function.dynamic_field {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].dynamic_field.as_ref()
+                    .is_some_and(|caller| caller.forwards(field, key.id, args))
+            {
+                return Err("unproved dynamic field projection".into());
+            }
+        } else if let Some(dispatch) = &function.hook_dispatch {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].hook_dispatch.as_ref()
+                    .is_some_and(|caller| caller.forwards(dispatch, key.id, args))
+            {
+                return Err("unproved hook receiver or context".into());
+            }
+        } else if let Some(dispatch) = &function.box_dispatch {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].box_dispatch.as_ref()
+                    .is_some_and(|caller| caller.forwards(dispatch, key.id, args))
+            {
+                return Err("unproved optional box receiver".into());
+            }
+        } else if let Some(read) = &function.indexed_read {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].indexed_read.as_ref()
+                    .is_some_and(|caller| caller.forwards(read, key.id, args))
+            {
+                return Err("unproved indexed read receiver".into());
+            }
+        } else if let Some(slots) = &function.rc_slots {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].rc_slots.as_ref()
+                    .is_some_and(|caller| caller.forwards(slots, key.id, args))
+            {
+                return Err("unproved shared record receiver".into());
+            }
+        } else if let Some(operation) = &function.rc_dispatch {
             if bound_args.is_some() || payload.is_some()
                 || !self.program.functions[&self.key].rc_dispatch.as_ref()
                     .is_some_and(|caller| caller.forwards(operation, key.id, args))
@@ -4706,6 +4755,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut uninit_writebacks = Vec::new();
         let mut read_name = None;
         for (index, &arg) in args.iter().enumerate() {
+            if index == 0 && function.dynamic_output.as_ref().is_some_and(|output| output.linear()) {
+                values.push(format!("move {}", self.program.functions[&self.key].params[0].0));
+                continue;
+            }
             if let Some(owner) = &function.thread_owner
                 && owner.index == index
             {
@@ -5399,7 +5452,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             generic_suffix.push('>');
         }
         if let Some(context) = function.caller_context {
-            let Some(site) = caller_site else {
+            let Some((_, site)) = caller_site else {
                 return Err("indirect track_caller context".into());
             };
             values.push(self.caller_location(site)?);
@@ -5599,6 +5652,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     pub(super) fn capture_result(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        if let Some(parsed) = self.float_parse_result(expr)? {
+            return Ok(parsed);
+        }
         if let Some(code) = self.trait_operation(expr, true) {
             return code;
         }
@@ -6630,6 +6686,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         fun: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let Some(read) = &self.program.functions[&self.key].indexed_read
+            && let Some(op) = &read.operation
+            && op.site == e.hir_id
+        {
+            return self.indexed_read(op, self.check.expr_ty(e));
+        }
+        if let [callback] = args
+            && matches!(callback.kind, E::Closure(_))
+            && let Some(code) = self.thread_adapter(fun, callback)?
+        {
+            return Ok(code);
+        }
         if let Some(&index) = self.program.functions[&self.key].virtual_calls.get(&e.hir_id) {
             return self.bound_callback(index, args);
         }
@@ -8803,7 +8871,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             E::MethodCall(segment, ..) => segment.ident.span,
             _ => site.span,
         };
-        let code = self.invoke_instantiated(key, args, None, Some(types), None, Some(span))?;
+        let code = self.invoke_instantiated(key, args, None, Some(types), None, Some((site.hir_id, span)))?;
         // The result can retain a slice passed through a temporary owned
         // snapshot. Cloning a lifetime-bearing aggregate only copies the view.
         if let ty::Adt(_, output_args) = self.check.expr_ty(site).kind()
@@ -9412,6 +9480,65 @@ impl<'tcx> Lower<'_, 'tcx> {
             .insert(name.to_owned());
     }
 
+    fn parse_error_types(&mut self, error: Ty<'tcx>) -> Result<(String, String), String> {
+        let ty::Adt(def, args) = *error.kind() else {
+            return Err("numeric parse error type".into());
+        };
+        if !def.is_struct() {
+            return Err("numeric parse error shape".into());
+        }
+        let [field] = def.non_enum_variant().fields.raw.as_slice() else {
+            return Err("numeric parse error layout".into());
+        };
+        if field.name.as_str() != "kind" {
+            return Err("numeric parse error field".into());
+        }
+        let kind = self.ty(field.ty(self.tcx, args).skip_normalization())?;
+        Ok((self.ty(error)?, kind))
+    }
+
+    fn float_parser(&self, number: Ty<'tcx>) -> Option<&'static str> {
+        // Parsing f32 through f64 would introduce double rounding.
+        let helper = match number.kind() {
+            ty::Float(ty::FloatTy::F32) => "baParseF32",
+            ty::Float(ty::FloatTy::F64) => "baParseF64",
+            _ => return None,
+        };
+        self.helper(helper);
+        Some(helper)
+    }
+
+    // Only an empty input yields ParseFloatError::Empty. Even a lone sign is Invalid.
+    fn float_parse_result(&mut self, call: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let E::MethodCall(_, text, [], _) = call.kind else {
+            return Ok(None);
+        };
+        let Some((number, error)) = result_parts(self.tcx, self.check.expr_ty(call)) else {
+            return Ok(None);
+        };
+        let input = self.check.expr_ty(text).peel_refs();
+        if !(input.is_str()
+            || input.ty_adt_def().is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String)))
+            || !self.check.type_dependent_def_id(call.hir_id)
+                .is_some_and(|id| self.str_method(id, "parse"))
+        {
+            return Ok(None);
+        }
+        let Some(helper) = self.float_parser(number) else {
+            return Ok(None);
+        };
+        let (error, kind) = self.parse_error_types(error)?;
+        let number = self.ty(number)?;
+        let source = self.expr(text)?;
+        let local = self.unique_local(format!("baFloatText{}", call.hir_id.local_id.as_u32()));
+        let result = format!("std.Result<{number}, {error}>");
+        let reason = format!("if {local}.is_empty() {{ {kind}.Empty }} else {{ {kind}.Invalid }}");
+        Ok(Some(block(&[
+            format!("let {local}: str = {source}"),
+            format!("match {helper}({local}) {{ .Some(value) => {result}.Ok(value), .None => {result}.Err({error} {{ kind: {reason} }}) }}"),
+        ])))
+    }
+
     // str::parse as an Option when the error payload is discarded.
     pub(super) fn parse_number(
         &mut self,
@@ -9467,14 +9594,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(None);
             }
         }
-        // Parsing f32 through f64 would introduce double rounding.
-        if let ty::Float(width) = number.kind() {
-            let helper = match width {
-                ty::FloatTy::F32 => "baParseF32",
-                ty::FloatTy::F64 => "baParseF64",
-                _ => return Ok(None),
-            };
-            self.helper(helper);
+        if let Some(helper) = self.float_parser(number) {
             return Ok(Some(format!("{helper}({})", self.expr(text)?)));
         }
         if wide_int(number) {
@@ -12687,6 +12807,75 @@ impl<'tcx> Lower<'_, 'tcx> {
         variant.fields.is_empty().then(|| ident(variant.name))
     }
 
+    // In parse().map_err(f)?, both f and From receive the actual error.
+    // Keep the core parser's first failing byte and build its typed payload
+    // only on the error path.
+    fn mapped_unsigned_parse(
+        &mut self,
+        value: &'tcx Expr<'tcx>,
+        source: Ty<'tcx>,
+        from: &str,
+        wrapper: &str,
+    ) -> Result<Option<String>, String> {
+        let tcx = self.tcx;
+        let E::MethodCall(_, parse, [mapper], _) = value.kind else {
+            return Ok(None);
+        };
+        let E::MethodCall(_, text, [], _) = parse.kind else {
+            return Ok(None);
+        };
+        let Some((number, error)) = result_parts(tcx, self.check.expr_ty(parse)) else {
+            return Ok(None);
+        };
+        let text_ty = self.check.expr_ty(text).peel_refs();
+        if !matches!(number.kind(), ty::Uint(_))
+            || wide_int(number)
+            || !(text_ty.is_str()
+                || text_ty.ty_adt_def().is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String)))
+            || !self.check.type_dependent_def_id(parse.hir_id)
+                .is_some_and(|id| self.str_method(id, "parse"))
+        {
+            return Ok(None);
+        }
+        let Some(method) = self.check.type_dependent_def_id(value.hir_id) else {
+            return Ok(None);
+        };
+        if tcx.item_name(method).as_str() != "map_err"
+            || tcx.trait_of_assoc(method).is_some()
+            || !tcx.impl_of_assoc(method).is_some_and(|imp| {
+                result_parts(tcx, tcx.type_of(imp).skip_binder()).is_some()
+            })
+        {
+            return Ok(None);
+        }
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        if !matches!(mapper.kind, E::Closure(_)) || self.check.expr_ty(mapper).needs_drop(tcx, env) {
+            return Ok(None);
+        }
+        let (error, kind) = self.parse_error_types(error)?;
+        let bits = number.int_size_and_signed(tcx).0.bits();
+        let max = u64::MAX >> (64 - bits);
+        let number = self.ty(number)?;
+        let text = self.expr(text)?;
+        let suffix = value.hir_id.local_id.as_u32();
+        let payload = self.unique_local(format!("baParseOk{suffix}"));
+        let reason = self.unique_local(format!("baParseKind{suffix}"));
+        let failed = self.unique_local(format!("baParseError{suffix}"));
+        let mut lines = vec![format!("let {failed} = {error} {{ kind: {reason} }}")];
+        let mapped = self.map_err_conversion(mapper, source, &failed, &mut lines)?;
+        lines.push(format!("fail {wrapper} {{ value: {from}({mapped}) }}"));
+        let failure = block(&lines);
+        let success = if number == "u64" {
+            payload.clone()
+        } else {
+            format!("{payload}.to_{number}()")
+        };
+        self.helper("baParseUnsignedResult");
+        Ok(Some(format!(
+            "match baParseUnsignedResult<{kind}>({text}, {max}, {kind}.Empty, {kind}.InvalidDigit, {kind}.PosOverflow) {{ .Ok({payload}) => {success}, .Err({reason}) => {failure} }}"
+        )))
+    }
+
     pub(super) fn error_conversion(
         &mut self,
         value: &'tcx Expr<'tcx>,
@@ -12727,6 +12916,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(Some(format!(
                 "fail {wrapper} {{ value: {name}({error}) }}"
             )));
+        }
+        if let Some(code) = self.mapped_unsigned_parse(value, source, &name, &wrapper)? {
+            return Ok(Some(code));
         }
         let captured = self.capture_result(value)?;
         let failed = self.unique_local(format!("baCvErr{suffix}"));
@@ -13230,7 +13422,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             args: Some(self.tcx.erase_and_anonymize_regions(site)),
             array_views: 0,
         };
-        self.invoke_instantiated(key, &[receiver], None, Some(site), None, Some(expr.span))
+        self.invoke_instantiated(key, &[receiver], None, Some(site), None, Some((expr.hir_id, expr.span)))
     }
 
     pub(super) fn mutable_loan_receiver(
@@ -13445,6 +13637,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let Some(slots) = &self.program.functions[&self.key].rc_slots
+            && let Some(op) = slots.operations.get(&e.hir_id)
+        {
+            return self.rc_slot(op);
+        }
         if !self.chunk_origins.is_empty()
             && let [base] = args
             && let Some(offset) = self.chunk_offset(e, receiver, base)
@@ -13479,7 +13676,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let site = self.check.node_args(e.hir_id);
             let key = self.call_key(target, site)?;
             return self.invoke_instantiated(
-                key, &[receiver], None, Some(site), None, Some(e.span),
+                key, &[receiver], None, Some(site), None, Some((e.hir_id, e.span)),
             );
         }
         if function.field_slice.as_ref().is_some_and(|view| view.forwards(e.hir_id)) {
@@ -13494,7 +13691,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let init = self.expr(receiver)?;
             let site = self.check.node_args(e.hir_id);
             let call = self.invoke_instantiated(
-                key, &[receiver], None, Some(site), Some(&[&local]), Some(e.span),
+                key, &[receiver], None, Some(site), Some(&[&local]), Some((e.hir_id, e.span)),
             )?;
             return Ok(block(&[format!("let {local} = {init}"), call]));
         }
@@ -14701,7 +14898,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 None,
                 Some(site),
                 Some(&[&value]),
-                Some(e.span),
+                Some((e.hir_id, e.span)),
             );
         }
         if let Some(witness) = self.param_deref_witness(e, receiver)? {

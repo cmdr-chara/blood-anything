@@ -311,6 +311,49 @@ test "single rounding at a binary32 midpoint" {
 }
 """, ["error"])
 
+    def test_float_match_error(self):
+        self.translate(r"""
+pub enum Parsed {
+    Narrow(f32),
+    Wide(f64),
+    Bad(std::num::ParseFloatError),
+}
+pub fn read(text: &str, wide: bool, calls: &mut u32) -> Parsed {
+    if wide {
+        match { *calls += 1; text }.parse::<f64>() {
+            Ok(value) => Parsed::Wide(value),
+            Err(error) => Parsed::Bad(error),
+        }
+    } else {
+        match { *calls += 1; text }.parse::<f32>() {
+            Ok(value) => Parsed::Narrow(value),
+            Err(error) => Parsed::Bad(error),
+        }
+    }
+}
+pub fn probe(x: u32) -> u64 {
+    let s = match x % 6 {
+        0 => "", 1 => "-", 2 => "-0", 3 => "1.00000005960464477539062500001",
+        4 => "3.5e100", _ => "-NaN",
+    };
+    let mut calls = 0;
+    let bits = match read(s, x % 4 < 2, &mut calls) {
+        Parsed::Narrow(v) => v.to_bits() as u64,
+        Parsed::Wide(v) => v.to_bits(),
+        Parsed::Bad(_) => 17,
+    };
+    bits ^ calls as u64
+}
+""", """
+test "float parser retains the error kind and reads the input once" {
+    let calls: u32 = 0
+    assert match read("", true, mut calls) { .Bad(e) => match e.kind { .Empty => true, _ => false }, _ => false }
+    assert match read("+", false, mut calls) { .Bad(e) => match e.kind { .Invalid => true, _ => false }, _ => false }
+    assert match read(" 1", true, mut calls) { .Bad(e) => match e.kind { .Invalid => true, _ => false }, _ => false }
+    assert calls == 3
+}
+""")
+
     def test_split_to_owned_text(self):
         self.translate(r"""
 pub fn parts(s: &str, sep: char) -> Vec<String> {

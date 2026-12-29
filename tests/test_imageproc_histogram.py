@@ -21,6 +21,9 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Luma<u8> {
     fn subpixel_zero() -> u8 { 0u8 }
     fn CHANNEL_COUNT() -> u8 { 1u8 }
     fn channels(p: Self) -> [u8] { p.field0[..] }
+    fn map_without_alpha__move_u8_____u8(p: Self, f: (move u8) -> u8) -> Self {
+        Ext_image__Luma<u8> { field0: [f(move p.field0[0])] }
+    }
     fn from_slice(data: [u8]) -> Self {
         assert data.len() == 1
         Ext_image__Luma<u8> { field0: [data[0]] }

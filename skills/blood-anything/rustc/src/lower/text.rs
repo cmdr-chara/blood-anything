@@ -125,10 +125,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.text_splits.insert(key);
             return Ok(true);
         }
+        let method = tcx.item_name(id);
         if mode == hir::BindingMode::MUT
-            && let [_] = args
-            && self.str_method(id, "split")
-            && let Some(value) = self.split_parts(receiver, "split", args)?
+            && matches!((method.as_str(), args), ("split", [_]) | ("split_whitespace", []))
+            && self.inherent_str_method(id)
+            && let Some(value) = self.split_parts(receiver, method.as_str(), args)?
         {
             // A split cursor is lazy but total over immutable text for the
             // pure patterns accepted by split_parts. Materializing the fields

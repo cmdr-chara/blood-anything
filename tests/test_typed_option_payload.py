@@ -337,6 +337,62 @@ test "concrete causes preserve the value and operand order" {
         self.assertEqual(results["executed"], 1)
         self.assertEqual(results["passed"], 1)
 
+    def test_boxed_external_error_keeps_owned_bytes_and_position(self):
+        source = self.root / "encoding.rs"
+        source.write_text("""
+type Cause = Box<dyn std::error::Error + Send + Sync>;
+pub struct Failure { code: u32, cause: Option<Cause> }
+pub fn pack(code: u32, err: impl Into<Cause>) -> Failure {
+    Failure { code, cause: Some(err.into()) }
+}
+pub fn decode(bytes: Vec<u8>) -> Result<String, Failure> {
+    String::from_utf8(bytes).map_err(|e| pack(7, e))
+}
+pub fn forward(bytes: Vec<u8>) -> Result<String, Failure> { decode(bytes) }
+pub fn indirect(bytes: Vec<u8>) -> Result<String, Failure> { forward(bytes) }
+""")
+        output = self.root / "port"
+        report, items = self.translate(source, output)
+        for name in ("decode", "forward", "indirect"):
+            self.assertIsNone(items[name]["todo"], name)
+        self.assertIsNotNone(items["pack"]["todo"])
+        instance, = [i["name"] for i in report["instances"] if not i["todo"]]
+        error = instance.removeprefix("pack__")
+        self.assertTrue(error.endswith("__FromUtf8Error"))
+        (output / "encoding_test.blood").write_text("""namespace baport
+priv fn verify(move failure: Failure, truncated: bool) {
+    assert failure.code == 7
+    match failure.cause {
+        .Some(.AsExt_ERROR { value: e }) => {
+            assert e.bytes.len() == 3
+            assert e.bytes[0] == 97 && e.bytes[1] == 225
+            assert e.bytes[2] == (if truncated { 128u8 } else { 32u8 })
+            assert e.error.valid_up_to == 1
+            assert match e.error.error_len { .None => truncated, .Some(n) => !truncated && n == 1 }
+        },
+        _ => assert false
+    }
+}
+test "conversion retains invalid and incomplete sequences" {
+    let valid: Vec<u8> = [195u8, 169u8]
+    assert match (try decode(move valid)) { .Ok(s) => s == "é", .Err(_) => false }
+    let short: Vec<u8> = [97u8, 225u8, 128u8]
+    match (try indirect(move short)) {
+        .Ok(_) => assert false,
+        .Err(e) => verify(move e.value, true)
+    }
+    let bad: Vec<u8> = [97u8, 225u8, 32u8]
+    let detail = Ext_ERROR { bytes: bad, error: Ext_UTF8 { valid_up_to: 1, error_len: .Some(1) } }
+    verify(move pack__ERROR(7, move detail), false)
+}
+""".replace("Ext_ERROR", "Ext_" + error).replace("pack__ERROR", instance)
+           .replace("Ext_UTF8", re.search(r"error: (Ext_\w+__Utf8Error)", (output / "port.blood").read_text())[1]))
+        result = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--json", "--db", self.root / "native"],
+            cwd=output, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"), text=True,
+        )
+        self.assertEqual(json.loads(result)["executed"], 1)
+
     def test_standard_boxed_text_owns_its_message(self):
         source = self.root / "message.rs"
         source.write_text("""

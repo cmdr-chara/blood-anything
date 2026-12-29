@@ -28,6 +28,10 @@ impl BaTrait_image_Pixel<u32> for Ext_image__Luma<u32> {
     fn subpixel_zero() -> u32 { 0u32 }
     fn CHANNEL_COUNT() -> u8 { 1u8 }
     fn channels(p: Self) -> [u32] { p.field0[..] }
+    // The contrast mapper requires Subpixel = u8. A u32 integral image cannot call it.
+    fn map_without_alpha__move_u8_____u8(p: Self, f: (move u8) -> u8) -> Self {
+        assert false
+    }
     fn from_slice(data: [u32]) -> Self {
         Ext_image__Luma<u32> { field0: [data[0]] }
     }

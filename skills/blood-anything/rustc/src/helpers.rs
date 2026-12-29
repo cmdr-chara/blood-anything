@@ -449,28 +449,38 @@ const PARSE_SIGNED: &str = "fn baParseSigned(s: str, max: i64) -> Option<i64> {
     .Some(if negative { value } else { -value })
 }";
 
-const PARSE_UNSIGNED: &str = "fn baParseUnsigned(s: str, max: u64) -> Option<u64> {
+const PARSE_UNSIGNED: &str = "priv fn baParseUnsigned(s: str, max: u64) -> Option<u64> {
+    match baParseUnsignedResult<u8>(s, max, 0, 0, 0) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None
+    }
+}";
+
+const PARSE_UNSIGNED_RESULT: &str = "priv fn baParseUnsignedResult<E>(s: str, max: u64, move empty: E, move invalid: E, move overflow: E) -> std.Result<u64, E> {
     let bytes: [u8] = s
+    if bytes.len() == 0 {
+        return .Err(move empty)
+    }
     let at: u64 = 0
-    if bytes.len() > 0 && bytes[0] == 43 {
+    if bytes[0] == 43 {
         at = 1
     }
     if at == bytes.len() {
-        return .None
+        return .Err(move invalid)
     }
     let value: u64 = 0
     while at < bytes.len() {
         if bytes[at] < 48 || bytes[at] > 57 {
-            return .None
+            return .Err(move invalid)
         }
         let digit: u64 = (bytes[at] - 48).to_u64()
         if digit > max || value > (max - digit) / 10 {
-            return .None
+            return .Err(move overflow)
         }
         value = value * 10 + digit
         at += 1
     }
-    .Some(value)
+    .Ok(value)
 }";
 
 // Base 2^32 limbs keep each decimal multiply and carry within u64.
@@ -1391,7 +1401,8 @@ fn fixed(name: &str) -> &'static [&'static str] {
             &[WIDE_MUL_U128, include_str!("helpers/float_decimal.blood")]
         }
         "baParseF32" => &[PARSE_F32],
-        "baParseUnsigned" => &[PARSE_UNSIGNED],
+        "baParseUnsigned" => &[PARSE_UNSIGNED_RESULT, PARSE_UNSIGNED],
+        "baParseUnsignedResult" => &[PARSE_UNSIGNED_RESULT],
         "baParseWide" => &[PARSE_WIDE],
         "baParseRadixSigned" => &[RADIX_DIGIT, PARSE_RADIX_SIGNED],
         "baParseRadixUnsigned" => &[RADIX_DIGIT, PARSE_RADIX_UNSIGNED],

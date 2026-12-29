@@ -393,6 +393,9 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Rgb<u8> {
     fn subpixel_zero() -> u8 { 0u8 }
     fn CHANNEL_COUNT() -> u8 { 3u8 }
     fn channels(p: Self) -> [u8] { p.field0[..] }
+    fn map_without_alpha__move_u8_____u8(p: Self, f: (move u8) -> u8) -> Self {
+        Ext_image__Rgb<u8> { field0: [f(move p.field0[0]), f(move p.field0[1]), f(move p.field0[2])] }
+    }
     fn from_slice(data: [u8]) -> Self {
         Ext_image__Rgb<u8> { field0: [data[0], data[1], data[2]] }
     }
@@ -433,6 +436,8 @@ impl BaTrait_image_Pixel<f32> for Ext_image__Rgb<f32> {
     fn subpixel_zero() -> f32 { 0.0f32 }
     fn CHANNEL_COUNT() -> u8 { 3u8 }
     fn channels(p: Self) -> [f32] { p.field0[..] }
+    // The u8 contrast mapper cannot run with f32 channels.
+    fn map_without_alpha__move_u8_____u8(p: Self, f: (move u8) -> u8) -> Self { assert false }
     fn from_slice(data: [f32]) -> Self {
         Ext_image__Rgb<f32> { field0: [data[0], data[1], data[2]] }
     }

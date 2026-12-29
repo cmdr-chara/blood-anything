@@ -19,10 +19,13 @@ mod field_slice;
 pub(crate) use field_slice::inert_debug as inert_debug_format;
 mod entry_fold;
 mod group_fold;
+pub(crate) use group_fold::some_binding;
 mod reference_field;
 mod unsafe_bytes;
 pub(crate) mod unsafe_outparams;
 pub(crate) mod unsafe_utf8;
+mod variant_output;
+use variant_output::VariantOutput;
 mod virtual_input;
 pub(crate) use virtual_input::{FormatObject, GetterTransform, builtin_reborrow, mutable_object_argument, object_reborrow};
 
@@ -156,9 +159,10 @@ pub struct Function<'tcx> {
     pub reference_field: Option<String>,
     pub reference_receivers: HashSet<hir::HirId>,
     pub boxed_receiver: Option<hir::HirId>,
-    // A direct constructor can return one fully represented variant even
-    // when other variants have opaque owners. This is an output-only ABI.
+    // Direct Ok and None constructors never transport their opaque payload.
     pub output_constructor: Option<hir::HirId>,
+    // Output-only enum variants also admit proven forwarding callers.
+    pub variant_output: Option<VariantOutput>,
     // A single-variant loan with a fieldless state enum is split across
     // the boundary. The owner always stays in the first mutable argument.
     pub state_input: bool,
@@ -176,6 +180,12 @@ pub struct Function<'tcx> {
     pub cell_setter: Option<crate::types::views::CellSetter<'tcx>>,
     pub rc_loan: Option<crate::types::views::RcLoan>,
     pub rc_dispatch: Option<crate::lower::RcDispatch>,
+    pub box_dispatch: Option<crate::lower::BoxDispatch<'tcx>>,
+    pub hook_dispatch: Option<crate::lower::HookDispatch>,
+    pub dynamic_field: Option<crate::lower::DynamicField<'tcx>>,
+    pub dynamic_output: Option<crate::lower::DynamicOutput<'tcx>>,
+    pub indexed_read: Option<crate::lower::IndexedRead<'tcx>>,
+    pub rc_slots: Option<crate::lower::RcSlots<'tcx>>,
     pub thread_owner: Option<crate::lower::ThreadOwner>,
     pub thread_load: Option<crate::lower::ThreadLoad>,
     pub any_type_id: Option<u128>,
@@ -3937,6 +3947,7 @@ impl<'tcx> Function<'tcx> {
         self.todo.is_none()
             && !self.erased_borrows
             && self.output_constructor.is_none()
+            && self.variant_output.is_none()
             && !self.state_input && !self.state_output
             && self.cell_setter.is_none()
             && self.any_type_id.is_none()
@@ -4484,6 +4495,7 @@ impl<'tcx> Function<'tcx> {
         } else {
             None
         };
+        self.hook_dispatch = crate::lower::HookDispatch::prove(types, body);
         for (index, (param, &ty)) in body.params.iter().zip(sig.inputs()).enumerate() {
             let view_tail = match &view_loan {
                 Some(LoanProjection {
@@ -4548,6 +4560,12 @@ impl<'tcx> Function<'tcx> {
             } else {
                 name
             };
+            if index < 2 && let Some(hook) = &self.hook_dispatch {
+                self.params.push((name, hook.input(types, index)));
+                self.effects.mutable.insert(1);
+                self.erased_borrows = true;
+                continue;
+            }
             if index == 0
                 && let Some(view) = &self.field_slice
                 && view.consumed()
@@ -4575,6 +4593,55 @@ impl<'tcx> Function<'tcx> {
                 self.effects.mutable.insert(index);
                 self.erased_borrows = true;
                 self.rc_dispatch = Some(dispatch);
+                continue;
+            }
+            if index == 0
+                && let Some(dispatch) = crate::lower::BoxDispatch::prove(types, body, ty)
+            {
+                self.params.push((name, dispatch.input(types)));
+                if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+                    self.effects.mutable.insert(index);
+                }
+                self.erased_borrows = true;
+                self.box_dispatch = Some(dispatch);
+                continue;
+            }
+            if index == 0
+                && let Some(output) = crate::lower::DynamicOutput::prove(types, body, sig.output())
+            {
+                let input = output.input(types)?;
+                if output.linear() {
+                    self.owned.insert(0);
+                }
+                self.params.push((name, input));
+                self.dynamic_output = Some(output);
+                continue;
+            }
+            if index == 0
+                && let Some(field) = crate::lower::DynamicField::prove(types, body, sig.output())
+            {
+                self.params.push((name, field.input(types)));
+                self.erased_borrows = true;
+                self.dynamic_field = Some(field);
+                continue;
+            }
+            if index == 0
+                && let Some(read) = crate::lower::IndexedRead::prove(types, body, ty)
+            {
+                self.params.push((name, read.input(types)));
+                self.erased_borrows = true;
+                self.indexed_read = Some(read);
+                continue;
+            }
+            if index == 0
+                && let Some(slots) = crate::lower::RcSlots::prove(types, body, ty)
+            {
+                self.params.push((name, slots.input(types)));
+                if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+                    self.effects.mutable.insert(index);
+                }
+                self.erased_borrows = true;
+                self.rc_slots = Some(slots);
                 continue;
             }
             if index == 0
@@ -4899,6 +4966,14 @@ impl<'tcx> Function<'tcx> {
             }
         }
         let mut output = sig.output();
+        if let Some(constructor) = &self.dynamic_output {
+            self.output = constructor.output(types);
+            return Ok(());
+        }
+        if let Some(field) = &self.dynamic_field {
+            self.output = field.output(types)?;
+            return Ok(());
+        }
         if let Some(load) = crate::lower::ThreadLoad::prove(types, body, output) {
             self.output = load.output(types);
             self.thread_load = Some(load);
@@ -5176,13 +5251,10 @@ impl<'tcx> Function<'tcx> {
                     if types.is_partial_view(output) {
                         types.partial_view_type(output)?
                     } else {
-                        let Some(tail) = direct_tail(body.value) else {
+                        let Some((proof, name)) = VariantOutput::prove(types, body, output) else {
                             return Err(reason);
                         };
-                        let Some(name) = types.output_variant(body, tail, output) else {
-                            return Err(reason);
-                        };
-                        self.output_constructor = Some(tail.hir_id);
+                        self.variant_output = Some(proof);
                         name
                     }
                 }
@@ -7026,6 +7098,14 @@ impl<'tcx> Program<'tcx> {
             ))
         } else if let Some(loan) = &self.functions[&key].rc_loan {
             lower.rc_loan_body(body, loan)
+        } else if let Some(constructor) = &self.functions[&key].dynamic_output {
+            lower.dynamic_output_body(body, constructor)
+        } else if let Some(field) = &self.functions[&key].dynamic_field {
+            lower.dynamic_field_body(body, field)
+        } else if let Some(hook) = &self.functions[&key].hook_dispatch {
+            lower.hook_dispatch_body(body, hook)
+        } else if let Some(dispatch) = &self.functions[&key].box_dispatch {
+            lower.box_dispatch_body(body, dispatch)
         } else if let Some(dispatch) = &self.functions[&key].rc_dispatch
             && dispatch.direct()
         {
@@ -7161,6 +7241,13 @@ impl<'tcx> Program<'tcx> {
                 let reason = blocked.then(|| format!("blocked by {}", callee.name));
                 let caller = self.functions.get_mut(&id).unwrap();
                 if caller.todo.is_some() {
+                    continue;
+                }
+                if caller.rc_slots.as_ref().is_some_and(|slots| slots.requires_pure(target.id))
+                    && (!effects.needs.is_empty() || !effects.fails.is_empty() || !effects.mutable.is_empty())
+                {
+                    caller.todo = Some("effectful argument under an Rc vector loan".into());
+                    queue.push(id);
                     continue;
                 }
                 if blocked {
@@ -8714,6 +8801,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         enum_views: HashMap::new(),
         imported_crates: HashSet::new(),
         imported_functions: HashSet::new(),
+        imported_variants: HashMap::new(),
         names: HashMap::new(),
         helpers: Default::default(),
         witness_declarations: Default::default(),
@@ -9006,6 +9094,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     enum Witness {
         Trait(DefId),
         Method(rustc_span::Symbol),
+        Storable,
     }
     type Requirement<'tcx> = (Witness, ty::GenericArgsRef<'tcx>);
     let mut seed_map: HashMap<Key, Vec<Requirement<'_>>> = HashMap::new();
@@ -9123,7 +9212,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         seeds.extend(propagated_refs.into_iter().map(|r| (Witness::Trait(r.def_id), r.args)));
         seeds.extend(
-            lower.method_witnesses.into_iter().map(|(name, args)| (Witness::Method(name), args)),
+            lower.method_witnesses.into_iter().map(|(name, args)| {
+                if name.as_str() == "std.Storable" {
+                    (Witness::Storable, args)
+                } else {
+                    (Witness::Method(name), args)
+                }
+            }),
         );
         for (target, args) in propagation_edges {
             edge_list.push((id, target, args));
@@ -9266,18 +9361,37 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 {
                     continue;
                 }
-                let instantiated = ty::EarlyBinder::bind(tcx, requirement)
+                let raw_instantiated = ty::EarlyBinder::bind(tcx, requirement)
                     .instantiate(tcx, args)
                     .skip_normalization();
-                // Resolve method arguments in the caller's environment. A
-                // nested associated type can reduce to a parameter there.
-                let instantiated = if matches!(kind, Witness::Method(_)) && instantiated.has_aliases() {
+                // Resolve method projections in the caller, including
+                // <&mut I as Iterator>::Item. A separate check still requires
+                // a concrete iterator witness for the borrowed receiver.
+                let caller_env = ty::TypingEnv::post_analysis(tcx, caller.id);
+                let instantiated = if matches!(kind, Witness::Method(_)) && raw_instantiated.has_aliases() {
                     tcx.try_normalize_erasing_regions(
-                        ty::TypingEnv::post_analysis(tcx, caller.id),
-                        ty::Unnormalized::new_wip(instantiated),
-                    ).unwrap_or(instantiated)
+                        caller_env,
+                        ty::Unnormalized::new_wip(raw_instantiated),
+                    ).unwrap_or(raw_instantiated)
+                } else if raw_instantiated.has_aliases() {
+                    // A caller can constrain a projection such as Pixel::Subpixel.
+                    // Preserve regions that might affect trait selection.
+                    tcx.mk_args_from_iter(raw_instantiated.iter().map(|arg| {
+                        let Some(arg_ty) = arg.as_type() else {
+                            return arg;
+                        };
+                        if arg_ty.walk().any(|part| part.as_region().is_some()) {
+                            return arg_ty.into();
+                        }
+                        tcx.try_normalize_erasing_regions(
+                            caller_env,
+                            ty::Unnormalized::new_wip(arg_ty),
+                        )
+                        .unwrap_or(arg_ty)
+                        .into()
+                    }))
                 } else {
-                    instantiated
+                    raw_instantiated
                 };
                 if let Witness::Trait(tr) = kind
                     && !instantiated.type_at(0).has_non_region_param()
@@ -9419,6 +9533,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 }
                 // A concrete call must use the selected Rust body. There is
                 // no blanket Blood method implementation for arbitrary types.
+                // Storable is structural and needs no method implementation.
                 if matches!(kind, Witness::Method(_)) {
                     unwritable.insert(*key);
                 }
@@ -9445,6 +9560,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let (mut bound, parameterized) = match kind {
                 Witness::Trait(tr) => (trait_name(tcx, tr), program.types.encodes_trait_type_parameters(tr)),
                 Witness::Method(name) => (name.to_string(), true),
+                Witness::Storable => ("std.Storable".into(), false),
             };
             // Standard iterator witnesses encode the inherited Item as a
             // trait parameter in Blood even though the Rust trait itself has

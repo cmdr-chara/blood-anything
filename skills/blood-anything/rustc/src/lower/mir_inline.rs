@@ -1467,7 +1467,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 }
                             }
                         };
-                        Ok(self.value(access, field_ty))
+                        let mut projected = self.value(access, field_ty);
+                        if matches!(value.shape, MirShape::MutablePlace) {
+                            // A field projection of an exclusive place is
+                            // still that same place, not a snapshot of the
+                            // whole owner.
+                            projected.shape = MirShape::MutablePlace;
+                        }
+                        Ok(projected)
                     }
                 }
             }
@@ -4033,6 +4040,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     && let Some(function) = self.lower.program.functions.get(&key)
                     && function.generics.is_empty()
                     && function.output_constructor.is_none()
+                    && function.variant_output.is_none()
                     && self.tcx().fn_sig(id).skip_binder().safety().is_safe()
                     && function.params.len() == 1
                     && function.owned.contains(&0)
@@ -6771,6 +6779,7 @@ if (match {out} {{ .None => (0i64), .Some(_) => (1i64) }}) == (0i64) {{
             witness.clone(),
             format!("pub trait {witness}<T> {{
     fn prepare(mut data: [T], start: u64, end: u64, tag: Option<Self>) -> ()
+    fn get(data: [T], start: u64, end: u64) -> Self
     fn put(mut data: [T], start: u64, end: u64, move value: Self) -> ()
 }}"),
         );

@@ -737,7 +737,7 @@ impl<'tcx> Proof<'tcx> {
     }
 }
 
-fn some_binding(
+pub(crate) fn some_binding(
     tcx: TyCtxt<'_>,
     check: &TypeckResults<'_>,
     pat: &hir::Pat<'_>,

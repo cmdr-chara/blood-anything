@@ -168,6 +168,53 @@ fn main() {
 }
 ''')
 
+    def test_inherited_vector_moves_after_overrides(self):
+        code = """
+pub struct Log {
+    pub count: u32,
+    pub rows: Vec<(String, String)>,
+}
+pub fn finish(mut base: Log, delta: u32) -> Log {
+    Log {
+        count: {
+            base.rows.push(("key".to_owned(), "value".to_owned()));
+            base.count.wrapping_add(delta)
+        },
+        ..base
+    }
+}
+pub fn reuse(base: Log) -> u32 {
+    let next = Log { count: 9, ..base };
+    base.count.wrapping_add(next.rows.len() as u32)
+}
+pub struct Guard(pub u8);
+impl Drop for Guard { fn drop(&mut self) { panic!() } }
+pub struct Effect { count: u32, rows: Vec<Guard> }
+pub fn effect(base: Effect) -> Effect { Effect { count: 0, ..base } }
+"""
+        todos = self.translate(code)
+        for name in ("finish", "reuse"):
+            self.assertIsNone(todos[name], name)
+        self.assertTrue(todos["effect"])
+        self.compare(code, r'''
+fn main() {
+    for count in [0, 11, u32::MAX] {
+        let base = || Log { count, rows: vec![("first".into(), "old".into())] };
+        let result = finish(base(), 3);
+        let value = reuse(base());
+        println!("test \"inherited vector {count}\" {{");
+        println!("    let a = Log {{ count: {count}, rows: [(\"first\", \"old\")] }}");
+        println!("    let b = finish(move a, 3)");
+        println!("    assert b.count == {} && b.rows.len() == {}", result.count, result.rows.len());
+        for (i, (k, v)) in result.rows.iter().enumerate() {
+            println!("    assert b.rows[{i}].0 == {k:?} && b.rows[{i}].1 == {v:?}");
+        }
+        println!("    assert reuse(move Log {{ count: {count}, rows: [(\"first\", \"old\")] }}) == {value}");
+        println!("}}");
+    }
+}
+''')
+
     def test_existing_places(self):
         code = """
 #[derive(Clone, Copy)]
