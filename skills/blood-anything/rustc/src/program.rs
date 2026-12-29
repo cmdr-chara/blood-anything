@@ -6249,6 +6249,7 @@ pub struct Program<'tcx> {
     // Concrete integer Range implementors whose Iterator cursor is the exact
     // half-open tuple representation: (trait, implementor, item, default reductions).
     pub enumerate_witness_required: std::cell::Cell<bool>,
+    pub enumerate_blanket_forwarded: std::cell::RefCell<std::collections::HashSet<DefId>>,
     pub std_range_iterator_impls:
         std::cell::RefCell<Vec<(DefId, String, String, bool)>>,
     // Dependency-crate impls required by concrete instantiations:
@@ -10568,6 +10569,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         std_deref_impls: std::cell::RefCell::new(Vec::new()),
         std_to_string_impls: std::cell::RefCell::new(Vec::new()),
         enumerate_witness_required: std::cell::Cell::new(false),
+        enumerate_blanket_forwarded: std::cell::RefCell::new(std::collections::HashSet::new()),
         std_range_iterator_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
         global_names: used,
@@ -12440,6 +12442,28 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             && let Some(implementation) = enumerate_iterator_implementation(tcx, &name, enumerate, &operations)
         {
             definitions.push(implementation);
+        }
+        // A unique blanket trait forwarded through the enumerate cursor
+        // needs its own witness row. Rust's blanket impl covers every
+        // iterator, so the row is sound for exactly the receivers the
+        // Iterator bound admits; the row stays empty because every method
+        // resolution still demands its own implementation, which blood
+        // checks at the use site.
+        if program.enumerate_blanket_forwarded.borrow().contains(&id)
+            && let Some(enumerate) = &enumerate_type
+            && let Some(iterator) = tcx.lang_items().iterator_trait()
+        {
+            let item_params = tcx.generics_of(id).own_params.iter().filter(|param| {
+                matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+            }).count();
+            if item_params <= 1 {
+                let iterator_name = trait_name(tcx, iterator);
+                let args = if item_params == 1 { "<(u64, I_Item)>" } else { "" };
+                definitions.push(format!(
+                    "impl<I_Item, I: {iterator_name}<I_Item>> {name}{args} for {enumerate}<I> {{
+}}"
+                ));
+            }
         }
         if tcx.crate_name(id.krate).as_str() == "core"
             && tcx.is_lang_item(id, crate::LangItem::Clone)

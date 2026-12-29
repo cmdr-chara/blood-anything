@@ -2842,8 +2842,31 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty::Param(param) = args.type_at(0).peel_refs().kind() else {
             return false;
         };
-        self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
+        if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
             && self.caller_param_has_trait(param.index, tr)
+        {
+            return true;
+        }
+        // A unique blanket trait implementation delegates every method to
+        // the inner Iterator witness: the forwarding is structural for the
+        // same reason the Iterator rows are. coherence: the single blanket
+        // impl is the only dispatch rustc can select for the parametric
+        // receiver.
+        if !crate::types::unique_blanket_trait(self.tcx, tr) {
+            return false;
+        }
+        let Some(iterator) = self.tcx.lang_items().iterator_trait() else {
+            return false;
+        };
+        if !self.caller_param_has_trait(param.index, iterator) {
+            return false;
+        }
+        let Some(imp) = self.tcx.all_impls(tr).next() else {
+            return false;
+        };
+        self.tcx.param_env(imp).caller_bounds()
+            .filter_map(|clause| clause.as_trait_clause())
+            .any(|bound| bound.skip_binder().def_id() == iterator)
     }
 
     // The generated Map witness is structural: `Map<I, F>: Iterator` is
@@ -2953,6 +2976,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             // resolution itself, not the emitted text.
             if arg.is_some_and(|arg| self.structural_enumerate_forwarded(tr, arg)) {
                 self.program.enumerate_witness_required.set(true);
+                if !self.tcx.is_lang_item(tr, crate::LangItem::Iterator) {
+                    self.program.enumerate_blanket_forwarded.borrow_mut().insert(tr);
+                }
             }
             if let Some(arg) = arg
                 && arg.has_non_region_param()
