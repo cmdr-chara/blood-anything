@@ -2943,6 +2943,24 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         let Some(owner) = self.tcx().trait_of_assoc(method) else {
             return Ok(None);
         };
+        // A blanket `default` specialization body is the exact behavior of
+        // every implementor (see `resolved`); leave it to ordinary inlining
+        // rather than emitting a witness operation for it.
+        if !owner.is_local() && !self.tcx().is_mir_available(method) {
+            let blanket = self.tcx().all_impls(owner).any(|imp| {
+                matches!(
+                    self.tcx()
+                        .type_of(imp)
+                        .instantiate_identity()
+                        .skip_normalization()
+                        .kind(),
+                    ty::Param(_)
+                )
+            });
+            if blanket {
+                return Ok(None);
+            }
+        }
         // MIR supplies the method type arguments at the call site. The
         // formatter protocol has a fixed receiver and erases only regions.
         let fmt_protocol = self.fmt_signature(method).is_some();
@@ -4834,6 +4852,22 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                         && inputs.len() == 2
                         && inputs[1].text == "()"
                         && self.fmt_protocol_shape(resolved);
+                    // Provenance for direct pass-through: machine rendering
+                    // names every intermediate fresh, so an argument whose
+                    // text is exactly a caller parameter binding is that
+                    // parameter itself, never a copy.
+                    let caller_params = &self.lower.program.functions[&self.lower.key].params;
+                    let pass_through: Vec<Option<usize>> = inputs
+                        .iter()
+                        .map(|input| {
+                            let text = input.text.trim_start_matches("move ").trim_start_matches("mut ");
+                            caller_params
+                                .iter()
+                                .position(|(name, _)| {
+                                    name.trim_start_matches("move ").trim_start_matches("mut ") == text
+                                })
+                        })
+                        .collect();
                     let mut nested = MirInline {
                         lower: self.lower,
                         body,
@@ -4883,10 +4917,12 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                         {
                             return Err("mir non-tail local consumer".into());
                         }
+                        let mut origins = pass_through.clone();
+                        origins.resize(function.params.len(), None);
                         self.lower.calls.push(crate::program::Call {
                             target: key,
                             handles_error: false,
-                            origins: vec![None; function.params.len()],
+                            origins,
                         });
                         value.shape = MirShape::Plain;
                     }
