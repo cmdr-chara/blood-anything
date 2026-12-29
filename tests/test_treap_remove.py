@@ -206,6 +206,37 @@ class TreapRemove(unittest.TestCase):
                 "\npub fn return_after_selector(node: &mut TreapNode<u32>, side: Side, flag: bool) -> bool {\n"
                 "    sink2(node.child_mut(side), { if flag { return false; } true })\n"
                 "}\n"
+                "\npub struct BoolItem { pub v: bool, pub extra: u32 }\n"
+                "\nfn sink_item(tree: &mut Option<Box<TreapNode<u32>>>, item: BoolItem) -> bool {\n"
+                "    if tree.is_some() { item.v } else { false }\n"
+                "}\n"
+                "\nfn panicking_base() -> BoolItem { panic!(\"base boom\") }\n"
+                "\npub fn struct_base_panics(node: &mut TreapNode<u32>, side: Side) -> bool {\n"
+                "    sink_item(node.child_mut(side), BoolItem { v: true, ..panicking_base() })\n"
+                "}\n"
+                "\npub fn struct_base_inert(node: &mut TreapNode<u32>, side: Side, base: BoolItem) -> bool {\n"
+                "    sink_item(node.child_mut(side), BoolItem { v: true, ..base })\n"
+                "}\n"
+                "\npub struct Inner { pub flag: bool }\n"
+                "pub struct Outer { pub inner: Inner, pub armed: bool }\n"
+                "impl std::ops::Deref for Outer {\n"
+                "    type Target = Inner;\n"
+                "    fn deref(&self) -> &Inner {\n"
+                "        if self.armed { panic!(\"deref boom\") }\n"
+                "        &self.inner\n"
+                "    }\n"
+                "}\n"
+                "\npub fn deref_field_later(node: &mut TreapNode<u32>, side: Side, outer: &Outer) -> bool {\n"
+                "    sink2(node.child_mut(side), outer.flag)\n"
+                "}\n"
+                "\npub struct DropItem { pub v: bool }\n"
+                "impl Drop for DropItem { fn drop(&mut self) {} }\n"
+                "\nfn sink_drop(tree: &mut Option<Box<TreapNode<u32>>>, item: DropItem) -> bool {\n"
+                "    if tree.is_some() { item.v } else { false }\n"
+                "}\n"
+                "\npub fn drop_construct_later(node: &mut TreapNode<u32>, side: Side) -> bool {\n"
+                "    sink_drop(node.child_mut(side), DropItem { v: true })\n"
+                "}\n"
             )
         port = self.translate()
         report = json.loads((port / "translation.json").read_text())
@@ -230,6 +261,45 @@ class TreapRemove(unittest.TestCase):
             )
         # the plain sink must translate, so the checks above are non-vacuous
         self.assertIsNone(items["treap::sink2"]["todo"], "sink2 must translate")
+        # struct-update bases that panic are not inert: the base expression
+        # runs arbitrary code and must be scanned as well.
+        entry = items["treap::struct_base_panics"]
+        self.assertIsNotNone(
+            entry["todo"], "struct-update with panicking base must stay rejected"
+        )
+        self.assertIn(
+            "later argument",
+            entry["todo"],
+            "rejection must come from the later-argument scan: " + str(entry["todo"]),
+        )
+        # an inert base (a plain path) keeps the construction sound.
+        self.assertIsNone(
+            items["treap::struct_base_inert"]["todo"],
+            "struct-update with inert base must translate: "
+            + str(items["treap::struct_base_inert"]["todo"]),
+        )
+        # field projection through a custom overloaded Deref can panic in
+        # the implicit deref call: never inert.
+        entry = items["treap::deref_field_later"]
+        self.assertIsNotNone(
+            entry["todo"], "field through custom Deref must stay rejected"
+        )
+        self.assertIn(
+            "later argument",
+            entry["todo"],
+            "rejection must come from the later-argument scan: " + str(entry["todo"]),
+        )
+        # constructing a temporary of a Drop type runs user glue when the
+        # temporary dies: not inert.
+        entry = items["treap::drop_construct_later"]
+        self.assertIsNotNone(
+            entry["todo"], "Drop temporary construction must stay rejected"
+        )
+        self.assertIn(
+            "later argument",
+            entry["todo"],
+            "rejection must come from the later-argument scan: " + str(entry["todo"]),
+        )
 
     def test_custom_deref_projection_not_rows(self):
         # A projection chain through a user-defined Deref impl is not inert:
