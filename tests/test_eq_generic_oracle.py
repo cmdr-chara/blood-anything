@@ -56,6 +56,23 @@ where
     equal(a, b)
 }
 
+// The real itertools shape: items fully parametric, cross witness generic.
+pub fn equal_generic<I, J>(a: I, b: J) -> bool
+where
+    I: IntoIterator,
+    J: IntoIterator,
+    I::Item: PartialEq<J::Item>,
+{
+    a.into_iter().eq(b)
+}
+
+pub fn drive_gen_same() -> u64 {
+    if equal_generic(CountIt::new(vec![4, 5]), CountIt::new(vec![4, 5])) { 110 } else { 10 }
+}
+pub fn drive_gen_diff() -> u64 {
+    if equal_generic(CountIt::new(vec![4, 5]), CountIt::new(vec![4, 6])) { 110 } else { 11 }
+}
+
 pub fn drive_same() -> u64 {
     if equal(CountIt::new(vec![1, 2, 3]), CountIt::new(vec![1, 2, 3])) { 100 } else { 1 }
 }
@@ -85,6 +102,8 @@ fn main() {
     println!("drive_right_longer {}", drive_right_longer());
     println!("drive_empty_both {}", drive_empty_both());
     println!("drive_two_level {}", drive_two_level());
+    println!("drive_gen_same {}", drive_gen_same());
+    println!("drive_gen_diff {}", drive_gen_diff());
 }
 """
 
@@ -134,7 +153,7 @@ class EqGenericOracleTest(unittest.TestCase):
             parts = line.split()
             if len(parts) == 2 and parts[0].startswith("drive_"):
                 oracle[parts[0]] = int(parts[1])
-        self.assertEqual(len(oracle), 6, oracle)
+        self.assertEqual(len(oracle), 8, oracle)
         # The drives must discriminate: same/empty/two-level true, others false.
         self.assertEqual(oracle["drive_same"], 100)
         self.assertEqual(oracle["drive_diff"], 2)
@@ -142,6 +161,8 @@ class EqGenericOracleTest(unittest.TestCase):
         self.assertEqual(oracle["drive_right_longer"], 4)
         self.assertEqual(oracle["drive_empty_both"], 105)
         self.assertEqual(oracle["drive_two_level"], 106)
+        self.assertEqual(oracle["drive_gen_same"], 110)
+        self.assertEqual(oracle["drive_gen_diff"], 11)
 
         target = work / "out"
         result = subprocess.run(
@@ -154,6 +175,7 @@ class EqGenericOracleTest(unittest.TestCase):
         env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
 
         self.assertNotIn("TODO equal", port)
+        self.assertIn("BaCrossPartialEq", port)
         self.assertIn("pub fn equal<I_IntoIter:", port)
         self.assertIn("J_IntoIter:", port)
 
