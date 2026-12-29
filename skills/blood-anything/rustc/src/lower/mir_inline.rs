@@ -6074,6 +6074,47 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 );
                                 continue;
                             }
+                            // A reborrowed callable parameter is not a place
+                            // either: the callable only ever gets invoked.
+                            // Resolve the structural walk to the carried
+                            // value and bind the reborrow local to it, so the
+                            // call site reads the caller's variable directly.
+                            if matches!(closure_shape, Some(MirShape::CallableParam(..))) {
+                                let base_value = env.get(&place.local).cloned().or_else(|| {
+                                    self.alias_shapes
+                                        .borrow()
+                                        .get(&place.local)
+                                        .cloned()
+                                        .map(|shape| MirValue {
+                                            text: String::new(),
+                                            ty: self.place_ty(*place),
+                                            shape,
+                                        })
+                                });
+                                let mut cursor = base_value;
+                                for elem in place.projection {
+                                    cursor = match (cursor, elem) {
+                                        (Some(value), mir::PlaceElem::Deref) => Some(value),
+                                        (Some(value), mir::PlaceElem::Field(field, _)) => {
+                                            match &value.shape {
+                                                MirShape::Adt { fields, .. } | MirShape::Tuple(fields) => {
+                                                    fields.get(field.as_usize()).cloned()
+                                                }
+                                                _ => None,
+                                            }
+                                        }
+                                        _ => None,
+                                    };
+                                }
+                                let Some(resolved) = cursor else {
+                                    return Err("machine callable reborrow".into());
+                                };
+                                if self.assignments(dest.local) != 1 {
+                                    return Err("machine reassigned callable borrow".into());
+                                }
+                                env.insert(dest.local, resolved);
+                                continue;
+                            }
                             // A decomposed virtual adapter has no single
                             // place text: its state lives in the machine
                             // locals of its fields. The borrow must carry
