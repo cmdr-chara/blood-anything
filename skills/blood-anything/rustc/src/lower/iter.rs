@@ -4884,8 +4884,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         // parameters it needs. Concrete user types have no representation
         // for the demand, so they stay an honest TODO.
         let parametric_items = left_normal == left_item && right_normal == right_item;
+        // Concrete user-typed items: rustc resolves the cross equality to a
+        // unique impl. When the selected eq method is local and lowers to a
+        // pure two-argument value function the machine dispatches statically:
+        // each polled item is consumed exactly once by the comparison, so
+        // passing by value preserves the move semantics, and a pure body has
+        // no effects whose ordering could drift.
+        let mut user_eq: Option<String> = None;
         if !primitive_items && !parametric_items {
-            return Err("eq item witness".into());
+            user_eq = self.eq_user_item_dispatch(left_normal, right_normal, eq_trait)?;
+            if user_eq.is_none() {
+                return Err("eq item witness".into());
+            }
         }
         if parametric_items && !primitive_items {
             self.method_witnesses.push((rustc_span::Symbol::intern("BaCrossPartialEq"), witness_args));
@@ -4934,7 +4944,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let _ = (left_poll_some, right_poll_some);
         // opaque_iterator_state returns the poll template embedding the
         // cursor local; use it directly.
-        let comparison = if parametric_items && !primitive_items {
+        let comparison = if let Some(eq_fn) = &user_eq {
+            format!("({eq_fn}({x}, {y})) == false")
+        } else if parametric_items && !primitive_items {
             format!("(BaCrossPartialEq.eq({x}, {y})) == false")
         } else {
             format!("{x} != {y}")
@@ -4947,6 +4959,71 @@ impl<'tcx> Lower<'_, 'tcx> {
             comparison = comparison,
         );
         Ok(Some(body))
+    }
+
+    // Resolve the static eq dispatch for concrete user-typed items: rustc
+    // proves a unique impl for the cross equality, and only a local impl
+    // method whose lowered body is a pure two-argument value function is
+    // exact. The machine consumes each polled item exactly once, so passing
+    // the values directly preserves move semantics; anything with effects,
+    // a fail channel or a mismatched signature stays an honest refusal.
+    fn eq_user_item_dispatch(
+        &mut self,
+        left: Ty<'tcx>,
+        right: Ty<'tcx>,
+        eq_trait: rustc_span::def_id::DefId,
+    ) -> Result<Option<String>, String> {
+        if left.has_non_region_param() || right.has_non_region_param() {
+            return Ok(None);
+        }
+        let Some(eq_method) = self
+            .tcx
+            .associated_items(eq_trait)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "eq")
+        else {
+            return Ok(None);
+        };
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let site = self.tcx.mk_args(&[left.into(), right.into()]);
+        let Some(instance) = ty::Instance::try_resolve(self.tcx, env, eq_method.def_id, site)
+            .ok()
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        let target = instance.def_id();
+        if target == eq_method.def_id || !target.is_local() {
+            return Ok(None);
+        }
+        let key = self.call_key(target, instance.args)?;
+        let Some(function) = self.program.functions.get(&key) else {
+            if !key.is_original() && self.program.functions.contains_key(&Key::original(target)) {
+                self.request = Some(key);
+            }
+            return Err("eq user item body".into());
+        };
+        if !function.effects.mutable.is_empty()
+            || !function.effects.needs.is_empty()
+            || !function.effects.fails.is_empty()
+            || function.error.is_some()
+        {
+            return Ok(None);
+        }
+        let sig = normalized_signature(self.tcx, key)?;
+        if sig.inputs().len() != 2
+            || sig.inputs()[0].peel_refs() != left
+            || sig.inputs()[1].peel_refs() != right
+            || !sig.output().is_bool()
+        {
+            return Ok(None);
+        }
+        self.calls.push(Call {
+            target: key,
+            handles_error: false,
+            origins: vec![None; 2],
+        });
+        Ok(Some(function.name.clone()))
     }
 
     // Build the mutable state for a generic IntoIterator input when the
