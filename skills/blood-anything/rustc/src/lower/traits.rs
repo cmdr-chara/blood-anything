@@ -4331,9 +4331,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice());
         let deref_view = tcx.lang_items().deref_trait() == Some(owner)
             && method_name == "deref";
+        // AsRef's elided output lifetime is the receiver lifetime. The
+        // witness row must carry that borrow because the trait parameter can
+        // instantiate to a view; otherwise correct implementations look like
+        // escaping views. This is a conservative provenance refinement even
+        // for implementations backed by longer-lived storage.
+        let as_ref_view = tcx.is_diagnostic_item(rustc_span::sym::AsRef, owner)
+            && method_name == "as_ref";
         let view_row = if slice_loan {
             " from { arg0 }"
-        } else if shared_slice_output || deref_view {
+        } else if shared_slice_output || deref_view || as_ref_view {
             let [input] = declared.inputs() else {
                 return Err("ambiguous trait view provenance".into());
             };
@@ -4342,10 +4349,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             // Reinterpreting a slice of T as bytes needs a representation
             // guarantee which an unconstrained Blood witness cannot provide.
-            if !matches!(*declared.output().kind(), ty::Ref(out, target, hir::Mutability::Not)
-                if region == out && (deref_view || target == source
-                    || method_has_receiver && source == tcx.types.self_param
-                        && matches!(args, [receiver] if self.shared_field_view(method, receiver, target)))) {
+            if !as_ref_view
+                && !matches!(*declared.output().kind(), ty::Ref(out, target, hir::Mutability::Not)
+                    if region == out && (deref_view || target == source
+                        || method_has_receiver && source == tcx.types.self_param
+                            && matches!(args, [receiver] if self.shared_field_view(method, receiver, target)))) {
                 return Err("unproven trait slice conversion".into());
             }
             " from { arg0 }"
