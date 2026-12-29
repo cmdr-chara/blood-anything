@@ -1279,7 +1279,7 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // Declare the into_iter witness operation so the trait carries the
     // method and instantiation registers the concrete demand.
-    fn register_into_iter_witness_operation(&mut self) -> Option<(rustc_span::def_id::DefId, String)> {
+    pub(super) fn register_into_iter_witness_operation(&mut self) -> Option<(rustc_span::def_id::DefId, String)> {
         let owner = self.tcx.get_diagnostic_item(rustc_span::sym::IntoIterator)?;
         if let Some(into_iter_method) = self
             .tcx
@@ -2566,12 +2566,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 match self.opaque_eq_machine(receiver, &args[0], method) {
                     Ok(Some(code)) => return Some(Ok(code)),
                     Ok(None) => {}
-                    Err(error) => {
-                        if std::env::var("BA_EQ_DEBUG").is_ok() {
-                            eprintln!("eq machine error: {error}");
-                        }
-                        return Some(Err(format!("eq opaque: {error}")));
-                    }
+                    Err(error) => return Some(Err(format!("eq opaque: {error}")))
                 }
             }
             if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)

@@ -1666,6 +1666,18 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         self.record_nested_projection(element, owner);
                     }
                     let ty = self.check.expr_ty(receiver);
+                    // Iterator::eq/eq_by consume the other iterator through
+                    // IntoIterator inside the standard default body. That use
+                    // is invisible in method syntax: the argument is a plain
+                    // value. Record it exactly like an explicit conversion.
+                    if Some(tr) == self.tcx.lang_items().iterator_trait()
+                        && matches!(self.tcx.item_name(method).as_str(), "eq" | "eq_by" | "ne")
+                        && let [other] = args
+                        && let ty::Param(param) = self.check.expr_ty(other).peel_refs().kind()
+                        && let Some(into_iterator) = self.tcx.get_diagnostic_item(rustc_span::sym::IntoIterator)
+                    {
+                        self.uses.insert((into_iterator, param.index));
+                    }
                     // Only propagate a method argument that can be recovered
                     // from the trait bound itself: P: Pick<S::Item>, pick::<S>.
                     if tr.is_local()
@@ -11536,9 +11548,6 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 }
                 writes.push((*key, owner.unwrap(), bound));
             } else {
-                if std::env::var("BA_EQ_DEBUG").is_ok() {
-                    eprintln!("unwritable: key {:?} owner {:?} bound {:?} writable {} heads {:?}", key.id, owner, bound, writable, program.functions[key].generics);
-                }
                 unwritable.insert(*key);
             }
         }
@@ -11562,9 +11571,6 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 .iter()
                 .any(|(k, o, other)| k == key && o == owner && clashes(other))
         {
-            if std::env::var("BA_EQ_DEBUG").is_ok() {
-                eprintln!("unwritable-clash: key {:?} owner {:?} bound {:?}", key.id, owner, bound);
-            }
             unwritable.insert(*key);
         }
     }
