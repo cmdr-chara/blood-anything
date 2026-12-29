@@ -7623,17 +7623,28 @@ let {pair} = {value}[{at}].clone()
             _ => head,
         };
         let mut root = place;
-        while let E::Field(base, _) = root.kind {
-            let ty = self.check.expr_ty(base).peel_refs();
-            let def = ty.ty_adt_def()?;
-            if self.check.expr_ty_adjusted(base).peel_refs() != ty
-                || !def.is_struct()
-                || !def.did().is_local()
-                || def.has_dtor(self.tcx)
-            {
-                return None;
+        loop {
+            match root.kind {
+                E::Unary(UnOp::Deref, inner)
+                    if self.check.expr_ty(inner).is_ref()
+                        && self.check.expr_adjustments(inner).is_empty() =>
+                {
+                    root = inner;
+                }
+                E::Field(base, _) => {
+                    let ty = self.check.expr_ty(base).peel_refs();
+                    let def = ty.ty_adt_def()?;
+                    if self.check.expr_ty_adjusted(base).peel_refs() != ty
+                        || !def.is_struct()
+                        || !def.did().is_local()
+                        || def.has_dtor(self.tcx)
+                    {
+                        return None;
+                    }
+                    root = base;
+                }
+                _ => break,
             }
-            root = base;
         }
         let E::Path(ref head_path) = root.kind else {
             return None;

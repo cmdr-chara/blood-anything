@@ -415,6 +415,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
+            effect_machine: self.effect_machine,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: true,

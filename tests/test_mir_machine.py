@@ -166,6 +166,43 @@ test "shift overflow is checked before narrowing" {
 
 
 class MirMachine(unittest.TestCase):
+    def test_mutable_specialization_keeps_concrete_dispatch(self):
+        # Rust distinguishes usize from the unsigned integer of the same
+        # width even when both lower to the same Blood type.
+        source = r"""
+#[cfg(target_pointer_width = "64")] type Word = u64;
+#[cfg(target_pointer_width = "32")] type Word = u32;
+#[cfg(target_pointer_width = "16")] type Word = u16;
+pub trait Step { fn amount(&self) -> u32; }
+unsafe extern "C" { fn external_amount() -> u32; }
+impl Step for Word { fn amount(&self) -> u32 { 1 } }
+impl Step for usize { fn amount(&self) -> u32 { unsafe { external_amount() } } }
+
+pub struct Counter<T> { pub tag: T, pub pos: u32 }
+impl<T: Step> Counter<T> {
+    pub fn advance(&mut self) { self.pos += self.tag.amount(); }
+}
+pub fn local_step(c: &mut Counter<Word>) { c.advance(); }
+pub fn external_step(c: &mut Counter<usize>) { c.advance(); }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rust = root / "input.rs"
+            rust.write_text(source)
+            port = root / "port"
+            subprocess.run(
+                ["python3", "skills/blood-anything/scripts/ba.py", "translate",
+                 "--rustc", rust, port],
+                cwd=ROOT, check=True, capture_output=True, timeout=600,
+            )
+            blood = (port / "port.blood").read_text()
+            self.assertIn("pub fn local_step(", blood)
+            self.assertIn("// TODO external_step ", blood)
+            subprocess.run(
+                ["blood", "--db", root / "check-db", "check", "--all-errors"],
+                cwd=port, check=True, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
+            )
+
     def test_mir_machine(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)

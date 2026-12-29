@@ -325,7 +325,7 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 81.90% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,211 bodies (18.10%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 81.92% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,210 bodies (18.08%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
 All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,603 native Blood tests with Clang 19. Separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
@@ -339,11 +339,13 @@ All ten packages passed `blood check`. The checker ignores TODO comments. The ma
 | regex | 311 | 228 | 83 | 73.31% | 73 |
 | log | 81 | 81 | 0 | 100% | 26 |
 | json | 1,009 | 931 | 78 | 92.27% | 621 |
-| image | 1,441 | 922 | 519 | 63.98% | 229 |
+| image | 1,441 | 923 | 518 | 64.05% | 229 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **5,481** | **1,211** | **81.90%** | **2,603** |
+| **Total** | **6,692** | **5,482** | **1,210** | **81.92%** | **2,603** |
 
-Compared with `d4dca919`, the driver translates 16 more bodies and retains all previous function signatures, bodies and 1,141 implementation blocks. Sequential translation took 16.97 seconds. Rust oracle generation and native testing took 18.57 seconds. The [AVL tests](../tests/test_recursive_branch_argument.py) check that `take_min` and `merge` restore borrowed branches. The [const trait tests](../tests/test_const_generic_trait_hmac.py) call four generic HMAC methods with a test hasher and reject ambiguous implementations.
+The [pixel write tests](../tests/test_image_put_pixel.py) compare two writes on each of the 12 `DynamicImage` variants against Rust, first through a generic `GenericImage` bound and then directly. They also check two concrete buffers and an out-of-bounds write. Compared with `992d3731`, the driver adds one source body, 42 specializations and one implementation. It preserves all previous signatures, bodies and 1,141 implementation blocks. Sequential translation took 34.12 seconds. Rust oracle generation and native testing took 43.22 seconds.
+
+Compared with `d4dca919`, the driver translates 17 more bodies. The [AVL tests](../tests/test_recursive_branch_argument.py) check that `take_min` and `merge` restore borrowed branches. The [const trait tests](../tests/test_const_generic_trait_hmac.py) call four generic HMAC methods with a test hasher and reject ambiguous implementations.
 
 The [image view tests](../tests/test_image_shared_result.py) compare `try_view` on a copyable image. The [drawing tests](../tests/test_imageproc_unit_result.py) exercise `draw_cross` and check five expected traps, including four dimension mismatches in the underlying copy operation. Handwritten implementations of the generated imageproc `GenericImageView` trait now supply `pixel_CHANNEL_COUNT`.
 
@@ -629,7 +631,7 @@ At [libm 8f7436d](https://github.com/rust-lang/libm/tree/8f7436d260f000f05404254
 
 The 642 native `libm` tests run 41,795 assertions. They call generic `fma_round` directly on 72 inputs across both float widths and all four `Round` arguments, comparing result bits and status with the original Rust body. This revision ignores the rounding argument. The formatter tests compare 255 strings with Rust, including direct calls to `fmt_any_hex`, `LowerHex`, `Display` and `Debug` for scalars and pairs. They cover signed zeros, subnormals, infinities and both NaN signs.
 
-The ten reports list 1,220 local instances under `instances`. The driver emitted 877 of them, including five private array variants, and recorded a TODO for 343. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
+The ten reports list 1,262 local instances under `instances`. The driver emitted 919 of them, including five private array variants, and recorded a TODO for 343. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
