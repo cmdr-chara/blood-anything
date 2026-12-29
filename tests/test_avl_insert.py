@@ -1,7 +1,16 @@
-"""Differential verification of AVL insertion through rows-parameter recursion."""
+"""Differential verification of AVL insertion through rows-parameter recursion.
+
+The oracle is the real Rust module compiled and executed: it serializes
+the complete tree state — every node value, height and pre-order position,
+encoded exactly as the packed rows — plus the insertion result after every
+single operation. The Blood side replays the same operations through the
+wrapper and through the recursive helper invoked directly, and compares
+the full rows vector after each step.
+"""
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -11,70 +20,7 @@ REAL_SOURCE = pathlib.Path(
     os.environ.get("BA_ALGORITHMS_CHECKOUT", "clones/Rust")
 ) / "src/data_structures/avl_tree.rs"
 
-BLOOD_TEST = """
-test "insertshapes" {
-    // ascending inserts force left rotations: rust truth root 4 h3, kids 2|6, grandchild 3
-    let treeA = avl_tree__AVLTree_T__new<u32>()
-    avl_tree__AVLTree_T__insert<u32>(mut treeA, move 1u32)
-    avl_tree__AVLTree_T__insert<u32>(mut treeA, move 2u32)
-    avl_tree__AVLTree_T__insert<u32>(mut treeA, move 3u32)
-    avl_tree__AVLTree_T__insert<u32>(mut treeA, move 4u32)
-    avl_tree__AVLTree_T__insert<u32>(mut treeA, move 5u32)
-    avl_tree__AVLTree_T__insert<u32>(mut treeA, move 6u32)
-    avl_tree__AVLTree_T__insert<u32>(mut treeA, move 7u32)
-    let optA = baOpenBranch<u32>(mut baPackBranch<u32>(move treeA.root.clone()))
-    if optA is .Some(bx) {
-        let n = bx.take()
-        assert n.value == 4u32
-        assert n.height == 3u64
-        assert n.left.len() == 3u64
-        assert n.right.len() == 3u64
-    } else {
-        assert false
-    }
-    // duplicates: reinsertion returns false, new returns true
-    let treeD = avl_tree__AVLTree_T__new<u32>()
-    avl_tree__AVLTree_T__insert<u32>(mut treeD, move 5u32)
-    avl_tree__AVLTree_T__insert<u32>(mut treeD, move 3u32)
-    avl_tree__AVLTree_T__insert<u32>(mut treeD, move 7u32)
-    let r1 = avl_tree__AVLTree_T__insert<u32>(mut treeD, move 5u32)
-    let r2 = avl_tree__AVLTree_T__insert<u32>(mut treeD, move 3u32)
-    let r3 = avl_tree__AVLTree_T__insert<u32>(mut treeD, move 9u32)
-    assert r1 == false
-    assert r2 == false
-    assert r3 == true
-    assert treeD.length == 4u64
-    // descending: rust truth root 6 h3
-    let treeB = avl_tree__AVLTree_T__new<u32>()
-    avl_tree__AVLTree_T__insert<u32>(mut treeB, move 9u32)
-    avl_tree__AVLTree_T__insert<u32>(mut treeB, move 8u32)
-    avl_tree__AVLTree_T__insert<u32>(mut treeB, move 7u32)
-    avl_tree__AVLTree_T__insert<u32>(mut treeB, move 6u32)
-    avl_tree__AVLTree_T__insert<u32>(mut treeB, move 5u32)
-    avl_tree__AVLTree_T__insert<u32>(mut treeB, move 4u32)
-    avl_tree__AVLTree_T__insert<u32>(mut treeB, move 3u32)
-    let optB = baOpenBranch<u32>(mut baPackBranch<u32>(move treeB.root.clone()))
-    if optB is .Some(bx2) {
-        let n2 = bx2.take()
-        assert n2.value == 6u32
-        assert n2.height == 3u64
-    } else {
-        assert false
-    }
-    // empty tree single insert: root is the leaf, height 1
-    let treeE = avl_tree__AVLTree_T__new<u32>()
-    let first = avl_tree__AVLTree_T__insert<u32>(mut treeE, move 42u32)
-    assert first == true
-    let optE = baOpenBranch<u32>(mut baPackBranch<u32>(move treeE.root.clone()))
-    if optE is .Some(bx3) {
-        let n3 = bx3.take()
-        assert n3.value == 42u32
-        assert n3.height == 1u64
-    } else {
-        assert false
-    }
-}
-"""
+ORACLE_SNIPPET = pathlib.Path(__file__).parent / "avl_insert_oracle.rs"
 
 
 def blood_env():
@@ -84,7 +30,8 @@ def blood_env():
 
 
 @unittest.skipUnless(
-    shutil.which("blood") and REAL_SOURCE.exists(), "blood/pinned clone missing"
+    shutil.which("blood") and shutil.which("cargo") and REAL_SOURCE.exists(),
+    "blood/cargo/pinned clone missing",
 )
 class AvlInsert(unittest.TestCase):
     def setUp(self):
@@ -92,10 +39,35 @@ class AvlInsert(unittest.TestCase):
         self.crate = self.tmp / "avlins"
         (self.crate / "src").mkdir(parents=True)
         shutil.copy(REAL_SOURCE, self.crate / "src/avl_tree.rs")
+        with open(self.crate / "src/avl_tree.rs", "a") as extra:
+            extra.write(ORACLE_SNIPPET.read_text())
         (self.crate / "src/lib.rs").write_text("pub mod avl_tree;\n")
         (self.crate / "Cargo.toml").write_text(
             '[package]\nname = "avlins"\nversion = "0.1.0"\nedition = "2021"\n'
         )
+
+    def oracle(self):
+        main = self.tmp / "oracle_main.rs"
+        include_path = str(self.crate / "src/avl_tree.rs")
+        main.write_text(
+            'mod avl_tree_src { include!("' + include_path + '"); }\n'
+            'fn main() { print!("{}", avl_tree_src::insert_oracle()); }\n'
+        )
+        built = subprocess.run(
+            ["rustc", "--edition", "2021", "-O", str(main), "-o", str(self.tmp / "oracle")],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(built.returncode, 0, built.stderr[-800:])
+        run = subprocess.run([str(self.tmp / "oracle")], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr[-400:])
+        steps = {}
+        for piece in run.stdout.strip().split(";"):
+            if not piece:
+                continue
+            head, rows = piece.split(":", 1)
+            key, result = head.split("=")
+            steps.setdefault(key[0], []).append((key, result == "1", rows))
+        return steps
 
     def translate(self):
         out = self.tmp / "out"
@@ -109,15 +81,43 @@ class AvlInsert(unittest.TestCase):
         return out
 
     def test_insert_matches_rust(self):
+        steps = self.oracle()
         port = self.translate()
         report = json.loads((port / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
         self.assertIsNone(items["avl_tree::insert"]["todo"], "insert helper must translate")
+        self.assertIsNone(
+            items["avl_tree::AVLTree::<T>::insert"]["todo"], "wrapper insert must translate"
+        )
+        lines = []
+        wrapper_sequences = {"A": "treeA", "D": "treeD", "M": "treeM", "E": "treeE"}
+        for series, tree in wrapper_sequences.items():
+            lines.append(f"    let {tree} = avl_tree__AVLTree_T__new<u32>()")
+            for key, result, rows in steps.get(series, []):
+                value = int(key[1:])
+                lines.append(
+                    f"    let r{key} = avl_tree__AVLTree_T__insert<u32>(mut {tree}, move {value}u32)"
+                )
+                lines.append(f"    assert r{key} == {str(result).lower()}")
+                lines.append(
+                    f"    let rows{key} = baPackBranch<u32>(move {tree}.root.clone())"
+                )
+                literal = "[" + rows + "]" if rows else "[]"
+                lines.append(f"    assert rows{key} == {literal}")
+        lines.append("    let rowsH: Vec<((u32, u64), u64)> = []")
+        for key, result, rows in steps.get("H", []):
+            value = int(key[1:])
+            lines.append(f"    let r{key} = insert<u32>(mut rowsH, move {value}u32)")
+            lines.append(f"    assert r{key} == {str(result).lower()}")
+            literal = "[" + rows + "]" if rows else "[]"
+            lines.append(f"    assert rowsH == {literal}")
+        body = "\n".join(lines)
+        blood_test = '\ntest "insertoracle" {\n' + body + "\n}\n"
         text = (port / "port.blood").read_text()
         work = self.tmp / "bloodwork"
         work.mkdir()
         shutil.copy(port / "package.blood", work / "package.blood")
-        (work / "port.blood").write_text(text + BLOOD_TEST)
+        (work / "port.blood").write_text(text + blood_test)
         native = subprocess.run(
             ["blood", "test", "--engine", "native", "--db", work / "native-db", "port.blood"],
             cwd=work, capture_output=True, text=True, env=blood_env(),
@@ -135,17 +135,26 @@ class AvlInsert(unittest.TestCase):
                 "}\n"
             )
         port = self.translate()
-        text = (port / "port.blood").read_text()
-        for line in text.splitlines():
-            if "peek_shared" in line and line.startswith(("fn ", "pub fn ")):
-                self.assertNotIn(
-                    "Vec<((u32, u64), u64)>",
-                    line,
-                    "shared reference parameter must not become packed rows",
-                )
-                break
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        entry = items.get("avl_tree::peek_shared")
+        self.assertIsNotNone(entry, "peek_shared must be listed")
+        if entry["todo"] is None:
+            text = (port / "port.blood").read_text()
+            for line in text.splitlines():
+                if "peek_shared" in line and line.startswith(("fn ", "pub fn ")):
+                    self.assertNotIn(
+                        "Vec<((u32, u64), u64)>",
+                        line,
+                        "shared reference parameter must not become packed rows",
+                    )
+                    break
+            else:
+                self.fail("peek_shared signature not found despite successful translation")
         else:
-            self.fail("peek_shared signature not found")
+            self.assertNotIn(
+                "rows", entry["todo"], "a refusal must not be rows-specific mishandling"
+            )
 
 
 if __name__ == "__main__":

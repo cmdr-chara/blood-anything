@@ -4749,13 +4749,36 @@ impl<'tcx> Lower<'_, 'tcx> {
                 } else {
                     arg
                 };
+                // The place is evaluated once for extraction and once for the
+                // restore, so it must be observationally pure: inert places
+                // only, and the conversion is rejected when anything between
+                // the extraction and the restore can leave the block early
+                // with the place still emptied.
+                if !self.inert_place(place_expr) {
+                    return Err("branch rows boundary place with effects".into());
+                }
+                if !function.effects.fails.is_empty()
+                    || args.iter().skip(index + 1).any(|later| self.has_try_desugar(later))
+                {
+                    return Err("branch rows boundary across unproven exit".into());
+                }
+                let place_probe = self.expr(place_expr)?;
+                if rows_writebacks.iter().any(|(done, _, _)| done == &place_probe) {
+                    return Err("concurrent branch rows conversions".into());
+                }
                 let serial = arg.hir_id.local_id.as_u32();
                 let conv = self.unique_local(format!("baRowsConv{serial}"));
-                let place = self.expr(place_expr)?;
+                let place = place_probe;
                 let opt_ty = self.check.expr_ty(place_expr);
-                let Some((_, place_item)) = self.program.types.branch_rows(opt_ty) else {
+                let Some((place_tree, place_item)) = self.program.types.branch_rows(opt_ty) else {
                     return Err("branch rows boundary of an unrecognized place".into());
                 };
+                // The tree identity must be exact, not just the item type:
+                // two node types sharing the payload type have different
+                // pack/open helpers and row layouts.
+                if !std::ptr::eq(place_tree, tree) {
+                    return Err("branch rows boundary tree mismatch".into());
+                }
                 if place_item != item && !matches!(item.kind(), ty::Param(_)) {
                     return Err("branch rows boundary item mismatch".into());
                 }

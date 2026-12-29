@@ -477,6 +477,26 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Only a Box update or a shared snapshot consumed by a direct call
     // can pass through the private representation. A mutable projection
     // into a temporary would discard the caller's write.
+    // A `?` inside an argument evaluation leaves the enclosing block early.
+    // The boundary conversion cannot span such an exit because the place
+    // would stay emptied while the caller still observes it.
+    pub(super) fn has_try_desugar(&self, expr: &Expr<'tcx>) -> bool {
+        struct TryScan {
+            found: bool,
+        }
+        impl<'v> intravisit::Visitor<'v> for TryScan {
+            fn visit_expr(&mut self, expr: &'v Expr<'v>) {
+                if let E::Match(_, _, hir::MatchSource::TryDesugar(_)) = expr.kind {
+                    self.found = true;
+                }
+                intravisit::walk_expr(self, expr);
+            }
+        }
+        let mut scan = TryScan { found: false };
+        intravisit::walk_expr(&mut scan, expr);
+        scan.found
+    }
+
     // The place behind a mutable branch borrow already stores packed rows
     // when its final projection is a binary edge field: node children are
     // rows in the struct representation, while wrapper roots and plain

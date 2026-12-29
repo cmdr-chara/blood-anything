@@ -145,6 +145,13 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
                     !matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_)))
                 }) && self.inert_place(inner)
             }
+            E::Field(base, _) => {
+                // A field projection is pure data movement when reaching the
+                // base does not go through an overloaded deref.
+                self.check.expr_adjustments(expr).iter().all(|adj| {
+                    !matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_)))
+                }) && self.inert_place(base)
+            }
             E::DropTemps(inner) | E::Use(inner, _) => self.inert_place(inner),
             _ => false,
         }
@@ -300,7 +307,37 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let E::Block(else_block, _) = otherwise.kind else {
             return None;
         };
-        Some(self.branch_rows_if_let_emission(e, binding.init, key, tree, item, then_block, else_block))
+        // The scrutinee place must genuinely store rows: a rows parameter or
+        // a binary edge projection. Materialized option locals or shared
+        // borrows of the same type keep their own representation.
+        let scrutinee_place = if let E::MethodCall(_, receiver, [], _) = binding.init.kind {
+            receiver
+        } else {
+            binding.init
+        };
+        if !self.rows_assign_place(scrutinee_place) {
+            return None;
+        }
+        // An owned `tree.take()` scrutinee empties the place up front: the
+        // extraction is the same atomic replace, but the node is consumed by
+        // the arms and no automatic writeback happens. The arms restore the
+        // place through their own assignments, exactly as in Rust.
+        if let E::MethodCall(_, receiver, [], _) = binding.init.kind
+            && let Some(method) = self.check.type_dependent_def_id(binding.init.hir_id)
+            && self.tcx.item_name(method) == rustc_span::Symbol::intern("take")
+            && self.inert_place(receiver)
+        {
+            return Some(self.branch_rows_if_let_emission(
+                e, receiver, key, tree, item, then_block, else_block, false,
+            ));
+        }
+        // The plain form only applies when the scrutinee genuinely is the
+        // rows place itself. A call result of the same option type is a
+        // materialized value and must not be extracted as rows.
+        if !matches!(binding.init.kind, E::Path(_) | E::Unary(UnOp::Deref, _) | E::Field(..)) {
+            return None;
+        }
+        Some(self.branch_rows_if_let_emission(e, binding.init, key, tree, item, then_block, else_block, true))
     }
 
     fn branch_rows_if_let_emission(
@@ -312,6 +349,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         item: Ty<'tcx>,
         then_block: &'tcx hir::Block<'tcx>,
         else_block: &'tcx hir::Block<'tcx>,
+        writeback: bool,
     ) -> Code {
         let serial = e.hir_id.local_id.as_u32();
         let place = if self.inert_place(init) {
@@ -333,25 +371,76 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         };
         let boxed_text = self.ty(boxed_ty)?;
         self.erased_boxes.insert(key);
+        // In the writeback form the rows place stays empty until the
+        // restoration at the end of the arm. An early exit inside the arm
+        // would skip it while the caller still observes the place through
+        // the mutable parameter writeback, so the shape is rejected. The
+        // owned take form has no restoration obligation: the place is
+        // emptied exactly as in Rust and the arms manage it explicitly.
+        if writeback {
+            let (_, closure_escape, early_exit) = self.scan_local_block(key, then_block);
+            if early_exit || closure_escape {
+                return Err("branch rows extraction with unproven exit".into());
+            }
+        }
         let mut some_lines = vec![
             format!("let {node_name} = baBoxed.take()"),
         ];
         some_lines.extend(self.statement_lines(then_block).map_err(|cause| {
             format!("then statements: {cause}")
         })?);
-        some_lines.push(format!(
-            "{place} = {pack}<{item_text}>(move Option<{boxed_text}>.Some(std.Box.new({node_name})))"
-        ));
-        if let Some(tail) = then_block.expr {
-            some_lines.push(self.expr(tail).map_err(|cause| {
+        // The arm value is captured before the restoration: the writeback
+        // consumes the node, so a tail that still uses it is rejected rather
+        // than lowered into a use-after-move.
+        let then_tail = if let Some(tail) = then_block.expr {
+            if writeback {
+                let mut scan = UseScan {
+                    check: self.check.raw,
+                    key,
+                    uses: 0,
+                    closure_escape: false,
+                    early_exit: false,
+                    depth: 0,
+                };
+                intravisit::walk_expr(&mut scan, tail);
+                if scan.uses > 0 {
+                    return Err("branch rows tail uses the consumed node".into());
+                }
+            }
+            Some(self.expr(tail).map_err(|cause| {
                 format!("then tail: {cause}")
-            })?);
+            })?)
+        } else {
+            None
+        };
+        if writeback {
+            let result = self.unique_local(format!("baArmResult{serial}"));
+            let has_tail = then_tail.is_some();
+            if let Some(tail_text) = then_tail {
+                some_lines.push(format!("let {result} = {tail_text}"));
+            }
+            some_lines.push(format!(
+                "{place} = {pack}<{item_text}>(move Option<{boxed_text}>.Some(std.Box.new({node_name})))"
+            ));
+            if has_tail {
+                some_lines.push(result);
+            } else {
+                some_lines.push("()".into());
+            }
+        } else if let Some(tail_text) = then_tail {
+            some_lines.push(tail_text);
         } else {
             some_lines.push("()".into());
         }
         let mut none_lines = self.statement_lines(else_block).map_err(|cause| {
             format!("else statements: {cause}")
         })?;
+        if writeback {
+            let (_, closure_escape, early_exit) = self.scan_local_block(key, else_block);
+            if early_exit || closure_escape {
+                return Err("branch rows extraction with unproven exit".into());
+            }
+        }
         if let Some(tail) = else_block.expr {
             none_lines.push(self.expr(tail)?);
         } else {
