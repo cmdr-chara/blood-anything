@@ -13172,8 +13172,9 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // Materialize the rows representation of an Option branch for `take`.
     // A branch field behind a real Box cannot be mutated through the box in
-    // Blood: move the payload out, replace the rows in that local, restore the
-    // box, then open the extracted rows. Ordinary places replace their rows
+    // Blood: move the payload out, move the rows out of that owned local and
+    // restore the empty branch, restore the box, then open the extracted rows.
+    // Ordinary places replace their rows
     // directly. In both shapes the container is restored before the opening
     // helper can run.
     fn rows_take_emission(&mut self, e: &'tcx Expr<'tcx>, receiver: &'tcx Expr<'tcx>) -> Option<Code> {
@@ -13187,11 +13188,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let rows = self.unique_local(format!("baTakeRows{}", e.hir_id.local_id.as_u32()));
         let open = tree.open.clone();
-        if matches!(item.kind(), ty::Param(_)) {
-            let storage = self.tcx.mk_args(&[item.into()]);
-            self.method_witnesses
-                .push((rustc_span::Symbol::intern("std.Storable"), storage));
-        }
         if let E::Field(base, field) = receiver.kind {
             let base_ty = self.check.expr_ty(base).peel_refs();
             let erased = matches!(base.kind, E::Path(ref path)
@@ -13211,11 +13207,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let boxed = self.unique_local(format!("baBoxTakeRows{}", e.hir_id.local_id.as_u32()));
                 return Some(Ok(block(&[
                     format!("let {boxed} = {base_text}.take()"),
-                    format!("let {rows} = std.mem.replace(mut {boxed}.{}, [])", ident(field)),
+                    format!("let {rows} = {boxed}.{}", ident(field)),
+                    format!("{boxed}.{} = []", ident(field)),
                     format!("{base_text}.set(move {boxed})"),
                     format!("{open}<{item_text}>(mut {rows})"),
                 ])));
             }
+        }
+        if matches!(item.kind(), ty::Param(_)) {
+            let storage = self.tcx.mk_args(&[item.into()]);
+            self.method_witnesses
+                .push((rustc_span::Symbol::intern("std.Storable"), storage));
         }
         let previous = std::mem::replace(&mut self.suppress_branch_open, true);
         let place = self.expr(receiver);
