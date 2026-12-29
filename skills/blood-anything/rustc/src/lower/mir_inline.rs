@@ -200,6 +200,10 @@ struct MirInline<'a, 'b, 'tcx> {
     // closure trait call. It has no Blood place, so track the borrowed closure local.
     closure_refs: std::cell::RefCell<HashMap<mir::Local, mir::Local>>,
     machine: bool,
+    // Machine locals of parametric type have no zero value in Blood.
+    // They are declared as Option slots initialized to None; writes wrap
+    // and reads unwrap. Valid MIR never reads before initialization.
+    option_wrapped: std::cell::RefCell<std::collections::HashSet<mir::Local>>,
     has_bounds_check: bool,
     // Follow only a statically determined path to an infallible tail write.
     fmt_tail: bool,
@@ -258,6 +262,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             enum_constraints: Vec::new(),
             fmt_tail: false,
             mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
         }
     }
 
@@ -1532,7 +1537,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 shape,
             }
         } else {
-            env.get(&place.local)
+            let mut base = env
+                .get(&place.local)
                 .cloned()
                 .ok_or_else(|| {
                     format!(
@@ -1540,7 +1546,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         place.local.as_usize(),
                         self.body.local_decls[place.local].ty
                     )
-                })?
+                })?;
+            if place.projection.is_empty() && matches!(base.shape, MirShape::Plain) {
+                base.text = self.wrap_option_read(place.local, &base.text);
+            }
+            base
         };
         for elem in place.projection {
             value = self.project(value, elem, env)?;
@@ -3927,6 +3937,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             enum_constraints: Vec::new(),
             fmt_tail: false,
             mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
         };
         let env = HashMap::from([(mir::Local::from_usize(2), scalar)]);
         let test = nested.eval_block(mir::BasicBlock::ZERO, env, &mut 64, &mut HashSet::new())?;
@@ -4780,6 +4791,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                         enum_constraints: Vec::new(),
                         fmt_tail: nested_fmt_tail,
                         mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
                     };
                     let mut nested_env = HashMap::new();
                     for (index, input) in inputs.into_iter().enumerate() {
@@ -5270,6 +5282,26 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         Ok((self.machine_place_target(place, env)?, MirShape::MutablePlace))
     }
 
+    // A write to an Option-wrapped parametric local stores the payload.
+    fn wrap_option_write(&self, local: mir::Local, text: &str) -> String {
+        if self.option_wrapped.borrow().contains(&local) {
+            format!("Option.Some({text})")
+        } else {
+            text.to_string()
+        }
+    }
+
+    // A read of an Option-wrapped parametric local unwraps the payload.
+    // Valid MIR never reads the local before its first write, so the empty
+    // case is unreachable; the diverging arm never executes.
+    fn wrap_option_read(&self, local: mir::Local, text: &str) -> String {
+        if self.option_wrapped.borrow().contains(&local) {
+            format!("(match {text} {{ Option.Some(baOvw) => baOvw, Option.None => assert false }})")
+        } else {
+            text.to_string()
+        }
+    }
+
     fn machine_place_target(
         &mut self,
         place: mir::Place<'tcx>,
@@ -5526,13 +5558,21 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             {
                 continue;
             }
-            let Ok(zero) = self.machine_zero(ty) else {
-                continue;
-            };
-            let Ok(rendered) = self.machine_local_type(ty) else {
-                continue;
+            let zero_result = self.machine_zero(ty);
+            let rendered_result = self.machine_local_type(ty);
+            let (zero, rendered, wrapped) = match (&zero_result, &rendered_result) {
+                (Ok(zero), Ok(rendered)) => (zero.clone(), rendered.clone(), false),
+                (Err(_), Ok(rendered))
+                    if ty.has_non_region_param() && self.machine_erased_copy(ty, 0) =>
+                {
+                    ("Option.None".to_string(), format!("Option<{rendered}>"), true)
+                }
+                _ => continue,
             };
             let name = format!("baMa{}x{}", self.depth, local.as_usize());
+            if wrapped {
+                self.option_wrapped.borrow_mut().insert(local);
+            }
             // Blood requires an owned initial value when a machine result
             // containing a slice is reassigned inside the dispatch loop.
             let zero = if let ty::Adt(def, args) = ty.peel_refs().kind()
@@ -6355,7 +6395,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 return Err("machine undeclared local write".into());
                             };
                             let slot = slot_value.text.clone();
-                            lines.push(format!("{slot} = {}", value.text));
+                            let stored = self.wrap_option_write(dest.local, &value.text);
+                            lines.push(format!("{slot} = {stored}"));
                         } else {
                             let target = self.machine_place_target(*dest, &env)?;
                             lines.push(format!("{target} = {}", value.text));
@@ -6607,7 +6648,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 let target_text = self.machine_place_target(*destination, &env)?;
                                 lines.push(format!("{target_text} = {}", value.text));
                             } else if let Some(slot) = env.get(&destination.local) {
-                                lines.push(format!("{} = {}", slot.text, value.text));
+                                let stored = self.wrap_option_write(destination.local, &value.text);
+                                lines.push(format!("{} = {stored}", slot.text));
                             } else {
                                 if self.assignments(destination.local) != 1 {
                                     return Err("machine reassigned callable result".into());
@@ -7005,7 +7047,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             }
                         }
                         let slot = env[&destination.local].text.clone();
-                        lines.push(format!("{slot} = {}", value.text));
+                        let stored = self.wrap_option_write(destination.local, &value.text);
+                        lines.push(format!("{slot} = {stored}"));
                     } else {
                         if self.assignments(destination.local) != 1 {
                             return Err("machine reassigned opaque call result".into());
@@ -7317,6 +7360,7 @@ else "
             enum_constraints: Vec::new(),
             fmt_tail: false,
             mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
         };
         for (local, target) in nested_mutable_inputs {
             nested.aliases.borrow_mut().insert(local, target);
@@ -8884,6 +8928,7 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             enum_constraints: Vec::new(),
             fmt_tail: false,
             mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
         };
         let mut nested_env = HashMap::new();
         for (index, input) in inputs.iter().enumerate() {
@@ -8914,6 +8959,7 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             enum_constraints: Vec::new(),
             fmt_tail: false,
             mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
         };
         nested.machine = true;
         // A mutable receiver is not a value in the erased representation.
@@ -9089,6 +9135,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             enum_constraints: Vec::new(),
             fmt_tail: false,
             mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
         };
         let input = mir::Local::from_usize(1);
         let mutable_ref = |ty: Ty<'tcx>| matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut));
@@ -9256,6 +9303,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 enum_constraints: Vec::new(),
                 fmt_tail: false,
                 mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
             };
             (1..=body.arg_count)
                 .map(|index| {
@@ -9290,6 +9338,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 enum_constraints: Vec::new(),
                 fmt_tail: false,
                 mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
             };
             probe.instantiate_ty(body.return_ty())
         };
@@ -9369,6 +9418,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             enum_constraints: Vec::new(),
             fmt_tail: false,
             mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
         };
         machine
             .aliases
@@ -9495,6 +9545,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             enum_constraints: Vec::new(),
             fmt_tail: false,
             mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
         };
         let snapshot = machine.lower.unique_local("baSnapshot".into());
         let ty = machine.lower.ty(transform.borrowed.peel_refs())?;
@@ -9703,6 +9754,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .unwrap_or_default(),
             fmt_tail: false,
             mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
         };
         match shell.eval_write_fmt(id, args, &receiver) {
             Ok(text) => Ok(Some(text)),
@@ -10063,6 +10115,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         enum_constraints: Vec::new(),
                         fmt_tail: false,
                         mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
                     };
                     match machine.eval_machine(inputs) {
                         Ok(text) => {

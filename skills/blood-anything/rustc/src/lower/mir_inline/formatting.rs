@@ -418,6 +418,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             enum_constraints: Vec::new(),
             fmt_tail: true,
             mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
         };
         let receiver_ty = inline.local_ty(mir::Local::from_usize(1));
         let formatter_ty = inline.local_ty(mir::Local::from_usize(2));

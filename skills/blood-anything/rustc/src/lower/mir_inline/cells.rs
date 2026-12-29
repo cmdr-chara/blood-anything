@@ -125,6 +125,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             enum_constraints: Vec::new(),
             fmt_tail: false,
             mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
         };
         let rendered = machine.lower.ty(payload)?;
         let zero = machine.machine_zero(payload)?;
