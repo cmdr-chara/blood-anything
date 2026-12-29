@@ -61,7 +61,7 @@ class BlanketForwardingNativeTest(unittest.TestCase):
         cargo = shutil.which("cargo")
         if cargo is None:
             self.fail("cargo toolchain unavailable")
-        blood = shutil.which("blood")
+        blood = shutil.which("blood") or "/home/ubuntu/.local/ba-tools-023/blood"
         if blood is None:
             self.fail("blood toolchain unavailable")
         toolchain = "nightly-2026-10-01"
