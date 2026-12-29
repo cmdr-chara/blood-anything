@@ -10,10 +10,22 @@ use crate::program::{builtin_reborrow, direct_tail};
 use crate::types::Types;
 use hir::HirId;
 
+mod lookup;
+
+enum Source<'tcx> {
+    Variant {
+        getter: Option<(DefId, &'tcx Expr<'tcx>)>,
+        variant: DefId,
+    },
+    Lookup {
+        function: DefId,
+        error: DefId,
+    },
+}
+
 pub(crate) struct DynamicField<'tcx> {
     input: DefId,
-    getter: Option<(DefId, &'tcx Expr<'tcx>)>,
-    variant: DefId,
+    source: Source<'tcx>,
     method: DefId,
     target: DefId,
     field: DefId,
@@ -146,6 +158,23 @@ impl<'tcx> Proof<'_, 'tcx> {
         Some(method)
     }
 
+    fn downcast(&self, cast: &'tcx Expr<'tcx>, binding: HirId) -> Option<(DefId, Ty<'tcx>)> {
+        let E::MethodCall(_, any, [], _) = cast.kind else {
+            return None;
+        };
+        let tcx = self.types.tcx;
+        let method = self.check.type_dependent_def_id(cast.hir_id)?;
+        if tcx.trait_of_assoc(method).is_some()
+            || tcx.item_name(method).as_str() != "downcast_ref"
+            || !self.check.expr_adjustments(cast).is_empty()
+        {
+            return None;
+        }
+        let accessor = self.virtual_any(any, binding)?;
+        let target = self.check.node_args(cast.hir_id).types().last()?;
+        Some((accessor, target))
+    }
+
     fn project(&self, map: &'tcx Expr<'tcx>, target: Ty<'tcx>, payload: Ty<'tcx>) -> Option<DefId> {
         let tcx = self.types.tcx;
         let check = self.check;
@@ -259,20 +288,10 @@ impl<'tcx> Proof<'_, 'tcx> {
             return None;
         };
         let method = check.type_dependent_def_id(success.hir_id)?;
-        let E::MethodCall(_, any, [], _) = cast.kind else {
-            return None;
-        };
-        let downcast = check.type_dependent_def_id(cast.hir_id)?;
-        if !self.types.is_option_method(method)
-            || tcx.item_name(method).as_str() != "map"
-            || tcx.trait_of_assoc(downcast).is_some()
-            || tcx.item_name(downcast).as_str() != "downcast_ref"
-            || !check.expr_adjustments(cast).is_empty()
-        {
+        if !self.types.is_option_method(method) || tcx.item_name(method).as_str() != "map" {
             return None;
         }
-        let accessor = self.virtual_any(any, binding)?;
-        let target = check.node_args(cast.hir_id).types().last()?;
+        let (accessor, target) = self.downcast(cast, binding)?;
         let ty::Adt(dest, args) = *target.kind() else {
             return None;
         };
@@ -282,8 +301,7 @@ impl<'tcx> Proof<'_, 'tcx> {
         let field = self.project(map, target, payload)?;
         Some(DynamicField {
             input: owner.ty_adt_def()?.did(),
-            getter,
-            variant,
+            source: Source::Variant { getter, variant },
             method: accessor,
             target: dest.did(),
             field,
@@ -299,12 +317,15 @@ impl<'tcx> DynamicField<'tcx> {
         mut body: &'tcx hir::Body<'tcx>,
         output: Ty<'tcx>,
     ) -> Option<Self> {
-        let payload = types.option_payload(output)?;
+        let tcx = types.tcx;
+        let (payload, error) = match result_parts(tcx, output) {
+            Some((payload, error)) => (payload, Some(error)),
+            None => (types.option_payload(output)?, None),
+        };
         if !scalar(payload) && types.rc_target(payload).is_none() || payload.has_non_region_param()
         {
             return None;
         }
-        let tcx = types.tcx;
         let mut seen = HashSet::new();
         let mut forward = None;
         while seen.insert(body.id()) {
@@ -340,18 +361,30 @@ impl<'tcx> DynamicField<'tcx> {
                 if parameter(body, base) != Some(0)
                     || !builtin_reborrow(check.expr_adjustments(base))
                     || !check.expr_adjustments(tail).is_empty()
-                    || others.iter().any(|arg| {
-                        !check.expr_adjustments(arg).is_empty()
-                            || !(parameter(body, arg).is_some_and(|i| i > 0)
-                                || matches!(arg.kind, E::Lit(_)))
-                    })
+                    || track_caller(tcx, target)
                 {
+                    return None;
+                }
+                if let Some(error) = error
+                    && let [map] = others
+                    && matches!(map.kind, E::Closure(_))
+                {
+                    return Proof { types, body, check }
+                        .lookup(owner, payload, error, fun, map, forward);
+                }
+                if others.iter().any(|arg| {
+                    !check.expr_adjustments(arg).is_empty()
+                        || !(parameter(body, arg).is_some_and(|i| i > 0)
+                            || matches!(arg.kind, E::Lit(_)))
+                }) {
                     return None;
                 }
                 forward.get_or_insert((target, base.hir_id));
                 body = tcx.hir_maybe_body_owned_by(target.as_local()?)?;
-            } else {
+            } else if error.is_none() {
                 return Proof { types, body, check }.resolve(owner, payload, forward);
+            } else {
+                return None;
             }
         }
         None
@@ -360,7 +393,21 @@ impl<'tcx> DynamicField<'tcx> {
     pub(super) fn forwards(&self, next: &Self, id: DefId, args: &[&Expr<'_>]) -> bool {
         self.input == next.input
             && self.field == next.field
-            && self.variant == next.variant
+            && self.method == next.method
+            && match (&self.source, &next.source) {
+                (Source::Variant { variant: a, .. }, Source::Variant { variant: b, .. }) => a == b,
+                (
+                    Source::Lookup {
+                        function: a,
+                        error: x,
+                    },
+                    Source::Lookup {
+                        function: b,
+                        error: y,
+                    },
+                ) => a == b && x == y,
+                _ => false,
+            }
             && args
                 .first()
                 .is_some_and(|arg| self.forward == Some((id, arg.hir_id)))
@@ -390,7 +437,19 @@ impl<'tcx> DynamicField<'tcx> {
     }
 
     pub(crate) fn output(&self, types: &Types<'tcx>) -> Code {
-        Ok(format!("Option<{}>", self.result(types)?))
+        let result = self.result(types)?;
+        match self.source {
+            Source::Variant { .. } => Ok(format!("Option<{result}>")),
+            Source::Lookup { error, .. } => {
+                let name = format!("BaDynamicError{}", identity(error));
+                types
+                    .witness_declarations
+                    .borrow_mut()
+                    .entry(name.clone())
+                    .or_insert_with(|| format!("pub linear struct {name} {{ ticket: u64 }}"));
+                Ok(format!("std.Result<{result}, {name}>"))
+            }
+        }
     }
 }
 
@@ -407,7 +466,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         if proof.forward.is_some() {
             return self.expr(body.value);
         }
-        let (get, params, argument, source) = if let Some((method, index)) = proof.getter {
+        let Source::Variant { getter, variant } = proof.source else {
+            return self.dynamic_lookup(proof);
+        };
+        let (get, params, argument, source) = if let Some((method, index)) = getter {
             (
                 format!("Get{}", identity(method)),
                 ", index: u64",
@@ -419,7 +481,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let name = format!(
             "BaDynamic{get}Variant{}Via{}Field{}",
-            identity(proof.variant),
+            identity(variant),
             identity(proof.method),
             identity(proof.field)
         );
@@ -442,7 +504,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // {}. Release the lease before returning or trapping.
     fn {operation}(move object: {lease}) -> {result};
 }}",
-            self.tcx.def_path_str(proof.variant),
+            self.tcx.def_path_str(variant),
             self.tcx.def_path_str(proof.method),
             self.tcx.def_path_str(proof.target),
             self.tcx.def_path_str(proof.field)

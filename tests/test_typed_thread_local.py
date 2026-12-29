@@ -2151,6 +2151,140 @@ pub fn project(token: u64, mode: i32, index: u64) -> u64 {{
         self.run_owner_host(source, "\n".join(bridge), "dynamic_field_host.rs",
                             ["project", "select_atom", "cast_atom", "finish_atom"])
 
+    def test_dynamic_lookup(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{any::Any, cell::RefCell, rc::Rc};
+pub trait Dynamic: Any { fn inspect(&self) -> &dyn Any; }
+pub struct Frame { pub error: Handle, pub object: RefCell<Option<Rc<dyn Dynamic>>> }
+pub struct Target(pub Handle, pub i32);
+pub struct Failure(pub Handle);
+pub type Handle = Rc<RefCell<Vec<u8>>>;
+pub fn find<T: 'static>(f: &Frame) -> Result<Rc<dyn Dynamic>, Failure> {
+    let o = f.object.borrow_mut().take().unwrap();
+    if o.inspect().is::<T>() { Ok(o) } else { Err(Failure(f.error.clone())) }
+}
+pub fn apply<T: 'static, R>(f: &Frame, op: impl FnOnce(&T) -> R) -> Result<R, Failure> {
+    let o = find::<T>(f)?;
+    Ok(op(o.inspect().downcast_ref::<T>().unwrap()))
+}
+pub fn take<T: Copy>(f: &Frame, _v: T) -> Result<Handle, Failure> {
+    apply::<Target, _>(f, |x| x.0.clone())
+}
+pub fn middle(f: &Frame) -> Result<Handle, Failure> { take(f, 42u8) }
+pub fn outer(f: &Frame) -> Result<Handle, Failure> { middle(f) }
+pub fn number(f: &Frame) -> Result<i32, Failure> { apply::<Target, _>(f, |x| x.1) }
+pub fn captured(f: &Frame, h: &Handle) -> Result<Handle, Failure> {
+    apply::<Target, _>(f, |_| h.clone())
+}
+pub fn effect(f: &Frame) -> Result<Handle, Failure> {
+    apply::<Target, _>(f, |x| { x.0.borrow_mut().push(9); x.0.clone() })
+}
+pub fn side<T: 'static, R>(f: &Frame, op: impl FnOnce(&T) -> R) -> Result<R, Failure> {
+    let o = find::<T>(f)?;
+    f.error.borrow_mut().clear();
+    Ok(op(o.inspect().downcast_ref::<T>().unwrap()))
+}
+pub fn side_call(f: &Frame) -> Result<Handle, Failure> { side::<Target, _>(f, |x| x.0.clone()) }
+pub fn skip(f: &Frame) { let _ = middle(f); }
+pub fn other(_f: &Frame, g: &Frame) -> Result<Handle, Failure> { outer(g) }
+pub fn indirect(f: &Frame, op: fn(&Target) -> Handle) -> Result<Handle, Failure> {
+    apply::<Target, _>(f, op)
+}
+pub fn changed<T: 'static, R>(f: &Frame, op: impl FnOnce(&T) -> R) -> Result<R, Failure> {
+    let o = find::<i32>(f)?;
+    Ok(op(o.inspect().downcast_ref::<T>().unwrap()))
+}
+pub fn wrong(f: &Frame) -> Result<Handle, Failure> { changed::<Target, _>(f, |x| x.0.clone()) }
+pub fn hidden<T: 'static, R>(f: &Frame, op: impl FnOnce(&T) -> R) -> Result<R, Failure> {
+    let o = find::<T>(f)?;
+    ({ f.error.borrow_mut().clear(); Ok })(op(o.inspect().downcast_ref::<T>().unwrap()))
+}
+pub fn unsafe_ok(f: &Frame) -> Result<Handle, Failure> { hidden::<Target, _>(f, |x| x.0.clone()) }
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("take", "middle", "outer", "number"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("captured", "effect", "side_call", "skip", "other", "indirect", "wrong", "unsafe_ok"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "take"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        owner, = re.findall(r"pub linear struct (BaDynamicOwner\w+)", code)
+        error, = re.findall(r"pub linear struct (BaDynamicError\w+)", code)
+        frame = re.search(r"fn outer\(f: (\w+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn find_atom(token: u64) -> i32 = "find_atom"
+    fn cast_atom(token: u64) -> i32 = "cast_atom"
+    fn finish_atom(token: u64, scalar: i32) -> i32 = "finish_atom"
+}
+"""]
+        for name, layer in (("take", "TakeLayer"), ("number", "NumberLayer")):
+            service, = functions[name]["needs"]
+            lease = service + "Lease"
+            bridge.append(f"""
+layer {layer}: {service} needs {{ Host }} {{
+    fn lookup(token: u64) -> std.Result<{lease}, {error}> {{
+        let status = Host.find_atom(token)
+        assert status >= 0
+        if status == 0 {{ .Err(move {error} {{ ticket: token }}) }}
+        else {{ .Ok(move {lease} {{ ticket: token }}) }}
+    }}
+    fn downcast(move object: {lease}) -> Option<{lease}> {{
+        let {lease} {{ ticket: token }} = move object
+        let status = Host.cast_atom(token)
+        assert status >= 0
+        if status == 0 {{ .None }} else {{ .Some(move {lease} {{ ticket: token }}) }}
+    }}""")
+            if name == "take":
+                bridge.append(f"""
+    fn retain(move object: {lease}) -> {owner} {{
+        let {lease} {{ ticket: token }} = move object
+        assert Host.finish_atom(token, 0) == 1
+        {owner} {{ ticket: token }}
+    }}
+}}""")
+            else:
+                bridge.append(f"""
+    fn read(move object: {lease}) -> i32 {{
+        let {lease} {{ ticket: token }} = move object
+        let result = Host.finish_atom(token, 1)
+        assert result != 0
+        result
+    }}
+}}""")
+        bridge.append(f"""
+fn ticket(move value: std.Result<{owner}, {error}>, token: u64) -> i32 {{
+    match move value {{
+        .Err(e) => {{ let {error} {{ ticket: id }} = move e; assert id == token; 0 }},
+        .Ok(v) => {{ let {owner} {{ ticket: id }} = move v; assert id == token; 1 }}
+    }}
+}}
+@export("project")
+pub fn project(token: u64, mode: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ TakeLayer, NumberLayer }} {{
+            let frame = {frame} {{ token: token }}
+            if mode == 0 {{ ticket(move take<u8>(frame, move 42u8), token) }}
+            else if mode == 1 {{ ticket(move {instance["name"]}(frame, 42u8), token) }}
+            else if mode == 2 {{ ticket(move middle(frame), token) }}
+            else if mode == 3 {{ ticket(move outer(frame), token) }}
+            else {{
+                match move number(frame) {{
+                    .Ok(v) => v,
+                    .Err(e) => {{ let {error} {{ ticket: id }} = move e; assert id == token; 0 }}
+                }}
+            }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "dynamic_lookup_host.rs",
+                            ["project", "find_atom", "cast_atom", "finish_atom"])
+
     def test_indexed_temporary_conversion(self):
         source = r"""
 #![allow(dead_code)]

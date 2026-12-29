@@ -4989,6 +4989,7 @@ impl<'tcx> Function<'tcx> {
             return Ok(());
         }
         if let Some(field) = &self.dynamic_field {
+            self.error_value = result_parts(tcx, output).is_some();
             self.output = field.output(types)?;
             return Ok(());
         }
