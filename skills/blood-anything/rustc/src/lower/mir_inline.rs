@@ -3175,12 +3175,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         let Some(iterator) = tcx.lang_items().iterator_trait() else {
             return false;
         };
-        let Some(item_assoc) = tcx
-            .associated_items(iterator)
-            .in_definition_order()
-            .find(|item| item.name().as_str() == "Item")
-            .map(|item| item.def_id)
-        else {
+        let Some(item_assoc) = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem) else {
             return false;
         };
         let proj = Ty::new_projection(
@@ -6094,7 +6089,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 let mut cursor = base_value;
                                 for elem in place.projection {
                                     cursor = match (cursor, elem) {
-                                        (Some(value), mir::PlaceElem::Deref) => Some(value),
+                                        // Only the builtin reference deref is
+                                        // transparent: a Deref impl could run
+                                        // arbitrary code, so anything else
+                                        // refuses.
+                                        (Some(value), mir::PlaceElem::Deref)
+                                            if matches!(value.ty.kind(), ty::Ref(..)) =>
+                                        {
+                                            Some(value)
+                                        }
                                         (Some(value), mir::PlaceElem::Field(field, _)) => {
                                             match &value.shape {
                                                 MirShape::Adt { fields, .. } | MirShape::Tuple(fields) => {
@@ -6109,6 +6112,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 let Some(resolved) = cursor else {
                                     return Err("machine callable reborrow".into());
                                 };
+                                // The reborrow must resolve to a value with a
+                                // proven textual origin — the caller's own
+                                // variable. An empty text means the origin was
+                                // synthesized here and the call would read
+                                // nothing.
+                                if resolved.text.is_empty() {
+                                    return Err("machine callable reborrow origin".into());
+                                }
                                 if self.assignments(dest.local) != 1 {
                                     return Err("machine reassigned callable borrow".into());
                                 }
