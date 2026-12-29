@@ -10,13 +10,17 @@ the exact row shape the translator must emit for the serde ValueVisitor
 chain - the wrapper Wit/Tag is only for visitors, never needed here."""
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 ENV = {
-    "PATH": str(Path.home() / ".local/ba-tools") + ":/usr/bin:/bin",
+    **os.environ,
+    "PATH": str(Path.home() / ".local/ba-tools")
+    + ":"
+    + os.environ.get("PATH", "/usr/bin:/bin"),
     "BLOOD_NO_VERDICT_CACHE": "1",
 }
 
