@@ -6,7 +6,7 @@ use crate::types::Types;
 use crate::types::views::{ExportedView, View};
 use hir::def::DefKind;
 use hir::def_id::{CrateNum, DefId, DefIndex, LOCAL_CRATE};
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::{self, TyCtxt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -18,6 +18,9 @@ struct Export {
     name: String,
     into_string: Option<u32>,
     variant_output: Option<String>,
+    // DefIndex in the receiver ADT's crate, including through re-exports.
+    box_field: Option<(u32, String)>,
+    thread_ticket: Option<String>,
     owned: BTreeSet<usize>,
     copies: BTreeSet<u32>,
     ordered: BTreeSet<u32>,
@@ -103,6 +106,33 @@ impl Workspace {
             }
             for (index, export) in api.functions {
                 let key = Key::original(definition(index));
+                let box_dispatch = if let Some((index, input)) = export.box_field {
+                    // A re-export can name a field in a third crate. Recover its
+                    // DefId from the resolved receiver, never the forwarding fn.
+                    let Ok(sig) = crate::program::normalized_signature(tcx, key) else {
+                        continue;
+                    };
+                    let Some(first) = sig.inputs().first() else {
+                        continue;
+                    };
+                    let ty::Ref(_, owner, _) = *first.kind() else {
+                        continue;
+                    };
+                    let Some(adt) = owner.ty_adt_def() else {
+                        continue;
+                    };
+                    let Some(field) = adt.all_fields().find(|f| f.did.index.as_u32() == index) else {
+                        continue;
+                    };
+                    let receiver = crate::lower::BoxReceiver {
+                        field: field.did,
+                        input,
+                    };
+                    types.imported_boxes.insert(key.id, receiver.clone());
+                    Some(crate::lower::BoxDispatch::imported(receiver))
+                } else {
+                    None
+                };
                 types.imported_functions.insert(key.id);
                 if let Some(name) = &export.variant_output {
                     types.imported_variants.insert(key.id, name.clone());
@@ -111,9 +141,12 @@ impl Workspace {
                     key,
                     Function {
                         name: export.name,
+                        erased_borrows: box_dispatch.is_some(),
+                        box_dispatch,
                         variant_output: export.variant_output.as_ref().map(|_| Default::default()),
                         output: export.variant_output.unwrap_or_default(),
                         imported_into_string: export.into_string,
+                        imported_thread_ticket: export.thread_ticket,
                         owned: export.owned,
                         copies: export.copies,
                         ordered: export.ordered,
@@ -176,6 +209,40 @@ impl Workspace {
             } else {
                 continue;
             };
+            let box_field = if let Some(dispatch) = &f.box_dispatch {
+                let receiver = &dispatch.receiver;
+                let input = if receiver.field.is_local() {
+                    if !program
+                        .types
+                        .witness_declarations
+                        .borrow()
+                        .get(&receiver.input)
+                        .is_some_and(|decl| emitted.contains(decl.as_str()))
+                    {
+                        continue;
+                    }
+                    qualify(&receiver.input)
+                } else {
+                    receiver.input.clone()
+                };
+                Some((receiver.field.index.as_u32(), input))
+            } else {
+                None
+            };
+            let thread_ticket = if let Some(load) = &f.thread_load {
+                if !load.projectable()
+                    || !f.params.is_empty()
+                    || tcx.generics_of(key.id).count() != 0
+                    || crate::program::track_caller(tcx, key.id)
+                    || !program.types.witness_declarations.borrow().get(&f.output)
+                        .is_some_and(|decl| emitted.contains(decl.as_str()))
+                {
+                    continue;
+                }
+                Some(qualify(&f.output))
+            } else {
+                None
+            };
             let mut effects = f.effects.clone();
             // An imported service already names its defining crate. Preserve
             // that identity when re-exporting through a chain of callers.
@@ -202,6 +269,8 @@ impl Workspace {
                     name: qualify(&f.name),
                     into_string: into_string_param(tcx, f),
                     variant_output,
+                    box_field,
+                    thread_ticket,
                     generics: f.generics.clone(),
                     owned: f.owned.clone(),
                     copies: f.copies.clone(),
@@ -230,7 +299,8 @@ fn portable<'tcx>(tcx: TyCtxt<'tcx>, f: &Function<'tcx>) -> bool {
         && f.cell_setter.is_none()
         && f.any_type_id.is_none()
         && f.static_object.is_none()
-        && !f.erased_borrows
+        && !f.thread_owner.as_ref().is_some_and(|owner| owner.exchanges())
+        && (!f.erased_borrows || f.box_dispatch.is_some())
         && !f.display_fmt
         && f.fmt_param.is_none()
         && f.callables.is_empty()
@@ -246,7 +316,7 @@ fn portable<'tcx>(tcx: TyCtxt<'tcx>, f: &Function<'tcx>) -> bool {
         && f.params
             .iter()
             .map(|(_, ty)| ty)
-            .chain(f.variant_output.is_none().then_some(&f.output))
+            .chain((f.variant_output.is_none() && f.thread_load.is_none()).then_some(&f.output))
             .all(|ty| {
                 !["Ext_", "BaCow", "BaIo", "BaTuple", "BaOpaque", "BaTrait_"]
                     .iter()

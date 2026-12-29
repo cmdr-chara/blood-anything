@@ -272,6 +272,9 @@ pub struct Operation<'tcx> {
     // the instantiation is concrete enough to render inside the impl.
     pub method_types: Vec<(String, Ty<'tcx>)>,
     pub concrete_witness: bool,
+    // Witness trait override for operations whose correct encoding is not
+    // the trait's default witness family (notably slice-target AsRef).
+    pub witness: Option<String>,
     // Mutable inputs passed as mutable byte slices because their
     // associated Rust type is a fixed MaybeUninit<u8> array.
     pub byte_buffer_args: Vec<(usize, DefId)>,
@@ -763,6 +766,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             method_types: Vec::new(),
             concrete_witness: false,
             nested_witness: None,
+            witness: None,
             byte_buffer_args: Vec::new(),
         });
         Some(trait_name(self.tcx, owner))
@@ -799,6 +803,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             projection: None,
             method_types: Vec::new(),
             concrete_witness: false,
+            witness: None,
             byte_buffer_args: Vec::new(),
         });
         // The default implementation calls clone, including for Fuse.
@@ -1271,6 +1276,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             method_types: Vec::new(),
             concrete_witness: false,
             nested_witness: None,
+            witness: None,
             byte_buffer_args: Vec::new(),
         });
         let owner = trait_name(tcx, owner);
@@ -1580,6 +1586,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             method_types: Vec::new(),
             concrete_witness: false,
             nested_witness: None,
+            witness: None,
             byte_buffer_args: Vec::new(),
         });
     }
@@ -1924,6 +1931,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     method_types: Vec::new(),
                     concrete_witness: false,
                     nested_witness: None,
+                    witness: None,
                     byte_buffer_args: Vec::new(),
                 });
             }
@@ -2038,6 +2046,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         method_types: Vec::new(),
                         concrete_witness: false,
                         nested_witness: None,
+                        witness: None,
                         byte_buffer_args: Vec::new(),
                     });
                     format!("{owner_name}.{}(move {{value}})", method_name.as_str())
@@ -2073,6 +2082,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         method_types: Vec::new(),
                         concrete_witness: false,
                         nested_witness: None,
+                        witness: None,
                         byte_buffer_args: Vec::new(),
                     });
                     format!("{owner_name}.{method_name}(mut {{value}})")
@@ -2110,6 +2120,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         method_types: Vec::new(),
                         concrete_witness: false,
                         nested_witness: None,
+                        witness: None,
                         byte_buffer_args: Vec::new(),
                     });
                     format!("{owner_name}.{method_name}({{value}})")
@@ -3058,59 +3069,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
-    // A shared view may change the receiver type to a slice of its own
-    // associated element. Keep the actual trait dispatch and prove the
-    // provenance at each local implementation, including generic ones.
-    fn shared_field_view(&self, method: DefId, receiver: &Expr<'tcx>, target: Ty<'tcx>) -> bool {
-        let tcx = self.tcx;
-        let ty::Slice(element) = target.kind() else {
-            return false;
-        };
-        let ty::Alias(_, alias) = element.kind() else {
-            return false;
-        };
-        let ty::AliasTyKind::Projection { def_id } = alias.kind else {
-            return false;
-        };
-        let owner = tcx.parent(def_id);
-        let actual = self.check.expr_ty(receiver);
-        let env = ty::TypingEnv::post_analysis(tcx, self.id);
-        if tcx.trait_of_assoc(method) != Some(owner)
-            || tcx.generics_of(method).count() != 1
-            || alias.args.len() != 1
-            || alias.args.type_at(0) != tcx.types.self_param
-        {
-            return false;
-        }
-        // External providers implement the trait operation in Blood. Its
-        // borrowed result must be tied to the receiver and its element type
-        // must be the provider's own associated type.
-        if !owner.is_local() {
-            return matches!(actual.peel_refs().kind(), ty::Param(_))
-                && tcx.type_is_copy_modulo_regions(env, actual.peel_refs())
-                && crate::types::projection_copy(tcx, def_id);
-        }
-        if !matches!(actual.kind(), ty::Param(_))
-            || !self.fixed_local(receiver)
-            || !matches!(self.check.expr_adjustments(receiver), [borrow]
-                if matches!(borrow.kind, Adjust::Borrow(_)))
-            || !tcx.type_is_copy_modulo_regions(env, actual)
-            || !crate::types::projection_copy(tcx, def_id)
-        {
-            return false;
-        }
-        let Some(impls) = self.program.types.all_trait_impls.get(&owner) else {
-            return false;
-        };
-        !impls.is_empty() && impls.iter().all(|&imp| {
-            tcx.impl_item_implementor_ids(imp)
-                .get(&method)
-                .is_some_and(|&target| {
-                    crate::program::slice_field(tcx, target, hir::Mutability::Not).is_some()
-                })
-        })
-    }
-
     // Only an immediate autoref of an owned associated iterator may
     // borrow a fresh local. An indexed place or a dereference could need
     // writeback, and a borrowed result could outlive the temporary.
@@ -3494,9 +3452,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             None
         };
+        if tcx.is_diagnostic_item(rustc_span::sym::AsRef, owner)
+            && let Some(target) = site.get(1).and_then(|arg| arg.as_type())
+            && matches!(target.kind(), ty::Slice(_))
+            && crate::types::asref_slice_target(tcx, owner, site).is_none()
+        {
+            return Err("unsupported AsRef slice target".into());
+        }
+        let parametric_asref = crate::types::asref_slice_target(tcx, owner, site)
+            .is_some_and(|target| target.has_non_region_param());
+        let encode_trait_parameters = self.program.types.encodes_trait_type_parameters(tr)
+            || parametric_asref;
         let formal_trait_parameter = |index: usize| {
             owner == tr
-                && self.program.types.encodes_trait_type_parameters(tr)
+                && encode_trait_parameters
                 && index < parents
                 && index != 0
                 && identity.get(index).and_then(|arg| arg.as_type()).is_some_and(|ty| {
@@ -3532,7 +3501,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if crate::types::contains_opaque_trait_return(tcx, declaration_sig.output()) {
             return Err("opaque trait method return".into());
         }
-        let trait_args = if owner == tr && self.program.types.encodes_trait_type_parameters(tr) {
+        let trait_args = if owner == tr && encode_trait_parameters {
             site.iter()
                 .take(parents)
                 .skip(1)
@@ -4691,8 +4660,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("unsupported nested trait operation".into());
             }
         }
-        let owner_name =
-            nested.map_or_else(|| trait_name(tcx, owner), |(path, _)| path.witness(tcx));
+        let owner_name = if parametric_asref {
+            crate::types::ASREF_SLICE_WITNESS.to_string()
+        } else {
+            nested.map_or_else(|| trait_name(tcx, owner), |(path, _)| path.witness(tcx))
+        };
         // A shared slice returned by a trait method borrows its sole shared
         // input. Blood must see that provenance in the witness row; otherwise
         // correct implementations look like escaping views. `Deref` is the
@@ -4704,22 +4676,33 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice());
         let deref_view = tcx.lang_items().deref_trait() == Some(owner)
             && method_name == "deref";
+        // AsRef's elided output lifetime is the receiver lifetime. The
+        // witness row must carry that borrow because the trait parameter can
+        // instantiate to a view; otherwise correct implementations look like
+        // escaping views. This is a conservative provenance refinement even
+        // for implementations backed by longer-lived storage.
+        let as_ref_view = parametric_asref && method_name == "as_ref";
         let view_row = if slice_loan {
             " from { arg0 }"
-        } else if shared_slice_output || deref_view || snapshot_conversion {
+        } else if shared_slice_output || deref_view || as_ref_view || snapshot_conversion {
             let [input] = declared.inputs() else {
                 return Err("ambiguous trait view provenance".into());
             };
-            let ty::Ref(region, source, hir::Mutability::Not) = *input.kind() else {
+            let ty::Ref(region, _source, hir::Mutability::Not) = *input.kind() else {
                 return Err("expected shared trait view input".into());
             };
-            // Reinterpreting a slice of T as bytes needs a representation
-            // guarantee which an unconstrained Blood witness cannot provide.
-            if !snapshot_conversion
-                && !matches!(*declared.output().kind(), ty::Ref(out, target, hir::Mutability::Not)
-                    if region == out && (deref_view || target == source
-                        || method_has_receiver && source == tcx.types.self_param
-                            && matches!(args, [receiver] if self.shared_field_view(method, receiver, target)))) {
+            // The operation is virtual: its witness contract is exactly the
+            // Rust trait method, not an assumption that the implementor
+            // reinterprets memory. When the output lifetime is the sole
+            // input lifetime, carrying that provenance in the row is enough;
+            // implementations that cannot be represented in Blood simply do
+            // not receive an automatic row. Other output lifetimes stay
+            // conservative.
+            if !as_ref_view
+                && !snapshot_conversion
+                && !matches!(*declared.output().kind(), ty::Ref(out, _, hir::Mutability::Not)
+                    if region == out)
+            {
                 return Err("unproven trait slice conversion".into());
             }
             " from { arg0 }"
@@ -4750,6 +4733,48 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
         }
+        // A foreign aggregate whose Rust type still carries a lifetime can
+        // encode a real borrow in its opaque representation. Feeding it a
+        // temporary owned slice snapshot would silently turn that borrow into
+        // a dangling Blood view. Detect the snapshot call structurally here;
+        // callee metadata is not yet reliable while translation is ordered.
+        let snapshot_input = args.iter().any(|arg| {
+            if !crate::types::shared_slice(self.check.expr_ty(arg)) {
+                return false;
+            }
+            let arg = crate::program::strip_trivial_hir(arg);
+            let (id, args) = match arg.kind {
+                E::Call(fun, _) => {
+                    let ty::FnDef(id, args) = *self.check.expr_ty(fun).kind() else {
+                        return false;
+                    };
+                    (id, args.skip_binder())
+                }
+                E::MethodCall(..) => {
+                    let Some(id) = self.check.type_dependent_def_id(arg.hir_id) else {
+                        return false;
+                    };
+                    (id, self.check.node_args(arg.hir_id))
+                }
+                _ => return false,
+            };
+            crate::lower::virtual_slice_conversion(
+                tcx,
+                &self.program.types,
+                Key {
+                    id,
+                    args: Some(args),
+                    array_views: 0,
+                },
+            )
+            .is_some()
+        });
+        if snapshot_input
+            && matches!(sig.output().kind(), ty::Adt(def, output_args)
+                if !def.did().is_local() && output_args.regions().next().is_some())
+        {
+            return Err("borrowed aggregate from temporary slice snapshot".into());
+        }
         let operation = Operation {
             owner,
             method,
@@ -4764,6 +4789,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             method_types,
             concrete_witness: implementor
                 .is_some_and(|implementor| !implementor.has_non_region_param()),
+            witness: parametric_asref.then(|| crate::types::ASREF_SLICE_WITNESS.to_string()),
             nested_witness: nested.map(|(path, index)| crate::program::NestedWitness {
                 path,
                 index,
@@ -4827,6 +4853,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 method_types: Vec::new(),
                 concrete_witness: false,
                 nested_witness: None,
+                witness: None,
                 byte_buffer_args: Vec::new(),
             });
         }

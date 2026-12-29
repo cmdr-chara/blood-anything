@@ -1,6 +1,7 @@
 //! Resolve one-shot closure adapters down to their original LocalKey.
 //! The host opens the key (and any RefCell loan) on the calling thread.
-//! Only inert inputs and owned, inert results cross the service boundary.
+//! Known closure bodies use inert arguments. Generic callbacks and their
+//! results cross the service boundary as separate linear tickets.
 use super::*;
 
 struct Access<'tcx> {
@@ -169,15 +170,194 @@ impl<'tcx> Access<'tcx> {
         let E::AddrOf(hir::BorrowKind::Ref, _, place) = arg.kind else {
             return None;
         };
-        access.place(tcx, check, place, binding(inner)?)?;
+        let input = binding(inner)?;
+        if matches!(place.kind, E::Unary(UnOp::Deref, _)) {
+            access.deref_guard(tcx, check, place, input)?;
+        } else {
+            access.place(tcx, check, place, input)?;
+        }
         let ty::Ref(_, target, _) = *check.expr_ty_adjusted(arg).kind() else {
             return None;
         };
         (target == access.state).then_some(access)
     }
+
+    // The first explicit dereference must dispatch on the guard returned
+    // by RefCell itself. Further steps may only follow built-in Box places.
+    fn deref_guard(
+        &mut self,
+        tcx: TyCtxt<'tcx>,
+        check: &TypeckResults<'tcx>,
+        mut place: &Expr<'tcx>,
+        input: hir::HirId,
+    ) -> Option<()> {
+        let mut steps = Vec::new();
+        while let E::Unary(UnOp::Deref, base) = place.kind {
+            steps.push(place);
+            place = base;
+        }
+        self.borrow(tcx, check, place, input)?;
+        let guard = steps.pop()?;
+        let method = check.type_dependent_def_id(guard.hir_id)?;
+        let deref = if self.mode == "Exclusive" {
+            tcx.lang_items().deref_mut_trait()?
+        } else {
+            tcx.lang_items().deref_trait()?
+        };
+        if tcx.trait_of_assoc(method) != Some(deref) || check.expr_ty(guard) != self.state {
+            return None;
+        }
+        for step in steps.into_iter().rev() {
+            self.state = self.state.boxed_ty()?;
+            if check.expr_ty(step) != self.state
+                || check.type_dependent_def_id(step.hir_id).is_some()
+            {
+                return None;
+            }
+            self.path.push_str("Box");
+        }
+        Some(())
+    }
+}
+
+pub(crate) struct ThreadOnce {
+    service: String,
+    key: DefId,
+}
+
+impl ThreadOnce {
+    // Only a higher-ranked, consuming FnOnce can receive this temporary
+    // loan. Its output is an independent type parameter, so the loan cannot
+    // escape in the output even if the caller returns a captured reference.
+    pub(crate) fn prove<'tcx>(
+        tcx: TyCtxt<'tcx>,
+        key: Key<'tcx>,
+        sig: ty::FnSig<'tcx>,
+    ) -> Option<Self> {
+        let id = key.id;
+        let [callback] = sig.inputs() else {
+            return None;
+        };
+        if !key.is_original()
+            || !sig.output().is_param(0)
+            || !callback.is_param(1)
+            || tcx.generics_of(id).own_params.len() != 2
+            || tcx.trait_of_assoc(id).is_some()
+            || sig.safety().is_unsafe()
+        {
+            return None;
+        }
+        let mut inputs = None;
+        let mut projection = None;
+        for (clause, _) in tcx.explicit_clauses_of(id).clauses {
+            if let Some(bound) = clause.as_trait_clause() {
+                let predicate = bound.skip_binder();
+                if tcx.is_lang_item(predicate.def_id(), crate::LangItem::Sized) {
+                    continue;
+                }
+                if predicate.self_ty() != *callback
+                    || !tcx.is_lang_item(predicate.def_id(), crate::LangItem::FnOnce)
+                    || inputs.is_some()
+                {
+                    return None;
+                }
+                inputs = Some(bound.map_bound(|p| p.trait_ref.args.type_at(1)));
+            } else if let Some(bound) = clause.as_projection_clause() {
+                let bound = bound.skip_binder();
+                if bound.projection_term.self_ty() != *callback
+                    || !tcx.is_lang_item(tcx.parent(bound.def_id()), crate::LangItem::FnOnce)
+                    || bound.term.as_type()? != sig.output()
+                    || projection.is_some()
+                {
+                    return None;
+                }
+                projection = Some(bound.projection_term.args.type_at(1));
+            } else {
+                return None;
+            }
+        }
+        let inputs = inputs?;
+        let ty::Tuple(args) = inputs.skip_binder().kind() else {
+            return None;
+        };
+        let [arg] = args.as_slice() else { return None };
+        let ty::Ref(region, state, mode) = *arg.kind() else {
+            return None;
+        };
+        if inputs.skip_binder() != projection? || !matches!(region.kind(), ty::ReBound(..)) {
+            return None;
+        }
+        // A dyn object's lifetime can be bound by the same quantifier as
+        // the loan. Instantiate that binder before comparing HIR types.
+        let state = tcx.instantiate_bound_regions_with_erased(inputs.rebind(state));
+        let access = Access::adapter(tcx, id, &mut HashSet::new())?;
+        if tcx.erase_and_anonymize_regions(state) != tcx.erase_and_anonymize_regions(access.state)
+            || mode.is_mut() != (access.mode == "Exclusive")
+        {
+            return None;
+        }
+        Some(Self {
+            service: format!(
+                "BaThreadOnce{}{}{}",
+                access.mode,
+                access.key.index.as_u32(),
+                access.path
+            ),
+            key: access.key,
+        })
+    }
+
+    pub(crate) fn signature(&self, f: &mut crate::program::Function<'_>) {
+        f.generics.push("R: ?Discard".into());
+        f.generics
+            .push(format!("F: ?Discard + {}Callback<R>", self.service));
+        f.params.push(("callback".into(), "F".into()));
+        f.owned.insert(0);
+        f.output = "R".into();
+    }
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    pub(crate) fn thread_once_body(&mut self, proof: &ThreadOnce) -> Code {
+        let service = &proof.service;
+        let key = self.tcx.def_path_str(proof.key);
+        // wrap/unpack are pure representation changes. Transfer the callback
+        // BEFORE entering the key: the host drops its captures during unwind
+        // if either initialization or borrowing panics. invoke consumes the
+        // callback under the loan, including its cleanup on unwind.
+        let declaration = format!(
+            "// Original LocalKey {key}
+pub linear struct {service}Pending {{ ticket: u64 }}
+pub linear struct {service}Guard {{ ticket: u64 }}
+pub linear struct {service}Output {{ ticket: u64 }}
+pub trait {service}Callback<R: ?Discard> {{
+    fn wrap(move this: Self) -> {service}Pending
+    fn unpack(move result: {service}Output) -> R
+}}
+pub service {service} {{
+    fn enter(move callback: {service}Pending) -> Option<{service}Guard>;
+    fn invoke(guard: {service}Guard) -> Option<{service}Output>;
+    fn leave(move guard: {service}Guard);
+}}"
+        );
+        self.program
+            .types
+            .witness_declarations
+            .borrow_mut()
+            .entry(service.clone())
+            .or_insert(declaration);
+        self.effects.needs.insert(service.clone());
+        Ok(format!(
+            "{{
+    let pending = {service}Callback.wrap<F>(move callback)
+    let guard = match {service}.enter(move pending) {{ .Some(id) => id, .None => {{ assert false }} }}
+    let outcome = {service}.invoke(guard)
+    {service}.leave(move guard)
+    match move outcome {{ .Some(v) => {service}Callback.unpack<F>(move v), .None => {{ assert false }} }}
+}}"
+        ))
+    }
+
     pub(in crate::lower) fn thread_adapter(
         &mut self,
         fun: &Expr<'tcx>,

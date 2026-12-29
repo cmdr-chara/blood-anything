@@ -1,7 +1,7 @@
 mod atomic;
 mod branch_choice;
 mod box_dispatch;
-pub(crate) use box_dispatch::BoxDispatch;
+pub(crate) use box_dispatch::{BoxDispatch, BoxReceiver};
 mod byte_cursor;
 mod byte_order;
 mod byte_search;
@@ -59,11 +59,11 @@ mod shared_read;
 pub(crate) use shared_read::SharedRead;
 mod text;
 mod thread_local;
-pub(crate) use thread_local::{ThreadLoad, ThreadOwner};
+pub(crate) use thread_local::{ThreadLoad, ThreadNotify, ThreadOnce, ThreadOwner};
 mod traits;
 pub(crate) use traits::{iterator_method_overridden, iterator_try_fold_overridden};
 mod transparent;
-pub(crate) use transparent::returns_regrouped_slice;
+pub(crate) use transparent::{returns_regrouped_slice, virtual_slice_conversion};
 mod vector_tree;
 mod wide;
 mod wide_division;
@@ -547,7 +547,7 @@ pub struct Lower<'a, 'tcx> {
     // struct, so reboxing and as_mut erasure are exact only for these.
     erased_boxes: HashSet<hir::HirId>,
     temporary_loan_roots: HashMap<hir::HirId, String>,
-    indexed_loan_arms: HashSet<hir::HirId>,
+    return_arms: HashSet<hir::HirId>,
     wrapper_aliases: HashMap<hir::HirId, String>,
     loan_claimed: bool,
     suppress_box_copy: bool,
@@ -921,7 +921,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             tree_cursors: HashSet::new(),
             erased_boxes: HashSet::new(),
             temporary_loan_roots: HashMap::new(),
-            indexed_loan_arms: HashSet::new(),
+            return_arms: HashSet::new(),
             wrapper_aliases: HashMap::new(),
             loan_claimed: false,
             suppress_box_copy: false,
@@ -5007,6 +5007,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             method_types: Vec::new(),
             concrete_witness: false,
             nested_witness: None,
+            witness: None,
             byte_buffer_args: Vec::new(),
         });
         let parameter = type_param_name(param.name, param.index);
@@ -8164,6 +8165,7 @@ let {pair} = {value}[{at}].clone()
                 method_types: Vec::new(),
                 concrete_witness: false,
                 nested_witness: None,
+                witness: None,
                 byte_buffer_args: Vec::new(),
             });
             let name = crate::types::trait_name(self.tcx, owner);
@@ -8258,6 +8260,7 @@ let {pair} = {value}[{at}].clone()
                 method_types: Vec::new(),
                 concrete_witness: false,
                 nested_witness: None,
+                witness: None,
                 byte_buffer_args: Vec::new(),
             });
             let name = crate::types::trait_name(self.tcx, owner);
@@ -12294,7 +12297,7 @@ let {pair} = {value}[{at}].clone()
             E::Match(_, arms, MatchSource::Normal) => {
                 // Keep the ordinary match lowering for the discriminant,
                 // patterns and guards. Only replace the returned places.
-                self.indexed_loan_arms
+                self.return_arms
                     .extend(arms.iter().map(|arm| arm.body.hir_id));
                 self.expr(expr)
             }
@@ -12435,6 +12438,54 @@ let {pair} = {value}[{at}].clone()
         ))
     }
 
+    // An if or match cannot carry an affine view to an enclosing clone.
+    // Move the existing snapshot boundary to the selected arm's tail.
+    // Blood copies the representation here, never Rust's Clone witness.
+    fn optional_snapshot_arms(&mut self, expr: &'tcx Expr<'tcx>) -> bool {
+        let function = &self.program.functions[&self.key];
+        if !function.snapshot_text || function.shared_view_input.is_some()
+            || !self.result_exits.contains(&expr.hir_id)
+        {
+            return false;
+        }
+        let ty::Adt(def, args) = self.check.expr_ty(expr).kind() else {
+            return false;
+        };
+        if !self.tcx.is_lang_item(def.did(), crate::LangItem::Option) {
+            return false;
+        }
+        let ty::Ref(_, payload, hir::Mutability::Not) = *args.type_at(0).kind() else {
+            return false;
+        };
+        let types = &self.program.types;
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        if payload.has_non_region_param()
+            || !payload.is_sized(self.tcx, env)
+            || !payload.is_freeze(self.tcx, env)
+            || types.is_copy(payload)
+            || types.has_observable_drop(payload, env)
+            || !types.snapshot_cloneable_data(payload)
+        {
+            return false;
+        }
+        let mut mark = |arm: &Expr<'_>| {
+            self.return_arms.insert(arm.peel_blocks().hir_id);
+        };
+        match expr.kind {
+            E::If(_, yes, Some(no)) => {
+                mark(yes);
+                mark(no);
+            }
+            E::Match(_, arms, MatchSource::Normal) => {
+                for arm in arms {
+                    mark(arm.body);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn return_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
         if let Some(loan) = &self.program.functions[&self.key].loan_projection
             && let crate::program::LoanProjectionKind::MapValue(lookup) = loan.kind
@@ -12466,10 +12517,16 @@ let {pair} = {value}[{at}].clone()
         if let Some(result) = self.mutable_unit_return(expr)? {
             return Ok(result);
         }
-        if self.program.functions[&self.key].snapshot_borrows
-            && let Some(result) = self.regrouped_slice_return(expr)?
-        {
-            return Ok(result);
+        if self.program.functions[&self.key].snapshot_borrows {
+            if let Some(result) = self.regrouped_slice_return(expr)? {
+                return Ok(result);
+            }
+            if let Some(result) = self.virtual_slice_conversion_return(expr)? {
+                return Ok(result);
+            }
+        }
+        if self.optional_snapshot_arms(expr) {
+            return self.direct_value(expr);
         }
         let result = self.direct_value(expr)?;
         let option_none = if let E::Path(ref path) = expr.kind {
@@ -13482,7 +13539,7 @@ let {pair} = {value}[{at}].clone()
         if let Some(code) = self.branch_choice_take(e) {
             return code;
         }
-        if self.indexed_loan_arms.remove(&e.hir_id) {
+        if self.return_arms.remove(&e.hir_id) {
             return self.return_value(e);
         }
         if let Some(place) = self.loan_receivers.get(&e.hir_id) {
@@ -15226,7 +15283,10 @@ let {pair} = {value}[{at}].clone()
                 let mut entries = Vec::new();
                 for field in fields {
                     if partial_fields.is_some_and(|fields| !fields.contains_key(&field.ident.name)) {
-                        if !def_has_drop && self.representation_empty_expr(field.expr) {
+                        if !def_has_drop
+                            && (self.representation_empty_expr(field.expr)
+                                || self.empty_field_constructor(field.expr).is_some())
+                        {
                             continue;
                         }
                         return Err("construction of omitted partial field".into());

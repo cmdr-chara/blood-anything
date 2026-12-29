@@ -14,6 +14,7 @@ type Item = Option<Rc<Value>>;
 enum Pending<'a> {
     Item(RefMut<'a, Item>, Item),
     Flag(RefMut<'a, bool>, bool),
+    Gear(RefMut<'a, Gear>, Gear),
 }
 struct Probe<'a> {
     store: &'a Store,
@@ -39,6 +40,13 @@ extern "C" fn start_write(token: u64, op: i32, ticket: u64) -> i32 {
                 _ => s.cached.borrow_mut(),
             };
             Pending::Item(slot, value)
+        } else if op == 5 {
+            let gear = if ticket == 0 {
+                Gear::Reverse
+            } else {
+                Gear::Forward
+            };
+            Pending::Gear(RefMut::map(s.first.borrow_mut(), |s| &mut s.gear), gear)
         } else {
             let cell = if op == 3 { &s.first } else { &s.second };
             Pending::Flag(
@@ -58,6 +66,7 @@ extern "C" fn finish_write(token: u64) -> i32 {
     let result = catch_unwind(AssertUnwindSafe(move || match lease {
         Pending::Item(mut slot, value) => *slot = value,
         Pending::Flag(mut slot, flag) => *slot = flag,
+        Pending::Gear(mut slot, gear) => *slot = gear,
     }));
     i32::from(result.is_ok())
 }
@@ -67,14 +76,21 @@ struct Snapshot {
     trapped: bool,
     values: [Option<u8>; 3],
     flags: [bool; 2],
+    gears: [Gear; 2],
     drops: Vec<(u8, bool, bool)>,
 }
 fn exercise(port: bool, alias: bool, mode: i32, case: i32) -> Snapshot {
     let trace = Events::default();
+    let writes_item = matches!(mode, 0..=5 | 9..=11);
     let cell = || {
         Rc::new(RefCell::new(State {
             value: None,
             ready: mode == 8,
+            gear: if mode == 12 {
+                Gear::Forward
+            } else {
+                Gear::Reverse
+            },
         }))
     };
     let first = cell();
@@ -94,7 +110,7 @@ fn exercise(port: bool, alias: bool, mode: i32, case: i32) -> Snapshot {
             id,
             trace: trace.clone(),
             cell: Rc::downgrade(target),
-            fail: id == 1 && case == 3 && mode <= 5,
+            fail: id == 1 && case == 3 && writes_item,
         })
     };
     if mode == 5 {
@@ -102,7 +118,7 @@ fn exercise(port: bool, alias: bool, mode: i32, case: i32) -> Snapshot {
     } else {
         target.borrow_mut().value = Some(make(1))
     }
-    let item = if mode >= 6 || (case == 4 && mode != 4) {
+    let item = if !writes_item || (case == 4 && mode != 4) {
         None
     } else if case == 5 && mode != 5 {
         target.borrow().value.clone()
@@ -116,7 +132,7 @@ fn exercise(port: bool, alias: bool, mode: i32, case: i32) -> Snapshot {
     let trapped = if port {
         let mut probe = Probe {
             store: &store,
-            incoming: (mode < 6).then_some(item),
+            incoming: writes_item.then_some(item),
             pending: None,
         };
         unsafe { shared_write(&raw mut probe as u64, mode) };
@@ -130,6 +146,11 @@ fn exercise(port: bool, alias: bool, mode: i32, case: i32) -> Snapshot {
             4 => replace(&store, item.unwrap()),
             5 => replace_all(&store, item),
             6 => mark(&store),
+            9 => store.put(item),
+            10 => store.relay(item),
+            11 => store.again(item),
+            12 => store.shift(Gear::Reverse),
+            13 => store.shift(Gear::Forward),
             _ => flag(&store, mode == 7),
         }))
         .is_err()
@@ -165,12 +186,13 @@ fn exercise(port: bool, alias: bool, mode: i32, case: i32) -> Snapshot {
             inspect(&cached),
         ],
         flags: [first.ready, second.ready],
+        gears: [first.gear, second.gear],
         drops: trace.borrow().clone(),
     }
 }
 fn main() {
     unsafe { assert_eq!(blood_thread_enter(), 0) }
-    for mode in 0..9 {
+    for mode in 0..14 {
         for case in 0..6 {
             for alias in [false, true] {
                 assert_eq!(

@@ -296,6 +296,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             method_types: Vec::new(),
             concrete_witness: false,
             nested_witness: None,
+            witness: None,
             byte_buffer_args: Vec::new(),
         });
         let owner = trait_name(tcx, owner);

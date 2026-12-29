@@ -211,6 +211,8 @@ impl BaTrait_traits_Pixel<u8> for Luma<u8> {
     fn channels(p: Self) -> [u8] { p.field0[..] }
     fn CHANNEL_COUNT() -> u8 { 1u8 }
     fn HAS_ALPHA() -> bool { false }
+    fn alpha(p: Self) -> u8 { 255u8 }
+    fn pixels_from_channels(arg0: [u8]) -> [Luma<u8>] { assert false }
     fn apply(mut arg0: Luma<u8>, arg1: (u8) -> u8) -> () { arg0.field0[0] = arg1(arg0.field0[0]) }
     fn apply2(mut arg0: Luma<u8>, arg1: Luma<u8>, arg2: (u8, u8) -> u8) -> () { arg0.field0[0] = arg2(arg0.field0[0], arg1.field0[0]) }
     fn apply_with_alpha(mut arg0: Luma<u8>, arg1: (u8) -> u8, arg2: (u8) -> u8) -> () { arg0.field0[0] = arg1(arg0.field0[0]) }
@@ -531,6 +533,8 @@ impl BaTrait_traits_Pixel<u8> for Rgb<u8> {
     fn channels(p: Self) -> [u8] { p.field0[..] }
     fn CHANNEL_COUNT() -> u8 { 3u8 }
     fn HAS_ALPHA() -> bool { false }
+    fn alpha(p: Self) -> u8 { 255u8 }
+    fn pixels_from_channels(arg0: [u8]) -> [Rgb<u8>] { assert false }
     fn apply(mut arg0: Rgb<u8>, arg1: (u8) -> u8) -> () {
         arg0.field0[0] = arg1(arg0.field0[0])
         arg0.field0[1] = arg1(arg0.field0[1])
@@ -667,6 +671,31 @@ test "from fn callback panic propagates" {
 """
 
 
+PIXELS_POSITIVE = r"""
+test "specialized pixels preserve snapshot and owner storage" {
+    let rgbspace = CicpRgb { primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }
+    let luma = ImageBuffer<Luma<u8>, Vec<u8>> { width: 2, height: 2, _phantom: (), color: rgbspace, data: [7u8, 9u8, 11u8, 13u8] }
+    let pixels = images__buffer__ImageBuffer_P__Container__pixels__color__Luma_u8__std__vec__Vec_u8_(luma)
+    assert pixels.len() == 4u64
+    assert pixels[0].field0[0] == 7u8
+    assert pixels[1].field0[0] == 9u8
+    assert pixels[2].field0[0] == 11u8
+    assert pixels[3].field0[0] == 13u8
+    assert luma.data == [7u8, 9u8, 11u8, 13u8]
+    let empty = ImageBuffer<Luma<u8>, Vec<u8>> { width: 0, height: 2, _phantom: (), color: rgbspace, data: [] }
+    assert images__buffer__ImageBuffer_P__Container__pixels__color__Luma_u8__std__vec__Vec_u8_(empty).len() == 0u64
+
+    let rgb = ImageBuffer<Rgb<u8>, Vec<u8>> { width: 2, height: 1, _phantom: (), color: rgbspace, data: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8] }
+    let rgb_pixels = images__buffer__ImageBuffer_P__Container__pixels__color__Rgb_u8__std__vec__Vec_u8_(rgb)
+    assert rgb_pixels.len() == 2u64
+    assert rgb_pixels[0].field0 == [1u8, 2u8, 3u8]
+    assert rgb_pixels[1].field0 == [4u8, 5u8, 6u8]
+    assert rgb.data == [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+
+}
+"""
+
+
 def layout_checks(oracle):
     fields = "channels channel_stride width width_stride height height_stride".split()
     forms = "Unaliased PixelPacked ImagePacked RowMajorPacked ColumnMajorPacked".split()
@@ -764,6 +793,68 @@ class ImageBufferFromFn(unittest.TestCase):
                                    cwd=port, env=env, text=True, capture_output=True)
             panic_output = panic.stdout + panic.stderr
             self.assertIn("listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0", panic_output)
+
+
+@unittest.skipUnless(IMAGE and shutil.which("blood") and shutil.which("cargo"),
+                     "requires BA_IMAGE_CHECKOUT, cargo and Blood")
+class ImageBufferPixels(unittest.TestCase):
+    def test_pinned_specialized_pixels(self):
+        image = Path(IMAGE).resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src/main.rs").write_text(r'''use image::{GrayImage, RgbImage};
+fn main() {
+    let luma = GrayImage::from_raw(2, 2, vec![7, 9, 11, 13]).unwrap();
+    let pixels = luma.pixels();
+    println!("luma len={} first={} last={} raw={:?}", pixels.len(), pixels[0].0[0], pixels[3].0[0], luma.as_raw());
+    let empty = GrayImage::new(0, 2);
+    println!("empty len={}", empty.pixels().len());
+    let rgb = RgbImage::from_raw(2, 1, vec![1, 2, 3, 4, 5, 6]).unwrap();
+    let pixels = rgb.pixels();
+    println!("rgb len={} first={:?} second={:?} raw={:?}", pixels.len(), pixels[0].0, pixels[1].0, rgb.as_raw());
+    let mut narrow = empty.enumerate_pixels();
+    println!("narrow {} {}", narrow.next().is_none(), narrow.next().is_none());
+    let wide = GrayImage::new(2, 0);
+    let mut wide_cursor = wide.enumerate_pixels();
+    println!("wide {} {} {}", wide_cursor.next().is_none(), wide_cursor.next().is_none(), wide_cursor.next().is_none());
+}
+''')
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "pixels-oracle"\nversion = "0.1.0"\nedition = "2021"\n'
+                '[dependencies]\nimage = { path = ' + json.dumps(str(image)) +
+                ', default-features = false }\n'
+            )
+            oracle = subprocess.check_output(["cargo", "run", "--quiet"], cwd=root, text=True)
+            self.assertEqual(oracle.splitlines(), [
+                "luma len=4 first=7 last=13 raw=[7, 9, 11, 13]",
+                "empty len=0",
+                "rgb len=2 first=[1, 2, 3] second=[4, 5, 6] raw=[1, 2, 3, 4, 5, 6]",
+                "narrow true true",
+                "wide true true true",
+            ])
+            port = root / "port"
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            subprocess.run([*CLI, image / "Cargo.toml", port], check=True, env=env,
+                           stdout=subprocess.DEVNULL)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["rust"]: item["todo"] for item in report["functions"]}
+            self.assertIsNone(functions["images::buffer::ImageBuffer::<P, Container>::pixels"])
+            self.assertIsNone(functions["images::buffer::ImageBuffer::<P, Container>::enumerate_pixels"])
+            self.assertIsNone(functions["imageops::resize::has_constant_alpha_f32"])
+            self.assertEqual(
+                functions["images::buffer_par::<impl images::buffer::ImageBuffer<P, Container>>::par_enumerate_pixels"],
+                "method rayon::iter::IntoParallelRefIterator::par_iter",
+            )
+            check = subprocess.check_output(["blood", "check", "--json", "--all-errors"], cwd=port)
+            self.assertTrue(json.loads(check)["ok"])
+            positive = port / "pixels_test.blood"
+            positive.write_text(NATIVE + PIXELS_POSITIVE)
+            result = subprocess.run(["blood", "test", "--engine", "native", positive.name],
+                                    cwd=port, env=env, text=True, capture_output=True)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("executed=9 passed=9", output)
 
 
 EXPAND_SKILL = ROOT / "skills/blood-anything"
@@ -1126,6 +1217,163 @@ test "flat samples with monocolor" {
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
             native = subprocess.run(["blood", "test", "monocolor_image_test.blood", "--engine", "native", "--db", root / "native.db"], cwd=port, env=env, capture_output=True, text=True, timeout=600)
+            output = native.stdout + native.stderr
+            self.assertEqual(native.returncode, 0, output[-2500:])
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", output)
+
+
+def array_witness(n, clone_from):
+    clone = f"    fn clone_from(mut arg0: [u8; {n}], arg1: [u8; {n}]) -> () {{ arg0 = arg1 }}\n" if clone_from else ""
+    return f'''impl BaTrait_std_marker_Copy for [u8; {n}] {{
+    fn copy_value(value: [u8; {n}]) -> [u8; {n}] {{ value }}
+}}
+impl BaTrait_std_clone_Clone for [u8; {n}] {{
+{clone}    fn clone_op(value: [u8; {n}]) -> [u8; {n}] {{ value }}
+}}
+impl BaTrait_std_convert_AsRefSlice<[u8]> for [u8; {n}] {{
+    fn as_ref_T(value: [u8; {n}]) -> [u8] {{ value }}
+}}
+'''
+
+STR_ASREF_WITNESS = '''
+impl BaTrait_std_convert_AsRef for str {
+    fn as_ref_std__ffi__OsStr(arg0: Self) -> Ext_std__ffi__OsStr {
+        Ext_std__ffi__OsStr { encoded: { let bytes: [u8] = arg0; bytes.to_vec() } }
+    }
+    fn as_ref_std__path__Path(arg0: Self) -> Ext_std__path__Path {
+        Ext_std__path__Path { encoded: { let bytes: [u8] = arg0; bytes.to_vec() } }
+    }
+    fn as_ref_str(arg0: Self) -> str { (arg0).clone() }
+}
+'''
+
+
+@unittest.skipUnless(flat_samples_installed(), "requires Blood, pinned rustc and BA_IMAGE_CHECKOUT")
+class ImageFlatSamplesToVec(unittest.TestCase):
+    def test_flat_samples_to_vec_matches_rust(self):
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=Path(IMAGE), text=True).strip()
+        self.assertEqual(revision, FLAT_IMAGE_REVISION)
+        source = (Path(IMAGE) / "src/images/flat.rs").read_text()
+        self.assertIn("samples: self.samples.as_ref().to_vec()", source)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            oracle = root / "oracle"
+            (oracle / "src").mkdir(parents=True)
+            (oracle / "Cargo.toml").write_text(f'''[package]
+name = "flat-samples-oracle"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+image = {{ path = {json.dumps(str(Path(IMAGE).resolve()))}, default-features = false }}
+''')
+            (oracle / "src/main.rs").write_text(r'''use image::{ColorType, FlatSamples};
+use image::flat::SampleLayout;
+fn main() {
+    let input = FlatSamples {
+        samples: [1u8, 2, 3],
+        layout: SampleLayout {
+            channels: 1,
+            channel_stride: 1,
+            width: 3,
+            width_stride: 1,
+            height: 1,
+            height_stride: 3,
+        },
+        color_hint: Some(ColorType::Rgb8),
+    };
+    let out = input.to_vec::<u8>();
+    assert_eq!(out.samples, vec![1, 2, 3]);
+    assert_eq!(out.layout.width, 3);
+    assert_eq!(out.layout.height_stride, 3);
+    assert_eq!(out.color_hint, Some(ColorType::Rgb8));
+
+    let empty = FlatSamples {
+        samples: [0u8; 0],
+        layout: SampleLayout {
+            channels: 1,
+            channel_stride: 1,
+            width: 0,
+            width_stride: 1,
+            height: 0,
+            height_stride: 0,
+        },
+        color_hint: None,
+    };
+    let out = empty.to_vec::<u8>();
+    assert!(out.samples.is_empty());
+    assert_eq!(out.layout.width, 0);
+    assert_eq!(out.color_hint, None);
+}
+''')
+            run = subprocess.run(["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"], cwd=oracle, capture_output=True, text=True, timeout=600)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+            port = root / "port"
+            translated = subprocess.run([*CLI, Path(IMAGE) / "Cargo.toml", port], capture_output=True, text=True, timeout=600)
+            self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["rust"]: item for item in report["functions"]}
+            self.assertIsNone(functions["images::flat::FlatSamples::<Buffer>::to_vec"]["todo"])
+            blood = (port / "port.blood").read_text()
+            self.assertIn("fn as_ref_T(arg0: Self) -> T from { arg0 }", blood)
+            self.assertIn(
+                "pub fn io__format__ImageFormat_from_extension<S: BaTrait_std_convert_AsRef>(move ext: S) -> Option<ImageFormat> {",
+                blood,
+            )
+            self.assertIn(
+                "pub fn io__format__ImageFormat_from_path<P: BaTrait_std_convert_AsRef>(move path: P) -> ImageFormat fails { BaError0 } {",
+                blood,
+            )
+            self.assertIn(
+                "pub fn io__format__ImageFormat_from_mime_type<M: BaTrait_std_convert_AsRef>(move mime_type: M) -> Option<ImageFormat> {",
+                blood,
+            )
+            self.assertIn(
+                "pub trait BaTrait_std_convert_AsRef {\n"
+                "    fn as_ref_std__ffi__OsStr(arg0: Self) -> Ext_std__ffi__OsStr\n"
+                "    fn as_ref_std__path__Path(arg0: Self) -> Ext_std__path__Path\n"
+                "    fn as_ref_str(arg0: Self) -> str\n"
+                "}",
+                blood,
+            )
+            self.assertNotIn("pub trait BaTrait_std_convert_AsRef<T>", blood)
+            clone_from = "    fn clone_from(mut arg0: Self, arg1: Self) -> ()\n" in blood
+            witnesses = array_witness(3, clone_from) + array_witness(0, clone_from) + STR_ASREF_WITNESS
+            (port / "flat_samples_test.blood").write_text(f'''namespace baport
+{witnesses}
+fn input(samples: [u8; 3]) -> FlatSamples_2<[u8; 3]> {{
+    FlatSamples_2<[u8; 3]> {{
+        samples: samples,
+        layout: SampleLayout {{ channels: 1u8, channel_stride: 1u64, width: 3u32, width_stride: 1u64, height: 1u32, height_stride: 3u64 }},
+        color_hint: .Some(ColorType.Rgb8),
+    }}
+}}
+fn empty_input(samples: [u8; 0]) -> FlatSamples_2<[u8; 0]> {{
+    FlatSamples_2<[u8; 0]> {{
+        samples: samples,
+        layout: SampleLayout {{ channels: 1u8, channel_stride: 1u64, width: 0u32, width_stride: 1u64, height: 0u32, height_stride: 0u64 }},
+        color_hint: .None,
+    }}
+}}
+test "flat samples to vec" {{
+    let direct_generic = images__flat__FlatSamples_Buffer__to_vec<[u8; 3], u8>(input([1u8, 2u8, 3u8]))
+    assert direct_generic.samples == [1u8, 2u8, 3u8]
+    assert direct_generic.layout.width == 3u32
+    assert direct_generic.layout.height_stride == 3u64
+    assert match direct_generic.color_hint {{ .Some(color) => match color {{ .Rgb8 => true, _ => false }}, .None => false }}
+    let empty = images__flat__FlatSamples_Buffer__to_vec<[u8; 0], u8>(empty_input([]))
+    assert empty.samples.len() == 0u64
+    assert empty.layout.width == 0u32
+    assert match empty.color_hint {{ .Some(color) => false, .None => true }}
+    let format = io__format__ImageFormat_from_mime_type<str>("image/png")
+    assert match format {{ .Some(value) => match value {{ .Png => true, _ => false }}, .None => false }}
+}}
+''')
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            check = subprocess.run(["blood", "check", "--json", "--all-errors", "--db", root / "check.db", "."], cwd=port, env=env, capture_output=True, text=True, timeout=600)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+            native = subprocess.run(["blood", "test", "flat_samples_test.blood", "--engine", "native", "--db", root / "native.db"], cwd=port, env=env, capture_output=True, text=True, timeout=600)
             output = native.stdout + native.stderr
             self.assertEqual(native.returncode, 0, output[-2500:])
             self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", output)
