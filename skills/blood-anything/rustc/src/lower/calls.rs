@@ -21227,8 +21227,78 @@ let {mapped}: {output_text} = {value}
                 hir::intravisit::walk_expr(self, expr);
             }
         }
+        // every reference to the entry binding must sit directly under a
+        // dereference: passing the reference itself anywhere (a helper that
+        // mutates through it, a reborrow, a method receiver position) is an
+        // escape — the writes then happen invisibly inside other code and a
+        // panic there would expose partially mutated state the deferred
+        // writeback cannot reproduce. Method calls on the dereferenced value
+        // mutate through auto-ref when the receiver is `&mut self`, so only
+        // read-only receivers survive.
+        struct Escapes<'a, 'tcx> {
+            check: &'a Checked<'tcx>,
+            tcx: TyCtxt<'tcx>,
+            entry_key: hir::HirId,
+            escaped: bool,
+        }
+        impl<'a, 'tcx, 'v> hir::intravisit::Visitor<'v> for Escapes<'a, 'tcx> {
+            fn visit_expr(&mut self, expr: &'v hir::Expr<'v>) {
+                if let hir::ExprKind::Path(ref qpath) = expr.kind
+                    && let Res::Local(binding) = self.check.qpath_res(qpath, expr.hir_id)
+                    && binding == self.entry_key
+                {
+                    let parent = self.tcx.parent_hir_node(expr.hir_id);
+                    let under_deref = matches!(
+                        parent,
+                        hir::Node::Expr(hir::Expr {
+                            kind: hir::ExprKind::Unary(hir::UnOp::Deref, _),
+                            ..
+                        })
+                    );
+                    if !under_deref {
+                        self.escaped = true;
+                    } else if let hir::Node::Expr(deref) = parent {
+                        let grand = self.tcx.parent_hir_node(deref.hir_id);
+                        if let hir::Node::Expr(outer) = grand {
+                            match outer.kind {
+                                hir::ExprKind::AddrOf(..) => self.escaped = true,
+                                hir::ExprKind::MethodCall(_, receiver, ..)
+                                    if receiver.hir_id == deref.hir_id =>
+                                {
+                                    let read_only = self
+                                        .check
+                                        .type_dependent_def_id(outer.hir_id)
+                                        .is_some_and(|method| {
+                                            let sig = self.tcx.fn_sig(method).instantiate_identity().skip_binder();
+                                            !matches!(
+                                                sig.inputs().first().map(|t| t.kind()),
+                                                Some(ty::Ref(_, _, hir::Mutability::Mut))
+                                            )
+                                        });
+                                    if !read_only {
+                                        self.escaped = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                hir::intravisit::walk_expr(self, expr);
+            }
+        }
         let mut scan = Scan { writes: Vec::new() };
         hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
+        let mut escapes = Escapes {
+            check: &self.check,
+            tcx: self.tcx,
+            entry_key,
+            escaped: false,
+        };
+        hir::intravisit::Visitor::visit_expr(&mut escapes, body.value);
+        if escapes.escaped {
+            return false;
+        }
         let mut entry_writes = Vec::new();
         for write_id in scan.writes {
             let hir::Node::Expr(write_expr) = self.tcx.hir_node(write_id) else {
@@ -21255,17 +21325,31 @@ let {mapped}: {output_text} = {value}
         if entry_writes.len() != 1 {
             return false;
         }
-        // the single write must be the complete final statement
+        // the single write must be the complete final statement — either the
+        // last semicolon statement, the block tail expression, or the whole
+        // body of a bare closure. In every shape evaluation of the right side
+        // completes before the single store, so no trap can observe a partial
+        // mutation the deferred writeback would fail to reproduce.
+        if body.value.hir_id == entry_writes[0] {
+            return true;
+        }
         let hir::ExprKind::Block(blk, _) = body.value.kind else {
             return false;
         };
+        if let Some(tail) = blk.expr
+            && tail.hir_id == entry_writes[0]
+        {
+            return true;
+        }
         let Some(last) = blk.stmts.last() else {
             return false;
         };
-        let hir::StmtKind::Semi(final_expr) = last.kind else {
-            return false;
-        };
-        final_expr.hir_id == entry_writes[0]
+        match last.kind {
+            hir::StmtKind::Semi(final_expr) | hir::StmtKind::Expr(final_expr) => {
+                final_expr.hir_id == entry_writes[0]
+            }
+            _ => false,
+        }
     }
 
     // The same immediate-chain shape for concrete hash maps: the Entry
