@@ -8813,8 +8813,9 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
     // and the pure condition has no order-dependent effects. The admitted
     // constant value is deliberately narrow: data construction only, with no
     // arithmetic, indexing or calls other than enum/struct constructors.
-    fn order_free_validation_loop(
-        &mut self,
+    pub(crate) fn order_free_validation_loop(
+        tcx: TyCtxt<'tcx>,
+        check: &ty::TypeckResults<'tcx>,
         pat: &Pat<'tcx>,
         body: &'tcx Expr<'tcx>,
     ) -> bool {
@@ -8865,7 +8866,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         let E::If(cond, then, None) = body.kind else {
             return false;
         };
-        if !Self::pure_total_expr(self.tcx, &self.check, cond, 0) {
+        if !Self::pure_total_expr(tcx, check, cond, 0) {
             return false;
         }
         let Some(then) = Self::sole_expr(then) else {
@@ -8874,7 +8875,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         let E::Ret(Some(value)) = then.kind else {
             return false;
         };
-        value_is_order_free(&self.check, item, value, 0)
+        value_is_order_free(check, item, value, 0)
     }
 
     fn moves_pair_key(&self, callback: &'tcx Expr<'tcx>) -> bool {
@@ -11358,7 +11359,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         // an adapter that could select or mutate an order-dependent subset.
         let validation = matches!(self.check.expr_ty(source).kind(),
             ty::Ref(_, inner, hir::Mutability::Not) if self.program.types.hash_set(*inner))
-            && self.order_free_validation_loop(field.pat, some.body);
+            && Self::order_free_validation_loop(self.tcx, &self.check, field.pat, some.body);
         let order_free = validation || self.order_free_rebuild_loop(source, field.pat, some.body);
         self.hash_reduce = if order_free { 6 } else { 0 };
         let pipelined = self.pipeline(source, false, &mut setup, &mut steps, &mut item);
