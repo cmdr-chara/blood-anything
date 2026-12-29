@@ -3095,6 +3095,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         let site = site_override.unwrap_or_else(|| self.check.node_args(e.hir_id));
         let tcx = self.tcx;
+        let snapshot_conversion = self.snapshot_slice_conversions.contains(&e.hir_id);
         // The receiver itself can be an anonymous projection when calls
         // are chained. Check it before deriving witness parameter names.
         if site.types().any(|arg| crate::types::contains_opaque_trait_return(tcx, arg)) {
@@ -4666,7 +4667,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && method_name == "as_ref";
         let view_row = if slice_loan {
             " from { arg0 }"
-        } else if shared_slice_output || deref_view || as_ref_view {
+        } else if shared_slice_output || deref_view || as_ref_view || snapshot_conversion {
             let [input] = declared.inputs() else {
                 return Err("ambiguous trait view provenance".into());
             };
@@ -4676,6 +4677,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             // Reinterpreting a slice of T as bytes needs a representation
             // guarantee which an unconstrained Blood witness cannot provide.
             if !as_ref_view
+                && !snapshot_conversion
                 && !matches!(*declared.output().kind(), ty::Ref(out, target, hir::Mutability::Not)
                     if region == out && (deref_view || target == source
                         || method_has_receiver && source == tcx.types.self_param

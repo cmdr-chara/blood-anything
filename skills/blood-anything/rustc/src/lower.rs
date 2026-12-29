@@ -409,6 +409,7 @@ pub struct Lower<'a, 'tcx> {
     local_fn_closures: HashSet<hir::HirId>,
     pub default_reductions: HashSet<(DefId, u32)>,
     byte_buffer_casts: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
+    snapshot_slice_conversions: HashSet<hir::HirId>,
     byte_cursors: HashMap<hir::HirId, ByteCursor>,
     byte_const_sources: HashMap<hir::HirId, (String, String)>,
     raw_byte_slices: HashMap<hir::HirId, RawByteSlice<'tcx>>,
@@ -796,6 +797,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             local_fn_closures: HashSet::new(),
             default_reductions: HashSet::new(),
             byte_buffer_casts: HashMap::new(),
+            snapshot_slice_conversions: HashSet::new(),
             byte_cursors,
             byte_const_sources: HashMap::new(),
             raw_byte_slices: HashMap::new(),
@@ -14985,9 +14987,46 @@ let {pair} = {value}[{at}].clone()
                             ty::Slice(element) if element.has_non_region_param()
                         );
                         if generic_element {
-                            return Err("generic slice snapshot field".into());
+                            let element = match element_ty.kind() {
+                                ty::Slice(element) => *element,
+                                _ => return Err("generic slice snapshot field".into()),
+                            };
+                            let sealed = if element.is_numeric() || element.is_bool() {
+                                !crate::types::wide_int(element)
+                            } else if let ty::Param(param) = element.kind() {
+                                self.program.types.sealed_scalar_param(self.id, param.index)
+                            } else {
+                                false
+                            };
+                            if !sealed {
+                                return Err("generic slice snapshot field".into());
+                            }
+                            // The conversion result is consumed before it can
+                            // escape. Shared slice memory is immutable for the
+                            // Rust borrow, so copying these bitwise scalar
+                            // elements once is the exact owned snapshot.
+                            self.snapshot_slice_conversions.insert(field.expr.hir_id);
+                            let element_text = self.ty(element)?;
+                            let copy = self.copy_witness(element)?;
+                            let source = self.expr(field.expr)?;
+                            let slice = self.unique_local(format!(
+                                "baSnapshotSlice{}",
+                                field.expr.hir_id.local_id.as_u32()
+                            ));
+                            let items = self.unique_local(format!(
+                                "baSnapshotItems{}",
+                                field.expr.hir_id.local_id.as_u32()
+                            ));
+                            let at = self.unique_local(format!(
+                                "baSnapshotAt{}",
+                                field.expr.hir_id.local_id.as_u32()
+                            ));
+                            format!(
+                                "{{\n let {slice}: [{element_text}] = {source}\n let {items}: Vec<{element_text}> = []\n for {at} in 0u64..{slice}.len() {{ {items}.push({copy}.copy_value({slice}[{at}])) }}\n {items}\n}}"
+                            )
+                        } else {
+                            format!("(({})[..]).to_vec()", self.expr(field.expr)?)
                         }
-                        format!("(({})[..]).to_vec()", self.expr(field.expr)?)
                     } else {
                         let adjusted = self.check.expr_ty_adjusted(field.expr);
                         if matches!(adjusted.kind(), ty::Ref(_, _, hir::Mutability::Not))

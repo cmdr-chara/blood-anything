@@ -963,3 +963,244 @@ test "flat samples to vec" {{
             output = native.stdout + native.stderr
             self.assertEqual(native.returncode, 0, output[-2500:])
             self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", output)
+
+MONO_SOURCE = r'''
+mod seal {
+    pub trait Seal {}
+    impl Seal for u8 {}
+    impl Seal for u16 {}
+}
+pub trait Closed: seal::Seal + Copy {}
+impl Closed for u8 {}
+impl Closed for u16 {}
+pub trait Pix: Copy {
+    type Sub;
+    fn channels(&self) -> &[Self::Sub];
+}
+#[derive(Copy, Clone)]
+pub struct Guarded(pub [u8; 1]);
+impl Pix for Guarded {
+    type Sub = u8;
+    fn channels(&self) -> &[u8] {
+        assert!(self.0[0] != 99, "guard");
+        &self.0
+    }
+}
+#[derive(Copy, Clone)]
+pub struct Flex(pub [u8; 2]);
+impl Pix for Flex {
+    type Sub = u8;
+    fn channels(&self) -> &[u8] {
+        let len = if self.0[0] == 0 { 0 } else { 1 };
+        &self.0[..len]
+    }
+}
+#[derive(Copy, Clone)]
+pub struct Wide(pub [u16; 2]);
+impl Pix for Wide {
+    type Sub = u16;
+    fn channels(&self) -> &[u16] {
+        &self.0[..1]
+    }
+}
+pub struct Flat<B> { pub samples: B, pub width: u32 }
+pub fn mono<'a, S: Closed, P: Pix<Sub = S>>(pixel: &'a P, width: u32) -> Flat<&'a [S]> {
+    Flat { samples: pixel.channels(), width }
+}
+pub fn caller(pixel: &Guarded) -> u8 {
+    mono::<u8, Guarded>(pixel, 7).samples[0]
+}
+pub fn caller_two(pixel: &Guarded) -> u8 {
+    caller(pixel)
+}
+pub fn flexer(pixel: &Flex) -> usize {
+    mono::<u8, Flex>(pixel, 3).samples.len()
+}
+pub fn wide_caller(pixel: &Wide) -> u16 {
+    mono::<u16, Wide>(pixel, 4).samples[0]
+}
+pub fn negative_open<'a, S: Copy, P: Pix<Sub = S>>(pixel: &'a P, width: u32) -> Flat<&'a [S]> {
+    Flat { samples: pixel.channels(), width }
+}
+#[derive(Copy, Clone)]
+pub struct NonScalar(pub u8);
+mod mixed_seal {
+    pub trait MixedSeal {}
+    impl MixedSeal for u8 {}
+    impl MixedSeal for super::NonScalar {}
+}
+pub trait MixedClosed: mixed_seal::MixedSeal + Copy {}
+impl MixedClosed for u8 {}
+impl MixedClosed for NonScalar {}
+pub fn negative_mixed<'a, S: MixedClosed, P: Pix<Sub = S>>(pixel: &'a P, width: u32) -> Flat<&'a [S]> {
+    Flat { samples: pixel.channels(), width }
+}
+mod char_seal {
+    pub trait CharSeal {}
+    impl CharSeal for u8 {}
+    impl CharSeal for char {}
+}
+pub trait CharClosed: char_seal::CharSeal + Copy {}
+impl CharClosed for u8 {}
+impl CharClosed for char {}
+pub fn negative_char<'a, S: CharClosed, P: Pix<Sub = S>>(pixel: &'a P, width: u32) -> Flat<&'a [S]> {
+    Flat { samples: pixel.channels(), width }
+}
+'''
+
+MONO_ORACLE = r'''
+fn main() {
+    let guarded = app::Guarded([5]);
+    assert_eq!(app::mono::<u8, app::Guarded>(&guarded, 9).samples, &[5]);
+    assert_eq!(app::mono::<u8, app::Guarded>(&guarded, 9).width, 9);
+    assert_eq!(app::caller(&guarded), 5);
+    assert_eq!(app::caller_two(&guarded), 5);
+    assert_eq!(app::flexer(&app::Flex([0, 8])), 0);
+    assert_eq!(app::flexer(&app::Flex([6, 8])), 1);
+    assert_eq!(app::mono::<u16, app::Wide>(&app::Wide([300, 400]), 4).samples, &[300]);
+    assert_eq!(app::wide_caller(&app::Wide([301, 400])), 301);
+    assert!(std::panic::catch_unwind(|| {
+        app::mono::<u8, app::Guarded>(&app::Guarded([99]), 1);
+    }).is_err());
+}
+'''
+
+
+@unittest.skipUnless(shutil.which("blood") and shutil.which("cargo"), "requires cargo and Blood")
+class MonocolorSnapshot(unittest.TestCase):
+    def test_sealed_scalar_channel_snapshot_matches_rust(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package = root / "app"
+            (package / "src").mkdir(parents=True)
+            (package / "Cargo.toml").write_text('[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n')
+            (package / "src/lib.rs").write_text(MONO_SOURCE)
+            (package / "src/main.rs").write_text(MONO_ORACLE)
+            oracle = subprocess.run(["cargo", "run", "--quiet"], cwd=package, capture_output=True, text=True, timeout=600)
+            self.assertEqual(oracle.returncode, 0, oracle.stdout + oracle.stderr)
+
+            port = root / "port"
+            translated = subprocess.run([*CLI, package / "Cargo.toml", port], capture_output=True, text=True, timeout=600)
+            self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["name"]: item for item in report["functions"]}
+            for name in ["mono", "caller", "caller_two", "flexer", "wide_caller"]:
+                self.assertIsNone(functions[name]["todo"], (name, functions[name]["todo"]))
+            self.assertEqual(functions["negative_open"]["todo"], "generic slice snapshot field")
+            self.assertEqual(functions["negative_mixed"]["todo"], "generic slice snapshot field")
+            self.assertEqual(functions["negative_char"]["todo"], "generic slice snapshot field")
+            blood = (port / "port.blood").read_text()
+            self.assertIn("pub fn mono<S: Copy + BaTrait_std_marker_Copy, P: Copy + BaTrait_Pix<S>>(pixel: P, width: u32) -> Flat<Vec<S>>", blood)
+            self.assertIn("impl BaTrait_Pix<u8> for Flex", blood)
+
+            (port / "monocolor_test.blood").write_text('''namespace baport
+test "monocolor channel snapshots" {
+    let direct = mono<u8, Guarded>(Guarded { field0: [5u8] }, 9u32)
+    assert direct.samples == [5u8]
+    assert direct.width == 9u32
+    let instance = mono__u8_Guarded(Guarded { field0: [6u8] }, 7u32)
+    assert instance.samples == [6u8]
+    assert caller(Guarded { field0: [7u8] }) == 7u8
+    assert caller_two(Guarded { field0: [8u8] }) == 8u8
+    assert flexer(Flex { field0: [0u8, 8u8] }) == 0u64
+    assert flexer(Flex { field0: [6u8, 8u8] }) == 1u64
+    let wide_direct = mono<u16, Wide>(Wide { field0: [300u16, 400u16] }, 4u32)
+    assert wide_direct.samples == [300u16]
+    assert wide_caller(Wide { field0: [301u16, 400u16] }) == 301u16
+}
+''')
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            check = subprocess.run(["blood", "check", "--json", "--all-errors", "--db", root / "check.db", "."], cwd=port, env=env, capture_output=True, text=True, timeout=600)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+            native = subprocess.run(["blood", "test", "monocolor_test.blood", "--engine", "native", "--db", root / "native.db"], cwd=port, env=env, capture_output=True, text=True, timeout=600)
+            output = native.stdout + native.stderr
+            self.assertEqual(native.returncode, 0, output[-2500:])
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", output)
+
+            (port / "monocolor_panic_test.blood").write_text('''namespace baport
+test "monocolor channels panic propagates" {
+    let _ = mono<u8, Guarded>(Guarded { field0: [99u8] }, 1u32)
+}
+''')
+            panic = subprocess.run(["blood", "test", "monocolor_panic_test.blood", "--engine", "native", "--db", root / "panic.db"], cwd=port, env=env, capture_output=True, text=True, timeout=600)
+            panic_output = panic.stdout + panic.stderr
+            self.assertNotEqual(panic.returncode, 0, panic_output)
+            self.assertIn("blood trap: assertion_failed", panic_output)
+            self.assertIn("listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0", panic_output)
+
+
+
+@unittest.skipUnless(flat_samples_installed(), "requires Blood, pinned rustc and BA_IMAGE_CHECKOUT")
+class ImageFlatSamplesMonocolor(unittest.TestCase):
+    def test_flat_samples_with_monocolor_matches_rust(self):
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=Path(IMAGE), text=True).strip()
+        self.assertEqual(revision, FLAT_IMAGE_REVISION)
+        source = (Path(IMAGE) / "src/images/flat.rs").read_text()
+        self.assertIn("samples: pixel.channels()", source)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            oracle = root / "oracle"
+            (oracle / "src").mkdir(parents=True)
+            (oracle / "Cargo.toml").write_text(f'''[package]
+name = "monocolor-oracle"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+image = {{ path = {json.dumps(str(Path(IMAGE).resolve()))}, default-features = false }}
+''')
+            (oracle / "src/main.rs").write_text(r'''use image::{FlatSamples, Luma};
+fn main() {
+    let pixel = Luma([7u8]);
+    let out: FlatSamples<&[u8]> = FlatSamples::with_monocolor(&pixel, 3, 2);
+    assert_eq!(out.samples, &[7]);
+    assert_eq!(out.layout.channels, 1);
+    assert_eq!(out.layout.channel_stride, 1);
+    assert_eq!(out.layout.width, 3);
+    assert_eq!(out.layout.width_stride, 0);
+    assert_eq!(out.layout.height, 2);
+    assert_eq!(out.layout.height_stride, 0);
+    assert_eq!(out.color_hint, None);
+
+    let empty: FlatSamples<&[u8]> = FlatSamples::with_monocolor(&pixel, 0, u32::MAX);
+    assert_eq!(empty.samples, &[7]);
+    assert_eq!(empty.layout.width, 0);
+    assert_eq!(empty.layout.height, u32::MAX);
+}
+''')
+            run = subprocess.run(["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"], cwd=oracle, capture_output=True, text=True, timeout=600)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+            port = root / "port"
+            translated = subprocess.run([*CLI, Path(IMAGE) / "Cargo.toml", port], capture_output=True, text=True, timeout=600)
+            self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["rust"]: item for item in report["functions"]}
+            self.assertIsNone(functions["images::flat::FlatSamples::<&'buf [Subpixel]>::with_monocolor"]["todo"])
+            base = NATIVE[:NATIVE.index('\ntest "')]
+            (port / "monocolor_image_test.blood").write_text(base + r'''
+test "flat samples with monocolor" {
+    let direct_generic = images__flat__FlatSamples___buf__Subpixel___with_monocolor<u8, Luma<u8>>(Luma<u8> { field0: [7u8] }, 3u32, 2u32)
+    assert direct_generic.samples == [7u8]
+    assert direct_generic.layout.channels == 1u8
+    assert direct_generic.layout.channel_stride == 1u64
+    assert direct_generic.layout.width == 3u32
+    assert direct_generic.layout.width_stride == 0u64
+    assert direct_generic.layout.height == 2u32
+    assert direct_generic.layout.height_stride == 0u64
+    assert match direct_generic.color_hint { .Some(color) => false, .None => true }
+
+    let empty = images__flat__FlatSamples___buf__Subpixel___with_monocolor<u8, Luma<u8>>(Luma<u8> { field0: [7u8] }, 0u32, 4294967295u32)
+    assert empty.samples == [7u8]
+    assert empty.layout.width == 0u32
+    assert empty.layout.height == 4294967295u32
+}
+''')
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            check = subprocess.run(["blood", "check", "--json", "--all-errors", "--db", root / "check.db", "."], cwd=port, env=env, capture_output=True, text=True, timeout=600)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+            native = subprocess.run(["blood", "test", "monocolor_image_test.blood", "--engine", "native", "--db", root / "native.db"], cwd=port, env=env, capture_output=True, text=True, timeout=600)
+            output = native.stdout + native.stderr
+            self.assertEqual(native.returncode, 0, output[-2500:])
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", output)

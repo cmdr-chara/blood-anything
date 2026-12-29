@@ -1262,6 +1262,57 @@ impl<'tcx> Types<'tcx> {
         })
     }
 
+    // A parameter bounded by a trait sealed behind a crate-private supertrait
+    // can only instantiate to that seal's concrete implementations. When all
+    // of them are scalar values, copying the parameter is bitwise and has no
+    // implementation-specific behavior. This is a rustc coherence proof, not
+    // a syntactic check for a trait or type name.
+    pub fn sealed_scalar_param(&self, id: DefId, index: u32) -> bool {
+        let tcx = self.tcx;
+        let scalar = |ty: Ty<'_>| {
+            (ty.is_numeric() || ty.is_bool()) && !crate::types::wide_int(ty)
+        };
+        let sealed_trait = |owner: DefId| {
+            let mut traits = vec![owner];
+            traits.extend(tcx.supertrait_def_ids(owner));
+            traits.into_iter().any(|seal| {
+                if !seal.is_local()
+                    || tcx
+                        .effective_visibilities(())
+                        .is_exported(seal.expect_local())
+                {
+                    return false;
+                }
+                let Some(impls) = self.all_trait_impls.get(&seal) else {
+                    return false;
+                };
+                !impls.is_empty()
+                    && impls.iter().all(|&imp| {
+                        if tcx.impl_polarity(imp) != ty::ImplPolarity::Positive
+                            || tcx.generics_of(imp).count() != 0
+                        {
+                            return false;
+                        }
+                        let implementor = tcx
+                            .impl_trait_ref(imp)
+                            .instantiate_identity()
+                            .skip_normalization()
+                            .self_ty();
+                        !implementor.has_non_region_param() && scalar(implementor)
+                    })
+            })
+        };
+        tcx.param_env(id).caller_bounds().any(|clause| {
+            let Some(bound) = clause.as_trait_clause() else {
+                return false;
+            };
+            let tr = bound.skip_binder();
+            matches!(tr.self_ty().kind(), ty::Param(param) if param.index == index)
+                && tr.def_id().is_local()
+                && sealed_trait(tr.def_id())
+        })
+    }
+
     // Every concrete implementation of a local trait whose associated type is
     // a fixed array of real `core::mem::MaybeUninit<u8>`. The layout queries
     // rule out padding or alignment changing the byte view; type identity is
