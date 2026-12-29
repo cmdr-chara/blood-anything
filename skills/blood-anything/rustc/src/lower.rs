@@ -18,6 +18,8 @@ mod field_dispatch;
 pub(crate) use field_dispatch::FieldDispatch;
 mod field_take;
 pub(crate) use field_take::FieldTake;
+mod rc_projection;
+pub(crate) use rc_projection::RcProjection;
 pub(crate) use hook_dispatch::HookDispatch;
 pub(crate) use global_objects::static_handle_writer;
 mod cursors;

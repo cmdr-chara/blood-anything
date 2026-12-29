@@ -3406,16 +3406,18 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     pub(super) fn rc_address(&mut self, binding: hir::HirId) -> Code {
+        let name = self.rc_identity_token(binding)?.to_owned();
+        self.expose_rc_address(&name)
+    }
+
+    pub(super) fn expose_rc_address(&mut self, name: &str) -> Code {
         // The provider must expose the real Rc data address on this call.
         // Identity tokens alone are only meaningful under equality.
         let service = "BaRcAddress";
         if self.unique_local(service.into()) != service {
             return Err("shadowed Rc address provider".into());
         }
-        let code = format!(
-            "{service}.expose({}.token)",
-            self.rc_identity_token(binding)?
-        );
+        let code = format!("{service}.expose({name}.token)");
         self.program
             .types
             .witness_declarations
@@ -4247,6 +4249,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("unproved shared cell assignment".into());
             }
+        } else if let Some(projection) = &function.rc_projection {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].rc_projection.as_ref()
+                    .is_some_and(|caller| caller.forwards(projection, key.id, args))
+            {
+                return Err("unproved Rc identity projection".into());
+            }
         } else if let Some(builder) = &function.callback_builder {
             if bound_args.is_some() || payload.is_some()
                 || !self.program.functions[&self.key].callback_builder.as_ref()
@@ -4802,6 +4811,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             // callee. The provider needs the wrapper, not just its Rc id.
             if index == 0 && function.indexed_read.is_some() {
                 values.push(self.program.functions[&self.key].params[0].0.clone());
+                continue;
+            }
+            // RcProjection::forwards checked the exact fields and argument order.
+            if function.rc_projection.as_ref().is_some_and(|p| index < p.arity()) {
+                values.push(self.program.functions[&self.key].params[index].0.clone());
                 continue;
             }
             // The same Rust input may lower to a snapshot or an identity.
