@@ -107,6 +107,7 @@ def view_witness(pixel, channels):
     writes = "\n".join(
         f"        data[start + {i}u64] = value.field0[{i}]" for i in range(channels)
     )
+    reads = ", ".join(f"data[start + {i}u64]" for i in range(channels))
     return f"""
 impl BaTrait_std_cmp_PartialEq for {pixel} {{
     fn eq(a: Self, b: Self) -> bool {{ a.field0 == b.field0 }}
@@ -115,6 +116,9 @@ impl BaView_BaTrait_image_Pixel_from_slice_mut<u8> for {pixel} {{
     fn prepare(mut data: [u8], start: u64, end: u64, tag: Option<Self>) -> () {{
         assert end <= data.len()
         assert end == start + {channels}u64
+    }}
+    fn get(data: [u8], start: u64, end: u64) -> Self {{
+        {pixel} {{ field0: [{reads}] }}
     }}
     fn put(mut data: [u8], start: u64, end: u64, move value: Self) -> () {{
 {writes}
