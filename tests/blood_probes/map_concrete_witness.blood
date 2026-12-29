@@ -1,0 +1,54 @@
+pub trait BaTrait_std_iter_Iterator<Self_Item> {
+    fn next(mut arg0: Self) -> Option<Self_Item>
+}
+
+pub struct Ext_std__iter__Map<I, F> { iter: I, f: F }
+
+pub struct BaFpU64U64 { f: fn(u64) -> u64 }
+
+impl BaTrait_std_iter_Iterator<u64> for Ext_std__iter__Map<Counter, BaFpU64U64> {
+    fn next(mut arg0: Self) -> Option<u64> {
+        let baMapCur = move arg0.iter
+        let baMapOut = BaTrait_std_iter_Iterator.next(mut baMapCur)
+        arg0.iter = baMapCur
+        match baMapOut {
+            .Some(baMapItem) => {
+                let g: fn(u64) -> u64 = arg0.f.f
+                .Some(g(baMapItem))
+            },
+            .None => .None,
+        }
+    }
+}
+
+pub struct Counter { pos: u64, end: u64 }
+
+impl BaTrait_std_iter_Iterator<u64> for Counter {
+    fn next(mut arg0: Self) -> Option<u64> {
+        if arg0.pos >= arg0.end {
+            .None
+        } else {
+            arg0.pos += 1
+            .Some(arg0.pos)
+        }
+    }
+}
+
+pub fn drive() -> u64 {
+    let m: Ext_std__iter__Map<Counter, BaFpU64U64> = Ext_std__iter__Map<Counter, BaFpU64U64> {
+        iter: Counter { pos: 0, end: 3 },
+        f: BaFpU64U64 { f: |x: u64| x * 2 },
+    }
+    let total: u64 = 0
+    while true {
+        match BaTrait_std_iter_Iterator.next(mut m) {
+            .Some(x) => total += x,
+            .None => break,
+        }
+    }
+    total
+}
+
+test "concrete map witness" {
+    assert drive() == 12u64
+}
