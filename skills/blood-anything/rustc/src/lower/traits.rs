@@ -2976,7 +2976,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             return false;
         };
         let builtin = match fields {
-            [_] => self.tcx.is_lang_item(def.did(), crate::LangItem::RangeTo),
+            [_] => self.tcx.is_lang_item(def.did(), crate::LangItem::RangeTo)
+                || self.tcx.is_lang_item(def.did(), crate::LangItem::RangeFrom),
             [start, _] => start.ident.name.as_str() == "start"
                 && self.tcx.is_lang_item(def.did(), crate::LangItem::Range),
             _ => false,
@@ -2991,6 +2992,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && self.check.expr_adjustments(input).is_empty()
                 && (self.expr_local(input).is_some() || matches!(input.kind, E::Lit(_)))
         })
+    }
+
+    // Keep each nested slice as its own checked range. Combining offsets
+    // could hide a failed inner bound or overflow during addition.
+    fn direct_slice_place(&self, expr: &'tcx Expr<'tcx>, bounded: bool) -> bool {
+        match expr.kind {
+            E::Path(hir::QPath::Resolved(_, path)) => matches!(path.res, Res::Local(_)),
+            E::Index(base, range, _) => {
+                matches!(self.check.expr_ty(base).peel_refs().kind(), ty::Array(..) | ty::Slice(_))
+                    && (self.range_full(range) || bounded && self.direct_slice_bounds(range))
+                    && self.direct_slice_place(base, bounded)
+            }
+            _ => false,
+        }
     }
 
     // Resolving a generic projection can return no Instance even though
@@ -4020,16 +4035,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     E::Index(..) if self.loan_receivers.contains_key(&peeled.hir_id) => true,
                     // Direct slices of local storage stay writable. Evaluate
                     // checked bounds last and keep the loan inside the call.
-                    E::Index(base, range, _) => {
-                        let bounded = index + 1 == args.len()
-                            && !self.borrowed_ty(sig.output())
-                            && self.direct_slice_bounds(range);
-                        (self.range_full(range) || bounded)
-                            && matches!(base.kind, E::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, Res::Local(_)))
-                            && matches!(
-                                self.check.expr_ty(base).peel_refs().kind(),
-                                ty::Array(..) | ty::Slice(_)
-                            )
+                    E::Index(..) => {
+                        let bounded = index + 1 == args.len() && !self.borrowed_ty(sig.output());
+                        self.direct_slice_place(peeled, bounded)
                             && matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if inner.is_slice())
                     }
                     _ => false,

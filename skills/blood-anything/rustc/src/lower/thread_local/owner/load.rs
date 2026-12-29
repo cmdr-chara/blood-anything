@@ -1,10 +1,11 @@
-//! Reading the original cell creates a fresh strong reference. Only the
+//! Reading the original key creates a fresh strong reference. Only the
 //! caller that returns it directly can currently consume this result.
 use super::*;
 use crate::program::direct_tail;
 
 #[derive(PartialEq)]
 enum Access {
+    Direct,
     Shared,
     Optional,
     InsertDefault,
@@ -99,11 +100,10 @@ fn prove_clone<'tcx>(
     output: Ty<'tcx>,
 ) -> Option<Access> {
     let tcx = types.tcx;
-    let ty::Adt(cell, args) = *cell_ty.kind() else {
-        return None;
-    };
-    if !tcx.is_diagnostic_item(sym::RefCell, cell.did()) {
-        return None;
+    let direct =
+        tcx.erase_and_anonymize_regions(cell_ty) == output && types.rc_target(output).is_some();
+    if direct && clone_item(tcx, check, callback, output) {
+        return Some(Access::Direct);
     }
     let E::Closure(closure) = callback.kind else {
         return None;
@@ -117,9 +117,41 @@ fn prove_clone<'tcx>(
     while let E::Block(_, None) = cloned.kind {
         cloned = direct_tail(cloned)?;
     }
-    let E::MethodCall(_, source, [], _) = cloned.kind else {
+    if !unchanged(tcx, check, cloned) {
+        return None;
+    }
+    let source = match cloned.kind {
+        E::Call(item, [arg]) if direct && clone_item(tcx, check, item, output) => arg,
+        E::MethodCall(_, receiver, [], _)
+            if tcx.is_lang_item(
+                check.type_dependent_def_id(cloned.hir_id)?,
+                crate::LangItem::CloneFn,
+            ) && tcx.erase_and_anonymize_regions(check.node_args(cloned.hir_id).type_at(0))
+                == output =>
+        {
+            receiver
+        }
+        _ => return None,
+    };
+    if direct {
+        if check.expr_adjustments(source).iter().any(|adj| {
+            !matches!(
+                adj.kind,
+                Adjust::Deref(ty::adjustment::DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+            )
+        }) {
+            return None;
+        }
+        return matches!(source.kind, E::Path(ref path)
+            if check.qpath_res(path, source.hir_id) == Res::Local(handle))
+        .then_some(Access::Direct);
+    }
+    let ty::Adt(cell, args) = *cell_ty.kind() else {
         return None;
     };
+    if !tcx.is_diagnostic_item(sym::RefCell, cell.did()) {
+        return None;
+    }
     let stored = tcx.erase_and_anonymize_regions(args.type_at(0));
     let (guard, access, method) = if stored == output {
         let access = if types.option_payload(output).is_some() {
@@ -149,16 +181,28 @@ fn prove_clone<'tcx>(
             .ty_adt_def()?
             != cell
         || tcx.item_name(borrow).as_str() != method
-        || !tcx.is_lang_item(
-            check.type_dependent_def_id(cloned.hir_id)?,
-            crate::LangItem::CloneFn,
-        )
-        || tcx.erase_and_anonymize_regions(check.node_args(cloned.hir_id).type_at(0)) != output
-        || !unchanged(tcx, check, cloned)
     {
         return None;
     }
     Some(access)
+}
+
+fn clone_item<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    callback: &Expr<'tcx>,
+    output: Ty<'tcx>,
+) -> bool {
+    let E::Path(ref path) = callback.kind else {
+        return false;
+    };
+    let ty::FnDef(id, args) = *check.expr_ty(callback).kind() else {
+        return false;
+    };
+    check.qpath_res(path, callback.hir_id) == Res::Def(DefKind::AssocFn, id)
+        && tcx.is_lang_item(id, crate::LangItem::CloneFn)
+        && tcx.erase_and_anonymize_regions(args.skip_binder().type_at(0)) == output
+        && check.expr_adjustments(callback).is_empty()
 }
 
 // Only a resolved Default::default function item has no captures, no
@@ -207,6 +251,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         };
         let prefix = match proof.access {
+            Access::Direct => "BaThreadRetain",
             Access::InsertDefault => "BaThreadDefault",
             _ => "BaThreadLoad",
         };
@@ -218,13 +263,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         // A conflict traps in borrow before a guard is installed. For
         // optional slots false means a successfully borrowed empty slot.
         let acquire = match proof.access {
-            Access::Shared => "fn borrow();",
-            Access::Optional => "fn borrow() -> bool;",
-            Access::InsertDefault => "fn borrow_mut() -> bool;\n    fn insert_default() -> bool;",
+            Access::Direct => None,
+            Access::Shared => Some("fn borrow();"),
+            Access::Optional => Some("fn borrow() -> bool;"),
+            Access::InsertDefault => {
+                Some("fn borrow_mut() -> bool;\n    fn insert_default() -> bool;")
+            }
         };
-        let decl = format!(
-            "pub service {service} {{\n    {acquire}\n    fn retain() -> {owner};\n    fn release();\n}}"
-        );
+        let retain = format!("fn retain() -> {owner};");
+        let methods = match acquire {
+            None => retain,
+            Some(borrow) => format!("{borrow}\n    {retain}\n    fn release();"),
+        };
+        let decl = format!("pub service {service} {{\n    {methods}\n}}");
         self.program
             .types
             .witness_declarations
@@ -232,6 +283,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             .entry(service.clone())
             .or_insert(decl);
         self.effects.needs.insert(service.clone());
+        // A LocalKey<Rc<_>> needs no RefCell access. The provider enters
+        // the actual key, including lazy initialization or TLS teardown,
+        // and increments its strong count without borrowing the pointee.
+        if proof.access == Access::Direct {
+            return Ok(Some(format!("{service}.retain()")));
+        }
         let release = format!("defer {service}.release()");
         let lines = if proof.access == Access::Optional {
             let present = self.unique_local("baPresent".into());

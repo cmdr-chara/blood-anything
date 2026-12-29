@@ -374,7 +374,10 @@ class ReborrowWitnessTest(unittest.TestCase):
         port = Path(out, "port.blood").read_text()
         self.assertIn("fill_prefix", names)
         self.assertIn("fill_middle", names)
-        for name in ("fill_custom", "fill_computed", "fill_effect"):
+        self.assertIn("fill_window", names)
+        self.assertIn("forward_window", names)
+        self.assertIn("indirect_window", names)
+        for name in ("fill_custom", "fill_computed", "fill_effect", "nested_effect"):
             self.assertRegex(port, rf"// TODO {name} .*trait operation receiver")
         test = """namespace baport
 
@@ -427,6 +430,12 @@ test "a bounded mutable view leaves the tail intact" {
     assert f.pos == 3 && buf[0] == 8 && buf[1] == 9 && buf[2] == 3
     assert match (try fill_middle<Feed>(mut f, mut buf, 2)) { .Ok(_) => true, _ => false }
     assert f.pos == 4 && buf[0] == 8 && buf[1] == 10 && buf[2] == 3
+    f.pos = 0
+    assert match (try fill_window<Feed>(mut f, mut buf, 3, 0)) { .Ok(_) => true, _ => false }
+    assert match (try indirect_window<Feed>(mut f, mut buf, 2)) { .Ok(_) => true, _ => false }
+    assert f.pos == 2 && buf[0] == 8 && buf[1] == 7 && buf[2] == 8
+    assert match (try fill_window<Feed>(mut f, mut buf, 0, 3)) { .Err(e) => e.value.kind == BaIoErrorKind.UnexpectedEof, _ => false }
+    assert f.pos == 2 && buf[0] == 8 && buf[1] == 7 && buf[2] == 8
 }
 test "full slices write into the original array and caller slice" {
     let f = Feed { bytes: [7, 8, 9, 10], pos: 0 }
@@ -536,6 +545,18 @@ pub fn fill_prefix<R: Read>(r: &mut R, buf: &mut [u8], n: usize) -> io::Result<(
 }
 pub fn fill_middle<R: Read>(r: &mut R, buf: &mut [u8], n: u8) -> io::Result<()> {
     r.read_exact(&mut buf[1..n as usize])
+}
+pub fn fill_window<R: Read>(r: &mut R, buf: &mut [u8], offset: usize, n: usize) -> io::Result<()> {
+    r.read_exact(&mut buf[offset..][..n])
+}
+pub fn forward_window<R: Read>(r: &mut R, buf: &mut [u8], n: usize) -> io::Result<()> {
+    fill_window(r, buf, 1, n)
+}
+pub fn indirect_window<R: Read>(r: &mut R, buf: &mut [u8], n: usize) -> io::Result<()> {
+    forward_window(r, buf, n)
+}
+pub fn nested_effect<R: Read>(r: &mut R, buf: &mut [u8], n: &mut usize) -> io::Result<()> {
+    r.read_exact(&mut buf[{ *n += 1; *n }..][..1])
 }
 pub fn fill_effect<R: Read>(r: &mut R, buf: &mut [u8], n: &mut u8) -> io::Result<()> {
     r.read_exact(&mut buf[0..{ *n += 1; *n } as usize])

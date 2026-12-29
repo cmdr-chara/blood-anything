@@ -97,8 +97,58 @@ fn main() {
 }
 '''
 
-REJECTED = """
+ADDRESS = """
 fn address(a: &Handle) -> usize { Rc::as_ptr(&a.0) as usize }
+fn address_of<T>(a: &Slot<T>) -> usize { Rc::as_ptr(a) as *const () as usize }
+fn wide(a: &Slot<[u8]>) -> usize { Rc::as_ptr(a) as *const () as usize }
+fn proxy(a: &Handle) -> usize { address_of(&a.0) }
+fn further(a: &Handle) -> usize { proxy(a) }
+fn checked(a: &Handle, b: &Handle) -> Result<usize, u8> {
+    if Rc::ptr_eq(&a.0, &b.0) { return Err(42); }
+    Ok(further(a))
+}
+fn require_distinct(a: &Handle, b: &Handle) -> usize {
+    assert!(!Rc::ptr_eq(&a.0, &b.0));
+    address(a)
+}
+"""
+
+ADDRESS_BRIDGE = r"""
+namespace baport
+extern service Host { fn lookup(token: u64) -> u64 = "lookup" }
+layer Address: BaRcAddress needs { Host } {
+    fn expose(token: u64) -> u64 { Host.lookup(token) }
+}
+@export("resolve")
+pub fn resolve(first: u64, second: u64, mode: i32) -> u64 {
+    let a = BaOpaqueRcIdentity { token: first }
+    let b = BaOpaqueRcIdentity { token: second }
+    provide { Host } {
+        provide { Address } {
+            if mode == 0 { return address(a) }
+            if mode == 1 { return address_of<u32>(a) }
+            if mode == 2 { return address_of__u32(a) }
+            if mode == 3 { return further(a) }
+            if mode == 4 { return wide(a) }
+            if mode == 5 { return checked(a, b) catch { e => e.value.to_u64() } }
+            require_distinct(a, b)
+        }
+    }
+}
+"""
+
+REJECTED = """
+fn raw(a: &Handle) -> *const RefCell<u32> { Rc::as_ptr(&a.0) }
+fn truncated(a: &Handle) -> u8 { Rc::as_ptr(&a.0) as u8 }
+fn prep(a: &Handle, n: &mut u8) -> usize { ({ *n += 1; Rc::as_ptr })(&a.0) as usize }
+fn side(a: &Handle, n: &mut u8) -> usize { Rc::as_ptr({ *n += 1; &a.0 }) as usize }
+fn clone_address(a: &Handle) -> usize { Rc::as_ptr(&a.0.clone()) as usize }
+fn capture_address(a: &Handle, n: Option<u8>) -> Option<usize> {
+    n.map(|_| Rc::as_ptr(&a.0) as usize)
+}
+fn false_address(a: &Handle) -> usize { Decoy::as_ptr(&a.0) as usize }
+fn deref_address(a: &Redirect) -> usize { Rc::as_ptr(&a.owner) as usize }
+impl Decoy { fn as_ptr(_: &Slot<u32>) -> *const () { panic!() } }
 fn count(a: &Slot<u32>) -> usize { Rc::strong_count(a) }
 fn clone_handle(a: &Slot<u32>) -> bool { Rc::ptr_eq(a, &Rc::clone(a)) }
 fn read(a: &Handle) -> bool { Rc::ptr_eq(&a.0, &a.0) && *a.0.borrow() == 12 }
@@ -176,7 +226,7 @@ class RcIdentity(unittest.TestCase):
         source.write_text(SOURCE + extra)
         self.port = self.root / "port"
         subprocess.run([*CLI, source, self.port], check=True, stdout=subprocess.DEVNULL)
-        subprocess.run(["blood", "check"], cwd=self.port, check=True)
+        subprocess.run(["blood", "check", "--db", self.root / "check.db"], cwd=self.port, check=True)
         report = json.loads((self.port / "translation.json").read_text())
         return {f["name"]: f["todo"] for f in report["functions"]}
 
@@ -192,13 +242,34 @@ class RcIdentity(unittest.TestCase):
         binary = self.root / ("oracle.exe" if sys.platform == "win32" else "oracle")
         subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", binary], check=True)
         (self.port / "identity_test.blood").write_bytes(subprocess.check_output([binary]))
-        subprocess.run(["blood", "test", "--engine", "native"], cwd=self.port, check=True)
+        subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+                       cwd=self.port, check=True)
+
+    def test_expose_address(self):
+        todos = self.translate(ADDRESS)
+        for name in ("address", "address_of", "wide", "proxy", "further", "checked", "require_distinct"):
+            self.assertIsNone(todos[name], name)
+        package = self.port / "package.blood"
+        package.write_text(package.read_text().replace(
+            "\n}", '\n    ffi: Ffi { symbols: ["lookup", "resolve"] }\n}'))
+        (self.port / "bridge.blood").write_text(ADDRESS_BRIDGE)
+        subprocess.run(["blood", "build", "baport", "--db", self.root / "ffi.db", "--release",
+                        "--emit", "staticlib", "-o", self.root / "libaddress.a"],
+                       cwd=self.port, check=True)
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(SOURCE + ADDRESS + Path(__file__).with_name("rc_address_host.rs").read_text())
+        binary = self.root / ("oracle.exe" if sys.platform == "win32" else "oracle")
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
+                        "-L", self.root, "-o", binary], check=True)
+        subprocess.run([binary], check=True)
 
     def test_reject_other_uses_and_effectful_projections(self):
         todos = self.translate(REJECTED)
         self.assertIsNone(todos["snapshot"])
         for name in (
-            "address", "count", "clone_handle", "read", "write", "leak", "take", "mutable",
+            "raw", "truncated", "prep", "side", "clone_address", "false_address", "deref_address",
+            "capture_address",
+            "count", "clone_handle", "read", "write", "leak", "take", "mutable",
             "indirect", "effect", "implicit", "explicit", "through_method", "through_call", "impostor",
             "shadow", "coerce", "captured",
             "to_snapshot", "mixed", "bad_argument", "bad_callee", "effectful_arg",

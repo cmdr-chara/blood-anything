@@ -3460,6 +3460,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         Err("unsupported function callback".into())
     }
 
+    pub(super) fn rc_address(&mut self, binding: hir::HirId) -> Code {
+        // The provider must expose the real Rc data address on this call.
+        // Identity tokens alone are only meaningful under equality.
+        let service = "BaRcAddress";
+        if self.unique_local(service.into()) != service {
+            return Err("shadowed Rc address provider".into());
+        }
+        let code = format!(
+            "{service}.expose({}.token)",
+            self.rc_identity_token(binding)?
+        );
+        self.program
+            .types
+            .witness_declarations
+            .borrow_mut()
+            .entry(service.into())
+            .or_insert_with(|| {
+                format!("pub service {service} {{\n    fn expose(token: u64) -> u64;\n}}")
+            });
+        self.effects.needs.insert(service.into());
+        Ok(code)
+    }
+
     fn rc_identity_token(&self, binding: hir::HirId) -> Result<&str, String> {
         let params = &self.program.functions[&self.key].params;
         self.origins

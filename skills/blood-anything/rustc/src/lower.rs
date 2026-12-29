@@ -14737,6 +14737,9 @@ let {pair} = {value}[{at}].clone()
                 }
                 Ok(element)
             }
+            E::Cast(..) if let Some(binding) = self.program.types.rc_address(self.check.raw, e) => {
+                self.rc_address(binding)
+            }
             E::Cast(x, _)
                 if ty.peel_refs().is_slice()
                     && matches!(self.check.expr_ty(x).peel_refs().kind(), ty::Array(..)) =>

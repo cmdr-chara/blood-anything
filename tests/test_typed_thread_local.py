@@ -83,7 +83,7 @@ class ThreadLocal(unittest.TestCase):
         source = self.root / "sample.rs"
         source.write_text(code)
         subprocess.run([*CLI, source, self.port], check=True, stdout=subprocess.DEVNULL)
-        subprocess.run(["blood", "check"], cwd=self.port, check=True)
+        subprocess.run(["blood", "check", "--db", self.root / "check.db"], cwd=self.port, check=True)
         return json.loads((self.port / "translation.json").read_text())
 
     def test_rust_oracle(self):
@@ -698,9 +698,6 @@ pub fn recursion(h: Handle) { recursion(h) }
 
         # Only a ticket and scalar results cross the ABI. The provider uses
         # the same Rust keys as the original calls and consumes each ticket.
-        package = self.port / "package.blood"
-        package.write_text(package.read_text().replace(
-            "\n}", '\n    ffi: Ffi { symbols: ["transfer", "put", "fetch", "read_op"] }\n}'))
         bridge = r"""
 namespace baport
 extern service Host {
@@ -818,19 +815,94 @@ pub fn transfer(id: u64, mode: i32, tag: u8) -> i32 {
     1
 }
 """
-        (self.port / "bridge.blood").write_text(
-            bridge.replace("SLOT", stores["install"]).replace("RAW", stores["raw"])
-            .replace("CALLBACK", stores["register"]).replace("SPECIALIZED", instance["name"])
-            .replace("GETTER", getter["name"]).replace("LAZYINSTANCE", lazy["name"]))
+        bridge = (bridge.replace("SLOT", stores["install"]).replace("RAW", stores["raw"])
+                  .replace("CALLBACK", stores["register"]).replace("SPECIALIZED", instance["name"])
+                  .replace("GETTER", getter["name"]).replace("LAZYINSTANCE", lazy["name"]))
+        self.run_owner_host(source, bridge, "rc_thread_host.rs", ["transfer", "put", "fetch", "read_op"])
+
+    def run_owner_host(self, source, bridge, host, symbols):
+        package = self.port / "package.blood"
+        package.write_text(package.read_text().replace(
+            "\n}", "\n    ffi: Ffi { symbols: " + json.dumps(symbols) + " }\n}"))
+        (self.port / "bridge.blood").write_text(bridge)
         subprocess.run(["blood", "build", "baport", "--db", self.root / "ffi.db", "--release",
                         "--emit", "staticlib", "-o", self.root / "libowner.a"],
                        cwd=self.port, check=True)
         oracle = self.root / "host.rs"
-        oracle.write_text(source + Path(__file__).with_name("rc_thread_host.rs").read_text())
+        oracle.write_text(source + Path(__file__).with_name(host).read_text())
         exe = self.root / "host"
         subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
                         "-L", self.root, "-o", exe], check=True)
         subprocess.run([exe], check=True)
+
+    def test_direct_thread_local_rc(self):
+        source = r"""
+use std::{cell::{Cell, RefCell}, rc::Rc};
+pub struct Payload(Vec<u8>);
+type Handle = Rc<RefCell<Payload>>;
+thread_local! {
+    static COUNT: Cell<u8> = const { Cell::new(0) };
+    static INSTANCE: Handle = {
+        COUNT.set(COUNT.get() + 1);
+        if COUNT.get() == 1 { panic!("first attempt") }
+        Rc::new(RefCell::new(Payload(vec![0, 255, COUNT.get()])))
+    };
+}
+pub fn handle() -> Handle { INSTANCE.with(Rc::clone) }
+pub fn by_trait() -> Handle { INSTANCE.with(Clone::clone) }
+pub fn by_method() -> Handle { INSTANCE.with(|x| x.clone()) }
+pub fn reborrow() -> Handle { INSTANCE.with(|x| { Rc::clone(x) }) }
+pub fn tagged<T: Copy>(_tag: T) -> Handle { handle() }
+pub fn inner(n: u8) -> Handle { tagged(n) }
+pub fn outer(n: u8) -> Handle { inner(n) }
+pub fn lost() { handle(); }
+fn decoy(value: &Handle) -> Handle { COUNT.set(5); value.clone() }
+pub fn custom() -> Handle { INSTANCE.with(decoy) }
+pub fn effect() -> Handle { INSTANCE.with({ COUNT.set(9); Rc::clone }) }
+pub fn side() -> Handle { INSTANCE.with(|x| { COUNT.set(9); x.clone() }) }
+pub fn captured(v: &Handle) -> Handle { INSTANCE.with(|_| Rc::clone(v)) }
+pub fn indirect() -> Handle { let key = &INSTANCE; key.with(Rc::clone) }
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f["todo"] for f in report["functions"]}
+        for name in ("handle", "by_trait", "by_method", "reborrow", "tagged", "inner", "outer"):
+            self.assertIsNone(functions[name], name)
+        for name in ("lost", "custom", "effect", "side", "captured", "indirect"):
+            self.assertTrue(functions[name], name)
+        getter, = [f for f in report["instances"] if f["rust"] == "tagged"]
+        self.assertIsNone(getter["todo"])
+        key, = re.findall(r"pub service BaThreadRetain(\d+)", (self.port / "port.blood").read_text())
+        bridge = r"""
+namespace baport
+extern service Host { fn retain_one() -> u64 = "retain_one" }
+layer Local: BaThreadRetainKEY needs { Host } {
+    fn retain() -> BaOpaqueThreadOwnerKEY {
+        let id = Host.retain_one()
+        assert id != 0u64
+        BaOpaqueThreadOwnerKEY { ticket: id }
+    }
+}
+fn unpack(move h: BaOpaqueThreadOwnerKEY) -> u64 {
+    let BaOpaqueThreadOwnerKEY { ticket: id } = move h
+    id
+}
+@export("fetch")
+pub fn fetch(mode: i32) -> u64 {
+    provide { Host } {
+        provide { Local } {
+            if mode == 0 { return unpack(move handle()) }
+            if mode == 1 { return unpack(move by_trait()) }
+            if mode == 2 { return unpack(move by_method()) }
+            if mode == 3 { return unpack(move reborrow()) }
+            if mode == 4 { return unpack(move tagged<u8>(move 255u8)) }
+            if mode == 5 { return unpack(move GETTER(255u8)) }
+            unpack(move outer(255u8))
+        }
+    }
+}
+"""
+        self.run_owner_host(source, bridge.replace("KEY", key).replace("GETTER", getter["name"]),
+                            "rc_direct_host.rs", ["fetch", "retain_one"])
 
     def test_thread_local_vector_transfer(self):
         source = r"""
