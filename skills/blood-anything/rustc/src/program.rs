@@ -174,6 +174,7 @@ pub struct Function<'tcx> {
     pub forwarded_getter: Option<(DefId, hir::HirId)>,
     pub cell_setter: Option<crate::types::views::CellSetter<'tcx>>,
     pub rc_loan: Option<crate::types::views::RcLoan>,
+    pub rc_dispatch: Option<crate::lower::RcDispatch>,
     pub thread_owner: Option<crate::lower::ThreadOwner>,
     pub thread_load: Option<crate::lower::ThreadLoad>,
     pub any_type_id: Option<u128>,
@@ -4561,6 +4562,15 @@ impl<'tcx> Function<'tcx> {
                 continue;
             }
             if index == 0
+                && let Some(dispatch) = crate::lower::RcDispatch::prove(types, body, ty)
+            {
+                self.params.push((name, dispatch.input(types)));
+                self.effects.mutable.insert(index);
+                self.erased_borrows = true;
+                self.rc_dispatch = Some(dispatch);
+                continue;
+            }
+            if index == 0
                 && sig.output().is_unit()
                 && let Some((mapped, setter)) = types.cell_setter(body)
             {
@@ -6997,6 +7007,10 @@ impl<'tcx> Program<'tcx> {
             ))
         } else if let Some(loan) = &self.functions[&key].rc_loan {
             lower.rc_loan_body(body, loan)
+        } else if let Some(dispatch) = &self.functions[&key].rc_dispatch
+            && dispatch.direct()
+        {
+            lower.rc_dispatch_body(dispatch)
         } else if let Some(setter) = &self.functions[&key].cell_setter {
             let params = &self.functions[&key].params;
             let owner = &params[0].0;

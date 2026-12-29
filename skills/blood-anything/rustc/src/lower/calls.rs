@@ -4233,7 +4233,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.cell_setter.is_some() {
             return Err("RefCell setter requires an exclusive host borrow".into());
         }
-        if function.erased_borrows && !(
+        if let Some(operation) = &function.rc_dispatch {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].rc_dispatch.as_ref()
+                    .is_some_and(|caller| caller.forwards(operation, key.id, args))
+            {
+                return Err("unproved mutable Rc dispatch receiver".into());
+            }
+        } else if function.erased_borrows && !(
             matches!(args, [receiver] if self.program.functions[&self.key].forwarded_getter
                 == Some((key.id, receiver.hir_id)))
             && !function.getter_transforms.is_empty()

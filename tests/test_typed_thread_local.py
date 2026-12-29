@@ -1036,6 +1036,137 @@ pub fn project(mode: i32) -> i32 {
         self.run_owner_host(source, bridge.replace("KEY", key).replace("SPECIAL", instance["name"]),
                             "rc_field_host.rs", ["project", "op"])
 
+    def test_exclusive_rc_dispatch(self):
+        source = r"""
+use std::{rc::Rc, cell::RefCell};
+pub struct Wrapper(Rc<RefCell<Inner>>);
+pub struct Inner { count: i32, bytes: Vec<u8> }
+pub enum Error { Zero(&'static str), Negative(i32) }
+impl Inner {
+    fn adjust(&mut self, delta: i32, data: &mut [u8]) -> Result<i32, Error> {
+        self.count += delta;
+        self.bytes.extend_from_slice(data);
+        data[0] = self.count as u8;
+        if delta == -2 { panic!("after mutation") }
+        if delta < 0 { return Err(Error::Negative(self.count)) }
+        if delta == 0 { return Err(Error::Zero("null")) }
+        Ok(self.count)
+    }
+    fn clear(&mut self) { self.count = 0 }
+    #[track_caller]
+    fn location(&mut self) -> u32 { std::panic::Location::caller().line() }
+    fn owned(&mut self, v: Vec<u8>) { self.bytes = v; }
+    fn generic<const N: i32>(&mut self) -> i32 { self.count + N }
+}
+pub fn plain(w: &mut Wrapper, n: i32, data: &mut [u8]) -> Result<i32, Error> {
+    w.0.borrow_mut().adjust(n, data)
+}
+pub fn tagged<T: Copy>(w: &mut Wrapper, n: i32, data: &mut [u8], _tag: T) -> Result<i32, Error> {
+    w.0.borrow_mut().adjust(n, data)
+}
+pub fn middle(w: &mut Wrapper, n: i32, data: &mut [u8], t: u8) -> Result<i32, Error> {
+    tagged(w, n, data, t)
+}
+pub fn outer(w: &mut Wrapper, n: i32, data: &mut [u8], t: u8) -> Result<i32, Error> {
+    middle(w, n, data, t)
+}
+pub fn recover(w: &mut Wrapper, data: &mut [u8], n: i32) -> i32 {
+    w.0.borrow_mut().adjust(n, data).unwrap_or(177)
+}
+pub fn ignore(w: &mut Wrapper, data: &mut [u8], n: i32) {
+    let _ = w.0.borrow_mut().adjust(n, data);
+}
+pub fn eager(w: &mut Wrapper, data: &mut [u8], n: i32) -> i32 {
+    w.0.borrow_mut().adjust(n, data).unwrap_or(w.0.borrow().count)
+}
+struct Mortal;
+impl Drop for Mortal { fn drop(&mut self) { panic!("drop"); } }
+impl Inner { fn checked(&mut self) -> Result<i32, Mortal> { Err(Mortal) } }
+pub fn dropping(w: &mut Wrapper) { let _ = w.0.borrow_mut().checked(); }
+pub fn located(w: &mut Wrapper) -> u32 { w.0.borrow_mut().location() }
+pub fn generic(w: &mut Wrapper) -> i32 { w.0.borrow_mut().generic::<7>() }
+pub fn owned(w: &mut Wrapper, v: Vec<u8>) { w.0.borrow_mut().owned(v) }
+pub fn side(w: &mut Wrapper) { w.0.borrow_mut().clear(); w.0.borrow_mut().clear() }
+pub fn arg(w: &mut Wrapper, data: &mut [u8]) -> Result<i32, Error> {
+    w.0.borrow_mut().adjust({ w.0.borrow_mut().clear(); 1 }, data)
+}
+pub fn conditional(w: &mut Wrapper, run: bool) { if run { w.0.borrow_mut().clear() } }
+pub fn different(w: &mut Wrapper, b: &mut Wrapper, n: i32, data: &mut [u8]) -> Result<i32, Error> {
+    if n == 7 { plain(w, n, data) } else { plain(b, n, data) }
+}
+struct Pair(Rc<RefCell<Inner>>, Rc<RefCell<Inner>>);
+fn ambiguous(w: &mut Pair) { w.1.borrow_mut().clear() }
+trait Fake { fn clear(&mut self); }
+impl Fake for std::cell::RefMut<'_, Inner> { fn clear(&mut self) { self.count = 9; } }
+pub fn shadowed(w: &mut Wrapper) { w.0.borrow_mut().clear() }
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("plain", "tagged", "middle", "outer", "recover", "ignore"):
+            self.assertIsNone(functions[name]["todo"], name)
+            self.assertEqual(functions[name]["needs"], functions["plain"]["needs"])
+        for name in ("located", "generic", "owned", "side", "arg", "conditional",
+                     "different", "ambiguous", "shadowed", "eager", "dropping"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
+        self.assertIsNone(instance["todo"])
+        loan, operation = sorted(functions["plain"]["needs"])
+        key = re.fullmatch(r"BaRcLoan(\d+)", loan)[1]
+        bridge = r"""
+namespace baport
+extern service Host {
+    fn take(token: u64) -> u64 = "acquire_guard"
+    fn invoke(id: u64, delta: i32, a: u8, b: u8, c: u8) -> i64 = "execute"
+    fn release(id: u64) -> i32 = "release_guard"
+}
+layer Loan: BaRcLoanKEY needs { Host } {
+    fn borrow_mut(token: u64) -> Option<u64> {
+        let id = Host.take(token)
+        if id == 0u64 { .None } else { .Some(id) }
+    }
+    fn release(guard: u64) { assert Host.release(guard) == 1 }
+}
+layer Adjust: OPERATION needs { Host } {
+    fn call_adjust(guard: u64, delta: i32, mut bytes: [u8]) -> Option<std.Result<i32, Error>> {
+        let result = Host.invoke(guard, delta, bytes[0], bytes[1], bytes[2])
+        bytes[0] = (result % 256i64).to_u8()
+        let tag = result / 256i64
+        if tag == 3i64 { return .None }
+        if tag == 2i64 { return .Some(.Err(Error.Zero { field0: "null" })) }
+        let count = bytes[0].to_i32()
+        if tag == 1i64 { return .Some(.Err(Error.Negative { field0: count })) }
+        .Some(.Ok(count))
+    }
+}
+@export("dispatch")
+pub fn dispatch(mode: i32, n: i32) -> i32 {
+    let w = BaOpaqueRcReceiverKEY { token: 72 }
+    let data: [u8; 3] = [1u8, 0u8, 255u8]
+    provide { Host } {
+        provide { Loan, Adjust } {
+            let result = try {
+                if mode == 0 { plain(mut w, n, mut data)? }
+                else if mode == 1 { tagged<u8>(mut w, n, mut data, move 9u8)? }
+                else if mode == 2 { SPECIAL(mut w, n, mut data, 9u8)? }
+                else if mode == 4 { recover(mut w, mut data, n) }
+                else if mode == 5 { ignore(mut w, mut data, n); 0 }
+                else { outer(mut w, n, mut data, 9u8)? }
+            } catch {
+                BaError0 { value: error } => match error {
+                    .Zero { field0: text } => { assert text == "null"; 1024 },
+                    .Negative { field0: value } => value + 512
+                }
+            }
+            assert data[1] == 0u8 && data[2] == 255u8
+            result * 256 + data[0].to_i32()
+        }
+    }
+}
+"""
+        bridge = bridge.replace("KEY", key).replace("OPERATION", operation).replace("SPECIAL", instance["name"])
+        self.run_owner_host(source, bridge, "rc_dispatch_host.rs",
+                            ["dispatch", "acquire_guard", "execute", "release_guard"])
+
     def test_thread_local_vector_transfer(self):
         source = r"""
 use std::cell::RefCell;
