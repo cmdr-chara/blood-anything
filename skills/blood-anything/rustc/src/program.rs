@@ -7425,6 +7425,13 @@ impl<'tcx> Program<'tcx> {
                 lower = fallback;
             }
         }
+        if code.is_err() && lower.request.is_none() {
+            let mut fallback = Lower::new(self, key);
+            if let Ok(machine) = fallback.local_effect_machine() {
+                code = Ok(machine);
+                lower = fallback;
+            }
+        }
         if code.is_ok() && !lower.valid_chain_uses(body) {
             code = Err("unproven access to owned chain".into());
             lower.fatal = true;

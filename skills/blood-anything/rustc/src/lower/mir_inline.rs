@@ -1,4 +1,5 @@
 mod array_map;
+mod body;
 mod chunks;
 mod cells;
 mod formatting;
@@ -165,6 +166,10 @@ struct MirInline<'a, 'b, 'tcx> {
     // closure trait call. It has no Blood place, so track the borrowed closure local.
     closure_refs: std::cell::RefCell<HashMap<mir::Local, mir::Local>>,
     machine: bool,
+    // Whether this machine belongs to the whole-body effect fallback. The
+    // fallback uses ordinary caller data rather than cell indices, so some
+    // provenance and panic erasure rules are valid only in that context.
+    effect_machine: bool,
     has_bounds_check: bool,
     // Follow only a statically determined path to an infallible tail write.
     fmt_tail: bool,
@@ -202,6 +207,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             closures: Default::default(),
             closure_refs: Default::default(),
             machine: false,
+            effect_machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
@@ -1841,7 +1847,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 // referent in machine mode, where a variable can be read
                 // again after the borrow ends.
                 let value = self.eval_place(*place, env)?;
-                if Self::shape_has_address(&value.shape) {
+                // A shared reborrow of mutable slice provenance denotes the
+                // same storage. Rust's borrow rules exclude overlapping writes;
+                // retaining the shape lets metadata use the proven range while
+                // element access and address conversion remain validated.
+                if Self::shape_has_address(&value.shape)
+                    && !(self.effect_machine
+                        && matches!(value.shape, MirShape::MutSliceAddress { .. }))
+                {
                     return Err("mir observable address reference".into());
                 }
                 let text = if self.machine
@@ -3819,6 +3832,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             closures: Default::default(),
             closure_refs: Default::default(),
             machine: false,
+            effect_machine: self.effect_machine,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
@@ -3946,7 +3960,12 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         (panic_entry || lang_entry) && sig.output().is_never()
     }
 
-    fn inert_call_for_divergence(&self, func_ty: Ty<'tcx>, depth: usize) -> bool {
+    // A call is inert when its MIR cannot mutate through a projection, run
+    // destructor code, or reach an unknown operation. Returning normally is
+    // fine: the caller decides whether the value is observable. Panic-only
+    // nested paths are inert as well because Blood already represents panic
+    // payloads as a trap.
+    fn inert_call(&self, func_ty: Ty<'tcx>, depth: usize) -> bool {
         if depth >= 5 {
             return false;
         }
@@ -3971,7 +3990,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                             };
                             self.terminal_panic_entry(id, args.skip_binder())
                         } else {
-                            self.inert_call_for_divergence(func_ty, depth + 1)
+                            self.inert_call(func_ty, depth + 1)
                         }
                     }
                     mir::TerminatorKind::Drop { place, .. } => {
@@ -4032,7 +4051,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     let func_ty = self.instantiate(func.ty(&self.body.local_decls, self.tcx()));
                     match target {
                         Some(target) => {
-                            self.inert_call_for_divergence(func_ty, 0)
+                            self.inert_call(func_ty, 0)
                                 && self.must_diverge(*target, visited)
                         }
                         None => {
@@ -4764,6 +4783,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                         closures: std::cell::RefCell::new(HashMap::new()),
                         closure_refs: std::cell::RefCell::new(HashMap::new()),
                         machine: false,
+                        effect_machine: self.effect_machine,
                         has_bounds_check: false,
                         enum_constraints: Vec::new(),
                         fmt_tail: nested_fmt_tail,
@@ -5243,6 +5263,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     .cloned()
                     .ok_or_else(|| format!("uninitialized mir local _{}", place.local.as_usize()))?
             };
+            if self.effect_machine
+                && matches!(base.ty.kind(), ty::Ref(..))
+                && matches!(base.shape, MirShape::MutSliceAddress { .. })
+            {
+                return Ok((base.text, base.shape));
+            }
             if let MirShape::MutSliceAddress { element, start, end, .. } = &mut base.shape
                 && let ty::RawPtr(pointee, hir::Mutability::Mut) = *base.ty.kind()
             {
@@ -5362,6 +5388,22 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     .insert(local, input.shape.clone());
                 continue;
             }
+            // A shared reference to a stable place is also provenance while
+            // it is inlined. Rust lifetime rules keep the owner immutable for
+            // the whole loan, so reads through the alias are exactly reads of
+            // the source place without materializing an owned snapshot.
+            if self.effect_machine
+                && matches!(input.ty.kind(), ty::Ref(_, _, hir::Mutability::Not))
+                && matches!(input.shape, MirShape::MutablePlace)
+            {
+                self.aliases
+                    .borrow_mut()
+                    .insert(local, input.text.clone());
+                self.alias_shapes
+                    .borrow_mut()
+                    .insert(local, input.shape.clone());
+                continue;
+            }
             if let MirShape::Closure(id, closure_args, captures) = input.shape {
                 self.closures
                     .borrow_mut()
@@ -5426,8 +5468,34 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             }
         }
         let metadata_sources = self.slice_metadata_sources();
+        // Shared reborrows of an already aliased owner are provenance rather
+        // than owned machine state. Precompute the locals so no affine zero
+        // value is materialized merely to represent the reference erasure.
+        let mut shared_alias_locals = HashSet::new();
+        if self.effect_machine {
+            for data in self.body.basic_blocks.iter() {
+                for statement in &data.statements {
+                    let mir::StatementKind::Assign(assign) = &statement.kind else {
+                        continue;
+                    };
+                    let (dest, rvalue) = &**assign;
+                    let mir::Rvalue::Ref(_, mir::BorrowKind::Shared, place) = rvalue else {
+                        continue;
+                    };
+                    if dest.projection.is_empty()
+                        && self.assignments(dest.local) == 1
+                        && self.aliases.borrow().contains_key(&place.local)
+                    {
+                        shared_alias_locals.insert(dest.local);
+                    }
+                }
+            }
+        }
         for local in self.body.local_decls.indices() {
-            if env.contains_key(&local) || metadata_sources.contains_key(&local) {
+            if env.contains_key(&local)
+                || metadata_sources.contains_key(&local)
+                || shared_alias_locals.contains(&local)
+            {
                 continue;
             }
             let ty = self.instantiate_ty(self.body.local_decls[local].ty);
@@ -5481,8 +5549,13 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         // all; other edges remain conservatively reachable.
         let mut reachable = HashSet::from([mir::BasicBlock::ZERO]);
         let mut traps = HashSet::new();
+        let mut inert_traps = HashSet::new();
         let mut worklist = vec![mir::BasicBlock::ZERO];
         while let Some(bb) = worklist.pop() {
+            if self.effect_machine && self.must_diverge(bb, &mut HashSet::new()) {
+                inert_traps.insert(bb);
+                continue;
+            }
             if self.formatted_panic(bb) {
                 traps.insert(bb);
                 continue;
@@ -5554,6 +5627,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         .iter()
                         .any(|item| self.tcx().is_lang_item(id, *item));
                         panic_lang
+                            || (self.effect_machine
+                                && self.terminal_panic_entry(id, panic_args.skip_binder()))
                             || (matches!(
                                 self.tcx().def_path_str(id).as_str(),
                                 "core::panicking::assert_failed" | "std::panicking::assert_failed"
@@ -5562,7 +5637,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 types.len() == 2
                                     && types.iter().all(|ty| self.inert_debug_data(*ty, 0))
                                     && matches!(args.as_ref(), [_, _, _, message]
-                                        if matches!(message.node, mir::Operand::Constant(_)))
+                                        if matches!(message.node, mir::Operand::Constant(_))
+                                            || (self.effect_machine
+                                                && message.node.place().is_some_and(|place| self.local_option_none(place, bb))))
                             })
                             || self.tcx().is_intrinsic(id, rustc_span::sym::abort)
                     } else {
@@ -5571,6 +5648,19 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 }
                 _ => false,
             };
+            if inert_traps.contains(&bb) {
+                lines.push("assert false".into());
+                let arm = format!(
+                    "if baMbb == {}u32 {{
+{}
+}}",
+                    bb.as_u32(),
+                    lines.join("
+")
+                );
+                arms.push(arm);
+                continue;
+            }
             let mut statements = data.statements.as_slice();
             if traps.contains(&bb) {
                 // A promoted integer may only be representable as a reference
@@ -5599,6 +5689,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         if let Some(cells) = cells
                             && cells.assign(self, &env, *dest, rvalue, &mut lines)?
                         {
+                            continue;
+                        }
+                        if let mir::Rvalue::Ref(_, mir::BorrowKind::Shared, place) = rvalue
+                            && dest.projection.is_empty()
+                            && shared_alias_locals.contains(&dest.local)
+                        {
+                            let (target, shape) = self.machine_place_target_shape(*place, &env)?;
+                            self.aliases.borrow_mut().insert(dest.local, target);
+                            self.alias_shapes.borrow_mut().insert(dest.local, shape);
                             continue;
                         }
                         // A shared borrow of a closure is still the same
@@ -6543,6 +6642,7 @@ else "
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: true,
+            effect_machine: self.effect_machine,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
@@ -8064,10 +8164,50 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
         }
         // Local helpers can cross this boundary by value only. A reference
         // or a destructor requires the caller's normal alias and drop tracking.
-        if resolved.is_local()
-            && (!inputs.iter().all(|arg| arg.ty.is_numeric() || arg.ty.is_bool() || arg.ty.is_char())
-                || !self.machine_erased_copy(dest_ty, 0))
-        {
+        let mutable_reference_output = matches!(
+            dest_ty.kind(),
+            ty::Ref(_, _, hir::Mutability::Mut)
+        );
+        let machine_data = |ty: Ty<'tcx>| {
+            let data = match ty.kind() {
+                ty::Ref(_, inner, hir::Mutability::Not) => *inner,
+                _ => ty,
+            };
+            !matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                && (self.machine_erased_copy(data, 0)
+                    || self.lower.program.types.cloneable_data(data)
+                    || self.lower.mir_partial_view_mirror(data))
+        };
+        let shared_place_input = |input: &MirValue<'tcx>| {
+            let ty::Ref(_, inner, hir::Mutability::Not) = input.ty.kind() else {
+                return false;
+            };
+            matches!(input.shape, MirShape::MutablePlace)
+                && inner.is_freeze(
+                    self.tcx(),
+                    ty::TypingEnv::post_analysis(self.tcx(), self.lower.id),
+                )
+        };
+        let mutable_place_input = |input: &MirValue<'tcx>| {
+            matches!(input.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                && matches!(
+                    input.shape,
+                    MirShape::MutablePlace | MirShape::MutSliceAddress { .. }
+                )
+        };
+        let unsupported_local_call = if self.effect_machine {
+            !inputs.iter().all(|arg| {
+                machine_data(arg.ty) || shared_place_input(arg) || mutable_place_input(arg)
+            }) || !(mutable_reference_output
+                || self.machine_erased_copy(dest_ty, 0)
+                || self.lower.program.types.cloneable_data(dest_ty))
+        } else {
+            !inputs
+                .iter()
+                .all(|arg| arg.ty.is_numeric() || arg.ty.is_bool() || arg.ty.is_char())
+                || !self.machine_erased_copy(dest_ty, 0)
+        };
+        if resolved.is_local() && unsupported_local_call {
             return Err("machine local call with non-scalar inputs or non-copy result".into());
         }
         if !matches!(self.tcx().def_kind(resolved),
@@ -8112,6 +8252,7 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
+            effect_machine: self.effect_machine,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
@@ -8143,6 +8284,7 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
+            effect_machine: self.effect_machine,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
@@ -8303,6 +8445,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: true,
+            effect_machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
@@ -8471,6 +8614,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 closures: std::cell::RefCell::new(HashMap::new()),
                 closure_refs: std::cell::RefCell::new(HashMap::new()),
                 machine: false,
+                effect_machine: false,
                 has_bounds_check: false,
                 enum_constraints: Vec::new(),
                 fmt_tail: false,
@@ -8506,6 +8650,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 closures: std::cell::RefCell::new(HashMap::new()),
                 closure_refs: std::cell::RefCell::new(HashMap::new()),
                 machine: false,
+                effect_machine: false,
                 has_bounds_check: false,
                 enum_constraints: Vec::new(),
                 fmt_tail: false,
@@ -8586,6 +8731,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: true,
+            effect_machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
@@ -8713,6 +8859,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             closures: RefCell::default(),
             closure_refs: RefCell::default(),
             machine: true,
+            effect_machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
@@ -8978,6 +9125,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
+            effect_machine: false,
             has_bounds_check: false,
             enum_constraints: enum_allowed
                 .map(|allowed| vec![(text.clone(), receiver_ty.peel_refs(), allowed)])
@@ -9313,6 +9461,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         closures: std::cell::RefCell::new(HashMap::new()),
                         closure_refs: std::cell::RefCell::new(HashMap::new()),
                         machine: true,
+                        effect_machine: false,
                         has_bounds_check: false,
                         enum_constraints: Vec::new(),
                         fmt_tail: false,
