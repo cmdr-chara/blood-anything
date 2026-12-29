@@ -20,6 +20,7 @@ struct Export {
     variant_output: Option<String>,
     // DefIndex in the receiver ADT's crate, including through re-exports.
     box_field: Option<(u32, String)>,
+    thread_ticket: Option<String>,
     owned: BTreeSet<usize>,
     copies: BTreeSet<u32>,
     ordered: BTreeSet<u32>,
@@ -145,6 +146,7 @@ impl Workspace {
                         variant_output: export.variant_output.as_ref().map(|_| Default::default()),
                         output: export.variant_output.unwrap_or_default(),
                         imported_into_string: export.into_string,
+                        imported_thread_ticket: export.thread_ticket,
                         owned: export.owned,
                         copies: export.copies,
                         ordered: export.ordered,
@@ -227,6 +229,20 @@ impl Workspace {
             } else {
                 None
             };
+            let thread_ticket = if let Some(load) = &f.thread_load {
+                if !load.projectable()
+                    || !f.params.is_empty()
+                    || tcx.generics_of(key.id).count() != 0
+                    || crate::program::track_caller(tcx, key.id)
+                    || !program.types.witness_declarations.borrow().get(&f.output)
+                        .is_some_and(|decl| emitted.contains(decl.as_str()))
+                {
+                    continue;
+                }
+                Some(qualify(&f.output))
+            } else {
+                None
+            };
             let mut effects = f.effects.clone();
             // An imported service already names its defining crate. Preserve
             // that identity when re-exporting through a chain of callers.
@@ -254,6 +270,7 @@ impl Workspace {
                     into_string: into_string_param(tcx, f),
                     variant_output,
                     box_field,
+                    thread_ticket,
                     generics: f.generics.clone(),
                     owned: f.owned.clone(),
                     copies: f.copies.clone(),
@@ -299,7 +316,7 @@ fn portable<'tcx>(tcx: TyCtxt<'tcx>, f: &Function<'tcx>) -> bool {
         && f.params
             .iter()
             .map(|(_, ty)| ty)
-            .chain(f.variant_output.is_none().then_some(&f.output))
+            .chain((f.variant_output.is_none() && f.thread_load.is_none()).then_some(&f.output))
             .all(|ty| {
                 !["Ext_", "BaCow", "BaIo", "BaTuple", "BaOpaque", "BaTrait_"]
                     .iter()

@@ -122,6 +122,10 @@ impl ThreadLoad {
         )
     }
 
+    pub(crate) fn projectable(&self) -> bool {
+        matches!(self.access, Access::Direct | Access::Shared | Access::Insert(_))
+    }
+
     pub(crate) fn forwards(&self, next: &Self, id: DefId) -> bool {
         self.callee == Some(id) && self.key == next.key && self.access == next.access
     }
@@ -437,94 +441,9 @@ fn unwrap_new<'tcx>(
     new_argument(tcx, check, expr, item)
 }
 
-impl<'tcx> Lower<'_, 'tcx> {
-    // The temporary Rc lives to the end of the full expression. Only
-    // inert scalar operations may intervene between copying the field
-    // and dropping first the Ref, then the strong owner.
-    pub(in crate::lower) fn thread_owner_field(
-        &mut self,
-        field: &'tcx Expr<'tcx>,
-        guard: &'tcx Expr<'tcx>,
-    ) -> Result<Option<String>, String> {
-        let E::MethodCall(_, handle, [], _) = guard.kind else {
-            return Ok(None);
-        };
-        let E::Call(callee, []) = handle.kind else {
-            return Ok(None);
-        };
-        let E::Path(ref path) = callee.kind else {
-            return Ok(None);
-        };
-        let Res::Def(DefKind::Fn, id) = self.check.qpath_res(path, callee.hir_id) else {
-            return Ok(None);
-        };
-        let key = Key::original(id);
-        let Some(function) = self.program.functions.get(&key) else {
-            return Ok(None);
-        };
-        let Some(load) = &function.thread_load else {
-            return Ok(None);
-        };
-        let tcx = self.tcx;
-        let types = &self.program.types;
-        let value = self.check.expr_ty(field);
-        let body = tcx.hir_body_owned_by(self.id.expect_local());
-        let read = direct_tail(body.value)
-            .and_then(|e| crate::types::views::snapshot_field(tcx, self.check.raw, e));
-        let payload =
-            types.rc_guard_payload(self.check.raw, guard, self.check.expr_ty(handle), "borrow");
-        if read.is_none_or(|e| e.hir_id != field.hir_id)
-            || payload != Some(self.check.expr_ty_adjusted(guard))
-            || !payload
-                .and_then(|ty| ty.ty_adt_def())
-                .is_some_and(|def| def.is_struct())
-            || !(scalar(value) || value.is_floating_point())
-            || !self.check.expr_adjustments(field).is_empty()
-            || !function.params.is_empty()
-            || tcx.generics_of(id).count() != 0
-            || track_caller(tcx, id)
-            || matches!(load.access, Access::Optional | Access::Upgrade { .. })
-        {
-            return Err("unproved temporary thread-local owner projection".into());
-        }
-        let index = self.check.field_index(field.hir_id);
-        let service = format!(
-            "BaThreadField{}Key{}",
-            index.as_usize(),
-            load.key.index.as_u32()
-        );
-        if self.unique_local(service.clone()) != service {
-            return Err("thread-local projection service name collision".into());
-        }
-        let E::Field(_, name) = field.kind else {
-            unreachable!()
-        };
-        let method = format!("read_{}", name.name);
-        let owner = load.output(types);
-        let result = self.ty(value)?;
-        // The provider takes ownership even on conflict. It borrows the
-        // pointee of this ticket, never consulting the key a second time.
-        let decl = format!(
-            "pub service {service} {{\n    fn {method}(move owner: {owner}) -> Option<{result}>;\n}}"
-        );
-        types
-            .witness_declarations
-            .borrow_mut()
-            .entry(service.clone())
-            .or_insert(decl);
-        self.effects.needs.insert(service.clone());
-        self.calls.push(Call {
-            target: key,
-            handles_error: false,
-            origins: vec![],
-        });
-        let projected = self.unique_local("baProjected".into());
-        Ok(Some(format!(
-            "match {service}.{method}(move {}()) {{ .Some({projected}) => {projected}, .None => {{ assert false }} }}",
-            function.name
-        )))
-    }
+mod project;
 
+impl<'tcx> Lower<'_, 'tcx> {
     pub(in crate::lower::thread_local) fn load_owner(
         &mut self,
         key: DefId,

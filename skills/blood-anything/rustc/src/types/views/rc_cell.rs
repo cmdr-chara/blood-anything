@@ -43,11 +43,20 @@ pub(crate) fn snapshot_literal<'tcx>(
 pub(crate) fn snapshot_field<'tcx>(
     tcx: ty::TyCtxt<'tcx>,
     check: &ty::TypeckResults<'tcx>,
+    expr: &'tcx hir::Expr<'tcx>,
+) -> Option<&'tcx hir::Expr<'tcx>> {
+    scalar_source(tcx, check, expr, |e| matches!(e.kind, E::Field(..)))
+}
+
+pub(crate) fn scalar_source<'tcx>(
+    tcx: ty::TyCtxt<'tcx>,
+    check: &ty::TypeckResults<'tcx>,
     mut expr: &'tcx hir::Expr<'tcx>,
+    found: impl Fn(&hir::Expr<'tcx>) -> bool,
 ) -> Option<&'tcx hir::Expr<'tcx>> {
     use hir::{BinOpKind, UnOp};
 
-    while !matches!(expr.kind, E::Field(..)) {
+    while !found(expr) {
         if !check.expr_adjustments(expr).is_empty()
             || check.type_dependent_def_id(expr.hir_id).is_some()
         {

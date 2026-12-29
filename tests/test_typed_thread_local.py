@@ -1800,6 +1800,159 @@ pub fn outer(w: &mut Machine, n: i32, buf: &mut [u8], tag: u8) -> Result<i32, Pr
 }
 pub fn present(w: &Machine) -> bool { mid::present(w) }
 """
+        return self.three_crates(low, mid, top)
+
+    def test_temporary_rc_method_workspace(self):
+        low = r"""
+use std::{cell::{Cell, RefCell}, rc::Rc};
+type Handle = Rc<RefCell<Model>>;
+pub struct Meter { pub number: i32 }
+pub struct Model {
+    pub id: i32,
+    pub left: Meter,
+    pub right: Meter,
+}
+thread_local! {
+    static SLOT: RefCell<Option<Handle>> = const { RefCell::new(None) };
+    static ACTION: Cell<i32> = const { Cell::new(0) };
+    static LOG: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+}
+impl Model {
+    fn new() -> Self {
+        LOG.with_borrow_mut(|l| l.push(100));
+        SLOT.with(|s| assert!(s.try_borrow().is_err()));
+        assert_ne!(ACTION.get(), 1);
+        Self { id: 11, left: Meter { number: -7 }, right: Meter { number: 18 } }
+    }
+    pub fn read(&self) -> i32 { inspect(self.id) }
+    #[track_caller]
+    pub fn located(&self) -> i32 { 9 }
+    pub fn generic<const N: i32>(&self) -> i32 { N }
+}
+impl Drop for Model {
+    fn drop(&mut self) {
+        LOG.with_borrow_mut(|l| l.push(-self.id));
+        assert_ne!(ACTION.get(), 6);
+    }
+}
+impl Meter {
+    pub fn read(&self) -> i32 { inspect(self.number) }
+}
+fn inspect(n: i32) -> i32 {
+    let item = SLOT.with_borrow(|s| s.clone().unwrap());
+    assert!(item.try_borrow_mut().is_err());
+    LOG.with_borrow_mut(|l| l.extend([n, Rc::strong_count(&item) as i32]));
+    if ACTION.get() >= 3 {
+        drop(SLOT.replace(Some(Rc::new(RefCell::new(Model {
+            id: 91, left: Meter { number: 55 }, right: Meter { number: 51 },
+        })))));
+    }
+    assert_ne!(ACTION.get(), 4);
+    n
+}
+pub fn acquire() -> Handle {
+    SLOT.with(|s| s.borrow_mut().get_or_insert_with(|| Rc::new(RefCell::new(Model::new()))).clone())
+}
+pub fn local() -> i32 { acquire().borrow().read() }
+"""
+        mid = r"""
+pub use renamed::acquire as load;
+pub fn count() -> i32 { load().borrow().id }
+pub fn read() -> i32 { load().borrow().read() }
+pub fn left() -> i32 { load().borrow().left.read() }
+pub fn right() -> i32 { load().borrow().right.read() }
+pub fn wider() -> f64 { load().borrow().read() as f64 }
+pub fn compare() -> bool { load().borrow().left.read() != 8 }
+pub fn tagged<T: Copy>(_t: T) -> i32 { load().borrow().right.read() }
+pub fn inner() -> i32 { tagged(255u8) }
+pub fn both() -> i32 { load().borrow().read() + read() }
+pub fn located() -> i32 { load().borrow().located() }
+pub fn generic() -> i32 { load().borrow().generic::<12>() }
+pub fn write() -> i32 { load().borrow_mut().read() }
+pub fn ignored() { load(); }
+pub fn altered() -> i32 { load().borrow().left.read() + load().borrow().right.read() }
+pub fn replaced() -> i32 { load().borrow().left.read() + { drop(load()); 4 } }
+pub fn impure() -> i32 { println!("called"); load().borrow().read() }
+"""
+        top = r"""
+pub fn outer() -> i32 { mid::inner() }
+pub fn again() -> i32 { mid::load().borrow().read() }
+pub fn conditional(skip: bool) -> i32 {
+    if skip { return -88; }
+    outer()
+}
+"""
+        report = self.three_crates(low, mid, top)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("both", "located", "generic", "write", "ignored", "altered", "replaced", "impure"):
+            self.assertTrue(functions["ba_mid." + name]["todo"], name)
+        init, = functions["ba_low.acquire"]["needs"]
+        ticket = "ba_low.BaOpaqueThreadOwner" + init.split("Key")[1]
+        bridge = r"""
+namespace ba_low
+extern service Host { fn op(mode: i32, ticket: u64) -> i64 = "op" }
+layer Init: ba_low.INIT needs { Host } {
+    fn borrow_mut() -> bool {
+        let step = Host.op(0, 0)
+        assert step >= 0
+        step == 1
+    }
+    fn insert_rc_cell_new() -> bool { Host.op(1, 0) == 1 }
+    fn retain() -> TICKET { TICKET { ticket: Host.op(2, 0).to_u64() } }
+    fn release() { assert Host.op(3, 0) == 0 }
+}
+"""
+        providers = ["Init"]
+        for i, (name, method, mode) in enumerate([
+            ("ba_low.local", "invoke_read", 4), ("ba_mid.count", "read_id", 5),
+            ("ba_mid.read", "invoke_read", 4), ("ba_mid.left", "invoke_read", 6),
+            ("ba_mid.right", "invoke_read", 7), ("ba_top.again", "invoke_read", 4),
+        ]):
+            function = functions[name]
+            self.assertIsNone(function["todo"], (name, function["todo"]))
+            service, = [s for s in function["needs"] if "ThreadInit" not in s]
+            providers.append(f"Call{i}")
+            bridge += f"""
+layer Call{i}: {name.split('.')[0]}.{service} needs {{ Host }} {{
+    fn {method}(move owner: TICKET) -> Option<i32> {{
+        let TICKET {{ ticket: id }} = move owner
+        let result = Host.op({mode}, id)
+        if result == 4294967296i64 {{ .None }} else {{ .Some(result.to_i32()) }}
+    }}
+}}
+"""
+        instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
+        self.assertIsNone(instance["todo"])
+        self.assertIsNone(functions["ba_mid.wider"]["todo"])
+        self.assertIsNone(functions["ba_top.outer"]["todo"])
+        bridge += r"""
+@export("project")
+pub fn project(mode: i32) -> i32 {
+    provide { Host } {
+        provide { PROVIDERS } {
+            if mode == 0 { return ba_low.local() }
+            if mode == 1 { return ba_mid.count() }
+            if mode == 2 { return ba_mid.read() }
+            if mode == 3 { return ba_mid.left() }
+            if mode == 4 { return ba_mid.right() }
+            if mode == 5 { return ba_mid.wider().to_i32() }
+            if mode == 6 { return ba_mid.tagged<u8>(move 255u8) }
+            if mode == 7 { return SPECIAL(255u8) }
+            if mode == 8 { return ba_top.outer() }
+            if mode == 9 { return ba_top.again() }
+            if mode == 12 { return if ba_mid.compare() { 1 } else { 0 } }
+            ba_top.conditional(mode == 10)
+        }
+    }
+}
+"""
+        bridge = bridge.replace("PROVIDERS", ", ".join(providers)).replace("TICKET", ticket)
+        bridge = bridge.replace("INIT", init).replace("SPECIAL", instance["name"])
+        source = low + "mod mid { " + mid.replace("renamed::", "crate::") + " }\n"
+        source += "mod top { use crate::mid; " + top + " }\n"
+        self.run_owner_host(source, bridge, "thread_method_host.rs", ["op", "project"])
+
+    def three_crates(self, low, mid, top):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)

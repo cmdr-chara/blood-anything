@@ -4169,6 +4169,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.thread_once.is_some() {
             return Err("thread-local FnOnce needs a proved callback transfer".into());
         }
+        if function.imported_thread_ticket.is_some() {
+            return Err("imported thread-local owner needs a proven consumer".into());
+        }
         if let Some(load) = &function.thread_load
             && (payload.is_some()
                 || bound_args.is_some()
@@ -13516,6 +13519,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if args.is_empty()
+            && let Some(value) = self.thread_owner_method(e, receiver)?
+        {
+            return Ok(value);
+        }
         if let Some(call) = self.direct_hook_call(e) {
             return call;
         }

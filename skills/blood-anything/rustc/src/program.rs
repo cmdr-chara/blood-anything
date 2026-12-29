@@ -195,6 +195,8 @@ pub struct Function<'tcx> {
     pub thread_once: Option<crate::lower::ThreadOnce>,
     pub thread_notify: Option<crate::lower::ThreadNotify>,
     pub thread_load: Option<crate::lower::ThreadLoad>,
+    // Qualified, linear result of a dependency's proven thread-local getter.
+    pub imported_thread_ticket: Option<String>,
     pub any_type_id: Option<u128>,
     pub static_object: Option<String>,
     // Rust input index of the sole trailing *mut u8 writer parameter.
